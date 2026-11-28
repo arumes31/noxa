@@ -1,12 +1,6 @@
 <div align="center">
 
-<img src="client/frontend/public/branding/logo.png" alt="noXa logo" width="160" height="160" />
-
-# noXa
-
-**Self-hosted voice, video, screen sharing, and chat**
-
-*Go server, Windows desktop client, installable mobile/web PWA, and PostgreSQL persistence.*
+<img src="assets/readme/hero.svg" width="100%" alt="noXa: self-hosted voice, video, screen sharing and chat on a server you run yourself. Go server, Windows desktop client, installable web app, PostgreSQL." />
 
 [![CI](https://github.com/arumes31/noxa/actions/workflows/ci.yml/badge.svg)](https://github.com/arumes31/noxa/actions/workflows/ci.yml)
 [![Security Analysis](https://github.com/arumes31/noxa/actions/workflows/security.yml/badge.svg)](https://github.com/arumes31/noxa/actions/workflows/security.yml)
@@ -14,7 +8,7 @@
 [![Container Image](https://img.shields.io/badge/container-ghcr.io-blue?logo=docker)](https://github.com/arumes31/noxa/pkgs/container/noxa)
 [![License](https://img.shields.io/github/license/arumes31/noxa)](LICENSE)
 
-[Public test server](#public-test-server) • [Mobile / PWA](#mobile) • [Architecture](#architecture) • [Features](#features) • [Quick Start](#quick-start) • [Server Setup](#new-server-setup) • [Permissions](#permissions) • [ServerQuery API](#serverquery) • [Configuration](#configuration) • [Development](#development-and-checks) • [Operations](#operations)
+[Try it](#public-test-server) • [Features](#features) • [Quick Start](#quick-start) • [Server Setup](#new-server-setup) • [Architecture](#architecture) • [Configuration](#configuration) • [Mobile / PWA](#mobile) • [Permissions](#permissions) • [ServerQuery API](#serverquery) • [Operations](#operations) • [Security](#security) • [Encryption](#encryption) • [Development](#development-and-checks)
 
 ---
 
@@ -68,6 +62,10 @@ system permissions determine the available voice, camera and notification tools.
 
 </details>
 
+<p align="center">
+  <img src="assets/readme/encryption.svg" width="100%" alt="End-to-end encrypted: direct messages and private groups with their attachments, edits and deletes, channel voice, video and screen sharing, and private calls. Readable by the server: channel and global chat, forum posts, and metadata such as who talks to whom and when.">
+</p>
+
 > [!NOTE]
 > **Encryption boundaries** (details in [Encryption](#encryption)): direct
 > messages and private groups are end-to-end encrypted with Olm (vodozemac),
@@ -78,292 +76,11 @@ system permissions determine the available voice, camera and notification tools.
 > server before or together with the clients: see
 > [Upgrading to end-to-end encryption](#e2ee-upgrade).
 
-<a id="encryption"></a>
-
-### Encryption
-
-**What is end-to-end encrypted.** Direct messages and private-group messages,
-with their attachments, edits and deletes, between desktops and the mobile web
-app:
-
-- **Protocol.** Olm, the double ratchet as implemented by
-  [vodozemac](https://github.com/matrix-org/vodozemac), compiled to
-  WebAssembly and used by both clients (`noxa-olm-v1`). There is one Olm
-  session per pair of devices; every device of the sender and of the
-  recipients receives its own copy, and the conversation, sender, recipient
-  device and message ID are authenticated inside every message. Keys ratchet
-  forward with every message, so a session key stolen later cannot open
-  earlier messages (copied history is the exception, see "New devices").
-- **Primitives.** X25519 for the Olm handshake, AES-256-CBC with
-  HMAC-SHA-256 for messages. The Olm MAC is **truncated to 64 bits**, as the
-  Olm specification defines. Olm accounts are published as bundles signed by
-  each device's Ed25519 noXa key; contacts verify devices against the
-  identity they pinned (the account's first desktop and the devices it
-  approved). Changed identities need explicit confirmation; account resets
-  are accepted only through a signed reset chain.
-- **Not claimed.** This is not the Signal protocol and is not wire-compatible
-  with Signal or Matrix; it is not post-quantum.
-- **Server role.** The server relays and stores ciphertext and enforces
-  admission (complete device fanout, limits, membership) without being able
-  to read messages. It still sees metadata: who talks to whom, when, message
-  sizes and device lists.
-- **Older history and older apps.** Direct messages from before this protocol
-  used static X25519 + XSalsa20-Poly1305 (NaCl box) keys without forward
-  secrecy. Updated apps never send that way. Older apps still can, and
-  updated apps still show such messages, labelled as legacy encryption
-  (readable, not editable). An updated app never falls back to the weaker
-  encryption: if a contact has no end-to-end key yet, it does not send and
-  says that the contact needs to update.
-- **New devices.** Copying history to a newly linked device transfers
-  readable records only (signed per transfer by the source device, never keys
-  or sessions); copied records are marked as verified on the other device,
-  not on the new one. The copy is sealed with the two devices' long-term
-  X25519 keys (NaCl box) and kept by the server for up to 24 hours, so it has
-  no forward secrecy: someone who stores it and later obtains one of those
-  long-term keys can read the copied history.
-- **Private-call signalling** still uses the static device keys; private-call
-  media itself is end-to-end encrypted with per-call keys (see below).
-- **Guests.** A guest that signs in with an identity key (desktop password-less
-  logins, browser guests) uses the same protocol for direct messages: its key
-  is its own account root and registers its device itself. A browser guest has
-  no desktop to vouch for the server, so it pins the server's certificate on
-  first use; if the certificate changes, secure messaging pauses until the
-  guest explicitly reviews and accepts the new fingerprint. Sessions without an
-  identity key cannot send direct or group messages.
-
-**Channel voice, video and screen sharing (`noxa-media-e2ee-v1`).** On a
-server that advertises this capability, every channel microphone, camera,
-screen and screen-audio frame is encrypted on the sending device before it
-reaches the server's media relay (SFU), and decrypted only on the receiving
-device. The frame cipher is the maintained LiveKit FrameCryptor (AES-GCM,
-pinned `livekit-client` 2.23.0) run in a dedicated worker on both browser
-transform APIs (RTCRtpScriptTransform and the older encoded-streams API).
-Each publication slot gets a fresh random key per epoch; keys travel only as
-authenticated, expiring, single-device ratchet controls (the same
-`noxa-olm-v1` sessions as direct messages, never stored at rest and never
-shown as messages) to the devices the channel roster names. A new epoch starts
-on every join, leave, kick, device change, reconnect and publication change
-and every five minutes, so a newcomer cannot decrypt earlier media and a
-departed device cannot decrypt later media. There is no unencrypted fallback:
-an old client, a keyless guest session, a browser without encoded transforms
-or a server without the device directory gets an explicit message and no
-media. While media is encrypted the SFU negotiates Opus, VP8 and H.264
-Baseline (profile 42001f); H.264 is used only by publishers that declare the
-encrypted H.264 frame format (the desktop does, the mobile app publishes VP8),
-and VP9, AV1 and HEVC are off. The server cannot start recordings (an existing
-recording can still be stopped and keeps its files and retention), whisper is
-unavailable, stream previews are not uploaded (a stream shows its picture once
-watched), and the connection benchmark is unavailable. The echo test channel
-returns your own encrypted media, decrypted with your own key.
-Limits: the server still sees who is in a channel, packet sizes and timing,
-the clear VP8 keyframe header (dimensions) and, for H.264, every NAL unit
-before the first slice (SPS, PPS and SEI: profile, level, dimensions and any
-encoder metadata); every participant who receives
-the keys can record what they receive (the app has no call recorder, external
-recorders cannot be prevented); a key is shared by everyone in the channel, so frames prove channel
-membership, not which member sent them: with the server's help, any
-participant could forge another participant's audio or video. Keys go only to
-the members the voice room shows (the status line names who holds them and
-warns when another member's view of the channel differs). Encrypted voice is
-unavailable while you are invisible (invisible sessions are not in the other
-members' roster). An encrypted voice channel holds at most 64 participants;
-a join or move beyond that is refused ("this encrypted voice channel is full").
-Like the channel member limit, the count includes invisible members, so a full
-channel can hint that an invisible member is present. A second live session of
-the same device counts as its own participant.
-
-**Native media peer (`native-media-peer-v1`).** Servers advertising this
-capability accept a second, publish-only WebRTC peer per session for native
-desktop screen capture. It uses the same `webrtc_offer`/`webrtc_answer`/
-`ice_candidate` messages with `"peer": "native"` (no `peer` = the existing
-browser peer, unchanged). It may carry only declared `screen` and
-`screenaudio` tracks, needs the screen-share permission and, on encrypted
-servers, the same `media_e2ee` declaration; its media is treated exactly as
-the session's own screen share (same slots, publications, viewers and checks)
-and keyframe requests go back to it. Its `screenaudio` track is Opus with the
-same frame encryption as browser share audio (one clear TOC byte) and RTP
-timestamps on the video's capture clock, so receivers can synchronize them. The newest declaration of a slot on
-either peer takes the slot over. It closes with the browser peer, on a channel
-leave or move, when screen sharing is revoked, and on an offer with
-`"peer": "native"` and an empty `sdp`.
-
-**What stays off while channel media is encrypted, and why.**
-* *Whisper* stays unavailable. A whisper would need its own key scope for an
-  authorized recipient set that is not the channel, verified like channel keys;
-  until that scope is built and proven, whisper is refused rather than sent
-  under the channel key or in plaintext.
-* *Stream previews (thumbnails)* are made locally on each device that watches
-  a stream; nothing is uploaded, so the server never holds a picture.
-* *Video codecs* are VP8 and H.264 Baseline (Opus for audio).
-  H.264 keeps its slice headers in the clear so the SFU can packetize and
-  admit keyframes; HEVC, VP9 and AV1 are not offered.
-* *The connection benchmark* stays declined: it would send unencrypted test
-  media through the SFU.
-* *Key controls already handed to the secure-messaging transport* are not
-  cancelled when a recipient is removed. Once the server accepted a control it
-  owns the delivery, so a retraction could never be enforced against the
-  server, and an honest server stops routing the channel's media to a removed
-  member anyway. Exposure is bounded instead. When a sender's roster drops a
-  device (leave, kick, move or device revocation), the sender encrypts only
-  under an epoch that device never received no later than 2.2 seconds
-  (200 ms to coalesce roster changes plus a 2-second activation deadline) after
-  the roster update reached it. This holds however long the server delays key
-  deliveries, while other rekeys (joins, publication changes, the five-minute
-  renewal) are running, under repeated removals or a stream of other roster
-  changes, and if the wall clock is changed (the deadline is a timer started
-  at the removal); a removed device never receives an epoch created after its
-  removal. If new keys cannot be set up in time (for example, the encryption
-  worker keeps failing), the sender's audio and video are paused at the
-  deadline instead of continuing under the old keys, and the voice status
-  says so until new keys are ready. The bound starts when the
-  roster update arrives: the server decides when it tells clients that
-  someone left. Remaining members whose new key is still in transit get it
-  when it arrives and cannot hear the sender until then (the voice status
-  says so). A late control is refused by the recipient after its
-  two-minute expiry, and an older epoch can never be reinstalled.
-
-Receivers get their encryption transform before the answer that adds them is
-sent, so the SFU can never route a frame to a receiver without one; a receiver
-that cannot be protected aborts the negotiation. Video receivers on the older
-encoded-streams path ask the SFU for a keyframe after their first decrypted
-frame. Voice and video tiles show the account whose verified device delivered
-the keys for that participant.
-
-<a id="e2ee-upgrade"></a>
-
-**Upgrading to end-to-end encryption.**
-
-- **Update the server and the clients together.** A sign-in with an identity
-  key signs the server's challenge together with the identity of the server
-  the client itself sees: the desktop names the control-channel certificate
-  of its own pinned TLS connection, the mobile web app the origin of the page
-  it was loaded from. The server accepts only a proof that names itself (its
-  certificate, or the `Origin` of that WebSocket handshake), so a proof made
-  for one server signs nobody in at another. There is no compatibility mode:
-  - A desktop without this proof gets no challenge and is refused with
-    "client version rejected … update noXa to connect", which its sign-in
-    screen turns into an **Update now** button; the updater needs no
-    session. This also applies to its password sign-in, which asks for a
-    challenge to prove its key. Tools that send only a password, and guests
-    without an identity key, are not affected.
-  - Updated desktops and web apps refuse a server that does not offer the
-    bound challenge with "this server needs an update" and do not fall back.
-  - The web app is served by the server and updates with it; reload it once
-    after the server update.
-  - **A server with `tls_enabled: false` has no certificate to name**, so
-    desktops cannot sign in to it with an identity key (which includes
-    desktop guests); they can still sign in with an account password. The
-    web app is unaffected. The same holds when a proxy terminates TLS for
-    the control port: the desktop then sees the proxy's certificate, not the
-    server's. A reverse proxy in front of the web listener must pass the
-    `Origin` header through unchanged.
-- **Private calls need current apps on both ends.** Call media is end-to-end
-  encrypted; a call between an updated and an older app ends with "needs to
-  update noXa" instead of carrying unencrypted media. No server change is
-  needed for this.
-- **Secure messaging and encrypted channel voice are always on.** There is no
-  setting to turn them off. They need the server's database (the signed device
-  directory and admission live there) and control-channel TLS (keys are bound
-  to the server's certificate fingerprint). A server without either refuses
-  direct and group messages and channel voice with an explicit message, and
-  logs a startup warning. **A server with `tls_enabled: false` cannot offer
-  channel voice at all.**
-- **Server recording cannot be started** while channel media is encrypted;
-  an existing recording can still be stopped and keeps its files and
-  retention. Whisper, uploaded stream previews, HEVC publication and the
-  connection benchmark are unavailable (see above).
-- Plan certificate rotations as a secure-messaging change too (see
-  [Certificate trust and rotation](#certificate-rotation)).
-
-**What is not end-to-end encrypted (yet).** Channel and global chat, threads
-and forum bodies use server-managed scope keys: the server can decrypt them
-(it moderates at send time and stores history sealed).
-
-**Private calls.** Direct and group calls outside channels are end-to-end
-encrypted with the same frame cipher as channel media (pinned LiveKit
-FrameCryptor, AES-GCM, VP8/H.264 video and Opus audio). Each participant
-device creates its own key epochs for the call and sends them as
-authenticated Olm controls to the devices that answered for the other
-accepted participants, and only to them: someone who leaves never receives a
-later epoch and someone who joins never an earlier one. The TURN relay and
-the server forward only ciphertext; the desktop additionally refuses to send a
-call key to any device the server's call state does not show as an accepted
-participant. Both apps must be current: a participant whose app does not
-announce call encryption ends the call with an "update required" message
-instead of falling back to unencrypted media. The call panel shows
-"End-to-end encrypted" once keys are exchanged; in one-to-one calls it links
-to the contact's safety number.
-
-**Endpoint limits.** Encryption protects messages in transit and on the
-server, not on a compromised device. Readable history is stored on each device
-(desktop: in a protected local store tied to the identity, destroyed when the
-identity is deleted; mobile web app: in IndexedDB under a non-extractable
-WebCrypto key, deleted on sign-out). Chat exports are plain text unless you
-choose a passphrase; anything you copy, export or screenshot leaves this
-protection.
-
----
-
-<a id="architecture"></a>
-
-## 🏗️ System Architecture
-
-```mermaid
-graph TD
-    subgraph Clients["Clients"]
-        Wails["Wails Desktop Client\nGo bridge + webview UI / WebRTC"]
-        PWA["Mobile / Browser PWA\nHTTPS + WebSocket / WebRTC"]
-        Bot["Integration clients / CLI\nServerQuery / gRPC / events"]
-    end
-
-    subgraph CoreServer["noXa Server Core"]
-        Control["TCP Control Listener\n:12333 (TLS / TOFU)"]
-        Keepalive["UDP Keepalive Worker Pool\n:12334"]
-        WebRTC["Pion WebRTC SFU Engine\n(DTLS-SRTP / ICE / Opus)"]
-        Query["ServerQuery Admin Protocol\n127.0.0.1:12335 (Raw) / :12339 (SSH opt-in)"]
-        GRPC["gRPC Administration\n127.0.0.1:12338 (loopback only)"]
-        FileXfer["File Transfer Service\n:12336 (TLS 1.3 / Token Authorized)"]
-        Health["HTTP Service :12337\nHealth, metrics, events, webhooks, file links"]
-    end
-
-    subgraph DataStore["Persistence & Messaging"]
-        Postgres[(PostgreSQL 16\nStore, State, Audit Logs)]
-        Redis[(Redis 7\nOptional, readiness only)]
-    end
-
-    PWA <-->|HTTPS / WebSocket| Web["Web Listener :12342\n/app/, /ws, /ft, /api/v1/web/info"]
-    Web --> Control
-    PWA <-->|DTLS-SRTP| WebRTC
-    Wails <-->|TLS Control JSON| Control
-    Wails <-->|UDP WebRTC Media| WebRTC
-    Bot <-->|TCP Text Commands| Query
-    Bot <-->|gRPC| GRPC
-    Bot <-->|Authorized event WebSocket| Health
-    Wails <-->|Token Upload/Download| FileXfer
-
-    Control --> Postgres
-    Control --> Redis
-    Query --> Postgres
-    GRPC --> Query
-    WebRTC --> Control
-```
-
-### Protocol Specifications
-
-| Protocol Port | Service Component | Wire Format / Transport | Security & Auth |
-| :--- | :--- | :--- | :--- |
-| **`TCP :12333`** | Control Engine | Length-prefixed JSON frames over TLS 1.3 | Ed25519 Challenge / Argon2id / TOFU Pinning |
-| **`UDP :12334`** | Connection Probes | Datagram Ping/Pong Keepalive | Session Token Verification |
-| **`UDP dynamic or configured port`** | WebRTC SFU Engine | DTLS-SRTP (Opus audio, negotiated video codecs) | ICE candidate negotiation & SRTP encryption; separate from the keepalive listener |
-| **`TCP 127.0.0.1:12335`** | ServerQuery Protocol | Line-based ASCII / UTF-8 plaintext stream | Loopback by default; remote binding requires explicit opt-in, and SSH is preferred |
-| **`TCP :12336`** | File Transfer Engine | Binary frames over TLS 1.3 | TOFU-pinned certificate plus an ephemeral single-use token |
-| **`TCP :12337`** | HTTP services | Health/readiness, Prometheus, `/debug/voice`, `/debug/streams`, `/events`, `/hooks/`, `/dl/` | Media diagnostics stay loopback-only; metrics require explicit remote opt-in; pprof is opt-in and loopback-only. Remote authenticated HTTP routes need `NOXA_HEALTH_TLS_ENABLED=true` or an HTTPS proxy; production refuses their credentials over remote plaintext |
-| **`TCP 127.0.0.1:12338`** | gRPC administration | Plaintext gRPC | Integration account authentication and current roles; loopback binding is mandatory |
-| **`TCP :12339`** | ServerQuery over SSH | SSH-wrapped command stream | Disabled by default; integration credentials and `roles-v1` negotiation |
-
----
-
 <a id="features"></a>
+
+<p align="center">
+  <img src="assets/readme/section-features.svg" width="100%" alt="Features: what you get">
+</p>
 
 ## ✨ Key Features
 
@@ -482,6 +199,10 @@ The current server and client require the coordinated `roles-v1` model and a fre
 ---
 
 <a id="quick-start"></a>
+
+<p align="center">
+  <img src="assets/readme/section-quick-start.svg" width="100%" alt="Quick start: run it in a few minutes">
+</p>
 
 ## ⚡ Quick Start
 
@@ -814,6 +535,69 @@ with `TURN_ALLOWED_PEER_IP`.
 Back up PostgreSQL together with the matching chat/PII keys, uploaded files,
 recordings, TLS identity and configuration. Verify a restore before relying on
 the installation.
+
+---
+
+<a id="architecture"></a>
+
+<p align="center">
+  <img src="assets/readme/section-architecture.svg" width="100%" alt="Architecture: how the parts connect">
+</p>
+
+## 🏗️ System Architecture
+
+```mermaid
+graph TD
+    subgraph Clients["Clients"]
+        Wails["Wails Desktop Client\nGo bridge + webview UI / WebRTC"]
+        PWA["Mobile / Browser PWA\nHTTPS + WebSocket / WebRTC"]
+        Bot["Integration clients / CLI\nServerQuery / gRPC / events"]
+    end
+
+    subgraph CoreServer["noXa Server Core"]
+        Control["TCP Control Listener\n:12333 (TLS / TOFU)"]
+        Keepalive["UDP Keepalive Worker Pool\n:12334"]
+        WebRTC["Pion WebRTC SFU Engine\n(DTLS-SRTP / ICE / Opus)"]
+        Query["ServerQuery Admin Protocol\n127.0.0.1:12335 (Raw) / :12339 (SSH opt-in)"]
+        GRPC["gRPC Administration\n127.0.0.1:12338 (loopback only)"]
+        FileXfer["File Transfer Service\n:12336 (TLS 1.3 / Token Authorized)"]
+        Health["HTTP Service :12337\nHealth, metrics, events, webhooks, file links"]
+    end
+
+    subgraph DataStore["Persistence & Messaging"]
+        Postgres[(PostgreSQL 16\nStore, State, Audit Logs)]
+        Redis[(Redis 7\nOptional, readiness only)]
+    end
+
+    PWA <-->|HTTPS / WebSocket| Web["Web Listener :12342\n/app/, /ws, /ft, /api/v1/web/info"]
+    Web --> Control
+    PWA <-->|DTLS-SRTP| WebRTC
+    Wails <-->|TLS Control JSON| Control
+    Wails <-->|UDP WebRTC Media| WebRTC
+    Bot <-->|TCP Text Commands| Query
+    Bot <-->|gRPC| GRPC
+    Bot <-->|Authorized event WebSocket| Health
+    Wails <-->|Token Upload/Download| FileXfer
+
+    Control --> Postgres
+    Control --> Redis
+    Query --> Postgres
+    GRPC --> Query
+    WebRTC --> Control
+```
+
+### Protocol Specifications
+
+| Protocol Port | Service Component | Wire Format / Transport | Security & Auth |
+| :--- | :--- | :--- | :--- |
+| **`TCP :12333`** | Control Engine | Length-prefixed JSON frames over TLS 1.3 | Ed25519 Challenge / Argon2id / TOFU Pinning |
+| **`UDP :12334`** | Connection Probes | Datagram Ping/Pong Keepalive | Session Token Verification |
+| **`UDP dynamic or configured port`** | WebRTC SFU Engine | DTLS-SRTP (Opus audio, negotiated video codecs) | ICE candidate negotiation & SRTP encryption; separate from the keepalive listener |
+| **`TCP 127.0.0.1:12335`** | ServerQuery Protocol | Line-based ASCII / UTF-8 plaintext stream | Loopback by default; remote binding requires explicit opt-in, and SSH is preferred |
+| **`TCP :12336`** | File Transfer Engine | Binary frames over TLS 1.3 | TOFU-pinned certificate plus an ephemeral single-use token |
+| **`TCP :12337`** | HTTP services | Health/readiness, Prometheus, `/debug/voice`, `/debug/streams`, `/events`, `/hooks/`, `/dl/` | Media diagnostics stay loopback-only; metrics require explicit remote opt-in; pprof is opt-in and loopback-only. Remote authenticated HTTP routes need `NOXA_HEALTH_TLS_ENABLED=true` or an HTTPS proxy; production refuses their credentials over remote plaintext |
+| **`TCP 127.0.0.1:12338`** | gRPC administration | Plaintext gRPC | Integration account authentication and current roles; loopback binding is mandatory |
+| **`TCP :12339`** | ServerQuery over SSH | SSH-wrapped command stream | Disabled by default; integration credentials and `roles-v1` negotiation |
 
 ---
 
@@ -1546,7 +1330,8 @@ noxa/
 ## Branding assets
 
 The transparent noXa logo is used on the login screen, in the application menu,
-and at the top of this README. The original turquoise artwork is preserved;
+and, redrawn as a small mark, in this README's title image
+([`assets/readme/`](assets/readme/) holds the README's SVG images). The original turquoise artwork is preserved;
 the checkerboard background has been removed from the source JPEG.
 
 | Asset | Location |
@@ -1755,6 +1540,12 @@ forwarding path.
 
 ---
 
+<a id="security"></a>
+
+<p align="center">
+  <img src="assets/readme/section-security.svg" width="100%" alt="Security: what protects the server">
+</p>
+
 ## 🔒 Security
 
 The implementation includes:
@@ -1765,6 +1556,233 @@ The implementation includes:
 - **Strict TOFU Certificate Pinning**: Clients pin self-signed TLS certificates on first connect.
 - **PII Storage Protection**: Sensitive user metadata columns are encrypted at rest with AES-256-GCM authenticated data.
 - **Delegated Role Management**: Managers can manage only lower roles and cannot grant capabilities they do not hold. Only the owner can grant Administrator.
+
+
+<a id="encryption"></a>
+
+### Encryption in detail
+
+**What is end-to-end encrypted.** Direct messages and private-group messages,
+with their attachments, edits and deletes, between desktops and the mobile web
+app:
+
+- **Protocol.** Olm, the double ratchet as implemented by
+  [vodozemac](https://github.com/matrix-org/vodozemac), compiled to
+  WebAssembly and used by both clients (`noxa-olm-v1`). There is one Olm
+  session per pair of devices; every device of the sender and of the
+  recipients receives its own copy, and the conversation, sender, recipient
+  device and message ID are authenticated inside every message. Keys ratchet
+  forward with every message, so a session key stolen later cannot open
+  earlier messages (copied history is the exception, see "New devices").
+- **Primitives.** X25519 for the Olm handshake, AES-256-CBC with
+  HMAC-SHA-256 for messages. The Olm MAC is **truncated to 64 bits**, as the
+  Olm specification defines. Olm accounts are published as bundles signed by
+  each device's Ed25519 noXa key; contacts verify devices against the
+  identity they pinned (the account's first desktop and the devices it
+  approved). Changed identities need explicit confirmation; account resets
+  are accepted only through a signed reset chain.
+- **Not claimed.** This is not the Signal protocol and is not wire-compatible
+  with Signal or Matrix; it is not post-quantum.
+- **Server role.** The server relays and stores ciphertext and enforces
+  admission (complete device fanout, limits, membership) without being able
+  to read messages. It still sees metadata: who talks to whom, when, message
+  sizes and device lists.
+- **Older history and older apps.** Direct messages from before this protocol
+  used static X25519 + XSalsa20-Poly1305 (NaCl box) keys without forward
+  secrecy. Updated apps never send that way. Older apps still can, and
+  updated apps still show such messages, labelled as legacy encryption
+  (readable, not editable). An updated app never falls back to the weaker
+  encryption: if a contact has no end-to-end key yet, it does not send and
+  says that the contact needs to update.
+- **New devices.** Copying history to a newly linked device transfers
+  readable records only (signed per transfer by the source device, never keys
+  or sessions); copied records are marked as verified on the other device,
+  not on the new one. The copy is sealed with the two devices' long-term
+  X25519 keys (NaCl box) and kept by the server for up to 24 hours, so it has
+  no forward secrecy: someone who stores it and later obtains one of those
+  long-term keys can read the copied history.
+- **Private-call signalling** still uses the static device keys; private-call
+  media itself is end-to-end encrypted with per-call keys (see below).
+- **Guests.** A guest that signs in with an identity key (desktop password-less
+  logins, browser guests) uses the same protocol for direct messages: its key
+  is its own account root and registers its device itself. A browser guest has
+  no desktop to vouch for the server, so it pins the server's certificate on
+  first use; if the certificate changes, secure messaging pauses until the
+  guest explicitly reviews and accepts the new fingerprint. Sessions without an
+  identity key cannot send direct or group messages.
+
+**Channel voice, video and screen sharing (`noxa-media-e2ee-v1`).** On a
+server that advertises this capability, every channel microphone, camera,
+screen and screen-audio frame is encrypted on the sending device before it
+reaches the server's media relay (SFU), and decrypted only on the receiving
+device. The frame cipher is the maintained LiveKit FrameCryptor (AES-GCM,
+pinned `livekit-client` 2.23.0) run in a dedicated worker on both browser
+transform APIs (RTCRtpScriptTransform and the older encoded-streams API).
+Each publication slot gets a fresh random key per epoch; keys travel only as
+authenticated, expiring, single-device ratchet controls (the same
+`noxa-olm-v1` sessions as direct messages, never stored at rest and never
+shown as messages) to the devices the channel roster names. A new epoch starts
+on every join, leave, kick, device change, reconnect and publication change
+and every five minutes, so a newcomer cannot decrypt earlier media and a
+departed device cannot decrypt later media. There is no unencrypted fallback:
+an old client, a keyless guest session, a browser without encoded transforms
+or a server without the device directory gets an explicit message and no
+media. While media is encrypted the SFU negotiates Opus, VP8 and H.264
+Baseline (profile 42001f); H.264 is used only by publishers that declare the
+encrypted H.264 frame format (the desktop does, the mobile app publishes VP8),
+and VP9, AV1 and HEVC are off. The server cannot start recordings (an existing
+recording can still be stopped and keeps its files and retention), whisper is
+unavailable, stream previews are not uploaded (a stream shows its picture once
+watched), and the connection benchmark is unavailable. The echo test channel
+returns your own encrypted media, decrypted with your own key.
+Limits: the server still sees who is in a channel, packet sizes and timing,
+the clear VP8 keyframe header (dimensions) and, for H.264, every NAL unit
+before the first slice (SPS, PPS and SEI: profile, level, dimensions and any
+encoder metadata); every participant who receives
+the keys can record what they receive (the app has no call recorder, external
+recorders cannot be prevented); a key is shared by everyone in the channel, so frames prove channel
+membership, not which member sent them: with the server's help, any
+participant could forge another participant's audio or video. Keys go only to
+the members the voice room shows (the status line names who holds them and
+warns when another member's view of the channel differs). Encrypted voice is
+unavailable while you are invisible (invisible sessions are not in the other
+members' roster). An encrypted voice channel holds at most 64 participants;
+a join or move beyond that is refused ("this encrypted voice channel is full").
+Like the channel member limit, the count includes invisible members, so a full
+channel can hint that an invisible member is present. A second live session of
+the same device counts as its own participant.
+
+**Native media peer (`native-media-peer-v1`).** Servers advertising this
+capability accept a second, publish-only WebRTC peer per session for native
+desktop screen capture. It uses the same `webrtc_offer`/`webrtc_answer`/
+`ice_candidate` messages with `"peer": "native"` (no `peer` = the existing
+browser peer, unchanged). It may carry only declared `screen` and
+`screenaudio` tracks, needs the screen-share permission and, on encrypted
+servers, the same `media_e2ee` declaration; its media is treated exactly as
+the session's own screen share (same slots, publications, viewers and checks)
+and keyframe requests go back to it. Its `screenaudio` track is Opus with the
+same frame encryption as browser share audio (one clear TOC byte) and RTP
+timestamps on the video's capture clock, so receivers can synchronize them. The newest declaration of a slot on
+either peer takes the slot over. It closes with the browser peer, on a channel
+leave or move, when screen sharing is revoked, and on an offer with
+`"peer": "native"` and an empty `sdp`.
+
+**What stays off while channel media is encrypted, and why.**
+* *Whisper* stays unavailable. A whisper would need its own key scope for an
+  authorized recipient set that is not the channel, verified like channel keys;
+  until that scope is built and proven, whisper is refused rather than sent
+  under the channel key or in plaintext.
+* *Stream previews (thumbnails)* are made locally on each device that watches
+  a stream; nothing is uploaded, so the server never holds a picture.
+* *Video codecs* are VP8 and H.264 Baseline (Opus for audio).
+  H.264 keeps its slice headers in the clear so the SFU can packetize and
+  admit keyframes; HEVC, VP9 and AV1 are not offered.
+* *The connection benchmark* stays declined: it would send unencrypted test
+  media through the SFU.
+* *Key controls already handed to the secure-messaging transport* are not
+  cancelled when a recipient is removed. Once the server accepted a control it
+  owns the delivery, so a retraction could never be enforced against the
+  server, and an honest server stops routing the channel's media to a removed
+  member anyway. Exposure is bounded instead. When a sender's roster drops a
+  device (leave, kick, move or device revocation), the sender encrypts only
+  under an epoch that device never received no later than 2.2 seconds
+  (200 ms to coalesce roster changes plus a 2-second activation deadline) after
+  the roster update reached it. This holds however long the server delays key
+  deliveries, while other rekeys (joins, publication changes, the five-minute
+  renewal) are running, under repeated removals or a stream of other roster
+  changes, and if the wall clock is changed (the deadline is a timer started
+  at the removal); a removed device never receives an epoch created after its
+  removal. If new keys cannot be set up in time (for example, the encryption
+  worker keeps failing), the sender's audio and video are paused at the
+  deadline instead of continuing under the old keys, and the voice status
+  says so until new keys are ready. The bound starts when the
+  roster update arrives: the server decides when it tells clients that
+  someone left. Remaining members whose new key is still in transit get it
+  when it arrives and cannot hear the sender until then (the voice status
+  says so). A late control is refused by the recipient after its
+  two-minute expiry, and an older epoch can never be reinstalled.
+
+Receivers get their encryption transform before the answer that adds them is
+sent, so the SFU can never route a frame to a receiver without one; a receiver
+that cannot be protected aborts the negotiation. Video receivers on the older
+encoded-streams path ask the SFU for a keyframe after their first decrypted
+frame. Voice and video tiles show the account whose verified device delivered
+the keys for that participant.
+
+<a id="e2ee-upgrade"></a>
+
+**Upgrading to end-to-end encryption.**
+
+- **Update the server and the clients together.** A sign-in with an identity
+  key signs the server's challenge together with the identity of the server
+  the client itself sees: the desktop names the control-channel certificate
+  of its own pinned TLS connection, the mobile web app the origin of the page
+  it was loaded from. The server accepts only a proof that names itself (its
+  certificate, or the `Origin` of that WebSocket handshake), so a proof made
+  for one server signs nobody in at another. There is no compatibility mode:
+  - A desktop without this proof gets no challenge and is refused with
+    "client version rejected … update noXa to connect", which its sign-in
+    screen turns into an **Update now** button; the updater needs no
+    session. This also applies to its password sign-in, which asks for a
+    challenge to prove its key. Tools that send only a password, and guests
+    without an identity key, are not affected.
+  - Updated desktops and web apps refuse a server that does not offer the
+    bound challenge with "this server needs an update" and do not fall back.
+  - The web app is served by the server and updates with it; reload it once
+    after the server update.
+  - **A server with `tls_enabled: false` has no certificate to name**, so
+    desktops cannot sign in to it with an identity key (which includes
+    desktop guests); they can still sign in with an account password. The
+    web app is unaffected. The same holds when a proxy terminates TLS for
+    the control port: the desktop then sees the proxy's certificate, not the
+    server's. A reverse proxy in front of the web listener must pass the
+    `Origin` header through unchanged.
+- **Private calls need current apps on both ends.** Call media is end-to-end
+  encrypted; a call between an updated and an older app ends with "needs to
+  update noXa" instead of carrying unencrypted media. No server change is
+  needed for this.
+- **Secure messaging and encrypted channel voice are always on.** There is no
+  setting to turn them off. They need the server's database (the signed device
+  directory and admission live there) and control-channel TLS (keys are bound
+  to the server's certificate fingerprint). A server without either refuses
+  direct and group messages and channel voice with an explicit message, and
+  logs a startup warning. **A server with `tls_enabled: false` cannot offer
+  channel voice at all.**
+- **Server recording cannot be started** while channel media is encrypted;
+  an existing recording can still be stopped and keeps its files and
+  retention. Whisper, uploaded stream previews, HEVC publication and the
+  connection benchmark are unavailable (see above).
+- Plan certificate rotations as a secure-messaging change too (see
+  [Certificate trust and rotation](#certificate-rotation)).
+
+**What is not end-to-end encrypted (yet).** Channel and global chat, threads
+and forum bodies use server-managed scope keys: the server can decrypt them
+(it moderates at send time and stores history sealed).
+
+**Private calls.** Direct and group calls outside channels are end-to-end
+encrypted with the same frame cipher as channel media (pinned LiveKit
+FrameCryptor, AES-GCM, VP8/H.264 video and Opus audio). Each participant
+device creates its own key epochs for the call and sends them as
+authenticated Olm controls to the devices that answered for the other
+accepted participants, and only to them: someone who leaves never receives a
+later epoch and someone who joins never an earlier one. The TURN relay and
+the server forward only ciphertext; the desktop additionally refuses to send a
+call key to any device the server's call state does not show as an accepted
+participant. Both apps must be current: a participant whose app does not
+announce call encryption ends the call with an "update required" message
+instead of falling back to unencrypted media. The call panel shows
+"End-to-end encrypted" once keys are exchanged; in one-to-one calls it links
+to the contact's safety number.
+
+**Endpoint limits.** Encryption protects messages in transit and on the
+server, not on a compromised device. Readable history is stored on each device
+(desktop: in a protected local store tied to the identity, destroyed when the
+identity is deleted; mobile web app: in IndexedDB under a non-extractable
+WebCrypto key, deleted on sign-out). Deleting a conversation's history on a
+device also erases its message text from that device's store; other devices
+and the contact keep their copies. Chat exports are plain text unless you
+choose a passphrase; anything you copy, export or screenshot leaves this
+protection.
 
 ---
 
