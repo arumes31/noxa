@@ -1779,8 +1779,10 @@ server, not on a compromised device. Readable history is stored on each device
 (desktop: in a protected local store tied to the identity, destroyed when the
 identity is deleted; mobile web app: in IndexedDB under a non-extractable
 WebCrypto key, deleted on sign-out). Deleting a conversation's history on a
-device also erases its message text from that device's store; other devices
-and the contact keep their copies. Chat exports are plain text unless you
+device also erases its message text from that device's store (when connected,
+otherwise at the next connect; an own message still waiting for its delivery
+receipt is erased once that arrives). Other devices and the contact keep
+their copies. Chat exports are plain text unless you
 choose a passphrase; anything you copy, export or screenshot leaves this
 protection.
 
