@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="130" viewBox="0 0 1200 130" role="img" aria-labelledby="title desc">
+  <title id="title">Architecture</title>
+  <desc id="desc">Section 03: Architecture. How the parts connect.</desc>
+  <rect width="1200" height="130" rx="22" fill="#0b0e11"/>
+  <text x="56" y="80" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" fill="#00f2ff">03</text>
+  <text x="112" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="46" font-weight="800" letter-spacing="-1" fill="#e1e2e7">Architecture</text>
+  <text x="1144" y="76" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="22" fill="#849495">How the parts connect</text>
+  <path d="M56 108 V112 M68 104 V116 M80 100 V120 M92 105 V115 M104 108 V112" stroke="#00f2ff" stroke-width="4" stroke-linecap="round"/>
+  <path d="M124 110 H1144" stroke="#272a2e" stroke-width="2"/>
+</svg>
