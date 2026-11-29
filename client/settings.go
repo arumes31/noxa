@@ -482,17 +482,40 @@ func loadSettingsAt(path string) Settings {
 	}
 	// Merge onto defaults so new fields added in later versions get their
 	// default values.
-	if err := json.Unmarshal(data, &s); err != nil {
-		// One field of an unexpected type keeps its default; every other
-		// field is still decoded and must not be thrown away with it.
+	var fields map[string]json.RawMessage
+	for {
+		err := json.Unmarshal(data, &s)
+		if err == nil {
+			break
+		}
+		// A setting of an unexpected type keeps its default as a whole (a
+		// half-decoded map would lose defaults); every other setting is
+		// still loaded and must not be thrown away with it.
 		var typeErr *json.UnmarshalTypeError
-		if !errors.As(err, &typeErr) {
+		key, _, _ := strings.Cut(typeErrField(err, &typeErr), ".")
+		if fields == nil && typeErr != nil {
+			_ = json.Unmarshal(data, &fields)
+		}
+		if _, known := fields[key]; !known {
 			log.Printf("settings: file invalid, using defaults: %v", err)
 			return DefaultSettings()
 		}
-		log.Printf("settings: ignoring field %q of an unexpected type", typeErr.Field)
+		log.Printf("settings: ignoring %q, unexpected type", key)
+		delete(fields, key)
+		if data, err = json.Marshal(fields); err != nil {
+			return DefaultSettings()
+		}
+		s = DefaultSettings()
 	}
 	return normalizeSettings(migrateSettings(s))
+}
+
+// typeErrField returns the path of the mistyped field, or "" for other errors.
+func typeErrField(err error, typeErr **json.UnmarshalTypeError) string {
+	if errors.As(err, typeErr) {
+		return (*typeErr).Field
+	}
+	return ""
 }
 
 // migrateSettings repairs a file written by an older client. A field the older

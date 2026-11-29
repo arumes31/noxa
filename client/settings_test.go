@@ -16,11 +16,14 @@ import (
 // also when one unrelated field has a type this client does not expect.
 func TestLoadSettingsKeepsHotkeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
-	raw := `{"settings_version":3,"hotkey_ptt":"F9","hotkey_mute":"F8","hotkey_zen":"","volume":"loud"}`
+	raw := `{"settings_version":3,"hotkey_ptt":"F9","hotkey_mute":"F8","hotkey_zen":"","volume":"loud","event_sounds":{"poke":"bad"}}`
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s := loadSettingsAt(path)
+	if !reflect.DeepEqual(s.EventSounds, DefaultSettings().EventSounds) {
+		t.Fatalf("event sounds = %v", s.EventSounds)
+	}
 	if s.HotkeyPTT != "F9" || s.HotkeyMute != "F8" || s.HotkeyZen != "" || s.Volume != 100 {
 		t.Fatalf("ptt=%q mute=%q zen=%q volume=%d", s.HotkeyPTT, s.HotkeyMute, s.HotkeyZen, s.Volume)
 	}
