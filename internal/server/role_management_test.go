@@ -40,7 +40,7 @@ func TestRoleServerManagementCapabilities(t *testing.T) {
 				if err := env.complaints.AddComplaint(t.Context(), "reporter", "reported", "private evidence"); err != nil {
 					t.Fatal(err)
 				}
-				env.groups.Audit(t.Context(), "actor", "private-action", "target", "detail")
+				env.groups.AuditScoped(t.Context(), "actor", "private-action", "target", "detail", nil)
 				identity := "admin-uid"
 				if mode == "owner" {
 					identity = "user-uid"

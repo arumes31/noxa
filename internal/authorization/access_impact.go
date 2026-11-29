@@ -29,15 +29,11 @@ type ChannelAccessImpact struct {
 	Roles     []RoleAccessImpact   `json:"roles"`
 }
 
-// PreviewChannelAccess applies the same pre-change authorization and validation
-// as saving, but evaluates a private candidate without persistence or effects.
-// Subjects are bounded to a roster page plus the anonymous guest baseline.
-func PreviewChannelAccess(ctx context.Context, p RolePolicy, actorID int64, change RoleChange, userIDs []int64) (ChannelAccessImpact, error) {
-	return PreviewChannelAccessInScope(ctx, p, actorID, change, 0, userIDs)
-}
-
-// PreviewChannelAccessInScope compares the edited channel (scopeID zero) or a
-// currently managed synced descendant, while authorizing the complete draft.
+// PreviewChannelAccessInScope applies the same pre-change authorization and
+// validation as saving, but evaluates a private candidate without persistence
+// or effects. Subjects are bounded to a roster page plus the anonymous guest
+// baseline. It compares the edited channel (scopeID zero) or a currently
+// managed synced descendant, while authorizing the complete draft.
 func PreviewChannelAccessInScope(ctx context.Context, p RolePolicy, actorID int64, change RoleChange, scopeID int64, userIDs []int64) (ChannelAccessImpact, error) {
 	if err := ctx.Err(); err != nil {
 		return ChannelAccessImpact{}, err

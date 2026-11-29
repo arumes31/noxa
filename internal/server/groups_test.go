@@ -23,10 +23,6 @@ type fakeGroups struct {
 
 func newFakeGroups() *fakeGroups { return &fakeGroups{} }
 
-func (f *fakeGroups) Audit(ctx context.Context, actor, action, target, detail string) {
-	f.AuditScoped(ctx, actor, action, target, detail, nil)
-}
-
 func (f *fakeGroups) AuditScoped(_ context.Context, actor, action, target, detail string, channelIDs []int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

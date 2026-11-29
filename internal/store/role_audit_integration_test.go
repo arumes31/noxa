@@ -43,7 +43,7 @@ func TestRoleAuditPersistsTrustedScopesAndActualState(t *testing.T) {
 		t.Fatal("secret field in audit")
 	}
 	// JSON-looking historical text never becomes trusted scope metadata.
-	s.Audit(t.Context(), "legacy", "channel_create", "private-channel", `{"version":1,"channel_ids":[]}`)
+	s.AuditScoped(t.Context(), "legacy", "channel_create", "private-channel", `{"version":1,"channel_ids":[]}`, nil)
 	s.AuditScoped(t.Context(), "server", "server_config_set", "server", "", []int64{})
 	entries, err = s.AuditList(t.Context(), 0, 2)
 	if err != nil || len(entries) != 2 || entries[0].ChannelIDs == nil || entries[1].ChannelIDs != nil {

@@ -12,7 +12,7 @@ func TestChannelTreeImpactMoveKeepsOrSyncsAccess(t *testing.T) {
 	p.Channels = append(p.Channels, ChannelPolicy{ChannelID: 102, Overrides: []RoleOverride{{RoleID: 10, Capability: Speak, Effect: Deny}}})
 	for _, sync := range []bool{false, true} {
 		change := ChannelTreeChange{Kind: ChannelMove, ExpectedRevision: 1, ChannelID: 101, ParentID: 102, SyncToParent: sync}
-		result, err := PreviewChannelTree(context.Background(), p, 1, change, []int64{0, 1, 2, 3})
+		result, err := PreviewChannelTreeInScope(context.Background(), p, 1, change, 0, []int64{0, 1, 2, 3})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -35,7 +35,7 @@ func TestChannelTreeImpactCreationHasNoPersistedIDOrEffects(t *testing.T) {
 	p := impactFixture()
 	original := cloneRolePolicy(p)
 	change := ChannelTreeChange{Kind: ChannelCreate, ExpectedRevision: 1, ParentID: 100, Access: ChannelPolicy{ParentID: 100, Synced: true}}
-	result, err := PreviewChannelTree(context.Background(), p, 1, change, []int64{0, 1, 2, 3})
+	result, err := PreviewChannelTreeInScope(context.Background(), p, 1, change, 0, []int64{0, 1, 2, 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestChannelTreeImpactCreationHasNoPersistedIDOrEffects(t *testing.T) {
 	}
 	change.Access.Synced = false
 	change.Access.Overrides = []RoleOverride{{RoleID: 10, Capability: ViewChannel, Effect: Deny}}
-	result, err = PreviewChannelTree(context.Background(), p, 1, change, []int64{0, 1})
+	result, err = PreviewChannelTreeInScope(context.Background(), p, 1, change, 0, []int64{0, 1})
 	if err != nil || len(result.Members[0].Changes) != 0 || len(result.Members[1].Changes) == 0 {
 		t.Fatalf("private creation: %+v, %v", result, err)
 	}
@@ -81,7 +81,7 @@ func TestChannelTreeImpactRejectsScopeAndAuthorityViolations(t *testing.T) {
 		{"client allocated ID", 1, ChannelTreeChange{Kind: ChannelCreate, ExpectedRevision: 1, ChannelID: 200}, []int64{0}, ErrRoleInvalid},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := PreviewChannelTree(context.Background(), p, tt.actor, tt.change, tt.users); !errors.Is(err, tt.want) {
+			if _, err := PreviewChannelTreeInScope(context.Background(), p, tt.actor, tt.change, 0, tt.users); !errors.Is(err, tt.want) {
 				t.Fatalf("got %v, want %v", err, tt.want)
 			}
 		})

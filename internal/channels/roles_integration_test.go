@@ -160,7 +160,7 @@ func TestRoleChannelLifecycleRecoveryAndTimerRevalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	sm.AddClient(&state.Client{ClientID: "voice"})
-	if _, err := m.MoveClient("voice", occupied); err != nil {
+	if _, err := m.MoveClientWithinCapacity("voice", occupied, nil); err != nil {
 		t.Fatal(err)
 	}
 	failDetach = true
@@ -200,7 +200,7 @@ func TestRoleChannelLifecycleRecoveryAndTimerRevalidation(t *testing.T) {
 	if !preserved {
 		t.Fatal("unrelated reconciliation restarted cleanup deadline")
 	}
-	m.StartCleanupWatcher(temporary)
+	startCleanupWatcher(m, temporary)
 	m.cleanupCallback(temporary, first)
 	if _, ok := sm.GetChannel(temporary); !ok {
 		t.Fatal("stale timer deleted channel")
@@ -208,7 +208,7 @@ func TestRoleChannelLifecycleRecoveryAndTimerRevalidation(t *testing.T) {
 	m.mu.Lock()
 	current := m.timers[temporary]
 	m.mu.Unlock()
-	// Bypass MoveClient's timer cancellation to exercise the callback's final
+	// Bypass the manager's timer cancellation to exercise the callback's final
 	// occupancy check independently of that optimization.
 	if err := sm.MoveClient("voice", temporary); err != nil {
 		t.Fatal(err)

@@ -324,6 +324,10 @@ func (s *TCPServer) fileSessionComplaint(ctx context.Context, client *Client, f 
 	if err := netproto.Decode(f, &msg); err != nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "malformed complaint: "+err.Error())
 	}
+	// The open-complaint limit is per account, and a guest is a new one each login.
+	if client.userID() == 0 {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "guests cannot file complaints")
+	}
 	if s.deps == nil || s.deps.Complaints == nil || s.deps.Auth == nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "complaint backend unavailable")
 	}
@@ -379,7 +383,8 @@ func (s *TCPServer) nicknameResolver(ctx context.Context) func(string) string {
 	}
 }
 
-// complaintsResponse builds the complaint list with display nicknames.
+// complaintsResponse builds the complaint list (the newest
+// store.MaxListedComplaints rows) with display nicknames.
 func (s *TCPServer) complaintsResponse(ctx context.Context) (netproto.Complaints, error) {
 	rows, err := s.deps.Complaints.ListComplaints(ctx)
 	if err != nil {

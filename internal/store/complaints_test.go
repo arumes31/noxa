@@ -12,8 +12,8 @@ import (
 
 // testDedicatedDBStore returns an isolated migrated database only when the
 // operator explicitly supplied a test URL. It never falls back to the shared
-// developer database, so broad operations such as DeleteAllComplaints stay
-// isolated even when the supplied database has existing data.
+// developer database, so tests that count or list every row stay isolated
+// even when the supplied database has existing data.
 func testDedicatedDBStore(t *testing.T) *Store {
 	t.Helper()
 	if os.Getenv("NOXA_TEST_DATABASE_URL") == "" {
@@ -71,8 +71,8 @@ func TestComplaintsDedicatedDB(t *testing.T) {
 			t.Fatalf("complaint %d = %+v, want reporter=%q target=%q reason=%q and created_at", index, got, reporter, want.target, want.reason)
 		}
 	}
-	if err := s.DeleteComplaint(ctx, ours[0].ID); err != nil {
-		t.Fatalf("delete complaint: %v", err)
+	if n, err := s.DeleteComplaintsAgainst(ctx, targets[0], reporter); err != nil || n != 1 {
+		t.Fatalf("delete complaint: %d, %v", n, err)
 	}
 	complaints, err = s.ListComplaints(ctx)
 	if err != nil {
@@ -105,23 +105,21 @@ func TestComplaintsDedicatedDB(t *testing.T) {
 	}
 }
 
-func TestDeleteAllComplaintsDedicatedDB(t *testing.T) {
+// The list is capped to the newest rows and stays oldest first.
+func TestListComplaintsReturnsNewestDedicatedDB(t *testing.T) {
 	s := testDedicatedDBStore(t)
 	ctx := context.Background()
-	for _, reporter := range []string{"delete-all-first", "delete-all-second"} {
-		if err := s.AddComplaint(ctx, reporter, "delete-all-target", "delete all"); err != nil {
-			t.Fatalf("AddComplaint(%q): %v", reporter, err)
+	for i := 0; i <= MaxListedComplaints; i++ {
+		if err := s.AddComplaint(ctx, fmt.Sprintf("list-cap-reporter-%d", i), "list-cap-target", "cap"); err != nil {
+			t.Fatalf("AddComplaint %d: %v", i, err)
 		}
 	}
-	if err := s.DeleteAllComplaints(ctx); err != nil {
-		t.Fatalf("DeleteAllComplaints: %v", err)
-	}
 	complaints, err := s.ListComplaints(ctx)
-	if err != nil {
-		t.Fatalf("ListComplaints after DeleteAllComplaints: %v", err)
+	if err != nil || len(complaints) != MaxListedComplaints {
+		t.Fatalf("listed %d complaints, want %d: %v", len(complaints), MaxListedComplaints, err)
 	}
-	if len(complaints) != 0 {
-		t.Fatalf("complaints after DeleteAllComplaints = %d, want 0", len(complaints))
+	if first, last := complaints[0], complaints[len(complaints)-1]; first.Reporter != "list-cap-reporter-1" || last.Reporter != fmt.Sprintf("list-cap-reporter-%d", MaxListedComplaints) {
+		t.Fatalf("list is not the newest rows, oldest first: %q .. %q", first.Reporter, last.Reporter)
 	}
 }
 

@@ -109,7 +109,7 @@ func TestAuditLogPartitionMigrationKeepsRowsIDsAndGrants(t *testing.T) {
 		t.Fatalf("%s holds %d rows, want 2", oldPart, n)
 	}
 	// The sequence continues after the highest copied id.
-	s.Audit(ctx, "actor-new", "test.after", "", "")
+	s.AuditScoped(ctx, "actor-new", "test.after", "", "", nil)
 	var maxAfter int64
 	if err := s.db.QueryRowContext(context.Background(), `SELECT max(id) FROM public.audit_log`).Scan(&maxAfter); err != nil || maxAfter <= maxBefore {
 		t.Fatalf("new id %d not after %d (%v)", maxAfter, maxBefore, err)

@@ -327,3 +327,20 @@ func TestFailedPublishRestoresThePreviousFile(t *testing.T) {
 		t.Fatalf("current blob = %q, %v", raw, err)
 	}
 }
+
+// An upload that replaces no current file rotates nothing: files that happen
+// to be named like its versions keep their names and the oldest is not dropped.
+func TestUploadWithoutCurrentFileKeepsVersionNamedFiles(t *testing.T) {
+	fs := newFakeFileStore()
+	addr, s := startServer(t, fs)
+	for _, name := range []string{"spec.v1", "spec.v2", "spec.v3"} {
+		uploadOne(t, addr, s, "", name, []byte(name))
+	}
+	uploadOne(t, addr, s, "", "spec", []byte("new"))
+	for _, name := range []string{"spec.v1", "spec.v2", "spec.v3"} {
+		raw, err := os.ReadFile(filepath.Join(s.cfg.RootDir, "7", name))
+		if _, rowErr := fs.GetFile(context.Background(), 7, "", name); rowErr != nil || err != nil || string(raw) != name {
+			t.Fatalf("%s changed: row %v, blob %q %v", name, rowErr, raw, err)
+		}
+	}
+}
