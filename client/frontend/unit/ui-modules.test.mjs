@@ -458,6 +458,10 @@ test("frontend UI module behaviors", { concurrency: false }, async (t) => {
         const addChat = source.slice(source.indexOf("export function addChat("), source.indexOf("function pushMsg("));
         assert.doesNotMatch(addChat, /m\.text \|\| ""\)\.slice/);
         assert.equal(addChat.match(/notificationLine\(m\)/g)?.length, 3);
+        // A channel message is a duplicate only of the same sender's message with that client ID.
+        const pushMsg = source.slice(source.indexOf("function pushMsg("), source.indexOf("if (duplicate)"));
+        assert.match(pushMsg, /\(m\.direct && !m\.protocol\) \|\| existing\.fromUID === m\.fromUID/);
+        assert.doesNotMatch(pushMsg, /!m\.protocol \|\| existing\.fromUID/);
     });
 
     await t.test("chat keyword highlights match only sanitized message text", async (t) => {

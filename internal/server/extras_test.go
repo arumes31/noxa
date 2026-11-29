@@ -943,3 +943,37 @@ func TestComplaintReasonIsBounded(t *testing.T) {
 	send(t, conn, netproto.MsgComplaint, netproto.Complaint{TargetUniqueID: "admin-uid", Reason: strings.Repeat("x", maxComplaintReasonBytes+1)})
 	expectChatError(t, conn, "complaint reason too long")
 }
+
+// The per-reporter limit cannot bound a guest, so guests file no complaints.
+func TestComplaintFromGuestIsRefused(t *testing.T) {
+	env := startTestEnv(t, nil)
+	defer env.stop()
+
+	conn := dialRetry(t, env.addr)
+	defer func() { _ = conn.Close() }()
+	send(t, conn, netproto.MsgAuthenticate, netproto.Authenticate{Anonymous: true, Nickname: "Guest", AuthorizationModels: []string{netproto.AuthorizationModelRolesV1}})
+	readOfType(t, conn, netproto.MsgSnapshot)
+
+	send(t, conn, netproto.MsgComplaint, netproto.Complaint{TargetUniqueID: "admin-uid", Reason: "spam"})
+	expectChatError(t, conn, "guests cannot file complaints")
+	if rows, _ := env.complaints.ListComplaints(t.Context()); len(rows) != 0 {
+		t.Fatalf("guest complaint stored: %+v", rows)
+	}
+}
+
+// The largest complaint list (every text at its limit, each byte encoded as
+// six) stays far below the frame limit.
+func TestComplaintListFitsOneFrame(t *testing.T) {
+	id := strings.Repeat("<", maxUniqueIDBytes)
+	rows := make([]store.Complaint, store.MaxListedComplaints)
+	for i := range rows {
+		rows[i] = store.Complaint{Reporter: id, Target: id, Reason: strings.Repeat("<", maxComplaintReasonBytes)}
+	}
+	resp, err := (&TCPServer{}).complaintRowsResponse(t.Context(), rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := json.Marshal(resp); err != nil || len(raw) > netproto.MaxPayloadSize/2 {
+		t.Fatalf("complaint list is %d bytes: %v", len(raw), err)
+	}
+}

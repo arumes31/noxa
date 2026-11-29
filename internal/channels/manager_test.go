@@ -66,6 +66,20 @@ func timerEnv(t *testing.T) (*ChannelManager, *state.Manager) {
 	return mgr, sm
 }
 
+// startCleanupWatcher reconciles one channel's cleanup timer, as loading and
+// membership changes do.
+func startCleanupWatcher(m *ChannelManager, channelID int64) {
+	unlock := m.lockChannels(channelID)
+	defer unlock()
+	m.reconcileCleanupWatcherLocked(channelID)
+}
+
+func cleanupTimers(m *ChannelManager) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.timers)
+}
+
 func TestClientLeaveAndRemovalSerializeWithMove(t *testing.T) {
 	setup := func(t *testing.T) (*ChannelManager, *state.Manager, int64, int64, string) {
 		t.Helper()
@@ -73,10 +87,10 @@ func TestClientLeaveAndRemovalSerializeWithMove(t *testing.T) {
 		const sourceID, targetID = int64(1), int64(2)
 		sm.AddChannel(&state.Channel{ChannelID: sourceID, ChannelType: int(ChannelTypePermanent)})
 		sm.AddChannel(&state.Channel{ChannelID: targetID, ChannelType: int(ChannelTypeTemporary)})
-		mgr.StartCleanupWatcher(targetID)
+		startCleanupWatcher(mgr, targetID)
 		clientID := "serialized-client"
 		sm.AddClient(&state.Client{ClientID: clientID})
-		if _, err := mgr.MoveClient(clientID, sourceID); err != nil {
+		if _, err := mgr.MoveClientWithinCapacity(clientID, sourceID, nil); err != nil {
 			t.Fatal(err)
 		}
 		return mgr, sm, sourceID, targetID, clientID
@@ -101,7 +115,7 @@ func TestClientLeaveAndRemovalSerializeWithMove(t *testing.T) {
 		<-leaveReady
 		moveResult := make(chan error, 1)
 		go func() {
-			_, err := mgr.MoveClient(clientID, targetID)
+			_, err := mgr.MoveClientWithinCapacity(clientID, targetID, nil)
 			moveResult <- err
 		}()
 		select {
@@ -120,7 +134,7 @@ func TestClientLeaveAndRemovalSerializeWithMove(t *testing.T) {
 		if !ok || channelID != targetID {
 			t.Fatalf("final client state = (%d, %v), want target %d", channelID, ok, targetID)
 		}
-		if got := mgr.CleanupTimersCount(); got != 0 {
+		if got := cleanupTimers(mgr); got != 0 {
 			t.Fatalf("target cleanup timer survived successful move: %d", got)
 		}
 	})
@@ -144,7 +158,7 @@ func TestClientLeaveAndRemovalSerializeWithMove(t *testing.T) {
 		<-removeReady
 		moveResult := make(chan error, 1)
 		go func() {
-			_, err := mgr.MoveClient(clientID, targetID)
+			_, err := mgr.MoveClientWithinCapacity(clientID, targetID, nil)
 			moveResult <- err
 		}()
 		select {
@@ -159,7 +173,7 @@ func TestClientLeaveAndRemovalSerializeWithMove(t *testing.T) {
 		if err := <-moveResult; !errors.Is(err, state.ErrClientNotFound) {
 			t.Fatalf("move after removal error = %v, want client not found", err)
 		}
-		if got := mgr.CleanupTimersCount(); got != 1 {
+		if got := cleanupTimers(mgr); got != 1 {
 			t.Fatalf("empty target cleanup timer count = %d, want 1", got)
 		}
 	})
@@ -174,21 +188,21 @@ func TestMoveClient_CancelsCleanup(t *testing.T) {
 
 	clientID := "test-client-join-cancel"
 	sm.AddClient(&state.Client{ClientID: clientID})
-	if _, err := mgr.MoveClient(clientID, id); err != nil {
+	if _, err := mgr.MoveClientWithinCapacity(clientID, id, nil); err != nil {
 		t.Fatalf("MoveClient: %v", err)
 	}
 	if _, err := mgr.LeaveClient(clientID); err != nil {
 		t.Fatalf("LeaveClient: %v", err)
 	}
-	if mgr.CleanupTimersCount() != 1 {
-		t.Fatalf("expected 1 timer after leave, got %d", mgr.CleanupTimersCount())
+	if cleanupTimers(mgr) != 1 {
+		t.Fatalf("expected 1 timer after leave, got %d", cleanupTimers(mgr))
 	}
 
-	if _, err := mgr.MoveClient(clientID, id); err != nil {
+	if _, err := mgr.MoveClientWithinCapacity(clientID, id, nil); err != nil {
 		t.Fatalf("MoveClient rejoin: %v", err)
 	}
-	if mgr.CleanupTimersCount() != 0 {
-		t.Fatalf("expected 0 timers after rejoin, got %d", mgr.CleanupTimersCount())
+	if cleanupTimers(mgr) != 0 {
+		t.Fatalf("expected 0 timers after rejoin, got %d", cleanupTimers(mgr))
 	}
 }
 
@@ -197,15 +211,15 @@ func TestClose_CancelsAllTimers(t *testing.T) {
 	mgr, sm := timerEnv(t)
 	for id := int64(1); id <= 3; id++ {
 		sm.AddChannel(&state.Channel{ChannelID: id, ChannelType: int(ChannelTypeTemporary)})
-		mgr.StartCleanupWatcher(id)
+		startCleanupWatcher(mgr, id)
 	}
-	if got := mgr.CleanupTimersCount(); got != 3 {
+	if got := cleanupTimers(mgr); got != 3 {
 		t.Fatalf("cleanup timers = %d, want 3", got)
 	}
 
 	mgr.Close()
-	if mgr.CleanupTimersCount() != 0 {
-		t.Fatalf("expected 0 timers after Close, got %d", mgr.CleanupTimersCount())
+	if cleanupTimers(mgr) != 0 {
+		t.Fatalf("expected 0 timers after Close, got %d", cleanupTimers(mgr))
 	}
 }
 
@@ -277,7 +291,7 @@ func TestLoadIntoState(t *testing.T) {
 		t.Fatalf("temp channel %d not in state", tempID)
 	}
 
-	if got := mgr.CleanupTimersCount(); got != 0 {
+	if got := cleanupTimers(mgr); got != 0 {
 		t.Fatalf("cleanup timers before the authority = %d, want 0", got)
 	}
 }

@@ -65,7 +65,7 @@ func TestPublicPoolWorkerRecoversCommittedPolicyAndKeepsOccupiedRooms(t *testing
 	}
 	sm.AddClient(&state.Client{ClientID: "member"})
 	failNext.Store(true)
-	if _, err := m.MoveClient("member", room); err != nil {
+	if _, err := m.MoveClientWithinCapacity("member", room, nil); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -120,7 +120,7 @@ func TestPublicPoolWorkerRecoversCommittedPolicyAndKeepsOccupiedRooms(t *testing
 		if _, err := m.LeaveClient("member"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := m.MoveClient("member", room); err != nil {
+		if _, err := m.MoveClientWithinCapacity("member", room, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

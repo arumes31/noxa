@@ -60,15 +60,25 @@ const closeEndedDeviceDeliveries = `UPDATE olm_deliveries d SET state='received'
 		FROM revoked WHERE d.device_id = revoked.device_id AND d.state='pending'`
 
 // ExpireAbandonedOlmDeliveries closes, in bounded batches, pending copies that
-// can no longer be read: their device is revoked or gone, or their account
-// epoch was replaced by a reset more than OlmAbandonedEpochGrace ago. It
+// can no longer be read: their device is revoked or gone, their account
+// epoch was replaced by a reset more than OlmAbandonedEpochGrace ago, or they
+// are group copies WithOlmDeliveries never hands out again (the account is no
+// accepted member of the conversation, or joined after the copy's epoch). It
 // returns the number of copies closed.
 func (s *Store) ExpireAbandonedOlmDeliveries(ctx context.Context) (int64, error) {
+	// A conversation ID not in the form uuid::text prints is left alone: it
+	// could still match a member row once cast, as delivery does.
 	r, e := s.db.ExecContext(ctx, `WITH abandoned AS (
 		SELECT d.id FROM olm_deliveries d LEFT JOIN user_devices u ON u.device_id=d.device_id
 		WHERE d.state='pending' AND (u.device_id IS NULL OR u.revoked_at IS NOT NULL OR EXISTS (
 			SELECT 1 FROM olm_account_history h WHERE h.device_id=d.device_id AND h.account_epoch=d.account_epoch
-			AND h.retired_at <= now()-make_interval(secs => $1)))
+			AND h.retired_at <= now()-make_interval(secs => $1)) OR EXISTS (
+			SELECT 1 FROM olm_messages m, LATERAL (SELECT convert_from(m.manifest,'UTF8')::jsonb AS j) x
+			WHERE m.id=d.message_id AND x.j->>'scope'='group'
+			AND x.j->>'conversation' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+			AND NOT EXISTS (SELECT 1 FROM private_conversation_members p
+				WHERE p.conversation_id::text=x.j->>'conversation' AND p.unique_id=d.principal
+				AND NOT p.pending AND p.joined_epoch <= (x.j->>'epoch')::bigint)))
 		ORDER BY d.id LIMIT 1000 FOR UPDATE OF d SKIP LOCKED
 	) UPDATE olm_deliveries d SET state='received', received_at=now(), copy=''::bytea FROM abandoned a WHERE d.id=a.id`, OlmAbandonedEpochGrace.Seconds())
 	if e != nil {

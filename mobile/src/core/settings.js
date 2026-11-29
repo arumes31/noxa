@@ -99,12 +99,27 @@ export function set(values) {
     cache = next;
     const changed = Object.keys(values).filter(name => JSON.stringify(current[name]) !== JSON.stringify(next[name]));
     try {
-        const diff = {};
-        for (const name of Object.keys(next)) if (JSON.stringify(next[name]) !== JSON.stringify(DEFAULTS[name])) diff[name] = next[name];
+        // Another tab may have written since this one read: only these values change.
+        let diff = {};
+        try { diff = JSON.parse(globalThis.localStorage?.getItem(KEY) || "{}") || {}; } catch { diff = {}; }
+        for (const name of Object.keys(values)) {
+            if (JSON.stringify(next[name]) !== JSON.stringify(DEFAULTS[name])) diff[name] = next[name];
+            else delete diff[name];
+        }
         globalThis.localStorage?.setItem(KEY, JSON.stringify(diff));
     } catch { /* private window or quota */ }
     if (changed.length) target.dispatchEvent(new CustomEvent("change", { detail: { changed, settings: next } }));
 }
+
+// Another tab stored settings: read them again and tell this tab's screens.
+globalThis.addEventListener?.("storage", event => {
+    if (event.key !== KEY && event.key !== null) return;
+    const before = load();
+    cache = null;
+    const settings = load();
+    const changed = Object.keys(settings).filter(name => JSON.stringify(before[name]) !== JSON.stringify(settings[name]));
+    if (changed.length) target.dispatchEvent(new CustomEvent("change", { detail: { changed, settings } }));
+});
 
 /** Resets settings to their defaults (all of them when names is empty). */
 export function reset(names = []) {

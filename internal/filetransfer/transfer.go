@@ -273,7 +273,13 @@ func (s *Server) finalizeUpload(ctx context.Context, tr *transfer, root *os.Root
 	}
 
 	// Identical re-upload of the current file: keep the blob, refresh the row.
-	if cur, err := s.store.GetFile(ctx, tr.ChannelID, tr.Folder, tr.Name); err == nil && cur.SHA256 == sum {
+	cur, err := s.store.GetFile(ctx, tr.ChannelID, tr.Folder, tr.Name)
+	if err != nil && !errors.Is(err, store.ErrFileNotFound) {
+		_ = root.Remove(tmpPath)
+		return fmt.Errorf("looking up %q: %w", tr.Name, err)
+	}
+	replaces := err == nil
+	if replaces && cur.SHA256 == sum {
 		if info, statErr := root.Lstat(finalPath); statErr == nil && info.Mode().IsRegular() {
 			_ = root.Remove(tmpPath)
 			return s.store.AddFile(ctx, store.FileRecord{
@@ -296,8 +302,9 @@ func (s *Server) finalizeUpload(ctx context.Context, tr *transfer, root *os.Root
 	}
 
 	// Content-derived .vcx names never collide, so rotation can only burn four
-	// store lookups on a guaranteed miss for them (91-135).
-	if !encrypted {
+	// store lookups on a guaranteed miss for them (91-135). Without a current
+	// file nothing is replaced, and files named like its versions stay put.
+	if !encrypted && replaces {
 		// Rotation also replaces/deletes names. A member cannot overwrite
 		// somebody else's file by claiming the corresponding base name.
 		for version := 1; version <= maxFileVersions; version++ {

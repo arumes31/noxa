@@ -256,31 +256,19 @@ func (m *ChannelManager) LoadIntoState(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-// MoveClient atomically moves a client in state and updates cleanup ownership
-// for both the source and target channels. Holding the target lifecycle lock
-// across the state mutation and timer cancellation makes a successful join
-// linearizable with temporary-channel deletion: either cleanup deletes first
-// and the move fails, or the move cancels cleanup before deletion can claim.
-func (m *ChannelManager) MoveClient(clientID string, targetChannelID int64) (int64, error) {
-	return m.MoveClientWithLifecycle(clientID, targetChannelID, nil)
-}
-
-// MoveClientWithLifecycle moves a client and invokes afterMove before
-// releasing the client, channel, and tree lifecycle locks. The callback is
-// for non-reentrant external consequences (voice membership, key delivery,
-// and event publication) that must be ordered before a competing subtree
-// deletion. It must not call back into ChannelManager.
-func (m *ChannelManager) MoveClientWithLifecycle(clientID string, targetChannelID int64, afterMove func(oldChannelID int64)) (int64, error) {
-	return m.moveClientWithLifecycle(clientID, targetChannelID, afterMove, false)
-}
-
-// MoveClientWithinCapacity preserves lifecycle ordering while enforcing the
-// channel's resource limit for every role, including the owner.
-func (m *ChannelManager) MoveClientWithinCapacity(clientID string, targetChannelID int64, afterMove func(int64)) (int64, error) {
-	return m.moveClientWithLifecycle(clientID, targetChannelID, afterMove, true)
-}
-
-func (m *ChannelManager) moveClientWithLifecycle(clientID string, targetChannelID int64, afterMove func(int64), enforceCapacity bool) (int64, error) {
+// MoveClientWithinCapacity atomically moves a client in state and updates
+// cleanup ownership for both the source and target channels, enforcing the
+// channel's resource limit for every role, including the owner. Holding the
+// target lifecycle lock across the state mutation and timer cancellation makes
+// a successful join linearizable with temporary-channel deletion: either
+// cleanup deletes first and the move fails, or the move cancels cleanup before
+// deletion can claim.
+//
+// afterMove runs before the client, channel, and tree lifecycle locks are
+// released. It is for non-reentrant external consequences (voice membership,
+// key delivery, and event publication) that must be ordered before a competing
+// subtree deletion. It must not call back into ChannelManager.
+func (m *ChannelManager) MoveClientWithinCapacity(clientID string, targetChannelID int64, afterMove func(oldChannelID int64)) (int64, error) {
 	defer m.requestPublicPool()
 	m.treeMu.RLock()
 	defer m.treeMu.RUnlock()
@@ -294,11 +282,7 @@ func (m *ChannelManager) moveClientWithLifecycle(clientID string, targetChannelI
 	unlockChannels := m.lockChannels(oldChannelID, targetChannelID)
 	defer unlockChannels()
 
-	move := m.state.MoveClient
-	if enforceCapacity {
-		move = m.state.MoveClientWithinCapacity
-	}
-	if err := move(clientID, targetChannelID); err != nil {
+	if err := m.state.MoveClientWithinCapacity(clientID, targetChannelID); err != nil {
 		return oldChannelID, err
 	}
 	m.cancelCleanupLocked(targetChannelID)
@@ -313,7 +297,7 @@ func (m *ChannelManager) moveClientWithLifecycle(clientID string, targetChannelI
 
 // LeaveClient atomically removes a client from its current channel and
 // reconciles temporary-channel cleanup under the same lifecycle locks used by
-// MoveClient.
+// MoveClientWithinCapacity.
 func (m *ChannelManager) LeaveClient(clientID string) (int64, error) {
 	defer m.requestPublicPool()
 	m.treeMu.RLock()
@@ -399,20 +383,10 @@ func (m *ChannelManager) reconcileCleanupWatcherLocked(channelID int64) {
 	m.cancelCleanupLocked(channelID)
 }
 
-// StartCleanupWatcher schedules a cleanup timer for the given temporary
-// channel. When the timer fires, the manager re-checks (under the lock) that
-// the channel is still temporary and still empty, and only then deletes it.
-// If a timer is already running for the channel it is cancelled and replaced.
-func (m *ChannelManager) StartCleanupWatcher(channelID int64) {
-	m.treeMu.RLock()
-	defer m.treeMu.RUnlock()
-	unlock := m.lockChannels(channelID)
-	defer unlock()
-	m.reconcileCleanupWatcherLocked(channelID)
-}
-
-// startCleanupWatcherLocked replaces the active token for channelID. The
-// caller must hold the channel lifecycle lock.
+// startCleanupWatcherLocked schedules a cleanup timer for channelID, replacing
+// a running one. When the timer fires, the manager re-checks that the channel
+// is still temporary and still empty, and only then deletes it. The caller
+// must hold the channel lifecycle lock.
 func (m *ChannelManager) startCleanupWatcherLocked(channelID int64) {
 	if m.roleAuthority == nil {
 		return // Cleanup needs the authority; it is installed before serving.
@@ -483,14 +457,6 @@ func (m *ChannelManager) cancelAllCleanupLocked() {
 		t.timer.Stop()
 		delete(m.timers, id)
 	}
-}
-
-// CleanupTimersCount returns the number of currently pending cleanup timers,
-// for observability.
-func (m *ChannelManager) CleanupTimersCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.timers)
 }
 
 func (m *ChannelManager) stateChannelSubtreeIDs(channelID int64) []int64 {

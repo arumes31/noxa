@@ -879,6 +879,12 @@ class RatchetStore {
     b.receipt = result;
     b.status = result.state;
     logical.state = result.state;
+    if (result.state === "accepted") {
+      // Delivered: the sealed copies are never sent or compared again. The
+      // manifest, the receipt and the readable archive stay.
+      delete b.attempt.parts;
+      for (const p of b.packets) delete p.envelope;
+    }
     let snap = s;
     const changes = { [key(ref)]: bytes(b), [key(lr)]: bytes(logical) };
     if (result.state === "accepted") {

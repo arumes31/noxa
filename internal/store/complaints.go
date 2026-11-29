@@ -61,10 +61,15 @@ func (s *Store) AddComplaint(ctx context.Context, reporter, target, reason strin
 	return nil
 }
 
-// ListComplaints returns all complaints, oldest first.
+// MaxListedComplaints bounds ListComplaints so the list always fits one frame.
+const MaxListedComplaints = 25
+
+// ListComplaints returns the newest MaxListedComplaints complaints, oldest
+// first.
 func (s *Store) ListComplaints(ctx context.Context) ([]Complaint, error) {
-	const q = `SELECT id, reporter, target, reason, created_at FROM complaints ORDER BY id`
-	rows, err := s.db.QueryContext(ctx, q)
+	const q = `SELECT id, reporter, target, reason, created_at FROM (
+		SELECT id, reporter, target, reason, created_at FROM complaints ORDER BY id DESC LIMIT $1) newest ORDER BY id`
+	rows, err := s.db.QueryContext(ctx, q, MaxListedComplaints)
 	if err != nil {
 		return nil, fmt.Errorf("querying complaints: %w", err)
 	}
@@ -79,15 +84,6 @@ func (s *Store) ListComplaints(ctx context.Context) ([]Complaint, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
-}
-
-// DeleteComplaint removes one complaint by id.
-func (s *Store) DeleteComplaint(ctx context.Context, id int64) error {
-	const q = `DELETE FROM complaints WHERE id = $1`
-	if _, err := s.db.ExecContext(ctx, q, id); err != nil {
-		return fmt.Errorf("deleting complaint: %w", err)
-	}
-	return nil
 }
 
 // DeleteComplaintsAgainst removes the complaints filed against target. An
@@ -107,13 +103,4 @@ func (s *Store) DeleteComplaintsAgainst(ctx context.Context, target, reporter st
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
-}
-
-// DeleteAllComplaints removes all complaints.
-func (s *Store) DeleteAllComplaints(ctx context.Context) error {
-	const q = `DELETE FROM complaints`
-	if _, err := s.db.ExecContext(ctx, q); err != nil {
-		return fmt.Errorf("deleting all complaints: %w", err)
-	}
-	return nil
 }

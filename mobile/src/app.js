@@ -492,6 +492,8 @@ function stopRatchet() {
 }
 
 const DOORBELL_DRAIN_MS = 250;
+// The full protected store is reported once per page load, not on every poll.
+let storeFullNoticed = false;
 
 function pollRatchet(owner, session) {
     const current = () => app.ratchet === owner && app.session === session && !owner.consumer.closed;
@@ -518,9 +520,19 @@ function pollRatchet(owner, session) {
         // Unreadable authenticated-protocol copies stay pending on the server
         // and are shown as locked placeholders, never dropped or ACKed.
         if (!current()) return;
+        if (result?.full && !storeFullNoticed) {
+            storeFullNoticed = true;
+            emit("secure-store-full");
+        }
         owner.dm?.showQuarantined(result?.quarantined || []).catch(() => {});
         owner.groups?.showQuarantined(result?.quarantined || []);
-    }).catch(() => {}).finally(() => {
+    }).catch(error => {
+        // The store can be full before any delivery is read.
+        if (error?.code === "exhausted" && current() && !storeFullNoticed) {
+            storeFullNoticed = true;
+            emit("secure-store-full");
+        }
+    }).finally(() => {
         if (current()) owner.timer = setTimeout(tick, ratchetOptions.pollMS);
         else owner.stopDoorbell?.();
     });
@@ -727,6 +739,10 @@ export async function connect({ guest = null, fence } = {}) {
         app.groups?.refresh().catch(() => {});
         dm.importHistory().catch(() => {});
         flushOutbox(session, dm, app.groups).then(outboxChanged).catch(() => {});
+    });
+    // A channel message queued before its chat key arrived is sent once it does.
+    session.addEventListener("keys", event => {
+        if (app.session === session && session.messages.get(event.detail.scope)?.some(m => m.queued)) flushOutbox(session, dm, app.groups).then(outboxChanged).catch(() => {});
     });
     session.addEventListener("incoming", event => {
         const { scope, message } = event.detail;

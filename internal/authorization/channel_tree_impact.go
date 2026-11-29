@@ -2,15 +2,11 @@ package authorization
 
 import "context"
 
-// PreviewChannelTree checks creation or movement without allocating a stored
-// channel ID. Creation reports channel_id=0 and denied-before for every grant:
-// no channel existed. Settings, passwords and operational limits are not previewed.
-func PreviewChannelTree(ctx context.Context, p RolePolicy, actorID int64, change ChannelTreeChange, userIDs []int64) (ChannelAccessImpact, error) {
-	return PreviewChannelTreeInScope(ctx, p, actorID, change, 0, userIDs)
-}
-
-// PreviewChannelTreeInScope optionally inspects a synced descendant of a moved
-// channel. New channels have no descendants and require previewScopeID zero.
+// PreviewChannelTreeInScope checks creation or movement without allocating a
+// stored channel ID. Creation reports channel_id=0 and denied-before for every
+// grant: no channel existed. Settings, passwords and operational limits are
+// not previewed. It optionally inspects a synced descendant of a moved
+// channel; new channels have no descendants and require previewScopeID zero.
 func PreviewChannelTreeInScope(ctx context.Context, p RolePolicy, actorID int64, change ChannelTreeChange, previewScopeID int64, userIDs []int64) (ChannelAccessImpact, error) {
 	if err := ctx.Err(); err != nil {
 		return ChannelAccessImpact{}, err

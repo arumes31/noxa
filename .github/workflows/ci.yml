@@ -604,10 +604,10 @@ jobs:
           sbom: true
 
   # Branch and tag pushes publish the image; only this job may write packages.
-  # Same gates as release-build, so no image is published for a version that
-  # gets no release.
+  # It waits for the published release, so no image is published for a
+  # version that gets no release.
   docker-publish:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, client-windows, webview2, security-gate, release-lint]
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, client-windows, webview2, security-gate, release-lint, release-publish]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45

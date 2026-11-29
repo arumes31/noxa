@@ -4,7 +4,7 @@
 // this account (dm_devices_v1, internal/netproto/dm_devices.go). Copies for
 // this device arrive live or from the server's per-device spool. History
 // is kept in IndexedDB, encrypted with the database key.
-import { Stores, currentFence, getSealed, keys, putSealedIn } from "./db.js";
+import { Stores, currentFence, getSealed, keys, putSealedIn, updateSealed } from "./db.js";
 import { fromBase64, keyFingerprint, openDM, sealDM, toBase64 } from "./crypto.js";
 import { MAX_LISTED_REVOCATIONS, ed25519FromPEM, keyCertifiesUID, mergeRevocationPins, parseKeyRecord, trustedDevices, verifyRevocations, withoutRevokedApprovers, withoutRevokedPins } from "./dm-trust.js";
 import { Msg } from "./frame.js";
@@ -113,6 +113,30 @@ export function exportConversation(conversation, { selfName = "", peerName = "",
     return lines.join("\n") + (lines.length ? "\n" : "");
 }
 
+// Tabs tell each other which conversation they stored (absent in some environments).
+const tabs = typeof BroadcastChannel === "function" ? new BroadcastChannel("noxa-dm") : null;
+tabs?.unref?.(); // Node (tests): never keeps the process alive
+
+const sameKey = m => JSON.stringify([m.id || "", m.from || "", m.protocol || ""]);
+
+/**
+ * A tab's copy of a conversation as a newer history deletion stored by another
+ * tab leaves it: the deletion stays, and the messages it covers go (the rules
+ * of #project: sent up to then or listed by key, unless kept by key). live:
+ * when this tab received each key as a new delivery; one that arrived after
+ * the deletion is kept like in #project.
+ */
+function afterClear(stored, copy, live = null) {
+    if (!(stored?.clearedAt > (copy.clearedAt || 0))) return copy;
+    const cleared = new Set(stored.clearedKeys || []), kept = new Set(stored.keptKeys || []);
+    for (const m of copy.messages) {
+        const key = disappearKey(m.from, m.id);
+        if (live?.get(key) > stored.clearedAt && (m.sentAt <= stored.clearedAt || cleared.has(key))) kept.add(key);
+    }
+    const covered = m => { const key = disappearKey(m.from, m.id); return !kept.has(key) && (m.sentAt <= stored.clearedAt || cleared.has(key)); };
+    return { ...copy, clearedAt: stored.clearedAt, clearedKeys: stored.clearedKeys, keptKeys: kept.size ? [...kept] : stored.keptKeys, messages: copy.messages.filter(m => !covered(m)) };
+}
+
 function equalBytes(a, b) {
     return a instanceof Uint8Array && b instanceof Uint8Array && a.length === b.length && a.every((v, i) => v === b[i]);
 }
@@ -186,14 +210,19 @@ export class DirectMessages extends EventTarget {
         this.#onHide = () => { if (document.visibilityState === "hidden") this.flush(); };
         globalThis.addEventListener?.("pagehide", this.#onHide);
         globalThis.document?.addEventListener("visibilitychange", this.#onHide);
+        this.#onStored = event => { this.#reload(event.data).catch(() => {}); };
+        tabs?.addEventListener("message", this.#onStored);
     }
 
     #onHide;
+    #onStored;
     #fence;
     #closed = false;
     #disappearTimer = null;
     #redactMisses = new Map();
     #erase = new Set();
+    // When (seconds) this tab received each message as a new delivery (see afterClear).
+    #live = new Map();
     #eraseTimer = 0;
     #writes = new Map();
 
@@ -230,8 +259,38 @@ export class DirectMessages extends EventTarget {
         await this.#enqueue(store, key, async () => {
             const expected = await this.#fence;
             if (!expected) throw new Error("identity storage unavailable");
-            await putSealedIn(expected, store, key, snapshot);
+            if (store !== Stores.dm) return putSealedIn(expected, store, key, snapshot);
+            // A conversation is written over what is stored now, so a history
+            // deletion of another tab is never undone by this tab's older copy.
+            await updateSealed(store, key, stored => afterClear(stored, snapshot, this.#live), expected).catch(error => {
+                if (error?.code !== "unreadable") throw error;
+                return putSealedIn(expected, store, key, snapshot);
+            });
+            tabs?.postMessage(key);
         });
+    }
+
+    // Another tab stored this conversation: show what it stored. Changes this
+    // tab has not stored yet stay, and its next write carries both.
+    async #reload(peer) {
+        await this.ready;
+        if (this.#closed || typeof peer !== "string") return;
+        // An own save waits for this read, so it cannot overwrite what is read.
+        if (this.#saveTimers.has(peer)) this.#saveTimers.set(peer, clearTimeout(this.#saveTimers.get(peer)));
+        let stored;
+        try { stored = await this.#read(Stores.dm, peer); } finally { if (this.#saveTimers.has(peer)) this.#save(peer); }
+        if (this.#closed || !stored?.peer) return;
+        const mine = this.conversations.get(peer);
+        if (mine && (this.#saveTimers.has(peer) || this.#writes.has(JSON.stringify([Stores.dm, peer])))) {
+            const base = afterClear(stored, mine, this.#live), known = new Set(base.messages.map(sameKey));
+            const added = afterClear(base, stored).messages.filter(m => !known.has(sameKey(m)));
+            base.messages = [...base.messages, ...added].sort((a, b) => a.sentAt - b.sentAt).slice(-MAX_MESSAGES);
+            stored = base;
+            this.#save(peer);
+        }
+        this.conversations.set(peer, stored);
+        this.#emit("messages", { peer, message: null, isNew: false });
+        this.#emit("conversations");
     }
 
     async #read(store, key) {
@@ -332,12 +391,16 @@ export class DirectMessages extends EventTarget {
         return !!a.id && a.id === b.id && (a.from || "") === (b.from || "") && (a.protocol || "") === (b.protocol || "");
     }
 
-    #add(peer, nickname, message, { notify = null } = {}) {
+    // replay: the peers an archive replay changed; it announces them once itself.
+    #add(peer, nickname, message, { notify = null, replay = null } = {}) {
         if (this.#closed) return false;
         const conversation = this.conversation(peer, nickname);
         const existing = conversation.messages.findIndex(m => DirectMessages.same(m, message));
         if (existing >= 0) {
-            conversation.messages[existing] = { ...conversation.messages[existing], ...message };
+            const merged = { ...conversation.messages[existing], ...message };
+            // A replayed record the cache already shows changes nothing.
+            if (replay && JSON.stringify(merged) === JSON.stringify(conversation.messages[existing])) return false;
+            conversation.messages[existing] = merged;
         } else {
             conversation.messages.push(message);
             conversation.messages.sort((a, b) => a.sentAt - b.sentAt);
@@ -349,13 +412,14 @@ export class DirectMessages extends EventTarget {
             }
             if (conversation.messages.length > MAX_MESSAGES) conversation.messages.splice(0, conversation.messages.length - MAX_MESSAGES);
         }
-        // Own messages are written at once; incoming bursts are batched.
-        if (message.self) this.#write(peer);
+        // Own messages are written at once; incoming bursts and replays are batched.
+        if (message.self && !replay) this.#write(peer);
         else this.#save(peer);
         // New-protocol unread/notification effects follow the durable receive
         // outcome (notify), never whether a debounced display cache had it.
         const isNew = notify === null ? existing < 0 : existing < 0 && notify;
-        this.#emit("messages", { peer, message, isNew });
+        if (replay) replay.add(peer);
+        else this.#emit("messages", { peer, message, isNew });
         return existing < 0;
     }
 
@@ -691,7 +755,7 @@ export class DirectMessages extends EventTarget {
      * Applies an edit or deletion from the original's sender. A change that
      * arrives before its message (spool order) waits on the conversation.
      */
-    #applyChange(peer, change) {
+    #applyChange(peer, change, replay = null) {
         if (this.#closed) return;
         const conversation = this.conversation(peer);
         // Authenticated changes address the original sender's logical ID within
@@ -704,9 +768,9 @@ export class DirectMessages extends EventTarget {
         }
         if (message.from !== change.from) return;
         // The next sweep redacts the late edit's archive record too.
-        if (lateEditReopensRedaction(message, change)) this.#add(peer, "", { ...message, redacted: false });
-        if (change.action === "delete") this.#add(peer, "", { ...message, body: "", deleted: true, edited: false });
-        else if (change.action === "edit" && !message.deleted) this.#add(peer, "", { ...message, body: change.text, edited: true });
+        if (lateEditReopensRedaction(message, change)) this.#add(peer, "", { ...message, redacted: false }, { replay });
+        if (change.action === "delete") this.#add(peer, "", { ...message, body: "", deleted: true, edited: false }, { replay });
+        else if (change.action === "edit" && !message.deleted) this.#add(peer, "", { ...message, body: change.text, edited: true }, { replay });
     }
 
     async #senderDevice(uid, data, refresh = false) {
@@ -877,19 +941,24 @@ export class DirectMessages extends EventTarget {
         if (!owned()) return;
         // The protected archive is authoritative: restore views it holds.
         const history = await consumer.history();
+        // One identity check and one event per conversation for the whole
+        // replay, not one of each per record.
+        try { await this.#assertActive(); } catch (error) { if (error?.code === "fenced") return; throw error; }
+        const changed = new Set();
         for (const record of history) {
             if (!owned()) return;
-            if (record.scope === "direct") await this.#project(record, false, owned);
+            if (record.scope === "direct") await this.#project(record, false, owned, changed);
         }
+        for (const peer of changed) this.#emit("messages", { peer, message: null, isNew: false });
     }
 
-    async #project(record, isNew, owned = () => true) {
+    async #project(record, isNew, owned = () => true, replay = null) {
         if (record.scope !== "direct" || record.protocol !== RATCHET_PROTOCOL || !record.peer) return;
         // Never project into (and persist over) a conversation before cached
         // history is loaded, nor after this consumer lost ownership.
         await this.ready;
         if (!owned()) return;
-        try { await this.#assertActive(); } catch (error) { if (error?.code === "fenced") return; throw error; }
+        if (!replay) try { await this.#assertActive(); } catch (error) { if (error?.code === "fenced") return; throw error; }
         if (!owned()) return;
         const body = record.body && typeof record.body === "object" ? record.body : {};
         const text = typeof body.text === "string" ? body.text : "";
@@ -898,6 +967,7 @@ export class DirectMessages extends EventTarget {
         // out and loses its text in the archive. A new delivery is kept
         // whatever its send time (it may have waited on the server).
         const cleared = this.conversations.get(record.peer);
+        if (isNew && !change) this.#live.set(disappearKey(record.sender, record.logicalID), Date.now() / 1000);
         if (cleared?.clearedAt > 0) {
             const target = change ? record.reference : record.logicalID, key = disappearKey(record.sender, target);
             const old = record.sentAt <= cleared.clearedAt || !!cleared.clearedKeys?.includes(key);
@@ -927,7 +997,7 @@ export class DirectMessages extends EventTarget {
         if (change) {
             // An own change shows only once accepted (linked copies carry no status).
             if (record.sender === this.ownUID && record.status && record.status !== "accepted") return;
-            this.#applyChange(record.peer, { action: record.purpose, ref: record.reference, from: record.sender, text, protocol: RATCHET_PROTOCOL });
+            this.#applyChange(record.peer, { action: record.purpose, ref: record.reference, from: record.sender, text, protocol: RATCHET_PROTOCOL }, replay);
             return;
         }
         const own = record.sender === this.ownUID;
@@ -935,7 +1005,7 @@ export class DirectMessages extends EventTarget {
         // (28) A redacted (expired) archive record never comes back as text.
         const disappearing = disappearingFromBody(body);
         if (disappearing.expired) {
-            if (prior && !prior.expired) this.#add(record.peer, "", { ...prior, body: "", deleted: true, expired: true, edited: false, redacted: true });
+            if (prior && !prior.expired) this.#add(record.peer, "", { ...prior, body: "", deleted: true, expired: true, edited: false, redacted: true }, { replay });
             return;
         }
         if (disappearing.timer !== null) {
@@ -965,9 +1035,9 @@ export class DirectMessages extends EventTarget {
             ...(prior?.expired ? { body: "", deleted: true, expired: true, redacted: !!prior.redacted } : {}),
         };
         if (!own && this.typing.delete(record.peer)) this.#emit("typing", { peer: record.peer });
-        this.#add(record.peer, "", message, { notify: isNew && !own });
+        this.#add(record.peer, "", message, { notify: isNew && !own, replay });
         this.#unquarantine(record.peer, record.transport?.delivery);
-        if (!prior && owned()) await this.#put(Stores.dm, record.peer, this.conversations.get(record.peer)).catch(() => {});
+        if (!prior && !replay && owned()) await this.#put(Stores.dm, record.peer, this.conversations.get(record.peer)).catch(() => {});
     }
 
     /**
@@ -1167,6 +1237,7 @@ export class DirectMessages extends EventTarget {
         this.session.removeEventListener("typing-direct", this.#onTyping);
         globalThis.removeEventListener?.("pagehide", this.#onHide);
         globalThis.document?.removeEventListener("visibilitychange", this.#onHide);
+        tabs?.removeEventListener("message", this.#onStored);
         clearInterval(this.#disappearTimer);
         this.flush();
         this.#closed = true;

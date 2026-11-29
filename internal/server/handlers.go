@@ -204,7 +204,24 @@ func eventEnvelope(eventType string, payload any) ([]byte, error) {
 // as MsgEvent frames until the broadcaster closes the channel (on Unregister)
 // or a write fails.
 func (s *TCPServer) broadcastWriter(client *Client, out <-chan []byte) {
-	for payload := range out {
+	var next []byte // taken from out while skipping structural events
+	taken := false
+	for {
+		payload, ok := next, taken
+		next, taken = nil, false
+		if !ok {
+			if payload, ok = <-out; !ok {
+				return
+			}
+		}
+		// The snapshot written for a structural event shows the state after
+		// every structural event queued directly behind it: those are skipped.
+		if len(out) > 0 && structuralPayload(client.ID, payload) {
+			for !taken && len(out) > 0 { // this goroutine is the only receiver
+				next = <-out
+				taken = !structuralPayload(client.ID, next)
+			}
+		}
 		if string(payload) == mediaLimitsNotification {
 			if err := s.writeCurrentMediaLimits(context.Background(), client); err != nil {
 				_ = client.Conn.Close()

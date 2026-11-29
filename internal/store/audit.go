@@ -29,15 +29,6 @@ func (s *Store) AuditScoped(ctx context.Context, actor, action, target, detail s
 	}
 }
 
-// Audit writes an audit log entry.
-func (s *Store) Audit(ctx context.Context, actor, action, target, detail string) {
-	const q = `INSERT INTO audit_log (actor_unique_id, action, target, detail) VALUES ($1, $2, $3, $4)`
-	if _, err := s.db.ExecContext(ctx, q, actor, action, target, detail); err != nil {
-		// Audit is best-effort; it must never break the action itself.
-		_ = err
-	}
-}
-
 // AuditList returns up to limit audit entries, newest first, with id <
 // beforeID (0 = latest page).
 func (s *Store) AuditList(ctx context.Context, beforeID int64, limit int) ([]AuditEntry, error) {
