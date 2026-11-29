@@ -88,6 +88,8 @@ export async function requestBackgroundSync() {
  * connection never swallows a new session's flush.
  */
 const flushing = new WeakMap();
+/** Sessions whose flush was asked for again while it ran. */
+const rerun = new WeakSet();
 /** The Undo-hold re-flush timer per session (an old flush never clears a new session's). */
 const heldTimers = new WeakMap();
 
@@ -111,7 +113,10 @@ const sameFence = (a, b) => a.generation === b.generation && a.active && b.activ
 export function flush(session, dm, groups = null) {
     const key = session && typeof session === "object" ? session : flushing;
     const running = flushing.get(key);
-    if (running) return running;
+    if (running) {
+        rerun.add(key);
+        return running;
+    }
     // Until the server rules are accepted every send is refused; the
     // "rules" listener (app.js) flushes again after acceptance.
     if (session?.pendingRules) return Promise.resolve(0);
@@ -222,6 +227,8 @@ export function flush(session, dm, groups = null) {
         clearTimeout(heldTimers.get(key));
         heldTimers.delete(key);
         if (nextHeld < Infinity && session.conn?.open) heldTimers.set(key, setTimeout(() => flush(session, dm, groups).catch(() => {}), Math.max(50, nextHeld - Date.now() + 50)));
+        // An entry queued after this run listed its entries is sent by one more run.
+        if (rerun.delete(key) && session?.conn?.open) sent += await flush(session, dm, groups);
         return sent;
     })();
     flushing.set(key, run);

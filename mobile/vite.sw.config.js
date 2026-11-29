@@ -1,7 +1,7 @@
 // Builds the service worker as one classic script at /app/sw.js. It bundles
 // the core modules it needs to flush the outbox while the app is closed.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 // The app build (run first, into the same outDir — the Dockerfile overrides it
@@ -14,7 +14,9 @@ function shellBuild() {
         configResolved(config) { outDir = config.build.outDir; },
         renderChunk(code) {
             const build = createHash("sha256").update(readFileSync(join(outDir, "index.html"))).digest("hex").slice(0, 12);
-            return { code: code.replaceAll("__SHELL_BUILD__", JSON.stringify(build)), map: null };
+            // Only files the app build wrote: one missing URL fails the whole install.
+            const assets = readdirSync(join(outDir, "assets")).filter(name => /\.(js|css)$/.test(name)).sort().map(name => `/app/assets/${name}`);
+            return { code: code.replaceAll("__SHELL_BUILD__", JSON.stringify(build)).replaceAll("__SHELL_ASSETS__", JSON.stringify(assets)), map: null };
         },
     };
 }

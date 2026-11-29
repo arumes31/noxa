@@ -218,6 +218,8 @@ app.addEventListener("secure-messaging", () => {
     try { setSettings({ secureMessagingNoticeSeen: true }); } catch { /* best effort */ }
     Promise.resolve(sheet(t("secure.noticeTitle"), t("secure.noticeBody"), [{ label: t("common.close"), value: null, primary: true }])).catch(() => {});
 });
+// Without this, incoming secure messages would wait on the server unnoticed.
+app.addEventListener("secure-store-full", () => toast(t("secure.storeFull"), "warn"));
 function showSignInFailure(error) {
     import("./ui/account.js").then(account => toast(account.signInMessage(error), "warn"));
 }

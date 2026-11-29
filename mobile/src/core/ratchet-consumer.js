@@ -111,11 +111,13 @@ export async function deterministic(code, work) {
 /** Deterministic failures that a concurrent commit of the SAME delivery by another tab can cause. */
 const RACE_RECEIVE = new Set(["lost_key", "unauthenticated"]);
 /**
- * What #drain does with a receive failure: "retry" next poll, "skip" (another
- * tab committed this delivery; its stored outcome is used next poll, no
- * placeholder) or "quarantine" (locked placeholder, never ACKed).
+ * What #drain does with a receive failure: "retry" next poll, "full" (the
+ * same, and the drain reports that the protected store has no room), "skip"
+ * (another tab committed this delivery; its stored outcome is used next poll,
+ * no placeholder) or "quarantine" (locked placeholder, never ACKed).
  */
 export function receiveDisposition(code, committedElsewhere) {
+    if (code === "exhausted") return "full";
     if (!DETERMINISTIC_RECEIVE.has(code)) return "retry";
     if (committedElsewhere && RACE_RECEIVE.has(code)) return "skip";
     return "quarantine";
@@ -1051,7 +1053,7 @@ export class RatchetConsumer {
                 if (!e.committed) console.warn(`ratchet: attempt ${id} not resolved: ${e.code || e.message}`);
             }
         }
-        let after = "";
+        let after = "", full = false;
         for (let pages = 0; pages < 4096; pages++) {
             const page = await this.#handoff(a, { action: "deliveries", after });
             // A successful page always carries a deliveries array (possibly
@@ -1081,7 +1083,9 @@ export class RatchetConsumer {
                     if (qid === d?.id && RACE_RECEIVE.has(e.code)) {
                         try { committedElsewhere = !!rec(await this.store.read([["inbox", qid]]), "inbox", qid).revision; } catch { /* treat as not committed */ }
                     }
-                    if (receiveDisposition(e.code, committedElsewhere) !== "quarantine") continue;
+                    const disposition = receiveDisposition(e.code, committedElsewhere);
+                    if (disposition === "full") full = true;
+                    if (disposition !== "quarantine") continue;
                     // Unreadable ciphertext stays pending on the server and is
                     // NEVER passed to legacy decoders or acknowledged.
                     const m = d?.manifest && typeof d.manifest === "object" ? d.manifest : {}, own = m.sender === this.namespace.principal;
@@ -1092,7 +1096,7 @@ export class RatchetConsumer {
             }
             // Continue across filtered empty pages; a fresh drain restarts at "".
             // An unreadable control is never shown as a chat placeholder.
-            if (!page.has_more) return { quarantined: [...this.quarantined.values()].filter(q => !q.control) };
+            if (!page.has_more) return { quarantined: [...this.quarantined.values()].filter(q => !q.control), full };
             if (!page.after || page.after === after) throw fail("invalid");
             after = page.after;
         }

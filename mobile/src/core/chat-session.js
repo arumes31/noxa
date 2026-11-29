@@ -204,8 +204,10 @@ export class ChatSession extends EventTarget {
     #store(scope, message) {
         const list = this.messages.get(scope) || [];
         // The server's echo of an own message can arrive before or after its
-        // acknowledgement; both carry the client message ID.
-        const existing = list.findIndex(m => (message.id && m.id === message.id) || (message.clientMsgID && m.clientMsgID === message.clientMsgID));
+        // acknowledgement; both carry the client message ID, which is unique
+        // per sender only. An update without a sender is of an own message.
+        const from = message.fromUniqueID ?? this.uniqueID;
+        const existing = list.findIndex(m => (message.id && m.id === message.id) || (message.clientMsgID && m.clientMsgID === message.clientMsgID && m.fromUniqueID === from));
         if (existing >= 0) list[existing] = { ...list[existing], ...message, pending: false };
         else list.push(message);
         list.sort((a, b) => (a.sentAt - b.sentAt) || ((a.id || Infinity) - (b.id || Infinity)));
