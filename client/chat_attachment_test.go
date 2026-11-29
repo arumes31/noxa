@@ -434,7 +434,8 @@ func TestChatAttachmentRejectsTruncatedContentAddressedCiphertext(t *testing.T) 
 
 // Inline images download together; the server allows each user 8 transfers.
 func TestChatAttachmentDownloadsRunFourAtATime(t *testing.T) {
-	a := appWithCM(newConnManager(context.Background()))
+	cm := newConnManager(context.Background())
+	a := appWithCM(cm)
 	entered, release := make(chan struct{}, 8), make(chan struct{})
 	a.chatAttachmentFetch = func(*connManager, int64, string, string) ([]byte, error) {
 		entered <- struct{}{}
@@ -444,7 +445,7 @@ func TestChatAttachmentDownloadsRunFourAtATime(t *testing.T) {
 	done := make(chan error, 7)
 	for range 6 {
 		go func() {
-			_, err := a.chatAttachmentBytesAt(nil, attachmentLocation{channelID: 1}, "photo.png", "")
+			_, err := a.chatAttachmentBytesAt(cm, attachmentLocation{channelID: 1}, "photo.png", "")
 			done <- err
 		}()
 	}

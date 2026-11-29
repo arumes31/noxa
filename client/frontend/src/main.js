@@ -1765,6 +1765,9 @@ window.runtime.EventsOn("event", (json) => {
         case "ratchet_trust":
             chatUI.onRatchetTrust(d);
             return;
+        case "ratchet_store_full":
+            chatUI.onRatchetStoreFull();
+            return;
         case "chat_pinned":
             chatUI.onChatPinned(d, true);
             return;

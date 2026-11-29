@@ -108,6 +108,7 @@ type productEvents struct {
 	quar    []RatchetQuarantine
 	trusts  [][2]string
 	history []historyCopyProgress
+	full    int // ratchet_store_full events
 }
 
 func (r *productEvents) Emit(name string, payload any) {
@@ -144,6 +145,8 @@ func (r *productEvents) Emit(name string, payload any) {
 		if json.Unmarshal(env.Data, &t) == nil {
 			r.trusts = append(r.trusts, [2]string{t.Contact, t.State})
 		}
+	case "ratchet_store_full":
+		r.full++
 	case "ratchet_quarantine":
 		var q struct {
 			Placeholders []RatchetQuarantine `json:"placeholders"`
@@ -647,6 +650,12 @@ func TestRatchetProductBridge(t *testing.T) {
 	}
 	if e := A.app.SendChatForTab(A.tab, "direct", "nbob", "never sent"); !strings.Contains(e, "exhausted") {
 		t.Fatalf("commit failure: %q", e)
+	}
+	A.events.mu.Lock()
+	full := A.events.full
+	A.events.mu.Unlock()
+	if full != 1 {
+		t.Fatalf("full store reported %d times", full)
 	}
 	if d := productTransport(b.counts(), "nalice-desk") - productTransport(before, "nalice-desk"); d != 0 {
 		t.Fatalf("transport before durable commit: %d", d)

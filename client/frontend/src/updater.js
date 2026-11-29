@@ -372,10 +372,19 @@ async function restartIntoUpdate(app) {
     restartCompleted = true;
 }
 
+// The previous version was relaunched after a failed update: this run still
+// offers updates but installs none automatically, or it would fail the same way.
+let restoredRun = null;
+let autoInstallHeld = false;
+const readRestoredRun = () => restoredRun ||= Promise.resolve()
+    .then(() => window.go.main.App.UpdateRestored?.())
+    .then(restored => { autoInstallHeld = restored === true; }, () => {});
+const autoInstall = () => !autoInstallHeld && !!V().state.settings && V().state.settings.updates_auto_install !== false;
+
 // Server-recommended (soft) update: no dialog, no countdown, no idle wait.
 export const recommendedUpdateCheck = createRecommendedUpdate({
     app: () => window.go.main.App,
-    settings: () => V()?.state?.settings,
+    settings: () => autoInstallHeld ? null : V()?.state?.settings,
     busy: () => !!modal || downloading || restarting || applied,
     notify: (key, values) => V().sysMsg(t(key, values)),
     download: async info => {
@@ -484,8 +493,8 @@ export function startupAutoCheck() {
     if (startupChecked) return startupCheck;
     startupChecked = true;
     // A failed settings load cannot silently grant installation permission.
-    const install = () => !!V().state.settings && V().state.settings.updates_auto_install !== false;
-    startupCheck = quietUpdateCheck(() => install() || V().state.settings?.updates_auto_check !== false, undefined, install);
+    startupCheck = readRestoredRun().then(() =>
+        quietUpdateCheck(() => autoInstall() || V().state.settings?.updates_auto_check !== false, undefined, autoInstall));
     return startupCheck;
 }
 
@@ -499,7 +508,7 @@ export async function reconnectAutoCheck(tabID) {
         await quietUpdateCheck(enabled, async () => {
             const latest = await window.go.main.App.SessionInfoForTab(tabID);
             return latest?.connected && latest.client_id === session.client_id;
-        }, () => !!V().state.settings && V().state.settings.updates_auto_install !== false);
+        }, autoInstall);
     } catch { /* A closing or disconnected tab cannot offer an update. */ }
 }
 
@@ -507,8 +516,8 @@ let periodicTimer;
 export function initUpdater() {
     clearInterval(periodicTimer);
     const periodic = createPeriodicUpdateCheck({ settings: () => V().state.settings,
-        check: enabled => quietUpdateCheck(enabled, undefined,
-            () => !!V().state.settings && V().state.settings.updates_auto_install !== false) });
+        check: enabled => quietUpdateCheck(enabled, undefined, autoInstall) });
+    void readRestoredRun();
     void periodic();
     periodicTimer = setInterval(periodic, 30000);
     window.__noxa.checkForUpdatesInteractive = checkForUpdatesInteractive;

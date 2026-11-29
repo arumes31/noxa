@@ -737,6 +737,48 @@ func TestHotkeyProfiles(t *testing.T) {
 	}
 }
 
+// TestHotkeyProfileFollowsActiveTab: the active tab's bookmark profile stays
+// applied across settings changes and follows tab switches and closes (300).
+func TestHotkeyProfileFollowsActiveTab(t *testing.T) {
+	a := newTabApp(t)
+	a.settings.HotkeyPTT = "F9"
+	a.settings.HotkeyProfiles = map[string]HotkeyProfile{"work": {PTT: "F7"}}
+	a.settings.Bookmarks = []Bookmark{{Name: "work", Addr: "srv:12333", Nickname: "alice", Profile: "work"}}
+	ptt := ""
+	original := hotkeyEventEmitter
+	hotkeyEventEmitter = func(_ *App, event string, data any) {
+		if binding, ok := data.(map[string]string); ok && event == "hotkey_binding" && binding["action"] == "ptt" {
+			ptt = binding["spec"]
+		}
+	}
+	t.Cleanup(func() { hotkeyEventEmitter = original })
+
+	profiled, ts := a.newTab()
+	ts.bookmark, ts.info.Addr, ts.info.Nickname = "work", "srv:12333", "alice"
+	plain, _ := a.newTab()
+	a.activate(profiled)
+	if ptt != "F7" {
+		t.Fatalf("active profiled tab: ptt = %q, want F7", ptt)
+	}
+	for name, reapply := range map[string]func(){
+		"settings change": func() { a.applySettingsHotkeys(a.settings) },
+		"registration":    a.registerHotkeys,
+	} {
+		ptt = ""
+		if reapply(); ptt != "F7" {
+			t.Fatalf("%s dropped the profile: ptt = %q", name, ptt)
+		}
+	}
+	a.activate(plain)
+	if ptt != "F9" {
+		t.Fatalf("tab without profile: ptt = %q, want F9", ptt)
+	}
+	a.CloseTab(plain)
+	if ptt != "F7" {
+		t.Fatalf("after closing the active tab: ptt = %q, want F7", ptt)
+	}
+}
+
 // TestSetHotkeyValidation verifies the per-action rebind API (299).
 func TestSetHotkeyValidation(t *testing.T) {
 	a := newTabApp(t)

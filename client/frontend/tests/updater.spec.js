@@ -23,6 +23,7 @@ async function boot(page, scenario = {}) {
                 return s.transitionPending === true;
             }
             if (method === "StartedAfterUpdate") return s.afterUpdate === true;
+            if (method === "UpdateRestored") return s.restoredRun === true;
             if (method === "GetSettings") {
                 if (s.settingsThrows) throw new Error("settings bridge unavailable");
                 if (s.settingsPending) await new Promise(resolve => { window.__finishSettings = resolve; });
@@ -557,6 +558,17 @@ test("disabling installation during startup check prevents download", async ({ p
     });
     expect(await page.evaluate(() => window.__calls.DownloadAndApply || 0)).toBe(0);
     await expect(page.locator(".update-dlg")).toHaveCount(0);
+});
+
+test("the version restored after a failed update offers it again without installing automatically", async ({ page }) => {
+    await boot(page, { autoInstall: true, restoredRun: true });
+    await expect(page.getByRole("button", { name: "Update now", exact: true })).toBeVisible();
+    await page.evaluate(() => window.__noxa.startupUpdateFinished());
+    await expect(page.locator(".upd-countdown")).toBeHidden();
+    await page.evaluate(() => window.__noxa.reconnectAutoCheck("server-a"));
+    expect(await page.evaluate(() => window.__calls.DownloadAndApply || 0)).toBe(0);
+    await page.getByRole("button", { name: "Update now", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.__calls.DownloadAndApply)).toBe(1);
 });
 
 test("concurrent startup and reconnect cannot duplicate automatic installation", async ({ page }) => {

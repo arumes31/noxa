@@ -380,6 +380,8 @@ type ratchetDeps struct {
 	// only after the NEW key was fetched fresh and pinned.
 	TrustReset     func(principal string) (string, error)
 	TrustResetDone func(principal, token string) error
+	// StoreFull (optional) reports that a send or receive hit the store quota.
+	StoreFull      func()
 	AttemptTTL     int64
 	RefreshEvery   time.Duration
 	Now            func() time.Time
@@ -464,6 +466,19 @@ type ratchetConsumer struct {
 
 	// receiveLogged: receive failures already written to the client log.
 	receiveLogged map[string]bool
+
+	// storeFullNoted: the full store was already reported this session.
+	storeFullNoted bool
+}
+
+// noteStoreFull reports a store at its quota once per session. A full store
+// is retried on every drain; nothing is deleted to make room.
+func (c *ratchetConsumer) noteStoreFull(err error) {
+	if c.d.StoreFull == nil || c.storeFullNoted || !errors.Is(err, durable.ErrExhausted) {
+		return
+	}
+	c.storeFullNoted = true
+	c.d.StoreFull()
 }
 
 func newRatchetConsumer(d ratchetDeps) (*ratchetConsumer, error) {
@@ -1294,6 +1309,7 @@ func (c *ratchetConsumer) send(intent ratchetIntent) (RatchetOutcome, error) {
 			return RatchetOutcome{}, err
 		}
 		out, err := c.sendOnce(intent)
+		c.noteStoreFull(err)
 		// A concurrent consumer of this namespace won the snapshot. Nothing
 		// was committed or transported for this intent; start over.
 		if ratchetCode(err) != "local_conflict" || tries >= ratchetLocalRetry {
@@ -2145,6 +2161,7 @@ func (c *ratchetConsumer) drain() ([]RatchetQuarantine, error) {
 				c.unquarantine(qid)
 				continue
 			}
+			c.noteStoreFull(err)
 			var r *ratchetError
 			// A transport loss after durable commit stops this drain; the next
 			// drain replays the stored outcome and exact ACK.

@@ -412,6 +412,17 @@ test("frontend UI module behaviors", { concurrency: false }, async (t) => {
         assert.equal(chat.directStoreForTest("bob").msgs.some(m => m.quarantined), false);
     });
 
+    await t.test("a full secure message store is reported once per tab", async (t) => {
+        const shown = [];
+        replaceGlobal(t, "window", { __noxa: { state: { activeTabID: "a" }, toast: (_text, kind) => shown.push(kind), sysMsg() {} } });
+        const chat = await import("../src/chat-ui.js");
+        chat.onRatchetStoreFull();
+        chat.onRatchetStoreFull(); // journal replay on a tab switch
+        window.__noxa.state.activeTabID = "b";
+        chat.onRatchetStoreFull();
+        assert.deepEqual(shown, ["warn", "warn"]);
+    });
+
     await t.test("chat link cards cache only successful preview fetches", async (t) => {
         let calls = 0, busy = true;
         const LinkPreviewForTab = async () => {

@@ -19,6 +19,8 @@ import (
 const (
 	updateReadyAddressEnv = "NOXA_UPDATE_READY_ADDRESS"
 	updateReadyNonceEnv   = "NOXA_UPDATE_READY_NONCE"
+	// updateRestoredEnv marks the previous version relaunched after a failed update.
+	updateRestoredEnv     = "NOXA_UPDATE_RESTORED"
 	updateReadyIOTimeout  = 2 * time.Second
 )
 
@@ -92,12 +94,26 @@ func updateChildEnvironment(env []string, address, nonce string) []string {
 	clean := make([]string, 0, len(env)+2)
 	for _, item := range env {
 		key, _, _ := strings.Cut(item, "=")
-		if !strings.EqualFold(key, updateReadyAddressEnv) && !strings.EqualFold(key, updateReadyNonceEnv) {
+		// The restored marker describes one run only: no later child inherits it.
+		if !strings.EqualFold(key, updateReadyAddressEnv) && !strings.EqualFold(key, updateReadyNonceEnv) && !strings.EqualFold(key, updateRestoredEnv) {
 			clean = append(clean, item)
 		}
 	}
 	return append(clean, updateReadyAddressEnv+"="+address, updateReadyNonceEnv+"="+nonce)
 }
+
+// restoredChildEnvironment is the environment of the previous version when it
+// is relaunched after a failed update.
+func restoredChildEnvironment(env []string, address, nonce string) []string {
+	return append(updateChildEnvironment(env, address, nonce), updateRestoredEnv+"=1")
+}
+
+var startedAfterRestore = os.Getenv(updateRestoredEnv) == "1"
+
+// UpdateRestored reports whether this run is the previous version relaunched
+// after a failed update, so the frontend does not install that update again
+// automatically. It carries no address, nonce or path.
+func (a *App) UpdateRestored() bool { return startedAfterRestore }
 
 // startedAfterUpdate records at process start, before ConfirmUpdateStartup
 // clears the readiness variables, whether the updater launched this process.

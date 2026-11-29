@@ -618,6 +618,8 @@ export function UpdateGamingOverlay(arg1:main.GamingOverlaySnapshot):Promise<str
 export function UpdateNativeCallShareTargetsForTab(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;
 export function UpdateNativeScreenShareForTab(arg1:string,arg2:any):Promise<void>;
 
+export function UpdateRestored():Promise<boolean>;
+
 export function UploadChatAttachment(arg1:number,arg2:string,arg3:string):Promise<string>;
 
 export function UploadChatAttachmentForTab(arg1:string,arg2:number,arg3:string,arg4:string):Promise<string>;

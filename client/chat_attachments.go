@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -169,11 +168,9 @@ var errChatAttachmentPreviewTooLarge = errors.New("attachment is too large to pr
 // Each attachment download holds one of its server's 8 per-user transfer
 // slots (shared with uploads), and a chat fetches every inline image at once.
 // The limit is per server connection: one slow server must not stall others.
-var chatAttachmentSlots sync.Map // *connManager -> chan struct{}
-
 func attachmentSlots(cm *connManager) chan struct{} {
-	slots, _ := chatAttachmentSlots.LoadOrStore(cm, make(chan struct{}, 4))
-	return slots.(chan struct{})
+	cm.attachmentSlotsOnce.Do(func() { cm.attachmentSlotCh = make(chan struct{}, 4) })
+	return cm.attachmentSlotCh
 }
 
 // chatAttachmentBytesForCM fetches and opens one attachment with the captured
