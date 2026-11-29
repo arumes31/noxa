@@ -241,6 +241,9 @@ otherwise it downloads the full executable, so every version can still update.
    interfaces. Restrict it with host bindings/firewall rules during setup. Before exposing a
    deployment, set `NOXA_DEV_MODE=false`, replace the sample PostgreSQL
    credential, and set `POSTGRES_SSLMODE` to `verify-full` (or supply `NOXA_COMPOSE_DATABASE_URL` with that sslmode).
+   The bundled `postgres` service has no TLS certificate, so this also needs
+   a certificate configured on it or a TLS-enabled database; see
+   [Prepare the server for other users](#5-prepare-the-server-for-other-users).
    Each Compose secret also supports an `_FILE` counterpart; configure exactly
    one non-empty source. Set an `_FILE` value to a readable host path; Compose
    mounts it read-only at `/run/secrets/...`. Prefer a path outside the
