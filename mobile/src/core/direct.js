@@ -123,14 +123,15 @@ const sameKey = m => JSON.stringify([m.id || "", m.from || "", m.protocol || ""]
  * A tab's copy of a conversation as a newer history deletion stored by another
  * tab leaves it: the deletion stays, and the messages it covers go (the rules
  * of #project: sent up to then or listed by key, unless kept by key). live:
- * keys this tab received as new deliveries; they are kept like in #project.
+ * when this tab received each key as a new delivery; one that arrived after
+ * the deletion is kept like in #project.
  */
 function afterClear(stored, copy, live = null) {
     if (!(stored?.clearedAt > (copy.clearedAt || 0))) return copy;
     const cleared = new Set(stored.clearedKeys || []), kept = new Set(stored.keptKeys || []);
     for (const m of copy.messages) {
         const key = disappearKey(m.from, m.id);
-        if (live?.has(key) && (m.sentAt <= stored.clearedAt || cleared.has(key))) kept.add(key);
+        if (live?.get(key) > stored.clearedAt && (m.sentAt <= stored.clearedAt || cleared.has(key))) kept.add(key);
     }
     const covered = m => { const key = disappearKey(m.from, m.id); return !kept.has(key) && (m.sentAt <= stored.clearedAt || cleared.has(key)); };
     return { ...copy, clearedAt: stored.clearedAt, clearedKeys: stored.clearedKeys, keptKeys: kept.size ? [...kept] : stored.keptKeys, messages: copy.messages.filter(m => !covered(m)) };
@@ -220,8 +221,8 @@ export class DirectMessages extends EventTarget {
     #disappearTimer = null;
     #redactMisses = new Map();
     #erase = new Set();
-    // Keys of messages this tab received as new deliveries (see afterClear).
-    #live = new Set();
+    // When (seconds) this tab received each message as a new delivery (see afterClear).
+    #live = new Map();
     #eraseTimer = 0;
     #writes = new Map();
 
@@ -966,7 +967,7 @@ export class DirectMessages extends EventTarget {
         // out and loses its text in the archive. A new delivery is kept
         // whatever its send time (it may have waited on the server).
         const cleared = this.conversations.get(record.peer);
-        if (isNew && !change) this.#live.add(disappearKey(record.sender, record.logicalID));
+        if (isNew && !change) this.#live.set(disappearKey(record.sender, record.logicalID), Date.now() / 1000);
         if (cleared?.clearedAt > 0) {
             const target = change ? record.reference : record.logicalID, key = disappearKey(record.sender, target);
             const old = record.sentAt <= cleared.clearedAt || !!cleared.clearedKeys?.includes(key);

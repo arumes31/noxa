@@ -526,7 +526,13 @@ function pollRatchet(owner, session) {
         }
         owner.dm?.showQuarantined(result?.quarantined || []).catch(() => {});
         owner.groups?.showQuarantined(result?.quarantined || []);
-    }).catch(() => {}).finally(() => {
+    }).catch(error => {
+        // The store can be full before any delivery is read.
+        if (error?.code === "exhausted" && current() && !storeFullNoticed) {
+            storeFullNoticed = true;
+            emit("secure-store-full");
+        }
+    }).finally(() => {
         if (current()) owner.timer = setTimeout(tick, ratchetOptions.pollMS);
         else owner.stopDoorbell?.();
     });
