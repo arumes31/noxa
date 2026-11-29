@@ -228,3 +228,36 @@ func TestRatchetReplayLoadsEachLogOnce(t *testing.T) {
 	}
 	_ = app
 }
+
+// An archive longer than the log cap is replayed on every session start: the
+// records older than a full log stay out instead of pushing out newer ones.
+func TestRatchetReplayKeepsFullDMLog(t *testing.T) {
+	_, cm, store := projectionTestApp(t)
+	var archive []RatchetRecord
+	// Two records per second: the cut falls inside one second.
+	for i := range dmHistoryMax + 3 {
+		archive = append(archive, directRecord("bob", "bob", fmt.Sprintf("m%05d", i), 100+float64(i)/2))
+	}
+	cm.ratchetProject(cm, archive, true)
+	want, err := store.messages("bob")
+	if err != nil || len(want) != dmHistoryMax || want[0].ClientMsgID != "m00003" {
+		t.Fatalf("full log: %d entries, %v", len(want), err)
+	}
+	saves := 0
+	dmStoreIO = func(write bool) {
+		if write {
+			saves++
+		}
+	}
+	t.Cleanup(func() { dmStoreIO = nil })
+	cm.ratchetProject(cm, archive, false)
+	dmStoreIO = nil
+	if got, _ := store.messages("bob"); saves != 0 || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("replay rewrote a full log: %d saves", saves)
+	}
+	// A newer record missing from the log is still restored by a replay.
+	cm.ratchetProject(cm, []RatchetRecord{directRecord("bob", "bob", "late", 1e6)}, false)
+	if got, _ := store.messages("bob"); len(got) != dmHistoryMax || got[len(got)-1].ClientMsgID != "late" {
+		t.Fatalf("newer replayed record missing: %d entries", len(got))
+	}
+}

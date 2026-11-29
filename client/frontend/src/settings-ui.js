@@ -1069,12 +1069,12 @@ function pageHotkeys() {
     // action with rebind/unbind. Overrides land in the selected profile;
     // "default" edits the base bindings.
     const ACTIONS = [
-        ["ptt", t("settings.push.to.talk.alternate"), "hotkey_ptt", "ptt"],
-        ["mute_toggle", t("settings.mute.toggle"), "hotkey_mute", "mute"],
-        ["deafen_toggle", t("settings.deafen.toggle"), "hotkey_deafen", "deafen"],
-        ["whisper_reply", t("settings.whisper.reply"), "whisper_reply_hotkey", "whisper_reply"],
-        ["compact_toggle", t("settings.compact.mode.toggle"), "hotkey_compact", "compact"],
-        ["zen_toggle", t("settings.zen.mode.toggle"), "hotkey_zen", "zen"],
+        ["ptt", t("settings.push.to.talk.alternate"), "hotkey_ptt"],
+        ["mute_toggle", t("settings.mute.toggle"), "hotkey_mute"],
+        ["deafen_toggle", t("settings.deafen.toggle"), "hotkey_deafen"],
+        ["whisper_reply", t("settings.whisper.reply"), "whisper_reply_hotkey"],
+        ["compact_toggle", t("settings.compact.mode.toggle"), "hotkey_compact"],
+        ["zen_toggle", t("settings.zen.mode.toggle"), "hotkey_zen"],
     ];
     const profiles = Object.keys(s.hotkey_profiles || {}).sort();
     let curProfile = "default";
@@ -1095,11 +1095,8 @@ function pageHotkeys() {
         const name = prompt(t("settings.profile.name.assign.it.to.a.bookmark.in.the.bookmark.manager"));
         if (!name) return;
         s.hotkey_profiles = s.hotkey_profiles || {};
-        s.hotkey_profiles[name] = {
-            ptt: s.hotkey_ptt, mute: s.hotkey_mute, deafen: s.hotkey_deafen,
-            whisper_reply: s.whisper_reply_hotkey,
-            compact: s.hotkey_compact,
-        };
+        // A profile holds overrides only; unset actions follow the default keys.
+        s.hotkey_profiles[name] = s.hotkey_profiles[name] || {};
         renderPage("hotkeys");
     };
     head.appendChild(sel);
@@ -1113,8 +1110,8 @@ function pageHotkeys() {
         cancelHotkeyCapture();
         rowsEl.innerHTML = "";
         const prof = (s.hotkey_profiles || {})[curProfile];
-        for (const [action, label, field, profField] of ACTIONS) {
-            const override = curProfile !== "default" && prof && prof[profField];
+        for (const [action, label, field] of ACTIONS) {
+            const override = curProfile !== "default" && prof && prof[action];
             const spec = curProfile === "default" ? (s[field] || "") : (override || t("settings.default") + (s[field] || t("settings.unbound")) + ")");
             const wrap = document.createElement("div");
             wrap.className = "hk-map-row";
@@ -1129,7 +1126,7 @@ function pageHotkeys() {
                 } else {
                     s.hotkey_profiles = s.hotkey_profiles || {};
                     s.hotkey_profiles[curProfile] = s.hotkey_profiles[curProfile] || {};
-                    s.hotkey_profiles[curProfile][profField] = v;
+                    s.hotkey_profiles[curProfile][action] = v;
                 }
                 if (/^[A-Z]$/.test(v)) V().toast(t("settings.warning.bare.letter.hotkeys.fire.while.typing"), "warn");
             }, errEl);
@@ -1140,7 +1137,7 @@ function pageHotkeys() {
             unbind.setAttribute("aria-label", unbind.title + ": " + label);
             unbind.onclick = () => {
                 if (curProfile === "default") s[field] = "";
-                else if (prof) prof[profField] = "";
+                else if (prof) prof[action] = "";
                 renderRows();
             };
             if (hotkeyErrors.has(action)) errEl.textContent = hotkeyErrors.get(action);

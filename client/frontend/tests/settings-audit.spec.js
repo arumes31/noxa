@@ -96,6 +96,22 @@ test("switching hotkey profiles cancels capture from the removed row", async ({ 
     expect(await page.evaluate(() => window.__auditSaved[0].hotkey_ptt)).toBe("F9");
 });
 
+test("a new hotkey profile starts empty and saves overrides under the native field names", async ({ page }) => {
+    await page.evaluate(() => {
+        Object.assign(window.__noxa.state.settings, { hotkey_ptt: "F9", hotkey_mute: "Ctrl+M" });
+        window.__noxa.openSettings("hotkeys");
+    });
+    page.once("dialog", dialog => dialog.accept("Studio"));
+    await page.getByRole("button", { name: "Save as new profile…", exact: true }).click();
+    await page.locator("#settings-content select").selectOption("Studio");
+    await page.locator(".hotkey-capture").nth(1).click();
+    await page.keyboard.press("Control+F8");
+    await page.locator("#set-apply").click();
+    await expect.poll(() => page.evaluate(() => window.__auditSaved.length)).toBe(1);
+    expect(await page.evaluate(() => window.__auditSaved[0].hotkey_profiles.Studio)).toEqual({ mute_toggle: "Ctrl+F8" });
+    expect(await page.evaluate(() => window.__auditSaved[0].hotkey_mute)).toBe("Ctrl+M");
+});
+
 test("starting a different hotkey capture restores the previous binding label", async ({ page }) => {
     await page.evaluate(() => {
         Object.assign(window.__noxa.state.settings, { hotkey_ptt: "F9", hotkey_mute: "Ctrl+M" });

@@ -464,6 +464,7 @@ func (a *App) finishActivateSerialized(tabID string, activeCM *connManager, jour
 	if !a.isCurrentActivation(generation) {
 		return
 	}
+	a.applyActiveTabHotkeys()
 	traySetConnected(activeCM != nil && activeCM.connected())
 
 	// The frontend clears chat/tree on tab_reset; the replay below rebuilds
@@ -684,24 +685,31 @@ func (a *App) lookupBookmark(name, addr, nickname string) *Bookmark {
 	return match
 }
 
-// onTabConnected records the recents entry (282), applies the bookmark's
-// hotkey profile (300), and uploads the avatar override (335). cm is the
-// newly connected tab's manager (it is not active yet); bookmark is the
-// originating bookmark's Name ("" = direct login).
+// applyActiveTabHotkeys applies the hotkey profile of the active tab's
+// bookmark (300); a tab without one, or no tab, uses the base keys.
+func (a *App) applyActiveTabHotkeys() {
+	a.tabsMu.Lock()
+	var bookmark, addr, nickname string
+	if ts := a.tabs[a.activeID]; ts != nil {
+		bookmark, addr, nickname = ts.bookmark, ts.info.Addr, ts.info.Nickname
+	}
+	a.tabsMu.Unlock()
+	profile := ""
+	if b := a.lookupBookmark(bookmark, addr, nickname); b != nil {
+		profile = b.Profile
+	}
+	a.ApplyHotkeyProfile(profile)
+}
+
+// onTabConnected records the recents entry (282) and uploads the avatar
+// override (335). The bookmark's hotkey profile (300) follows the activation.
+// cm is the newly connected tab's manager (it is not active yet); bookmark is
+// the originating bookmark's Name ("" = direct login).
 func (a *App) onTabConnected(cm *connManager, bookmark, addr, nickname, displayName string) {
 	a.recordRecentConnection(addr, nickname, displayName)
 	b := a.lookupBookmark(bookmark, addr, nickname)
-	if b == nil {
-		a.ApplyHotkeyProfile("default")
-		return
-	}
-	if b.Profile != "" {
-		a.ApplyHotkeyProfile(b.Profile)
-	} else {
-		a.ApplyHotkeyProfile("default")
-	}
 	// (335) per-server avatar override: upload after connect.
-	if b.AvatarOverrideB64 != "" {
+	if b != nil && b.AvatarOverrideB64 != "" {
 		if err := cm.write(netproto.MsgAvatarSet, netproto.AvatarSet{DataBase64: b.AvatarOverrideB64}); err != nil {
 			log.Printf("avatar override upload failed: %v", err)
 		}

@@ -126,6 +126,8 @@ type App struct {
 	hotkeys          map[string]*hotkeyReg
 	hotkeyGeneration map[string]uint64
 	hotkeysClosed    bool
+	// hotkeyProfile is the profile of the active tab's bookmark ("" = base keys).
+	hotkeyProfile string
 
 	// opacityMu serialises OS-level setWindowOpacity calls so the background
 	// watcher and SetWindowOpacity cannot interleave and leave persisted vs.

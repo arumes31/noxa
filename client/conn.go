@@ -168,6 +168,11 @@ type connManager struct {
 	scopeKeys         *scopeKeyStore
 	confirmPeerChange func(server, uid, oldFingerprint, newFingerprint string) bool
 	decryptSem        chan struct{}
+
+	// attachmentSlotCh limits concurrent attachment downloads (see attachmentSlots).
+	attachmentSlotsOnce sync.Once
+	attachmentSlotCh    chan struct{}
+
 	// dmDevices caches verified device lists per account (dm_devices_v1).
 	dmDevices dmDeviceCache
 	// dmChanges persists a received direct-message edit or deletion and

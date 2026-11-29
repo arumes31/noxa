@@ -49,9 +49,10 @@ func (r *hotkeyReg) stop() {
 
 // registerHotkeys installs the configured global hotkeys (called at startup).
 func (a *App) registerHotkeys() {
-	for _, action := range hotkeyActions {
-		a.applyHotkey(action, a.specFor(action))
-	}
+	a.settingsMu.Lock()
+	s := cloneSettings(a.settings)
+	a.settingsMu.Unlock()
+	a.applySettingsHotkeys(s)
 }
 
 // hotkeyActions is the full bindable action set (299/300).
@@ -59,33 +60,15 @@ var hotkeyActions = []string{
 	"ptt", "mute_toggle", "deafen_toggle", "whisper_reply", "compact_toggle", "zen_toggle",
 }
 
-// specFor returns the configured spec for an action (empty = unbound).
-func (a *App) specFor(action string) string {
-	a.settingsMu.Lock()
-	s := cloneSettings(a.settings)
-	a.settingsMu.Unlock()
-	switch action {
-	case "ptt":
-		return s.HotkeyPTT
-	case "mute_toggle":
-		return s.HotkeyMute
-	case "deafen_toggle":
-		return s.HotkeyDeafen
-	case "whisper_reply":
-		return s.WhisperReplyHotkey
-	case "compact_toggle":
-		return s.HotkeyCompact
-	case "zen_toggle":
-		return s.HotkeyZen
-	}
-	return ""
-}
-
 // profileSpecs merges a named hotkey profile over the defaults (300).
 func (a *App) profileSpecs(name string) map[string]string {
 	a.settingsMu.Lock()
 	s := cloneSettings(a.settings)
 	a.settingsMu.Unlock()
+	return hotkeyProfileSpecs(s, name)
+}
+
+func hotkeyProfileSpecs(s Settings, name string) map[string]string {
 	specs := map[string]string{}
 	for _, action := range hotkeyActions {
 		specs[action] = hotkeySpecFor(s, action)
@@ -126,10 +109,19 @@ func hotkeySpecFor(s Settings, action string) string {
 }
 
 // ApplyHotkeyProfile switches the live registrations to a profile (called
-// when a tab with a profiled bookmark connects).
+// when the active tab changes). The name is kept so later settings changes
+// re-apply the same profile.
 func (a *App) ApplyHotkeyProfile(name string) {
-	for action, spec := range a.profileSpecs(name) {
-		a.applyHotkey(action, spec)
+	if name == "default" {
+		name = ""
+	}
+	a.hkMu.Lock()
+	same := a.hotkeyProfile == name
+	a.hotkeyProfile = name
+	a.hkMu.Unlock()
+	// Re-registering releases a held push-to-talk key: skip an unchanged profile.
+	if !same {
+		a.registerHotkeys()
 	}
 }
 
@@ -353,12 +345,13 @@ var settingsHotkeyApplier = func(a *App, action, spec string) {
 }
 
 func (a *App) applySettingsHotkeys(s Settings) {
-	settingsHotkeyApplier(a, "ptt", s.HotkeyPTT)
-	settingsHotkeyApplier(a, "mute_toggle", s.HotkeyMute)
-	settingsHotkeyApplier(a, "deafen_toggle", s.HotkeyDeafen)
-	settingsHotkeyApplier(a, "compact_toggle", s.HotkeyCompact)
-	settingsHotkeyApplier(a, "whisper_reply", s.WhisperReplyHotkey)
-	settingsHotkeyApplier(a, "zen_toggle", s.HotkeyZen)
+	a.hkMu.Lock()
+	profile := a.hotkeyProfile
+	a.hkMu.Unlock()
+	specs := hotkeyProfileSpecs(s, profile)
+	for _, action := range hotkeyActions {
+		settingsHotkeyApplier(a, action, specs[action])
+	}
 }
 
 // emitHotkey sends a hotkey event to the frontend.

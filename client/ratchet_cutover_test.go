@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"noxa/internal/e2ee/durable"
 	"noxa/internal/netproto"
 )
 
@@ -187,5 +188,22 @@ func TestRatchetFrameRateLimitIsRetryable(t *testing.T) {
 	}
 	if got := ratchetFailureCode(&requestFailure{response: netproto.Error{Message: "invalid Olm admission request"}}); got != "unavailable" {
 		t.Fatal(got)
+	}
+}
+
+// A full local store is reported once per session; the server's "exhausted"
+// answers (no claimable key, over-long drain) are not a full store.
+func TestRatchetStoreFullIsReportedOnce(t *testing.T) {
+	reported := 0
+	c := &ratchetConsumer{d: ratchetDeps{StoreFull: func() { reported++ }}}
+	c.noteStoreFull(rfail("exhausted"))
+	c.noteStoreFull(nil)
+	if reported != 0 {
+		t.Fatalf("reported without a full store: %d", reported)
+	}
+	c.noteStoreFull(withCommitted(durable.ErrExhausted, RatchetOutcome{}))
+	c.noteStoreFull(durable.ErrExhausted)
+	if reported != 1 {
+		t.Fatalf("full store reported %d times", reported)
 	}
 }

@@ -280,7 +280,7 @@ func (m *connManager) startRatchet(conn net.Conn) error {
 		},
 		OwnKey:        signing.Public().(ed25519.PublicKey),
 		AssertCurrent: assertCurrent, AttemptTTL: cfg.AttemptTTL,
-		TrustReset: m.ratchetResetPending, TrustResetDone: m.clearRatchetReset,
+		TrustReset: m.ratchetResetPending, TrustResetDone: m.clearRatchetReset, StoreFull: m.emitRatchetStoreFull,
 	})
 	if err != nil {
 		_ = handle.Close()
@@ -863,6 +863,11 @@ func (a *App) applyRatchetRecord(m *connManager, store dmHistoryStore, l *dmLog,
 		e.Status = status
 		return true
 	}
+	// A replayed record not newer than a full log's first entry (whole seconds)
+	// would be appended and push out the next record of the same replay.
+	if !isNew && len(l.Messages) >= dmHistoryMax && int64(r.SentAt) <= l.Messages[0].SentAt {
+		return false
+	}
 	entry := DMEntry{FromUniqueID: r.Sender, Body: ratchetBodyText(r.Body), SentAt: int64(r.SentAt), Self: r.Self, ClientMsgID: r.LogicalID,
 		EncVerified: true, EncMode: "e2e", Protocol: ratchetProtocol, Key: r.Key, Status: status}
 	// Disappearing messages: a redacted (expired) archive record never comes
@@ -954,6 +959,12 @@ func (m *connManager) emitRatchetTrust(uid, state string, err error) {
 	}
 	data, _ := json.Marshal(map[string]any{"type": "ratchet_trust", "data": payload})
 	m.emit("event", string(data))
+}
+
+// emitRatchetStoreFull tells the user that this device's secure message store
+// reached its quota: new secure messages wait until the store has room.
+func (m *connManager) emitRatchetStoreFull() {
+	m.emit("event", `{"type":"ratchet_store_full","data":{}}`)
 }
 
 var ratchetPrompts sync.Map // manager+contact -> confirmation in flight

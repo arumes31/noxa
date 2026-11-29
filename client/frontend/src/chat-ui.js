@@ -1324,6 +1324,18 @@ export function onRatchetTrust(d) {
     V().toast(t(key, { name: knownPeerName(contact, "") || contact }), "warn");
 }
 
+// onRatchetStoreFull warns once per tab that this device's secure message
+// store reached its quota. The event is replayed on every tab switch.
+const ratchetStoreFullTabs = new Set();
+export function onRatchetStoreFull() {
+    const tab = V().state.activeTabID || "";
+    if (ratchetStoreFullTabs.has(tab)) return;
+    ratchetStoreFullTabs.add(tab);
+    const message = t("chat.secureStoreFull");
+    V().toast(message, "warn");
+    V().sysMsg(message);
+}
+
 // onDeviceRevoked (38) reports that a device of an account was revoked. A
 // signed revocation was made by one of that account's own devices and is now
 // pinned: the device stays refused whatever the server lists later. An
