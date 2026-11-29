@@ -328,7 +328,7 @@ func DefaultSettings() Settings {
 		NoiseSuppression:      true,
 		Volume:                100,
 		HotkeyPTT:             "",
-		HotkeyMute:            "Ctrl+M",
+		HotkeyMute:            "", // unbound: a reset must never bind mute to a Ctrl chord
 		HotkeyZen:             "Ctrl+Shift+Z",
 		Theme:                 "midnight",
 		UIFont:                "outfit",
@@ -467,15 +467,55 @@ func loadSettingsAt(path string) Settings {
 	}
 	defer func() { _ = root.Close() }()
 	data, err := root.ReadFile(name)
+	// The previous client may still be replacing the file while an update
+	// hands over; defaults taken now would overwrite the user's settings
+	// (hotkeys included) at the next save.
+	for try := 0; err != nil && !errors.Is(err, os.ErrNotExist) && try < 10; try++ {
+		time.Sleep(100 * time.Millisecond)
+		data, err = root.ReadFile(name)
+	}
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("settings: file unreadable, using defaults: %v", err)
+		}
 		return s
 	}
 	// Merge onto defaults so new fields added in later versions get their
 	// default values.
-	if err := json.Unmarshal(data, &s); err != nil {
-		return DefaultSettings()
+	var fields map[string]json.RawMessage
+	for {
+		err := json.Unmarshal(data, &s)
+		if err == nil {
+			break
+		}
+		// A setting of an unexpected type keeps its default as a whole (a
+		// half-decoded map would lose defaults); every other setting is
+		// still loaded and must not be thrown away with it.
+		var typeErr *json.UnmarshalTypeError
+		key, _, _ := strings.Cut(typeErrField(err, &typeErr), ".")
+		if fields == nil && typeErr != nil {
+			_ = json.Unmarshal(data, &fields)
+		}
+		if _, known := fields[key]; !known {
+			log.Printf("settings: file invalid, using defaults: %v", err)
+			return DefaultSettings()
+		}
+		log.Printf("settings: ignoring %q, unexpected type", key)
+		delete(fields, key)
+		if data, err = json.Marshal(fields); err != nil {
+			return DefaultSettings()
+		}
+		s = DefaultSettings()
 	}
 	return normalizeSettings(migrateSettings(s))
+}
+
+// typeErrField returns the path of the mistyped field, or "" for other errors.
+func typeErrField(err error, typeErr **json.UnmarshalTypeError) string {
+	if errors.As(err, typeErr) {
+		return (*typeErr).Field
+	}
+	return ""
 }
 
 // migrateSettings repairs a file written by an older client. A field the older
