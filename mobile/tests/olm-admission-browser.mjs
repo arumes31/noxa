@@ -149,7 +149,12 @@ test(
           ["outbox", "1:1"],
           ["logical", "logical"],
         ]);
+        const sealedBytes = (await s.usage(await s.read())).bytes;
         await s.applyAttemptResult(snap, "1:1", receipt);
+        // An accepted attempt keeps its manifest and archive, not its sealed copies.
+        const done = JSON.parse(new TextDecoder().decode((await s.read([["outbox", "1:1"]])).records[JSON.stringify(["outbox", "1:1"])].data)),
+          accepted = { sealed: "parts" in done.attempt || "envelope" in done.packets[0], manifest: done.attempt.manifest.attempt_id,
+            archive: new TextDecoder().decode(new Uint8Array(done.archive)), freed: sealedBytes - (await s.usage(await s.read())).bytes };
         const ack = await s.attemptRetirementRequest(await s.read(), "1:1");
         // Finished key controls leave nothing behind. A chat attempt stays.
         await s.noteRetired(await s.read(), "1:1");
@@ -200,7 +205,7 @@ test(
           logicalLeft = (await s.pendingRefs("logical")).map((r) => r[1]),
           afterSweep = await s.usage(await s.read());
         await s.forgetReceived(await s.read(), "never-received");
-        return { retry, metadata, ack, reused: result.reused, base, afterRetire, afterSweep, kept, freed, left, logicalLeft };
+        return { retry, metadata, ack, accepted, reused: result.reused, base, afterRetire, afterSweep, kept, freed, left, logicalLeft };
       });
       assert.deepEqual(outcome.afterRetire, outcome.base, "a retired control left records behind");
       assert.deepEqual(outcome.afterSweep, outcome.base, "the sweep left budget behind");
@@ -211,6 +216,7 @@ test(
       assert.equal(outcome.retry, "conflict");
       assert.equal(outcome.reused, false);
       assert.equal(outcome.ack.attempt_id, "1");
+      assert.deepEqual({ ...outcome.accepted, freed: outcome.accepted.freed > 0 }, { sealed: false, manifest: "1", archive: "readable secret", freed: true });
       assert(!JSON.stringify(outcome.metadata).includes("readable secret"));
       assert(!JSON.stringify(outcome.metadata).includes("cipher"));
     } finally {

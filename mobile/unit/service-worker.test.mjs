@@ -15,8 +15,12 @@ const shown = [];
 const windows = [];
 const opened = [];
 const cacheStore = new Map();
+const precached = [];
+// The build writes both into the worker (vite.sw.config.js).
+globalThis.__SHELL_BUILD__ = "test";
+globalThis.__SHELL_ASSETS__ = ["/app/assets/index-abc.js", "/app/assets/index-def.css"];
 // Like the real Cache, match() hands out a fresh copy so bodies can be read again.
-const fakeCache = { match: async key => cacheStore.get(key)?.clone(), put: async (key, response) => cacheStore.set(key, response), addAll: async () => {} };
+const fakeCache = { match: async key => cacheStore.get(key)?.clone(), put: async (key, response) => cacheStore.set(key, response), addAll: async urls => { precached.push(...urls); } };
 globalThis.caches = { open: async () => fakeCache, keys: async () => [], delete: async () => true, match: async () => undefined };
 globalThis.self = globalThis;
 globalThis.location = new URL("https://chat.example/app/sw.js");
@@ -51,6 +55,11 @@ async function dispatch(type, event) {
 }
 
 const push = (payload) => dispatch("push", { data: { json: () => payload } });
+
+test("install caches the shell and the build's scripts and styles", async () => {
+    await dispatch("install", {});
+    assert.deepEqual(precached, ["/app/", "/app/manifest.webmanifest", "/app/icons/icon-192.png", "/app/icons/icon-512.png", "/app/assets/index-abc.js", "/app/assets/index-def.css"]);
+});
 
 test("a Web Share Target post is kept for the share screen and redirected", async () => {
     await clearShare();

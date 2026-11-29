@@ -3903,9 +3903,11 @@ export function addChat(d) {
 
 function pushMsg(key, m) {
     const st = getStore(key);
+    // A client message ID is unique per sender only. A legacy direct record
+    // may lack its sender, so there the conversation and direction decide.
     const duplicate = st.msgs.find((existing) => (m.id && existing.id === m.id) ||
         (m.clientMsgID && existing.clientMsgID === m.clientMsgID && existing.self === m.self &&
-            (existing.protocol || "") === (m.protocol || "") && (!m.protocol || existing.fromUID === m.fromUID)));
+            (existing.protocol || "") === (m.protocol || "") && ((m.direct && !m.protocol) || existing.fromUID === m.fromUID)));
     if (duplicate) {
         upgradeEncryption(duplicate, m);
         return "duplicate";

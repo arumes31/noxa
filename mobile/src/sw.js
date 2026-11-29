@@ -17,7 +17,10 @@ import { MAX_SHARED_BYTES, MAX_SHARED_FILES, putShare, shareText } from "./core/
 // One cache per build (vite.sw.config.js), so activate drops the previous
 // build's content-hashed assets instead of piling them up forever.
 const VERSION = `noxa-shell-${typeof __SHELL_BUILD__ === "string" ? __SHELL_BUILD__ : "dev"}`;
-const SHELL = ["/app/", "/app/manifest.webmanifest", "/app/icons/icon-192.png", "/app/icons/icon-512.png"];
+// The build adds its scripts and styles (vite.sw.config.js): activation drops
+// the previous build's cache, so screens not opened yet would fail offline.
+const SHELL = ["/app/", "/app/manifest.webmanifest", "/app/icons/icon-192.png", "/app/icons/icon-512.png",
+    ...(typeof __SHELL_BUILD__ === "string" ? __SHELL_ASSETS__ : [])];
 
 self.addEventListener("install", event => {
     event.waitUntil(caches.open(VERSION).then(cache => cache.addAll(SHELL)));
