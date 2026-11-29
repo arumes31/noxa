@@ -381,10 +381,10 @@ type ratchetDeps struct {
 	TrustReset     func(principal string) (string, error)
 	TrustResetDone func(principal, token string) error
 	// StoreFull (optional) reports that a send or receive hit the store quota.
-	StoreFull      func()
-	AttemptTTL     int64
-	RefreshEvery   time.Duration
-	Now            func() time.Time
+	StoreFull    func()
+	AttemptTTL   int64
+	RefreshEvery time.Duration
+	Now          func() time.Time
 }
 
 type ratchetReadiness struct {

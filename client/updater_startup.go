@@ -20,8 +20,8 @@ const (
 	updateReadyAddressEnv = "NOXA_UPDATE_READY_ADDRESS"
 	updateReadyNonceEnv   = "NOXA_UPDATE_READY_NONCE"
 	// updateRestoredEnv marks the previous version relaunched after a failed update.
-	updateRestoredEnv     = "NOXA_UPDATE_RESTORED"
-	updateReadyIOTimeout  = 2 * time.Second
+	updateRestoredEnv    = "NOXA_UPDATE_RESTORED"
+	updateReadyIOTimeout = 2 * time.Second
 )
 
 // Serialize acknowledgement and legacy ownership transfer: a duplicate frontend
