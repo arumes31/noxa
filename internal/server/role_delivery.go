@@ -193,6 +193,30 @@ func (s *TCPServer) requestResync(clientID string) {
 	}
 }
 
+// structuralEvent reports whether the recipient gets a fresh full snapshot in
+// place of this event: other members learn the new visible tree, without
+// private reasons or the identities of moderators acting in channels they
+// cannot see. A kick stays an event for its target.
+func structuralEvent(recipientID, kind string, data json.RawMessage) bool {
+	switch kind {
+	case eventUserJoined, eventUserLeft, eventUserMoved, eventMediaDeviceChanged, eventChannelCreated, eventChannelDeleted, eventChannelUpdated, eventNicknameChanged, eventMemberVoiceChanged, eventAudioStateChanged, eventVoiceQueueChanged:
+		return true
+	case eventKicked:
+		var kick kickEvent
+		return json.Unmarshal(data, &kick) == nil && kick.ClientID != recipientID
+	}
+	return false
+}
+
+// structuralPayload is structuralEvent for a queued payload.
+func structuralPayload(recipientID string, payload []byte) bool {
+	var event struct {
+		Type string          `json:"type"`
+		Data json.RawMessage `json:"data"`
+	}
+	return json.Unmarshal(payload, &event) == nil && structuralEvent(recipientID, event.Type, event.Data)
+}
+
 // Structural events are replaced with a fresh filtered snapshot. In particular
 // a move/leave cannot reveal a formerly hidden source, parent or member name.
 func (s *TCPServer) roleBroadcastFrame(client *Client, payload []byte, e *authorization.RoleEvaluator) (*netproto.Frame, error) {
@@ -202,6 +226,9 @@ func (s *TCPServer) roleBroadcastFrame(client *Client, payload []byte, e *author
 	}
 	if err := json.Unmarshal(payload, &envelope); err != nil {
 		return nil, err
+	}
+	if envelope.Type == roleResyncDelivery || structuralEvent(client.ID, envelope.Type, envelope.Data) {
+		return s.roleSnapshotFullFrame(client, e)
 	}
 	switch envelope.Type {
 	case eventPrivateCall:
@@ -276,8 +303,6 @@ func (s *TCPServer) roleBroadcastFrame(client *Client, payload []byte, e *author
 		// Status changes of members the recipient cannot see (an invisible
 		// user) must not be revealed by the arrival of an identical snapshot.
 		return s.roleSnapshotFrame(client, e)
-	case eventUserJoined, eventUserLeft, eventUserMoved, eventMediaDeviceChanged, eventChannelCreated, eventChannelDeleted, eventChannelUpdated, eventNicknameChanged, eventMemberVoiceChanged, eventAudioStateChanged, eventVoiceQueueChanged, roleResyncDelivery:
-		return s.roleSnapshotFullFrame(client, e)
 	case eventAvatarChanged, eventSpeakingChanged, eventPrioritySpeakerChanged, eventPosition, eventScreenshareChanged:
 		var event struct {
 			ClientID  string `json:"client_id"`
@@ -325,14 +350,10 @@ func (s *TCPServer) roleBroadcastFrame(client *Client, payload []byte, e *author
 			return nil, nil
 		}
 	case eventKicked:
-		var event kickEvent
-		if err := json.Unmarshal(envelope.Data, &event); err != nil {
+		// Only the kicked client gets the event; structuralEvent gave everyone
+		// else a snapshot above.
+		if err := json.Unmarshal(envelope.Data, &kickEvent{}); err != nil {
 			return nil, err
-		}
-		// Other members learn the new visible tree, without private reasons or
-		// the identities of moderators acting in channels they cannot see.
-		if event.ClientID != client.ID {
-			return s.roleSnapshotFullFrame(client, e)
 		}
 	case eventAnnouncement:
 		if !e.Evaluate(client.userID(), 0, authorization.ViewChannel).Allowed {

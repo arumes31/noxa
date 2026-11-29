@@ -33,8 +33,8 @@ func TestRoleAuditRedactsEveryProtectedField(t *testing.T) {
 		}
 		env.groups.AuditScoped(t.Context(), "private-actor", "private-action", tc.target, string(detail), tc.channels)
 	}
-	env.groups.Audit(t.Context(), "legacy-actor", "legacy-action", "legacy-private-target", "unscoped legacy text")
-	env.groups.Audit(t.Context(), "legacy-actor", "channel_create", "legacy-private-id", `{"version":1,"channel_ids":[]}`)
+	env.groups.AuditScoped(t.Context(), "legacy-actor", "legacy-action", "legacy-private-target", "unscoped legacy text", nil)
+	env.groups.AuditScoped(t.Context(), "legacy-actor", "channel_create", "legacy-private-id", `{"version":1,"channel_ids":[]}`, nil)
 	for _, identity := range []string{"admin-uid", "user-uid"} {
 		conn, _ := dialAuthed(t, env.addr, identity)
 		defer func() { _ = conn.Close() }()

@@ -16,7 +16,7 @@ func TestPublicPoolTracksOccupancyAndCoalescesWakeups(t *testing.T) {
 		t.Fatal("idle pool needs work")
 	}
 	sm.AddClient(&state.Client{ClientID: "one"})
-	if _, err := m.MoveClient("one", 2); err != nil {
+	if _, err := m.MoveClientWithinCapacity("one", 2, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !m.publicPoolNeedsWork() {

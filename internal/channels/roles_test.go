@@ -35,7 +35,7 @@ func TestRoleCleanupCannotRearmAfterClose(t *testing.T) {
 	m.SetCleanupDelay(time.Hour)
 	m.EnableRoleMode(a)
 	t.Cleanup(m.Close)
-	m.StartCleanupWatcher(1)
+	startCleanupWatcher(m, 1)
 	m.mu.Lock()
 	expected := m.timers[1]
 	m.mu.Unlock()
@@ -52,8 +52,8 @@ func TestRoleCleanupCannotRearmAfterClose(t *testing.T) {
 	}
 	m.Close()
 	m.cleanupRoleChannel(a, 1, expected)
-	m.StartCleanupWatcher(1)
-	if m.CleanupTimersCount() != 0 {
+	startCleanupWatcher(m, 1)
+	if cleanupTimers(m) != 0 {
 		t.Fatal("cleanup restarted after shutdown")
 	}
 }
@@ -121,8 +121,8 @@ func TestCleanupWaitsForAuthority(t *testing.T) {
 	t.Cleanup(m.Close)
 	sm.AddChannel(&state.Channel{ChannelID: 1, ChannelType: 0})
 	m.SetCleanupDelay(time.Hour)
-	m.StartCleanupWatcher(1)
-	if m.CleanupTimersCount() != 0 {
+	startCleanupWatcher(m, 1)
+	if cleanupTimers(m) != 0 {
 		t.Fatal("cleanup armed without an authority")
 	}
 	m.cleanupCallback(1, &cleanupTimer{})

@@ -206,26 +206,14 @@ type fakeChannels struct {
 	leftLog []int64
 }
 
-func (f *fakeChannels) MoveClientWithLifecycle(clientID string, channelID int64, afterMove func(int64)) (int64, error) {
-	return f.moveClientWithLifecycle(clientID, channelID, afterMove, false)
-}
-
 func (f *fakeChannels) MoveClientWithinCapacity(clientID string, channelID int64, afterMove func(int64)) (int64, error) {
-	return f.moveClientWithLifecycle(clientID, channelID, afterMove, true)
-}
-
-func (f *fakeChannels) moveClientWithLifecycle(clientID string, channelID int64, afterMove func(int64), enforceCapacity bool) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	oldChannelID, _, ok := f.state.ClientChannelState(clientID)
 	if !ok {
 		return 0, state.ErrClientNotFound
 	}
-	move := f.state.MoveClient
-	if enforceCapacity {
-		move = f.state.MoveClientWithinCapacity
-	}
-	if err := move(clientID, channelID); err != nil {
+	if err := f.state.MoveClientWithinCapacity(clientID, channelID); err != nil {
 		return oldChannelID, err
 	}
 	if oldChannelID != 0 && oldChannelID != channelID {
