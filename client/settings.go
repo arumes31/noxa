@@ -328,7 +328,7 @@ func DefaultSettings() Settings {
 		NoiseSuppression:      true,
 		Volume:                100,
 		HotkeyPTT:             "",
-		HotkeyMute:            "Ctrl+M",
+		HotkeyMute:            "", // unbound: a reset must never bind mute to a Ctrl chord
 		HotkeyZen:             "Ctrl+Shift+Z",
 		Theme:                 "midnight",
 		UIFont:                "outfit",
@@ -467,13 +467,30 @@ func loadSettingsAt(path string) Settings {
 	}
 	defer func() { _ = root.Close() }()
 	data, err := root.ReadFile(name)
+	// The previous client may still be replacing the file while an update
+	// hands over; defaults taken now would overwrite the user's settings
+	// (hotkeys included) at the next save.
+	for try := 0; err != nil && !errors.Is(err, os.ErrNotExist) && try < 10; try++ {
+		time.Sleep(100 * time.Millisecond)
+		data, err = root.ReadFile(name)
+	}
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("settings: file unreadable, using defaults: %v", err)
+		}
 		return s
 	}
 	// Merge onto defaults so new fields added in later versions get their
 	// default values.
 	if err := json.Unmarshal(data, &s); err != nil {
-		return DefaultSettings()
+		// One field of an unexpected type keeps its default; every other
+		// field is still decoded and must not be thrown away with it.
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &typeErr) {
+			log.Printf("settings: file invalid, using defaults: %v", err)
+			return DefaultSettings()
+		}
+		log.Printf("settings: ignoring field %q of an unexpected type", typeErr.Field)
 	}
 	return normalizeSettings(migrateSettings(s))
 }

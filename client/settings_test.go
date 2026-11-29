@@ -12,13 +12,27 @@ import (
 	"unicode/utf8"
 )
 
+// TestLoadSettingsKeepsHotkeys: a file from an older client keeps its hotkeys,
+// also when one unrelated field has a type this client does not expect.
+func TestLoadSettingsKeepsHotkeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	raw := `{"settings_version":3,"hotkey_ptt":"F9","hotkey_mute":"F8","hotkey_zen":"","volume":"loud"}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := loadSettingsAt(path)
+	if s.HotkeyPTT != "F9" || s.HotkeyMute != "F8" || s.HotkeyZen != "" || s.Volume != 100 {
+		t.Fatalf("ptt=%q mute=%q zen=%q volume=%d", s.HotkeyPTT, s.HotkeyMute, s.HotkeyZen, s.Volume)
+	}
+}
+
 // TestSettingsRoundTrip verifies defaults, save, and reload.
 func TestSettingsRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "noxa", "settings.json")
 
 	// Missing file: defaults.
 	s := loadSettingsAt(path)
-	if s.HotkeyPTT != "" || s.HotkeyMute != "Ctrl+M" || s.Volume != 100 ||
+	if s.HotkeyPTT != "" || s.HotkeyMute != "" || s.Volume != 100 ||
 		s.ActivationMode != "ptt" || s.ChatMaxLines != 200 {
 		t.Fatalf("defaults = %+v", s)
 	}
