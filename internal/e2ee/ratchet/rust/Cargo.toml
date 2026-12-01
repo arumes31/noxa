@@ -8,7 +8,7 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 [dependencies]
-vodozemac = { version = "=0.11.1", features = ["low-level-api"] }
+vodozemac = { version = "=0.11.2", features = ["low-level-api"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 getrandom = "=0.4.3"
