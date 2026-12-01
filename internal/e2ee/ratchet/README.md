@@ -10,7 +10,7 @@ legacy archives and production sends are unchanged by this package.
 
 The same committed `core.wasm` runs in native Go through
 `github.com/tetratelabs/wazero v1.12.0` (Apache-2.0) and in a disposable browser
-worker. It embeds **vodozemac 0.11.1** (Apache-2.0), built from the crates.io source
+worker. It embeds **vodozemac 0.11.2** (Apache-2.0), built from the crates.io source
 and exact transitive checksums in `rust/Cargo.lock` with Rust 1.96.0. Its Olm
 protocol supplies asynchronous 3DH establishment and the complete DH/symmetric
 Double Ratchet. The existing `internal/e2ee/crypto.go` ratchet is not used.
@@ -24,8 +24,8 @@ and `SessionConfig::version_2()` behind `experimental-session-config`; the
 Both endpoints could use full-MAC V2 technically, but doing so needs an explicit
 protocol review before live integration. Protocol version is `noxa-olm-v1`.
 
-[vodozemac documentation](https://docs.rs/vodozemac/0.11.1/vodozemac/olm/index.html)
-and [source/release](https://github.com/matrix-org/vodozemac/releases/tag/0.11.1).
+[vodozemac documentation](https://docs.rs/vodozemac/0.11.2/vodozemac/olm/index.html)
+and [source/release](https://github.com/matrix-org/vodozemac/releases/tag/0.11.2).
 Upstream reports a
 [Least Authority audit](https://matrix.org/media/Least%20Authority%20-%20Matrix%20vodozemac%20Final%20Audit%20Report.pdf).
 That audit is not an audit of this wrapper, the current release, wazero, noXa's
@@ -178,10 +178,10 @@ cancellation and prekey capacity. CI rebuilds/checks artifacts and runs the
 packaged cross-runtime test. This does not test real iOS/Android devices or durable
 crash/multitab behavior; those remain mandatory later validation.
 
-Task 1c-i adds `retire_prekey`, invoking vodozemac 0.11.1 low-level
+Task 1c-i adds `retire_prekey`, invoking vodozemac 0.11.2 low-level
 `remove_one_time_key` on a candidate account. Only authoritative unused-key closure
 permits committing that candidate. Public expiry alone never does. `delete` joins
 `message` and `edit` as an authenticated binding purpose. Canonical WASM is
-465764 bytes, SHA-256 `1c32ede1328c8a8b3ab8961c77f861c53ed202997159fc281d553824f7d2f9e1`.
+466477 bytes, SHA-256 `d9251dcf5b5781a00811b5d05ff5e813cac78c475965ddafa0dc10225cd64bdb`.
 The [admission harness](../admission/README.md) additionally exercises real durable
 Go/browser stores against PostgreSQL; physical mobile hardware is not tested.

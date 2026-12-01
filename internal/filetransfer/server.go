@@ -523,6 +523,7 @@ func (s *Server) DeleteFile(ctx context.Context, channelID int64, folder, name s
 			zap.Error(err),
 		)
 	}
+	pruneEmptyDirs(root, filepath.Dir(blobPath(channelID, folder, name)))
 	return nil
 }
 
@@ -627,6 +628,12 @@ func (s *Server) MoveFile(ctx context.Context, channelID int64, folder, name str
 	defer func() { _ = root.Close() }()
 	oldPath := blobPath(channelID, folder, name)
 	newPath := blobPath(newChannelID, newFolder, newName)
+	// Whichever side ends up empty (the source after a move, the created
+	// target after a failure) must not stay behind as an uncounted directory.
+	defer func() {
+		pruneEmptyDirs(root, filepath.Dir(newPath))
+		pruneEmptyDirs(root, filepath.Dir(oldPath))
+	}()
 	if err := root.MkdirAll(filepath.Dir(newPath), 0o700); err != nil {
 		return fmt.Errorf("creating target folder: %w", err)
 	}
@@ -1253,6 +1260,24 @@ func sanitizeFolder(folder string) (string, error) {
 // the final confinement layer for every filesystem operation.
 func blobPath(channelID int64, folder, name string) string {
 	return filepath.Join(strconv.FormatInt(channelID, 10), filepath.FromSlash(folder), name)
+}
+
+// pruneEmptyDirs removes dir and its parents while they are empty
+// directories, never the channel directory (the first path component).
+// Folders live in the files table, so an empty directory holds nothing.
+// Root.Remove also deletes regular files, so each step checks for a
+// directory first; callers hold fileOpsMu for writing, which keeps a checked
+// directory from being replaced by a file before removal.
+func pruneEmptyDirs(root *os.Root, dir string) {
+	for ; filepath.Dir(dir) != "."; dir = filepath.Dir(dir) {
+		info, err := root.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // a partial MkdirAll may have created only the parents
+		}
+		if err != nil || !info.IsDir() || root.Remove(dir) != nil {
+			return
+		}
+	}
 }
 
 // filePath returns the absolute on-disk path for APIs that require one. Blob

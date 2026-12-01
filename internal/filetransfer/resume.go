@@ -355,19 +355,22 @@ func (s *Server) partialInUse(path string) bool {
 // a hash already fed with the bytes the server holds below offset. A client
 // offset beyond the held bytes is refused; a lower one truncates, so a client
 // that lost track can always restart from zero.
-func openResumablePartial(root *os.Root, path string, offset int64) (*os.File, hashWriter, error) {
+func (s *Server) openResumablePartial(root *os.Root, channelID int64, path string, offset int64) (*os.File, hashWriter, error) {
 	if offset < 0 {
 		return nil, nil, errors.New("negative resume offset")
 	}
-	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, nil, fmt.Errorf("creating channel dir: %w", err)
-	}
-	if info, err := root.Lstat(path); err == nil && !info.Mode().IsRegular() {
-		return nil, nil, errors.New("partial upload is not a regular file")
-	}
-	f, err := root.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := s.mkdirOpen(root, channelID, path, func() (*os.File, error) {
+		if info, err := root.Lstat(path); err == nil && !info.Mode().IsRegular() {
+			return nil, errors.New("partial upload is not a regular file")
+		}
+		f, err := root.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("opening partial upload: %w", err)
+		}
+		return f, nil
+	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening partial upload: %w", err)
+		return nil, nil, err
 	}
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
@@ -392,6 +395,22 @@ func openResumablePartial(root *os.Root, path string, offset int64) (*os.File, h
 		return nil, nil, fmt.Errorf("seeking partial upload: %w", err)
 	}
 	return f, h, nil
+}
+
+// mkdirOpen creates the parent directories of path and runs open on the
+// read side of fileOpsMu. Failed-upload pruning holds the write side, so it
+// cannot remove a directory between the two; channel cleanup also holds it,
+// and the tombstone check keeps a late upload from recreating its data.
+func (s *Server) mkdirOpen(root *os.Root, channelID int64, path string, open func() (*os.File, error)) (*os.File, error) {
+	s.fileOpsMu.RLock()
+	defer s.fileOpsMu.RUnlock()
+	if s.channelDeleted(channelID) {
+		return nil, ErrChannelDeleted
+	}
+	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("creating channel dir: %w", err)
+	}
+	return open()
 }
 
 // hashWriter is the subset of hash.Hash the upload loop uses.

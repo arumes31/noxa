@@ -285,6 +285,68 @@ func TestUploadSizeMismatch(t *testing.T) {
 	}
 }
 
+// TestFailedUploadPrunesCreatedFolders verifies an aborted upload into a new
+// folder removes the directory chain it created, but keeps the channel
+// directory and any folder that still holds a file.
+func TestFailedUploadPrunesCreatedFolders(t *testing.T) {
+	fs := newFakeFileStore()
+	addr, s := startServer(t, fs)
+	keep := filepath.Join(s.cfg.RootDir, "7", "a", "kept.txt")
+	if err := os.MkdirAll(filepath.Dir(keep), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	id, token, err := s.InitUpload(context.Background(), 7, "a/b/c", "m.txt", 4, "uid-1", 0)
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	conn := dialTransfer(t, addr, id, token)
+	defer func() { _ = conn.Close() }()
+	if err := netproto.WriteFrame(conn, &netproto.Frame{Type: frameChunk, Payload: []byte("hello")}); err != nil {
+		t.Fatalf("write chunk: %v", err)
+	}
+	if st := readStatus(t, conn); st.OK {
+		t.Fatal("size mismatch accepted")
+	}
+
+	if _, err := os.Stat(filepath.Join(s.cfg.RootDir, "7", "a", "b")); !os.IsNotExist(err) {
+		t.Fatalf("created folder left behind after abort: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("folder holding a file was pruned: %v", err)
+	}
+}
+
+// TestFailedUploadKeepsFileBlockingFolder verifies an upload refused because
+// its folder path names an existing file leaves that file in place.
+func TestFailedUploadKeepsFileBlockingFolder(t *testing.T) {
+	fs := newFakeFileStore()
+	addr, s := startServer(t, fs)
+	blocker := filepath.Join(s.cfg.RootDir, "7", "a")
+	if err := os.MkdirAll(filepath.Dir(blocker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	id, token, err := s.InitUpload(context.Background(), 7, "a", "m.txt", 4, "uid-1", 0)
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	conn := dialTransfer(t, addr, id, token)
+	defer func() { _ = conn.Close() }()
+	if st := readStatus(t, conn); st.OK {
+		t.Fatal("upload under a file accepted")
+	}
+	if info, err := os.Lstat(blocker); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("file blocking the folder was removed: %v", err)
+	}
+}
+
 // TestUploadChecksumMismatch verifies a wrong digest aborts the transfer.
 func TestUploadChecksumMismatch(t *testing.T) {
 	fs := newFakeFileStore()

@@ -96,16 +96,25 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 // partial that is removed on any failure. A resumable upload (39) appends to
 // its deterministic partial from offset and keeps it when the connection is
 // interrupted, so the next token for the same file can continue.
-func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer, active *activeTransfer, offset int64, connDeadline time.Time) error {
+func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer, active *activeTransfer, offset int64, connDeadline time.Time) (retErr error) {
 	root, err := s.openBlobRoot()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
 	finalPath := blobPath(tr.ChannelID, tr.Folder, tr.Name)
-	if err := root.MkdirAll(filepath.Dir(finalPath), 0o700); err != nil {
-		return fmt.Errorf("creating channel dir: %w", err)
-	}
+	// A failed upload must not leave empty folder directories behind:
+	// folders live in the files table, so empty directories are never reused
+	// or counted, and repeated aborted uploads would exhaust disk inodes.
+	// Uploads create directories and open their partial under the read lock,
+	// so pruning (write lock) never removes a directory between the two.
+	defer func() {
+		if retErr != nil {
+			s.fileOpsMu.Lock()
+			pruneEmptyDirs(root, filepath.Dir(finalPath))
+			s.fileOpsMu.Unlock()
+		}
+	}()
 
 	resumable := tr.PartialPath != ""
 	var (
@@ -124,7 +133,7 @@ func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer,
 		if s.partialIsStoredFile(ctx, tr.ChannelID, tr.Folder, tmpPath) {
 			return errors.New("partial upload path is a stored file")
 		}
-		if f, h, err = openResumablePartial(root, tmpPath, offset); err != nil {
+		if f, h, err = s.openResumablePartial(root, tr.ChannelID, tmpPath, offset); err != nil {
 			return err
 		}
 		received = offset
@@ -137,7 +146,10 @@ func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer,
 			return fmt.Errorf("generating temporary upload name: %w", err)
 		}
 		tmpPath = finalPath + legacyPartialPrefix + tmpID
-		if f, err = root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err != nil {
+		f, err = s.mkdirOpen(root, tr.ChannelID, tmpPath, func() (*os.File, error) {
+			return root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		})
+		if err != nil {
 			return fmt.Errorf("creating temp file: %w", err)
 		}
 		h = sha256.New()
