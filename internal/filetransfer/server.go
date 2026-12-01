@@ -1262,11 +1262,14 @@ func blobPath(channelID int64, folder, name string) string {
 // directory first; callers hold fileOpsMu for writing, which keeps a checked
 // directory from being replaced by a file before removal.
 func pruneEmptyDirs(root *os.Root, dir string) {
-	for filepath.Dir(dir) != "." {
-		if info, err := root.Lstat(dir); err != nil || !info.IsDir() || root.Remove(dir) != nil {
+	for ; filepath.Dir(dir) != "."; dir = filepath.Dir(dir) {
+		info, err := root.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // a partial MkdirAll may have created only the parents
+		}
+		if err != nil || !info.IsDir() || root.Remove(dir) != nil {
 			return
 		}
-		dir = filepath.Dir(dir)
 	}
 }
 
