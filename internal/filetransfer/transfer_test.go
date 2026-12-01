@@ -285,6 +285,41 @@ func TestUploadSizeMismatch(t *testing.T) {
 	}
 }
 
+// TestFailedUploadPrunesCreatedFolders verifies an aborted upload into a new
+// folder removes the directory chain it created, but keeps the channel
+// directory and any folder that still holds a file.
+func TestFailedUploadPrunesCreatedFolders(t *testing.T) {
+	fs := newFakeFileStore()
+	addr, s := startServer(t, fs)
+	keep := filepath.Join(s.cfg.RootDir, "7", "a", "kept.txt")
+	if err := os.MkdirAll(filepath.Dir(keep), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	id, token, err := s.InitUpload(context.Background(), 7, "a/b/c", "m.txt", 4, "uid-1", 0)
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	conn := dialTransfer(t, addr, id, token)
+	defer func() { _ = conn.Close() }()
+	if err := netproto.WriteFrame(conn, &netproto.Frame{Type: frameChunk, Payload: []byte("hello")}); err != nil {
+		t.Fatalf("write chunk: %v", err)
+	}
+	if st := readStatus(t, conn); st.OK {
+		t.Fatal("size mismatch accepted")
+	}
+
+	if _, err := os.Stat(filepath.Join(s.cfg.RootDir, "7", "a", "b")); !os.IsNotExist(err) {
+		t.Fatalf("created folder left behind after abort: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("folder holding a file was pruned: %v", err)
+	}
+}
+
 // TestUploadChecksumMismatch verifies a wrong digest aborts the transfer.
 func TestUploadChecksumMismatch(t *testing.T) {
 	fs := newFakeFileStore()

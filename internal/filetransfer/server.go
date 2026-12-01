@@ -1255,6 +1255,18 @@ func blobPath(channelID int64, folder, name string) string {
 	return filepath.Join(strconv.FormatInt(channelID, 10), filepath.FromSlash(folder), name)
 }
 
+// pruneEmptyDirs removes dir and its parents while they are empty, stopping
+// below the channel directory (the first path component), which stays.
+// A non-empty directory makes Remove fail and ends the walk.
+func pruneEmptyDirs(root *os.Root, dir string) {
+	for filepath.Dir(dir) != "." {
+		if root.Remove(dir) != nil {
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
 // filePath returns the absolute on-disk path for APIs that require one. Blob
 // reads and writes use blobPath with os.Root instead.
 func (s *Server) filePath(channelID int64, folder, name string) string {

@@ -366,6 +366,12 @@ func openResumablePartial(root *os.Root, path string, offset int64) (*os.File, h
 		return nil, nil, errors.New("partial upload is not a regular file")
 	}
 	f, err := root.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if errors.Is(err, os.ErrNotExist) {
+		// A concurrent failed upload pruned the fresh folder: recreate it once.
+		if err = root.MkdirAll(filepath.Dir(path), 0o700); err == nil {
+			f, err = root.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+		}
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening partial upload: %w", err)
 	}
