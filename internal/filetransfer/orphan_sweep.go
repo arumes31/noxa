@@ -379,7 +379,7 @@ func (s *Server) removeUnreferenced(ctx context.Context, channelID int64, rel st
 		s.logger.Warn("orphan sweep could not remove a file", zap.String("path", filepath.ToSlash(rel)), zap.Error(err))
 		return false
 	}
-	pruneEmptyDirs(root, filepath.Dir(rel), "")
+	pruneEmptyDirs(root, filepath.Dir(rel))
 	return true
 }
 

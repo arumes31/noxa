@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"noxa/internal/store"
@@ -355,25 +356,13 @@ func (s *Server) partialInUse(path string) bool {
 // a hash already fed with the bytes the server holds below offset. A client
 // offset beyond the held bytes is refused; a lower one truncates, so a client
 // that lost track can always restart from zero.
-func openResumablePartial(root *os.Root, path string, offset int64) (*os.File, hashWriter, error) {
+func openResumablePartial(root *os.Root, path string, offset int64, dirs sync.Locker) (*os.File, hashWriter, error) {
 	if offset < 0 {
 		return nil, nil, errors.New("negative resume offset")
 	}
-	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, nil, fmt.Errorf("creating channel dir: %w", err)
-	}
-	if info, err := root.Lstat(path); err == nil && !info.Mode().IsRegular() {
-		return nil, nil, errors.New("partial upload is not a regular file")
-	}
-	f, err := root.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
-	if errors.Is(err, os.ErrNotExist) {
-		// A concurrent failed upload pruned the fresh folder: recreate it once.
-		if err = root.MkdirAll(filepath.Dir(path), 0o700); err == nil {
-			f, err = root.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
-		}
-	}
+	f, err := createPartial(root, path, dirs)
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening partial upload: %w", err)
+		return nil, nil, err
 	}
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
@@ -398,6 +387,24 @@ func openResumablePartial(root *os.Root, path string, offset int64) (*os.File, h
 		return nil, nil, fmt.Errorf("seeking partial upload: %w", err)
 	}
 	return f, h, nil
+}
+
+// createPartial creates the partial's directories and opens it while dirs
+// is held, so failed-upload pruning cannot remove a directory in between.
+func createPartial(root *os.Root, path string, dirs sync.Locker) (*os.File, error) {
+	dirs.Lock()
+	defer dirs.Unlock()
+	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("creating channel dir: %w", err)
+	}
+	if info, err := root.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return nil, errors.New("partial upload is not a regular file")
+	}
+	f, err := root.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("opening partial upload: %w", err)
+	}
+	return f, nil
 }
 
 // hashWriter is the subset of hash.Hash the upload loop uses.

@@ -103,21 +103,18 @@ func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer,
 	}
 	defer func() { _ = root.Close() }()
 	finalPath := blobPath(tr.ChannelID, tr.Folder, tr.Name)
-	// A failed upload must not leave the folder chain it created behind:
+	// A failed upload must not leave empty folder directories behind:
 	// folders live in the files table, so empty directories are never reused
 	// or counted, and repeated aborted uploads would exhaust disk inodes.
-	if created := firstMissingDir(root, filepath.Dir(finalPath)); created != "" {
-		defer func() {
-			if retErr != nil {
-				s.fileOpsMu.Lock()
-				pruneEmptyDirs(root, filepath.Dir(finalPath), created)
-				s.fileOpsMu.Unlock()
-			}
-		}()
-	}
-	if err := root.MkdirAll(filepath.Dir(finalPath), 0o700); err != nil {
-		return fmt.Errorf("creating channel dir: %w", err)
-	}
+	// Uploads create directories and open their partial under the read lock,
+	// so pruning (write lock) never removes a directory between the two.
+	defer func() {
+		if retErr != nil {
+			s.fileOpsMu.Lock()
+			pruneEmptyDirs(root, filepath.Dir(finalPath))
+			s.fileOpsMu.Unlock()
+		}
+	}()
 
 	resumable := tr.PartialPath != ""
 	var (
@@ -136,7 +133,7 @@ func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer,
 		if s.partialIsStoredFile(ctx, tr.ChannelID, tr.Folder, tmpPath) {
 			return errors.New("partial upload path is a stored file")
 		}
-		if f, h, err = openResumablePartial(root, tmpPath, offset); err != nil {
+		if f, h, err = openResumablePartial(root, tmpPath, offset, s.fileOpsMu.RLocker()); err != nil {
 			return err
 		}
 		received = offset
@@ -149,13 +146,11 @@ func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer,
 			return fmt.Errorf("generating temporary upload name: %w", err)
 		}
 		tmpPath = finalPath + legacyPartialPrefix + tmpID
-		f, err = root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if errors.Is(err, os.ErrNotExist) {
-			// A concurrent failed upload pruned the fresh folder: recreate it once.
-			if err = root.MkdirAll(filepath.Dir(finalPath), 0o700); err == nil {
-				f, err = root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-			}
+		s.fileOpsMu.RLock()
+		if err = root.MkdirAll(filepath.Dir(finalPath), 0o700); err == nil {
+			f, err = root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		}
+		s.fileOpsMu.RUnlock()
 		if err != nil {
 			return fmt.Errorf("creating temp file: %w", err)
 		}
