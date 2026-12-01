@@ -570,6 +570,48 @@ func TestQuietHours(t *testing.T) {
 	}
 }
 
+// TestDeleteAndMovePruneEmptyFolders verifies deleting or moving the last
+// file of a folder removes the now-empty directory chain, but not the
+// channel directory or a folder that still holds files.
+func TestDeleteAndMovePruneEmptyFolders(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeFileStore()
+	s := New(Config{Addr: ":0", RootDir: t.TempDir()}, fs, nil)
+	seed := func(folder, name string) {
+		t.Helper()
+		p := s.filePath(7, folder, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.AddFile(ctx, store.FileRecord{ChannelID: 7, Folder: folder, Name: name, Size: int64(len(name)), SHA256: "sha-" + name, Uploader: "u"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("a", "keep.txt")
+	seed("a/b/c", "del.txt")
+	seed("a/x/y", "mv.txt")
+
+	if err := s.DeleteFile(ctx, 7, "a/b/c", "del.txt"); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+	if err := s.MoveFile(ctx, 7, "a/x/y", "mv.txt", 7, "", "mv.txt"); err != nil {
+		t.Fatalf("MoveFile: %v", err)
+	}
+	for _, gone := range []string{"a/b", "a/x"} {
+		if _, err := os.Stat(filepath.Join(s.cfg.RootDir, "7", gone)); !os.IsNotExist(err) {
+			t.Errorf("empty folder %s left behind: %v", gone, err)
+		}
+	}
+	for _, kept := range []string{"a/keep.txt", "mv.txt"} {
+		if _, err := os.Stat(filepath.Join(s.cfg.RootDir, "7", kept)); err != nil {
+			t.Errorf("%s missing: %v", kept, err)
+		}
+	}
+}
+
 // TestMoveFileAcrossChannels verifies a cross-channel move relocates both the
 // row and the blob, and refuses to overwrite an occupied target (262).
 func TestMoveFileAcrossChannels(t *testing.T) {

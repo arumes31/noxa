@@ -523,6 +523,7 @@ func (s *Server) DeleteFile(ctx context.Context, channelID int64, folder, name s
 			zap.Error(err),
 		)
 	}
+	pruneEmptyDirs(root, filepath.Dir(blobPath(channelID, folder, name)))
 	return nil
 }
 
@@ -627,6 +628,12 @@ func (s *Server) MoveFile(ctx context.Context, channelID int64, folder, name str
 	defer func() { _ = root.Close() }()
 	oldPath := blobPath(channelID, folder, name)
 	newPath := blobPath(newChannelID, newFolder, newName)
+	// Whichever side ends up empty (the source after a move, the created
+	// target after a failure) must not stay behind as an uncounted directory.
+	defer func() {
+		pruneEmptyDirs(root, filepath.Dir(newPath))
+		pruneEmptyDirs(root, filepath.Dir(oldPath))
+	}()
 	if err := root.MkdirAll(filepath.Dir(newPath), 0o700); err != nil {
 		return fmt.Errorf("creating target folder: %w", err)
 	}
