@@ -1255,12 +1255,31 @@ func blobPath(channelID int64, folder, name string) string {
 	return filepath.Join(strconv.FormatInt(channelID, 10), filepath.FromSlash(folder), name)
 }
 
-// pruneEmptyDirs removes dir and its parents while they are empty, stopping
-// below the channel directory (the first path component), which stays.
-// A non-empty directory makes Remove fail and ends the walk.
-func pruneEmptyDirs(root *os.Root, dir string) {
+// firstMissingDir returns the shallowest ancestor of dir (dir included,
+// the channel directory excluded) that does not exist yet, or "" when the
+// whole chain exists. MkdirAll(dir) creates exactly that ancestor and below.
+func firstMissingDir(root *os.Root, dir string) string {
+	missing := ""
+	for ; filepath.Dir(dir) != "."; dir = filepath.Dir(dir) {
+		if _, err := root.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		missing = dir
+	}
+	return missing
+}
+
+// pruneEmptyDirs removes dir and its parents while they are empty
+// directories, up to and including top, and never the channel directory
+// (the first path component). Root.Remove also deletes regular files, so
+// each step checks for a directory first; callers hold fileOpsMu, which
+// keeps a checked directory from being replaced by a file before removal.
+func pruneEmptyDirs(root *os.Root, dir, top string) {
 	for filepath.Dir(dir) != "." {
-		if root.Remove(dir) != nil {
+		if info, err := root.Lstat(dir); err != nil || !info.IsDir() || root.Remove(dir) != nil {
+			return
+		}
+		if dir == top {
 			return
 		}
 		dir = filepath.Dir(dir)

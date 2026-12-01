@@ -320,6 +320,33 @@ func TestFailedUploadPrunesCreatedFolders(t *testing.T) {
 	}
 }
 
+// TestFailedUploadKeepsFileBlockingFolder verifies an upload refused because
+// its folder path names an existing file leaves that file in place.
+func TestFailedUploadKeepsFileBlockingFolder(t *testing.T) {
+	fs := newFakeFileStore()
+	addr, s := startServer(t, fs)
+	blocker := filepath.Join(s.cfg.RootDir, "7", "a")
+	if err := os.MkdirAll(filepath.Dir(blocker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	id, token, err := s.InitUpload(context.Background(), 7, "a", "m.txt", 4, "uid-1", 0)
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	conn := dialTransfer(t, addr, id, token)
+	defer func() { _ = conn.Close() }()
+	if st := readStatus(t, conn); st.OK {
+		t.Fatal("upload under a file accepted")
+	}
+	if info, err := os.Lstat(blocker); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("file blocking the folder was removed: %v", err)
+	}
+}
+
 // TestUploadChecksumMismatch verifies a wrong digest aborts the transfer.
 func TestUploadChecksumMismatch(t *testing.T) {
 	fs := newFakeFileStore()

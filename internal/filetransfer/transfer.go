@@ -106,11 +106,15 @@ func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer,
 	// A failed upload must not leave the folder chain it created behind:
 	// folders live in the files table, so empty directories are never reused
 	// or counted, and repeated aborted uploads would exhaust disk inodes.
-	defer func() {
-		if retErr != nil {
-			pruneEmptyDirs(root, filepath.Dir(finalPath))
-		}
-	}()
+	if created := firstMissingDir(root, filepath.Dir(finalPath)); created != "" {
+		defer func() {
+			if retErr != nil {
+				s.fileOpsMu.Lock()
+				pruneEmptyDirs(root, filepath.Dir(finalPath), created)
+				s.fileOpsMu.Unlock()
+			}
+		}()
+	}
 	if err := root.MkdirAll(filepath.Dir(finalPath), 0o700); err != nil {
 		return fmt.Errorf("creating channel dir: %w", err)
 	}
