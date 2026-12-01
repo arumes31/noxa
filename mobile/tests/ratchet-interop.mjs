@@ -102,7 +102,7 @@ test("packaged Chromium worker and native Go exchange authenticated ratchet mess
         const valid = ok(await web({ op: "decrypt", session: b.session, binding: a.envelope.binding, envelope: a.envelope }));
         assert.equal(valid.plaintext, "recoverable", "failed operation leaves input snapshot usable");
         assert.ok((await native({ op: "decrypt", key: Buffer.alloc(32, 99).toString("base64"), session: a.session, binding: a.envelope.binding, envelope: a.envelope })).error, "wrong storage key rejected");
-        assert.match(await readFile(path.join(root, "web/app/ratchet-licenses.txt"), "utf8"), /vodozemac 0\.11\.1/);
+        assert.match(await readFile(path.join(root, "web/app/ratchet-licenses.txt"), "utf8"), /vodozemac 0\.11\.2/);
         await page.evaluate(async () => {
             const controller = new AbortController();
             const pending = globalThis.ratchetTest.apply({ op: "new_account", count: 1, key: new Uint8Array(32).fill(42) }, { signal: controller.signal });
