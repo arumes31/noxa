@@ -133,7 +133,7 @@ func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer,
 		if s.partialIsStoredFile(ctx, tr.ChannelID, tr.Folder, tmpPath) {
 			return errors.New("partial upload path is a stored file")
 		}
-		if f, h, err = openResumablePartial(root, tmpPath, offset, s.fileOpsMu.RLocker()); err != nil {
+		if f, h, err = s.openResumablePartial(root, tr.ChannelID, tmpPath, offset); err != nil {
 			return err
 		}
 		received = offset
@@ -146,11 +146,9 @@ func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer,
 			return fmt.Errorf("generating temporary upload name: %w", err)
 		}
 		tmpPath = finalPath + legacyPartialPrefix + tmpID
-		s.fileOpsMu.RLock()
-		if err = root.MkdirAll(filepath.Dir(finalPath), 0o700); err == nil {
-			f, err = root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		}
-		s.fileOpsMu.RUnlock()
+		f, err = s.mkdirOpen(root, tr.ChannelID, tmpPath, func() (*os.File, error) {
+			return root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		})
 		if err != nil {
 			return fmt.Errorf("creating temp file: %w", err)
 		}
