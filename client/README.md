@@ -124,10 +124,10 @@ Or in Windows PowerShell:
 
 Build output is under `client/build/bin/`. Version metadata comes from the
 source revision and release tags. Custom builds that use the signed updater
-must embed trusted **public** signing keys; see the [root README](../README.md#quick-start).
+must embed trusted **public** signing keys; see the [root README](../docs/guide/server-setup.md#quick-start).
 
 For frontend/native development, configure a local server using the
-[new-server setup](../README.md#new-server-setup), then run `wails dev` from
+[new-server setup](../docs/guide/server-setup.md#new-server-setup), then run `wails dev` from
 `client/`. The frontend expects the native Go bridge; opening the desktop
 frontend in a browser is not a standalone client. Use `mobile/` for the PWA.
 

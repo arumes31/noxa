@@ -34,8 +34,8 @@ export default [
     ],
     related: ['mobile', 'voice-video', 'messaging', 'troubleshooting'],
     sources: [
-      { label: 'Desktop and download information', href: 'https://github.com/arumes31/noxa#-overview' },
-      { label: 'Connection fields and password storage', href: 'https://github.com/arumes31/noxa#2-connect-as-owner-and-grant-administrators' },
+      { label: 'Desktop and download information', href: 'https://github.com/arumes31/noxa#what-noxa-is' },
+      { label: 'Connection fields and password storage', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/server-setup.md#2-connect-as-owner-and-grant-administrators' },
     ],
   },
   {
@@ -63,7 +63,7 @@ export default [
     ],
     related: ['studio', 'getting-started', 'troubleshooting', 'privacy-security'],
     sources: [
-      { label: 'Voice, sharing, microphone recovery, and diagnostics', href: 'https://github.com/arumes31/noxa#features' },
+      { label: 'Voice, sharing, microphone recovery, and diagnostics', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/features.md#features' },
     ],
   },
   {
@@ -91,7 +91,7 @@ export default [
     ],
     related: ['roles-permissions', 'privacy-security', 'mobile', 'troubleshooting'],
     sources: [
-      { label: 'Messaging and collaboration features', href: 'https://github.com/arumes31/noxa#-messaging-and-collaboration' },
+      { label: 'Messaging and collaboration features', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/features.md#-messaging-and-collaboration' },
       { label: 'Chat and discussion frontend', href: 'https://github.com/arumes31/noxa/tree/main/client/frontend/src' },
     ],
   },
@@ -124,8 +124,8 @@ export default [
     ],
     related: ['server-setup', 'configuration', 'messaging', 'troubleshooting'],
     sources: [
-      { label: 'Roles and channel access model', href: 'https://github.com/arumes31/noxa#permissions' },
-      { label: 'Role and channel setup steps', href: 'https://github.com/arumes31/noxa#3-configure-roles-and-member-defaults' },
+      { label: 'Roles and channel access model', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/features.md#permissions' },
+      { label: 'Role and channel setup steps', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/server-setup.md#3-configure-roles-and-member-defaults' },
     ],
   },
   {
@@ -187,7 +187,7 @@ export default [
     ],
     related: ['voice-video', 'privacy-security', 'troubleshooting', 'getting-started'],
     sources: [
-      { label: 'Studio behavior and limits', href: 'https://github.com/arumes31/noxa#studio' },
+      { label: 'Studio behavior and limits', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/features.md#studio' },
       { label: 'Studio controls and messages', href: 'https://github.com/arumes31/noxa/blob/main/client/frontend/src/studio-messages.js' },
     ],
   },
@@ -220,10 +220,10 @@ export default [
     ],
     related: ['getting-started', 'mobile', 'operations', 'roles-permissions'],
     sources: [
-      { label: 'Current encryption protocols and limits', href: 'https://github.com/arumes31/noxa#encryption' },
-      { label: 'Server-first encryption upgrade', href: 'https://github.com/arumes31/noxa#e2ee-upgrade' },
-      { label: 'Certificate rotation and re-linking', href: 'https://github.com/arumes31/noxa#certificate-rotation' },
-      { label: 'Desktop connection and password storage', href: 'https://github.com/arumes31/noxa#2-connect-as-owner-and-grant-administrators' },
+      { label: 'Current encryption protocols and limits', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/security.md#encryption' },
+      { label: 'Server-first encryption upgrade', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/security.md#e2ee-upgrade' },
+      { label: 'Certificate rotation and re-linking', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/configuration.md#certificate-rotation' },
+      { label: 'Desktop connection and password storage', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/server-setup.md#2-connect-as-owner-and-grant-administrators' },
       { label: 'PWA identity backup implementation', href: 'https://github.com/arumes31/noxa/blob/main/mobile/src/core/backup.js' },
     ],
   },
@@ -264,9 +264,9 @@ export default [
     ],
     related: ['getting-started', 'voice-video', 'roles-permissions', 'operations'],
     sources: [
-      { label: 'Connection behavior and diagnostics', href: 'https://github.com/arumes31/noxa#features' },
-      { label: 'Media behavior and recovery', href: 'https://github.com/arumes31/noxa#features' },
-      { label: 'Server operations', href: 'https://github.com/arumes31/noxa#operations' },
+      { label: 'Connection behavior and diagnostics', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/features.md#features' },
+      { label: 'Media behavior and recovery', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/features.md#features' },
+      { label: 'Server operations', href: 'https://github.com/arumes31/noxa/blob/main/docs/guide/operations.md#operations' },
     ],
   },
 ];

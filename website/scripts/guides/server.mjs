@@ -96,7 +96,7 @@ docker compose exec noxa wget -qO- http://127.0.0.1:12337/readyz</code></pre>
     ],
     related: ['configuration', 'roles-permissions', 'operations'],
     sources: [
-      { label: 'Repository setup reference', href: `${repository}#new-server-setup` },
+      { label: 'Repository setup reference', href: `${repository}/blob/main/docs/guide/server-setup.md#new-server-setup` },
       { label: 'Docker Compose services', href: `${repository}/blob/main/docker-compose.yml` },
       { label: 'Database role provisioning script', href: `${repository}/blob/main/scripts/provision-database-roles.sql` },
     ],
@@ -194,7 +194,7 @@ docker compose -f docker-compose.yml -f compose.media.yml --profile mobile logs 
     ],
     related: ['server-setup', 'operations', 'troubleshooting'],
     sources: [
-      { label: 'Configuration reference', href: `${repository}#configuration` },
+      { label: 'Configuration reference', href: `${repository}/blob/main/docs/guide/configuration.md#configuration` },
       { label: 'Environment sample', href: `${repository}/blob/main/.env.example` },
       { label: 'Configuration schema and validation', href: `${repository}/blob/main/internal/config/config.go` },
     ],
@@ -251,7 +251,7 @@ docker compose exec noxa wget -qO- http://127.0.0.1:12337/readyz</code></pre>
     ],
     related: ['server-setup', 'configuration', 'troubleshooting'],
     sources: [
-      { label: 'Repository operations reference', href: `${repository}#operations` },
+      { label: 'Repository operations reference', href: `${repository}/blob/main/docs/guide/operations.md#operations` },
       { label: 'Compose backup service', href: `${repository}/blob/main/docker-compose.yml` },
       { label: 'Backup implementation', href: `${repository}/blob/main/scripts/postgres-backup.sh` },
     ],
@@ -305,7 +305,7 @@ quit</code></pre>
     ],
     related: ['roles-permissions', 'configuration', 'operations'],
     sources: [
-      { label: 'ServerQuery reference', href: `${repository}#serverquery` },
+      { label: 'ServerQuery reference', href: `${repository}/blob/main/docs/guide/serverquery.md#serverquery` },
       { label: 'Account provisioning tool', href: `${repository}/tree/main/cmd/adduser` },
       { label: 'Server configuration', href: `${repository}/blob/main/config.yaml` },
     ],
