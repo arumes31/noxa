@@ -118,6 +118,7 @@ func (a *App) StartNativeCallShareForTab(tabID string, req NativeCallShareReques
 	}
 	n := &nativeShare{cm: cm, keys: cm.callKeys(req.CallID, "screen"), audioKeys: cm.callKeys(req.CallID, "screenaudio"),
 		req: req.NativeShareRequest, stop: make(chan struct{}), audioMode: req.Audio, audioWindow: req.Source.Window,
+		hdrToneMap: a.shareHDRToneMap(),
 		// No publication: a call viewer gets frames as soon as it connects.
 		upload: true, generation: 1}
 	n.call = &nativeCall{share: n, callID: req.CallID, servers: servers, policy: webrtc.ICETransportPolicyRelay, peers: map[string]*nativeCallPeer{}}

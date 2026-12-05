@@ -213,19 +213,26 @@ type capturer struct {
 	d                   *device
 	item, pool, session uintptr
 	poolW, poolH        int32
+	format              uintptr  // the frame pool's pixel format
+	hdr                 *painter // scRGB frames are tone-mapped through it (nil: BGRA frames as they are)
 }
 
 type sizeInt32 struct{ W, H int32 }
 
 func (s sizeInt32) packed() uintptr { return uintptr(uint32(s.W)) | uintptr(uint32(s.H))<<32 }
 
-func newCapturer(d *device, src Source) (*capturer, error) {
+// newCapturer opens a capture session. hdr (nil everywhere but a monitor share
+// with HDR tone mapping) makes the frame pool deliver scRGB half floats.
+func newCapturer(d *device, src Source, hdr *painter) (*capturer, error) {
 	interop, err := activationFactory("Windows.Graphics.Capture.GraphicsCaptureItem", &iidIGraphicsCaptureItemInterop)
 	if err != nil {
 		return nil, err
 	}
 	defer release(interop)
-	c := &capturer{d: d}
+	c := &capturer{d: d, format: dxgiFormatB8G8R8A8, hdr: hdr}
+	if hdr != nil {
+		c.format = dxgiFormatRGBA16F
+	}
 	if src.Window != 0 {
 		if alive, _ := WindowState(src.Window); !alive {
 			return nil, ErrSourceClosed
@@ -250,7 +257,7 @@ func newCapturer(d *device, src Source) (*capturer, error) {
 		return nil, err
 	}
 	defer release(statics)
-	if hr := vcall(statics, 6, d.winrt, dxgiFormatB8G8R8A8, 2, size.packed(), uintptr(unsafe.Pointer(&c.pool))); hr.failed() { // #nosec G103
+	if hr := vcall(statics, 6, d.winrt, c.format, 2, size.packed(), uintptr(unsafe.Pointer(&c.pool))); hr.failed() { // #nosec G103
 		c.close()
 		return nil, hr.err("CreateFreeThreaded")
 	}
@@ -315,17 +322,26 @@ func (c *capturer) latest(use func(tex uintptr, w, h uint32)) (bool, error) {
 	if content.W != c.poolW || content.H != c.poolH {
 		// Window resized: future frames use a pool of the new size.
 		if content.W > 0 && content.H > 0 {
-			vcall(c.pool, 6, c.d.winrt, dxgiFormatB8G8R8A8, 2, content.packed()) // Recreate
+			vcall(c.pool, 6, c.d.winrt, c.format, 2, content.packed()) // Recreate
 			c.poolW, c.poolH = content.W, content.H
 		}
 	}
 	if w > 0 && h > 0 {
+		if c.hdr != nil {
+			if err := c.hdr.load(tex, int(w), int(h), dxgiFormatRGBA16F); err != nil {
+				return false, err
+			}
+			tex = c.hdr.paint(gpuTexture{}, 0, 0)
+		}
 		use(tex, w, h)
 	}
 	return true, nil
 }
 
 func (c *capturer) close() {
+	if c.hdr != nil {
+		c.hdr.close()
+	}
 	closeWinRT(c.session)
 	closeWinRT(c.pool)
 	closeWinRT(c.item)

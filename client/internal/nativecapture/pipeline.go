@@ -64,6 +64,9 @@ type Config struct {
 	Scene                     Scene
 	Overlays                  []*image.NRGBA
 	CanvasWidth, CanvasHeight int
+	// HDRToneMap (experimental, monitor shares): a monitor in HDR mode is
+	// captured in scRGB and tone-mapped to SDR (tonemap.go).
+	HDRToneMap bool
 }
 
 // Frame is one encoded H.264 access unit (Annex-B, as the encoder wrote it).

@@ -993,6 +993,9 @@ function pageStreams() {
     cameraTest.append(timingNote("localPreview", [cameraBtn]), cameraBtn, preview, cameraStatus);
     el.appendChild(cameraTest);
     return page(group(t("settings.camera"), "camera", el),
+        group(t("settings.group.share"), "share",
+            row(t("settings.share.hdr"), checkbox(s.share_hdr_tone_map === true, value => { s.share_hdr_tone_map = value; }), "",
+                { key: "share_hdr_tone_map", help: t("settings.share.hdr.help") })),
         group(t("settings.group.codecs"), "codecs", createVideoCodecCapabilities()));
 }
 

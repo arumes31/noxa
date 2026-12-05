@@ -16,7 +16,7 @@ export const SETTINGS_CATEGORIES = Object.freeze([
     ] },
     { id: "streams", icon: "streams", rail: "main", keys: [
         "camera_device_id", "camera_background", "camera_background_scene", "camera_background_image",
-        "camera_blur_strength", "camera_mirror_preview", "camera_fps",
+        "camera_blur_strength", "camera_mirror_preview", "camera_fps", "share_hdr_tone_map",
     ] },
     { id: "overlay", icon: "layers", rail: "main", keys: [
         "gaming_overlay", "gaming_overlay_monitor", "gaming_overlay_position", "gaming_overlay_x", "gaming_overlay_y",

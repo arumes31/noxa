@@ -185,9 +185,9 @@ func (s *Session) run(ready chan<- error) {
 		}
 		capt, err = newCompositor(d, w, h, s.studio)
 	case s.cfg.Source.Window != 0:
-		capt, err = newCapturer(d, s.cfg.Source)
+		capt, err = newCapturer(d, s.cfg.Source, nil)
 	default:
-		capt, err = newMonitorCapture(d, s.cfg.Source)
+		capt, err = newMonitorCapture(d, s.cfg.Source, s.cfg.HDRToneMap)
 	}
 	if err != nil {
 		ready <- err

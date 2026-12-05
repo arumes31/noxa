@@ -44,6 +44,9 @@ type painter struct {
 	in  gpuTexture // the newest picture
 	out gpuTexture
 	rtv uintptr
+	// white > 0: the picture is scRGB and is tone-mapped to SDR with this SDR
+	// white level (hdr_windows.go).
+	white float32
 }
 
 // load copies the w x h tex of format into the painter's own sampled texture.
@@ -68,7 +71,11 @@ func (p *painter) paint(cursor gpuTexture, x, y int32) uintptr {
 	w, h := float32(p.in.w), float32(p.in.h)
 	full := [4]float32{0, 0, 1, 1}
 	p.gfx.begin(p.rtv, p.in.w, p.in.h)
-	p.gfx.quad(p.in.srv, quadConstants{dst: full, uv: full, flags: [4]float32{1, 0, 1, 0}})
+	if p.white > 0 {
+		p.gfx.toneMap(p.in.srv, p.white)
+	} else {
+		p.gfx.quad(p.in.srv, quadConstants{dst: full, uv: full, flags: [4]float32{1, 0, 1, 0}})
+	}
 	if cursor.srv != 0 {
 		dst := [4]float32{float32(x) / w, float32(y) / h, float32(cursor.w) / w, float32(cursor.h) / h}
 		p.gfx.quad(cursor.srv, quadConstants{dst: dst, uv: full, flags: [4]float32{1, 0, 0, 0}})
@@ -98,28 +105,46 @@ type duplicator struct {
 	shown  bool
 }
 
-func newDuplicator(d *device, gfx *quadShader, monitor uintptr) (*duplicator, error) {
+// newDuplicator duplicates monitor. With toneMap, a monitor in HDR mode is
+// duplicated in scRGB and tone-mapped; where that is refused it is duplicated
+// as SDR like any other.
+func newDuplicator(d *device, gfx *quadShader, monitor uintptr, toneMap bool) (*duplicator, error) {
 	adapter, output := monitorOutput(monitor)
 	if output == 0 {
 		return nil, errors.New("monitor has no DXGI output")
 	}
 	release(adapter)
 	defer release(output)
-	out1, err := queryInterface(output, &iidIDXGIOutput1)
-	if err != nil {
-		return nil, err
-	}
-	defer release(out1)
 	u := &duplicator{d: d, paint: painter{d: d, gfx: gfx}}
-	// Fails unless d sits on the adapter driving the monitor (newDevice prefers it).
-	if hr := vcall(out1, 22, d.dev, uintptr(unsafe.Pointer(&u.dup))); hr.failed() { // #nosec G103 -- IDXGIOutput1::DuplicateOutput
-		return nil, hr.err("DuplicateOutput")
+	want := uint32(dxgiFormatB8G8R8A8)
+	if toneMap {
+		if white, hdr := outputHDR(output); hdr && gfx.enableHDR() == nil {
+			if out5, err := queryInterface(output, &iidIDXGIOutput5); err == nil {
+				format := uint32(dxgiFormatRGBA16F)
+				// #nosec G103 -- IDXGIOutput5::DuplicateOutput1(device, flags, format count, formats, out)
+				if vcall(out5, 26, d.dev, 0, 1, uintptr(unsafe.Pointer(&format)), uintptr(unsafe.Pointer(&u.dup))).succeeded() {
+					u.paint.white, want = white, format
+				}
+				release(out5)
+			}
+		}
+	}
+	if u.dup == 0 {
+		out1, err := queryInterface(output, &iidIDXGIOutput1)
+		if err != nil {
+			return nil, err
+		}
+		defer release(out1)
+		// Fails unless d sits on the adapter driving the monitor (newDevice prefers it).
+		if hr := vcall(out1, 22, d.dev, uintptr(unsafe.Pointer(&u.dup))); hr.failed() { // #nosec G103 -- IDXGIOutput1::DuplicateOutput
+			return nil, hr.err("DuplicateOutput")
+		}
 	}
 	var desc outduplDesc
 	vcall(u.dup, 7, uintptr(unsafe.Pointer(&desc))) // #nosec G103 -- IDXGIOutputDuplication::GetDesc
 	// shortcut: a rotated monitor's image arrives unrotated, so it stays with
 	// WGC; rotate in the painter if exclusive-fullscreen portrait games matter.
-	if desc.Rotation > 1 || desc.Format != dxgiFormatB8G8R8A8 || desc.Width == 0 || desc.Height == 0 {
+	if desc.Rotation > 1 || desc.Format != want || desc.Width == 0 || desc.Height == 0 {
 		u.close()
 		return nil, fmt.Errorf("desktop duplication: unsupported output (rotation %d, format %d)", desc.Rotation, desc.Format)
 	}
@@ -205,6 +230,7 @@ func (u *duplicator) close() {
 type monitorCapture struct {
 	d         *device
 	monitor   uintptr
+	toneMap   bool // Config.HDRToneMap
 	wgc       *capturer
 	gfx       *quadShader // for the duplicator, created with the first one
 	dup       *duplicator
@@ -214,12 +240,32 @@ type monitorCapture struct {
 	exclusive bool
 }
 
-func newMonitorCapture(d *device, src Source) (*monitorCapture, error) {
-	wgc, err := newCapturer(d, src)
-	if err != nil {
+// newMonitorCapture opens the capture of a monitor. With toneMap (the
+// experimental setting) a monitor in HDR mode is captured in scRGB and
+// tone-mapped to SDR; HDR mode is read here and whenever a duplication opens.
+func newMonitorCapture(d *device, src Source, toneMap bool) (*monitorCapture, error) {
+	m := &monitorCapture{d: d, monitor: sourceMonitor(src), toneMap: toneMap, lastWGC: time.Now()}
+	var hdr *painter
+	if toneMap {
+		if white, on := monitorHDR(m.monitor); on {
+			var err error
+			if m.gfx, err = newQuadShader(d); err == nil {
+				err = m.gfx.enableHDR()
+			}
+			if err != nil {
+				log.Printf("native capture: HDR tone mapping unavailable: %v", err)
+			} else {
+				log.Printf("native capture: HDR monitor, tone mapping with SDR white %.2f", white)
+				hdr = &painter{d: d, gfx: m.gfx, white: white}
+			}
+		}
+	}
+	var err error
+	if m.wgc, err = newCapturer(d, src, hdr); err != nil {
+		m.close()
 		return nil, err
 	}
-	return &monitorCapture{d: d, monitor: sourceMonitor(src), wgc: wgc, lastWGC: time.Now()}, nil
+	return m, nil
 }
 
 func (m *monitorCapture) latest(use func(tex uintptr, w, h uint32)) (bool, error) {
@@ -274,7 +320,7 @@ func (m *monitorCapture) open(now time.Time) {
 		m.gfx, err = newQuadShader(m.d)
 	}
 	if err == nil {
-		m.dup, err = newDuplicator(m.d, m.gfx, m.monitor)
+		m.dup, err = newDuplicator(m.d, m.gfx, m.monitor, m.toneMap)
 	}
 	if err != nil {
 		m.lost(now, err)
@@ -317,8 +363,10 @@ func (m *monitorCapture) closeDuplicator() {
 
 func (m *monitorCapture) close() {
 	m.closeDuplicator()
+	if m.wgc != nil {
+		m.wgc.close()
+	}
 	if m.gfx != nil {
 		m.gfx.close()
 	}
-	m.wgc.close()
 }

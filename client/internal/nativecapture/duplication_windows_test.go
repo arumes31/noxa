@@ -39,7 +39,7 @@ func TestMonitorCaptureFallsBackToDesktopDuplication(t *testing.T) {
 		t.Skipf("no D3D11 device: %v", err)
 	}
 	defer d.close()
-	m, err := newMonitorCapture(d, src)
+	m, err := newMonitorCapture(d, src, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -143,10 +143,11 @@ type compositor struct {
 type quadShader struct {
 	d                         *device
 	vs, ps, cb, sampler, blnd uintptr
+	hdr                       uintptr // the tone-mapping pixel shader, see enableHDR
 }
 
-func compileShader(entry, target string) (uintptr, error) {
-	src := []byte(compositorHLSL)
+func compileShader(source, entry, target string) (uintptr, error) {
+	src := []byte(source)
 	e, _ := windows.BytePtrFromString(entry)
 	tg, _ := windows.BytePtrFromString(target)
 	var code, msgs uintptr
@@ -208,12 +209,12 @@ func newQuadShader(d *device) (*quadShader, error) {
 }
 
 func (c *quadShader) init() error {
-	vsBlob, err := compileShader("vs", "vs_4_0")
+	vsBlob, err := compileShader(compositorHLSL, "vs", "vs_4_0")
 	if err != nil {
 		return err
 	}
 	defer release(vsBlob)
-	psBlob, err := compileShader("ps", "ps_4_0")
+	psBlob, err := compileShader(compositorHLSL, "ps", "ps_4_0")
 	if err != nil {
 		return err
 	}
@@ -381,7 +382,7 @@ func (c *compositor) syncSources() {
 		want[src] = true
 		if c.displays[src] == nil {
 			feed := &displayFeed{}
-			capt, err := newCapturer(c.d, src)
+			capt, err := newCapturer(c.d, src, nil)
 			if err != nil {
 				feed.dead = true // closed window or missing monitor: neutral
 			}
@@ -622,7 +623,7 @@ func (c *compositor) close() {
 }
 
 func (c *quadShader) close() {
-	for _, p := range []*uintptr{&c.blnd, &c.sampler, &c.cb, &c.ps, &c.vs} {
+	for _, p := range []*uintptr{&c.blnd, &c.sampler, &c.cb, &c.hdr, &c.ps, &c.vs} {
 		release(*p)
 		*p = 0
 	}
