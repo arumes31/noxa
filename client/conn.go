@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"noxa/internal/auth"
 	"noxa/internal/framecrypt"
 	"noxa/internal/netproto"
+	"noxa/internal/tlscert"
 	"noxa/internal/version"
 )
 
@@ -1616,4 +1618,41 @@ func readOfType(conn net.Conn, timeout time.Duration, wanted ...netproto.Message
 // decodeJSON is a small helper for the bound API.
 func decodeJSON(f *netproto.Frame, v any) error {
 	return json.Unmarshal(f.Payload, v)
+}
+
+// tlsConfig checks the server certificate against the TOFU store on either
+// transport and records it in d.
+func (d *pinnedDial) tlsConfig(ks *knownServers, canonicalAddr string) *tls.Config {
+	return &tls.Config{
+		// #nosec G402 -- VerifyConnection enforces the TOFU pin on every full or resumed handshake.
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+		CurvePreferences:   tlscert.CurvePreferences(),
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return fmt.Errorf("server presented no TLS certificate")
+			}
+			leaf := state.PeerCertificates[0]
+			d.fingerprint = tlscert.FingerprintDER(leaf.Raw)
+			d.certDER = append(d.certDER[:0], leaf.Raw...)
+			d.notBefore = leaf.NotBefore
+			d.notAfter = leaf.NotAfter
+			if ks == nil {
+				return nil
+			}
+			status, err := ks.verify(canonicalAddr, d.fingerprint)
+			if err != nil {
+				return fmt.Errorf("TLS trust store unavailable: %w", err)
+			}
+			switch status {
+			case trustUnknown:
+				d.firstSeen = true
+				return nil
+			case trustMismatch:
+				return errFingerprintMismatch
+			default:
+				return nil
+			}
+		},
+	}
 }
