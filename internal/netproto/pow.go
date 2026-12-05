@@ -134,7 +134,15 @@ func ParseRestartingReason(reason string) (int, bool) {
 	return n, true
 }
 
-// IngressShieldStatus reports the shield to operators (ServerQuery).
+// MsgIngressShield reads the shield (empty override) or forces it; the server
+// answers with MsgIngressShieldResult. Both need manage_server.
+const (
+	MsgIngressShield        MessageType = 209 // client -> server: IngressShieldSet
+	MsgIngressShieldResult  MessageType = 210 // server -> client: IngressShieldStatus
+	CapabilityIngressShield             = "ingress_shield_control_v1"
+)
+
+// IngressShieldStatus reports the shield to operators (ServerQuery and clients).
 type IngressShieldStatus struct {
 	Mode string `json:"mode"`
 	// Override is "on" or "off" while an operator forces the shield, else "auto".

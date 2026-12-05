@@ -3568,6 +3568,26 @@ export namespace netproto {
 	        this.video_max_height = source["video_max_height"];
 	    }
 	}
+	export class IngressShieldStatus {
+	    mode: string;
+	    override: string;
+	    active: boolean;
+	    until_unix?: number;
+	    difficulty: number;
+
+	    static createFrom(source: any = {}) {
+	        return new IngressShieldStatus(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.mode = source["mode"];
+	        this.override = source["override"];
+	        this.active = source["active"];
+	        this.until_unix = source["until_unix"];
+	        this.difficulty = source["difficulty"];
+	    }
+	}
 	export class MediaLimitsSaved {
 	    revision: number;
 	    video_max_bitrate: number;

@@ -1438,6 +1438,8 @@ func (s *TCPServer) dispatch(ctx context.Context, client *Client, f *netproto.Fr
 		return s.handleServerConfigSet(ctx, client, f)
 	case netproto.MsgMediaLimitsSet:
 		return s.handleMediaLimitsSet(ctx, client, f)
+	case netproto.MsgIngressShield:
+		return s.handleIngressShield(ctx, client, f)
 	case netproto.MsgPreKeyPublish:
 		return s.handlePreKeyPublish(ctx, client, f)
 	case netproto.MsgPreKeyQuery:

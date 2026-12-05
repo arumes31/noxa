@@ -1030,6 +1030,10 @@ export function SetHotkeys(arg1, arg2, arg3) {
   return window['go']['main']['App']['SetHotkeys'](arg1, arg2, arg3);
 }
 
+export function IngressShieldForTab(arg1, arg2) {
+  return window['go']['main']['App']['IngressShieldForTab'](arg1, arg2);
+}
+
 export function SetMediaLimitsForTab(arg1, arg2) {
   return window['go']['main']['App']['SetMediaLimitsForTab'](arg1, arg2);
 }
