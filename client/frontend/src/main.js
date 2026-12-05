@@ -3291,7 +3291,7 @@ function applyVoiceState() {
 
 // Voice monitor: a UI-only level feed for talking-while-muted warnings,
 // presence, and the talking-to-empty-channel hint.
-let mutedTalkStreak = 0, emptyStreak = 0, lastEmptyWarn = 0;
+let mutedTalkStreak = 0, emptyStreak = 0, lastEmptyWarn = 0, lastMutedWarn = 0;
 let voiceMonitorTrack = null;
 let voiceMonitorSource = null;
 
@@ -3385,6 +3385,9 @@ function stopVoiceMonitor() {
 
 // (26) Keep the blocked-speech warning beside the microphone control.
 function warnMutedTalking() {
+    // One reminder per 30 minutes: it stays until the speech stops, then keeps quiet.
+    if (mutedTalkStreak !== 11 || Date.now() - lastMutedWarn < 30 * 60000) return;
+    lastMutedWarn = Date.now();
     const b = $("mic-warning");
     b.textContent = t(state.muted ? "polish.mutedSpeech" : "polish.pttSpeech");
     b.classList.remove("hidden");
