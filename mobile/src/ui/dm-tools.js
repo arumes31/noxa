@@ -8,7 +8,7 @@ import { t } from "../i18n.js";
 import { clock, h, sheet, toast } from "./dom.js";
 import { icon } from "./icons.js";
 import { panel } from "./conversation-tools.js";
-import { SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest } from "../core/safety-qr.js";
+import { SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest } from "../../../shared/safety-qr.js";
 import { qrSvg } from "./qr-image.js";
 import { scanQR } from "./qr-scanner.js";
 

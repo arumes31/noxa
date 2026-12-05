@@ -7,7 +7,7 @@ globalThis.self = globalThis;
 globalThis.onmessage = null;
 globalThis.postMessage = () => {};
 await import("livekit-client/e2ee-worker");
-const { installMediaE2EEWorker } = await import("../src/media-e2ee-core.js");
+const { installMediaE2EEWorker } = await import("../../../shared/media-e2ee-core.js");
 const { MediaE2EE } = await import("../src/media-e2ee.js");
 
 let page = null; const direct = [];

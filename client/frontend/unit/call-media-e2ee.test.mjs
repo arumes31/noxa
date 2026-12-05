@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CALL_E2EE_MARKER, CALL_FEATURES, CallMediaE2EE, ScreenSubReceiver, advertisesScreenSub, announcesCallE2EE, callCodecPreferences, callRoster, callScreenSlots, callTransceiverSlots } from "../src/call-media-e2ee.js";
-import { MediaKeyEngine, buildMediaKeyBody, callScopeKey, inChannel, mediaScopeOf, normalizeScopeKey, parseMediaKeyControl, recipientsOf, senderPid } from "../src/media-keys.js";
+import { MediaKeyEngine, buildMediaKeyBody, callScopeKey, inChannel, mediaScopeOf, normalizeScopeKey, parseMediaKeyControl, recipientsOf, senderPid } from "../../../shared/media-keys.js";
 
 const CALL = "8f0a2c1e-4b8d-4d6e-9a51-3c2b1a0f9e77";
 const flush = async (n = 30) => { for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 0)); };

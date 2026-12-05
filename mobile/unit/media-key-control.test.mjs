@@ -3,7 +3,7 @@
 // archive form keeps no key material.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildMediaKeyBody, MediaKeyEngine, parseMediaKeyControl } from "../src/core/media-e2ee/media-keys.js";
+import { buildMediaKeyBody, MediaKeyEngine, parseMediaKeyControl } from "../../shared/media-keys.js";
 import { controlArchiveBody, judgeControl, validateControlSend } from "../src/core/olm-admission.js";
 
 const keys = Object.fromEntries(["mic", "cam", "screen", "screenaudio"].map((slot, i) => [slot, new Uint8Array(32).fill(i + 7)]));

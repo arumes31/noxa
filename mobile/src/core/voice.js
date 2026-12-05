@@ -23,8 +23,8 @@ import * as settings from "./settings.js";
 import { LevelMeter, Mixer, installAudioUnlock } from "./voice-audio.js";
 import { MutedTalkingWarning, PushToTalkLatch, VoiceGate, parseKeyKind, playbackGain } from "./voice-gate.js";
 import { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, MediaSession, MediaSessionError } from "./media-e2ee/media-session.js";
-import { MediaKeyStartupInbox } from "./media-e2ee/media-keys.js";
-import { createResumeWatches } from "./stream-resume.js";
+import { MediaKeyStartupInbox } from "../../../shared/media-keys.js";
+import { createResumeWatches } from "../../../shared/stream-resume.js";
 
 // Watches to restore after a session resume (stream_watch_resume); shared by
 // the Voice of the old and of the new session.

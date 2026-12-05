@@ -5,7 +5,7 @@ import { icon } from "./icons.js";
 import { copyToClipboard } from "./clipboard.js";
 import { formatBytes, formatBitrate, formatDuration, measured, summarizeMedia, summarizeVideoProcessing } from "./connection-stats.js";
 import { t } from "./i18n.js";
-import { samplePeerStats } from "./peer-stats.js";
+import { samplePeerStats } from "../../../shared/peer-stats.js";
 
 const V = () => window.__noxa;
 let currentOverlay = null;

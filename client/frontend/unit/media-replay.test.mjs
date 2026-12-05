@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MediaReplayWindow } from "../src/media-replay.js";
+import { MediaReplayWindow } from "../../../shared/media-replay.js";
 
 function iv(ssrc, timestamp, counter = 0) {
     const bytes = new Uint8Array(12), view = new DataView(bytes.buffer);
@@ -37,7 +37,7 @@ test("invalid and exhausted windows fail closed", () => {
 });
 
 test("replay verdicts distinguish duplicates, too-old frames and a full window", async () => {
-    const { MediaReplayWindow } = await import("../src/media-replay.js");
+    const { MediaReplayWindow } = await import("../../../shared/media-replay.js");
     const iv = (ssrc, ts, n) => { const b = new Uint8Array(12); const v = new DataView(b.buffer); v.setUint32(0, ssrc); v.setUint32(4, ts); v.setUint32(8, n); return b; };
     const w = new MediaReplayWindow({ maxSources: 1, maxFrames: 3, timestampWindow: 1000 });
     assert.equal(w.check(iv(1, 5000, 1)), "ok");

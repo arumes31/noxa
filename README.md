@@ -1317,6 +1317,7 @@ noxa/
 │   └── webrtc/                 # Pion WebRTC SFU, routing and RTCP diagnostics
 ├── mobile/                     # Installable PWA, service worker and browser tests
 ├── proto/                      # Protobuf sources and Buf generation policy
+├── shared/                     # JavaScript modules imported by both the desktop frontend and the PWA
 ├── v1/                         # Generated Go protocol code
 ├── website/                    # Static product/download site and its tests
 ├── .github/

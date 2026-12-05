@@ -1,6 +1,6 @@
 // Package framecrypt encrypts H.264 frames for encrypted channel media
 // ("noxa-media-e2ee-v1") byte-identically to the pinned LiveKit 2.23.0
-// FrameCryptor used by the webview (client/frontend/src/media-e2ee-core.js):
+// FrameCryptor used by the webview (shared/media-e2ee-core.js):
 // AES-128-GCM keyed by HKDF-SHA256(salt "LKFrameEncryptionKey", 128 zero info
 // bytes), clear header through the first slice header byte (start codes
 // normalized to 4 bytes, authenticated as AAD), IV = SSRC | RTP timestamp |

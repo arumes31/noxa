@@ -1,6 +1,6 @@
 import { nativeSenderRow } from "./native-share.js";
 import { vendorLabel } from "./encoder-vendor.js";
-import { softwareShareNotice } from "./hardware-video.js";
+import { softwareShareNotice } from "../../../shared/hardware-video.js";
 import { saveStreamDiagnostics } from "./stream-diagnostic-export.js";
 import { redactPairingSecrets } from "./secret-redaction.js";
 import { diagnosticSample, mountStreamDiagnosticRecording } from "./stream-diagnostic-recording.js";
@@ -10,7 +10,7 @@ import { mediaScopeIsCurrent } from "./media-controls.js";
 import { copyToClipboard } from "./clipboard.js";
 import { formatBitrate } from "./connection-stats.js";
 import { collectVideoSenders, videoSenderRecordingIdentity, primaryVideoSender, videoSenderEncodingSettings, videoSenderCaptureSettings } from "./video-sender-stats.js";
-import { sampleSenderStats } from "./peer-stats.js";
+import { sampleSenderStats } from "../../../shared/peer-stats.js";
 import { publicationUploadActive } from "./stream-publication.js";
 import { summarizeStreamHealth, renderStreamHealth } from "./stream-health.js";
 import "./share-status.css";

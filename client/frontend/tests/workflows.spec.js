@@ -1,4 +1,4 @@
-import { expect, test, chooseShareOption } from "./fixtures.js";
+import { expect, test, chooseShareOption, sharedModule } from "./fixtures.js";
 
 test.describe("Midnight workspace concepts", () => {
     test.beforeEach(async ({ page }) => {
@@ -13142,8 +13142,8 @@ for (const cancelled of [false, true]) test(`early channel keys during desktop m
         window.__startupAttempt = v.ensureVoiceForChannel();
     });
     await expect.poll(() => page.evaluate(() => typeof window.__finishStartupMic)).toBe("function");
-    await page.evaluate(async cancelled => {
-        const { buildMediaKeyBody } = await import("/src/media-keys.js");
+    await page.evaluate(async ([cancelled, url]) => {
+        const { buildMediaKeyBody } = await import(url);
         const body = buildMediaKeyBody({ channelID: 42, epoch: 98765, nowSeconds: Math.floor(Date.now()/1000), client: "peer", session: "session", kid: 0, members: "digest", count: 2,
             keys: Object.fromEntries(["mic", "cam", "screen", "screenaudio"].map(s => [s, new Uint8Array(32).fill(5)])) });
         const event = { ...body, sender: "peer-user", sender_device: "peer-device" };
@@ -13151,7 +13151,7 @@ for (const cancelled of [false, true]) test(`early channel keys during desktop m
         if (cancelled) window.__noxa.resetVoiceSession();
         window.__finishStartupMic();
         await window.__startupAttempt;
-    }, cancelled);
+    }, [cancelled, sharedModule("media-keys.js")]);
     expect(await page.evaluate(() => window.__startupReceived)).toEqual(cancelled ? [] : [98765]);
     await page.evaluate(() => window.__noxa.resetVoiceSession());
 });

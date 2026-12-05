@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
     SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest, parseSafetyPayload,
-} from "../src/safety-qr.js";
+} from "../../../shared/safety-qr.js";
 import { DESKTOP_PACKAGES, frontendNotices } from "../../../tools/frontend-notices.mjs";
 
 const digest = "ab".repeat(32);
@@ -58,12 +57,6 @@ test("the fingerprint digest is the same on both sides and changes with any key"
     assert.notEqual(await fingerprintPairDigest({ ...a, fingerprint: "1234 abcd 5678 ef91" }, b), ab);
     assert.notEqual(await fingerprintPairDigest({ ...a, uniqueID: "alicia" }, b), ab);
     await assert.rejects(fingerprintPairDigest({ ...a, fingerprint: "" }, b), TypeError);
-});
-
-test("the desktop and mobile copies of the module are identical", () => {
-    const desktop = readFileSync(fileURLToPath(new URL("../src/safety-qr.js", import.meta.url)), "utf8");
-    const mobile = readFileSync(fileURLToPath(new URL("../../../mobile/src/core/safety-qr.js", import.meta.url)), "utf8");
-    assert.equal(mobile.replace(/\r\n/g, "\n"), desktop.replace(/\r\n/g, "\n"));
 });
 
 test("third-party notices cover the desktop's QR decoder", () => {
