@@ -32,6 +32,8 @@ export function updateShareViewers(streams) {
     if (!s || !current(s)) return;
     const own = streams.find(stream => stream.publisher_id === s.scope.clientID && stream.slot === "screen" && stream.generation === s.generation);
     s.viewers = Number.isSafeInteger(own?.viewer_count) && own.viewer_count >= 0 ? own.viewer_count : null;
+    // Names of the viewers this client may see; the count can be higher (invisible members).
+    s.viewerNames = (own?.viewers || []).map(id => window.__noxa.state.clients?.find(c => c.client_id === id)?.nickname).filter(Boolean).join(", ");
     render(s);
 }
 
@@ -107,7 +109,7 @@ function render(s) {
     const dimensions = sample?.width > 0 && sample?.height > 0 ? `${sample.width} × ${sample.height}` : "—";
     const fps = Number.isFinite(sample?.sent_fps) ? `${Math.round(sample.sent_fps)} fps` : "— fps";
     const audio = s.stream.getAudioTracks().some(track => track.readyState === "live" && track.enabled);
-    const viewers = s.viewers === null ? t("share.viewersUnknown") : s.viewers === 0 ? t("share.noViewers") : t("share.viewers", { count: s.viewers });
+    const viewers = s.viewers === null ? t("share.viewersUnknown") : s.viewers === 0 ? t("share.noViewers") : t("share.viewers", { count: s.viewers }) + (s.viewerNames ? ` (${s.viewerNames})` : "");
     const audioText = t(!audio ? "share.audioOff" : s.audioMode === "application" ? "share.applicationOn" : "share.audioOn");
     s.root.querySelector(".sharing-meta").textContent = `${waiting ? t("share.waitingViewers") : t("share.sending", { dimensions, fps })} · ${audioText} · ${viewers}`;
     const reason = waiting ? "" : s.reduction();

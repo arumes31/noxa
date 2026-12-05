@@ -599,7 +599,8 @@ export function createStreamStage({ gridEl, tiles, onFocusChange }) {
     function renderViewers(members) {
         const list = viewers.querySelector(".stage-viewer-list");
         const live = new Set(visibleTiles().map(tile => String(tile.clientID)));
-        const signature = JSON.stringify([members.map(c => [c.client_id, c.nickname, c.unique_id, live.has(String(c.client_id))]), t("stage.live")]);
+        const watching = new Set((V()?.state?.streamWatchers || "").split(","));
+        const signature = JSON.stringify([members.map(c => [c.client_id, c.nickname, c.unique_id, live.has(String(c.client_id)), watching.has(String(c.client_id))]), t("stage.live"), t("stage.watching")]);
         if (list.dataset.signature === signature) return;
         list.dataset.signature = signature;
         list.replaceChildren(...members.map(c => {
@@ -617,6 +618,12 @@ export function createStreamStage({ gridEl, tiles, onFocusChange }) {
                 const badge = document.createElement("span");
                 badge.className = "stage-live";
                 badge.textContent = t("stage.live");
+                item.append(badge);
+            }
+            if (watching.has(String(c.client_id))) {
+                const badge = document.createElement("span");
+                badge.className = "stage-watching";
+                badge.textContent = t("stage.watching");
                 item.append(badge);
             }
             return item;
@@ -669,6 +676,7 @@ export function createStreamStage({ gridEl, tiles, onFocusChange }) {
         announceFocus();
     }
 
+    window.addEventListener("noxa-stream-watchers", () => render());
     return {
         render, tileClicked,
         voiceChanged: () => hud.voiceChanged(),
