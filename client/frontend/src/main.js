@@ -3385,10 +3385,13 @@ function stopVoiceMonitor() {
 
 // (26) Keep the blocked-speech warning beside the microphone control.
 function warnMutedTalking() {
-    // One reminder per 30 minutes: it stays until the speech stops, then keeps quiet.
-    if (mutedTalkStreak !== 11 || Date.now() - lastMutedWarn < 30 * 60000) return;
-    lastMutedWarn = Date.now();
     const b = $("mic-warning");
+    // One reminder per 30 minutes: it stays until the speech stops, then keeps quiet.
+    // A visible reminder still follows a change between muted and push-to-talk.
+    if (b.classList.contains("hidden")) {
+        if (mutedTalkStreak !== 11 || Date.now() - lastMutedWarn < 30 * 60000) return;
+        lastMutedWarn = Date.now();
+    }
     b.textContent = t(state.muted ? "polish.mutedSpeech" : "polish.pttSpeech");
     b.classList.remove("hidden");
 }
