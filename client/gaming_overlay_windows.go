@@ -8,13 +8,30 @@ import (
 	"log"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"noxa/client/internal/nativecapture"
 	"noxa/internal/safecast"
 )
+
+// overlayCoveredHinted: the single-monitor exclusive-fullscreen notice was
+// given in this app run.
+var overlayCoveredHinted atomic.Bool
+
+// overlayMonitorID is the GamingOverlayMonitor.ID of a monitor handle ("" for 0).
+func overlayMonitorID(handle uintptr) string {
+	info := overlayMonitorInfoEx{}
+	info.Size = uint32(unsafe.Sizeof(info))
+	// #nosec G103 -- GetMonitorInfo fills a synchronous Win32 ABI value.
+	if ok, _, _ := overlayMonitorInfo.Call(handle, uintptr(unsafe.Pointer(&info))); handle == 0 || ok == 0 {
+		return ""
+	}
+	return windows.UTF16ToString(info.Device[:])
+}
 
 // wdaExcludeFromCapture is SetWindowDisplayAffinity's WDA_EXCLUDEFROMCAPTURE.
 const wdaExcludeFromCapture = 0x11
@@ -123,6 +140,7 @@ type nativeOverlay struct {
 	stop         chan struct{}
 	done         chan struct{}
 	once         sync.Once
+	covered      func()
 }
 
 // overlayCursor samples the cursor position: one cheap GetCursorPos call,
@@ -162,7 +180,7 @@ func overlayProcedure(hwnd, message, wparam, lparam uintptr) uintptr {
 
 // createGamingOverlayLocked initializes the platform window while overlayMu is held.
 func (a *App) createGamingOverlayLocked() string {
-	window, err := newNativeGamingOverlay()
+	window, err := newNativeGamingOverlay(func() { a.emitPlain("gaming_overlay_covered", nil) })
 	if err != nil {
 		return err.Error()
 	}
@@ -170,8 +188,11 @@ func (a *App) createGamingOverlayLocked() string {
 	return ""
 }
 
-func newNativeGamingOverlay() (gamingOverlayWindow, error) {
-	w := &nativeOverlay{stop: make(chan struct{}), done: make(chan struct{})}
+// newNativeGamingOverlay opens the overlay window. covered (may be nil) runs
+// once per app run, when an exclusive-fullscreen game hides the overlay and
+// there is no other monitor to show it on.
+func newNativeGamingOverlay(covered func()) (gamingOverlayWindow, error) {
+	w := &nativeOverlay{stop: make(chan struct{}), done: make(chan struct{}), covered: covered}
 	ready := make(chan error, 1)
 	go w.run(ready)
 	if err := <-ready; err != nil {
@@ -249,6 +270,7 @@ func (w *nativeOverlay) run(ready chan<- error) {
 	visible := false
 	var monitors []GamingOverlayMonitor
 	var monitorRefresh time.Time
+	coveredID := "" // the monitor an exclusive-fullscreen game owns
 	var presence overlayPresence
 	var lastPoll time.Time
 	polling := false
@@ -304,8 +326,12 @@ func (w *nativeOverlay) run(ready chan<- error) {
 		s = scene.snapshot
 		if time.Since(monitorRefresh) > time.Second {
 			monitors, monitorRefresh = nativeGamingOverlayMonitors(), time.Now()
+			coveredID = overlayMonitorID(nativecapture.ExclusiveFullscreenMonitor())
 		}
-		monitor := selectOverlayMonitor(monitors, s.Monitor)
+		monitor, hint := overlayMonitorPlan(monitors, selectOverlayMonitor(monitors, s.Monitor), coveredID, overlayCoveredHinted.Load())
+		if hint && overlayCoveredHinted.CompareAndSwap(false, true) && w.covered != nil {
+			w.covered()
+		}
 		x, y, width, height := gamingOverlayPlacement(s, monitor)
 		// The layout key ignores speaking flags and opacities: those change
 		// per frame state, not the rasterized labels and avatars.

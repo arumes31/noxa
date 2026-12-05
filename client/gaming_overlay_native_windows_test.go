@@ -14,7 +14,7 @@ func TestNativeGamingOverlay(t *testing.T) {
 	if os.Getenv("NOXA_TEST_NATIVE_OVERLAY") != "1" {
 		t.Skip("requires an interactive Windows desktop")
 	}
-	window, err := newNativeGamingOverlay()
+	window, err := newNativeGamingOverlay(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

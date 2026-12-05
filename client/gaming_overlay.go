@@ -231,6 +231,29 @@ func selectOverlayMonitor(monitors []GamingOverlayMonitor, id string) GamingOver
 	return primary
 }
 
+// overlayMonitorPlan decides where the overlay shows while an
+// exclusive-fullscreen game owns the monitor with the ID covered ("" for
+// none); such a game hides every other window on its monitor, and noXa injects
+// nothing into games. selected is the overlay's own monitor. If the game
+// covers it, the overlay shows on another monitor (the primary one first)
+// until the game leaves. With no other monitor it stays where it is, and hint
+// asks for the notice that is given once per app run (hinted: already given).
+func overlayMonitorPlan(monitors []GamingOverlayMonitor, selected GamingOverlayMonitor, covered string, hinted bool) (target GamingOverlayMonitor, hint bool) {
+	if covered == "" || selected.ID != covered {
+		return selected, false
+	}
+	found := false
+	for _, monitor := range monitors {
+		if monitor.ID != covered && (!found || monitor.Primary) {
+			target, found = monitor, true
+		}
+	}
+	if !found {
+		return selected, !hinted
+	}
+	return target, false
+}
+
 func gamingOverlayPlacement(s GamingOverlaySnapshot, monitor GamingOverlayMonitor) (x, y, width, height int32) {
 	s.Active = true // Placement also serves the empty settings preview.
 	s = normalizeGamingOverlay(s)

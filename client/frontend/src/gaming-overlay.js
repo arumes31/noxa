@@ -58,6 +58,12 @@ export async function initGamingOverlay() {
         } catch (error) { if (!warned) { warned = true; window.__noxa.toast(t('overlay.failed', { error: error.message || String(error) }), 'warn'); } }
         finally { pending = false; }
     };
+    // Go reports once per run that a game covers the overlay on the only
+    // monitor. The player is in that game, so the hint waits for this window.
+    window.runtime?.EventsOn?.('gaming_overlay_covered', () => {
+        const show = () => window.__noxa.toast(t('overlay.covered'), 'info');
+        if (document.hasFocus()) show(); else window.addEventListener('focus', show, { once: true });
+    });
     const timer = setInterval(() => void update(), 250);
     window.addEventListener('beforeunload', () => { stopped = true; peek?.clear(); clearInterval(timer); void app.UpdateGamingOverlay({ active: false }); }, { once: true });
     void update();
