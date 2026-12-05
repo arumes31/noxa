@@ -4,9 +4,7 @@
 # an inactive profile so an external deployment does not start an unused DB.
 services:
   noxa:
-    depends_on: !override
-      redis:
-        condition: service_healthy
+    depends_on: !reset []
   postgres:
     profiles: ["internal-db"]
   postgres-backup:

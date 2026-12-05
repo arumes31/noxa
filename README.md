@@ -24,7 +24,7 @@
 **noXa** combines voice channels, camera and screen sharing, direct and group
 conversations, and channel forums in a desktop client and an installable web app. Its Go server uses a
 framed control protocol, a **Pion WebRTC SFU**, PostgreSQL for persistent state,
-and an optional Redis readiness dependency (one server process; Redis carries no fan-out). Named roles control access and moderation.
+and runs as one process that keeps live state in memory. Named roles control access and moderation.
 
 The published desktop binary targets **Windows x64**. The Wails source also has
 Linux/macOS platform code; CI exercises Windows and Linux, but does not publish
@@ -230,11 +230,11 @@ otherwise it downloads the full executable, so every version can still update.
    ```
 
 2. Create an explicit development environment, build the server image,
-   and start its database and Redis dependencies:
+   and start its database:
    ```bash
    cp .env.example .env
    docker compose build noxa
-   docker compose up -d postgres redis
+   docker compose up -d postgres
    ```
 
    The sample uses development credentials and publishes ports on all host
@@ -253,13 +253,20 @@ otherwise it downloads the full executable, so every version can still update.
    This permits the non-root service reader without exposing host traversal.
    Production startup rejects the sample credential and plaintext database
    transport. It also requires `NOXA_SERVER_PASSWORD` (or an explicit
-   `NOXA_ALLOW_ANONYMOUS=true` for an open server) and a `REDIS_PASSWORD`
-   for the bundled Redis.
+   `NOXA_ALLOW_ANONYMOUS=true` for an open server).
 
    For an external PostgreSQL URL, use both Compose files on every command:
    `docker compose -f docker-compose.yml -f docker-compose.external-db.yml ...`.
-   The override removes the bundled database dependency; start only `redis`
-   instead of `postgres redis`, and ensure the external database is ready.
+   The override removes the bundled database dependency; skip the
+   `docker compose up -d postgres` step and ensure the external database is ready.
+
+   **Upgrading from a release that used Redis.** Redis was only pinged for
+   readiness and has been removed. After updating, delete the `redis` service
+   and its `redisdata` volume from your Compose file (with the supplied file:
+   `docker compose up -d --remove-orphans`, then `docker volume rm noxa-redisdata`),
+   and remove `REDIS_PASSWORD`, `REDIS_PASSWORD_FILE`, every `NOXA_REDIS_*`
+   variable and every `redis_*` key in `config.yaml`. Until then the server
+   starts normally, ignores them, and logs one warning that names them.
 
 3. Follow [New server setup](#new-server-setup) below to create the owner,
    activate roles, and start the server. Admin privilege tokens have been retired.
@@ -289,7 +296,7 @@ retained beside the executable for manual recovery.
 * **Wails CLI**: `go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.0` (match `client/go.mod`)
 * **PostgreSQL**: `>= 16`
 * **Desktop platform dependencies**: WebView2 on Windows; GTK 3, WebKitGTK 4.1, Ayatana AppIndicator, X11/XTest development libraries on Linux. The [CI workflow](.github/workflows/ci.yml) lists the Linux packages it installs.
-* **Optional services**: Redis 7 (only pinged for readiness; noXa runs as one process and keeps live state in memory), TURN for restrictive NATs, and FFmpeg for server recording (included in the Docker image).
+* **Optional services**: TURN for restrictive NATs, and FFmpeg for server recording (included in the Docker image).
 
 #### Build Backend Server
 
@@ -313,8 +320,7 @@ On Windows PowerShell, use the equivalent native wrapper:
 ```
 
 `make build` writes `bin/noxa`; the PowerShell server wrapper writes
-`bin/noxa-server.exe`. For a source installation without Redis, also set
-`NOXA_REDIS_ENABLED=false`.
+`bin/noxa-server.exe`.
 
 #### Build Desktop Client
 
@@ -531,7 +537,7 @@ The bundled coturn shares only the dedicated `noxa-turn-net` network with the
 noxa container, disables TCP relays and refuses to relay to loopback, private,
 CGNAT, link-local and ULA addresses except noxa's fixed address on that network
 (`TURN_NOXA_IP` in `TURN_NETWORK_SUBNET`), so TURN credentials cannot reach
-PostgreSQL, Redis or other internal services. If clients relay to another
+PostgreSQL or other internal services. If clients relay to another
 private noxa media address (LAN-only deployments), allow exactly that address
 with `TURN_ALLOWED_PEER_IP`.
 
@@ -567,9 +573,8 @@ graph TD
         Health["HTTP Service :12337\nHealth, metrics, events, webhooks, file links"]
     end
 
-    subgraph DataStore["Persistence & Messaging"]
+    subgraph DataStore["Persistence"]
         Postgres[(PostgreSQL 16\nStore, State, Audit Logs)]
-        Redis[(Redis 7\nOptional, readiness only)]
     end
 
     PWA <-->|HTTPS / WebSocket| Web["Web Listener :12342\n/app/, /ws, /ft, /api/v1/web/info"]
@@ -583,7 +588,6 @@ graph TD
     Wails <-->|Token Upload/Download| FileXfer
 
     Control --> Postgres
-    Control --> Redis
     Query --> Postgres
     GRPC --> Query
     WebRTC --> Control
@@ -712,9 +716,6 @@ and validation, [`config.yaml`](config.yaml) for a development example, and
 | `NOXA_INGRESS_SHIELD_DIFFICULTY` | `18` | Proof-of-work leading zero bits, `12`–`24` (18 ≈ 260k hashes, well under a second on a phone) |
 | `NOXA_INGRESS_SHIELD_HOLD` | `5m` | How long an automatically raised shield stays up after the last surge second (`1m`–`1h`) |
 | `NOXA_DATABASE_URL` | `postgres://...` | PostgreSQL connection URL |
-| `NOXA_REDIS_ADDR` | `localhost:6379` | Optional Redis address (readiness check only; no fan-out) |
-| `NOXA_REDIS_ENABLED` | `true` | Set `false` to run without Redis; the supplied Compose stack starts Redis by default |
-| `NOXA_REDIS_PASSWORD` | empty | Redis password; required in production when `NOXA_REDIS_ADDR` is not loopback (Compose passes `REDIS_PASSWORD`) |
 | `NOXA_TLS_ENABLED` | `true` | Enable TLS 1.3 encryption on control port; without it desktops cannot sign in with an identity key (see [upgrading](#e2ee-upgrade)) |
 | `NOXA_TLS_DIR` | `./data/tls` | Directory storing the generated TLS certificate and key |
 | `NOXA_TLS_CERT_FILE` / `NOXA_TLS_KEY_FILE` | empty | Custom certificate and key; both must be configured together |
@@ -745,8 +746,6 @@ and validation, [`config.yaml`](config.yaml) for a development example, and
 | `NOXA_WEBRTC_ENABLE_AV1` | `false` | Register optional AV1 video codec on the SFU engine |
 | `NOXA_TURN_SECRET` / `NOXA_TURN_URIS` | empty / empty | TURN shared secret and advertised relay URIs |
 | `NOXA_TURN_CREDENTIALS_TTL` | `24h` | TURN credential lifetime; must be positive and at most 30 days |
-| `NOXA_REDIS_DIAL_TIMEOUT` / `NOXA_REDIS_READ_TIMEOUT` / `NOXA_REDIS_WRITE_TIMEOUT` | `5s` / `3s` / `3s` | Redis client timeouts when Redis is enabled |
-| `NOXA_REDIS_TLS_ENABLED` | `false` | Enable verified Redis TLS (TLS 1.2+); optional server name and CA file use `NOXA_REDIS_TLS_SERVER_NAME` / `NOXA_REDIS_TLS_CA_FILE` |
 | `NOXA_RECORDING_ENABLED` / `NOXA_RECORDING_DIR` | `false` / `recordings` | Opt-in server recording; requires FFmpeg and recording permissions |
 | `NOXA_RECORDING_MAX_CONCURRENT` | `16` | Server-wide budget of recorded sources (one FFmpeg process per participant mic, screen audio, camera or screen; also caps simultaneous channel recordings). A source over the limit is skipped and noted in the manifest; the recording continues |
 | `NOXA_RECORDING_MAX_SECONDS` | `14400` | Longest single recording (4 h); it then ends like a normal stop. `0` = unlimited |
@@ -1213,7 +1212,7 @@ native-client tests in CI use `xvfb-run -a go test ./...`.
 | `make run` | Run the server locally with version metadata |
 | `make test` | Root and client Go tests; supplies an embed placeholder, but does not run browser tests |
 | `make migrate` | Run database migrations via `./cmd/migrate` |
-| `make compose-up` / `make compose-down` | Build and start/stop the detached container stack (noXa + PostgreSQL + Redis) |
+| `make compose-up` / `make compose-down` | Build and start/stop the detached container stack (noXa + PostgreSQL) |
 | `make chaos` / `make webrtc-load` | Run database failure drills and simulate 100 authenticated Opus publishers |
 | `make canary` | Run encryption rotation and plaintext-leakage security canaries |
 | `go run ./cmd/version -check` | Check synchronized baseline versions and report the current source version |
@@ -1227,7 +1226,7 @@ Database-backed tests need a **disposable PostgreSQL database** through
 `NOXA_TEST_DATABASE_URL`; some fixtures also create scratch databases and need
 that privilege. Without a configured reachable test database, some cases skip.
 Use a separate test instance, not a production database. CI starts PostgreSQL 16
-and Redis 7, runs Go race/coverage checks (70% root-internal and 50% client
+and runs Go race/coverage checks (70% root-internal and 50% client
 minimums), Windows client tests, browser tests, protobuf checks, lint, security
 analysis, and a backup/restore drill. Passing a local subset does not replace
 these gates. [`.github/workflows/ci.yml`](.github/workflows/ci.yml) contains the

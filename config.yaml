@@ -10,8 +10,8 @@ client_min_version: "0.0.0"
 # SECURITY: this sample is a development starting point, not a production
 # profile. Before production set dev_mode: false, choose a strong non-empty
 # server_password (or set allow_anonymous: true for a deliberately open server),
-# replace the development database credentials, set redis_password for a remote
-# Redis, and keep TLS enabled for both control and file-transfer listeners.
+# replace the development database credentials, and keep TLS enabled for both
+# control and file-transfer listeners.
 server_name: noXa
 server_password: ""  # DEVELOPMENT ONLY: production action: set a strong non-empty password
 allow_anonymous: false  # production refuses an empty server_password unless this is true
@@ -57,15 +57,6 @@ file_quiet_hours_end: 0
 # verify-ca, or verify-full. Never deploy the noxa:noxa default credentials.
 database_url: "postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable"
 pii_key_file: "./data/keys/pii.key"  # generated once, outside PostgreSQL
-redis_addr: "localhost:6379"
-redis_password: ""
-redis_enabled: true   # false = skip Redis entirely (server runs without it)
-redis_dial_timeout: 5s
-redis_read_timeout: 3s
-redis_write_timeout: 3s
-redis_tls_enabled: false       # enable for remote Redis; certificate verification remains mandatory
-redis_tls_server_name: ""      # optional; defaults to the host in redis_addr when TLS is enabled
-redis_tls_ca_file: ""          # optional PEM CA bundle; uses system roots when empty
 
 max_clients: 1024
 client_timeout_seconds: 90    # desktop clients with the fast heartbeat are dropped after 5 s of silence instead

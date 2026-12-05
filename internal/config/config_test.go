@@ -25,8 +25,6 @@ func TestLoadFromEnv(t *testing.T) {
 	t.Setenv("NOXA_PPROF_ENABLED", "true")
 	t.Setenv("NOXA_SHUTDOWN_TIMEOUT", "45s")
 	t.Setenv("NOXA_DATABASE_URL", "postgres://user:pass@db:5432/x?sslmode=verify-full")
-	t.Setenv("NOXA_REDIS_ADDR", "redis:6379")
-	t.Setenv("NOXA_REDIS_PASSWORD", "secret")
 	t.Setenv("NOXA_MAX_CLIENTS", "512")
 	t.Setenv("NOXA_VIDEO_MAX_BITRATE", "3000000")
 	t.Setenv("NOXA_VIDEO_MAX_WIDTH", "1920")
@@ -70,8 +68,6 @@ func TestLoadFromEnv(t *testing.T) {
 		{"PprofEnabled", cfg.PprofEnabled, true},
 		{"ShutdownTimeout", cfg.ShutdownTimeout, 45 * time.Second},
 		{"DatabaseURL", cfg.DatabaseURL, "postgres://user:pass@db:5432/x?sslmode=verify-full"},
-		{"RedisAddr", cfg.RedisAddr, "redis:6379"},
-		{"RedisPassword", cfg.RedisPassword, "secret"},
 		{"MaxClients", cfg.MaxClients, 512},
 		{"VideoMaxBitrate", cfg.VideoMaxBitrate, 3000000},
 		{"VideoMaxWidth", cfg.VideoMaxWidth, 1920},
@@ -145,9 +141,6 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.FileMaxConnections != 128 {
 		t.Errorf("FileMaxConnections = %d, want 128", cfg.FileMaxConnections)
-	}
-	if cfg.RedisDialTimeout != 5*time.Second || cfg.RedisReadTimeout != 3*time.Second || cfg.RedisWriteTimeout != 3*time.Second {
-		t.Errorf("Redis timeouts = %s/%s/%s, want 5s/3s/3s", cfg.RedisDialTimeout, cfg.RedisReadTimeout, cfg.RedisWriteTimeout)
 	}
 	if cfg.ShutdownTimeout != 30*time.Second {
 		t.Errorf("ShutdownTimeout = %s, want 30s", cfg.ShutdownTimeout)
@@ -353,16 +346,6 @@ func TestValidateRejectsUnsafeValues(t *testing.T) {
 		{name: "overflowing uploader quota", mutate: func(c *Config) { c.FileUserQuotaMB = 1 << 43 }, wantErr: "file_user_quota_mb"},
 		{name: "zero file connections", mutate: func(c *Config) { c.FileMaxConnections = 0 }, wantErr: "file_max_connections"},
 		{name: "too many file connections", mutate: func(c *Config) { c.FileMaxConnections = 10_001 }, wantErr: "file_max_connections"},
-		{name: "zero Redis dial timeout", mutate: func(c *Config) { c.RedisDialTimeout = 0 }, wantErr: "redis_dial_timeout"},
-		{name: "Redis TLS field without TLS", mutate: func(c *Config) { c.RedisTLSServerName = "redis.example.test" }, wantErr: "redis_tls_server_name"},
-		{
-			name: "Redis TLS hostless address without server name",
-			mutate: func(c *Config) {
-				c.RedisTLSEnabled = true
-				c.RedisAddr = ":6379"
-			},
-			wantErr: "redis_tls_server_name",
-		},
 		{
 			name:    "idle pool exceeds open",
 			mutate:  func(c *Config) { c.DBMaxIdleConns = c.DBMaxOpenConns + 1 },
@@ -584,22 +567,19 @@ func TestWarningsCoverProductionCredentialsAndRemoteExposure(t *testing.T) {
 	cfg.DevMode = false
 	cfg.ServerPassword = ""
 	cfg.TURN.Secret = "123456789012345" // 15 bytes: warn.
-	cfg.RedisAddr = "198.51.100.10:6379"
-	cfg.RedisPassword = ""
 	cfg.HealthAddr = "198.51.100.10:12337"
 
 	warnings := strings.Join(cfg.Warnings(), "\n")
-	for _, text := range []string{"server_password", "turn.secret", "redis_password", "health_addr", "/dl"} {
+	for _, text := range []string{"server_password", "turn.secret", "health_addr", "/dl"} {
 		if !strings.Contains(warnings, text) {
 			t.Errorf("Warnings() = %q, want text %q", warnings, text)
 		}
 	}
 
 	cfg.TURN.Secret = "1234567890123456" // 16 bytes: no short-secret warning.
-	cfg.RedisAddr = "127.0.0.1:6379"
 	cfg.HealthAddr = "[::1]:12337"
 	warnings = strings.Join(cfg.Warnings(), "\n")
-	for _, text := range []string{"turn.secret is shorter", "redis_password", "health_addr is reachable"} {
+	for _, text := range []string{"turn.secret is shorter", "health_addr is reachable"} {
 		if strings.Contains(warnings, text) {
 			t.Errorf("Warnings() = %q, did not want %q", warnings, text)
 		}
@@ -627,32 +607,6 @@ func TestValidateProductionRequiresServerPasswordOrAnonymousOptIn(t *testing.T) 
 	cfg.ServerPassword = ""
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate() in dev mode = %v", err)
-	}
-}
-
-func TestValidateProductionRequiresRemoteRedisPassword(t *testing.T) {
-	cfg := loadDefaultConfig(t)
-	cfg.DevMode = false
-	cfg.DatabaseURL = "postgres://app:secret@db:5432/noxa?sslmode=verify-full"
-	cfg.ServerPassword = "server-password"
-	cfg.RedisAddr = "redis:6379"
-	cfg.RedisPassword = ""
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "redis_password") {
-		t.Fatalf("Validate() = %v, want redis_password error", err)
-	}
-	cfg.RedisPassword = "redis-secret"
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate() with redis_password = %v", err)
-	}
-	cfg.RedisPassword = ""
-	cfg.RedisEnabled = false
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate() with redis disabled = %v", err)
-	}
-	cfg.RedisEnabled = true
-	cfg.RedisAddr = "127.0.0.1:6379"
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate() with loopback redis = %v", err)
 	}
 }
 
@@ -692,8 +646,6 @@ func TestSummary(t *testing.T) {
 		UDPAddr:         DefaultUDPAddr,
 		GRPCAddr:        DefaultGRPCAddr,
 		DatabaseURL:     "postgres://db-user:db-password@db:5432/noxa?sslmode=verify-full&token=db-token",
-		RedisAddr:       "redis://redis-user:redis-password@redis:6379/0?secret=redis-token",
-		RedisPassword:   "separate-redis-password",
 		MaxClients:      1024,
 		ShutdownTimeout: 30 * time.Second,
 		WebRTC: WebRTCConfig{
@@ -715,10 +667,6 @@ func TestSummary(t *testing.T) {
 		"db-user",
 		"db-password",
 		"db-token",
-		"redis-user",
-		"redis-password",
-		"redis-token",
-		"separate-redis-password",
 		"ice-user",
 		"ice-password",
 	} {
@@ -910,5 +858,46 @@ func TestValidateAuditPartitionRetentionMonths(t *testing.T) {
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("Validate(months=%d) error = %v", months, err)
 		}
+	}
+}
+
+// TestLoadIgnoresObsoleteRedisSettings verifies that a deployment still
+// carrying redis_* keys and NOXA_REDIS_* variables starts, and that they are
+// named in exactly one warning without their values.
+func TestLoadIgnoresObsoleteRedisSettings(t *testing.T) {
+	cfg := loadDefaultConfig(t)
+	if warnings := strings.Join(cfg.Warnings(), "\n"); strings.Contains(warnings, "Redis") {
+		t.Fatalf("Warnings() without Redis settings = %q", warnings)
+	}
+
+	yaml := "redis_addr: \"redis:6379\"\nredis_enabled: true\nredis_dial_timeout: 0s\nredis_tls_server_name: redis.example.test\n"
+	if err := os.WriteFile("config.yaml", []byte(yaml), 0o600); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+	t.Setenv("NOXA_REDIS_ADDR", "redis:6379")
+	t.Setenv("NOXA_REDIS_PASSWORD", "obsolete-redis-secret")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load with obsolete Redis settings: %v", err)
+	}
+	var matched []string
+	for _, warning := range cfg.Warnings() {
+		if strings.Contains(warning, "Redis") {
+			matched = append(matched, warning)
+		}
+	}
+	if len(matched) != 1 {
+		t.Fatalf("Redis warnings = %q, want exactly one", matched)
+	}
+	for _, name := range []string{
+		"redis_addr", "redis_enabled", "redis_dial_timeout", "redis_tls_server_name",
+		"NOXA_REDIS_ADDR", "NOXA_REDIS_PASSWORD",
+	} {
+		if !strings.Contains(matched[0], name) {
+			t.Errorf("warning %q does not name %s", matched[0], name)
+		}
+	}
+	if strings.Contains(matched[0], "obsolete-redis-secret") {
+		t.Errorf("warning leaked the Redis password: %q", matched[0])
 	}
 }

@@ -133,21 +133,6 @@ else
 	echo 'test-container-entrypoints: root skips generic backup entrypoint cases; run scripts/test-backup-image.sh for gosu coverage' >&2
 fi
 
-redis_config="$tmpdir/redis.conf"
-cat > "$tmpdir/capture-redis" <<'EOF'
-#!/bin/sh
-printf '%s\n' "$@" > "$REDIS_ARGV_FILE"
-EOF
-chmod +x "$tmpdir/capture-redis"
-REDIS_PASSWORD='redis-secret' REDIS_RUNTIME_DIR="$tmpdir/redis-runtime" REDIS_CONFIG_FILE="$redis_config" \
-	REDIS_ENTRYPOINT="$tmpdir/capture-redis" REDIS_ARGV_FILE="$tmpdir/redis.argv" \
-	NOXA_SECRET_ENV_LIB="$repo_root/scripts/secret-env.sh" "$repo_root/scripts/redis-entrypoint.sh" redis-server --save ''
-assert_mode "$redis_config" 600
-! grep -q 'redis-secret' "$redis_config" || fail 'Redis config retained plaintext password'
-grep -q '^user default on #[0-9a-f][0-9a-f]* ~\* &\* +@all$' "$redis_config" || fail 'Redis config lacks ACL hash'
-! grep -q 'redis-secret' "$tmpdir/redis.argv" || fail 'Redis secret appeared in argv'
-[ "$(grep -cx 'redis-server' "$tmpdir/redis.argv")" -eq 1 ] || fail 'Redis command duplicated redis-server'
-
 turn_config_dir="$tmpdir/turn"
 cat > "$tmpdir/capture-turn" <<'EOF'
 #!/bin/sh
