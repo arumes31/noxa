@@ -22,9 +22,11 @@ func TestIngressShieldControlNeedsManageServer(t *testing.T) {
 	owner, _ := dialAuthed(t, env.addr, "user-uid")
 	t.Cleanup(func() { _ = owner.Close() })
 
-	send(t, member, netproto.MsgIngressShield, netproto.IngressShieldSet{Override: "on"})
-	if got := readError(t, member); got.Code != errCodePermissionDenied {
-		t.Fatalf("member without manage_server: %+v", got)
+	for _, override := range []string{"", "on"} {
+		send(t, member, netproto.MsgIngressShield, netproto.IngressShieldSet{Override: override})
+		if got := readError(t, member); got.Code != errCodePermissionDenied {
+			t.Fatalf("member without manage_server, override %q: %+v", override, got)
+		}
 	}
 	ask := func(override string) netproto.IngressShieldStatus {
 		t.Helper()

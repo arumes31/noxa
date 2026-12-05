@@ -1341,7 +1341,7 @@ func (m *connManager) requestOn(expected net.Conn, send, reply netproto.MessageT
 		}
 		return f, nil
 	case <-time.After(timeout):
-		if canDrainRequest(send) || isPollRead(send, msg) || isConversationRead(send, msg) || isPrivateCallRead(send, msg) || isStreamDiagnosticsRead(send, msg) {
+		if canDrainRequest(send) || isPollRead(send, msg) || isConversationRead(send, msg) || isPrivateCallRead(send, msg) || isStreamDiagnosticsRead(send, msg) || isShieldRead(send, msg) {
 			m.abandonRequest(conn, reply, ch)
 		} else {
 			// Mutations may have succeeded without a reply. Disconnect until

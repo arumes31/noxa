@@ -31,3 +31,9 @@ func (a *App) IngressShieldForTab(tabID, override string) (netproto.IngressShiel
 	var status netproto.IngressShieldStatus
 	return status, netproto.Decode(f, &status)
 }
+
+// isShieldRead: a shield read changes nothing, so its timeout must not drop the connection.
+func isShieldRead(send netproto.MessageType, msg any) bool {
+	request, ok := msg.(netproto.IngressShieldSet)
+	return send == netproto.MsgIngressShield && ok && request.Override == ""
+}
