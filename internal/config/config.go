@@ -38,9 +38,14 @@ type Config struct {
 	LogLevel                 string `mapstructure:"log_level"`
 	DevMode                  bool   `mapstructure:"dev_mode"`
 	TCPAddr                  string `mapstructure:"tcp_addr"`
-	UDPAddr                  string `mapstructure:"udp_addr"`
-	GRPCAddr                 string `mapstructure:"grpc_addr"`
-	HealthAddr               string `mapstructure:"health_addr"`
+	// QUICEnabled serves the control protocol over QUIC as well, with the
+	// control certificate. QUICAddr is its UDP address; empty uses tcp_addr.
+	// Desktop clients try QUIC on the control port number they dial over TCP.
+	QUICEnabled bool   `mapstructure:"quic_enabled"`
+	QUICAddr    string `mapstructure:"quic_addr"`
+	UDPAddr     string `mapstructure:"udp_addr"`
+	GRPCAddr    string `mapstructure:"grpc_addr"`
+	HealthAddr  string `mapstructure:"health_addr"`
 	// HealthTLSEnabled serves the health listener (probes, /events, /hooks and
 	// /dl links) over TLS with the control certificate. Requires tls_enabled.
 	HealthTLSEnabled bool `mapstructure:"health_tls_enabled"`
@@ -332,6 +337,8 @@ func newConfigViper() *viper.Viper {
 	v.SetDefault("log_level", "info")
 	v.SetDefault("dev_mode", false)
 	v.SetDefault("tcp_addr", DefaultTCPAddr)
+	v.SetDefault("quic_enabled", true)
+	v.SetDefault("quic_addr", "")
 	v.SetDefault("udp_addr", DefaultUDPAddr)
 	v.SetDefault("grpc_addr", DefaultGRPCAddr)
 	v.SetDefault("health_addr", DefaultHealthAddr)
@@ -552,10 +559,7 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("log_level %q must be debug, info, warn, or error", c.LogLevel))
 	}
 
-	addresses := []struct {
-		name  string
-		value string
-	}{
+	addresses := []struct{ name, value string }{
 		{name: "tcp_addr", value: c.TCPAddr},
 		{name: "udp_addr", value: c.UDPAddr},
 		{name: "grpc_addr", value: c.GRPCAddr},
@@ -563,6 +567,9 @@ func (c *Config) Validate() error {
 		{name: "query_addr", value: c.QueryAddr},
 		{name: "query_ssh_addr", value: c.QuerySSHAddr},
 		{name: "file_addr", value: c.FileAddr},
+	}
+	if c.QUICAddr != "" {
+		addresses = append(addresses, struct{ name, value string }{"quic_addr", c.QUICAddr})
 	}
 	for _, address := range addresses {
 		if err := validateAddress(address.name, address.value); err != nil {

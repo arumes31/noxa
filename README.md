@@ -594,6 +594,7 @@ graph TD
 | Protocol Port | Service Component | Wire Format / Transport | Security & Auth |
 | :--- | :--- | :--- | :--- |
 | **`TCP :12333`** | Control Engine | Length-prefixed JSON frames over TLS 1.3 | Ed25519 Challenge / Argon2id / TOFU Pinning |
+| **`UDP :12333`** | Control Engine over QUIC (desktop, optional) | The same frames on one QUIC stream, ALPN `noxa-control/1`; survives a client network change | Same certificate, pin, login and pre-auth limits as TCP; Retry address validation |
 | **`UDP :12334`** | Connection Probes | Datagram Ping/Pong Keepalive | Session Token Verification |
 | **`UDP dynamic or configured port`** | WebRTC SFU Engine | DTLS-SRTP (Opus audio, negotiated video codecs) | ICE candidate negotiation & SRTP encryption; separate from the keepalive listener |
 | **`TCP 127.0.0.1:12335`** | ServerQuery Protocol | Line-based ASCII / UTF-8 plaintext stream | Loopback by default; remote binding requires explicit opt-in, and SSH is preferred |
@@ -689,6 +690,8 @@ and validation, [`config.yaml`](config.yaml) for a development example, and
 | `NOXA_CLIENT_RECOMMENDED_VERSION` | empty | Client version desktop clients update to in the background; empty uses the server's release version, `none` disables, e.g. `0.6.3` |
 | `NOXA_DEV_MODE` | `false` | Production validation by default; the checked-in development profiles explicitly opt in to `true` |
 | `NOXA_TCP_ADDR` | `:12333` | Primary control TCP listener address |
+| `NOXA_QUIC_ENABLED` | `true` | Also serve the control channel over QUIC (UDP). Desktop clients try it first and fall back to TCP |
+| `NOXA_QUIC_ADDR` | empty | QUIC listener UDP address; empty uses `NOXA_TCP_ADDR`. Clients dial the control port number, so publish that UDP port |
 | `NOXA_UDP_ADDR` | `:12334` | UDP keepalive ping/pong listener address |
 | `NOXA_GRPC_ADDR` | `127.0.0.1:12338` | Plaintext gRPC administration listener; loopback is mandatory |
 | `NOXA_QUERY_ADDR` | `127.0.0.1:12335` | ServerQuery admin protocol binding address |

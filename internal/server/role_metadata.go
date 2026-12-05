@@ -64,6 +64,7 @@ func (s *TCPServer) buildRoleClientInfo(e *authorization.RoleEvaluator, actorID 
 			}
 		}
 		resp.BytesIn, resp.BytesOut = st.bytesIn, st.bytesOut
+		resp.Transport = controlTransport(target.Conn)
 	}
 	if self || e.Evaluate(actorID, 0, authorization.ViewRemoteAddresses).Allowed {
 		if host, port, err := net.SplitHostPort(target.Conn.RemoteAddr().String()); err == nil {
