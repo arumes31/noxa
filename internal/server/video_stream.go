@@ -161,7 +161,7 @@ func (s *TCPServer) visibleStreamViewers(ctx context.Context, client *Client, vi
 	visible := make([]string, 0, len(viewers))
 	for _, id := range viewers {
 		member, ok := s.deps.State.GetClient(id)
-		if !ok || (id != client.ID && s.deps.State.PresenceHidden(member) && !s.roleAllowed(ctx, client, 0, authorization.ViewConnectionInfo)) {
+		if !ok || (member.UniqueID != client.uniqueID() && s.deps.State.PresenceHidden(member) && !s.roleAllowed(ctx, client, 0, authorization.ViewConnectionInfo)) {
 			continue
 		}
 		visible = append(visible, id)
