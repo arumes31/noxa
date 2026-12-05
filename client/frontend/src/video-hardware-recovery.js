@@ -1,6 +1,6 @@
 import { hardwareRecoveryCodec, hevcFormat } from "./video-hevc.js";
 import { remoteTrackID } from "./media-track-id.js";
-import { samplePeerStats } from "./peer-stats.js";
+import { samplePeerStats } from "../../../shared/peer-stats.js";
 import { receiverVideoStat } from "./connection-stats.js";
 
 const scopeKey = state => JSON.stringify([state.activeTabID, state.serverGeneration, state.sessionGeneration, state.myClientID, state.myChannelID]);

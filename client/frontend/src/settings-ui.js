@@ -640,7 +640,47 @@ function pageServer({ load = true } = {}) {
     controls();
     // Search builds detached pages solely to index their static labels.
     if (load) queueMicrotask(refresh);
+    el.appendChild(ingressShieldForm(tabID, current, load));
     return el;
+}
+
+// Anti-raid shield: stays hidden unless the server offers the controls and
+// this member may manage the server.
+function ingressShieldForm(tabID, current, load) {
+    const form = document.createElement("form");
+    form.hidden = true;
+    const heading = document.createElement("h4");
+    heading.className = "set-subhead";
+    heading.textContent = t("settings.shield.title");
+    const status = hint("");
+    status.setAttribute("role", "status");
+    const override = selectOf([["auto", t("settings.shield.auto")], ["on", t("settings.shield.on")], ["off", t("settings.shield.off")]], "auto", () => {});
+    const apply = document.createElement("button");
+    apply.type = "submit";
+    apply.textContent = t("settings.shield.apply");
+    form.append(heading, hint(t("settings.shield.help")), status, row(t("settings.shield.override"), override), row(t("settings.shield.title"), apply));
+    const show = shield => {
+        override.value = shield.override;
+        const until = shield.until_unix ? new Date(shield.until_unix * 1000).toLocaleTimeString() : "";
+        status.textContent = !shield.active ? t("settings.shield.lowered")
+            : until ? t("settings.shield.raisedUntil", { time: until }) : t("settings.shield.raised");
+        form.hidden = false;
+    };
+    const call = async value => {
+        apply.disabled = true;
+        try {
+            const shield = await window.go.main.App.IngressShieldForTab(tabID, value);
+            if (current()) show(shield);
+        } catch (err) {
+            // A failed read means "not offered here"; a failed change is reported.
+            if (value && current()) V().toast(t("settings.shield.failed") + err, "warn");
+        } finally {
+            apply.disabled = false;
+        }
+    };
+    form.onsubmit = event => { event.preventDefault(); if (current()) void call(override.value); };
+    if (load) queueMicrotask(() => call(""));
+    return form;
 }
 
 // --- theme editor (295) --------------------------------------------------------

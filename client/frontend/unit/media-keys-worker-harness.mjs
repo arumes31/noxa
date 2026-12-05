@@ -3,7 +3,7 @@
 // (frames drop), around the real MediaKeyEngine on a virtual clock.
 // Virtual-clock harness with a WORKER MODEL (serial op queue, per-pid active epoch,
 // retireOne clears the active key -> frames drop), around the real MediaKeyEngine.
-const SRC = new URL("../src/media-keys.js", import.meta.url).href;
+const SRC = new URL("../../../shared/media-keys.js", import.meta.url).href;
 const mk = await import(SRC);
 export const { MediaKeyEngine, REMOVAL_BOUND_MS } = mk;
 const SLOTS = ["mic", "cam", "screen", "screenaudio"];

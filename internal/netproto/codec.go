@@ -218,6 +218,10 @@ func (m MessageType) String() string {
 		return "MediaLimitsSet"
 	case MsgMediaLimitsSaved:
 		return "MediaLimitsSaved"
+	case MsgIngressShield:
+		return "IngressShield"
+	case MsgIngressShieldResult:
+		return "IngressShieldResult"
 	case MsgRoleBanRemove:
 		return "RoleBanRemove"
 	case MsgRoleBanRemoved:

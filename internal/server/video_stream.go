@@ -134,7 +134,7 @@ func (s *TCPServer) handleVideoStreamControl(ctx context.Context, client *Client
 		case "list":
 			result.Session = voice.VideoWatchSession(client.ID)
 			for _, stream := range voice.VideoPublications(client.ID) {
-				result.Streams = append(result.Streams, netproto.VideoStream{PublisherID: stream.PublisherID, Slot: stream.Slot, Generation: stream.Generation, PreviewAt: stream.PreviewAt, WatchRevision: stream.WatchRevision, ViewerCount: stream.ViewerCount, QualityMode: stream.QualityMode, UploadActive: stream.UploadActive, Codec: stream.Codec, HEVCLevelID: stream.HEVCLevelID, CodecRevision: stream.CodecRevision})
+				result.Streams = append(result.Streams, netproto.VideoStream{PublisherID: stream.PublisherID, Slot: stream.Slot, Generation: stream.Generation, PreviewAt: stream.PreviewAt, WatchRevision: stream.WatchRevision, ViewerCount: stream.ViewerCount, Viewers: s.visibleStreamViewers(ctx, client, stream.Viewers), QualityMode: stream.QualityMode, UploadActive: stream.UploadActive, Codec: stream.Codec, HEVCLevelID: stream.HEVCLevelID, CodecRevision: stream.CodecRevision})
 			}
 		}
 		if err != nil {
@@ -153,4 +153,18 @@ func (s *TCPServer) handleVideoStreamControl(ctx context.Context, client *Client
 		}
 		return s.writeCommittedReply(client, netproto.MsgVideoStreamResult, result)
 	})
+}
+
+// visibleStreamViewers drops watchers the recipient may not see: an invisible
+// member stays hidden from everyone but themselves and connection-info holders.
+func (s *TCPServer) visibleStreamViewers(ctx context.Context, client *Client, viewers []string) []string {
+	visible := make([]string, 0, len(viewers))
+	for _, id := range viewers {
+		member, ok := s.deps.State.GetClient(id)
+		if !ok || (member.UniqueID != client.uniqueID() && s.deps.State.PresenceHidden(member) && !s.roleAllowed(ctx, client, 0, authorization.ViewConnectionInfo)) {
+			continue
+		}
+		visible = append(visible, id)
+	}
+	return visible
 }

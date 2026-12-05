@@ -1,6 +1,5 @@
-// safety-qr.js — safety-number QR payloads (205), shared byte for byte by the
-// desktop frontend and the mobile web app (mobile/src/core/safety-qr.js; a
-// unit test keeps the copies identical). A payload names who shows it, whom
+// safety-qr.js — safety-number QR payloads (205), one module imported by the
+// desktop frontend and the mobile web app. A payload names who shows it, whom
 // it is for and a digest of the material both sides compare; it never holds
 // a secret.
 //

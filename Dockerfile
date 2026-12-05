@@ -21,6 +21,8 @@ WORKDIR /src/mobile
 COPY mobile/package.json mobile/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY mobile/ ./
+# Modules shared with the desktop frontend.
+COPY shared/ /src/shared/
 # Shared, hash-checked protocol core used by the standalone PWA adapter.
 COPY internal/e2ee/ratchet/core.wasm internal/e2ee/ratchet/THIRD_PARTY_LICENSES.txt /src/internal/e2ee/ratchet/
 # Third-party notices of the encrypted-media worker and the app bundle (vite.config.js).

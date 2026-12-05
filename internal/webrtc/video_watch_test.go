@@ -130,6 +130,9 @@ func TestVideoViewerCountIsPublisherOnlyAndExpiresWithWatch(t *testing.T) {
 	if r.VideoPublications("a")[0].ViewerCount != nil {
 		t.Fatal("disclosed watcher count to another subscriber")
 	}
+	if got := r.VideoPublications("a")[0].Viewers; len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("viewers for a channel member = %v, want [a b]", got)
+	}
 	if _, err := r.WatchVideo("a", "pub", SlotScreen, generation, 2, r.VideoWatchSession("a"), false); err != nil {
 		t.Fatal(err)
 	}

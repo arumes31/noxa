@@ -7,7 +7,7 @@ import { receiverVideoCodecs } from "./video-codecs.js";
 import { receiverHEVCSupport, hevcReadmissionDelay } from "./video-hevc.js";
 import { createReceiverRegistry } from "./remote-receivers.js";
 import { channelMedia } from "./channel-media.js";
-import { createResumeWatches } from "./stream-resume.js";
+import { createResumeWatches } from "../../../shared/stream-resume.js";
 
 const V = () => window.__noxa;
 let session = null;
@@ -365,6 +365,11 @@ async function poll(s) {
         reconcilePublications(publications, result.streams);
         if (!s.pollAgain) reconcilePublicationUploads(publications, result.streams);
         updateShareViewers(result.streams);
+        const watchers = [...new Set(result.streams.flatMap(stream => stream.viewers || []))].sort().join(",");
+        if (window.__noxa.state.streamWatchers !== watchers) {
+            window.__noxa.state.streamWatchers = watchers;
+            window.dispatchEvent(new Event("noxa-stream-watchers"));
+        }
         if (s.watchSession && s.watchSession !== result.session) {
             for (const entry of s.streams.values()) { cancelStoppedDismiss(entry); entry.watching = false; applyWatch(s, entry); entry.card.remove(); }
             s.streams.clear();

@@ -33,14 +33,16 @@ type VideoStreamControl struct {
 type VideoStream struct {
 	WatchRevision uint64 `json:"watch_revision,string"`
 	ViewerCount   *int   `json:"viewer_count,omitempty"`
-	PublisherID   string `json:"publisher_id"`
-	Slot          string `json:"slot"`
-	Generation    uint64 `json:"generation,string"`
-	PreviewAt     int64  `json:"preview_at"`
-	QualityMode   string `json:"quality_mode,omitempty"`
-	Codec         string `json:"codec,omitempty"`
-	HEVCLevelID   uint8  `json:"hevc_level_id,omitempty"`
-	CodecRevision uint64 `json:"codec_revision,string,omitempty"`
+	// Viewers are the client IDs watching this source that the recipient may see.
+	Viewers       []string `json:"viewers,omitempty"`
+	PublisherID   string   `json:"publisher_id"`
+	Slot          string   `json:"slot"`
+	Generation    uint64   `json:"generation,string"`
+	PreviewAt     int64    `json:"preview_at"`
+	QualityMode   string   `json:"quality_mode,omitempty"`
+	Codec         string   `json:"codec,omitempty"`
+	HEVCLevelID   uint8    `json:"hevc_level_id,omitempty"`
+	CodecRevision uint64   `json:"codec_revision,string,omitempty"`
 	// Only the publisher receives upload demand. Nil means unknown/legacy;
 	// false is authoritative no-demand, including server recorder consumers.
 	UploadActive *bool `json:"upload_active,omitempty"`

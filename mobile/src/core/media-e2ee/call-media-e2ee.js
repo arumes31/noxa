@@ -32,7 +32,7 @@
 // heard or seen here; the caller ends the call with an "update required"
 // message instead.
 import { MediaSession, MediaSessionError, MEDIA_E2EE_VERSION } from "./media-session.js";
-import { CALL_MEDIA_SCOPE_TYPE, MediaKeyStartupInbox, callScopeKey } from "./media-keys.js";
+import { CALL_MEDIA_SCOPE_TYPE, MediaKeyStartupInbox, callScopeKey } from "../../../../shared/media-keys.js";
 
 export { MediaSessionError };
 

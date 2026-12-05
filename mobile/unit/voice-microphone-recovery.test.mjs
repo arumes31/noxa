@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import vm from "node:vm";
 import { Msg } from "../src/core/frame.js";
 import * as gates from "../src/core/voice-gate.js";
-import * as streamResume from "../src/core/stream-resume.js";
+import * as streamResume from "../../shared/stream-resume.js";
 
 async function fixture(t, { captureTimeout = 30000 } = {}) {
     let acquire = async () => { throw new DOMException("Microphone busy", "NotReadableError"); };
@@ -42,8 +42,8 @@ async function fixture(t, { captureTimeout = 30000 } = {}) {
         "./voice-audio.js": {Mixer:class {close() {} detach() {}}, LevelMeter:class {}, installAudioUnlock() {}},
         "./voice-gate.js": gates,
         "./media-e2ee/media-session.js": {MediaSession:Media, MediaSessionError:class extends Error {}, MEDIA_E2EE_VERSION:"test-encrypted", MEDIA_E2EE_CODEC_VERSION:"test"},
-        "./media-e2ee/media-keys.js": {MediaKeyStartupInbox:class {clear() {} drain() {}}},
-        "./stream-resume.js": streamResume,
+        "../../../shared/media-keys.js": {MediaKeyStartupInbox:class {clear() {} drain() {}}},
+        "../../../shared/stream-resume.js": streamResume,
     };
     Object.assign(imports["./video.js"], {CameraSource:class {}, capSender() {}, preferReceiveCodecs() {}, watchCodecNames() {}, wireQuality() {}});
     const context=vm.createContext({EventTarget,CustomEvent,DOMException,performance,console,RTCPeerConnection:Peer,navigator:{mediaDevices:{getUserMedia:(...args)=>acquire(...args)}},setInterval:()=>1,clearInterval(){},setTimeout:(fn,ms,...args)=>setTimeout(fn,ms===30000?captureTimeout:ms,...args),clearTimeout});

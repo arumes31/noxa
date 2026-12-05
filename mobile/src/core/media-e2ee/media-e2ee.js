@@ -3,9 +3,9 @@
 // receiver is protected the moment it exists (addTransceiver / addTrack /
 // track event), before any negotiation can carry its media. Unsupported
 // runtimes fail with an explicit error; there is no plaintext mode.
-import { sampleSenderStats } from "./peer-stats.js";
-import { hardwareVideoEvidence, hardwareVideoRow } from "./hardware-video.js";
-import { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, SLOTS, validEpoch, validKid, validPid } from "./media-e2ee-core.js";
+import { sampleSenderStats } from "../../../../shared/peer-stats.js";
+import { hardwareVideoEvidence, hardwareVideoRow } from "../../../../shared/hardware-video.js";
+import { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, SLOTS, validEpoch, validKid, validPid } from "../../../../shared/media-e2ee-core.js";
 
 export { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, SLOTS };
 

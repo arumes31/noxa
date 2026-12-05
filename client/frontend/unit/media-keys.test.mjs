@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEBOUNCE_MS, JOIN_DEBOUNCE_MS, MediaKeyStartupInbox, CONTROL_TTL_S, MediaKeyEngine, parseMediaKeyControl, recipientsOf, buildMediaKeyBody, publicationPid, senderPid, MEDIA_KEY_KIND } from "../src/media-keys.js";
+import { DEBOUNCE_MS, JOIN_DEBOUNCE_MS, MediaKeyStartupInbox, CONTROL_TTL_S, MediaKeyEngine, parseMediaKeyControl, recipientsOf, buildMediaKeyBody, publicationPid, senderPid, MEDIA_KEY_KIND } from "../../../shared/media-keys.js";
 
 const flush = async (n = 30) => { for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 0)); };
 // Delays collapse to zero; the send timeout is disabled (Infinity).
@@ -375,7 +375,7 @@ test("a tile's verified account is the roster account whose device delivered the
 // keeps encrypting under the epoch the removed device holds. Stalled
 // recipients are reported as waiting, then get the key when it arrives.
 test("a removal epoch activates on a short deadline even when deliveries stall", async () => {
-    const { REMOVAL_ACTIVATE_DEADLINE_MS, DEBOUNCE_MS } = await import("../src/media-keys.js");
+    const { REMOVAL_ACTIVATE_DEADLINE_MS, DEBOUNCE_MS } = await import("../../../shared/media-keys.js");
     // The roster debounce plus the activation deadline: at most 2.2 s after the removal.
     const bound = DEBOUNCE_MS + REMOVAL_ACTIVATE_DEADLINE_MS;
     assert.ok(bound <= 2500, `removal bound ${bound} ms`);
@@ -446,7 +446,7 @@ test("a removal epoch activates on a short deadline even when deliveries stall",
 // publication, renewal) or repeated removals; and D never receives an epoch
 // created after its removal. Real engine, virtual clock.
 async function removalScenario(name, { members = 20, script }) {
-    const { REMOVAL_BOUND_MS } = await import("../src/media-keys.js");
+    const { REMOVAL_BOUND_MS } = await import("../../../shared/media-keys.js");
     let now = 1_900_000_000_000 + Math.floor(Math.random() * 1e9);
     const queue = [];
     const timers = {

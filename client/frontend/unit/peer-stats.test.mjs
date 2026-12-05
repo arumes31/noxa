@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPeerStatsSampler } from "../src/peer-stats.js";
+import { createPeerStatsSampler } from "../../../shared/peer-stats.js";
 import { summarizeMedia } from "../src/connection-stats.js";
 
 const report = (timestamp = 1000, bytesReceived = 1000) => new Map([["in", {

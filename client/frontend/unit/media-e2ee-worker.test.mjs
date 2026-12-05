@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { getEventListeners } from "node:events";
-import { hardwareProbeFrame } from "../src/hardware-probe-frame.js";
+import { hardwareProbeFrame } from "../../../shared/hardware-probe-frame.js";
 
 globalThis.self = globalThis;
 globalThis.onmessage = null;
@@ -18,7 +18,7 @@ globalThis.onmessage = event => {
     if (["encode", "decode"].includes(event.data?.kind)) libraryTrackIDs.add(event.data.data.trackId);
     return library(event);
 };
-const { installMediaE2EEWorker, INITIAL_KEYFRAME_HOLD_MS, MAX_INITIAL_KEYFRAME_BYTES } = await import("../src/media-e2ee-core.js");
+const { installMediaE2EEWorker, INITIAL_KEYFRAME_HOLD_MS, MAX_INITIAL_KEYFRAME_BYTES } = await import("../../../shared/media-e2ee-core.js");
 const installed = installMediaE2EEWorker(globalThis, { reply: message => replies.push(message) });
 
 let seq = 0;

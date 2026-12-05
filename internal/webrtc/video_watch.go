@@ -30,11 +30,14 @@ type VideoPublication struct {
 	PreviewAt     int64  `json:"preview_at"`
 	WatchRevision uint64 `json:"watch_revision"`
 	ViewerCount   *int   `json:"viewer_count,omitempty"`
-	QualityMode   string `json:"quality_mode,omitempty"`
-	UploadActive  *bool  `json:"upload_active,omitempty"`
-	Codec         string `json:"codec,omitempty"`
-	HEVCLevelID   uint8  `json:"hevc_level_id,omitempty"`
-	CodecRevision uint64 `json:"codec_revision,string,omitempty"`
+	// Viewers lists the client IDs watching this source. The server layer
+	// removes invisible members before it reaches another client.
+	Viewers       []string `json:"-"`
+	QualityMode   string   `json:"quality_mode,omitempty"`
+	UploadActive  *bool    `json:"upload_active,omitempty"`
+	Codec         string   `json:"codec,omitempty"`
+	HEVCLevelID   uint8    `json:"hevc_level_id,omitempty"`
+	CodecRevision uint64   `json:"codec_revision,string,omitempty"`
 }
 
 func watchSlot(slot string) string {
@@ -280,17 +283,17 @@ func (r *Router) VideoPublications(subscriber string) []VideoPublication {
 				revision = watch.revision
 			}
 			stream := VideoPublication{PublisherID: key.publisher, Slot: key.slot, Generation: generation, PreviewAt: previewAt, WatchRevision: revision, QualityMode: r.publicationModes[key]}
-			// Only the publisher sees an aggregate count. Watcher identities,
-			// including invisible members, never leave the router.
-			if subscriber == key.publisher {
-				count := 0
-				for watcher, watch := range r.watches {
-					if watcher.publisher == key.publisher && watcher.slot == key.slot && watcher.subscriber != subscriber &&
-						watch.active && watch.publication == generation && watch.session == r.watchSessions[watcher.subscriber] &&
-						r.clientChan[watcher.subscriber] == r.clientChan[subscriber] && r.publisherAllowedLocked(watcher.subscriber, key.publisher) {
-						count++
-					}
+			for watcher, watch := range r.watches {
+				if watcher.publisher == key.publisher && watcher.slot == key.slot && watcher.subscriber != key.publisher &&
+					watch.active && watch.publication == generation && watch.session == r.watchSessions[watcher.subscriber] &&
+					r.clientChan[watcher.subscriber] == r.clientChan[key.publisher] && r.publisherAllowedLocked(watcher.subscriber, key.publisher) {
+					stream.Viewers = append(stream.Viewers, watcher.subscriber)
 				}
+			}
+			sort.Strings(stream.Viewers)
+			// Only the publisher sees the full count, which includes invisible members.
+			if subscriber == key.publisher {
+				count := len(stream.Viewers)
 				stream.ViewerCount = &count
 				active := count > 0 || r.videoRecordingConsumerLocked(key)
 				stream.UploadActive = &active

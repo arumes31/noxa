@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MediaSession, MediaSessionError, mediaErrorReason, remoteTrackIDsByMid, trackPid, keyframeTarget } from "../src/media-session.js";
-import { buildMediaKeyBody } from "../src/media-keys.js";
+import { buildMediaKeyBody } from "../../../shared/media-keys.js";
 import { mediaE2EESupport } from "../src/media-e2ee.js";
 
 test("remote track IDs map to publication pids per MID; inactive sections bind nothing", () => {

@@ -20,7 +20,7 @@ import { memberIsInLobby } from "./member-presence.js";
 import { escapeHTML } from "./markdown.js";
 import { sessionUserID } from "./session-identity.js";
 import { renderReceiverDiagnostics } from "./voice-diagnostics-ui.js";
-import { samplePeerStats } from "./peer-stats.js";
+import { samplePeerStats } from "../../../shared/peer-stats.js";
 
 const V = () => window.__noxa;
 

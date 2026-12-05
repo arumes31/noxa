@@ -8,7 +8,9 @@ import { analyze } from "eslint-scope";
 
 const execFileAsync = promisify(execFile);
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const sourceRoots = ["src", "tests", "unit", "scripts"];
+// Modules shared with the PWA live in /shared and follow the src rules.
+const shared = "../../shared";
+const sourceRoots = ["src", "tests", "unit", "scripts", shared];
 const checkedExtensions = new Set([".css", ".html", ".js", ".mjs"]);
 const problems = [];
 
@@ -218,7 +220,7 @@ export function lintText(path, source, reportProblem = report) {
         if (/^(<{7}|={7}|>{7})/.test(line)) reportProblem(path, index + 1, "unresolved merge marker");
     }
 
-    const sourcePath = displayPath(path);
+    const sourcePath = displayPath(path).replace(`${shared}/`, "src/");
     const ticketSuffixes = sourcePath === "index.html"
         ? htmlTicketSuffixes(source)
         : sourcePath.startsWith("src/") ? uiTicketSuffixes(source) : [];

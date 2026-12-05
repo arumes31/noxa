@@ -81,7 +81,7 @@ import { startStreamSession, stopStreamSession, streamSessionIsCurrent, receiveS
 import { startRemoteMedia, reconcileRemoteMedia, gatePresents } from "./remote-media.js";
 import { startChannelMedia, stopChannelMedia, channelMedia, receiveMediaKey, mediaErrorText, onChannelMediaStatus } from "./channel-media.js";
 import { beginVoiceJoin, markVoiceJoin, markVoiceJoinKeys, slowVoiceJoinSummary, voiceJoinTiming } from "./voice-join-timing.js";
-import { MediaKeyStartupInbox } from "./media-keys.js";
+import { MediaKeyStartupInbox } from "../../../shared/media-keys.js";
 import { remoteTrackID } from "./media-track-id.js";
 import { createReceiverRegistry, attributeReceiver, releaseReceiver } from "./remote-receivers.js";
 import { isClientMicrophoneMuted, publishAudioState } from "./audio-state.js";
@@ -3291,7 +3291,7 @@ function applyVoiceState() {
 
 // Voice monitor: a UI-only level feed for talking-while-muted warnings,
 // presence, and the talking-to-empty-channel hint.
-let mutedTalkStreak = 0, emptyStreak = 0, lastEmptyWarn = 0;
+let mutedTalkStreak = 0, emptyStreak = 0, lastEmptyWarn = 0, lastMutedWarn = 0;
 let voiceMonitorTrack = null;
 let voiceMonitorSource = null;
 
@@ -3386,6 +3386,12 @@ function stopVoiceMonitor() {
 // (26) Keep the blocked-speech warning beside the microphone control.
 function warnMutedTalking() {
     const b = $("mic-warning");
+    // One reminder per 30 minutes: it stays until the speech stops, then keeps quiet.
+    // A visible reminder still follows a change between muted and push-to-talk.
+    if (b.classList.contains("hidden")) {
+        if (mutedTalkStreak !== 11 || Date.now() - lastMutedWarn < 30 * 60000) return;
+        lastMutedWarn = Date.now();
+    }
     b.textContent = t(state.muted ? "polish.mutedSpeech" : "polish.pttSpeech");
     b.classList.remove("hidden");
 }
