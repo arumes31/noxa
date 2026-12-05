@@ -42,6 +42,21 @@ The server is one Go process with PostgreSQL.
 | Windows x64 client | [Download](https://github.com/arumes31/noxa/releases/latest/download/noxa-client-windows-amd64.exe) |
 | Public test server | `wowcraft.pw` (default control port `12333`) |
 
+This is a public **test server** for trying noXa. Link your account through
+**Connections → PWA / Mobile login** in the desktop client, or continue as a
+guest when the server permits it. On macOS, use Safari's Add to Dock where
+available or Chrome's install option. Browser features and system permissions
+determine the available voice, camera and notification tools.
+
+<details>
+<summary>More current interface screenshots</summary>
+
+![Role management with fictional demo roles](website/public/assets/screenshots/app-roles.png)
+
+<img src="website/public/assets/screenshots/pwa-chat.png" width="390" alt="Mobile PWA chat with fictional demo messages" />
+
+</details>
+
 ## What you can do
 
 - **Talk:** voice channels with push-to-talk or voice activation, per-person volume, priority speaker, whisper, a raise-hand queue, positional audio.
@@ -51,7 +66,7 @@ The server is one Go process with PostgreSQL.
 - **Automate:** incoming webhooks, the ServerQuery text protocol, gRPC, an event WebSocket.
 - **On the desktop:** several servers in tabs, a speaker overlay for games, global hotkeys, Windows notifications with inline reply, signed automatic updates.
 
-Full list: [Features](docs/guide/features.md).
+More detail: [Features](docs/guide/features.md) and the other [guides](#documentation).
 
 ## What is encrypted
 
@@ -63,7 +78,7 @@ Full list: [Features](docs/guide/features.md).
 | :--- | :--- |
 | Direct messages and private groups, with attachments, edits and deletes (Olm) | Channel and server-wide chat (encrypted in transit and at rest with server-managed keys) |
 | Voice, video and screen sharing in channels | Forum posts |
-| Private calls, direct and group | Metadata: who talks to whom, when, and file sizes |
+| Private calls, direct and group | Metadata: who talks to whom, when, message sizes and device lists |
 
 Every connection uses TLS 1.3; the desktop client pins the server's certificate
 on first use. Details and upgrade notes: [Security and encryption](docs/guide/security.md).
@@ -117,7 +132,7 @@ domain with a trusted certificate, see [Mobile web app](docs/guide/configuration
 1. Download the [Windows client](https://github.com/arumes31/noxa/releases/latest/download/noxa-client-windows-amd64.exe) and start it. It updates itself from signed releases.
 2. Enter the server's address (for example `voice.example.org`; port `12333` is the default), your account name and password. The server's join password, if it has one, is a separate field.
 3. On the first connection, compare the certificate fingerprint the client shows with the one in the server's startup log, then trust it.
-4. Double-click a voice channel to join. Choose push-to-talk or voice activation and test your microphone under **Settings → Capture**.
+4. Click a voice channel to join. Choose push-to-talk or voice activation and test your microphone under **Settings → Capture**.
 5. To use your phone, open **Connections → PWA / Mobile login** in the desktop client and scan the QR code. On Android install from Chrome; on iPhone open in Safari and add to the Home Screen.
 
 The published desktop build is for Windows x64. Linux and macOS code exists in

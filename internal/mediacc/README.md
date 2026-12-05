@@ -109,5 +109,5 @@ drop-tail bottleneck (100 ms buffer) at 1.0x, 1.2x and 1.5x the estimate.
   estimate falls.
 
 A dynamic gain would need bottleneck feedback that GCC already turns into the
-estimate, so the static 1.5 stays. The main README's "Performance measurements" section has the
+estimate, so the static 1.5 stays. The "Performance measurements" section of `docs/guide/development.md` has the
 full summary.
