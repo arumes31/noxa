@@ -1,6 +1,6 @@
 // Package durable is the local transaction boundary for candidate Olm state.
 // It deliberately has no transport callbacks. Only successfully committed return
-// values may be published; see README.md for trust and backup requirements.
+// values may be published; see docs/guide/security.md for trust and backup requirements.
 package durable
 
 import (

@@ -2,7 +2,7 @@
 // symmetric chat keys (channel IDs, 0 = global), their persistence as wrapped
 // generations, sealed delivery to members, and rotation on member leave.
 //
-// Trust model (documented in README): the server HOLDS the channel/global
+// Trust model (documented in docs/guide/security.md): the server HOLDS the channel/global
 // keys because moderation (114-119) runs on the decrypted body at send time.
 // Keys are distributed sealed with nacl/box (SealAnonymous) to each member's
 // X25519 public key. Direct messages never touch this manager: they are true

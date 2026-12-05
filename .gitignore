@@ -52,7 +52,8 @@ go.work.sum
 BACKLOG.md
 GOAL.md
 /DESIGN.md
-/docs/
+/docs/*
+!/docs/guide/
 /tasks/
 
 # Generated frontend metadata
