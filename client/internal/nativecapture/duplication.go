@@ -2,22 +2,6 @@ package nativecapture
 
 import "time"
 
-// wgcStall is how long Windows Graphics Capture may deliver nothing before a
-// monitor share also reads Desktop Duplication. It is shorter than the 3 s
-// Start waits for a first frame, so a share started over a game that WGC
-// cannot see still opens.
-const wgcStall = 2 * time.Second
-
-// useDuplication decides, per capture tick, whether a monitor share reads
-// Desktop Duplication instead of Windows Graphics Capture: while an
-// exclusive-fullscreen application owns the monitor (WGC then delivers nothing
-// or a stale frame), or once WGC has been silent for wgcStall. A silent WGC
-// is also a still desktop; Desktop Duplication then reports "no change" and
-// the first new WGC frame ends the fallback.
-func useDuplication(exclusive bool, sinceWGC time.Duration) bool {
-	return exclusive || sinceWGC >= wgcStall
-}
-
 const (
 	dupRetryBurst = 20
 	dupRetryDelay = 250 * time.Millisecond

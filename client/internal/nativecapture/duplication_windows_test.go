@@ -64,7 +64,12 @@ func TestMonitorCaptureFallsBackToDesktopDuplication(t *testing.T) {
 	}
 	win := startAnimatedWindow(t, false, 400, 300) // repaints: both sources keep delivering
 	defer win.close()
-	m.exclusive, m.polled = true, time.Now().Add(time.Hour) // no re-poll during the test
+	m.polled = time.Now().Add(time.Hour) // no re-poll during the test
+	// Without exclusive fullscreen nothing of Desktop Duplication is created.
+	if frame(); m.dup != nil || m.gfx != nil {
+		t.Fatal("a monitor share opened Desktop Duplication without exclusive fullscreen")
+	}
+	m.exclusive = true
 	// The first frame may be WGC's: the duplication opens with it.
 	frame()
 	if m.dup == nil {
@@ -75,8 +80,10 @@ func TestMonitorCaptureFallsBackToDesktopDuplication(t *testing.T) {
 		t.Fatalf("duplicated frame %dx%d lit=%v, want %dx%d", w, h, lit, want.Width, want.Height)
 	}
 	m.exclusive = false
-	m.lastWGC = time.Now()
-	frame()
+	// The duplication may bridge until WGC's next frame, which closes it.
+	for deadline := time.Now().Add(3 * time.Second); m.dup != nil && time.Now().Before(deadline); {
+		frame()
+	}
 	if m.dup != nil {
 		t.Fatal("a WGC frame after the fallback did not close Desktop Duplication")
 	}

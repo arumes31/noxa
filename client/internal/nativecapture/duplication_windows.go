@@ -226,7 +226,9 @@ func (u *duplicator) close() {
 }
 
 // monitorCapture is a monitor share's frameSource: Windows Graphics Capture,
-// and Desktop Duplication while WGC cannot see the screen (useDuplication).
+// and Desktop Duplication only while an exclusive-fullscreen application owns
+// the monitor (WGC then delivers nothing or a stale frame). A share that never
+// sees that state never opens a duplication.
 type monitorCapture struct {
 	d         *device
 	monitor   uintptr
@@ -235,7 +237,6 @@ type monitorCapture struct {
 	gfx       *quadShader // for the duplicator, created with the first one
 	dup       *duplicator
 	retry     dupRetry
-	lastWGC   time.Time // the newest WGC frame (the start, before the first)
 	polled    time.Time
 	exclusive bool
 }
@@ -244,7 +245,7 @@ type monitorCapture struct {
 // experimental setting) a monitor in HDR mode is captured in scRGB and
 // tone-mapped to SDR; HDR mode is read here and whenever a duplication opens.
 func newMonitorCapture(d *device, src Source, toneMap bool) (*monitorCapture, error) {
-	m := &monitorCapture{d: d, monitor: sourceMonitor(src), toneMap: toneMap, lastWGC: time.Now()}
+	m := &monitorCapture{d: d, monitor: sourceMonitor(src), toneMap: toneMap}
 	var hdr *painter
 	if toneMap {
 		if white, on := monitorHDR(m.monitor); on {
@@ -278,36 +279,32 @@ func (m *monitorCapture) latest(use func(tex uintptr, w, h uint32)) (bool, error
 		}
 		m.exclusive = exclusive
 	}
-	// WGC keeps running and is drained: its next frame ends a stall fallback.
-	// Under exclusive fullscreen its frames may be stale: they are used only
-	// while no duplication is open.
+	// WGC keeps running and is drained. Under exclusive fullscreen its frames
+	// may be stale: they are used only while no duplication is open.
 	used := false
-	got, err := m.wgc.latest(func(tex uintptr, w, h uint32) {
+	if _, err := m.wgc.latest(func(tex uintptr, w, h uint32) {
 		if !m.exclusive || m.dup == nil {
 			use(tex, w, h)
 			used = true
 		}
-	})
-	if err != nil {
+	}); err != nil {
 		return false, err
 	}
-	if got {
-		m.lastWGC = now
-		if !m.exclusive {
-			m.closeDuplicator()
-		}
-	}
-	fallback := useDuplication(m.exclusive, now.Sub(m.lastWGC))
 	if used {
-		if fallback {
+		if m.exclusive {
 			m.open(now) // from the next tick on
+		} else {
+			m.closeDuplicator()
 		}
 		return true, nil
 	}
-	if !fallback {
-		return false, nil
+	// After exclusive fullscreen ends, the open duplication still delivers
+	// until the first WGC frame closes it above: no gap and no stale picture.
+	// It is not reopened then.
+	if m.exclusive || m.dup != nil {
+		return m.duplicated(now, use), nil
 	}
-	return m.duplicated(now, use), nil
+	return false, nil
 }
 
 // open (re)opens the duplication within the dupRetry bounds.
@@ -330,7 +327,10 @@ func (m *monitorCapture) open(now time.Time) {
 // duplicated delivers a Desktop Duplication frame. Its failures never end
 // the share: WGC stays the primary source.
 func (m *monitorCapture) duplicated(now time.Time, use func(tex uintptr, w, h uint32)) bool {
-	if m.open(now); m.dup == nil {
+	if m.exclusive {
+		m.open(now)
+	}
+	if m.dup == nil {
 		return false
 	}
 	got, err := m.dup.latest(use)

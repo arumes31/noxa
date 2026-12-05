@@ -6,28 +6,6 @@ import (
 	"time"
 )
 
-func TestUseDuplication(t *testing.T) {
-	for _, c := range []struct {
-		name      string
-		exclusive bool
-		sinceWGC  time.Duration
-		want      bool
-	}{
-		{"WGC delivering", false, 16 * time.Millisecond, false},
-		{"WGC briefly quiet", false, wgcStall - time.Millisecond, false},
-		{"WGC stalled", false, wgcStall, true},
-		{"exclusive fullscreen with fresh WGC frames", true, 0, true},
-		{"exclusive fullscreen and stalled", true, time.Minute, true},
-	} {
-		if got := useDuplication(c.exclusive, c.sinceWGC); got != c.want {
-			t.Errorf("%s: useDuplication = %v, want %v", c.name, got, c.want)
-		}
-	}
-	if wgcStall >= 3*time.Second {
-		t.Error("the stall fallback must start before Start gives up on a first frame")
-	}
-}
-
 func TestDupRetryIsBounded(t *testing.T) {
 	now := time.Unix(1000, 0)
 	var r dupRetry
