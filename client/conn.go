@@ -6,7 +6,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +22,6 @@ import (
 	"noxa/internal/auth"
 	"noxa/internal/framecrypt"
 	"noxa/internal/netproto"
-	"noxa/internal/tlscert"
 	"noxa/internal/version"
 )
 
@@ -216,6 +214,8 @@ type connManager struct {
 	debugFrames bool
 
 	// Transport security (wave 4a): TLS with TOFU fingerprint pinning.
+	// quicDisabled reports the user's "use QUIC" setting; nil means enabled.
+	quicDisabled func() bool
 	// allowPlaintext permits falling back to plaintext for dev servers.
 	// knownServers nil disables verification (tests, tools).
 	allowPlaintext bool
@@ -351,48 +351,11 @@ func (m *connManager) dialEndpoint(ctx context.Context, addr, trustAddr string) 
 			return nil, trustStoreUnavailable("normalize server address %q: %v", addr, err)
 		}
 	}
-	var fingerprint string
-	var peerCertificateDER []byte
-	var firstSeen bool
-	var certNotBefore time.Time
-	var certNotAfter time.Time
-	tlsConf := &tls.Config{
-		// #nosec G402 -- VerifyConnection enforces the TOFU pin on every full or resumed handshake.
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS13,
-		CurvePreferences:   tlscert.CurvePreferences(),
-		VerifyConnection: func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 0 {
-				return fmt.Errorf("server presented no TLS certificate")
-			}
-			leaf := state.PeerCertificates[0]
-			fingerprint = tlscert.FingerprintDER(leaf.Raw)
-			peerCertificateDER = append(peerCertificateDER[:0], leaf.Raw...)
-			certNotBefore = leaf.NotBefore
-			certNotAfter = leaf.NotAfter
-			if ks == nil {
-				return nil
-			}
-			status, err := ks.verify(canonicalAddr, fingerprint)
-			if err != nil {
-				return fmt.Errorf("TLS trust store unavailable: %w", err)
-			}
-			switch status {
-			case trustUnknown:
-				firstSeen = true
-				return nil
-			case trustMismatch:
-				return errFingerprintMismatch
-			default:
-				return nil
-			}
-		},
-	}
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: 5 * time.Second},
-		Config:    tlsConf,
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	useQUIC := m.quicDisabled == nil || !m.quicDisabled()
+	dialed := dialPinned(ctx, addr, ks, canonicalAddr, useQUIC)
+	conn, err := dialed.conn, dialed.err
+	fingerprint, peerCertificateDER, firstSeen := dialed.fingerprint, dialed.certDER, dialed.firstSeen
+	certNotBefore, certNotAfter := dialed.notBefore, dialed.notAfter
 	if err == nil {
 		if ks != nil && firstSeen {
 			if err := ks.trust(canonicalAddr, fingerprint); err != nil {

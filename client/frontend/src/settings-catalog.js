@@ -49,7 +49,7 @@ export const SETTINGS_CATEGORIES = Object.freeze([
     { id: "whisper", icon: "whisper", rail: "more", keys: ["whisper_active", "whisper_clients", "whisper_channels", "whisper_channels_server"] },
     // Runtime server configuration (admins) is edited live on the server, not
     // in the local settings file, so it owns no local keys besides reconnect.
-    { id: "connection", icon: "signal", rail: "more", keys: ["reconnect_on_loss"] },
+    { id: "connection", icon: "signal", rail: "more", keys: ["reconnect_on_loss", "disable_quic"] },
 ].map(category => Object.freeze({ ...category, keys: Object.freeze(category.keys) })));
 
 export const SETTINGS_PAGE_IDS = Object.freeze(SETTINGS_CATEGORIES.map(category => category.id));

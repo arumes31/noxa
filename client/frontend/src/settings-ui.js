@@ -861,7 +861,8 @@ function pageConnection({ detached = false } = {}) {
     const s = settings();
     return page(
         group(t("settings.group.connection"), "reconnect",
-            row(t("settings.reconnect.on.connection.loss.5.tries"), checkbox(s.reconnect_on_loss, (v) => { s.reconnect_on_loss = v; }), "", { key: "reconnect_on_loss" })),
+            row(t("settings.reconnect.on.connection.loss.5.tries"), checkbox(s.reconnect_on_loss, (v) => { s.reconnect_on_loss = v; }), "", { key: "reconnect_on_loss" }),
+            row(t("settings.connection.quic"), checkbox(!s.disable_quic, (v) => { s.disable_quic = !v; }), "", { key: "disable_quic", help: t("settings.connection.quicHelp") })),
         group(t("settings.group.diagnostics"), "diagnostics", createNetworkEchoTest(), createConnectionBenchmark()),
         group(t("settings.server"), "server", pageServer({ load: !detached })),
     );

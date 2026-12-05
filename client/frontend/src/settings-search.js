@@ -116,6 +116,7 @@ export const SETTINGS_SEARCH_TERMS = Object.freeze({
     whisper_reply_hotkey: { de: ["Flüstern antworten Taste"], en: ["whisper reply key"] },
     // Connection
     reconnect_on_loss: { de: ["Verbindung bricht ab", "verbindet nicht neu", "Reconnect", "Verbindungsabbruch", "automatisch verbinden"], en: ["connection drops", "does not reconnect", "reconnect", "disconnects", "auto reconnect"] },
+    disable_quic: { de: ["QUIC", "UDP", "TCP", "Transport", "Netzwerkwechsel", "WLAN zu LAN"], en: ["QUIC", "UDP", "TCP", "transport", "network change", "Wi-Fi to LAN"] },
 });
 
 // Synonym groups: any token in a group matches any other (after
