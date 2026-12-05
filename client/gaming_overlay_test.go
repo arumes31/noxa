@@ -100,6 +100,39 @@ func TestGamingOverlayMonitorPlacementAndBounds(t *testing.T) {
 	}
 }
 
+func TestOverlayMonitorPlanForExclusiveFullscreen(t *testing.T) {
+	primary := GamingOverlayMonitor{ID: "primary", Primary: true}
+	left := GamingOverlayMonitor{ID: "left"}
+	right := GamingOverlayMonitor{ID: "right"}
+	for _, c := range []struct {
+		name     string
+		monitors []GamingOverlayMonitor
+		selected GamingOverlayMonitor
+		covered  string
+		hinted   bool
+		want     string
+		hint     bool
+	}{
+		{"no exclusive fullscreen", []GamingOverlayMonitor{primary, left}, primary, "", false, "primary", false},
+		{"game on another monitor", []GamingOverlayMonitor{primary, left}, primary, "left", false, "primary", false},
+		{"game on the overlay's monitor: move", []GamingOverlayMonitor{primary, left}, primary, "primary", false, "left", false},
+		{"game on a secondary overlay monitor: move to the primary", []GamingOverlayMonitor{left, right, primary}, left, "left", false, "primary", false},
+		{"game on the primary: first other monitor", []GamingOverlayMonitor{primary, left, right}, primary, "primary", false, "left", false},
+		{"moving never hints", []GamingOverlayMonitor{primary, left}, primary, "primary", true, "left", false},
+		{"game ended: back to the overlay's monitor", []GamingOverlayMonitor{primary, left}, left, "", true, "left", false},
+		{"single monitor: stay and hint", []GamingOverlayMonitor{primary}, primary, "primary", false, "primary", true},
+		{"single monitor: hint only once", []GamingOverlayMonitor{primary}, primary, "primary", true, "primary", false},
+		{"single monitor without a game", []GamingOverlayMonitor{primary}, primary, "", false, "primary", false},
+		{"unknown covered monitor", []GamingOverlayMonitor{primary}, primary, "gone", false, "primary", false},
+		{"no monitors listed", nil, GamingOverlayMonitor{}, "", false, "", false},
+	} {
+		target, hint := overlayMonitorPlan(c.monitors, c.selected, c.covered, c.hinted)
+		if target.ID != c.want || hint != c.hint {
+			t.Errorf("%s: got monitor %q hint %v, want %q hint %v", c.name, target.ID, hint, c.want, c.hint)
+		}
+	}
+}
+
 func TestGamingOverlaySpeakersOnlyFiltersBeforeDisplayLimit(t *testing.T) {
 	s := GamingOverlaySnapshot{Active: true}
 	for range 12 {

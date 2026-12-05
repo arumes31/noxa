@@ -41,6 +41,9 @@ func Windows() []Window { return nil }
 // ForegroundWindow is 0 off Windows.
 func ForegroundWindow() uint64 { return 0 }
 
+// ExclusiveFullscreenMonitor is 0 off Windows.
+func ExclusiveFullscreenMonitor() uintptr { return 0 }
+
 // WindowState reports no window off Windows.
 func WindowState(uint64) (bool, bool) { return false, false }
 

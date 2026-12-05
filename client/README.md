@@ -39,7 +39,15 @@ the current user's voice controls.
   **Screen sharing is native only** (the WebView2 browser picker and
   `getDisplayMedia` are never used for sharing): Windows Graphics Capture, an
   H.264 encoder through Media Foundation and a second, publish-only WebRTC
-  peer, with the same end-to-end frame encryption. While a share runs, this
+  peer, with the same end-to-end frame encryption. A shared screen is read
+  with DXGI Desktop Duplication instead only while an exclusive-fullscreen
+  game owns that monitor, which Windows Graphics Capture cannot see. Once the
+  game leaves, the next Windows Graphics Capture frame switches back. Nothing
+  is injected into the game;
+  window shares use Windows Graphics Capture only. The experimental setting
+  **Tone-map HDR screens** (off by default) captures a monitor in HDR mode in
+  scRGB and tone-maps it to SDR with the Windows SDR brightness, so the share
+  is not washed out. While a share runs, this
   process gets high GPU scheduling and above-normal CPU priority. Channel
   shares need a server with `native-media-peer-v1`. Without Windows 10 1903+,
   Media Foundation (N editions need the Media Feature Pack), a capable server

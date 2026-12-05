@@ -218,6 +218,7 @@ type nativeShare struct {
 	overlays    []*image.NRGBA
 	audioMode   string
 	audioWindow uint64
+	hdrToneMap  bool // Settings.ShareHDRToneMap when the share started
 	cameraErr   string
 	restarts    int
 	reconnects  int
@@ -324,6 +325,13 @@ func applyNativeKeyOp(keys *framecrypt.Encryptor, op NativeKeyOp) error {
 	return nil
 }
 
+// shareHDRToneMap is the experimental HDR tone-mapping preference (default off).
+func (a *App) shareHDRToneMap() bool {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
+	return a.settings.ShareHDRToneMap
+}
+
 // StartNativeScreenShareForTab opens capture, encoder and the native peer.
 // Upload stays paused until UpdateNativeScreenShareForTab reports demand.
 func (a *App) StartNativeScreenShareForTab(tabID string, req NativeShareRequest) error {
@@ -335,7 +343,7 @@ func (a *App) StartNativeScreenShareForTab(tabID string, req NativeShareRequest)
 		return fmt.Errorf("native screen capture unavailable: %s", st.Reason)
 	}
 	n := &nativeShare{cm: cm, keys: cm.nativeKeys("screen"), audioKeys: cm.nativeKeys("screenaudio"), req: req, stop: make(chan struct{}),
-		audioMode: req.Audio, audioWindow: req.Source.Window}
+		audioMode: req.Audio, audioWindow: req.Source.Window, hdrToneMap: a.shareHDRToneMap()}
 	switch {
 	case req.Source.Studio && req.Studio == nil:
 		return errors.New("studio scene missing")
@@ -670,7 +678,7 @@ func (n *nativeShare) openCapture() error {
 	session, err := nativecapture.Start(nativecapture.Config{Source: n.req.Source, MaxWidth: level.MaxWidth, MaxHeight: level.MaxHeight,
 		FPS: level.FPS, Bitrate: level.Bitrate, Scene: scene, Overlays: overlays,
 		// The Studio canvas keeps the requested size; the ladder only scales its output.
-		CanvasWidth: n.req.MaxWidth, CanvasHeight: n.req.MaxHeight}, n.onFrame)
+		CanvasWidth: n.req.MaxWidth, CanvasHeight: n.req.MaxHeight, HDRToneMap: n.hdrToneMap}, n.onFrame)
 	if err != nil {
 		return err
 	}

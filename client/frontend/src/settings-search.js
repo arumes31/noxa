@@ -48,6 +48,7 @@ export const SETTINGS_SEARCH_TERMS = Object.freeze({
     camera_blur_strength: { de: ["Unschärfe", "Weichzeichner Stärke"], en: ["blur strength", "blur amount"] },
     camera_mirror_preview: { de: ["gespiegelt", "Spiegelung", "Vorschau seitenverkehrt"], en: ["mirrored", "mirror preview", "flipped"] },
     camera_fps: { de: ["ruckelt", "Bildrate", "Kamera stockt", "FPS"], en: ["stutter", "frame rate", "choppy video", "FPS"] },
+    share_hdr_tone_map: { de: ["HDR", "Bildschirmfreigabe ausgewaschen", "Freigabe zu hell", "Farben blass", "Tone-Mapping"], en: ["HDR", "screen share washed out", "share too bright", "pale colours", "tone mapping"] },
     // Overlay
     gaming_overlay: { de: ["Overlay", "Einblendung im Spiel", "wer spricht im Spiel", "Overlay fehlt"], en: ["overlay", "in-game overlay", "who is talking in game", "overlay missing"] },
     gaming_overlay_monitor: { de: ["Overlay Monitor", "falscher Bildschirm"], en: ["overlay monitor", "wrong screen"] },

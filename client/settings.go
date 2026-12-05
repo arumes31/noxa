@@ -254,6 +254,9 @@ type Settings struct {
 	CameraBackgroundImage     string `json:"camera_background_image"`
 	CameraBlurStrength        int    `json:"camera_blur_strength"`
 	CameraMirrorPreview       bool   `json:"camera_mirror_preview"`
+	// Experimental, default off: a shared monitor in HDR mode is captured in
+	// scRGB and tone-mapped to SDR (nativecapture.Config.HDRToneMap).
+	ShareHDRToneMap bool `json:"share_hdr_tone_map"`
 
 	// Security (wave 4a).
 	AllowPlaintext bool              `json:"allow_plaintext"`         // allow plaintext control connections (dev servers)
