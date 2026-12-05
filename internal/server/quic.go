@@ -252,9 +252,9 @@ func (s *TCPServer) listenQUIC(startCtx, ctx context.Context, cert tls.Certifica
 	return ql, nil
 }
 
-func (ql *quicListener) accept() {
+func (ql *quicListener) accept(ctx context.Context) {
 	for {
-		conn, err := ql.listener.Accept(context.Background())
+		conn, err := ql.listener.Accept(ctx)
 		if err != nil {
 			return
 		}
