@@ -217,6 +217,9 @@ func (s *TCPServer) listenQUIC(startCtx, ctx context.Context, cert tls.Certifica
 	}
 	ql.transport = &quic.Transport{
 		Conn: socket,
+		// A token from an earlier connection also counts as a verified address;
+		// keep it short so a reassigned address is not trusted for a day.
+		MaxTokenAge: 5 * time.Minute,
 		// Every new address answers a Retry first: the server keeps no state
 		// and sends nothing larger than the request to a spoofed source, and
 		// the per-address limits below count real addresses.

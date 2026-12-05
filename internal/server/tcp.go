@@ -705,11 +705,10 @@ func (s *TCPServer) Start(ctx context.Context) error {
 	if s.cfg.QUICEnabled && s.cfg.TLSEnabled { // QUIC has no plaintext mode
 		quicLn, err = s.listenQUIC(startCtx, ctx, cert)
 		if err != nil {
-			_ = ln.Close()
-			if s.finishStartFailure(startup) {
-				return fmt.Errorf("quic listen on %s: %w", s.quicAddr(), err)
-			}
-			return nil
+			// QUIC is on by default, so a taken UDP port must not stop a server
+			// that worked before the upgrade. Clients fall back to TCP.
+			s.logger.Warn("QUIC control listener unavailable, serving TCP only", zap.String("addr", s.quicAddr()), zap.Error(err))
+			quicLn = nil
 		}
 	}
 

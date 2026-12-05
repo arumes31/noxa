@@ -109,6 +109,13 @@ func dialPinned(ctx context.Context, addr string, ks *knownServers, canonicalAdd
 	if !useQUIC {
 		return dialPinnedTCP(ctx, addr, ks, canonicalAddr)
 	}
+	quicCtx, quicCancel := context.WithCancel(ctx)
+	quicLate := false
+	defer func() {
+		if !quicLate {
+			quicCancel()
+		}
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel() // aborts the losing handshake; an established winner is unaffected
 	quicDone := make(chan *pinnedDial, 1)
@@ -120,7 +127,7 @@ func dialPinned(ctx context.Context, addr string, ks *knownServers, canonicalAdd
 			}
 		}()
 	}
-	go func() { quicDone <- dialPinnedQUIC(ctx, addr, ks, canonicalAddr) }()
+	go func() { quicDone <- dialPinnedQUIC(quicCtx, addr, ks, canonicalAddr) }()
 	headStart := time.NewTimer(quicHeadStart)
 	defer headStart.Stop()
 	select {
@@ -141,8 +148,18 @@ func dialPinned(ctx context.Context, addr string, ks *knownServers, canonicalAdd
 		discard(tcpDone)
 		return d
 	case d := <-tcpDone:
-		cancel()
-		discard(quicDone)
+		// An aborted QUIC handshake holds one of the server's pre-auth slots
+		// until it times out there, so give it a moment to finish and close.
+		quicLate = true
+		abort := time.AfterFunc(2*time.Second, quicCancel)
+		go func() {
+			late := <-quicDone
+			abort.Stop()
+			quicCancel()
+			if late.conn != nil {
+				_ = late.conn.Close()
+			}
+		}()
 		return d
 	}
 }
