@@ -1,0 +1,324 @@
+//go:build windows
+
+package nativecapture
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"time"
+	"unsafe"
+)
+
+var iidIDXGIOutput1 = mustGUID("00cddea8-939b-4b83-a340-a685226666cc")
+
+const (
+	dxgiErrorWaitTimeout = 0x887A0027
+	// fullscreenPoll is how often a monitor share asks Windows for an
+	// exclusive-fullscreen application.
+	fullscreenPoll = 500 * time.Millisecond
+)
+
+// outduplDesc is DXGI_OUTDUPL_DESC.
+type outduplDesc struct {
+	Width, Height, RefreshNum, RefreshDen uint32
+	Format, ScanlineOrdering, Scaling     uint32
+	Rotation                              uint32
+	InSystemMemory                        int32
+}
+
+// outduplFrameInfo is DXGI_OUTDUPL_FRAME_INFO.
+type outduplFrameInfo struct {
+	LastPresentTime, LastMouseUpdateTime      int64
+	AccumulatedFrames                         uint32
+	RectsCoalesced, ProtectedContentMaskedOut int32
+	PointerX, PointerY, PointerVisible        int32
+	MetadataSize, PointerShapeSize            uint32
+}
+
+// painter draws a captured picture and the cursor into a BGRA texture the
+// pipeline reads like any captured frame.
+type painter struct {
+	d   *device
+	gfx *quadShader
+	in  gpuTexture // the newest picture
+	out gpuTexture
+	rtv uintptr
+}
+
+// load copies the w x h tex of format into the painter's own sampled texture.
+func (p *painter) load(tex uintptr, w, h int, format uint32) error {
+	if p.out.tex == 0 || p.out.w != w || p.out.h != h {
+		p.close()
+		var err error
+		if p.out, p.rtv, err = p.d.renderTarget(w, h); err != nil {
+			return err
+		}
+	}
+	if err := p.d.ensurePicture(&p.in, w, h, format); err != nil {
+		return err
+	}
+	p.d.copyRegion(p.in.tex, tex, d3dBox{Right: uint32(w), Bottom: uint32(h), Back: 1}) // #nosec G115
+	return nil
+}
+
+// paint draws the loaded picture and, when it has one, cursor with its
+// top-left corner at (x, y), and returns the result.
+func (p *painter) paint(cursor gpuTexture, x, y int32) uintptr {
+	w, h := float32(p.in.w), float32(p.in.h)
+	full := [4]float32{0, 0, 1, 1}
+	p.gfx.begin(p.rtv, p.in.w, p.in.h)
+	p.gfx.quad(p.in.srv, quadConstants{dst: full, uv: full, flags: [4]float32{1, 0, 1, 0}})
+	if cursor.srv != 0 {
+		dst := [4]float32{float32(x) / w, float32(y) / h, float32(cursor.w) / w, float32(cursor.h) / h}
+		p.gfx.quad(cursor.srv, quadConstants{dst: dst, uv: full, flags: [4]float32{1, 0, 0, 0}})
+	}
+	p.gfx.unbind()
+	return p.out.tex
+}
+
+func (p *painter) close() {
+	p.in.close()
+	p.out.close()
+	release(p.rtv)
+	p.rtv = 0
+}
+
+// duplicator captures one monitor with DXGI Desktop Duplication, which also
+// sees an exclusive-fullscreen application. The desktop image carries no
+// cursor: it is drawn on top, as Windows Graphics Capture does for its frames.
+type duplicator struct {
+	d      *device
+	dup    uintptr
+	w, h   int
+	format uint32
+	paint  painter
+	cursor gpuTexture
+	cx, cy int32
+	shown  bool
+}
+
+func newDuplicator(d *device, gfx *quadShader, monitor uintptr) (*duplicator, error) {
+	adapter, output := monitorOutput(monitor)
+	if output == 0 {
+		return nil, errors.New("monitor has no DXGI output")
+	}
+	release(adapter)
+	defer release(output)
+	out1, err := queryInterface(output, &iidIDXGIOutput1)
+	if err != nil {
+		return nil, err
+	}
+	defer release(out1)
+	u := &duplicator{d: d, paint: painter{d: d, gfx: gfx}}
+	// Fails unless d sits on the adapter driving the monitor (newDevice prefers it).
+	if hr := vcall(out1, 22, d.dev, uintptr(unsafe.Pointer(&u.dup))); hr.failed() { // #nosec G103 -- IDXGIOutput1::DuplicateOutput
+		return nil, hr.err("DuplicateOutput")
+	}
+	var desc outduplDesc
+	vcall(u.dup, 7, uintptr(unsafe.Pointer(&desc))) // #nosec G103 -- IDXGIOutputDuplication::GetDesc
+	// shortcut: a rotated monitor's image arrives unrotated, so it stays with
+	// WGC; rotate in the painter if exclusive-fullscreen portrait games matter.
+	if desc.Rotation > 1 || desc.Format != dxgiFormatB8G8R8A8 || desc.Width == 0 || desc.Height == 0 {
+		u.close()
+		return nil, fmt.Errorf("desktop duplication: unsupported output (rotation %d, format %d)", desc.Rotation, desc.Format)
+	}
+	u.w, u.h, u.format = int(desc.Width), int(desc.Height), desc.Format
+	return u, nil
+}
+
+// latest hands the desktop with the cursor to use when either changed. Any
+// error (DXGI_ERROR_ACCESS_LOST after a mode switch or alt-tab) means the
+// duplication must be reopened.
+func (u *duplicator) latest(use func(tex uintptr, w, h uint32)) (bool, error) {
+	var info outduplFrameInfo
+	var resource uintptr
+	hr := vcall(u.dup, 8, 0, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&resource))) // #nosec G103 -- AcquireNextFrame, no wait
+	// #nosec G115 -- an HRESULT is the low 32 bits
+	if uint32(hr) == dxgiErrorWaitTimeout {
+		return false, nil // nothing changed
+	}
+	if hr.failed() {
+		return false, hr.err("AcquireNextFrame")
+	}
+	defer vcall(u.dup, 14) // ReleaseFrame
+	defer release(resource)
+	changed := false
+	if info.LastPresentTime != 0 || info.AccumulatedFrames != 0 {
+		tex, err := queryInterface(resource, &iidID3D11Texture2D)
+		if err != nil {
+			return false, err
+		}
+		err = u.paint.load(tex, u.w, u.h, u.format)
+		release(tex)
+		if err != nil {
+			return false, err
+		}
+		changed = true
+	}
+	if info.LastMouseUpdateTime != 0 {
+		u.cx, u.cy, u.shown = info.PointerX, info.PointerY, info.PointerVisible != 0
+		if info.PointerShapeSize != 0 {
+			u.loadCursor(info.PointerShapeSize)
+		}
+		changed = true
+	}
+	if !changed || u.paint.in.tex == 0 {
+		return false, nil
+	}
+	var cursor gpuTexture
+	if u.shown {
+		cursor = u.cursor
+	}
+	use(u.paint.paint(cursor, u.cx, u.cy), uint32(u.w), uint32(u.h)) // #nosec G115
+	return true, nil
+}
+
+func (u *duplicator) loadCursor(size uint32) {
+	buf := make([]byte, size)
+	var need uint32
+	var shape struct {
+		Type, Width, Height, Pitch uint32
+		HotX, HotY                 int32
+	}
+	// #nosec G103 -- GetFramePointerShape fills the buffer and the shape description synchronously.
+	if hr := vcall(u.dup, 11, uintptr(size), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&need)), uintptr(unsafe.Pointer(&shape))); hr.failed() {
+		return
+	}
+	u.cursor.close()
+	if pix, h := cursorBGRA(shape.Type, int(shape.Width), int(shape.Height), int(shape.Pitch), buf); pix != nil {
+		if t, err := u.d.uploadTexture(pix, int(shape.Width), h, int(shape.Width)*4, dxgiFormatB8G8R8A8); err == nil {
+			u.cursor = t
+		}
+	}
+}
+
+func (u *duplicator) close() {
+	u.cursor.close()
+	u.paint.close()
+	release(u.dup)
+	u.dup = 0
+}
+
+// monitorCapture is a monitor share's frameSource: Windows Graphics Capture,
+// and Desktop Duplication while WGC cannot see the screen (useDuplication).
+type monitorCapture struct {
+	d         *device
+	monitor   uintptr
+	wgc       *capturer
+	gfx       *quadShader // for the duplicator, created with the first one
+	dup       *duplicator
+	retry     dupRetry
+	lastWGC   time.Time // the newest WGC frame (the start, before the first)
+	polled    time.Time
+	exclusive bool
+}
+
+func newMonitorCapture(d *device, src Source) (*monitorCapture, error) {
+	wgc, err := newCapturer(d, src)
+	if err != nil {
+		return nil, err
+	}
+	return &monitorCapture{d: d, monitor: sourceMonitor(src), wgc: wgc, lastWGC: time.Now()}, nil
+}
+
+func (m *monitorCapture) latest(use func(tex uintptr, w, h uint32)) (bool, error) {
+	now := time.Now()
+	if now.Sub(m.polled) >= fullscreenPoll {
+		m.polled = now
+		exclusive := m.monitor != 0 && ExclusiveFullscreenMonitor() == m.monitor
+		if exclusive != m.exclusive {
+			log.Printf("native capture: exclusive fullscreen on the shared monitor: %v", exclusive)
+		}
+		m.exclusive = exclusive
+	}
+	// WGC keeps running and is drained: its next frame ends a stall fallback.
+	// Under exclusive fullscreen its frames may be stale: they are used only
+	// while no duplication is open.
+	used := false
+	got, err := m.wgc.latest(func(tex uintptr, w, h uint32) {
+		if !m.exclusive || m.dup == nil {
+			use(tex, w, h)
+			used = true
+		}
+	})
+	if err != nil {
+		return false, err
+	}
+	if got {
+		m.lastWGC = now
+		if !m.exclusive {
+			m.closeDuplicator()
+		}
+	}
+	fallback := useDuplication(m.exclusive, now.Sub(m.lastWGC))
+	if used {
+		if fallback {
+			m.open(now) // from the next tick on
+		}
+		return true, nil
+	}
+	if !fallback {
+		return false, nil
+	}
+	return m.duplicated(now, use), nil
+}
+
+// open (re)opens the duplication within the dupRetry bounds.
+func (m *monitorCapture) open(now time.Time) {
+	if m.dup != nil || !m.retry.due(now) {
+		return
+	}
+	var err error
+	if m.gfx == nil {
+		m.gfx, err = newQuadShader(m.d)
+	}
+	if err == nil {
+		m.dup, err = newDuplicator(m.d, m.gfx, m.monitor)
+	}
+	if err != nil {
+		m.lost(now, err)
+	}
+}
+
+// duplicated delivers a Desktop Duplication frame. Its failures never end
+// the share: WGC stays the primary source.
+func (m *monitorCapture) duplicated(now time.Time, use func(tex uintptr, w, h uint32)) bool {
+	if m.open(now); m.dup == nil {
+		return false
+	}
+	got, err := m.dup.latest(use)
+	if err != nil {
+		m.dup.close()
+		m.dup = nil
+		m.lost(now, err)
+		return false
+	}
+	if got {
+		m.retry = dupRetry{}
+	}
+	return got
+}
+
+func (m *monitorCapture) lost(now time.Time, err error) {
+	m.retry.failed(now)
+	if m.retry.failures == dupRetryBurst {
+		log.Printf("native capture: desktop duplication unavailable: %v", err)
+	}
+}
+
+func (m *monitorCapture) closeDuplicator() {
+	if m.dup != nil {
+		m.dup.close()
+		m.dup = nil
+	}
+	m.retry = dupRetry{}
+}
+
+func (m *monitorCapture) close() {
+	m.closeDuplicator()
+	if m.gfx != nil {
+		m.gfx.close()
+	}
+	m.wgc.close()
+}

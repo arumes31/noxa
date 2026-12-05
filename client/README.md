@@ -39,7 +39,12 @@ the current user's voice controls.
   **Screen sharing is native only** (the WebView2 browser picker and
   `getDisplayMedia` are never used for sharing): Windows Graphics Capture, an
   H.264 encoder through Media Foundation and a second, publish-only WebRTC
-  peer, with the same end-to-end frame encryption. While a share runs, this
+  peer, with the same end-to-end frame encryption. A shared screen is also
+  read with DXGI Desktop Duplication while Windows Graphics Capture cannot see
+  it: while an exclusive-fullscreen game owns that monitor, or after two
+  seconds without a new frame. The next Windows Graphics Capture frame outside
+  exclusive fullscreen switches back. Nothing is injected into the game;
+  window shares use Windows Graphics Capture only. While a share runs, this
   process gets high GPU scheduling and above-normal CPU priority. Channel
   shares need a server with `native-media-peer-v1`. Without Windows 10 1903+,
   Media Foundation (N editions need the Media Feature Pack), a capable server

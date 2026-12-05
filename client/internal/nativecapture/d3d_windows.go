@@ -92,18 +92,25 @@ type dxgiOutputDesc struct {
 // monitor, or 0: the capture device then sits on the GPU that scans out the
 // captured screen, so WGC frames need no cross-adapter copy.
 func monitorAdapter(monitor uintptr) uintptr {
+	adapter, output := monitorOutput(monitor)
+	release(output)
+	return adapter
+}
+
+// monitorOutput returns the DXGI adapter and its output (both AddRef'd) showing monitor, or zeros.
+func monitorOutput(monitor uintptr) (adapter, output uintptr) {
 	if monitor == 0 {
-		return 0
+		return 0, 0
 	}
 	var factory uintptr
 	if r, _, _ := procCreateDXGIFactory1.Call(uintptr(unsafe.Pointer(&iidIDXGIFactory1)), uintptr(unsafe.Pointer(&factory))); hresult(r).failed() { // #nosec G103
-		return 0
+		return 0, 0
 	}
 	defer release(factory)
 	for i := uintptr(0); ; i++ {
 		var adapter uintptr
 		if hr := vcall(factory, 12, i, uintptr(unsafe.Pointer(&adapter))); hr.failed() { // #nosec G103 -- IDXGIFactory1::EnumAdapters1 (DXGI_ERROR_NOT_FOUND ends)
-			return 0
+			return 0, 0
 		}
 		for j := uintptr(0); ; j++ {
 			var output uintptr
@@ -111,11 +118,10 @@ func monitorAdapter(monitor uintptr) uintptr {
 				break
 			}
 			var desc dxgiOutputDesc
-			ok := vcall(output, 7, uintptr(unsafe.Pointer(&desc))).succeeded() && desc.Monitor == monitor // #nosec G103 -- IDXGIOutput::GetDesc
-			release(output)
-			if ok {
-				return adapter
+			if vcall(output, 7, uintptr(unsafe.Pointer(&desc))).succeeded() && desc.Monitor == monitor { // #nosec G103 -- IDXGIOutput::GetDesc
+				return adapter, output
 			}
+			release(output)
 		}
 		release(adapter)
 	}

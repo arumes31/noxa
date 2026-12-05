@@ -124,19 +124,25 @@ const cameraRetry = 3 * time.Second
 // scene's layers bottom-up, a fade as two scene targets blended. It is a
 // frameSource: latest renders one frame per capture tick.
 type compositor struct {
+	d              *device
+	w, h           int
+	inbox          *studioInbox
+	gfx            *quadShader
+	canvas         gpuTexture
+	canvasRTV      uintptr
+	layers         [2]gpuTexture
+	layerRTV       [2]uintptr
+	live, outgoing *onAir
+	fadeStart      time.Time
+	fadeMS         int
+	displays       map[Source]*displayFeed
+	cameras        map[string]*cameraFeed
+}
+
+// quadShader draws compositorHLSL quads into a render target.
+type quadShader struct {
 	d                         *device
-	w, h                      int
-	inbox                     *studioInbox
 	vs, ps, cb, sampler, blnd uintptr
-	canvas                    gpuTexture
-	canvasRTV                 uintptr
-	layers                    [2]gpuTexture
-	layerRTV                  [2]uintptr
-	live, outgoing            *onAir
-	fadeStart                 time.Time
-	fadeMS                    int
-	displays                  map[Source]*displayFeed
-	cameras                   map[string]*cameraFeed
 }
 
 func compileShader(entry, target string) (uintptr, error) {
@@ -164,9 +170,6 @@ func newCompositor(d *device, w, h int, inbox *studioInbox) (*compositor, error)
 	if inbox == nil {
 		return nil, errors.New("studio scene missing")
 	}
-	if err := procD3DCompile.Find(); err != nil {
-		return nil, err // no d3dcompiler_47.dll: Browser capture instead
-	}
 	w, h = max(2, w&^1), max(2, h&^1)
 	c := &compositor{d: d, w: w, h: h, inbox: inbox, displays: map[Source]*displayFeed{}, cameras: map[string]*cameraFeed{}}
 	if err := c.init(); err != nil {
@@ -177,6 +180,34 @@ func newCompositor(d *device, w, h int, inbox *studioInbox) (*compositor, error)
 }
 
 func (c *compositor) init() error {
+	var err error
+	if c.gfx, err = newQuadShader(c.d); err != nil {
+		return err
+	}
+	if c.canvas, c.canvasRTV, err = c.d.renderTarget(c.w, c.h); err != nil {
+		return err
+	}
+	for i := range c.layers {
+		if c.layers[i], c.layerRTV[i], err = c.d.renderTarget(c.w, c.h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newQuadShader(d *device) (*quadShader, error) {
+	if err := procD3DCompile.Find(); err != nil {
+		return nil, err // no d3dcompiler_47.dll
+	}
+	q := &quadShader{d: d}
+	if err := q.init(); err != nil {
+		q.close()
+		return nil, err
+	}
+	return q, nil
+}
+
+func (c *quadShader) init() error {
 	vsBlob, err := compileShader("vs", "vs_4_0")
 	if err != nil {
 		return err
@@ -225,31 +256,22 @@ func (c *compositor) init() error {
 	if hr := vcall(c.d.dev, 20, uintptr(unsafe.Pointer(&blend)), uintptr(unsafe.Pointer(&c.blnd))); hr.failed() { // #nosec G103 -- CreateBlendState
 		return hr.err("CreateBlendState")
 	}
-	var err2 error
-	if c.canvas, c.canvasRTV, err2 = c.target(); err2 != nil {
-		return err2
-	}
-	for i := range c.layers {
-		if c.layers[i], c.layerRTV[i], err2 = c.target(); err2 != nil {
-			return err2
-		}
-	}
 	return nil
 }
 
-// target creates a w x h BGRA render target that can also be sampled.
-func (c *compositor) target() (gpuTexture, uintptr, error) {
-	tex, err := c.d.createTexture(uint32(c.w), uint32(c.h), dxgiFormatB8G8R8A8, bindRenderTarget|bindShaderResource)
+// renderTarget creates a w x h BGRA render target that can also be sampled.
+func (d *device) renderTarget(w, h int) (gpuTexture, uintptr, error) {
+	tex, err := d.createTexture(uint32(w), uint32(h), dxgiFormatB8G8R8A8, bindRenderTarget|bindShaderResource)
 	if err != nil {
 		return gpuTexture{}, 0, err
 	}
-	t := gpuTexture{tex: tex, w: c.w, h: c.h}
-	if t.srv, err = c.d.shaderView(tex); err != nil {
+	t := gpuTexture{tex: tex, w: w, h: h}
+	if t.srv, err = d.shaderView(tex); err != nil {
 		t.close()
 		return gpuTexture{}, 0, err
 	}
 	var rtv uintptr
-	if hr := vcall(c.d.dev, 9, tex, 0, uintptr(unsafe.Pointer(&rtv))); hr.failed() { // #nosec G103 -- CreateRenderTargetView
+	if hr := vcall(d.dev, 9, tex, 0, uintptr(unsafe.Pointer(&rtv))); hr.failed() { // #nosec G103 -- CreateRenderTargetView
 		t.close()
 		return gpuTexture{}, 0, hr.err("CreateRenderTargetView")
 	}
@@ -289,18 +311,18 @@ func (d *device) uploadTexture(pix []byte, w, h, pitch int, format uint32) (gpuT
 	return t, nil
 }
 
-// ensurePicture (re)creates a sampled BGRA texture of w x h in t.
-func (c *compositor) ensurePicture(t *gpuTexture, w, h int) error {
+// ensurePicture (re)creates a sampled texture of w x h and format in t.
+func (d *device) ensurePicture(t *gpuTexture, w, h int, format uint32) error {
 	if t.tex != 0 && t.w == w && t.h == h {
 		return nil
 	}
 	t.close()
-	tex, err := c.d.createTexture(uint32(w), uint32(h), dxgiFormatB8G8R8A8, bindShaderResource)
+	tex, err := d.createTexture(uint32(w), uint32(h), format, bindShaderResource)
 	if err != nil {
 		return err
 	}
 	*t = gpuTexture{tex: tex, w: w, h: h}
-	if t.srv, err = c.d.shaderView(tex); err != nil {
+	if t.srv, err = d.shaderView(tex); err != nil {
 		t.close()
 		return err
 	}
@@ -417,7 +439,7 @@ func (c *compositor) poll(now time.Time) {
 			}
 		}
 		_, err := feed.capt.latest(func(tex uintptr, w, h uint32) {
-			if c.ensurePicture(&feed.pic, int(w), int(h)) == nil {
+			if c.d.ensurePicture(&feed.pic, int(w), int(h), dxgiFormatB8G8R8A8) == nil {
 				c.d.copyRegion(feed.pic.tex, tex, d3dBox{Right: w, Bottom: h, Back: 1})
 			}
 		})
@@ -490,11 +512,16 @@ func (c *compositor) latest(use func(tex uintptr, w, h uint32)) (bool, error) {
 	return true, nil
 }
 
-func (c *compositor) begin(rtv uintptr) {
+func (c *compositor) begin(rtv uintptr) { c.gfx.begin(rtv, c.w, c.h) }
+
+func (c *compositor) unbind() { c.gfx.unbind() }
+
+// begin clears the w x h target behind rtv and binds it with the quad pipeline.
+func (c *quadShader) begin(rtv uintptr, w, h int) {
 	ctx := c.d.ctx
 	c.unbind()
 	vcall(ctx, 33, 1, uintptr(unsafe.Pointer(&rtv)), 0) // #nosec G103 -- OMSetRenderTargets
-	viewport := struct{ X, Y, W, H, MinZ, MaxZ float32 }{W: float32(c.w), H: float32(c.h), MaxZ: 1}
+	viewport := struct{ X, Y, W, H, MinZ, MaxZ float32 }{W: float32(w), H: float32(h), MaxZ: 1}
 	vcall(ctx, 44, 1, uintptr(unsafe.Pointer(&viewport))) // #nosec G103 -- RSSetViewports
 	black := [4]float32{0, 0, 0, 1}
 	vcall(ctx, 50, rtv, uintptr(unsafe.Pointer(&black)))      // #nosec G103 -- ClearRenderTargetView
@@ -510,13 +537,13 @@ func (c *compositor) begin(rtv uintptr) {
 
 // unbind detaches the shader input and render target, so a scene target
 // can switch between being drawn into and being sampled.
-func (c *compositor) unbind() {
+func (c *quadShader) unbind() {
 	var null uintptr
 	vcall(c.d.ctx, 8, 0, 1, uintptr(unsafe.Pointer(&null))) // #nosec G103 -- PSSetShaderResources
 	vcall(c.d.ctx, 33, 0, 0, 0)                             // OMSetRenderTargets(none)
 }
 
-func (c *compositor) quad(srv uintptr, q quadConstants) {
+func (c *quadShader) quad(srv uintptr, q quadConstants) {
 	vcall(c.d.ctx, 48, c.cb, 0, 0, uintptr(unsafe.Pointer(&q)), 0, 0) // #nosec G103 -- UpdateSubresource
 	vcall(c.d.ctx, 8, 0, 1, uintptr(unsafe.Pointer(&srv)))            // #nosec G103 -- PSSetShaderResources
 	vcall(c.d.ctx, 13, 4, 0)                                          // Draw
@@ -531,11 +558,11 @@ func (c *compositor) draw(srv uintptr, dst, uv rectF, alpha float32, opaque bool
 	if opaque {
 		flags[2] = 1
 	}
-	c.quad(srv, quadConstants{dst: f4(dst), uv: f4(uv), flags: flags})
+	c.gfx.quad(srv, quadConstants{dst: f4(dst), uv: f4(uv), flags: flags})
 }
 
 func (c *compositor) fill(dst rectF, color [4]float32) {
-	c.quad(0, quadConstants{dst: f4(dst), color: color, flags: [4]float32{1, 1, 1, 0}})
+	c.gfx.quad(0, quadConstants{dst: f4(dst), color: color, flags: [4]float32{1, 1, 1, 0}})
 }
 
 func (c *compositor) renderScene(rtv uintptr, a *onAir) {
@@ -589,6 +616,12 @@ func (c *compositor) close() {
 		c.layers[i].close()
 		release(c.layerRTV[i])
 	}
+	if c.gfx != nil {
+		c.gfx.close()
+	}
+}
+
+func (c *quadShader) close() {
 	for _, p := range []*uintptr{&c.blnd, &c.sampler, &c.cb, &c.ps, &c.vs} {
 		release(*p)
 		*p = 0

@@ -113,8 +113,9 @@ func (s *Session) fail(err error) {
 	}
 }
 
-// frameSource delivers pictures to the pipeline: a WGC capturer, or the
-// Studio compositor. A texture is valid only inside use.
+// frameSource delivers pictures to the pipeline: a WGC capturer (a monitor's
+// with its Desktop Duplication fallback), or the Studio compositor. A texture
+// is valid only inside use.
 type frameSource interface {
 	latest(use func(tex uintptr, w, h uint32)) (bool, error)
 	close()
@@ -176,14 +177,17 @@ func (s *Session) run(ready chan<- error) {
 	}
 	defer d.close()
 	var capt frameSource
-	if s.cfg.Source.Studio {
+	switch {
+	case s.cfg.Source.Studio:
 		w, h := s.cfg.CanvasWidth, s.cfg.CanvasHeight
 		if w <= 0 || h <= 0 {
 			w, h = s.cfg.MaxWidth, s.cfg.MaxHeight
 		}
 		capt, err = newCompositor(d, w, h, s.studio)
-	} else {
+	case s.cfg.Source.Window != 0:
 		capt, err = newCapturer(d, s.cfg.Source)
+	default:
+		capt, err = newMonitorCapture(d, s.cfg.Source)
 	}
 	if err != nil {
 		ready <- err
