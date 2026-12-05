@@ -112,6 +112,7 @@ type connManager struct {
 	supportsWebLogin    bool
 	supportsLinkPreview bool
 	supportsSpokenNames bool
+	supportsShield      bool
 	supportsDMDevices   bool                      // per-device direct messages (dm_devices_v1)
 	activityReportedAt  time.Time                 // last input report (devices_v1)
 	deviceLinks         map[string]deviceLinkKeys // links created by this session
@@ -859,6 +860,7 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 	m.supportsWebLogin = slices.Contains(resp.Capabilities, netproto.CapabilityWebLogin)
 	m.supportsLinkPreview = slices.Contains(resp.Capabilities, netproto.CapabilityLinkPreview)
 	m.supportsSpokenNames = slices.Contains(resp.Capabilities, netproto.CapabilitySpokenNames)
+	m.supportsShield = slices.Contains(resp.Capabilities, netproto.CapabilityIngressShield)
 	m.supportsDMDevices = m.supportsDevices && slices.Contains(resp.Capabilities, netproto.CapabilityDMDevices)
 	m.applySecureAuthLocked(resp, authMsg.Anonymous)
 	m.activityReportedAt = time.Time{}

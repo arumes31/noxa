@@ -518,6 +518,8 @@ export function SetHotkey(arg1:string,arg2:string):Promise<string>;
 
 export function SetHotkeys(arg1:string,arg2:string,arg3:string):Promise<string>;
 
+export function IngressShieldForTab(arg1:string,arg2:string):Promise<netproto.IngressShieldStatus>;
+
 export function SetMediaLimitsForTab(arg1:string,arg2:netproto.MediaLimits):Promise<netproto.MediaLimitsSaved>;
 
 export function SetMemberVoice(arg1:netproto.MemberVoiceSet):Promise<netproto.MemberVoiceState>;
