@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import decode from "jsqr";
-import { SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest } from "../src/core/safety-qr.js";
+import { SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest } from "../../shared/safety-qr.js";
 import { qrModules } from "../src/ui/qr-image.js";
 import { fileURLToPath } from "node:url";
 import { MOBILE_PACKAGES, frontendNotices } from "../../tools/frontend-notices.mjs";

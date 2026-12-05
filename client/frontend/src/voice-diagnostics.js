@@ -1,7 +1,7 @@
 import { nativeSenderRow } from "./native-share.js";
 import { collectVideoSenders, videoSenderSources } from "./video-sender-stats.js";
 import { publicationSnapshot } from "./stream-publication.js";
-import { samplePeerStats } from "./peer-stats.js";
+import { samplePeerStats } from "../../../shared/peer-stats.js";
 import { parseTrackID, remoteTrackIDs } from "./media-track-id.js";
 
 // Bounded media telemetry. Only explicit quality fields leave the client;

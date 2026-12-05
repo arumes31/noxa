@@ -1,8 +1,8 @@
-import { hardwareVideoEvidence } from "./hardware-video.js";
+import { hardwareVideoEvidence } from "../../../shared/hardware-video.js";
 import { hardwareRecoveryCodec, knownSoftwareVideoEncoder } from "./video-hevc.js";
 import { createHardwareRecoveryScheduler } from "./video-hardware-recovery.js";
 import { t } from "./i18n.js";
-import { sampleSenderStats } from "./peer-stats.js";
+import { sampleSenderStats } from "../../../shared/peer-stats.js";
 import { publicationSnapshot, publicationUploadActive, withdrawPublicationHEVC } from "./stream-publication.js";
 
 const scopeKey = state => JSON.stringify([state.activeTabID, state.serverGeneration, state.sessionGeneration, state.myClientID, state.myChannelID]);

@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {mediaFrameEnvelope,h264ClearHeader} from "../src/media-frame-envelope.js";
+import {mediaFrameEnvelope,h264ClearHeader} from "../../../shared/media-frame-envelope.js";
 const frame=(bytes,mime="video/h264")=>({data:Uint8Array.from(bytes).buffer,getMetadata:()=>({mimeType:mime})});
 test("H264 3-byte headers are normalized without stripping plaintext slice bytes",()=>{
  const f=frame([0,0,1,0x67,66,0xe0,31,0,0,1,0x65,0x88,0,0,3,1]);

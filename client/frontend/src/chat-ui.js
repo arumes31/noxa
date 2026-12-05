@@ -3,7 +3,7 @@ import { joinChannelLocally } from "./local-join-intent.js";
 import { applyExpired, applyExpiries, countdownElement, needsStart, openDisappearingDialog, timerFallbackText, timerLabel, timerNotice, updateCountdown } from "./dm-disappearing.js";
 import { openImageEditor } from "./image-editor.js";
 import { isEditable } from "./image-editor-model.js";
-import { SafetyScan, SafetyScheme, checkSafetyScan } from "./safety-qr.js";
+import { SafetyScan, SafetyScheme, checkSafetyScan } from "../../../shared/safety-qr.js";
 import { scanQR } from "./qr-scan.js";
 import { AUDIO_MIME, TEXT_MAX_B64, decodeTextPreview, previewKind } from "./attachment-preview.js";
 import { clipboardFiles, preparePastedFiles } from "./paste-images.js";

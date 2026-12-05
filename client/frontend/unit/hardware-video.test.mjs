@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {hardwareVideoEvidence as evidence, softwareShareNotice} from "../src/hardware-video.js";
+import {hardwareVideoEvidence as evidence, softwareShareNotice} from "../../../shared/hardware-video.js";
 const rows=(extra)=>new Map([["v",{type:"outbound-rtp",kind:"video",...extra}]]);
 test("only actual hardware evidence releases a stream",()=>{
  assert.equal(evidence(rows({powerEfficientEncoder:true,encoderImplementation:"ExternalEncoder"})),"pending");

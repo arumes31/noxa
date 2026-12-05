@@ -2,7 +2,7 @@
 // heard (and hears) as soon as its single key control lands.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEBOUNCE_MS, JOIN_DEBOUNCE_MS, MediaKeyEngine, buildMediaKeyBody, parseMediaKeyControl, ratchetKeys, sessionFeatures, RATCHET_FEATURE, SWITCH_GRACE_MS } from "../src/media-keys.js";
+import { DEBOUNCE_MS, JOIN_DEBOUNCE_MS, MediaKeyEngine, buildMediaKeyBody, parseMediaKeyControl, ratchetKeys, sessionFeatures, RATCHET_FEATURE, SWITCH_GRACE_MS } from "../../../shared/media-keys.js";
 
 const flush = async (n = 30) => { for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 0)); };
 const fastTimers = { setTimeout: (fn) => setTimeout(fn, 0), clearTimeout, setInterval: () => 0, clearInterval: () => {} };

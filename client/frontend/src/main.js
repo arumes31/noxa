@@ -81,7 +81,7 @@ import { startStreamSession, stopStreamSession, streamSessionIsCurrent, receiveS
 import { startRemoteMedia, reconcileRemoteMedia, gatePresents } from "./remote-media.js";
 import { startChannelMedia, stopChannelMedia, channelMedia, receiveMediaKey, mediaErrorText, onChannelMediaStatus } from "./channel-media.js";
 import { beginVoiceJoin, markVoiceJoin, markVoiceJoinKeys, slowVoiceJoinSummary, voiceJoinTiming } from "./voice-join-timing.js";
-import { MediaKeyStartupInbox } from "./media-keys.js";
+import { MediaKeyStartupInbox } from "../../../shared/media-keys.js";
 import { remoteTrackID } from "./media-track-id.js";
 import { createReceiverRegistry, attributeReceiver, releaseReceiver } from "./remote-receivers.js";
 import { isClientMicrophoneMuted, publishAudioState } from "./audio-state.js";

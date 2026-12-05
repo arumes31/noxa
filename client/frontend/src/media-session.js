@@ -11,7 +11,7 @@
 // runtime, the server or the session cannot encrypt, and the caller must not
 // create a peer connection then.
 import { MediaE2EE, MediaE2EEUnsupported, MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, mediaE2EESupport } from "./media-e2ee.js";
-import { MediaKeyStartupInbox, MediaKeyEngine, normalizeScopeKey, publicationPid, senderPid } from "./media-keys.js";
+import { MediaKeyStartupInbox, MediaKeyEngine, normalizeScopeKey, publicationPid, senderPid } from "../../../shared/media-keys.js";
 
 export { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, mediaE2EESupport };
 

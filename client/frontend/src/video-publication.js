@@ -1,4 +1,4 @@
-import { hardwareVideoEvidence } from "./hardware-video.js";
+import { hardwareVideoEvidence } from "../../../shared/hardware-video.js";
 import { updateStartupBlocked } from "./update-transition.js";
 import { retainDisplayCapture, stopDisplayCapture, onDisplayCaptureStop } from "./display-capture-lease.js";
 // video-publication.js — camera/screen capture and publication lifecycle.
@@ -18,7 +18,7 @@ import { videoConstraints, trackFitsVideoLimits, capVideoEncodings } from "./med
 import { t as tLabel } from "./i18n.js";
 import { rememberVideoSenderProfile } from "./video-sender-stats.js";
 import { hardwareVideoEncodeAvailable, videoSenderCaptureSample, hardwareStartupGeometry } from "./video-sender-hardware-recovery.js";
-import { sampleSenderStats } from "./peer-stats.js";
+import { sampleSenderStats } from "../../../shared/peer-stats.js";
 import { nativeShareStatus, nativeSource, nativeSourceOptions, nativeStandInStream, nativeEventIsCurrent, nativeUnavailableKey, nativeFailureKey,
     nativeRegionSource, nativeScreenPreview, nativeTile,
     nativeThumbnails, rememberNativeSource, rememberedNativeSource } from "./native-share.js";

@@ -9,4 +9,6 @@ export default {
         frontendNoticePlugin(fileURLToPath(new URL("./node_modules/", import.meta.url))),
     ],
     build: { assetsInlineLimit: 0, minify: "oxc" },
+    // Modules shared with the PWA live outside this project root.
+    server: { fs: { allow: [".", "../../shared"] } },
 };

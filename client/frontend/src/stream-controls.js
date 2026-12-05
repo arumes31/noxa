@@ -7,7 +7,7 @@ import { receiverVideoCodecs } from "./video-codecs.js";
 import { receiverHEVCSupport, hevcReadmissionDelay } from "./video-hevc.js";
 import { createReceiverRegistry } from "./remote-receivers.js";
 import { channelMedia } from "./channel-media.js";
-import { createResumeWatches } from "./stream-resume.js";
+import { createResumeWatches } from "../../../shared/stream-resume.js";
 
 const V = () => window.__noxa;
 let session = null;

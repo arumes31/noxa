@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createResumeWatches, RESUME_WATCH_MS } from "../src/stream-resume.js";
+import { createResumeWatches, RESUME_WATCH_MS } from "../../../shared/stream-resume.js";
 
 test("a resume watch is taken once, only for its source and before it expires", () => {
     let now = 1000;
