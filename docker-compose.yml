@@ -1,11 +1,11 @@
-# docker-compose.yml — noxa full stack (Go server + PostgreSQL + Redis)
+# docker-compose.yml — noxa full stack (Go server + PostgreSQL)
 #
 # Usage:
 #   make compose-up   # build & start the whole stack detached
 #   make compose-down # stop & remove containers/networks
 #
 # Services resolve each other by service name on the `noxa-net` bridge network
-# (e.g. the Go server connects to `postgres:5432` and `redis:6379`).
+# (e.g. the Go server connects to `postgres:5432`).
 #
 # The noxa service is configured purely through NOXA_* environment variables
 # below (no config file is mounted). Credentials/defaults can be overridden via
@@ -47,8 +47,6 @@ services:
     #           capabilities: [gpu]
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     restart: unless-stopped
     # --- Container hardening -------------------------------------------------
@@ -100,11 +98,6 @@ services:
         read_only: true
         bind: { create_host_path: false }
       - type: bind
-        source: ${REDIS_PASSWORD_FILE:-./docker/empty-secret}
-        target: /run/secrets/redis_password
-        read_only: true
-        bind: { create_host_path: false }
-      - type: bind
         source: ${TURN_SECRET_FILE:-./docker/empty-secret}
         target: /run/secrets/turn_secret
         read_only: true
@@ -140,11 +133,6 @@ services:
       POSTGRES_PASSWORD_FILE: ${NOXA_RUNTIME_DB_PASSWORD_FILE:+/run/secrets/runtime_db_password}
       NOXA_PII_KEY_FILE: "/data/keys/pii.key"
       NOXA_WEBRTC_ALLOWED_REMOTE_CIDRS: ${NOXA_WEBRTC_ALLOWED_REMOTE_CIDRS:-}
-
-      # --- Redis (points at the redis service) ---
-      NOXA_REDIS_ADDR: "redis:6379"
-      NOXA_REDIS_PASSWORD: ${REDIS_PASSWORD:-}
-      NOXA_REDIS_PASSWORD_FILE: ${REDIS_PASSWORD_FILE:+/run/secrets/redis_password}
 
       # --- Listen addresses (kept in sync with the published ports) ---
       NOXA_TCP_ADDR: ":12333"
@@ -346,38 +334,6 @@ services:
         bind: { create_host_path: false }
 
   # ---------------------------------------------------------------------------
-  # redis — cache / pub-sub / session store
-  # ---------------------------------------------------------------------------
-  redis:
-    image: redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2 # 7.4.10-alpine
-    container_name: noxa-redis
-    restart: unless-stopped
-    networks:
-      - noxa-net
-    # Exposed only internally; the noxa service connects via `redis:6379`.
-    expose:
-      - "6379"
-    volumes:
-      - redisdata:/data
-      - ./scripts/secret-env.sh:/usr/local/lib/noxa/secret-env.sh:ro
-      - ./scripts/redis-entrypoint.sh:/usr/local/bin/noxa-redis-entrypoint.sh:ro
-      - type: bind
-        source: ${REDIS_PASSWORD_FILE:-./docker/empty-secret}
-        target: /run/secrets/redis_password
-        read_only: true
-        bind: { create_host_path: false }
-    environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
-      REDIS_PASSWORD_FILE: ${REDIS_PASSWORD_FILE:+/run/secrets/redis_password}
-    entrypoint: ["/bin/sh", "/usr/local/bin/noxa-redis-entrypoint.sh"]
-    healthcheck:
-      test: [ "CMD-SHELL", ". /usr/local/lib/noxa/secret-env.sh && secret_env_load REDIS_PASSWORD optional && REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping" ]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 5s
-
-  # ---------------------------------------------------------------------------
   # coturn — TURN server for NAT traversal (445/446; OPTIONAL profile)
   #
   # Only needed for clients behind restrictive NATs (symmetric NAT, corporate
@@ -403,7 +359,7 @@ services:
   # 101-port relay publish — but it cannot coexist with the noxa-net bridge.)
   #
   # Relay egress is confined: coturn shares only noxa-turn-net with the noxa
-  # container (never postgres or redis) and refuses peers in loopback, RFC1918,
+  # container (never postgres) and refuses peers in loopback, RFC1918,
   # CGNAT, link-local (cloud metadata) and ULA ranges, so a TURN credential
   # cannot be turned into an SSRF tunnel into the host or LAN. The one private
   # exception is noxa's fixed address on noxa-turn-net (TURN_NOXA_IP), so
@@ -540,8 +496,8 @@ networks:
   noxa-net:
     driver: bridge
     name: noxa-net
-  # noxa <-> coturn only: relays must not share a network with postgres or
-  # redis. Change TURN_NETWORK_SUBNET and TURN_NOXA_IP together if the default
+  # noxa <-> coturn only: relays must not share a network with postgres.
+  # Change TURN_NETWORK_SUBNET and TURN_NOXA_IP together if the default
   # range collides with an existing network.
   # noxa <-> Caddy only (profile "mobile"); WEB_CADDY_IP must lie inside it.
   noxa-web-net:
@@ -565,8 +521,6 @@ volumes:
     name: ${NOXA_PGDATA_VOLUME:-noxa-pgdata}
   pgbackups:
     name: ${NOXA_PGBACKUPS_VOLUME:-noxa-pgbackups}
-  redisdata:
-    name: ${NOXA_REDISDATA_VOLUME:-noxa-redisdata}
   noxadata:
     name: ${NOXA_DATA_VOLUME:-noxa-data}
   caddydata:

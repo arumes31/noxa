@@ -234,29 +234,18 @@ try {
     $password = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
     $envFile = Join-Path $runRoot 'secrets/postgres.env'
     @('POSTGRES_USER=noxa_ui', 'POSTGRES_DB=noxa_ui', "POSTGRES_PASSWORD=$password") | Set-Content -LiteralPath $envFile -Encoding ascii
-    $images = @{
-        postgres = 'postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777'
-        redis = 'redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2'
-    }
-    foreach ($kind in @('postgres', 'redis')) {
-        $containerName = "noxa-native-$RunId-$kind"
-        $hostPort = $BasePort + $(if ($kind -eq 'postgres') { 7 } else { 8 })
-        $internalPort = if ($kind -eq 'postgres') { 5432 } else { 6379 }
-        $dockerArgs = @('run', '-d', '--name', $containerName, '--label', "$labelKey=$RunId", '-p', "127.0.0.1:${hostPort}:$internalPort")
-        if ($kind -eq 'postgres') { $dockerArgs += @('--env-file', $envFile) }
-        $dockerArgs += $images[$kind]
-        $containerId = (Invoke-Checked docker $dockerArgs | Select-Object -Last 1).ToString().Trim()
-        $session.containers += [pscustomobject]@{ name = $containerName; id = $containerId; kind = $kind; image = $images[$kind] }
-        Save-Session
-        Wait-Ready {
-            if ($kind -eq 'postgres') { & docker exec $containerId pg_isready -U noxa_ui -d noxa_ui *> $null }
-            else { & docker exec $containerId redis-cli ping *> $null }
-            return $LASTEXITCODE -eq 0
-        } "$kind readiness"
-    }
+    $postgresImage = 'postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777'
+    $containerName = "noxa-native-$RunId-postgres"
+    $dockerArgs = @('run', '-d', '--name', $containerName, '--label', "$labelKey=$RunId", '-p', "127.0.0.1:$($BasePort + 7):5432", '--env-file', $envFile, $postgresImage)
+    $containerId = (Invoke-Checked docker $dockerArgs | Select-Object -Last 1).ToString().Trim()
+    $session.containers += [pscustomobject]@{ name = $containerName; id = $containerId; kind = 'postgres'; image = $postgresImage }
+    Save-Session
+    Wait-Ready {
+        & docker exec $containerId pg_isready -U noxa_ui -d noxa_ui *> $null
+        return $LASTEXITCODE -eq 0
+    } 'postgres readiness'
     $serverEnv = Get-CleanEnvironment
     $serverEnv.NOXA_DATABASE_URL = "postgres://noxa_ui:$password@127.0.0.1:$($BasePort + 7)/noxa_ui?sslmode=disable"
-    $serverEnv.NOXA_REDIS_ADDR = "127.0.0.1:$($BasePort + 8)"
     $serverEnv.NOXA_SERVER_NAME = "NATIVE-UI-$RunId"
     $serverEnv.NOXA_DEV_MODE = 'true'
     $serverEnv.NOXA_TLS_ENABLED = 'true'

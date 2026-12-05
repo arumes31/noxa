@@ -95,7 +95,7 @@ docker-build:
 		--build-arg NOXA_UPDATE_REPO=$(NOXA_UPDATE_REPO) \
 		-t $(NOXA_IMAGE) .
 
-## compose-up: build and start the full stack (noxa + postgres + redis) detached
+## compose-up: build and start the full stack (noxa + postgres) detached
 compose-up:
 	@set -e; \
 	version_args="$$($(VERSION_TOOL) -format docker)"; \
