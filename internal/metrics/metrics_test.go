@@ -149,7 +149,7 @@ func TestBoundedCollectorsUseFixedLabelsAndBuckets(t *testing.T) {
 	m.IncChatCryptoFailure("untrusted input")
 	m.ObserveReadiness("postgres", "ok", 10*time.Millisecond)
 	m.ObserveReadiness("storage", "ok", 5*time.Millisecond)
-	m.ObserveReadiness("redis", "error", 25*time.Millisecond)
+	m.ObserveReadiness("storage", "error", 25*time.Millisecond)
 	m.ObserveReadiness(
 		"untrusted component",
 		"untrusted result",
@@ -229,12 +229,12 @@ func TestBoundedCollectorsUseFixedLabelsAndBuckets(t *testing.T) {
 	if storageOK.GetSampleCount() != 1 || storageOK.GetSampleSum() != .005 {
 		t.Fatalf("storage readiness count/sum = %d/%v, want 1/0.005", storageOK.GetSampleCount(), storageOK.GetSampleSum())
 	}
-	redisError := histogramFor("noxa_readiness_probe_duration_seconds", map[string]string{
-		"component": "redis",
+	storageError := histogramFor("noxa_readiness_probe_duration_seconds", map[string]string{
+		"component": "storage",
 		"result":    "error",
 	})
-	if redisError.GetSampleCount() != 1 || redisError.GetSampleSum() != .025 {
-		t.Fatalf("Redis readiness count/sum = %d/%v, want 1/0.025", redisError.GetSampleCount(), redisError.GetSampleSum())
+	if storageError.GetSampleCount() != 1 || storageError.GetSampleSum() != .025 {
+		t.Fatalf("storage error readiness count/sum = %d/%v, want 1/0.025", storageError.GetSampleCount(), storageError.GetSampleSum())
 	}
 	unknownReadiness := histogramFor("noxa_readiness_probe_duration_seconds", map[string]string{
 		"component": "unknown",

@@ -493,7 +493,7 @@ func chatCryptoOperationLabel(value string) string {
 
 func readinessComponentLabel(value string) string {
 	switch value {
-	case "postgres", "redis", "storage":
+	case "postgres", "storage":
 		return value
 	default:
 		return "unknown"

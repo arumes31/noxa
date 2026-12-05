@@ -12,7 +12,7 @@ export default [
       {
         id: 'before-you-start',
         title: '1. Prepare a fresh installation',
-        body: `<p>You need a host with Docker Engine, the Docker Compose plugin, Git, and an empty PostgreSQL database. The repository stack includes PostgreSQL 16 and Redis 7. Use matching current server and client versions.</p>
+        body: `<p>You need a host with Docker Engine, the Docker Compose plugin, Git, and an empty PostgreSQL database. The repository stack includes PostgreSQL 16. Use matching current server and client versions.</p>
 <p>The commands below use Bash and the repository’s default database name and owner, <code>noxa</code>. They initialize a fresh installation. Do not run initial setup against an existing server to reset its owner or password.</p>
 <aside class="guide-note"><strong>Start on a restricted host.</strong> The sample environment selects development mode and sample database credentials. The Compose file publishes control and file-transfer ports on all host interfaces. Limit access with host bindings or firewall rules while setting up; complete the production steps before inviting remote users.</aside>
 <pre><code>git clone https://github.com/arumes31/noxa.git
@@ -20,11 +20,11 @@ cd noxa
 cp .env.example .env
 printf '\\nNOXA_WEB_DOMAIN=localhost\\n' &gt;&gt; .env
 docker compose build noxa
-docker compose up -d postgres redis
+docker compose up -d postgres
 docker compose stop noxa</code></pre>
 <p>The current Compose file requires <code>NOXA_WEB_DOMAIN</code> even before the optional web profile is started. The local placeholder above keeps initial setup valid; replace that entry with your real app hostname when configuring HTTPS.</p>
 <p>Wait for the database to become healthy with <code>docker compose ps</code>. The server must remain stopped during offline account creation and role activation.</p>
-<p>Using an external PostgreSQL service? Add <code>-f docker-compose.yml -f docker-compose.external-db.yml</code> to every Compose command, configure the external database URLs, and start only Redis instead of the bundled PostgreSQL service.</p>`,
+<p>Using an external PostgreSQL service? Add <code>-f docker-compose.yml -f docker-compose.external-db.yml</code> to every Compose command, configure the external database URLs, and skip starting the bundled PostgreSQL service.</p>`,
       },
       {
         id: 'initialize-owner',
@@ -90,7 +90,7 @@ docker compose exec noxa wget -qO- http://127.0.0.1:12337/readyz</code></pre>
       {
         id: 'production-check',
         title: '7. Prepare for real users',
-        body: `<ul><li>Replace development database credentials, set <code>NOXA_DEV_MODE=false</code>, and use <code>sslmode=verify-full</code>. The current production validator requires verified database TLS. Set up PostgreSQL certificates and trust correctly; changing <code>POSTGRES_SSLMODE</code> alone does not enable database TLS.</li><li>Choose an admission policy: a strong server password, or deliberate anonymous admission with <code>NOXA_ALLOW_ANONYMOUS=true</code>. Authentication and roles still control protected actions.</li><li>Set a strong Redis password for a non-loopback Redis service. Keep control and file-transfer TLS enabled.</li><li>Pass extra settings explicitly in the Compose service’s <code>environment</code> section when the supplied Compose file does not reference them. A new line in <code>.env</code> is not automatically an application setting.</li><li>Back up the database, matching chat and PII keys, files, recordings, TLS identity and configuration. Complete an isolated restore drill.</li><li>Verify ordinary member login, channel visibility, voice both ways, screen sharing, and an upload/download from outside the host network.</li></ul>
+        body: `<ul><li>Replace development database credentials, set <code>NOXA_DEV_MODE=false</code>, and use <code>sslmode=verify-full</code>. The current production validator requires verified database TLS. Set up PostgreSQL certificates and trust correctly; changing <code>POSTGRES_SSLMODE</code> alone does not enable database TLS.</li><li>Choose an admission policy: a strong server password, or deliberate anonymous admission with <code>NOXA_ALLOW_ANONYMOUS=true</code>. Authentication and roles still control protected actions.</li><li>Keep control and file-transfer TLS enabled.</li><li>Pass extra settings explicitly in the Compose service’s <code>environment</code> section when the supplied Compose file does not reference them. A new line in <code>.env</code> is not automatically an application setting.</li><li>Back up the database, matching chat and PII keys, files, recordings, TLS identity and configuration. Complete an isolated restore drill.</li><li>Verify ordinary member login, channel visibility, voice both ways, screen sharing, and an upload/download from outside the host network.</li></ul>
 <p>For the browser client, configure an HTTPS domain and the web listener separately using the <a href="../configuration/#web-hosting">PWA hosting instructions</a>; passkeys belong to that origin. Then follow the <a href="../mobile/">mobile and browser guide</a> to link and install a client.</p>`,
       },
     ],
@@ -122,7 +122,7 @@ docker compose exec noxa wget -qO- http://127.0.0.1:12337/readyz</code></pre>
       {
         id: 'secrets',
         title: 'Separate development settings from production secrets',
-        body: `<p><code>.env.example</code> and <code>config.yaml</code> are development starting points. Production requires <code>NOXA_DEV_MODE=false</code>, unique database credentials with <code>sslmode=verify-full</code>, an intentional admission policy and authenticated Redis when it is remote.</p>
+        body: `<p><code>.env.example</code> and <code>config.yaml</code> are development starting points. Production requires <code>NOXA_DEV_MODE=false</code>, unique database credentials with <code>sslmode=verify-full</code> and an intentional admission policy.</p>
 <p>The Compose stack separates the database owner used by <code>noxa-operator</code>, the <code>noxa_runtime</code> account used by the serving process and the <code>noxa_backup</code> read-only account. Run the tracked provisioning script after offline schema setup.</p>
 <p>Supported Compose secrets accept a plain value or an <code>_FILE</code> source. Configure one nonempty source for each secret. An <code>_FILE</code> path is a host file mounted read-only into the selected container; keep it outside the repository. On Linux, protect the parent directory from unrelated users and mount only the selected file.</p>
 <aside class="guide-note">Changing a password variable does not change a PostgreSQL role’s existing password automatically. Coordinate database role changes and application secret changes during maintenance.</aside>`,

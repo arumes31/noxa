@@ -36,7 +36,6 @@ import (
 	"noxa/internal/netproto"
 	"noxa/internal/query"
 	"noxa/internal/recorder"
-	"noxa/internal/redisx"
 	"noxa/internal/retention"
 	"noxa/internal/rules"
 	"noxa/internal/safecast"
@@ -356,7 +355,6 @@ func run() (retErr error) {
 		zap.String("udp_addr", cfg.UDPAddr),
 		zap.String("grpc_addr", cfg.GRPCAddr),
 		zap.String("database_url", cfg.RedactedDatabaseURL()),
-		zap.String("redis_addr", cfg.RedactedRedisAddr()),
 		zap.Int("max_clients", cfg.MaxClients),
 	)
 	logger.Info("config summary", zap.String("config", cfg.Summary()))
@@ -598,44 +596,6 @@ func run() (retErr error) {
 	)
 	defer stopRetention()
 
-	// Initialize the optional Redis client. A startup ping failure is degraded
-	// rather than fatal, but the client is retained so later readiness probes
-	// can observe go-redis reconnecting without a process restart.
-	var redisClient *redisx.Client
-	if cfg.RedisEnabled && cfg.RedisAddr != "" {
-		redisClient, err = redisx.New(redisx.Options{
-			Addr:          cfg.RedisAddr,
-			Password:      cfg.RedisPassword,
-			DialTimeout:   cfg.RedisDialTimeout,
-			ReadTimeout:   cfg.RedisReadTimeout,
-			WriteTimeout:  cfg.RedisWriteTimeout,
-			TLSEnabled:    cfg.RedisTLSEnabled,
-			TLSServerName: cfg.RedisTLSServerName,
-			TLSCAFile:     cfg.RedisTLSCAFile,
-		}, logger)
-		if err != nil {
-			return fmt.Errorf("configuring Redis client: %w", err)
-		}
-		defer func() {
-			if err := redisClient.Close(); err != nil {
-				logger.Warn("redis close error", zap.Error(err))
-			}
-		}()
-		pingCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		pingErr := redisClient.Ping(pingCtx)
-		cancel()
-		if pingErr != nil {
-			logger.Warn("redis unavailable, continuing in degraded mode",
-				zap.String("addr", cfg.RedactedRedisAddr()),
-				zap.Error(pingErr),
-			)
-		} else {
-			logger.Info("redis connected", zap.String("addr", cfg.RedactedRedisAddr()))
-		}
-	} else {
-		logger.Info("redis disabled")
-	}
-
 	// Construct the UDP listener and register its scrape-time queue callback
 	// before the metrics endpoint starts serving.
 	udpServer := server.NewUDP(cfg, logger)
@@ -725,28 +685,19 @@ func run() (retErr error) {
 
 	// Health/readiness is constructed only after every dependency it checks is
 	// available. The handler's single three-second request context is shared
-	// by the mandatory Postgres/storage checks and optional Redis check.
+	// by the mandatory Postgres/storage checks.
 	components := []readinessComponent{
 		{
-			name:     "postgres",
-			required: true,
+			name: "postgres",
 			check: func(ctx context.Context) error {
 				return retryOnce(ctx, readinessRetryDelay, dbStore.Ping)
 			},
 		},
 	}
 	components = append(components, readinessComponent{
-		name:     "storage",
-		required: true,
-		check:    storageProbe.Check,
+		name:  "storage",
+		check: storageProbe.Check,
 	})
-	if redisClient != nil {
-		components = append(components, readinessComponent{
-			name:     "redis",
-			required: false,
-			check:    redisClient.Ping,
-		})
-	}
 	readiness := newReadinessChecker(components, m.ObserveReadiness)
 	voiceRouter.SetForwardObserver(m.IncRTPForwarded)
 	var servingReady atomic.Bool

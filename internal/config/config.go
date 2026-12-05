@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -96,15 +97,6 @@ type Config struct {
 	FileOrphanDeleteMissingRows bool          `mapstructure:"file_orphan_delete_missing_rows"`
 	DatabaseURL                 string        `mapstructure:"database_url"`
 	PIIKeyFile                  string        `mapstructure:"pii_key_file"`
-	RedisAddr                   string        `mapstructure:"redis_addr"`
-	RedisPassword               string        `mapstructure:"redis_password"`
-	RedisEnabled                bool          `mapstructure:"redis_enabled"`
-	RedisDialTimeout            time.Duration `mapstructure:"redis_dial_timeout"`
-	RedisReadTimeout            time.Duration `mapstructure:"redis_read_timeout"`
-	RedisWriteTimeout           time.Duration `mapstructure:"redis_write_timeout"`
-	RedisTLSEnabled             bool          `mapstructure:"redis_tls_enabled"`
-	RedisTLSServerName          string        `mapstructure:"redis_tls_server_name"`
-	RedisTLSCAFile              string        `mapstructure:"redis_tls_ca_file"`
 	// MetricsAllowRemote exposes /metrics beyond loopback on HealthAddr.
 	// Liveness and readiness remain reachable wherever HealthAddr is bound.
 	MetricsAllowRemote bool `mapstructure:"metrics_allow_remote"`
@@ -178,6 +170,10 @@ type Config struct {
 	// client→server→client encrypted and no setting admits plaintext. The
 	// key is read only so that a stale config produces a warning.
 	RemovedChatAllowPlaintext bool `mapstructure:"chat_allow_plaintext"`
+
+	// obsoleteKeys names leftover redis_* keys and NOXA_REDIS_* variables.
+	// Redis was removed; they are ignored and only produce one warning.
+	obsoleteKeys []string
 
 	// Chat encryption at rest (91). ChatMasterKeyFile holds the key-encryption
 	// key that wraps every stored scope generation; it lives OUTSIDE the
@@ -359,15 +355,6 @@ func newConfigViper() *viper.Viper {
 	v.SetDefault("file_orphan_grace", 24*time.Hour)
 	v.SetDefault("file_orphan_delete_missing_rows", false)
 	v.SetDefault("database_url", "postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable")
-	v.SetDefault("redis_addr", "localhost:6379")
-	v.SetDefault("redis_password", "")
-	v.SetDefault("redis_enabled", true)
-	v.SetDefault("redis_dial_timeout", 5*time.Second)
-	v.SetDefault("redis_read_timeout", 3*time.Second)
-	v.SetDefault("redis_write_timeout", 3*time.Second)
-	v.SetDefault("redis_tls_enabled", false)
-	v.SetDefault("redis_tls_server_name", "")
-	v.SetDefault("redis_tls_ca_file", "")
 	v.SetDefault("metrics_allow_remote", false)
 	v.SetDefault("pprof_enabled", false)
 	v.SetDefault("shutdown_timeout", 30*time.Second)
@@ -490,7 +477,18 @@ func Load() (*Config, error) {
 		v.Set("client_min_version", minimum)
 	}
 
-	return decodeConfig(v)
+	cfg, err := decodeConfig(v)
+	if err != nil {
+		return nil, err
+	}
+	// Names only: the values may hold a password.
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); strings.HasPrefix(name, "NOXA_REDIS_") {
+			cfg.obsoleteKeys = append(cfg.obsoleteKeys, name)
+		}
+	}
+	slices.Sort(cfg.obsoleteKeys)
+	return cfg, nil
 }
 
 // decodeConfig converts a populated Viper instance into a validated runtime
@@ -500,6 +498,13 @@ func decodeConfig(v *viper.Viper) (*Config, error) {
 	if err := v.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
 	}
+	// Unmarshal is not strict, so removed keys decode without error.
+	for _, key := range v.AllKeys() {
+		if strings.HasPrefix(key, "redis_") {
+			cfg.obsoleteKeys = append(cfg.obsoleteKeys, key)
+		}
+	}
+	slices.Sort(cfg.obsoleteKeys)
 
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
 	cfg.ChatLegacyHistory = strings.ToLower(strings.TrimSpace(cfg.ChatLegacyHistory))
@@ -586,33 +591,6 @@ func (c *Config) Validate() error {
 			errs = append(errs, err)
 		}
 	}
-	if c.RedisEnabled {
-		if err := validateAddress("redis_addr", c.RedisAddr); err != nil {
-			errs = append(errs, err)
-		}
-		for _, timeout := range []struct {
-			name  string
-			value time.Duration
-		}{
-			{name: "redis_dial_timeout", value: c.RedisDialTimeout},
-			{name: "redis_read_timeout", value: c.RedisReadTimeout},
-			{name: "redis_write_timeout", value: c.RedisWriteTimeout},
-		} {
-			if timeout.value <= 0 {
-				errs = append(errs, fmt.Errorf("%s %s must be positive when redis_enabled=true", timeout.name, timeout.value))
-			}
-		}
-	}
-	if !c.RedisTLSEnabled && (strings.TrimSpace(c.RedisTLSServerName) != "" || strings.TrimSpace(c.RedisTLSCAFile) != "") {
-		errs = append(errs, errors.New("redis_tls_server_name and redis_tls_ca_file require redis_tls_enabled=true"))
-	}
-	if c.RedisEnabled && c.RedisTLSEnabled && strings.TrimSpace(c.RedisTLSServerName) == "" {
-		host, _, err := net.SplitHostPort(c.RedisAddr)
-		if err == nil && host == "" {
-			errs = append(errs, errors.New("redis_tls_server_name must be set when redis_tls_enabled=true and redis_addr has no host"))
-		}
-	}
-
 	if c.MaxClients <= 0 || c.MaxClients > 100_000 {
 		errs = append(errs, fmt.Errorf("max_clients %d must be between 1 and 100000", c.MaxClients))
 	}
@@ -725,11 +703,6 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(c.ServerPassword) == "" && !c.AllowAnonymous {
 			errs = append(errs, errors.New(
 				"server_password must be set when dev_mode=false; set allow_anonymous=true to run an open server deliberately",
-			))
-		}
-		if c.RedisEnabled && !isLoopbackAddress(c.RedisAddr) && strings.TrimSpace(c.RedisPassword) == "" {
-			errs = append(errs, errors.New(
-				"redis_password must be set when dev_mode=false and redis_addr is not loopback; disable redis_enabled if Redis is not deployed",
 			))
 		}
 	}
@@ -925,6 +898,9 @@ func (c *Config) Warnings() []string {
 	if c.RemovedChatAllowPlaintext {
 		warnings = append(warnings, "chat_allow_plaintext was removed and is ignored: plaintext chat is always refused")
 	}
+	if len(c.obsoleteKeys) > 0 {
+		warnings = append(warnings, "Redis was removed; these obsolete settings are ignored and can be deleted: "+strings.Join(c.obsoleteKeys, ", "))
+	}
 	if c.TURN.Secret != "" && len(c.TURN.URIs) == 0 {
 		warnings = append(warnings, "turn.secret is configured but turn.uris is empty; TURN is disabled")
 	}
@@ -934,9 +910,6 @@ func (c *Config) Warnings() []string {
 	}
 	if c.TURN.Secret != "" && len(c.TURN.Secret) < 16 {
 		warnings = append(warnings, "turn.secret is shorter than 16 bytes; use a high-entropy coturn static-auth-secret")
-	}
-	if c.RedisEnabled && !isLoopbackAddress(c.RedisAddr) && strings.TrimSpace(c.RedisPassword) == "" {
-		warnings = append(warnings, "redis is enabled on a non-loopback address without redis_password; require Redis ACL/password authentication")
 	}
 	if !isLoopbackAddress(c.HealthAddr) && !c.HealthTLSEnabled {
 		warnings = append(warnings, "health_addr is reachable beyond loopback over plaintext HTTP; /dl links, /events credentials and /hooks secrets are exposed, set health_tls_enabled=true or place it behind HTTPS")
@@ -1064,21 +1037,6 @@ func (c *Config) RedactedDatabaseURL() string {
 	return redactURL(c.DatabaseURL)
 }
 
-// RedactedRedisAddr returns a log-safe Redis endpoint. Plain host:port values
-// are unchanged, while URI credentials and sensitive query values are removed.
-func (c *Config) RedactedRedisAddr() string {
-	if c == nil {
-		return ""
-	}
-	if !strings.Contains(c.RedisAddr, "://") {
-		if strings.Contains(c.RedisAddr, "@") {
-			return "<redacted>"
-		}
-		return c.RedisAddr
-	}
-	return redactURL(c.RedisAddr)
-}
-
 func redactURL(raw string) string {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
@@ -1110,12 +1068,12 @@ func sensitiveQueryKey(key string) bool {
 // suitable for logging at startup.
 func (c *Config) Summary() string {
 	const format = "name=%q dev=%t level=%s tcp=%q udp=%q grpc=%q health=%q " +
-		"query=%q db=%q redis=%q redis_enabled=%t redis_tls=%t shutdown_timeout=%s max_clients=%d av1=%t ice_servers=%d"
+		"query=%q db=%q shutdown_timeout=%s max_clients=%d av1=%t ice_servers=%d"
 	return fmt.Sprintf(
 		format,
 		c.ServerName, c.DevMode, c.LogLevel, c.TCPAddr, c.UDPAddr, c.GRPCAddr,
-		c.HealthAddr, c.QueryAddr, c.RedactedDatabaseURL(), c.RedactedRedisAddr(),
-		c.RedisEnabled, c.RedisTLSEnabled, c.ShutdownTimeout, c.MaxClients, c.WebRTC.EnableAV1, len(c.WebRTC.ICEServers),
+		c.HealthAddr, c.QueryAddr, c.RedactedDatabaseURL(),
+		c.ShutdownTimeout, c.MaxClients, c.WebRTC.EnableAV1, len(c.WebRTC.ICEServers),
 	)
 }
 
