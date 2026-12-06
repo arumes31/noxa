@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { moduleSource } from "./module-source.mjs";
 import { SOUND_DEFINITIONS, SOUND_EVENTS } from "../src/sound-catalog.js";
 import { SoundEngine, soundVolume } from "../src/sound-engine.js";
 
@@ -217,8 +218,8 @@ test("preview uses draft volume, and output routing follows selection and falls 
 });
 
 test("production triggers only use registered events and obsolete sound paths are absent", () => {
-    const sources = ["main.js", "notifications.js", "chat-ui.js", "sounds.js", "settings-ui.js"];
-    const text = sources.map(name => readFileSync(new URL("../src/" + name, import.meta.url), "utf8")).join("\n");
+    const sources = ["notifications.js", "sounds.js", "settings-ui.js"];
+    const text = [moduleSource("main"), moduleSource("chat-ui"), ...sources.map(name => readFileSync(new URL("../src/" + name, import.meta.url), "utf8"))].join("\n");
     for (const match of text.matchAll(/(?:playEvent|notify)\("([a-z_]+)"/g)) {
         assert.ok(SOUND_EVENTS.includes(match[1]), match[1]);
     }
