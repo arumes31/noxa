@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { moduleSource } from "./module-source.mjs";
 import { SpeechQueue, SPEECH_EVENTS, SPEECH_VARIANTS, speechLanguage } from "../src/speech-queue.js";
 import { SPEECH_ASSETS } from "../src/speech-catalog.js";
 import { SOUND_DEFINITIONS } from "../src/sound-catalog.js";
@@ -921,7 +922,7 @@ test("a queued name is not played after Announce names is turned off", () => {
 
 test("every join/leave announcement in main.js names its speaker", () => {
     // Role-filtered servers report membership by snapshot; that path once dropped the speaker.
-    const source = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
+    const source = moduleSource("main");
     const calls = source.split('notify("join_leave"').slice(1).map(rest => rest.slice(0, rest.indexOf("});")));
     assert.ok(calls.length >= 4);
     for (const call of calls) assert.match(call, /speaker:/);

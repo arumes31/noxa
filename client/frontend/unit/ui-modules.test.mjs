@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createMicrophoneSenderOwner } from "../src/microphone-recovery.js";
 import { registerHooks } from "node:module";
+import { moduleSource } from "./module-source.mjs";
 
 // Vite owns stylesheet loading; these Node tests exercise module behavior.
 registerHooks({
@@ -485,7 +486,7 @@ test("frontend UI module behaviors", { concurrency: false }, async (t) => {
         window.__noxa.state.settings.keywords.srv = ["raid", "secretkey"];
         assert.equal(matchKeyword(chat.keywordText(token)), "");
         assert.equal(matchKeyword(chat.keywordText(channel(long))), "raid");
-        const source = await (await import("node:fs/promises")).readFile(new URL("../src/chat-ui.js", import.meta.url), "utf8");
+        const source = moduleSource("chat-ui");
         assert.match(source, /matchKeyword\(keywordText\(m\)\)/);
         assert.doesNotMatch(source, /matchKeyword\(m\.text/);
     });
@@ -523,7 +524,7 @@ test("frontend UI module behaviors", { concurrency: false }, async (t) => {
         // A live DM in "server" mode is a warning too; channels keep the shield.
         assert.equal(encryptionBadge(chat.normalize({ direct: true, text: "x", enc_verified: true, enc_mode: "server" })).kind, "warning");
         assert.equal(encryptionBadge(chat.normalize({ text: "x", enc_verified: true, enc_mode: "server" }, 4)).kind, "shield");
-        const source = await (await import("node:fs/promises")).readFile(new URL("../src/chat-ui.js", import.meta.url), "utf8");
+        const source = moduleSource("chat-ui");
         // The local log keeps the mode, and search hits map it the same way.
         assert.match(source, /enc_mode: m\.encVerified \? m\.encMode : encModeFrom\(false, m\.encMode\)/);
         assert.equal(chat.searchEncryptionBadge({ body: "raid", enc_mode: "downgraded" }, true).label, "chat.downgradedHelp");

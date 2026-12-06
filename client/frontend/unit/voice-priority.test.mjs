@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { moduleSource } from "./module-source.mjs";
 import { voiceSendEncoding, applyVoicePriority, setVoiceSenderParameters, applyVideoNetworkPriority, VOICE_PRIORITY, VIDEO_NETWORK_PRIORITY } from "../src/voice-priority.js";
 
 test("microphone encodings are high for allocation and network class", () => {
@@ -21,7 +22,7 @@ test("video keeps its allocation weight but never shares the voice network class
 });
 
 test("every microphone transceiver and channel-audio update applies voice priority", () => {
-    const main = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
+    const main = moduleSource("main");
     const micTransceivers = main.match(/(?:addTransceiver\(sent,|microphoneSenders\.attach\(peerConnection, sent,)[\s\S]*?sendEncodings: \[voiceSendEncoding\(\)\]/g) || [];
     assert.equal(micTransceivers.length, 2, "both microphone publish paths are covered");
     for (const call of micTransceivers) assert.match(call, /sendEncodings: \[voiceSendEncoding\(\)\]/);
