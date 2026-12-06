@@ -49,11 +49,6 @@ func (c *Conn) note(err error) error {
 
 func (c *Conn) Read(p []byte) (int, error) {
 	n, err := c.Stream.Read(p)
-	if errors.Is(err, io.EOF) && !c.closing.Load() {
-		// The peer finished sending but may still read our last frames, so
-		// Close must keep its linger.
-		return n, err
-	}
 	return n, c.note(err)
 }
 
