@@ -200,6 +200,22 @@ func (s *TCPServer) quicAddr() string {
 	return s.cfg.TCPAddr
 }
 
+// quicPortShared reports whether the UDP probe or WebRTC listener is set to the
+// QUIC port. Those start concurrently and are required, so QUIC steps aside
+// rather than race them for the port.
+func (s *TCPServer) quicPortShared() bool {
+	_, port, err := net.SplitHostPort(s.quicAddr())
+	if err != nil {
+		return false
+	}
+	for _, addr := range []string{s.cfg.UDPAddr, s.cfg.WebRTC.UDPAddr} {
+		if _, p, err := net.SplitHostPort(addr); err == nil && p == port {
+			return true
+		}
+	}
+	return false
+}
+
 // listenQUIC opens the QUIC listener with the control certificate, so a
 // client's certificate pin holds on either transport.
 func (s *TCPServer) listenQUIC(startCtx, ctx context.Context, cert tls.Certificate) (*quicListener, error) {

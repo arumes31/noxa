@@ -702,7 +702,9 @@ func (s *TCPServer) Start(ctx context.Context) error {
 		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, CurvePreferences: tlscert.CurvePreferences()})
 	}
 	var quicLn *quicListener
-	if s.cfg.QUICEnabled && s.cfg.TLSEnabled { // QUIC has no plaintext mode
+	if s.cfg.QUICEnabled && s.cfg.TLSEnabled && s.quicPortShared() { // QUIC has no plaintext mode
+		s.logger.Warn("QUIC control listener skipped: another UDP listener uses its port", zap.String("addr", s.quicAddr()))
+	} else if s.cfg.QUICEnabled && s.cfg.TLSEnabled {
 		quicLn, err = s.listenQUIC(startCtx, ctx, cert)
 		if err != nil {
 			// QUIC is on by default, so a taken UDP port must not stop a server

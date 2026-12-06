@@ -14,7 +14,7 @@ import (
 
 // quicHeadStart is how long QUIC is tried alone. A server without QUIC, or a
 // network that drops UDP, costs a connect at most this much extra time.
-const quicHeadStart = 300 * time.Millisecond
+var quicHeadStart = 300 * time.Millisecond // var so a test can widen it
 
 // pinnedDial is one transport attempt and what its handshake saw. Each attempt
 // has its own, so two racing transports cannot mix their certificates.
@@ -42,11 +42,29 @@ func dialPinnedQUIC(ctx context.Context, addr string, ks *knownServers, canonica
 	d := &pinnedDial{}
 	conf := d.tlsConfig(ks, canonicalAddr)
 	conf.NextProtos = []string{quicconn.ALPN}
+	// quic-go wraps a verifier error in a generic transport error, so keep the
+	// verifier's own error: a trust failure must stay recognisable.
+	verify := conf.VerifyConnection
+	trust := make(chan error, 1)
+	conf.VerifyConnection = func(state tls.ConnectionState) error {
+		err := verify(state)
+		if err != nil {
+			select {
+			case trust <- err:
+			default:
+			}
+		}
+		return err
+	}
 	// DialAddr sends from an unbound socket: after a network change the next
-	// packet leaves from the new address and the server migrates the
-	// connection to it, so the session survives without a reconnect.
+	// packet leaves from the new address and the server can migrate the
+	// connection to it, so the session can survive without a reconnect.
 	conn, err := quic.DialAddr(ctx, addr, conf, nil)
 	if err != nil {
+		select {
+		case err = <-trust:
+		default:
+		}
 		d.err = err
 		return d
 	}
@@ -70,10 +88,14 @@ func dialPinned(ctx context.Context, addr string, ks *knownServers, canonicalAdd
 	if !useQUIC {
 		return dialPinnedTCP(ctx, addr, ks, canonicalAddr)
 	}
-	quicCtx, quicCancel := context.WithCancel(ctx)
+	// The QUIC attempt follows the caller's cancellation only until the race is
+	// decided; a losing attempt then gets its own short life to close properly.
+	quicCtx, quicCancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopFollowing := context.AfterFunc(ctx, quicCancel)
 	quicLate := false
 	defer func() {
 		if !quicLate {
+			stopFollowing()
 			quicCancel()
 		}
 	}()
@@ -88,12 +110,15 @@ func dialPinned(ctx context.Context, addr string, ks *knownServers, canonicalAdd
 			}
 		}()
 	}
+	final := func(d *pinnedDial) bool {
+		return d.err == nil || errors.Is(d.err, errFingerprintMismatch) || errors.Is(d.err, errTrustStoreUnavailable)
+	}
 	go func() { quicDone <- dialPinnedQUIC(quicCtx, addr, ks, canonicalAddr) }()
 	headStart := time.NewTimer(quicHeadStart)
 	defer headStart.Stop()
 	select {
 	case d := <-quicDone:
-		if d.err == nil || errors.Is(d.err, errFingerprintMismatch) || errors.Is(d.err, errTrustStoreUnavailable) {
+		if final(d) {
 			return d
 		}
 		return dialPinnedTCP(ctx, addr, ks, canonicalAddr)
@@ -102,16 +127,32 @@ func dialPinned(ctx context.Context, addr string, ks *knownServers, canonicalAdd
 	go func() { tcpDone <- dialPinnedTCP(ctx, addr, ks, canonicalAddr) }()
 	select {
 	case d := <-quicDone:
-		if d.err != nil && !errors.Is(d.err, errFingerprintMismatch) && !errors.Is(d.err, errTrustStoreUnavailable) {
+		if !final(d) {
 			return <-tcpDone
 		}
 		cancel()
 		discard(tcpDone)
 		return d
 	case d := <-tcpDone:
+		if !final(d) {
+			// TCP failed for an ordinary reason (blocked, refused): a QUIC
+			// handshake close to done still wins, without delaying a dead
+			// server's error by more than a second.
+			wait := time.NewTimer(time.Second)
+			defer wait.Stop()
+			select {
+			case q := <-quicDone:
+				if final(q) {
+					return q
+				}
+				return d
+			case <-wait.C:
+			}
+		}
 		// An aborted QUIC handshake holds one of the server's pre-auth slots
 		// until it times out there, so give it a moment to finish and close.
 		quicLate = true
+		stopFollowing()
 		abort := time.AfterFunc(2*time.Second, quicCancel)
 		go func() {
 			late := <-quicDone

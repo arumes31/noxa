@@ -101,6 +101,11 @@ func echoOnce(t *testing.T, conn net.Conn) {
 }
 
 func TestDialTransportPrefersQUICWithTheSamePin(t *testing.T) {
+	// TCP may win once the head start ends; widen it so a slow runner still
+	// tests the preference, not the timing.
+	saved := quicHeadStart
+	quicHeadStart = 10 * time.Second
+	t.Cleanup(func() { quicHeadStart = saved })
 	server := startDualControlServer(t, true)
 	store := loadKnownServersAt(filepath.Join(t.TempDir(), "known_servers.json"))
 	manager := newConnManager(context.Background())
