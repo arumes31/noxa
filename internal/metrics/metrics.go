@@ -457,7 +457,7 @@ func authFailureReasonLabel(value string) string {
 
 func controlTransportLabel(value string) string {
 	switch value {
-	case "tcp", "ws":
+	case "tcp", "ws", "quic":
 		return value
 	default:
 		return "unknown"

@@ -19,6 +19,8 @@ log_level: info        # debug | info | warn | error
 dev_mode: true        # DEVELOPMENT ONLY: production action: set false (JSON logging and production validation)
 
 tcp_addr: ":12333"    # TLS control channel
+quic_enabled: true    # the same channel over QUIC (UDP); survives client network changes
+quic_addr: ""         # UDP address; empty uses tcp_addr. Clients dial the control port number
 udp_addr: ":12334"    # Legacy ping/pong probe only; media uses WebRTC
 udp_rate_limit_pps: 200   # per-source-IP UDP rate limit (pkt/s); 0 = disabled
 udp_rate_burst: 400       # per-source-IP UDP burst allowance

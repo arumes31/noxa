@@ -87,6 +87,8 @@ and validation, [`config.yaml`](../../config.yaml) for a development example, an
 | `NOXA_CLIENT_RECOMMENDED_VERSION` | empty | Client version desktop clients update to in the background; empty uses the server's release version, `none` disables, e.g. `0.6.3` |
 | `NOXA_DEV_MODE` | `false` | Production validation by default; the checked-in development profiles explicitly opt in to `true` |
 | `NOXA_TCP_ADDR` | `:12333` | Primary control TCP listener address |
+| `NOXA_QUIC_ENABLED` | `true` | Also serve the control channel over QUIC (UDP). Desktop clients try it first and fall back to TCP |
+| `NOXA_QUIC_ADDR` | empty | QUIC listener UDP address; empty uses `NOXA_TCP_ADDR`. Clients dial the control port number, so publish that UDP port |
 | `NOXA_UDP_ADDR` | `:12334` | UDP keepalive ping/pong listener address |
 | `NOXA_GRPC_ADDR` | `127.0.0.1:12338` | Plaintext gRPC administration listener; loopback is mandatory |
 | `NOXA_QUERY_ADDR` | `127.0.0.1:12335` | ServerQuery admin protocol binding address |

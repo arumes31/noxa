@@ -22,6 +22,16 @@ var ErrConnectionRejected = errors.New("control connection rejected")
 // shutdown tracking apply. conn.RemoteAddr must report the client address.
 // It blocks until the session ends and always closes conn.
 func (s *TCPServer) ServeExternalConn(ctx context.Context, conn net.Conn) error {
+	if err := s.admitExternalConn(conn); err != nil {
+		return err
+	}
+	s.serveConn(ctx, conn)
+	return nil
+}
+
+// admitExternalConn applies the pre-auth limits to conn and registers it; on
+// success the caller must run serveConn. A rejected conn is closed.
+func (s *TCPServer) admitExternalConn(conn net.Conn) error {
 	s.lifecycleMu.Lock()
 	if s.lifecycleState != tcpLifecycleRunning {
 		s.lifecycleMu.Unlock()
@@ -32,7 +42,7 @@ func (s *TCPServer) ServeExternalConn(ctx context.Context, conn net.Conn) error 
 	if len(s.preauth) >= maxPreauthConnections || s.preauthByIP[ip] >= maxPreauthPerIP {
 		s.lifecycleMu.Unlock()
 		_ = conn.Close()
-		s.metricsSink().IncControlDisconnect("ws", string(netproto.ControlClosePreauthRejected))
+		s.metricsSink().IncControlDisconnect(controlTransport(conn), string(netproto.ControlClosePreauthRejected))
 		return ErrConnectionRejected
 	}
 	s.preauth[conn] = ip
@@ -42,7 +52,6 @@ func (s *TCPServer) ServeExternalConn(ctx context.Context, conn net.Conn) error 
 	s.lifecycleMu.Unlock()
 	s.noteIngressArrival(ip, time.Now())
 	s.metricsSink().IncTCPConnections()
-	s.serveConn(ctx, conn)
 	return nil
 }
 

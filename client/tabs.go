@@ -391,6 +391,11 @@ func (a *App) newTabManager(id string, identity *identity) *connManager {
 		defer a.settingsMu.Unlock()
 		return a.settings.HideLobbyPresence
 	}
+	cm.quicDisabled = func() bool {
+		a.settingsMu.Lock()
+		defer a.settingsMu.Unlock()
+		return a.settings.DisableQUIC
+	}
 	cm.id = identity
 	cm.tabID = id
 	cm.reconcileLobbyPrivacy = func() error { return a.applyLobbyPrivacyFor(cm) }

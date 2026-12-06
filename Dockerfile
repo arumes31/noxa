@@ -166,6 +166,7 @@ ENV GOMEMLIMIT=700MiB
 
 # Expose the service ports:
 #   12333/tcp  - TLS control channel
+#   12333/udp  - control channel over QUIC
 #   12334/udp  - UDP keepalive/media support
 #   12335/tcp  - ServerQuery admin/bot text protocol
 #   12336/tcp  - file transfer (token-authorized)
@@ -173,7 +174,7 @@ ENV GOMEMLIMIT=700MiB
 #   12338/tcp  - gRPC signaling/control (loopback-only by default)
 #   12339/tcp  - ServerQuery over SSH (disabled by default)
 #   12342/tcp  - mobile web app and WebSocket control (web.enabled; behind HTTPS)
-EXPOSE 12333/tcp 12334/udp 12335/tcp 12336/tcp 12337/tcp 12338/tcp 12339/tcp 12342/tcp
+EXPOSE 12333/tcp 12333/udp 12334/udp 12335/tcp 12336/tcp 12337/tcp 12338/tcp 12339/tcp 12342/tcp
 
 # Liveness probe against the health endpoint. The HTTPS retry covers
 # health_tls_enabled: the self-signed control certificate cannot be verified

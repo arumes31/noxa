@@ -53,6 +53,7 @@ graph TD
 | Protocol Port | Service Component | Wire Format / Transport | Security & Auth |
 | :--- | :--- | :--- | :--- |
 | **`TCP :12333`** | Control Engine | Length-prefixed JSON frames over TLS 1.3 | Ed25519 Challenge / Argon2id / TOFU Pinning |
+| **`UDP :12333`** | Control Engine over QUIC (desktop, optional) | The same frames on one QUIC stream, ALPN `noxa-control/1`; can survive a client network change (passive migration; otherwise the client reconnects) | Same certificate, pin, login and pre-auth limits as TCP; Retry address validation |
 | **`UDP :12334`** | Connection Probes | Datagram Ping/Pong Keepalive | Session Token Verification |
 | **`UDP dynamic or configured port`** | WebRTC SFU Engine | DTLS-SRTP (Opus audio, negotiated video codecs) | ICE candidate negotiation & SRTP encryption; separate from the keepalive listener |
 | **`TCP 127.0.0.1:12335`** | ServerQuery Protocol | Line-based ASCII / UTF-8 plaintext stream | Loopback by default; remote binding requires explicit opt-in, and SSH is preferred |

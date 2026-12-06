@@ -70,6 +70,8 @@ services:
       # - "12334:12334/udp"
       # TLS control channel
       - "12333:12333"
+      # The same control channel over QUIC (desktop clients fall back to TCP)
+      - "12333:12333/udp"
       # Raw ServerQuery is loopback-only inside the container by default.
       # Prefer SSH for remote administration. If raw remote access is
       # intentional, publish 12335 and set both NOXA_QUERY_ADDR=:12335 and
@@ -136,6 +138,7 @@ services:
 
       # --- Listen addresses (kept in sync with the published ports) ---
       NOXA_TCP_ADDR: ":12333"
+      NOXA_QUIC_ENABLED: ${NOXA_QUIC_ENABLED:-true}
       NOXA_UDP_ADDR: ":12334"
       # gRPC carries Basic credentials over plaintext and is loopback-only.
       NOXA_GRPC_ADDR: "127.0.0.1:12338"

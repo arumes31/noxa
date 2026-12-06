@@ -257,6 +257,7 @@ type Settings struct {
 
 	// Security (wave 4a).
 	AllowPlaintext bool              `json:"allow_plaintext"`         // allow plaintext control connections (dev servers)
+	DisableQUIC    bool              `json:"disable_quic,omitempty"`  // connect over TCP only
 	E2EEVerified   map[string]string `json:"e2ee_verified,omitempty"` // uniqueID -> verified safety number
 
 	// Chat display (wave 5b).

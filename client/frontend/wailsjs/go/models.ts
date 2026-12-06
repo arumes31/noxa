@@ -1549,6 +1549,7 @@ export namespace main {
 	    camera_blur_strength: number;
 	    camera_mirror_preview: boolean;
 	    allow_plaintext: boolean;
+	    disable_quic?: boolean;
 	    e2ee_verified?: Record<string, string>;
 	    chat_timestamps: string;
 	    chat_density: string;
@@ -1679,6 +1680,7 @@ export namespace main {
 	        this.camera_blur_strength = source["camera_blur_strength"];
 	        this.camera_mirror_preview = source["camera_mirror_preview"];
 	        this.allow_plaintext = source["allow_plaintext"];
+	        this.disable_quic = source["disable_quic"];
 	        this.e2ee_verified = source["e2ee_verified"];
 	        this.chat_timestamps = source["chat_timestamps"];
 	        this.chat_density = source["chat_density"];
@@ -2913,6 +2915,7 @@ export namespace netproto {
 	    ping_ms: number;
 	    ip?: string;
 	    port?: number;
+	    transport?: string;
 	    bytes_in: number;
 	    bytes_out: number;
 	    voice_diagnostics?: VoiceDiagnostics;
@@ -2933,6 +2936,7 @@ export namespace netproto {
 	        this.ping_ms = source["ping_ms"];
 	        this.ip = source["ip"];
 	        this.port = source["port"];
+	        this.transport = source["transport"];
 	        this.bytes_in = source["bytes_in"];
 	        this.bytes_out = source["bytes_out"];
 	        this.voice_diagnostics = this.convertValues(source["voice_diagnostics"], VoiceDiagnostics);

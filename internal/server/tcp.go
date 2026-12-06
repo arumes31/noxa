@@ -414,6 +414,7 @@ type TCPServer struct {
 	lifecycleMu      sync.Mutex
 	lifecycleState   tcpLifecycleState
 	listener         net.Listener
+	quic             *quicListener // nil unless quic_enabled
 	acceptedConns    map[net.Conn]struct{}
 	links            *deviceLinks
 	push             *pushState
@@ -700,6 +701,18 @@ func (s *TCPServer) Start(ctx context.Context) error {
 	if s.cfg.TLSEnabled {
 		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, CurvePreferences: tlscert.CurvePreferences()})
 	}
+	var quicLn *quicListener
+	if s.cfg.QUICEnabled && s.cfg.TLSEnabled && s.quicPortShared() { // QUIC has no plaintext mode
+		s.logger.Warn("QUIC control listener skipped: another UDP listener uses its port", zap.String("addr", s.quicAddr()))
+	} else if s.cfg.QUICEnabled && s.cfg.TLSEnabled {
+		quicLn, err = s.listenQUIC(startCtx, ctx, cert)
+		if err != nil {
+			// QUIC is on by default, so a taken UDP port must not stop a server
+			// that worked before the upgrade. Clients fall back to TCP.
+			s.logger.Warn("QUIC control listener unavailable, serving TCP only", zap.String("addr", s.quicAddr()), zap.Error(err))
+			quicLn = nil
+		}
+	}
 
 	// Start and Shutdown only serialize the state transition itself. Listener
 	// and TLS preparation stay outside the mutex, so a stalled startup cannot
@@ -709,10 +722,13 @@ func (s *TCPServer) Start(ctx context.Context) error {
 	if s.lifecycleState != tcpLifecycleStarting || s.startup != startup {
 		s.lifecycleMu.Unlock()
 		_ = ln.Close()
+		_ = quicLn.stopAccepting()
+		_ = quicLn.close()
 		return nil
 	}
 	acceptDone := make(chan struct{})
 	s.listener = ln
+	s.quic = quicLn
 	s.acceptDone = acceptDone
 	s.lifecycleState = tcpLifecycleRunning
 	s.startup = nil
@@ -726,6 +742,10 @@ func (s *TCPServer) Start(ctx context.Context) error {
 		)
 	} else {
 		s.logger.Info("TCP control listener started (plaintext!)", zap.String("addr", s.cfg.TCPAddr))
+	}
+	if quicLn != nil {
+		s.logger.Info("QUIC control listener started", zap.String("addr", quicLn.socket.LocalAddr().String()))
+		go quicLn.accept(ctx)
 	}
 
 	// Close the listener when the context is cancelled so Accept unblocks.
@@ -850,6 +870,7 @@ func (s *TCPServer) beginShutdown() {
 	startup := s.startup
 	s.startup = nil
 	listener := s.listener
+	quicLn := s.quic
 	acceptDone := s.acceptDone
 	connections := make([]net.Conn, 0, len(s.acceptedConns))
 	for conn := range s.acceptedConns {
@@ -869,6 +890,7 @@ func (s *TCPServer) beginShutdown() {
 	go func() {
 		var shutdownErr error
 		shutdownErr = joinTCPShutdownError(shutdownErr, closeTCPListener(listener))
+		shutdownErr = joinTCPShutdownError(shutdownErr, quicLn.stopAccepting())
 		// Give authenticated clients a fixed semantic reason before EOF. Raw
 		// unauthenticated sockets still close immediately. Writes run in parallel
 		// and each has a short deadline, independent of the number of clients.
@@ -899,6 +921,7 @@ func (s *TCPServer) beginShutdown() {
 			<-acceptDone
 		}
 		s.connWG.Wait()
+		shutdownErr = joinTCPShutdownError(shutdownErr, quicLn.close())
 		// No handler can start another capture after this point. Drain lifecycle
 		// audits before returning and allowing the database to close.
 		if s.deps != nil && s.deps.Recorder != nil {
@@ -1803,6 +1826,9 @@ func (c *Client) markCloseCause(reason netproto.ControlCloseReason) {
 func controlTransport(conn net.Conn) string {
 	if _, web := conn.(webTransportConn); web {
 		return "ws"
+	}
+	if _, ok := conn.(*quicConn); ok {
+		return "quic"
 	}
 	return "tcp"
 }

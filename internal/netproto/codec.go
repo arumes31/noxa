@@ -1613,6 +1613,7 @@ type ClientInfoResponse struct {
 	PingMs           int64             `json:"ping_ms"`
 	IP               string            `json:"ip,omitempty"`
 	Port             int               `json:"port,omitempty"`
+	Transport        string            `json:"transport,omitempty"` // control transport: tcp, quic or ws
 	BytesIn          int64             `json:"bytes_in"`
 	BytesOut         int64             `json:"bytes_out"`
 	VoiceDiagnostics *VoiceDiagnostics `json:"voice_diagnostics,omitempty"`
