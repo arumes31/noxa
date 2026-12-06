@@ -4,7 +4,6 @@ package quicconn
 
 import (
 	"errors"
-	"io"
 	"net"
 	"os"
 	"sync"
