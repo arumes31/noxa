@@ -215,7 +215,15 @@ test('a flapping member is announced as unstable once, then as stable again', as
     assert.equal(msg(presenceCue(s, lost, t0 + UNSTABLE_REPEAT_MS)), 'runtime.connectionLostUser', 'drops further apart are not unstable');
     presenceCue(s, lost, t0 + UNSTABLE_REPEAT_MS + 1);
     s.clients.splice(1, 1);
-    assert.deepEqual(settledFlaps(s, t0 + UNSTABLE_REPEAT_MS + 1 + STABLE_AFTER_MS).map(c => [c.message, c.client.nickname]), [['runtime.leftServer', 'Daniel']], 'gone while unstable: left the server');
+    const settleAt = t0 + UNSTABLE_REPEAT_MS + 1 + STABLE_AFTER_MS;
+    assert.deepEqual(settledFlaps(s, settleAt), [], 'absent without a server reason (maybe a hidden channel): quiet');
+    presenceCue(s, lost, t0 * 2 - 10); presenceCue(s, lost, t0 * 2 - 9);
+    s.presenceDepartures = { c1: 'disconnected' };
+    assert.deepEqual(settledFlaps(s, t0 * 2 - 9 + STABLE_AFTER_MS).map(c => [c.message, c.client.nickname]), [['runtime.leftServer', 'Daniel']], 'gone while unstable, per the server: left the server');
+    s.presenceDepartures = {};
+    presenceCue(s, lost, t0 * 2 - 5); presenceCue(s, lost, t0 * 2 - 4);
+    presenceCue(s, { kind: 'leave', message: 'runtime.movedOut', speechEvent: 'user_leave', client: daniel }, t0 * 2 - 3);
+    assert.deepEqual(settledFlaps(s, t0 * 2 + STABLE_AFTER_MS), [], 'an announced departure ends the unstable state');
     presenceCue(s, lost, t0 * 2); presenceCue(s, lost, t0 * 2 + 1);
     s.activeTabID = 'server-b';
     assert.deepEqual(settledFlaps(s, t0 * 3), [], 'another tab drops the state silently');
