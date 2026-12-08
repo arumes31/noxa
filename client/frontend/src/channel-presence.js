@@ -29,6 +29,9 @@ export function departureCue(reason, moved = false) {
     if (reason === 'connection_lost') {
         return { kind: 'leave', message: 'runtime.connectionLostUser', soundEvent: 'user_leave', speechEvent: 'user_connection_lost' };
     }
+    if (reason === 'disconnected') {
+        return { kind: 'leave', message: 'runtime.leftServer', soundEvent: 'user_leave', speechEvent: 'user_disconnected' };
+    }
     return { kind: 'leave', message: moved ? 'runtime.movedOut' : 'runtime.left', soundEvent: 'user_leave', speechEvent: 'user_leave' };
 }
 

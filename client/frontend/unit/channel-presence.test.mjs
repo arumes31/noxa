@@ -76,14 +76,16 @@ test('arrival audio policy is identical whether the previous channel was visible
 });
 
 test('a lost connection and a reconnect use their own cues; a replaced session stays silent', () => {
-    const before = state([member('dropped'), member('replaced'), member('left')]);
+    const before = state([member('dropped'), member('replaced'), member('left'), member('quit')]);
     const after = state([member('back')], {
-        presenceDepartures: { dropped: 'connection_lost', replaced: 'replaced' },
+        presenceDepartures: { dropped: 'connection_lost', replaced: 'replaced', quit: 'disconnected' },
         presenceReconnected: new Set(['back']),
     });
     assert.deepEqual(changes(before, after).map(change => [change.client.client_id, change.message, change.speechEvent]), [
         ['dropped', 'runtime.connectionLostUser', 'user_connection_lost'],
+        // Without a reason the member may have moved to a channel this client cannot see.
         ['left', 'runtime.left', 'user_leave'],
+        ['quit', 'runtime.leftServer', 'user_disconnected'],
         ['back', 'runtime.reconnectedUser', 'user_reconnected'],
     ]);
 });

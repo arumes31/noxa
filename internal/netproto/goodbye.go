@@ -34,6 +34,10 @@ const (
 	// DepartureUpdating: the client quit to install an update. Its place is
 	// kept for a short while; a return is quiet, no return becomes a leave.
 	DepartureUpdating = "updating"
+	// DepartureDisconnected: the session ended deliberately, or a kept place
+	// expired. Role snapshots carry it so observers can tell "left the server"
+	// from a move into a channel they cannot see.
+	DepartureDisconnected = "disconnected"
 )
 
 // DepartureReconnecting: a resumable session lost its connection. Like an
