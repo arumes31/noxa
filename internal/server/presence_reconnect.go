@@ -241,7 +241,16 @@ func (p *presenceTracker) placeUpdatingLocked(snapshot *broadcast.TreeSnapshot, 
 	slices.Sort(keys) // stable output keeps snapshot digests stable
 	for _, key := range keys {
 		kept := p.updating[key]
-		if key == recipientKey || kept.hidden || present[kept.ghost.ClientID] || now.Sub(kept.at) > presenceUpdateWindow || !visible(kept.ghost.ChannelID) {
+		if key == recipientKey || kept.hidden || present[kept.ghost.ClientID] || !visible(kept.ghost.ChannelID) {
+			continue
+		}
+		if now.Sub(kept.at) > presenceUpdateWindow {
+			// Past its window, its expiry timer may not have run yet: it is
+			// gone already, and observers hear that it left the server.
+			if snapshot.Departures == nil {
+				snapshot.Departures = map[string]string{}
+			}
+			snapshot.Departures[kept.ghost.ClientID] = netproto.DepartureDisconnected
 			continue
 		}
 		ghost := kept.ghost

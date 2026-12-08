@@ -220,6 +220,9 @@ func TestPresenceTrackerUpdatingExpiresIntoLeave(t *testing.T) {
 	if len(late.RootChannels[0].Clients) != 0 {
 		t.Fatal("the place is kept past the grace window")
 	}
+	if late.Departures["old"] != netproto.DepartureDisconnected {
+		t.Fatalf("a place past its window before its timer ran must read as having left the server: %v", late.Departures)
+	}
 	if expired, _ := p.expireUpdating("alice|dev", "other", now); expired {
 		t.Fatal("expiry of another session must not end this kept place")
 	}
