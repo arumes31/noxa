@@ -843,7 +843,8 @@ window.runtime.EventsOn("event", (json) => {
                         lastKnownChannel.delete(lastKnownChannel.keys().next().value);
                     }
                 }
-                const cue = departureCue(d.reason);
+                // user_left means the session is gone: without a reason, it left the server.
+                const cue = departureCue(d.reason || "disconnected");
                 if (cue) chatUI.sysJoinLeave(was.nickname || was.unique_id || "someone", cue.quiet ? t(cue.kind === "reconnecting" ? "runtime.reconnectingVerb" : "runtime.updatingVerb") : d.reason === "connection_lost" ? "lost the connection" : "left"); // (130/131)
                 // The avatar cache follows the roster, so user churn cannot grow
                 // it without bound; views that still show this user (DMs)
@@ -853,7 +854,7 @@ window.runtime.EventsOn("event", (json) => {
                     && !presenceCueSuppressed(state, { ...cue, client: was })) {
                     window.__noxaNotify?.notify("join_leave", t(cue.message, { name: was.nickname || t("runtime.someone") }),
                         { channelID: state.myChannelID, className: "joins", kind: "info", soundEvent: cue.soundEvent,
-                            speechEvent: d.reason === "connection_lost" ? cue.speechEvent : "user_disconnected",
+                            speechEvent: cue.speechEvent,
                             speechKey: presenceSpeechKey(was, was.channel_id), speaker: was, noSound: actionSoundsSuppressed() || !!cue.quiet });
                 }
             }

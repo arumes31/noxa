@@ -96,8 +96,8 @@ func TestPresenceTrackerDecoratesVisibleDepartures(t *testing.T) {
 		Clients: []*broadcast.ClientInfo{{ClientID: "back"}},
 	}}}
 	p.decorate(snapshot, func(channelID int64) bool { return channelID != 9 }, "", now.Add(time.Second))
-	if len(snapshot.Departures) != 1 || snapshot.Departures["lost"] != netproto.DepartureConnectionLost {
-		t.Fatalf("departures = %v, want only the visible lost session", snapshot.Departures)
+	if len(snapshot.Departures) != 2 || snapshot.Departures["lost"] != netproto.DepartureConnectionLost || snapshot.Departures["left"] != netproto.DepartureDisconnected {
+		t.Fatalf("departures = %v, want the visible lost session and the clean leave", snapshot.Departures)
 	}
 	if !slices.Equal(snapshot.Reconnected, []string{"back"}) {
 		t.Fatalf("reconnected = %v, want only present members", snapshot.Reconnected)
@@ -233,8 +233,8 @@ func TestPresenceTrackerUpdatingExpiresIntoLeave(t *testing.T) {
 	}
 	gone := updatingSnapshot()
 	p.decorate(gone, func(int64) bool { return true }, "", now.Add(presenceUpdateWindow))
-	if len(gone.RootChannels[0].Clients) != 0 || len(gone.Departures) != 0 {
-		t.Fatalf("an expired place must read as a plain leave: %+v %v", gone.RootChannels[0].Clients, gone.Departures)
+	if len(gone.RootChannels[0].Clients) != 0 || len(gone.Departures) != 1 || gone.Departures["old"] != netproto.DepartureDisconnected {
+		t.Fatalf("an expired place must read as having left the server: %+v %v", gone.RootChannels[0].Clients, gone.Departures)
 	}
 }
 

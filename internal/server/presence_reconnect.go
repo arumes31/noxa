@@ -71,19 +71,26 @@ func (p *presenceTracker) noteDeparture(clientID, key, reason string, channelID 
 			delete(p.lost, key)
 		}
 	}
-	// A kept member keeps its place (noteUpdating) instead of a departure.
-	if reason != "" && reason != netproto.DepartureUpdating && reason != netproto.DepartureReconnecting {
-		if p.departures == nil {
-			p.departures = map[string]presenceDeparture{}
-		}
-		if len(p.departures) >= presenceTrackerMax {
-			for id := range p.departures { // arbitrary eviction keeps the map bounded
-				delete(p.departures, id)
-				break
-			}
-		}
-		p.departures[clientID] = presenceDeparture{reason: reason, channelID: channelID, hidden: hidden, at: now}
+	if reason == "" {
+		reason = netproto.DepartureDisconnected
 	}
+	// A kept member keeps its place (noteUpdating) instead of a departure.
+	if reason != netproto.DepartureUpdating && reason != netproto.DepartureReconnecting {
+		p.addDepartureLocked(clientID, presenceDeparture{reason: reason, channelID: channelID, hidden: hidden, at: now})
+	}
+}
+
+func (p *presenceTracker) addDepartureLocked(clientID string, departure presenceDeparture) {
+	if p.departures == nil {
+		p.departures = map[string]presenceDeparture{}
+	}
+	if _, ok := p.departures[clientID]; !ok && len(p.departures) >= presenceTrackerMax {
+		for id := range p.departures { // arbitrary eviction keeps the map bounded
+			delete(p.departures, id)
+			break
+		}
+	}
+	p.departures[clientID] = departure
 }
 
 // noteUpdating keeps the place of a member that quit to install an update
@@ -141,6 +148,9 @@ func (p *presenceTracker) expireUpdating(key, clientID string, at time.Time) (ex
 		return false, false
 	}
 	delete(p.updating, key)
+	// The place ended when its window did, so the departure is dated then.
+	p.addDepartureLocked(clientID, presenceDeparture{reason: netproto.DepartureDisconnected,
+		channelID: kept.ghost.ChannelID, hidden: kept.hidden, at: at.Add(presenceUpdateWindow)})
 	return true, kept.hidden
 }
 

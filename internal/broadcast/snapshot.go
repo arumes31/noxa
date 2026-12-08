@@ -116,8 +116,8 @@ type TreeSnapshot struct {
 	TotalChannels     int           `json:"total_channels"`
 	GeneratedAt       time.Time     `json:"generated_at"`
 	// Departures maps recently departed client IDs the recipient could see to
-	// a reason (netproto.DepartureConnectionLost or DepartureReplaced); plain
-	// leaves are absent. Reconnected lists present members whose previous
+	// a reason (netproto.DepartureConnectionLost, DepartureReplaced or
+	// DepartureDisconnected). Reconnected lists present members whose previous
 	// session of the same device was lost moments ago. Returned lists present
 	// members that came back from an update (announce quietly).
 	Departures  map[string]string `json:"departures,omitempty"`
