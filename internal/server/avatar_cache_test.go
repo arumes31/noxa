@@ -76,3 +76,47 @@ func TestAssetReplyChunks(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneAvatarPreviousRemovesOnlyExpired(t *testing.T) {
+	storage := assetStorage{rootDir: t.TempDir()}
+	for _, uid := range []string{"old", "fresh"} {
+		if _, err := storage.storeAvatar(uid, ".png", tinyPNG); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storage.storeAvatar(uid, ".gif", tinyGIF); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := filepath.Join(storage.rootDir, avatarPreviousDir, avatarAssetBase("old")+".png")
+	stamp := time.Now().Add(-avatarPreviousTTL - time.Hour)
+	if err := os.Chtimes(old, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := storage.pruneAvatarPrevious(time.Now()); err != nil || n != 1 {
+		t.Fatalf("pruned %d, err=%v", n, err)
+	}
+	if _, _, err := storage.cachedAvatar("fresh", avatarSum(tinyPNG)); err != nil {
+		t.Fatalf("a fresh previous avatar must stay: %v", err)
+	}
+	if n, err := (assetStorage{rootDir: t.TempDir()}).pruneAvatarPrevious(time.Now()); err != nil || n != 0 {
+		t.Fatalf("no folder yet: %d %v", n, err)
+	}
+}
+
+func TestAvatarChunkCacheExpiresAndStaysBounded(t *testing.T) {
+	c := &avatarChunkCache{entries: map[string]avatarChunkEntry{}}
+	now := time.Now()
+	c.put("a", avatarChunkEntry{raw: []byte("a"), at: now})
+	if e, ok := c.get("a", now.Add(time.Second)); !ok || string(e.raw) != "a" {
+		t.Fatal("fresh entry missing")
+	}
+	if _, ok := c.get("a", now.Add(avatarChunkCacheTTL+time.Second)); ok {
+		t.Fatal("expired entry served")
+	}
+	for i := range avatarChunkCacheSize * 2 {
+		c.put(string(rune('A'+i)), avatarChunkEntry{at: now})
+	}
+	if len(c.entries) > avatarChunkCacheSize {
+		t.Fatalf("cache grew to %d", len(c.entries))
+	}
+}

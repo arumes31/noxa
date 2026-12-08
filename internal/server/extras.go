@@ -104,22 +104,38 @@ func (s *TCPServer) handleAvatarGet(ctx context.Context, client *Client, f *netp
 }
 
 func (s *TCPServer) readAvatar(ctx context.Context, client *Client, msg netproto.AvatarGet) error {
-	raw, image, err := s.assets().readAvatar(msg.UniqueID)
-	// The storage layer reports ErrNotExist when no usable upload exists.
-	// Preserve other storage errors; visibility was checked by roleAvatarGet.
-	if errors.Is(err, fs.ErrNotExist) {
-		raw, err = defaultavatars.Get(msg.UniqueID)
-		image.contentType = "image/webp"
+	// Visibility was checked by roleAvatarGet for this piece too; later pieces
+	// of a chunked download reuse the copy its first piece read and validated.
+	key, now := s.cfg.FileRoot+"\x00"+msg.UniqueID, time.Now()
+	cached, hit := avatarChunkEntry{}, false
+	if msg.Chunked && msg.Offset > 0 {
+		cached, hit = avatarChunks.get(key, now)
 	}
-	if err != nil {
-		return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "no avatar for this user")
+	raw, contentType := cached.raw, cached.contentType
+	if !hit {
+		var image assetImage
+		var err error
+		raw, image, err = s.assets().readAvatar(msg.UniqueID)
+		// The storage layer reports ErrNotExist when no usable upload exists.
+		// Preserve other storage errors.
+		if errors.Is(err, fs.ErrNotExist) {
+			raw, err = defaultavatars.Get(msg.UniqueID)
+			image.contentType = "image/webp"
+		}
+		if err != nil {
+			return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "no avatar for this user")
+		}
+		contentType = image.contentType
+		if msg.Chunked && len(raw) > netproto.AssetChunkSize {
+			avatarChunks.put(key, avatarChunkEntry{raw: raw, contentType: contentType, at: now})
+		}
 	}
 	data, chunk, ok := assetReply(raw, msg.AssetChunkRequest)
 	if !ok {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "avatar offset out of range")
 	}
 	return s.writeMessage(client, netproto.MsgAvatarData, netproto.AvatarData{
-		UniqueID: msg.UniqueID, DataBase64: data, ContentType: image.contentType, AssetChunk: chunk,
+		UniqueID: msg.UniqueID, DataBase64: data, ContentType: contentType, AssetChunk: chunk,
 	})
 }
 

@@ -747,6 +747,7 @@ func (s *TCPServer) Start(ctx context.Context) error {
 		s.logger.Info("QUIC control listener started", zap.String("addr", quicLn.socket.LocalAddr().String()))
 		go quicLn.accept(ctx)
 	}
+	go s.pruneAvatarsDaily(ctx)
 
 	// Close the listener when the context is cancelled so Accept unblocks.
 	go func() {

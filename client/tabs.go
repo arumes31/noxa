@@ -18,7 +18,6 @@ import (
 	"unicode/utf8"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
-
 )
 
 // ConnectTabResult identifies the tab created or recovered by a connection.
