@@ -86,7 +86,7 @@ func decodeAvatarImage(encoded string) ([]byte, string, error) {
 	return raw, f.extension, nil
 }
 func validateImageForDirectory(raw []byte, extension, dir string) error {
-	if dir != "avatars" {
+	if dir != "avatars" && dir != avatarPreviousDir {
 		return validateAssetImage(raw, extension)
 	}
 	f, err := inspectAvatarImage(raw)

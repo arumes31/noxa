@@ -78,7 +78,7 @@ func TestRoleBindingsRejectTabSwitchBeforeFrontendReset(t *testing.T) {
 			request: netproto.ChannelIconGet{ChannelID: 3}, response: netproto.ChannelIconData{},
 			call: func(a *App, tabID string) (any, error) { return a.ChannelIconGetForTab(tabID, 3) }},
 		{name: "ServerIconGet", send: netproto.MsgServerIconGet, reply: netproto.MsgServerIconData,
-			request: netproto.ServerIconGet{}, response: netproto.ServerIconData{DataBase64: "aWNvbg=="},
+			request: netproto.ServerIconGet{AssetChunkRequest: netproto.AssetChunkRequest{Chunked: true}}, response: netproto.ServerIconData{DataBase64: "aWNvbg=="},
 			call: func(a *App, tabID string) (any, error) { return a.ServerIconGetForTab(tabID) }},
 		{name: "ServerBannerGet", send: netproto.MsgServerBannerGet, reply: netproto.MsgServerBannerDat,
 			request: netproto.ServerBannerGet{}, response: netproto.ServerBannerData{DataBase64: "YmFubmVy"},

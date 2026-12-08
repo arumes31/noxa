@@ -994,19 +994,6 @@ func (a *App) GetAvatarForTab(tabID, uniqueID string) (netproto.AvatarData, erro
 	return cm.getAvatar(uniqueID)
 }
 
-func (cm *connManager) getAvatar(uniqueID string) (netproto.AvatarData, error) {
-	f, err := cm.request(netproto.MsgAvatarGet, netproto.MsgAvatarData,
-		netproto.AvatarGet{UniqueID: uniqueID}, 5*time.Second)
-	if err != nil {
-		return netproto.AvatarData{}, err
-	}
-	var data netproto.AvatarData
-	if err := decodeJSON(f, &data); err != nil {
-		return netproto.AvatarData{}, err
-	}
-	return data, nil
-}
-
 // GetClientInfo fetches the connection info of an online client (TS3-style
 // Client Info dialog).
 func (a *App) GetClientInfo(clientID string) (netproto.ClientInfoResponse, error) {

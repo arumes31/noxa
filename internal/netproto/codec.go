@@ -1084,13 +1084,36 @@ type ServerIconSet struct {
 }
 
 // ServerIconGet fetches the server icon.
-type ServerIconGet struct{}
+type ServerIconGet struct {
+	AssetChunkRequest
+}
 
 // ServerIconData carries the server icon (empty = none set).
 type ServerIconData struct {
 	DataBase64  string `json:"data_base64,omitempty"`
 	ContentType string `json:"content_type,omitempty"`
+	AssetChunk
 }
+
+// AssetChunkRequest asks for one piece of a large asset reply, so a slow link
+// never has to carry a whole image within one write window. Servers without
+// chunk support ignore it and send the whole asset.
+type AssetChunkRequest struct {
+	Chunked bool `json:"chunked,omitempty"`
+	Offset  int  `json:"offset,omitempty"`
+}
+
+// AssetChunk describes the piece in a chunked reply: DataBase64 holds the raw
+// bytes [Offset, Offset+len) of an asset of Total bytes whose SHA-256 is
+// SHA256 (hex). Total 0 means the reply carries the whole asset.
+type AssetChunk struct {
+	Offset int    `json:"offset,omitempty"`
+	Total  int    `json:"total,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// AssetChunkSize bounds one chunked reply's raw bytes.
+const AssetChunkSize = 16 * 1024
 
 // SetStatus sets the caller's presence (307-309): Status is "online",
 // "away", or "busy"; Message is a free-form status line ("" clears).
@@ -1184,11 +1207,16 @@ type PreKeyBundle struct {
 type AvatarSet struct {
 	AckRequested bool   `json:"ack_requested,omitempty"`
 	DataBase64   string `json:"data_base64"`
+	// SHA256 (hex) with no data selects an avatar the server still keeps for
+	// this user (the current or the previous one), so a reconnect need not
+	// upload it again. An unknown hash fails with not found.
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 // AvatarGet requests another user's avatar.
 type AvatarGet struct {
 	UniqueID string `json:"unique_id"`
+	AssetChunkRequest
 }
 
 // AvatarData is the server's reply to AvatarGet.
@@ -1196,6 +1224,7 @@ type AvatarData struct {
 	UniqueID    string `json:"unique_id"`
 	DataBase64  string `json:"data_base64"`
 	ContentType string `json:"content_type"`
+	AssetChunk
 }
 
 // ChannelIconSet uploads a channel icon (same validation as avatars).
