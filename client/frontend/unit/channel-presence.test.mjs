@@ -228,3 +228,24 @@ test('a flapping member is announced as unstable once, then as stable again', as
     s.activeTabID = 'server-b';
     assert.deepEqual(settledFlaps(s, t0 * 3), [], 'another tab drops the state silently');
 });
+
+test('unstable state ignores replayed history, follows the own channel and waits for every device', async () => {
+    const { presenceCue, settledFlaps, STABLE_AFTER_MS } = await import('../src/channel-presence.js');
+    const desk = { client_id: 'c1', unique_id: 'u', nickname: 'X', channel_id: 7 };
+    const phone = { client_id: 'c2', unique_id: 'u', nickname: 'X', channel_id: 7 };
+    const lost = { kind: 'leave', message: 'runtime.connectionLostUser', speechEvent: 'user_connection_lost', client: desk };
+    const replay = state([desk], { replayingTabID: 'server-a' });
+    presenceCue(replay, lost, 1); presenceCue(replay, lost, 2);
+    assert.equal(replay.presenceFlaps, undefined, 'replayed drops leave no flap state');
+
+    const s = state([phone, { ...desk, reconnecting: true }]);
+    presenceCue(s, lost, 1000);
+    assert.equal(presenceCue(s, lost, 2000).message, 'runtime.unstableUser');
+    assert.deepEqual(settledFlaps(s, 2000 + STABLE_AFTER_MS), [], 'the desktop is still dropped although the phone is fine');
+    s.clients[2] = desk;
+    assert.equal(settledFlaps(s, 2000 + STABLE_AFTER_MS)[0].client.client_id, 'c1', 'the device that dropped is announced');
+
+    presenceCue(s, lost, 10000); presenceCue(s, lost, 11000);
+    s.myChannelID = 8;
+    assert.deepEqual(settledFlaps(s, 11000 + STABLE_AFTER_MS), [], 'after moving to another channel the old flap ends silently');
+});

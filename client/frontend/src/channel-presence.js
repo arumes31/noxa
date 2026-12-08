@@ -149,6 +149,8 @@ const flapScope = state => JSON.stringify([state.activeTabID, state.serverGenera
  */
 export function presenceCue(state, change, now = Date.now()) {
     if (presenceCueSuppressed(state, change, now)) return null;
+    // Replayed tab history is not news: it must not count as recent drops.
+    if (state.replayingTabID) return change;
     const uid = change.client?.unique_id;
     const lost = change.speechEvent === 'user_connection_lost', back = change.speechEvent === 'user_reconnected';
     // Any other departure (a leave, a move out) is announced now, so a later
@@ -159,13 +161,14 @@ export function presenceCue(state, change, now = Date.now()) {
     let flap = flaps.get(uid);
     if (flap && flap.scope !== scope) { flaps.delete(uid); flap = undefined; }
     if (back) return flap?.unstable ? null : change;
-    const clientID = change.client.client_id;
+    const clientID = change.client.client_id, channelID = Number(state.myChannelID) || 0;
+    if (flap && flap.channelID !== channelID) { flaps.delete(uid); flap = undefined; }
     if (flap?.unstable) { Object.assign(flap, { lostAt: now, nickname, clientID }); return null; }
     if (flap && now - flap.lostAt < UNSTABLE_REPEAT_MS) {
         Object.assign(flap, { unstable: true, lostAt: now, nickname, clientID });
         return { ...change, message: 'runtime.unstableUser' };
     }
-    flaps.set(uid, { scope, lostAt: now, unstable: false, nickname, clientID });
+    flaps.set(uid, { scope, channelID, lostAt: now, unstable: false, nickname, clientID });
     return change;
 }
 
@@ -178,11 +181,14 @@ export function presenceCue(state, change, now = Date.now()) {
 export function settledFlaps(state, now = Date.now()) {
     const cues = [], scope = flapScope(state);
     for (const [uid, flap] of state.presenceFlaps || []) {
-        if (flap.scope !== scope) { state.presenceFlaps.delete(uid); continue; }
+        // Announcements belong to the channel the drops happened in.
+        if (flap.scope !== scope || flap.channelID !== (Number(state.myChannelID) || 0)) { state.presenceFlaps.delete(uid); continue; }
         if (now - flap.lostAt < (flap.unstable ? STABLE_AFTER_MS : UNSTABLE_REPEAT_MS)) continue;
-        const client = state.clients.find(c => c.unique_id === uid && c.client_id !== state.myClientID);
-        // Still dropped and in its kept place: wait for the return or the expiry.
-        if (flap.unstable && client?.reconnecting) continue;
+        const devices = state.clients.filter(c => c.unique_id === uid && c.client_id !== state.myClientID);
+        // Any device still dropped and in its kept place: wait for its return or expiry.
+        if (flap.unstable && devices.some(c => c.reconnecting)) continue;
+        const client = devices.find(c => c.client_id === flap.clientID)
+            || devices.find(c => Number(c.channel_id) === Number(state.myChannelID)) || devices[0];
         state.presenceFlaps.delete(uid);
         if (!flap.unstable || !state.myChannelID) continue;
         if (client && Number(client.channel_id) === Number(state.myChannelID)) {
