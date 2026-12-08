@@ -133,3 +133,71 @@ export function presenceCueSuppressed(state, change, now = Date.now()) {
     if (change.kind === 'join' && uid && now < (state.presenceKnownUntil || 0) && state.presenceBeforeDrop?.delete(uid)) return true;
     return now < (state.presenceQuietUntil || 0);
 }
+
+// A member whose connection drops again within this time is unstable: it is
+// announced once, and its further drops and returns stay quiet.
+export const UNSTABLE_REPEAT_MS = 120000;
+// An unstable member counts as stable again after this long without a drop.
+export const STABLE_AFTER_MS = 60000;
+
+const flapScope = state => JSON.stringify([state.activeTabID, state.serverGeneration]);
+
+/**
+ * The cue to play for a presence change after the reconnect and flap checks,
+ * or null to stay silent. A repeated drop becomes one "unstable connection"
+ * announcement; drops and returns while unstable are quiet.
+ */
+export function presenceCue(state, change, now = Date.now()) {
+    if (presenceCueSuppressed(state, change, now)) return null;
+    // Replayed tab history is not news: it must not count as recent drops.
+    if (state.replayingTabID) return change;
+    const uid = change.client?.unique_id;
+    const lost = change.speechEvent === 'user_connection_lost', back = change.speechEvent === 'user_reconnected';
+    // Any other departure (a leave, a move out) is announced now, so a later
+    // stable or left announcement for this member would be stale.
+    if (uid && change.kind === 'leave' && !lost && !change.quiet) state.presenceFlaps?.delete(uid);
+    if (!uid || (!lost && !back)) return change;
+    const flaps = (state.presenceFlaps ||= new Map()), scope = flapScope(state), nickname = change.client.nickname;
+    let flap = flaps.get(uid);
+    if (flap && flap.scope !== scope) { flaps.delete(uid); flap = undefined; }
+    if (back) return flap?.unstable ? null : change;
+    const clientID = change.client.client_id, channelID = Number(state.myChannelID) || 0;
+    if (flap && flap.channelID !== channelID) { flaps.delete(uid); flap = undefined; }
+    if (flap?.unstable) { Object.assign(flap, { lostAt: now, nickname, clientID }); return null; }
+    if (flap && now - flap.lostAt < UNSTABLE_REPEAT_MS) {
+        Object.assign(flap, { unstable: true, lostAt: now, nickname, clientID });
+        return { ...change, message: 'runtime.unstableUser' };
+    }
+    flaps.set(uid, { scope, channelID, lostAt: now, unstable: false, nickname, clientID });
+    return change;
+}
+
+/**
+ * Ends unstable states that have been quiet long enough: a member back in the
+ * own channel is announced as stable; one the server reports gone, with the
+ * server's departure reason. Absence alone proves nothing: a filtered roster
+ * also omits a member who moved somewhere this client cannot see.
+ */
+export function settledFlaps(state, now = Date.now()) {
+    const cues = [], scope = flapScope(state);
+    for (const [uid, flap] of state.presenceFlaps || []) {
+        // Announcements belong to the channel the drops happened in.
+        if (flap.scope !== scope || flap.channelID !== (Number(state.myChannelID) || 0)) { state.presenceFlaps.delete(uid); continue; }
+        if (now - flap.lostAt < (flap.unstable ? STABLE_AFTER_MS : UNSTABLE_REPEAT_MS)) continue;
+        const devices = state.clients.filter(c => c.unique_id === uid && c.client_id !== state.myClientID);
+        // Any device still dropped and in its kept place: wait for its return or expiry.
+        if (flap.unstable && devices.some(c => c.reconnecting)) continue;
+        const client = devices.find(c => c.client_id === flap.clientID)
+            || devices.find(c => Number(c.channel_id) === Number(state.myChannelID)) || devices[0];
+        state.presenceFlaps.delete(uid);
+        if (!flap.unstable || !state.myChannelID) continue;
+        if (client && Number(client.channel_id) === Number(state.myChannelID)) {
+            cues.push({ client, kind: 'join', message: 'runtime.stableUser', soundEvent: 'user_join', speechEvent: 'user_reconnected' });
+        } else if (!client) {
+            const reason = state.presenceDepartures?.[flap.clientID];
+            const cue = reason && departureCue(reason);
+            if (cue && !cue.quiet) cues.push({ client: { client_id: flap.clientID, unique_id: uid, nickname: flap.nickname }, ...cue });
+        }
+    }
+    return cues;
+}
