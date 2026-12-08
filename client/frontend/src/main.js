@@ -30,7 +30,7 @@ import { createVoiceTransportRecovery } from './voice-transport-recovery.js';
 import { createHardwareRecoveryScheduler, createVideoReceiverRecovery } from './video-hardware-recovery.js';
 import { createVideoSenderRecovery } from './video-sender-hardware-recovery.js';
 import { createChannelTree } from './channel-tree.js';
-import { arrivalCue, captureChannelPresence, channelPresenceChanges, departureCue, keptPlaceMoveIn, keptPlaceReturn, notePresenceDrop, presenceCueSuppressed } from './channel-presence.js';
+import { arrivalCue, captureChannelPresence, channelPresenceChanges, departureCue, keptPlaceMoveIn, keptPlaceReturn, notePresenceDrop, presenceCue, settledFlaps } from './channel-presence.js';
 import './update-announcement.js';
 // noxa client frontend — voice ops console (vanilla JS).
 // Wails bridge: window.go.main.App.<Method>(...) calls the Go backend;
@@ -736,6 +736,14 @@ window.runtime.EventsOn("tab_replay_done", (tabID) => {
     }
 });
 
+function announcePresence(change) {
+    window.__noxaNotify?.notify("join_leave", t(change.message, { name: change.client.nickname || t("runtime.someone") }),
+        { channelID: state.myChannelID, className: "joins", kind: "info", soundEvent: change.soundEvent, speechEvent: change.speechEvent, speechKey: presenceSpeechKey(change.client, state.myChannelID), speaker: change.client, noSound: !!change.quiet });
+}
+
+// An unstable member is announced again once its connection has held.
+setInterval(() => { for (const change of settledFlaps(state)) announcePresence(change); }, 5000);
+
 window.runtime.EventsOn("snapshot", (json) => {
     const snap = parseRuntimeObject(json);
     if (!snap) return;
@@ -770,9 +778,8 @@ window.runtime.EventsOn("snapshot", (json) => {
     // live state (also updated by legacy events), never replayed tab history.
     if (snapshotPresenceScope === previousPresence.scope) {
         for (const change of channelPresenceChanges(previousPresence, nextPresence)) {
-            if (presenceCueSuppressed(state, change)) continue;
-            window.__noxaNotify?.notify("join_leave", t(change.message, { name: change.client.nickname || t("runtime.someone") }),
-                { channelID: state.myChannelID, className: "joins", kind: "info", soundEvent: change.soundEvent, speechEvent: change.speechEvent, speechKey: presenceSpeechKey(change.client, state.myChannelID), speaker: change.client, noSound: !!change.quiet });
+            const shown = presenceCue(state, change);
+            if (shown) announcePresence(shown);
         }
     }
     snapshotPresenceScope = nextPresence.scope;
@@ -820,11 +827,12 @@ window.runtime.EventsOn("event", (json) => {
                 const cue = arrivalCue(!!d.reconnected);
                 chatUI.sysJoinLeave(d.nickname || d.unique_id || "someone", d.reconnected ? "reconnected" : "joined"); // (130/131)
                 const joined = state.clients.find(client => client.client_id === d.client_id);
-                if (joinedChannel === state.myChannelID && state.myChannelID !== 0 && !presenceCueSuppressed(state, { ...cue, client: joined })) {
+                const shown = joinedChannel === state.myChannelID && state.myChannelID !== 0 ? presenceCue(state, { ...cue, client: joined }) : null;
+                if (shown) {
                     // (385) joins in my channel dispatch through the matrix.
-                    window.__noxaNotify?.notify("join_leave", t(cue.message, { name: d.nickname || t("runtime.someone") }),
+                    window.__noxaNotify?.notify("join_leave", t(shown.message, { name: d.nickname || t("runtime.someone") }),
                         { channelID: state.myChannelID, className: "joins", kind: "info",
-                            soundEvent: cue.soundEvent, speechEvent: d.reconnected ? cue.speechEvent : undefined,
+                            soundEvent: shown.soundEvent, speechEvent: d.reconnected ? shown.speechEvent : undefined,
                             speechKey: presenceSpeechKey(joined, joinedChannel), speaker: joined, noSound: actionSoundsSuppressed() });
                 }
             }
@@ -850,12 +858,13 @@ window.runtime.EventsOn("event", (json) => {
                 // it without bound; views that still show this user (DMs)
                 // fetch it again on demand.
                 if (was.unique_id && !state.clients.some((c) => c.unique_id === was.unique_id)) state.avatars.delete(was.unique_id);
-                if (cue && was.client_id !== state.myClientID && was.channel_id === state.myChannelID && state.myChannelID !== 0
-                    && !presenceCueSuppressed(state, { ...cue, client: was })) {
-                    window.__noxaNotify?.notify("join_leave", t(cue.message, { name: was.nickname || t("runtime.someone") }),
-                        { channelID: state.myChannelID, className: "joins", kind: "info", soundEvent: cue.soundEvent,
-                            speechEvent: cue.speechEvent,
-                            speechKey: presenceSpeechKey(was, was.channel_id), speaker: was, noSound: actionSoundsSuppressed() || !!cue.quiet });
+                const shown = cue && was.client_id !== state.myClientID && was.channel_id === state.myChannelID && state.myChannelID !== 0
+                    ? presenceCue(state, { ...cue, client: was }) : null;
+                if (shown) {
+                    window.__noxaNotify?.notify("join_leave", t(shown.message, { name: was.nickname || t("runtime.someone") }),
+                        { channelID: state.myChannelID, className: "joins", kind: "info", soundEvent: shown.soundEvent,
+                            speechEvent: shown.speechEvent,
+                            speechKey: presenceSpeechKey(was, was.channel_id), speaker: was, noSound: actionSoundsSuppressed() || !!shown.quiet });
                 }
             }
             videoTrackRemoved(d.client_id);

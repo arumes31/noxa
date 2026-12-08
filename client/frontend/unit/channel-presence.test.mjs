@@ -190,3 +190,33 @@ test('a kept-place return plays no join or move-in cue; a real leave still annou
     assert.deepEqual(changes(state([ghost]), state([member('peer')], { presenceDepartures: { ghost: 'replaced' }, presenceReturned: new Set(['peer']) })), []);
     assert.deepEqual(changes(state([member('peer')]), state([], { presenceDepartures: { peer: 'left' } })).map(change => change.soundEvent), ['user_leave']);
 });
+
+test('a flapping member is announced as unstable once, then as stable again', async () => {
+    const { presenceCue, settledFlaps, UNSTABLE_REPEAT_MS, STABLE_AFTER_MS } = await import('../src/channel-presence.js');
+    const daniel = { client_id: 'c1', unique_id: 'd-uid', nickname: 'Daniel', channel_id: 7 };
+    const s = state([daniel]);
+    const lost = { kind: 'leave', message: 'runtime.connectionLostUser', speechEvent: 'user_connection_lost', client: daniel };
+    const back = { kind: 'join', message: 'runtime.reconnectedUser', speechEvent: 'user_reconnected', client: daniel };
+    const msg = (cue) => cue?.message ?? null;
+    assert.equal(msg(presenceCue(s, lost, 1000)), 'runtime.connectionLostUser', 'a first drop announces as before');
+    assert.equal(msg(presenceCue(s, back, 2000)), 'runtime.reconnectedUser', 'and so does its return');
+    assert.equal(msg(presenceCue(s, lost, 20000)), 'runtime.unstableUser', 'a repeat drop announces the unstable connection');
+    assert.equal(presenceCue(s, back, 21000), null, 'returns while unstable are quiet');
+    assert.equal(presenceCue(s, lost, 40000), null, 'and so are further drops');
+    assert.equal(msg(presenceCue(s, { kind: 'join', message: 'runtime.joined', speechEvent: 'user_join', client: { unique_id: 'x' } }, 40001)), 'runtime.joined', 'other cues pass');
+    assert.deepEqual(settledFlaps(s, 40000 + STABLE_AFTER_MS - 1), [], 'not stable yet');
+    s.clients[1] = { ...daniel, reconnecting: true };
+    assert.deepEqual(settledFlaps(s, 40000 + STABLE_AFTER_MS), [], 'still dropped: wait');
+    s.clients[1] = daniel;
+    assert.deepEqual(settledFlaps(s, 40000 + STABLE_AFTER_MS).map(c => [c.message, c.speechEvent]), [['runtime.stableUser', 'user_reconnected']]);
+    assert.deepEqual(settledFlaps(s, 50000 + STABLE_AFTER_MS), [], 'announced once');
+    const t0 = 200000;
+    assert.equal(msg(presenceCue(s, lost, t0)), 'runtime.connectionLostUser', 'a later single drop announces normally');
+    assert.equal(msg(presenceCue(s, lost, t0 + UNSTABLE_REPEAT_MS)), 'runtime.connectionLostUser', 'drops further apart are not unstable');
+    presenceCue(s, lost, t0 + UNSTABLE_REPEAT_MS + 1);
+    s.clients.splice(1, 1);
+    assert.deepEqual(settledFlaps(s, t0 + UNSTABLE_REPEAT_MS + 1 + STABLE_AFTER_MS).map(c => [c.message, c.client.nickname]), [['runtime.leftServer', 'Daniel']], 'gone while unstable: left the server');
+    presenceCue(s, lost, t0 * 2); presenceCue(s, lost, t0 * 2 + 1);
+    s.activeTabID = 'server-b';
+    assert.deepEqual(settledFlaps(s, t0 * 3), [], 'another tab drops the state silently');
+});

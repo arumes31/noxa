@@ -133,3 +133,57 @@ export function presenceCueSuppressed(state, change, now = Date.now()) {
     if (change.kind === 'join' && uid && now < (state.presenceKnownUntil || 0) && state.presenceBeforeDrop?.delete(uid)) return true;
     return now < (state.presenceQuietUntil || 0);
 }
+
+// A member whose connection drops again within this time is unstable: it is
+// announced once, and its further drops and returns stay quiet.
+export const UNSTABLE_REPEAT_MS = 120000;
+// An unstable member counts as stable again after this long without a drop.
+export const STABLE_AFTER_MS = 60000;
+
+const flapScope = state => JSON.stringify([state.activeTabID, state.serverGeneration]);
+
+/**
+ * The cue to play for a presence change after the reconnect and flap checks,
+ * or null to stay silent. A repeated drop becomes one "unstable connection"
+ * announcement; drops and returns while unstable are quiet.
+ */
+export function presenceCue(state, change, now = Date.now()) {
+    if (presenceCueSuppressed(state, change, now)) return null;
+    const uid = change.client?.unique_id;
+    const lost = change.speechEvent === 'user_connection_lost', back = change.speechEvent === 'user_reconnected';
+    if (!uid || (!lost && !back)) return change;
+    const flaps = (state.presenceFlaps ||= new Map()), scope = flapScope(state), nickname = change.client.nickname;
+    let flap = flaps.get(uid);
+    if (flap && flap.scope !== scope) { flaps.delete(uid); flap = undefined; }
+    if (back) return flap?.unstable ? null : change;
+    if (flap?.unstable) { Object.assign(flap, { lostAt: now, nickname }); return null; }
+    if (flap && now - flap.lostAt < UNSTABLE_REPEAT_MS) {
+        Object.assign(flap, { unstable: true, lostAt: now, nickname });
+        return { ...change, message: 'runtime.unstableUser' };
+    }
+    flaps.set(uid, { scope, lostAt: now, unstable: false, nickname });
+    return change;
+}
+
+/**
+ * Ends unstable states that have been quiet long enough: a member back in the
+ * own channel is announced as stable, one that is gone as having left.
+ */
+export function settledFlaps(state, now = Date.now()) {
+    const cues = [], scope = flapScope(state);
+    for (const [uid, flap] of state.presenceFlaps || []) {
+        if (flap.scope !== scope) { state.presenceFlaps.delete(uid); continue; }
+        if (now - flap.lostAt < (flap.unstable ? STABLE_AFTER_MS : UNSTABLE_REPEAT_MS)) continue;
+        const client = state.clients.find(c => c.unique_id === uid && c.client_id !== state.myClientID);
+        // Still dropped and in its kept place: wait for the return or the expiry.
+        if (flap.unstable && client?.reconnecting) continue;
+        state.presenceFlaps.delete(uid);
+        if (!flap.unstable || !state.myChannelID) continue;
+        if (client && Number(client.channel_id) === Number(state.myChannelID)) {
+            cues.push({ client, kind: 'join', message: 'runtime.stableUser', soundEvent: 'user_join', speechEvent: 'user_reconnected' });
+        } else if (!client) {
+            cues.push({ client: { unique_id: uid, nickname: flap.nickname }, ...departureCue('disconnected') });
+        }
+    }
+    return cues;
+}
