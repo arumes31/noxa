@@ -2,11 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"log"
 	"slices"
 
 	"noxa/internal/broadcast"
-	"noxa/internal/netproto"
 )
 
 // ReconnectTab recovers an unexpectedly disconnected tab in place. Its address,
@@ -103,9 +101,7 @@ func (a *App) ReconnectTab(tabID, password, serverPassword string) ConnectTabRes
 	// Reapply only this connection's avatar. A background recovery must never
 	// replace the selected server's hotkey profile or selected local identity.
 	if b := a.lookupBookmark(bookmark, info.Addr, info.Nickname); b != nil && b.AvatarOverrideB64 != "" {
-		if err := cm.write(netproto.MsgAvatarSet, netproto.AvatarSet{DataBase64: b.AvatarOverrideB64}); err != nil {
-			log.Printf("avatar override upload failed: %v", err)
-		}
+		go cm.applyAvatarOverride(b.AvatarOverrideB64)
 	}
 	a.activationPublishMu.Lock()
 	defer a.activationPublishMu.Unlock()

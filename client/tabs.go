@@ -13,14 +13,11 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
-
-	"noxa/internal/netproto"
 )
 
 // ConnectTabResult identifies the tab created or recovered by a connection.
@@ -715,9 +712,7 @@ func (a *App) onTabConnected(cm *connManager, bookmark, addr, nickname, displayN
 	b := a.lookupBookmark(bookmark, addr, nickname)
 	// (335) per-server avatar override: upload after connect.
 	if b != nil && b.AvatarOverrideB64 != "" {
-		if err := cm.write(netproto.MsgAvatarSet, netproto.AvatarSet{DataBase64: b.AvatarOverrideB64}); err != nil {
-			log.Printf("avatar override upload failed: %v", err)
-		}
+		go cm.applyAvatarOverride(b.AvatarOverrideB64)
 	}
 }
 

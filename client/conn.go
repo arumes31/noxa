@@ -285,6 +285,8 @@ const (
 	defaultHeartbeatInterval = 15 * time.Second
 	defaultReadTimeout       = 45 * time.Second
 	defaultWriteTimeout      = 10 * time.Second
+	// minUploadBytesPerSecond extends a frame's write deadline by its size.
+	minUploadBytesPerSecond = 4096
 	// fastReadTimeout replaces the read timeout on a fast-heartbeat connection,
 	// whose server answers a ping every 1.5 s. It stays above the server's own
 	// 5 s window and tolerates a slow server handler delaying the pong.
@@ -1166,6 +1168,8 @@ func (m *connManager) writeConn(conn net.Conn, mt netproto.MessageType, msg any)
 		return err
 	}
 	if timeout > 0 {
+		// A large frame (an avatar upload) may cross a slow uplink at a few KiB/s.
+		timeout += time.Duration(len(f.Payload)) * time.Second / minUploadBytesPerSecond
 		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 	}
 	err = netproto.WriteFrame(conn, f)

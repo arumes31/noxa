@@ -68,15 +68,29 @@ func (s *TCPServer) setAvatar(ctx context.Context, client *Client, msg netproto.
 	if client.userID() == 0 {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "guests cannot upload avatars")
 	}
-	raw, ext, err := decodeAvatarImage(msg.DataBase64)
-	if err != nil {
+	var raw []byte
+	var ext string
+	var err error
+	if msg.DataBase64 == "" && msg.SHA256 != "" {
+		// A reconnect re-selects an avatar the server keeps instead of uploading it.
+		raw, ext, err = s.assets().cachedAvatar(client.UniqueID, msg.SHA256)
+		if errors.Is(err, fs.ErrNotExist) {
+			return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "avatar not cached")
+		}
+		if err != nil {
+			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "reading avatar failed")
+		}
+	} else if raw, ext, err = decodeAvatarImage(msg.DataBase64); err != nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, err.Error())
 	}
-	if _, err := s.assets().writeAvatar(client.UniqueID, ext, raw); err != nil {
+	changed, err := s.assets().storeAvatar(client.UniqueID, ext, raw)
+	if err != nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "storing avatar failed")
 	}
-
-	s.broadcastEvent(eventAvatarChanged, userEvent{ClientID: client.ID, UniqueID: client.UniqueID})
+	// An unchanged avatar would only make every member download it again.
+	if changed {
+		s.broadcastEvent(eventAvatarChanged, userEvent{ClientID: client.ID, UniqueID: client.UniqueID})
+	}
 	return s.acknowledgeAsset(client, msg.AckRequested, netproto.MsgAvatarSet, "", "")
 }
 
@@ -90,21 +104,39 @@ func (s *TCPServer) handleAvatarGet(ctx context.Context, client *Client, f *netp
 }
 
 func (s *TCPServer) readAvatar(ctx context.Context, client *Client, msg netproto.AvatarGet) error {
-	raw, image, err := s.assets().readAvatar(msg.UniqueID)
-	// The storage layer reports ErrNotExist when no usable upload exists.
-	// Preserve other storage errors; visibility was checked by roleAvatarGet.
-	if errors.Is(err, fs.ErrNotExist) {
-		raw, err = defaultavatars.Get(msg.UniqueID)
-		image.contentType = "image/webp"
+	// Visibility was checked by roleAvatarGet for this piece too; later pieces
+	// of a chunked download reuse the copy its first piece read and validated.
+	key, now := s.cfg.FileRoot+"\x00"+msg.UniqueID, time.Now()
+	cached, hit := avatarChunkEntry{}, false
+	if msg.Chunked && msg.Offset > 0 {
+		cached, hit = avatarChunks.get(key, now)
 	}
-	if err == nil {
-		return s.writeMessage(client, netproto.MsgAvatarData, netproto.AvatarData{
-			UniqueID:    msg.UniqueID,
-			DataBase64:  base64.StdEncoding.EncodeToString(raw),
-			ContentType: image.contentType,
-		})
+	raw, contentType := cached.raw, cached.contentType
+	if !hit {
+		var image assetImage
+		var err error
+		raw, image, err = s.assets().readAvatar(msg.UniqueID)
+		// The storage layer reports ErrNotExist when no usable upload exists.
+		// Preserve other storage errors.
+		if errors.Is(err, fs.ErrNotExist) {
+			raw, err = defaultavatars.Get(msg.UniqueID)
+			image.contentType = "image/webp"
+		}
+		if err != nil {
+			return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "no avatar for this user")
+		}
+		contentType = image.contentType
+		if msg.Chunked && len(raw) > netproto.AssetChunkSize {
+			avatarChunks.put(key, avatarChunkEntry{raw: raw, contentType: contentType, at: now})
+		}
 	}
-	return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "no avatar for this user")
+	data, chunk, ok := assetReply(raw, msg.AssetChunkRequest)
+	if !ok {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "avatar offset out of range")
+	}
+	return s.writeMessage(client, netproto.MsgAvatarData, netproto.AvatarData{
+		UniqueID: msg.UniqueID, DataBase64: data, ContentType: contentType, AssetChunk: chunk,
+	})
 }
 
 // handleChannelIconSet authorizes the target channel before storing its icon.
@@ -286,16 +318,20 @@ func (s *TCPServer) handleServerIconSet(ctx context.Context, client *Client, f *
 
 // handleServerIconGet returns the server icon (empty payload when unset).
 func (s *TCPServer) handleServerIconGet(ctx context.Context, client *Client, f *netproto.Frame) error {
-	if err := netproto.Decode(f, &netproto.ServerIconGet{}); err != nil {
+	var msg netproto.ServerIconGet
+	if err := netproto.Decode(f, &msg); err != nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "malformed server_icon_get: "+err.Error())
 	}
 	raw, image, err := s.assets().readImage("", "server_icon")
 	if err != nil {
 		return s.writeMessage(client, netproto.MsgServerIconData, netproto.ServerIconData{})
 	}
+	data, chunk, ok := assetReply(raw, msg.AssetChunkRequest)
+	if !ok {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "server icon offset out of range")
+	}
 	return s.writeMessage(client, netproto.MsgServerIconData, netproto.ServerIconData{
-		DataBase64:  base64.StdEncoding.EncodeToString(raw),
-		ContentType: image.contentType,
+		DataBase64: data, ContentType: image.contentType, AssetChunk: chunk,
 	})
 }
 

@@ -223,19 +223,6 @@ func (a *App) ServerIconGetForTab(tabID string) (netproto.ServerIconData, error)
 	return cm.serverIconGet()
 }
 
-func (cm *connManager) serverIconGet() (netproto.ServerIconData, error) {
-	f, err := cm.request(netproto.MsgServerIconGet, netproto.MsgServerIconData,
-		netproto.ServerIconGet{}, 5*time.Second)
-	if err != nil {
-		return netproto.ServerIconData{}, err
-	}
-	var data netproto.ServerIconData
-	if err := decodeJSON(f, &data); err != nil {
-		return netproto.ServerIconData{}, err
-	}
-	return data, nil
-}
-
 // ServerBannerSet uploads the server banner (admin only, 270).
 func (a *App) ServerBannerSet(dataBase64 string) string {
 	cm, err := a.requireCM()
