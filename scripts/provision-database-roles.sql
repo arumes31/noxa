@@ -48,6 +48,13 @@ ALTER DEFAULT PRIVILEGES FOR ROLE :"owner_role" IN SCHEMA public
  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO noxa_runtime;
 ALTER DEFAULT PRIVILEGES FOR ROLE :"owner_role" IN SCHEMA public
  GRANT USAGE, SELECT ON SEQUENCES TO noxa_runtime;
+-- Audit events are append-only for the serving role: retention goes through
+-- noxa_prune_audit_log (migration 074), and new partitions copy this ACL.
+SELECT format('REVOKE UPDATE, DELETE, TRUNCATE ON %s FROM noxa_runtime', c.oid::regclass)
+ FROM pg_catalog.pg_class c
+ WHERE c.oid = 'public.audit_log'::regclass
+    OR c.oid IN (SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = 'public.audit_log'::regclass) \gexec
+GRANT EXECUTE ON FUNCTION public.noxa_prune_audit_log(timestamptz, integer) TO noxa_runtime;
 ALTER DEFAULT PRIVILEGES FOR ROLE :"owner_role" IN SCHEMA public
  GRANT SELECT ON TABLES TO noxa_backup;
 ALTER DEFAULT PRIVILEGES FOR ROLE :"owner_role" IN SCHEMA public

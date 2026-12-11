@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -23,6 +24,7 @@ import (
 const (
 	// readyTimeout bounds how long /readyz waits for the readiness probe.
 	readyTimeout = 3 * time.Second
+	readyCacheTTL = time.Second
 	readTimeout  = 5 * time.Second
 	writeTimeout = 10 * time.Second
 	idleTimeout  = 60 * time.Second
@@ -71,6 +73,7 @@ func New(addr string, logger *zap.Logger, ready func(ctx context.Context) error)
 		logger = zap.NewNop()
 	}
 	s := &Server{logger: logger}
+	ready = sharedReady(ready)
 
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", getOnly(http.HandlerFunc(s.handleHealthz)))
@@ -171,6 +174,32 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request, ready func
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))
+}
+
+// sharedReady serializes readiness probes and reuses a result for one second,
+// so a flood of /readyz requests costs at most one database check per second
+// while an outage still shows within any normal monitoring interval.
+func sharedReady(ready func(context.Context) error) func(context.Context) error {
+	if ready == nil {
+		return nil
+	}
+	var (
+		mu      sync.Mutex
+		checked time.Time
+		last    error
+	)
+	return func(ctx context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if !checked.IsZero() && time.Since(checked) < readyCacheTTL {
+			return last
+		}
+		err := ready(ctx)
+		if ctx.Err() == nil { // a caller that gave up must not decide for others
+			checked, last = time.Now(), err
+		}
+		return err
+	}
 }
 
 func operationalHeaders(next http.Handler) http.Handler {
