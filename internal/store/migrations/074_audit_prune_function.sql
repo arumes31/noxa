@@ -14,7 +14,7 @@ DECLARE
 BEGIN
     DELETE FROM public.audit_log WHERE (id, created_at) IN (
         SELECT id, created_at FROM public.audit_log
-        WHERE created_at < LEAST(cutoff, pg_catalog.now() - interval '180 days')
+        WHERE created_at < LEAST(cutoff, pg_catalog.now() - interval '4320 hours')
         ORDER BY created_at, id LIMIT LEAST(GREATEST(batch, 0), 5000)
         FOR UPDATE SKIP LOCKED);
     GET DIAGNOSTICS removed = ROW_COUNT;

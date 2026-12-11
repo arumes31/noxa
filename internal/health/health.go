@@ -184,22 +184,42 @@ func sharedReady(ready func(context.Context) error) func(context.Context) error 
 		return nil
 	}
 	var (
-		mu      sync.Mutex
-		checked time.Time
-		last    error
+		mu       sync.Mutex
+		checked  time.Time
+		last     error
+		inFlight chan struct{}
 	)
-	return func(ctx context.Context) error {
+	var shared func(context.Context) error
+	shared = func(ctx context.Context) error {
 		mu.Lock()
-		defer mu.Unlock()
 		if !checked.IsZero() && time.Since(checked) < readyCacheTTL {
-			return last
+			err := last
+			mu.Unlock()
+			return err
 		}
+		if done := inFlight; done != nil {
+			mu.Unlock()
+			select { // waiters leave at their own deadline
+			case <-done:
+				return shared(ctx)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		inFlight = done
+		mu.Unlock()
 		err := ready(ctx)
+		mu.Lock()
 		if ctx.Err() == nil { // a caller that gave up must not decide for others
 			checked, last = time.Now(), err
 		}
+		inFlight = nil
+		close(done)
+		mu.Unlock()
 		return err
 	}
+	return shared
 }
 
 func operationalHeaders(next http.Handler) http.Handler {

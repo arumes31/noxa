@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -429,4 +430,20 @@ func TestRequireSecureCredentialsExposesForwardedClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReadyzWaiterLeavesAtDeadline verifies a request waiting on a stalled
+// probe returns when its own context ends.
+func TestReadyzWaiterLeavesAtDeadline(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{})
+	ready := sharedReady(func(context.Context) error { close(started); <-release; return nil })
+	go func() { _ = ready(context.Background()) }()
+	<-started
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := ready(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter err = %v, want deadline exceeded", err)
+	}
+	close(release)
 }
