@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -88,6 +89,7 @@ func TestReadyz(t *testing.T) {
 	// Probe fails -> 503, which tells orchestrators the dependency is
 	// temporarily unavailable rather than reporting an application bug.
 	probeErr = errors.New("database unreachable")
+	handler = New("127.0.0.1:0", nil, func(context.Context) error { return probeErr }).Handler()
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
 	if rec.Code != http.StatusServiceUnavailable {
@@ -95,6 +97,23 @@ func TestReadyz(t *testing.T) {
 	}
 	if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
 		t.Fatalf("/readyz (unhealthy) Content-Type = %q", got)
+	}
+}
+
+// TestReadyzSharesResult verifies a burst of /readyz requests runs the probe
+// once per cache period.
+func TestReadyzSharesResult(t *testing.T) {
+	calls := 0
+	handler := New("127.0.0.1:0", nil, func(context.Context) error { calls++; return nil }).Handler()
+	for range 50 {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/readyz status = %d, want 200", rec.Code)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("probe ran %d times, want 1", calls)
 	}
 }
 
@@ -411,4 +430,20 @@ func TestRequireSecureCredentialsExposesForwardedClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReadyzWaiterLeavesAtDeadline verifies a request waiting on a stalled
+// probe returns when its own context ends.
+func TestReadyzWaiterLeavesAtDeadline(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{})
+	ready := sharedReady(func(context.Context) error { close(started); <-release; return nil })
+	go func() { _ = ready(context.Background()) }()
+	<-started
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := ready(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter err = %v, want deadline exceeded", err)
+	}
+	close(release)
 }

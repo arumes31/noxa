@@ -196,7 +196,7 @@ The server runs bounded housekeeping at startup and every five minutes:
 
 - Delivered offline DMs: 30 days after delivery. Undelivered messages are retained. A message waiting for an offline recipient counts as delivered once the recipient's client acknowledges it; without an acknowledgement it is sent once more at the recipient's next sign-in (clients drop the duplicate) and counts as delivered then.
 - Server recordings: 30 days after the recording ends. Active recordings and processes still cleaning up are retained. Recognizable abandoned recording sets use their last manifest write time. Corrupt manifests and unrelated files are preserved for operator inspection.
-- Audit events: 180 days, including daily aggregates. Daily aggregates retain the cutoff calendar day in UTC.
+- Audit events: 180 days, including daily aggregates. Daily aggregates retain the cutoff calendar day in UTC. The serving role cannot update or delete audit events: expiry runs through the owner-rights function `noxa_prune_audit_log` (migration 074), which never removes an event younger than 180 days.
 - Spoken name clips: 30 days after their last use (a fetch, or a session connecting or renaming with that name).
 
 Each pass removes at most 500 rows per database table and 128 recording files, and scans at most 128 recording directory entries. Existing backlogs therefore expire gradually. Housekeeping uses indexed queries, skips locked rows, has a bounded execution context, and runs independently of chat and audio requests. Shutdown cancels and joins the worker before closing storage. These limits apply to the live database and recording directory; independently retained backups are not rewritten.
@@ -211,7 +211,15 @@ The serving role cannot create tables, so `/out/migrate` maintains the partition
 
 Migrations `070_olm_session_initial_delivery.sql` and `071_olm_session_target.sql` add two indexes to `olm_sessions` (built `CONCURRENTLY`, so the table stays writable), used by every delivered DM copy's acknowledgement and by admission. **Upgrading to this release needs the offline `/out/migrate` run**, as for 068.
 
+### Readiness probe
+
+Readiness (`/readyz`) shares one probe result per second across callers, so a
+burst of requests costs at most one database check per second. Route `/readyz`
+and the other monitoring paths only to monitoring clients; the same listener also
+serves download links and integration routes, which must stay reachable.
+
 ### Runtime database privilege separation
+
 
 Production (`dev_mode=false`) checks the complete migration ledger and its
 checksums before opening listeners. It never applies migrations at startup and
@@ -272,6 +280,14 @@ new encrypted archives. Existing plaintext backups require a separate verified
 conversion; uploaded objects and unrelated host backups are not rewritten by
 this script. Uploaded files and recordings need the separate full data-volume
 backup as well.
+
+The script expires local archives only. Remote copies are never deleted by the
+backup job, so configure a lifecycle rule on the destination (for example an
+S3 expiration rule that also expires noncurrent versions) matching your
+retention. Every archive holds the database and both application keys, so an
+unexpired remote copy keeps erased data recoverable by anyone with the age
+identity: keep that identity offline, rotate the recipient if it may be exposed,
+and test a restore after changing either.
 
 Restore on a trusted machine using `age -d -i <private-identity> -o bundle.tar.gz
 <archive.tar.gz.age>`, extract into a private directory, and restore

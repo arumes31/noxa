@@ -122,3 +122,39 @@ func TestPushSubscriptionsFollowTheirDevice(t *testing.T) {
 	}
 	_ = first
 }
+
+func TestPushAuthSecretEncryptedAtRest(t *testing.T) {
+	s := pollTestStore(t)
+	ctx := t.Context()
+	principal := fmt.Sprintf("push-sealed-%d", time.Now().UnixNano())
+	device, err := s.AddDevice(ctx, newTestDevice(principal, 0), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := PushSubscription{DeviceID: device.DeviceID, Principal: principal, Endpoint: "https://push.example/" + principal, P256dh: []byte{4}, Auth: []byte("0123456789abcdef")}
+	if err := s.SavePushSubscription(ctx, legacy); err != nil { // no cipher: stored as before
+		t.Fatal(err)
+	}
+	cipher, err := NewPIICipher(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPIICipher(cipher)
+	t.Cleanup(func() { s.SetPIICipher(nil) })
+	if got, err := s.PushSubscriptionForDevice(ctx, principal, device.DeviceID); err != nil || string(got.Auth) != "0123456789abcdef" {
+		t.Fatalf("legacy row = %q, %v", got.Auth, err)
+	}
+	if err := s.SavePushSubscription(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	var raw []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT auth_secret FROM push_subscriptions WHERE device_id=$1`, device.DeviceID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) == pushAuthLen || slices.Equal(raw, legacy.Auth) {
+		t.Fatalf("auth secret stored in the clear: %x", raw)
+	}
+	if got, err := s.PushSubscriptionForDevice(ctx, principal, device.DeviceID); err != nil || string(got.Auth) != "0123456789abcdef" {
+		t.Fatalf("sealed row = %q, %v", got.Auth, err)
+	}
+}

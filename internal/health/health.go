@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -22,11 +23,12 @@ import (
 
 const (
 	// readyTimeout bounds how long /readyz waits for the readiness probe.
-	readyTimeout = 3 * time.Second
-	readTimeout  = 5 * time.Second
-	writeTimeout = 10 * time.Second
-	idleTimeout  = 60 * time.Second
-	maxHeaders   = 1 << 20
+	readyTimeout  = 3 * time.Second
+	readyCacheTTL = time.Second
+	readTimeout   = 5 * time.Second
+	writeTimeout  = 10 * time.Second
+	idleTimeout   = 60 * time.Second
+	maxHeaders    = 1 << 20
 )
 
 // Server exposes /healthz and /readyz over HTTP.
@@ -71,6 +73,7 @@ func New(addr string, logger *zap.Logger, ready func(ctx context.Context) error)
 		logger = zap.NewNop()
 	}
 	s := &Server{logger: logger}
+	ready = sharedReady(ready)
 
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", getOnly(http.HandlerFunc(s.handleHealthz)))
@@ -171,6 +174,54 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request, ready func
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))
+}
+
+// sharedReady serializes readiness probes and reuses a result for one second,
+// so a flood of /readyz requests costs at most one database check per second
+// while an outage still shows within any normal monitoring interval.
+func sharedReady(ready func(context.Context) error) func(context.Context) error {
+	if ready == nil {
+		return nil
+	}
+	var (
+		mu       sync.Mutex
+		checked  time.Time
+		last     error
+		inFlight chan struct{}
+	)
+	var shared func(context.Context) error
+	shared = func(ctx context.Context) error {
+		mu.Lock()
+		if !checked.IsZero() && time.Since(checked) < readyCacheTTL {
+			err := last
+			mu.Unlock()
+			return err
+		}
+		if done := inFlight; done != nil {
+			mu.Unlock()
+			select { // waiters leave at their own deadline
+			case <-done:
+				return shared(ctx)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		inFlight = done
+		mu.Unlock()
+		// The shared probe outlives a caller that disconnects, so repeated
+		// short requests cannot start more than one probe per period.
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readyTimeout)
+		err := ready(probeCtx)
+		cancel()
+		mu.Lock()
+		checked, last = time.Now(), err
+		inFlight = nil
+		close(done)
+		mu.Unlock()
+		return err
+	}
+	return shared
 }
 
 func operationalHeaders(next http.Handler) http.Handler {
