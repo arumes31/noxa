@@ -23,12 +23,12 @@ import (
 
 const (
 	// readyTimeout bounds how long /readyz waits for the readiness probe.
-	readyTimeout = 3 * time.Second
+	readyTimeout  = 3 * time.Second
 	readyCacheTTL = time.Second
-	readTimeout  = 5 * time.Second
-	writeTimeout = 10 * time.Second
-	idleTimeout  = 60 * time.Second
-	maxHeaders   = 1 << 20
+	readTimeout   = 5 * time.Second
+	writeTimeout  = 10 * time.Second
+	idleTimeout   = 60 * time.Second
+	maxHeaders    = 1 << 20
 )
 
 // Server exposes /healthz and /readyz over HTTP.
