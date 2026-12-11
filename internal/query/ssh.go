@@ -106,7 +106,17 @@ func (s *SSHServer) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("query ssh listen on %s: %w", s.Addr, err)
 	}
+	// Close may run concurrently (or first); it reads listener under mu.
+	s.mu.Lock()
+	select {
+	case <-s.stopCh:
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	default:
+	}
 	s.listener = ln
+	s.mu.Unlock()
 	s.logger.Info("ServerQuery SSH listener started",
 		zap.String("addr", s.Addr),
 		zap.String("host_key_fingerprint", ssh.FingerprintSHA256(signer.PublicKey())))
@@ -204,11 +214,11 @@ func (s *SSHServer) track(conn net.Conn, add bool) {
 func (s *SSHServer) Close() error {
 	var err error
 	s.stopOnce.Do(func() {
+		s.mu.Lock()
 		close(s.stopCh)
 		if s.listener != nil {
 			err = s.listener.Close()
 		}
-		s.mu.Lock()
 		for conn := range s.conns {
 			_ = conn.Close()
 		}
