@@ -209,11 +209,13 @@ func sharedReady(ready func(context.Context) error) func(context.Context) error 
 		done := make(chan struct{})
 		inFlight = done
 		mu.Unlock()
-		err := ready(ctx)
+		// The shared probe outlives a caller that disconnects, so repeated
+		// short requests cannot start more than one probe per period.
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readyTimeout)
+		err := ready(probeCtx)
+		cancel()
 		mu.Lock()
-		if ctx.Err() == nil { // a caller that gave up must not decide for others
-			checked, last = time.Now(), err
-		}
+		checked, last = time.Now(), err
 		inFlight = nil
 		close(done)
 		mu.Unlock()

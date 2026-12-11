@@ -214,8 +214,9 @@ Migrations `070_olm_session_initial_delivery.sql` and `071_olm_session_target.sq
 ### Readiness probe
 
 Readiness (`/readyz`) shares one probe result per second across callers, so a
-burst of requests costs at most one database check per second. Keep the health
-listener reachable only by monitoring clients.
+burst of requests costs at most one database check per second. Route `/readyz`
+and the other monitoring paths only to monitoring clients; the same listener also
+serves download links and integration routes, which must stay reachable.
 
 ### Runtime database privilege separation
 
