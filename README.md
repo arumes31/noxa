@@ -2,19 +2,21 @@
 
 <img src="assets/readme/hero.svg" width="100%" alt="noXa: self-hosted voice, video, screen sharing and chat on a server you run yourself. Go server, Windows desktop client, installable web app, PostgreSQL." />
 
-[![CI](https://github.com/arumes31/noxa/actions/workflows/ci.yml/badge.svg)](https://github.com/arumes31/noxa/actions/workflows/ci.yml)
-[![Security Analysis](https://github.com/arumes31/noxa/actions/workflows/security.yml/badge.svg)](https://github.com/arumes31/noxa/actions/workflows/security.yml)
-[![Go Version](https://img.shields.io/github/go-mod/go-version/arumes31/noxa)](https://go.dev/)
-[![Container Image](https://img.shields.io/badge/container-ghcr.io-blue?logo=docker)](https://github.com/arumes31/noxa/pkgs/container/noxa)
-[![License](https://img.shields.io/github/license/arumes31/noxa)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/arumes31/noxa?style=flat-square&labelColor=black&logo=github)](https://github.com/arumes31/noxa/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/arumes31/noxa/ci.yml?branch=main&style=flat-square&labelColor=black&logo=githubactions&label=CI)](https://github.com/arumes31/noxa/actions/workflows/ci.yml)
+[![Security](https://img.shields.io/github/actions/workflow/status/arumes31/noxa/security.yml?branch=main&style=flat-square&labelColor=black&logo=githubactions&label=security)](https://github.com/arumes31/noxa/actions/workflows/security.yml)
+[![GHCR](https://img.shields.io/badge/ghcr.io-arumes31%2Fnoxa-2496ED?style=flat-square&labelColor=black&logo=docker)](https://github.com/arumes31/noxa/pkgs/container/noxa)
+[![Go](https://img.shields.io/github/go-mod/go-version/arumes31/noxa?style=flat-square&labelColor=black&logo=go)](https://go.dev/)
+[![License](https://img.shields.io/github/license/arumes31/noxa?style=flat-square&labelColor=black)](LICENSE)
 
 [Try it](#try-it) • [What you can do](#what-you-can-do) • [What is encrypted](#what-is-encrypted) • [Set up a server](#set-up-a-server) • [Use the client](#use-the-client) • [Documentation](#documentation)
 
 ---
 
-<img width="1280" height="800" alt="Current noXa desktop client in OLED Midnight with fictional demo conversations" src="website/public/assets/screenshots/app-chat.png" />
+<img src="assets/readme/demo.gif" width="100%" alt="noXa demo: the client updates itself, connects to a server, joins a voice channel where several people talk, chats in the channel, sends an end-to-end encrypted direct message and accepts a private call." />
 
-*Actual client UI with fictional demo data; [capture details](website/README.md#product-screenshot-provenance).*
+*The real client UI with fictional demo data: self-update, connect, voice channel, channel chat, private message, private call.
+Regenerate with `node website/scripts/record-demo.mjs`.*
 
 </div>
 
@@ -50,6 +52,8 @@ determine the available voice, camera and notification tools.
 
 <details>
 <summary>More current interface screenshots</summary>
+
+![Desktop client chat in OLED Midnight with fictional demo conversations](website/public/assets/screenshots/app-chat.png)
 
 ![Role management with fictional demo roles](website/public/assets/screenshots/app-roles.png)
 
