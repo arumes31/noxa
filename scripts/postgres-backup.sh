@@ -76,8 +76,11 @@ run_child age -R "$recipient_file" -o "$cipher_tmp" "$work/bundle.tar.gz"
 [ -s "$cipher_tmp" ] || { echo 'postgres-backup: encryption produced no output' >&2; exit 1; }
 mv "$cipher_tmp" "$target"
 cleanup
-find "$backup_dir" -type f -name "${archive_prefix}-*.tar.gz.age" -mtime "+$retention_days" -delete
 if [ -n "${BACKUP_REMOTE:-}" ]; then
- run_child rclone copyto "$target" "${BACKUP_REMOTE%/}/$(basename "$target")"
+ # Copy every local archive the remote lacks, so an upload that failed in an
+ # earlier run is retried. A failure exits here, before retention can delete
+ # an archive that never reached the remote.
+ run_child rclone copy --include "/${archive_prefix}-*.tar.gz.age" "$backup_dir" "${BACKUP_REMOTE%/}"
 fi
+find "$backup_dir" -type f -name "${archive_prefix}-*.tar.gz.age" -mtime "+$retention_days" -delete
 trap - EXIT HUP INT TERM
