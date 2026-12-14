@@ -127,7 +127,9 @@ FROM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c03
 # wget:           used by the HEALTHCHECK below.
 # Require the patched OpenSSL libraries even when the pinned base contains older
 # packages. Keep upgrades scoped to these libraries and their package dependencies.
-RUN apk add --no-cache --upgrade ca-certificates tzdata wget ffmpeg \
+# The FFmpeg floor (security release 8.1.4) also keeps a cached layer from
+# shipping an older build.
+RUN apk add --no-cache --upgrade ca-certificates tzdata wget 'ffmpeg>=8.1.4-r0' \
     'libcrypto3>=3.5.8-r0' 'libssl3>=3.5.8-r0'
 
 # Create a non-root user/group with a fixed UID for predictable permissions.
