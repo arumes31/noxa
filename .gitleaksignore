@@ -52,3 +52,5 @@ e73af7b0af468464abe08bfec06b55b632d7a26d:client/frontend/tests/encryption-toolti
 2359f33892932bc1563a9275fb87e39d9357b1de:client/devices.go:generic-api-key:118
 # A made-up value the log test must never print, not a credential.
 f9d0a3538f2e500a39dacc5c97171c68c784aa77:client/media_e2ee_test.go:generic-api-key:150
+# Import name (ed25519FromPEM) before its inline allow was added, not a credential.
+5ac2a70d67d53f9b6d96be8a77dc452b6fe9fa7c:mobile/unit/dm-key-derived.test.mjs:generic-api-key:10
