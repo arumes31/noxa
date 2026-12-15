@@ -498,6 +498,18 @@ func (s *TCPServer) ackSpooled(ctx context.Context, client *Client, fromUniqueID
 	s.spoolAwaitMu.Unlock()
 }
 
+// forgetSpoolWaits drops the receipts a closed session still awaited; the rows
+// stay pending in the database and are replayed on the next login.
+func (s *TCPServer) forgetSpoolWaits(client *Client) {
+	s.spoolAwaitMu.Lock()
+	for id, w := range s.spoolAwait {
+		if w.client == client {
+			delete(s.spoolAwait, id)
+		}
+	}
+	s.spoolAwaitMu.Unlock()
+}
+
 // awaitSpoolReceipt reports whether the row now waits for this session's
 // delivery receipt, or is skipped because this session was already written
 // it. A row another session got without acknowledging is not awaited again.

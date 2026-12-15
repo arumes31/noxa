@@ -48,7 +48,8 @@ stop() {
  fi
  cleanup
  trap - EXIT HUP INT TERM
- exit 0
+ # An interrupted dump wrote no backup: never report success.
+ exit 143
 }
 trap cleanup EXIT
 trap stop HUP INT TERM
