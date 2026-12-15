@@ -142,13 +142,14 @@ try {
   await dm(2, true, 'Sure, call me');
   await pause(900);
 
-  // 6. Private call: incoming ring, accept, talking.
-  // The fixture has no media keys: a no-op call encryption session stands in.
+  // 6. Private call: incoming ring, accept, then Avery shares a screen.
+  // The fixture has no media keys: a no-op call encryption session stands in,
+  // and Avery is a real in-page WebRTC peer on loopback (no TURN needed).
   await page.evaluate(async () => {
     window.__demoCallState = 'ringing';
     const { useCallMediaFactory } = await import('/src/private-calls.js');
     useCallMediaFactory(() => ({ active: true, setRoster() {}, async start() {}, stop() {}, receive: () => ({ ok: true }),
-      peerConfig: config => config, protectPeer: pc => pc, syncPeer() {}, endpointID: () => '' }));
+      peerConfig: () => ({}), protectPeer: pc => pc, bindPeer: async () => {}, releasePeer() {}, syncPeer() {}, endpointID: () => '' }));
   });
   await emit('private_call', { id: 'demo-call' });
   await page.locator('.private-call-panel').waitFor();
@@ -161,11 +162,16 @@ try {
   await pause(600);
   await glide('button:has-text("Confirm")', true);
   await confirm.click();
-  for (const on of [true, false, true, false]) {
-    await emit('speaking_changed', { client_id: 'avery', channel_id: 0, speaking: on });
-    await pause(700);
-  }
-  await pause(800);
+  // Avery left the lounge to take the call.
+  await page.evaluate(() => { window.__noxa.state.clients.find(c => c.client_id === 'avery').channel_id = 0; window.__noxa.renderTree(); });
+  await page.evaluate(startAvery);
+  await page.locator('.call-media-tile[data-source="screen"] video').waitFor({ timeout: 20000 });
+  await page.waitForFunction(() => document.querySelector('.call-connection-status')?.dataset.phase === 'media', null, { timeout: 20000 });
+  await pause(2500);
+  await glide('.private-call-controls button:has-text("Start camera")');
+  await page.locator('.private-call-controls button:has-text("Start camera")').click();
+  await page.locator('.call-media-tile[data-local="true"][data-source="camera"]').waitFor({ timeout: 15000 });
+  await pause(3500);
 
   if (!await page.evaluate(() => window.__noxaPrivateCalls.active())) throw new Error('demo call did not connect');
   await context.close();
@@ -180,6 +186,36 @@ try {
   await browser?.close();
   await server.close();
   await rm(videoDir, { recursive: true, force: true });
+}
+
+// Avery's side of the call: voice, a shared "screen" and the call-media state.
+async function startAvery() {
+  const { CALL_E2EE_MARKER } = await import('/src/call-media-e2ee.js');
+  const pc = window.__averyPC = new RTCPeerConnection();
+  const audio = new AudioContext(), tone = audio.createOscillator(), level = audio.createGain(), out = audio.createMediaStreamDestination();
+  tone.frequency.value = 180; level.gain.value = 0; tone.connect(level).connect(out); tone.start();
+  setInterval(() => { level.gain.value = level.gain.value ? 0 : 0.25; }, 900); // talk, pause, talk
+  const canvas = Object.assign(document.createElement('canvas'), { width: 960, height: 540 }), g = canvas.getContext('2d');
+  const draw = () => {
+    const t = performance.now() / 1000;
+    g.fillStyle = '#10202a'; g.fillRect(0, 0, 960, 540);
+    g.fillStyle = '#2dd4bf'; g.font = 'bold 54px sans-serif'; g.fillText('Stream setup test', 60, 110);
+    g.fillStyle = '#cbd5e1'; g.font = '30px sans-serif';
+    ['Scene: Game night', 'Bitrate: 6 Mbit/s', 'Encoder: hardware'].forEach((line, i) => g.fillText(line, 60, 200 + i * 52));
+    g.fillStyle = '#f59e0b'; g.beginPath(); g.arc(700 + Math.sin(t * 2) * 140, 360, 50, 0, 7); g.fill();
+    requestAnimationFrame(draw);
+  };
+  draw();
+  pc.addTrack(out.stream.getAudioTracks()[0], out.stream);
+  pc.addTransceiver('video', { direction: 'sendrecv' });
+  pc.addTransceiver(canvas.captureStream(15).getVideoTracks()[0], { direction: 'sendrecv' });
+  pc.addTransceiver('audio', { direction: 'sendrecv' });
+  const channel = pc.createDataChannel('call-media');
+  channel.onopen = () => channel.send(JSON.stringify({ camera: false, screen: true, e2ee: CALL_E2EE_MARKER }));
+  await pc.setLocalDescription();
+  if (pc.iceGatheringState !== 'complete') await new Promise(done => pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && done()));
+  const signal = { call_id: 'demo-call', from: 'fictional-avery', kind: 'offer', sdp: pc.localDescription.sdp };
+  for (const callback of window.__captureEvents.event || []) callback(JSON.stringify({ type: 'private_call_signal', data: signal }));
 }
 
 // Runs in the page before the app: fictional native API plus a visible cursor.
@@ -237,12 +273,23 @@ function fixture() {
         if (args[1]?.action === 'accept') window.__demoCallState = 'accepted';
         return { call: call() };
       }
+      // Call signaling between Rowan and the in-page Avery peer.
+      if (method === 'OpenPrivateCallDescriptionForTab') return { type: args[1].kind, sdp: args[1].sdp };
+      if (method === 'SendPrivateCallDescriptionForTab') {
+        const [, , , kind, payload] = args, pc = window.__averyPC;
+        if (kind === 'answer') await pc.setRemoteDescription({ type: 'answer', sdp: payload });
+        if (kind === 'candidates') for (const candidate of JSON.parse(payload)) await pc.addIceCandidate(candidate);
+        return '';
+      }
       if (method === 'ConversationForTab') return { conversations: [], messages: [] };
       if (method === 'GetAvatarForTab' || method === 'IdentityInfo') return {};
       return '';
     };
   } }) } };
   addEventListener('DOMContentLoaded', () => {
+    // Channel voice is not negotiated in the demo: hide the per-member media
+    // spinners that would otherwise show everyone as still connecting.
+    document.head.append(Object.assign(document.createElement('style'), { textContent: '.member-media-indicator{display:none!important}' }));
     const cursor = document.createElement('div');
     cursor.style.cssText = 'position:fixed;left:0;top:0;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;'
       + 'background:rgba(255,255,255,.85);box-shadow:0 0 0 2px rgba(0,0,0,.45);pointer-events:none;z-index:2147483647;transition:transform .15s';
