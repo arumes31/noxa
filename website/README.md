@@ -199,10 +199,12 @@ Update those values and browser tests together if the public domain changes.
 `assets/readme/demo.gif` is a recording of the actual frontend with the same
 kind of fictional, local-only native API fixtures: a self-update, connecting
 to `community.example`, joining a voice channel with several speakers, channel
-chat, an encrypted direct message and an accepted private call. The call uses
-a stand-in encryption session and a loopback TURN entry; no media is
-negotiated. Regenerate it from the repository root (Docker is used for
-ffmpeg):
+chat, watching a member's channel screen stream, an encrypted direct message
+and an accepted private call. The channel stream catalogue is mocked; the call
+connects to a real in-page WebRTC peer that shares a screen while the caller
+turns on the camera. Shared screens play a clip of Big Buck Bunny
+((c) Blender Foundation, CC BY 3.0), downloaded once to `~/.cache/noxa-demo`.
+Regenerate it from the repository root (Docker is used for ffmpeg):
 
 ```sh
 node website/scripts/record-demo.mjs

@@ -13,9 +13,10 @@
 
 ---
 
-<img src="assets/readme/demo.gif" width="100%" alt="noXa demo: the client updates itself, connects to a server, joins a voice channel where several people talk, chats in the channel, sends an end-to-end encrypted direct message and accepts a private call." />
+<img src="assets/readme/demo.gif" width="100%" alt="noXa demo: the client updates itself, connects to a server, joins a voice channel where several people talk, chats in the channel, watches a channel screen stream, sends an end-to-end encrypted direct message and accepts a private call with a screen share and camera." />
 
-*The real client UI with fictional demo data: self-update, connect, voice channel, channel chat, private message, private call.
+*The real client UI with fictional demo data: self-update, connect, voice channel, channel chat, channel stream, private message, private call with screen share.
+Shared screens show [Big Buck Bunny](https://peach.blender.org/) (c) Blender Foundation, CC BY 3.0.
 Regenerate with `node website/scripts/record-demo.mjs`.*
 
 </div>
