@@ -17,6 +17,7 @@ let lastStatus = { state: "off" };
 // for it instead of failing on the first try.
 export function desktopMediaAdapter(tabID, { app = () => window.go?.main?.App, wait = SECURE_WAIT_MS } = {}) {
     return {
+        connection: tabID, // one tab is one server connection, kept across its reconnects
         async status() {
             const deadline = Date.now() + wait;
             for (;;) {
@@ -44,13 +45,28 @@ let factory = null;
 // objects without encoded transforms). Production never sets it.
 export function useChannelMediaFactory(fn) { factory = fn || null; }
 
+// Voice key state for the client log, written when it changes: the state,
+// counts and failure codes only (never keys, account or device IDs).
+let loggedStatus = "";
+function logStatus(tabID, status, ignored = {}) {
+    const failed = {};
+    for (const f of status.failed || []) failed[f.reason] = (failed[f.reason] || 0) + 1;
+    const diag = { state: String(status.state || ""), recipients: status.recipients | 0, delivered: status.delivered | 0, waiting: status.waiting | 0, publishers: status.publishers | 0, failed, ignored: { ...ignored } };
+    // Counts change with every rekey: only a new state or failure code is news.
+    const key = JSON.stringify([diag.state, Object.keys(failed).sort(), Object.keys(ignored).sort()]);
+    if (key === loggedStatus) return;
+    loggedStatus = key;
+    try { void window.go?.main?.App?.LogMediaKeyStatusForTab?.(tabID, diag)?.catch?.(() => {}); } catch { /* logging never breaks voice */ }
+}
+
 export async function startChannelMedia({ tabID, channelID, roster = [], adapter, hardwareVideoRequired = true, onError = () => {} }) {
     stopChannelMedia();
     const session = factory ? factory({ tabID, channelID }) : new MediaSession({
         adapter: adapter || desktopMediaAdapter(tabID),
+        owner: tabID, // native capture mirrors this session's screen keys into this tab
         hardwareVideoRequired,
         onHardwareUnavailable: error => window.__noxa?.toast?.(t(error?.message === "hardware_unverified" ? "e2ee.reason.hardware_unverified" : "e2ee.reason.hardware_encoder"), "warn"),
-        onStatus: status => { if (current === session || status.state === "off") publish(status); },
+        onStatus: status => { if (current === session || status.state === "off") { publish(status); logStatus(tabID, status, session.engine?.counters?.ignored); } },
         onError: error => { if (current === session) onError(error); },
         // Encoded-streams receivers ask the SFU for a keyframe after their
         // first authenticated frame (best effort; the server checks the
@@ -109,27 +125,4 @@ export function channelMediaStatus() { return lastStatus; }
 export function mediaErrorText(error) {
     const reason = mediaErrorReason(error);
     return reason ? t(`e2ee.reason.${reason}`) : String(error?.message || error || "");
-}
-
-/** The voice panel's encryption status line ("" when voice is off). */
-export function mediaStatusText(status = lastStatus) {
-    switch (status?.state) {
-        case "keying": return t("e2ee.media.keying");
-        case "encrypted": return withWarning(status, !status.recipients ? t("e2ee.media.alone") : status.keyHolders?.length ? t("e2ee.media.encrypted", { count: status.keyHolders.length, names: holderNames(status) }) : t("e2ee.media.keying"));
-        case "partial": return withWarning(status, t("e2ee.media.partial", { failed: status.failed?.length || 0 }));
-        case "paused": return t("e2ee.media.paused");
-        default: return "";
-    }
-}
-
-// Who holds my current keys: every device, by nickname with the verified
-// account (never truncated: the list is the defence against hidden members).
-function holderNames(status) {
-    return (status.keyHolders || []).map(h => (h.nickname && h.nickname !== h.principal ? `${h.nickname} (${h.principal})` : h.principal)).join(", ");
-}
-
-function withWarning(status, text) {
-    if (status.waiting) text = `${text} · ${t("e2ee.media.waiting", { count: status.waiting })}`;
-    const mismatch = status.membershipMismatch || [];
-    return mismatch.length ? `${text} · ${t("e2ee.media.mismatch", { names: mismatch.map(m => m.principal).join(", ") })}` : text;
 }

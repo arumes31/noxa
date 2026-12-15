@@ -1,3 +1,6 @@
+import { nativeSenderRow } from "./native-share.js";
+import { vendorLabel } from "./encoder-vendor.js";
+import { softwareShareNotice } from "../../../shared/hardware-video.js";
 import { saveStreamDiagnostics } from "./stream-diagnostic-export.js";
 import { redactPairingSecrets } from "./secret-redaction.js";
 import { diagnosticSample, mountStreamDiagnosticRecording } from "./stream-diagnostic-recording.js";
@@ -7,7 +10,7 @@ import { mediaScopeIsCurrent } from "./media-controls.js";
 import { copyToClipboard } from "./clipboard.js";
 import { formatBitrate } from "./connection-stats.js";
 import { collectVideoSenders, videoSenderRecordingIdentity, primaryVideoSender, videoSenderEncodingSettings, videoSenderCaptureSettings } from "./video-sender-stats.js";
-import { sampleSenderStats } from "./peer-stats.js";
+import { sampleSenderStats } from "../../../shared/peer-stats.js";
 import { publicationUploadActive } from "./stream-publication.js";
 import { summarizeStreamHealth, renderStreamHealth } from "./stream-health.js";
 import "./share-status.css";
@@ -29,6 +32,8 @@ export function updateShareViewers(streams) {
     if (!s || !current(s)) return;
     const own = streams.find(stream => stream.publisher_id === s.scope.clientID && stream.slot === "screen" && stream.generation === s.generation);
     s.viewers = Number.isSafeInteger(own?.viewer_count) && own.viewer_count >= 0 ? own.viewer_count : null;
+    // Names of the viewers this client may see; the count can be higher (invisible members).
+    s.viewerNames = (own?.viewers || []).map(id => window.__noxa.state.clients?.find(c => c.client_id === id)?.nickname).filter(Boolean).join(", ");
     render(s);
 }
 
@@ -104,7 +109,7 @@ function render(s) {
     const dimensions = sample?.width > 0 && sample?.height > 0 ? `${sample.width} × ${sample.height}` : "—";
     const fps = Number.isFinite(sample?.sent_fps) ? `${Math.round(sample.sent_fps)} fps` : "— fps";
     const audio = s.stream.getAudioTracks().some(track => track.readyState === "live" && track.enabled);
-    const viewers = s.viewers === null ? t("share.viewersUnknown") : s.viewers === 0 ? t("share.noViewers") : t("share.viewers", { count: s.viewers });
+    const viewers = s.viewers === null ? t("share.viewersUnknown") : s.viewers === 0 ? t("share.noViewers") : t("share.viewers", { count: s.viewers }) + (s.viewerNames ? ` (${s.viewerNames})` : "");
     const audioText = t(!audio ? "share.audioOff" : s.audioMode === "application" ? "share.applicationOn" : "share.audioOn");
     s.root.querySelector(".sharing-meta").textContent = `${waiting ? t("share.waitingViewers") : t("share.sending", { dimensions, fps })} · ${audioText} · ${viewers}`;
     const reason = waiting ? "" : s.reduction();
@@ -147,7 +152,7 @@ function renderDetails(s) {
         ["share.keyframes", display(sample?.key_frames_delta)], ["share.frameBytes", display(sample?.frame_bytes, " B")],
         ["share.encodeTime", display(sample?.encode_ms, " ms")], ["share.sendDelay", display(sample?.send_delay_ms, " ms")],
         ["share.sampleWindow", display(sample?.sample_ms ? sample.sample_ms / 1000 : null, " s")],
-        ["share.encoder", sample ? `${sample.codec} · ${sample.encoder_implementation}` : "—"],
+        ["share.encoder", sample ? `${sample.codec} · ${sample.encoder_implementation}${vendorLabel(sample.encoder_vendor)}` : "—"],
         ["share.encoderReason", sample?.quality_reason || "—"],
         ["share.powerEfficient", t(sample?.power_efficient === true ? "streams.reportedYes" : sample?.power_efficient === false ? "streams.reportedNo" : "streams.notReported")]];
     const list = details.querySelector("dl");
@@ -172,8 +177,17 @@ async function poll(s) {
         const report = sender?.getStats ? await sampleSenderStats(sender, { fresh: !s.previous }) : null;
         if (!current(s)) return;
         s.layers = report ? collectVideoSenders(report, s.previous, [source], s.previousSource ? [s.previousSource] : []) : [];
+        if (window.__noxa.state.nativeShare) {
+            const row = await nativeSenderRow(window.__noxa.state.activeTabID);
+            if (!current(s)) return;
+            s.layers = row ? [row] : [];
+        }
         s.sample = primaryVideoSender(s.layers);
         s.previous = report; s.previousSource = source; s.sampledAt = Date.now(); s.measuredAt = performance.now(); s.statsFailed = false;
+        if (softwareShareNotice(s.softwareWarned, s.sample)) {
+            s.softwareWarned = true;
+            window.__noxa?.toast?.(t("share.softwareEncoder"), "warn");
+        }
         if (s.recording.status()?.state === "recording") s.recording.add(diagnosticSample("sent", s.layers.map(row => ({ ...row, implementation: row.encoder_implementation }))),
             videoSenderRecordingIdentity(s.layers));
         if (current(s)) render(s);

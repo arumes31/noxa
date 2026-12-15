@@ -18,6 +18,7 @@ export const MsgChatAccepted = Msg.ChatAccepted;
 export const MsgChannelJoined = Msg.ChannelJoined;
 
 const HISTORY_PAGE = 50;
+const MAX_MESSAGES = 5000;
 const MAX_STAGED_BYTES = 8 * 1024 * 1024;
 const stagingEncoder = new TextEncoder();
 /** Polls travel inside the sealed body with this prefix (internal/netproto/poll.go). */
@@ -87,6 +88,8 @@ export class ChatSession extends EventTarget {
     }
 
     #unsubscribe = [];
+    /** Scopes the user scrolled back in; never auto-trimmed again this session. */
+    #expanded = new Set();
     #pendingIncoming = null;
     #pendingIncomingBytes = 0;
     #stagingError = null;
@@ -102,13 +105,13 @@ export class ChatSession extends EventTarget {
         for (const deliver of pending) deliver();
     }
 
-    close() {
+    close({ goodbye = false } = {}) {
         this.#pendingIncoming = null;
         this.#pendingIncomingBytes = 0;
         clearTimeout(this.#relayTimer);
         this.#relayListeners.clear();
         this.#unsubscribe.forEach(stop => stop());
-        this.conn.close();
+        this.conn.close({ goodbye });
     }
 
     #emit(type, detail) {
@@ -201,11 +204,24 @@ export class ChatSession extends EventTarget {
     #store(scope, message) {
         const list = this.messages.get(scope) || [];
         // The server's echo of an own message can arrive before or after its
-        // acknowledgement; both carry the client message ID.
-        const existing = list.findIndex(m => (message.id && m.id === message.id) || (message.clientMsgID && m.clientMsgID === message.clientMsgID));
+        // acknowledgement; both carry the client message ID, which is unique
+        // per sender only. An update without a sender is of an own message.
+        const from = message.fromUniqueID ?? this.uniqueID;
+        const existing = list.findIndex(m => (message.id && m.id === message.id) || (message.clientMsgID && m.clientMsgID === message.clientMsgID && m.fromUniqueID === from));
         if (existing >= 0) list[existing] = { ...list[existing], ...message, pending: false };
         else list.push(message);
         list.sort((a, b) => (a.sentAt - b.sentAt) || ((a.id || Infinity) - (b.id || Infinity)));
+        // Cap a busy scope the user never scrolled back in, and never drop an
+        // unacked local send (no server id yet: pending/queued/failed-retryable)
+        // that would re-insert as a partial row on ack.
+        // shortcut: a scope the user scrolled further back in (loaded older than it already had) is not re-capped until session end — bounded extra memory for a browsed scope; lift if it matters.
+        if (existing < 0 && !this.#expanded.has(scope) && list.length > MAX_MESSAGES) {
+            let drop = list.length - MAX_MESSAGES;
+            if (drop > 0) {
+                const kept = list.filter(m => (drop > 0 && m.id) ? (drop--, false) : true); // drop oldest ACKED only; never an unacked local send
+                if (kept.length !== list.length) { list.length = 0; list.push(...kept); }
+            }
+        }
         this.messages.set(scope, list);
         this.#emit("messages", { scope });
     }
@@ -281,6 +297,11 @@ export class ChatSession extends EventTarget {
                 return;
             case "announcement": {
                 const text = data.enc ? this.decrypt(0, data.key_id, data.text) : data.text || "";
+                if (data.transient) {
+                    // A one-time broadcast leaves the stored announcement alone.
+                    if (text) this.#emit("broadcast", { text, at: Date.now() });
+                    return;
+                }
                 this.announcement = text ? { text, at: Date.now() } : null;
                 this.#emit("announcement", this.announcement);
                 return;
@@ -455,12 +476,15 @@ export class ChatSession extends EventTarget {
     }
 
     /** Loads one page of older history for a scope. Returns whether more may exist. */
-    async loadHistory(scope, { before } = {}) {
+    async loadHistory(scope, { before, older } = {}) {
         const list = this.messages.get(scope) || [];
         const beforeID = before ?? (list.find(m => m.id)?.id || 0);
         const page = await this.conn.request(Msg.ChatHistory, { channel_id: scope, before_id: beforeID, limit: HISTORY_PAGE },
             Msg.ChatHistoryResponse, { accept: r => r.channel_id === scope });
         for (const key of page.keys || []) this.#installKey(key, false);
+        // Only an explicit user scrollback / older-pagination load (older:true)
+        // exempts the scope from the cap; an initial or latest-page load never does.
+        if (older) this.#expanded.add(scope);
         for (const entry of page.messages || []) this.#store(scope, this.#entryToMessage(scope, entry));
         return (page.messages || []).length === HISTORY_PAGE;
     }
@@ -471,7 +495,7 @@ export class ChatSession extends EventTarget {
      */
     async loadUntil(scope, id, maxPages = 10) {
         for (let i = 0; i < maxPages && !this.messageByID(scope, id); i++) {
-            if (!await this.loadHistory(scope)) break;
+            if (!await this.loadHistory(scope, { older: true })) break;
         }
         return this.messageByID(scope, id);
     }
@@ -483,7 +507,7 @@ export class ChatSession extends EventTarget {
     async search(scope, query, { maxPages = 6, from = "" } = {}) {
         const needle = query.trim().toLowerCase();
         for (let i = 0; i < maxPages; i++) {
-            if (!await this.loadHistory(scope).catch(() => false)) break;
+            if (!await this.loadHistory(scope, { older: true }).catch(() => false)) break;
         }
         return (this.messages.get(scope) || [])
             .filter(m => !m.deleted && typeof m.text === "string" && (!needle || m.text.toLowerCase().includes(needle)) && (!from || m.fromUniqueID === from))

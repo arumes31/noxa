@@ -169,14 +169,16 @@ func (s *TCPServer) chatActionLimit(context.Context, *Client) int {
 // digest is retained: the heuristic compares bodies for exact equality, so a
 // hash is a drop-in that keeps no plaintext in server memory (91).
 type spamEntry struct {
-	sum [32]byte
-	at  time.Time
+	sum         [32]byte
+	at          time.Time
+	clientMsgID string
 }
 
 // spamTracker rejects the third identical message within 30 seconds (116).
 type spamTracker struct {
-	mu     sync.Mutex
-	recent map[string][]spamEntry
+	mu          sync.Mutex
+	recent      map[string][]spamEntry
+	lastCleanup time.Time
 }
 
 func newSpamTracker() *spamTracker {
@@ -185,10 +187,20 @@ func newSpamTracker() *spamTracker {
 
 // record notes a message digest and reports whether it trips the spam
 // heuristic.
-func (t *spamTracker) record(uid string, sum [32]byte, now time.Time) bool {
+// A retry of a message already counted (same non-empty client id) adds
+// nothing and is not reported, so an outbox retry cannot trip the heuristic.
+func (t *spamTracker) record(uid string, sum [32]byte, clientMsgID string, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	cutoff := now.Add(-30 * time.Second)
+	if len(t.recent) > trackerSoftLimit && now.Sub(t.lastCleanup) >= 10*time.Second {
+		for user, entries := range t.recent {
+			if len(entries) == 0 || entries[len(entries)-1].at.Before(cutoff) {
+				delete(t.recent, user)
+			}
+		}
+		t.lastCleanup = now
+	}
 	keep := t.recent[uid][:0]
 	same := 0
 	for _, e := range t.recent[uid] {
@@ -200,7 +212,13 @@ func (t *spamTracker) record(uid string, sum [32]byte, now time.Time) bool {
 			same++
 		}
 	}
-	t.recent[uid] = append(keep, spamEntry{sum: sum, at: now})
+	for _, e := range keep {
+		if clientMsgID != "" && e.clientMsgID == clientMsgID {
+			t.recent[uid] = keep
+			return false
+		}
+	}
+	t.recent[uid] = append(keep, spamEntry{sum: sum, at: now, clientMsgID: clientMsgID})
 	return same >= 2 // this is the 3rd identical message in 30s
 }
 
@@ -243,9 +261,23 @@ func stripAttachmentRefs(body string) string {
 
 // slowTracker records each user's last send time per channel (114).
 type slowTracker struct {
-	mu   sync.Mutex
-	last map[string]map[int64]time.Time
+	mu          sync.Mutex
+	last        map[string]map[int64]slowSend
+	lastCleanup time.Time
 }
+
+// slowSend is one recorded send: until is when its window ends, and
+// clientMsgID lets a retry of that same message through to the store's
+// idempotency check. pending marks a send between reserve and its outcome.
+type slowSend struct {
+	at, until   time.Time
+	clientMsgID string
+	pending     bool
+}
+
+// trackerSoftLimit starts a sweep of expired keys in the spam and slow-mode
+// trackers, so per-session guest IDs cannot grow them without bound.
+const trackerSoftLimit = 10_000
 
 type typingTracker struct {
 	mu          sync.Mutex
@@ -287,27 +319,78 @@ func (t *typingTracker) allow(key string, now time.Time) bool {
 }
 
 func newSlowTracker() *slowTracker {
-	return &slowTracker{last: map[string]map[int64]time.Time{}}
+	return &slowTracker{last: map[string]map[int64]slowSend{}}
 }
 
-// check returns the remaining wait when the user is inside the slow-mode
-// window, recording the send otherwise (0 = allowed).
-func (t *slowTracker) check(uid string, channelID int64, seconds int, now time.Time) time.Duration {
+// waitLocked returns the remaining slow-mode wait (0 = allowed). A send that
+// is still pending counts as a full window. A retry of the recorded message
+// (same non-empty client id) is allowed, so the store can acknowledge it.
+func (t *slowTracker) waitLocked(uid string, channelID int64, seconds int, clientMsgID string, now time.Time) time.Duration {
+	prev, ok := t.last[uid][channelID]
+	if !ok {
+		return 0
+	}
+	if prev.pending {
+		return time.Duration(seconds) * time.Second
+	}
+	if clientMsgID != "" && prev.clientMsgID == clientMsgID {
+		return 0
+	}
+	return max(0, time.Duration(seconds)*time.Second-now.Sub(prev.at))
+}
+
+// reserve claims the user's slow-mode slot in a channel while a send is
+// processed, so a second send of the same user cannot pass at the same time.
+// It returns the remaining wait (no reservation) or a finish func that must
+// be called on every exit: finish(true) starts the window, finish(false)
+// restores the previous state so a rejected send does not use the slot.
+func (t *slowTracker) reserve(uid string, channelID int64, seconds int, clientMsgID string, now time.Time) (time.Duration, func(stored bool)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	m, ok := t.last[uid]
-	if !ok {
-		m = map[int64]time.Time{}
-		t.last[uid] = m
+	if wait := t.waitLocked(uid, channelID, seconds, clientMsgID, now); wait > 0 {
+		return wait, nil
 	}
-	if prev, ok := m[channelID]; ok {
-		wait := time.Duration(seconds)*time.Second - now.Sub(prev)
-		if wait > 0 {
-			return wait
+	m := t.sendsLocked(uid, now)
+	prev, hadPrev := m[channelID]
+	m[channelID] = slowSend{at: now, until: now.Add(time.Duration(seconds) * time.Second), clientMsgID: clientMsgID, pending: true}
+	return 0, func(stored bool) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		m := t.sendsLocked(uid, time.Now())
+		switch {
+		case stored:
+			done := time.Now()
+			m[channelID] = slowSend{at: done, until: done.Add(time.Duration(seconds) * time.Second), clientMsgID: clientMsgID}
+		case hadPrev:
+			m[channelID] = prev
+		default:
+			delete(m, channelID)
 		}
 	}
-	m[channelID] = now
-	return 0
+}
+
+// sendsLocked returns the user's per-channel sends, sweeping expired entries
+// once the tracker passes its soft limit.
+func (t *slowTracker) sendsLocked(uid string, now time.Time) map[int64]slowSend {
+	if len(t.last) > trackerSoftLimit && now.Sub(t.lastCleanup) >= 10*time.Second {
+		for user, sends := range t.last {
+			for channel, send := range sends {
+				if !send.pending && !now.Before(send.until) {
+					delete(sends, channel)
+				}
+			}
+			if len(sends) == 0 {
+				delete(t.last, user)
+			}
+		}
+		t.lastCleanup = now
+	}
+	m, ok := t.last[uid]
+	if !ok {
+		m = map[int64]slowSend{}
+		t.last[uid] = m
+	}
+	return m
 }
 
 // ---------------------------------------------------------------------------
@@ -323,11 +406,18 @@ func (s *TCPServer) routeScopedChat(ctx context.Context, client *Client, msg net
 	}
 
 	// (114) slow mode (channel scope; b_chat_slowmode_bypass or admins skip).
+	// The window starts only once the message is stored, so a rejected send
+	// does not use up the slot.
+	stored := false
 	if channelID != 0 && s.cfg != nil {
 		if ch, ok := s.deps.State.GetChannel(channelID); ok && ch.SlowModeSeconds > 0 {
 			privileged := s.roleAllowed(ctx, client, channelID, authorization.BypassSlowmode)
 			if !privileged {
-				if wait := s.chatSlow.check(uid, channelID, ch.SlowModeSeconds, time.Now()); wait > 0 {
+				wait, finish := s.chatSlow.reserve(uid, channelID, ch.SlowModeSeconds, msg.ClientMsgID, time.Now())
+				if finish != nil {
+					defer func() { finish(stored) }()
+				}
+				if wait > 0 {
 					s.metricsSink().IncChatMessage("rejected")
 					return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed,
 						fmt.Sprintf("slow mode: wait %ds before your next message in this channel", int(wait.Seconds())+1))
@@ -380,7 +470,7 @@ func (s *TCPServer) routeScopedChat(ctx context.Context, client *Client, msg net
 	}
 
 	// (116) anti-spam: identical message x3 in 30s.
-	if s.chatSpam != nil && s.chatSpam.record(uid, bodyDigest(moderated), time.Now()) {
+	if s.chatSpam != nil && s.chatSpam.record(uid, bodyDigest(moderated), msg.ClientMsgID, time.Now()) {
 		s.metricsSink().IncChatMessage("rejected")
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "possible spam detected — please vary your messages")
 	}
@@ -443,6 +533,7 @@ func (s *TCPServer) routeScopedChat(ctx context.Context, client *Client, msg net
 			return s.acknowledgeChat(client, msg, netproto.ChatStored, messageID)
 		}
 	}
+	stored = true
 
 	// Relay the ciphertext (clients decrypt with the scope key). The relay is
 	// encrypted regardless of chat_allow_plaintext, so the wire format is
@@ -938,7 +1029,33 @@ func (s *TCPServer) chatHistoryAllowed(ctx context.Context, client *Client, msg 
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "publish an encryption key before reading history")
 	}
 
-	msgs, err := s.deps.Chat.ChatHistory(ctx, msg.ChannelID, msg.BeforeID, msg.Limit)
+	set := 0
+	for _, id := range []int64{msg.BeforeID, msg.AroundID, msg.AfterID} {
+		if id < 0 {
+			return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "malformed chat_history: negative message id")
+		}
+		if id > 0 {
+			set++
+		}
+	}
+	if set > 1 {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "malformed chat_history: before_id, around_id and after_id are exclusive")
+	}
+	var (
+		msgs []store.ChatMessage
+		err  error
+	)
+	windows, _ := s.deps.Chat.(chatHistoryWindows)
+	switch {
+	case msg.AroundID > 0 && windows != nil:
+		msgs, err = windows.ChatHistoryAround(ctx, msg.ChannelID, msg.AroundID, msg.Limit)
+	case msg.AfterID > 0 && windows != nil:
+		msgs, err = windows.ChatHistoryAfter(ctx, msg.ChannelID, msg.AfterID, msg.Limit)
+	default:
+		// A store without windows answers with the latest page and no echo.
+		msg.AroundID, msg.AfterID = 0, 0
+		msgs, err = s.deps.Chat.ChatHistory(ctx, msg.ChannelID, msg.BeforeID, msg.Limit)
+	}
 	if err != nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "history query failed")
 	}
@@ -951,7 +1068,8 @@ func (s *TCPServer) chatHistoryAllowed(ctx context.Context, client *Client, msg 
 		reactions = nil // best-effort
 	}
 
-	resp := netproto.ChatHistoryResponse{ChannelID: msg.ChannelID, Messages: []netproto.ChatHistoryEntry{}}
+	resp := netproto.ChatHistoryResponse{ChannelID: msg.ChannelID, Messages: []netproto.ChatHistoryEntry{},
+		AroundID: msg.AroundID, AfterID: msg.AfterID}
 	gens := map[uint32]bool{}
 	for _, m := range msgs {
 		e := chatHistoryEntry(m, reactions[m.ID])
@@ -963,6 +1081,15 @@ func (s *TCPServer) chatHistoryAllowed(ctx context.Context, client *Client, msg 
 	resp.Keys, resp.Refused, resp.Truncated = s.scopeKeyBundle(ctx, msg.ChannelID, memberPub, gens)
 	return s.writeMessage(client, netproto.MsgChatHistoryResponse, resp)
 }
+
+// chatHistoryWindows is the optional store support for history windows
+// around a message and forward paging (601). *store.Store implements it.
+type chatHistoryWindows interface {
+	ChatHistoryAround(ctx context.Context, channelID, aroundID int64, limit int) ([]store.ChatMessage, error)
+	ChatHistoryAfter(ctx context.Context, channelID, afterID int64, limit int) ([]store.ChatMessage, error)
+}
+
+var _ chatHistoryWindows = (*store.Store)(nil)
 
 // chatHistoryEntry converts a stored message to the wire shape.
 func chatHistoryEntry(m store.ChatMessage, reactions map[string]int) netproto.ChatHistoryEntry {
@@ -1366,51 +1493,34 @@ func (s *TCPServer) relaySessionTyping(ctx context.Context, client *Client, f *n
 		Direct:    msg.ToUniqueID != "",
 	}
 	if msg.ToUniqueID == "" {
+		// SendMessages requires ViewChannel, so a client cannot fake "X is
+		// typing" into a channel it cannot post in or cannot see.
 		_ = s.withRoleAccess(ctx, client, msg.ChannelID, authorization.SendMessages, func(ctx context.Context) error {
 			s.broadcastScope(ctx, msg.ChannelID, eventTyping, data)
 			return nil
 		})
 		return nil
 	}
-	switch {
-	case msg.ToUniqueID != "":
-		payload, err := eventEnvelope(eventTyping, data)
-		if err != nil {
-			return err
-		}
-		// Every session of the recipient: a desktop and its linked phones
-		// each show the indicator in their own copy of the conversation.
-		for _, tc := range s.sessionsOf(msg.ToUniqueID) {
-			_ = s.deps.Broadcast.BroadcastToClient(tc.ID, payload)
-		}
-	case msg.ChannelID != 0:
-		// Same gate as history: without it any client could fake "X is
-		// typing" into a channel it never joined, which is the metadata half
-		// of the leak scopeReadable closes for bodies.
-		if !s.scopeReadable(ctx, client, msg.ChannelID) {
-			return nil
-		}
-		payload, err := eventEnvelope(eventTyping, data)
-		if err != nil {
-			return err
-		}
-		s.broadcastChannelScoped(ctx, msg.ChannelID, payload)
-	default:
-		raw, err := json.Marshal(data)
-		if err != nil {
-			return err
-		}
-		s.deps.Broadcast.BroadcastEvent(eventTyping, raw)
+	payload, err := eventEnvelope(eventTyping, data)
+	if err != nil {
+		return err
+	}
+	// Every session of the recipient: a desktop and its linked phones
+	// each show the indicator in their own copy of the conversation.
+	for _, tc := range s.sessionsOf(msg.ToUniqueID) {
+		_ = s.deps.Broadcast.BroadcastToClient(tc.ID, payload)
 	}
 	return nil
 }
 
-// handleChatDelivered relays a DM delivery ack to the original sender (124).
+// handleChatDelivered relays a DM delivery ack to the original sender (124)
+// and marks the spooled copy it acknowledges as delivered.
 func (s *TCPServer) handleChatDelivered(ctx context.Context, client *Client, f *netproto.Frame) error {
 	var msg netproto.ChatDelivered
 	if err := netproto.Decode(f, &msg); err != nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "malformed chat_delivered: "+err.Error())
 	}
+	s.ackSpooled(ctx, client, msg.ToUniqueID, msg.ClientMsgID)
 	return s.relayReceipt(ctx, client, msg.ToUniqueID, eventDMDelivered, msg.ClientMsgID)
 }
 
@@ -1484,6 +1594,7 @@ func (s *TCPServer) handleEmojiUpload(ctx context.Context, client *Client, f *ne
 		if err != nil {
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "emoji write failed")
 		}
+		s.audit(ctx, client.UniqueID, "emoji_upload", msg.Name, ext)
 		s.broadcastEvent(eventEmojiAdded, map[string]any{"name": msg.Name, "file_name": fileName, "by": client.UniqueID})
 		return s.acknowledgeAsset(client, msg.AckRequested, netproto.MsgEmojiUpload, msg.Name, "")
 	})
@@ -1693,6 +1804,26 @@ func (s *TCPServer) serverSettingPlain(ctx context.Context, key string) string {
 	return plain
 }
 
+// sealGlobalText encrypts operator text under the global chat scope, as
+// stored announcements are. label names the text in logs and errors.
+func (s *TCPServer) sealGlobalText(ctx context.Context, label, value string) (string, uint32, error) {
+	if s.chatKeys == nil || !s.chatKeys.configured() {
+		return "", 0, errChatKeysUnconfigured
+	}
+	// Global is a fixed, known scope; the boot-time mint normally beat us
+	// here, and ensuring it is the documented authorised third site.
+	if _, _, err := s.chatKeys.EnsureScope(ctx, globalChatScope); err != nil {
+		s.logger.Warn("ensuring global chat key failed", zap.String("key", label), zap.Error(err))
+		return "", 0, fmt.Errorf("ensuring global chat key for %s: %w", label, err)
+	}
+	id, ct, err := s.chatKeys.seal(ctx, globalChatScope, value)
+	if err != nil {
+		s.logger.Warn("sealing server setting failed", zap.String("key", label), zap.Error(err))
+		return "", 0, fmt.Errorf("sealing %s: %w", label, err)
+	}
+	return ct, id, nil
+}
+
 // Authorization belongs to the native boundary or integration lease.
 // Keep edits ordered with re-seal write-back; a saved edit gets its own audit
 // attempt and never returns a later protected read as its acknowledgement.
@@ -1717,19 +1848,9 @@ func (s *TCPServer) setServerSettingAndAnnounce(ctx context.Context, key, value,
 	}
 	keyID := uint32(0)
 	if sealedSetting(key) && value != "" {
-		if s.chatKeys == nil || !s.chatKeys.configured() {
-			return errChatKeysUnconfigured
-		}
-		// Global is a fixed, known scope; the boot-time mint normally beat us
-		// here, and ensuring it is the documented authorised third site.
-		if _, _, err := s.chatKeys.EnsureScope(ctx, globalChatScope); err != nil {
-			s.logger.Warn("ensuring global chat key failed", zap.String("key", key), zap.Error(err))
-			return fmt.Errorf("ensuring global chat key for %s: %w", key, err)
-		}
-		id, ct, err := s.chatKeys.seal(ctx, globalChatScope, value)
+		ct, id, err := s.sealGlobalText(ctx, key, value)
 		if err != nil {
-			s.logger.Warn("sealing server setting failed", zap.String("key", key), zap.Error(err))
-			return fmt.Errorf("sealing %s: %w", key, err)
+			return err
 		}
 		value, keyID = ct, id
 	}

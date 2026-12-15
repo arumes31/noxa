@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"noxa/internal/authorization"
 	"noxa/internal/netproto"
@@ -13,6 +14,18 @@ import (
 // after checking the current policy, holding that revision through the write.
 // Enqueue-time checks alone cannot revoke data waiting behind a slow socket.
 const roleChannelDelivery = "_role_channel_delivery"
+
+// roleResyncDelivery is internal to the outbound queue too: the writer turns
+// it into a fresh filtered snapshot for a client that missed events.
+const (
+	roleResyncDelivery = "_role_resync"
+	roleResyncPayload  = `{"type":"` + roleResyncDelivery + `"}`
+)
+
+// metadataWriteCeiling bounds a delivery made while holding roleMetadataMu.
+// Writes to a healthy peer land in its socket buffer at once; only a peer that
+// stopped reading blocks, and it must not stall delivery to everyone else.
+const metadataWriteCeiling = 1500 * time.Millisecond
 
 type roleChannelEvent struct {
 	ChannelID int64           `json:"channel_id"`
@@ -24,6 +37,22 @@ func (s *TCPServer) writeRoleBroadcast(client *Client, payload []byte) error {
 }
 
 func (s *TCPServer) writeRoleBroadcastInContext(ctx context.Context, client *Client, payload []byte) error {
+	if string(payload) == roleResyncPayload {
+		// Cleared before the snapshot is built: a change after this point
+		// queues its own event or another resync.
+		client.resyncPending.Store(false)
+		// Wait for a busy writer outside every shared lock, so the snapshot
+		// rarely waits under roleMetadataMu and a stuck writer cannot keep
+		// that lock busy with retries.
+		waitCtx, cancel := context.WithTimeout(ctx, roleWriteCeiling)
+		err := client.wmu.LockContext(waitCtx)
+		cancel()
+		if err != nil {
+			s.requestResync(client.ID)
+			return nil
+		}
+		client.wmu.Unlock()
+	}
 	err := s.withRoleSession(ctx, client, func(ctx context.Context) error {
 		var event struct {
 			Type string          `json:"type"`
@@ -46,23 +75,36 @@ func (s *TCPServer) writeRoleBroadcastInContext(ctx context.Context, client *Cli
 			}
 			presenceType = inner.Type
 		}
-		if event.Type == eventPrivateCallSignal {
-			s.privateCallsMu.Lock()
-			defer s.privateCallsMu.Unlock()
-		}
+		metadata := false
 		if isPresenceSignal(presenceType) || roleSnapshotEvent(event.Type) || event.Type == eventSpeakingChanged || event.Type == eventWhisper || event.Type == eventAvatarChanged || event.Type == eventPoke || event.Type == eventPrioritySpeakerChanged || event.Type == eventScreenshareChanged || event.Type == eventStreamWatchStarted || event.Type == eventStreamUploadChanged || event.Type == eventPosition {
 			// A queued activity write must finish before moderation can
 			// acknowledge a mute/deafen, or recheck after that change. Avatar
 			// notifications likewise must not outlive the member's visibility.
 			s.roleMetadataMu.Lock()
 			defer s.roleMetadataMu.Unlock()
+			metadata = true
 		}
 		e := ctx.Value(roleLeaseKey{}).(roleLease).evaluator
+		// A call signal is checked against the live call under its lock, which
+		// is released before the write: a peer that stopped reading must not
+		// stall every other call. A signal written just after its call ended
+		// is harmless.
+		signal := event.Type == eventPrivateCallSignal
+		if signal {
+			s.privateCallsMu.Lock()
+		}
 		frame, err := s.roleBroadcastFrame(client, payload, e)
+		if signal {
+			s.privateCallsMu.Unlock()
+		}
 		if err != nil || frame == nil {
 			return err
 		}
-		if err := s.writeFrameInContext(ctx, client, frame); err != nil {
+		if metadata {
+			if err := s.writeMetadataFrame(ctx, client, frame); err != nil {
+				return err
+			}
+		} else if err := s.writeFrameInContext(ctx, client, frame); err != nil {
 			return err
 		}
 		if frame.Type == uint16(netproto.MsgSnapshot) {
@@ -72,10 +114,107 @@ func (s *TCPServer) writeRoleBroadcastInContext(ctx context.Context, client *Cli
 	})
 	// An unavailable policy closes protected delivery, not the control socket.
 	// The mutation handler still owes its saved-but-pending acknowledgement.
-	if errors.Is(err, authorization.ErrAuthorizationUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, authorization.ErrAuthorizationUnavailable) {
+		// A consumed resync owes a snapshot: reconnecting rebuilds the view.
+		if string(payload) == roleResyncPayload {
+			s.closeOverflowedClient(client.ID)
+		}
+		return nil
+	}
+	// A delivery skipped behind a busy writer leaves the client stale; a
+	// resync queued behind it is built once it is written, after this change.
+	// Clients do not refetch anything else on a snapshot: those reconnect.
+	if errors.Is(err, context.DeadlineExceeded) {
+		if snapshotRecovers(client.ID, payload) {
+			s.requestResync(client.ID)
+		} else {
+			s.closeOverflowedClient(client.ID)
+		}
 		return nil
 	}
 	return err
+}
+
+// writeMetadataFrame writes while holding roleMetadataMu, which every other
+// recipient waits for, so waiting for the writer and the write share the
+// short ceiling. A wait that runs out skips this delivery without closing the
+// client (it is resynced instead): the write it waits behind closes a peer
+// that stopped reading at its own 5 s deadline.
+func (s *TCPServer) writeMetadataFrame(ctx context.Context, client *Client, frame *netproto.Frame) error {
+	ctx, cancel := context.WithTimeout(ctx, metadataWriteCeiling)
+	defer cancel()
+	if err := client.wmu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer client.wmu.Unlock()
+	return s.writeFrameLocked(ctx, client, frame)
+}
+
+// snapshotRecovers reports whether a fresh snapshot replaces a missed
+// delivery: membership and speaking state live in the snapshot, and typing
+// is ephemeral. Clients do not refetch chat, DMs or other events when a
+// snapshot arrives, so a client that missed those must reconnect.
+func snapshotRecovers(recipientID string, payload []byte) bool {
+	var event struct {
+		Type string          `json:"type"`
+		Data json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(payload, &event) != nil {
+		return false
+	}
+	if event.Type == roleChannelDelivery {
+		var wrapper roleChannelEvent
+		if json.Unmarshal(event.Data, &wrapper) != nil || json.Unmarshal(wrapper.Payload, &event) != nil {
+			return false
+		}
+	}
+	switch event.Type {
+	case eventSpeakingChanged, eventTyping, eventConversationTyping:
+		return true
+	case eventKicked:
+		// The kicked target gets the raw event, its only "you were removed"
+		// notice; bystanders are sent a full snapshot for it anyway.
+		var kick kickEvent
+		return json.Unmarshal(event.Data, &kick) == nil && kick.ClientID != recipientID
+	}
+	return roleSnapshotEvent(event.Type)
+}
+
+// requestResync queues one fresh filtered snapshot for a client that missed
+// events; further requests coalesce until the writer takes it. A full queue
+// drops it, and the broadcaster asks again once that queue drains.
+func (s *TCPServer) requestResync(clientID string) {
+	client, ok := s.clientByID(clientID)
+	if !ok || s.deps == nil || s.deps.Broadcast == nil || !client.resyncPending.CompareAndSwap(false, true) {
+		return
+	}
+	if err := s.deps.Broadcast.BroadcastToClient(clientID, []byte(roleResyncPayload)); err != nil {
+		client.resyncPending.Store(false)
+	}
+}
+
+// structuralEvent reports whether the recipient gets a fresh full snapshot in
+// place of this event: other members learn the new visible tree, without
+// private reasons or the identities of moderators acting in channels they
+// cannot see. A kick stays an event for its target.
+func structuralEvent(recipientID, kind string, data json.RawMessage) bool {
+	switch kind {
+	case eventUserJoined, eventUserLeft, eventUserMoved, eventMediaDeviceChanged, eventChannelCreated, eventChannelDeleted, eventChannelUpdated, eventNicknameChanged, eventMemberVoiceChanged, eventAudioStateChanged, eventVoiceQueueChanged:
+		return true
+	case eventKicked:
+		var kick kickEvent
+		return json.Unmarshal(data, &kick) == nil && kick.ClientID != recipientID
+	}
+	return false
+}
+
+// structuralPayload is structuralEvent for a queued payload.
+func structuralPayload(recipientID string, payload []byte) bool {
+	var event struct {
+		Type string          `json:"type"`
+		Data json.RawMessage `json:"data"`
+	}
+	return json.Unmarshal(payload, &event) == nil && structuralEvent(recipientID, event.Type, event.Data)
 }
 
 // Structural events are replaced with a fresh filtered snapshot. In particular
@@ -87,6 +226,9 @@ func (s *TCPServer) roleBroadcastFrame(client *Client, payload []byte, e *author
 	}
 	if err := json.Unmarshal(payload, &envelope); err != nil {
 		return nil, err
+	}
+	if envelope.Type == roleResyncDelivery || structuralEvent(client.ID, envelope.Type, envelope.Data) {
+		return s.roleSnapshotFullFrame(client, e)
 	}
 	switch envelope.Type {
 	case eventPrivateCall:
@@ -161,8 +303,6 @@ func (s *TCPServer) roleBroadcastFrame(client *Client, payload []byte, e *author
 		// Status changes of members the recipient cannot see (an invisible
 		// user) must not be revealed by the arrival of an identical snapshot.
 		return s.roleSnapshotFrame(client, e)
-	case eventUserJoined, eventUserLeft, eventUserMoved, eventMediaDeviceChanged, eventChannelCreated, eventChannelDeleted, eventChannelUpdated, eventNicknameChanged, eventMemberVoiceChanged, eventAudioStateChanged, eventVoiceQueueChanged:
-		return s.roleSnapshotFullFrame(client, e)
 	case eventAvatarChanged, eventSpeakingChanged, eventPrioritySpeakerChanged, eventPosition, eventScreenshareChanged:
 		var event struct {
 			ClientID  string `json:"client_id"`
@@ -210,14 +350,10 @@ func (s *TCPServer) roleBroadcastFrame(client *Client, payload []byte, e *author
 			return nil, nil
 		}
 	case eventKicked:
-		var event kickEvent
-		if err := json.Unmarshal(envelope.Data, &event); err != nil {
+		// Only the kicked client gets the event; structuralEvent gave everyone
+		// else a snapshot above.
+		if err := json.Unmarshal(envelope.Data, &kickEvent{}); err != nil {
 			return nil, err
-		}
-		// Other members learn the new visible tree, without private reasons or
-		// the identities of moderators acting in channels they cannot see.
-		if event.ClientID != client.ID {
-			return s.roleSnapshotFullFrame(client, e)
 		}
 	case eventAnnouncement:
 		if !e.Evaluate(client.userID(), 0, authorization.ViewChannel).Allowed {
@@ -273,6 +409,11 @@ func (s *TCPServer) roleBroadcastFrame(client *Client, payload []byte, e *author
 		if !ok || !sender.isAuthed() || !e.Evaluate(sender.userID(), 0, authorization.PokeMembers).Allowed || !s.rolePokeTargetVisible(e, sender, client.ID) {
 			return nil, nil
 		}
+	case eventStreamWatchResume:
+		// Addressed request to watch again; the watch itself is authorized anew.
+		if !s.streamWatchResumeVisible(client, e, envelope.Data) {
+			return nil, nil
+		}
 	case eventConversationChanged:
 		// Addressed invalidation only. No content/membership crosses this queue;
 		// fetching either requires a current database membership lease.
@@ -285,7 +426,7 @@ func (s *TCPServer) roleBroadcastFrame(client *Client, payload []byte, e *author
 		if !s.presenceSignalVisible(client, e, envelope.Data) {
 			return nil, nil
 		}
-	case eventEmojiAdded, eventEmojiRemoved, eventEmojiRenamed, eventServerBannerChanged, eventOlmPending:
+	case eventEmojiAdded, eventEmojiRemoved, eventEmojiRenamed, eventServerBannerChanged, eventOlmPending, eventShutdownScheduled:
 		// Direct or server-wide events. Channel typing uses the guarded envelope.
 	default:
 		// Retired permission/group events and new event types need an explicit

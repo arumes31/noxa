@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 	"time"
@@ -62,23 +63,41 @@ func TestLinkHostsCanonicalizeUnicodeHosts(t *testing.T) {
 func TestSnapshotDigestCommitsOnlyAfterWrite(t *testing.T) {
 	c := &Client{}
 	first := &broadcast.TreeSnapshot{TotalClients: 1, GeneratedAt: time.Unix(1, 0)}
-	if c.snapshotUnchanged(first) {
+	if c.snapshotUnchanged(snapshotDigest(first)) {
 		t.Fatal("unsent snapshot reported unchanged")
 	}
-	c.stageSnapshot(first)
-	if c.snapshotUnchanged(first) {
+	c.stageSnapshot(snapshotDigest(first))
+	if c.snapshotUnchanged(snapshotDigest(first)) {
 		t.Fatal("staged but unwritten snapshot reported unchanged")
 	}
 	c.commitStagedSnapshot()
-	if !c.snapshotUnchanged(&broadcast.TreeSnapshot{TotalClients: 1, GeneratedAt: time.Unix(2, 0)}) {
+	if !c.snapshotUnchanged(snapshotDigest(&broadcast.TreeSnapshot{TotalClients: 1, GeneratedAt: time.Unix(2, 0)})) {
 		t.Fatal("snapshot differing only in GeneratedAt reported changed")
 	}
-	if c.snapshotUnchanged(&broadcast.TreeSnapshot{TotalClients: 2}) {
+	if c.snapshotUnchanged(snapshotDigest(&broadcast.TreeSnapshot{TotalClients: 2})) {
 		t.Fatal("changed snapshot reported unchanged")
 	}
 	c.recordSnapshot(&broadcast.TreeSnapshot{TotalClients: 3})
-	if !c.snapshotUnchanged(&broadcast.TreeSnapshot{TotalClients: 3}) {
+	if !c.snapshotUnchanged(snapshotDigest(&broadcast.TreeSnapshot{TotalClients: 3})) {
 		t.Fatal("recorded snapshot not remembered")
+	}
+}
+
+// The single encoding yields the plain frame bytes and the digest that ignores
+// GeneratedAt, also when a member's text repeats the zero-time field.
+func TestSnapshotFrameMatchesPlainEncodingAndDigest(t *testing.T) {
+	plain := &broadcast.TreeSnapshot{TotalClients: 1, GeneratedAt: time.Unix(1, 5).UTC()}
+	if raw, _ := json.Marshal(&broadcast.TreeSnapshot{}); bytes.Count(raw, zeroGeneratedAt) != 1 {
+		t.Fatalf("zero GeneratedAt is not encoded as %s: %s", zeroGeneratedAt, raw)
+	}
+	repeated := &broadcast.TreeSnapshot{GeneratedAt: time.Unix(2, 0).UTC(), Departures: map[string]string{"generated_at": "0001-01-01T00:00:00Z"}}
+	for _, snapshot := range []*broadcast.TreeSnapshot{plain, repeated, nil} {
+		frame, digest, ok, err := snapshotFrame(snapshot)
+		want, _ := json.Marshal(snapshot)
+		wantDigest, wantOK := snapshotDigest(snapshot)
+		if err != nil || frame.Type != uint16(netproto.MsgSnapshot) || !bytes.Equal(frame.Payload, want) || digest != wantDigest || ok != wantOK {
+			t.Fatalf("frame %s (digest ok=%t, %v), want %s", frame.Payload, ok, err, want)
+		}
 	}
 }
 

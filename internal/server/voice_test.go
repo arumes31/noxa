@@ -53,6 +53,7 @@ type fakeVoice struct {
 
 	whispers       []whisperCall
 	whisperTargets map[string][]string // clientID -> targets of its active whisper
+	watchPairs     func(string) (watching, watchers [][2]string)
 }
 
 type whisperCall struct {
@@ -150,6 +151,17 @@ func (f *fakeVoice) ClosePeer(clientID string) error {
 	defer f.mu.Unlock()
 	f.closed = append(f.closed, clientID)
 	return nil
+}
+
+// VideoWatchPairs serves session_resume tests (optional interface).
+func (f *fakeVoice) VideoWatchPairs(clientID string) (watching, watchers [][2]string) {
+	f.mu.Lock()
+	pairs := f.watchPairs
+	f.mu.Unlock()
+	if pairs == nil {
+		return nil, nil
+	}
+	return pairs(clientID)
 }
 
 func (f *fakeVoice) JoinChannel(clientID string, channelID int64) {
@@ -262,10 +274,11 @@ func TestWebRTCOfferAnswer(t *testing.T) {
 
 	// The server must have installed its voice callbacks at construction.
 	env.voice.mu.Lock()
-	if env.voice.canTalkFn == nil || env.voice.onSpeakingFn == nil {
+	installed := env.voice.canTalkFn != nil && env.voice.onSpeakingFn != nil && env.voice.canVideoFn != nil
+	env.voice.mu.Unlock()
+	if !installed {
 		t.Fatal("voice handlers not installed by server.New")
 	}
-	env.voice.mu.Unlock()
 
 	send(t, conn, netproto.MsgWebRTCOffer, netproto.WebRTCOffer{SDP: "client-offer-sdp"})
 	f := readOfType(t, conn, netproto.MsgWebRTCAnswer)
@@ -626,6 +639,38 @@ func TestRecordingControl(t *testing.T) {
 	})
 }
 
+// A member with RecordChannel cannot stop a higher-ranked member's recording;
+// the owner (ranked above everyone) can stop anyone's (audit2 #14).
+func TestRecordingStopRespectsMemberHierarchy(t *testing.T) {
+	env := startTestEnvWithCapabilities(t, authorization.RecordChannel)
+	defer env.stop()
+	env.state.AddChannel(testChannel(1))
+	owner, _ := dialAuthed(t, env.addr, "admin-uid")
+	defer closeVoiceTestResource(t, owner)
+	member, _ := dialAuthed(t, env.addr, "user-uid")
+	defer closeVoiceTestResource(t, member)
+
+	send(t, owner, netproto.MsgRecordingControl, netproto.RecordingControl{ChannelID: 1, Action: "start"})
+	waitFor(t, "recording started", func() bool { return env.recorder.startedCount() == 1 })
+	send(t, member, netproto.MsgRecordingControl, netproto.RecordingControl{ChannelID: 1, Action: "stop"})
+	var e netproto.Error
+	if err := netproto.Decode(readOfType(t, member, netproto.MsgError), &e); err != nil || e.Code != errCodePermissionDenied {
+		t.Fatalf("lower-ranked stop = %+v, %v; want permission denied", e, err)
+	}
+	env.recorder.mu.Lock()
+	stopped := len(env.recorder.stopped)
+	env.recorder.mu.Unlock()
+	if stopped != 0 {
+		t.Fatal("lower-ranked member stopped the owner's recording")
+	}
+	send(t, owner, netproto.MsgRecordingControl, netproto.RecordingControl{ChannelID: 1, Action: "stop"})
+	waitFor(t, "owner stopped recording", func() bool {
+		env.recorder.mu.Lock()
+		defer env.recorder.mu.Unlock()
+		return len(env.recorder.stopped) == 1
+	})
+}
+
 func TestRecordingStartRejectsUnknownChannel(t *testing.T) {
 	env := startTestEnv(t, nil)
 	defer env.stop()
@@ -663,18 +708,6 @@ func TestRecordingControlDenied(t *testing.T) {
 	}
 	if got := env.recorder.startedCount(); got != 0 {
 		t.Fatalf("recordings started = %d, want 0", got)
-	}
-}
-
-// TestVideoGateInstalled verifies the server installs the video-publish gate.
-func TestVideoGateInstalled(t *testing.T) {
-	env := startTestEnv(t, nil)
-	defer env.stop()
-
-	env.voice.mu.Lock()
-	defer env.voice.mu.Unlock()
-	if env.voice.canVideoFn == nil {
-		t.Fatal("video gate not installed by server.New")
 	}
 }
 

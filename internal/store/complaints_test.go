@@ -2,80 +2,27 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"sync"
 	"testing"
 	"time"
 )
 
-// testDedicatedDBStore creates a fresh scratch database only when the
+// testDedicatedDBStore returns an isolated migrated database only when the
 // operator explicitly supplied a test URL. It never falls back to the shared
-// developer database, so broad operations such as DeleteAllComplaints stay
-// isolated even when the supplied database has existing data.
+// developer database, so tests that count or list every row stay isolated
+// even when the supplied database has existing data.
 func testDedicatedDBStore(t *testing.T) *Store {
 	t.Helper()
-	base := os.Getenv("NOXA_TEST_DATABASE_URL")
-	if base == "" {
+	if os.Getenv("NOXA_TEST_DATABASE_URL") == "" {
 		t.Skip("NOXA_TEST_DATABASE_URL is required for dedicated DB tests")
 	}
-	admin, err := sql.Open("postgres", base)
-	if err != nil {
-		t.Fatalf("opening dedicated DB admin connection: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := admin.PingContext(ctx); err != nil {
-		_ = admin.Close()
-		t.Fatalf("pinging dedicated DB: %v", err)
-	}
-	name := fmt.Sprintf("noxa_9a_%d", time.Now().UnixNano())
-	if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
-		_ = admin.Close()
-		t.Fatalf("creating dedicated scratch database: %v", err)
-	}
-	dropScratch := func() error {
-		dropCtx, dropCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer dropCancel()
-		_, err := admin.ExecContext(dropCtx, "DROP DATABASE IF EXISTS "+name)
-		return err
-	}
-	u, err := url.Parse(base)
-	if err != nil {
-		if dropErr := dropScratch(); dropErr != nil {
-			t.Errorf("dropping dedicated scratch database after URL parse failure: %v", dropErr)
-		}
-		_ = admin.Close()
-		t.Fatalf("parsing dedicated DB URL: %v", err)
-	}
-	u.Path = "/" + name
-	u.RawPath = ""
-	s, err := New(u.String(), testLogger(), 8, 2, time.Minute)
-	if err != nil {
-		if dropErr := dropScratch(); dropErr != nil {
-			t.Errorf("dropping dedicated scratch database after open failure: %v", dropErr)
-		}
-		_ = admin.Close()
-		t.Fatalf("opening dedicated scratch database: %v", err)
-	}
-	if err := s.Migrate(); err != nil {
-		_ = s.Close()
-		if dropErr := dropScratch(); dropErr != nil {
-			t.Errorf("dropping dedicated scratch database after migration failure: %v", dropErr)
-		}
-		_ = admin.Close()
-		t.Fatalf("migrating dedicated scratch database: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = s.Close()
-		if err := dropScratch(); err != nil {
-			t.Errorf("dropping dedicated scratch database %s: %v", name, err)
-		}
-		_ = admin.Close()
-	})
+	s := testMigratedStore(t)
+	// Concurrency tests need more than the scratch default of two connections.
+	s.db.SetMaxOpenConns(8)
+	s.db.SetMaxIdleConns(2)
 	return s
 }
 
@@ -124,8 +71,8 @@ func TestComplaintsDedicatedDB(t *testing.T) {
 			t.Fatalf("complaint %d = %+v, want reporter=%q target=%q reason=%q and created_at", index, got, reporter, want.target, want.reason)
 		}
 	}
-	if err := s.DeleteComplaint(ctx, ours[0].ID); err != nil {
-		t.Fatalf("delete complaint: %v", err)
+	if n, err := s.DeleteComplaintsAgainst(ctx, targets[0], reporter); err != nil || n != 1 {
+		t.Fatalf("delete complaint: %d, %v", n, err)
 	}
 	complaints, err = s.ListComplaints(ctx)
 	if err != nil {
@@ -158,23 +105,21 @@ func TestComplaintsDedicatedDB(t *testing.T) {
 	}
 }
 
-func TestDeleteAllComplaintsDedicatedDB(t *testing.T) {
+// The list is capped to the newest rows and stays oldest first.
+func TestListComplaintsReturnsNewestDedicatedDB(t *testing.T) {
 	s := testDedicatedDBStore(t)
 	ctx := context.Background()
-	for _, reporter := range []string{"delete-all-first", "delete-all-second"} {
-		if err := s.AddComplaint(ctx, reporter, "delete-all-target", "delete all"); err != nil {
-			t.Fatalf("AddComplaint(%q): %v", reporter, err)
+	for i := 0; i <= MaxListedComplaints; i++ {
+		if err := s.AddComplaint(ctx, fmt.Sprintf("list-cap-reporter-%d", i), "list-cap-target", "cap"); err != nil {
+			t.Fatalf("AddComplaint %d: %v", i, err)
 		}
 	}
-	if err := s.DeleteAllComplaints(ctx); err != nil {
-		t.Fatalf("DeleteAllComplaints: %v", err)
-	}
 	complaints, err := s.ListComplaints(ctx)
-	if err != nil {
-		t.Fatalf("ListComplaints after DeleteAllComplaints: %v", err)
+	if err != nil || len(complaints) != MaxListedComplaints {
+		t.Fatalf("listed %d complaints, want %d: %v", len(complaints), MaxListedComplaints, err)
 	}
-	if len(complaints) != 0 {
-		t.Fatalf("complaints after DeleteAllComplaints = %d, want 0", len(complaints))
+	if first, last := complaints[0], complaints[len(complaints)-1]; first.Reporter != "list-cap-reporter-1" || last.Reporter != fmt.Sprintf("list-cap-reporter-%d", MaxListedComplaints) {
+		t.Fatalf("list is not the newest rows, oldest first: %q .. %q", first.Reporter, last.Reporter)
 	}
 }
 

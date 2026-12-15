@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { BackupError, exportBackup, importBackup } from "../src/core/backup.js";
-import { fromBase64, generateIdentity, keyFingerprint, openDM, publicKeyPEM, toBase64 } from "../src/core/crypto.js";
+import { deviceKeyClaimTranscript, fromBase64, generateIdentity, keyClaimRef, keyFingerprint, openDM, publicKeyPEM, sign, toBase64 } from "../src/core/crypto.js";
 import { approvalTranscript, buildHistoryChunks, endorseDevice, historyMessagesSince, needsConfirmation } from "../src/core/devices.js";
 import { isForThisServer, parseInviteLink, pendingInvite, setPendingInvite, webInviteURL } from "../src/core/invite.js";
 import { classifySignIn } from "../src/core/login-errors.js";
@@ -157,6 +157,15 @@ describe("history copy chunks", () => {
         assert.deepEqual(historyMessagesSince(conversations, 1500).map(m => m.client_msg_id), ["m2", "i1"]);
     });
 
+    it("never copies disappearing messages, which would become permanent", () => {
+        const timed = [{ peer: "uid-sam", messages: [
+            { id: "t1", from: "uid-me", self: true, body: "timer", sentAt: 4000, verified: true, ttl: 3600, expiresAt: 7600 },
+            { id: "t2", from: "uid-sam", body: "unread timer", sentAt: 4100, verified: true, ttl: 3600, expiresAt: 0 },
+            { id: "t3", from: "uid-sam", body: "plain", sentAt: 4200, verified: true },
+        ] }];
+        assert.deepEqual(historyMessagesSince(timed, 0).map(m => m.client_msg_id), ["t3"]);
+    });
+
     it("seals chunks the receiving device opens, oldest first", () => {
         const messages = historyMessagesSince(conversations, 0);
         const { chunks, kept } = buildHistoryChunks(messages, target.publicKey, sender.secretKey, { envelope });
@@ -186,7 +195,8 @@ describe("device confirmation", () => {
         const me = generateIdentity();
         const other = generateIdentity();
         const pem = publicKeyPEM(other.edPublic);
-        const target = { device_id: "dev-2", name: "Tablet", fingerprint: keyFingerprint(pem), ed25519_public_key: pem, x25519_public_key: toBase64(other.xPublic) };
+        const target = { device_id: "dev-2", name: "Tablet", fingerprint: keyFingerprint(pem), ed25519_public_key: pem, x25519_public_key: toBase64(other.xPublic),
+            key_claim: toBase64(sign(deviceKeyClaimTranscript(keyClaimRef("uid-1"), pem, toBase64(other.xPublic)), other.edSecret)) };
         assert.equal(needsConfirmation(target), true);
         assert.equal(needsConfirmation({ ...target, confirmed: true }), false);
         let sent;
@@ -218,6 +228,7 @@ describe("sign-in failures", () => {
         assert.equal(classifySignIn("banned").kind, "banned");
         assert.equal(classifySignIn("banned: spam").kind, "banned");
         assert.equal(classifySignIn("too many failed logins, try again later").kind, "rateLimit");
+        assert.equal(classifySignIn("server is busy, try again in a moment").kind, "busy");
         assert.equal(classifySignIn(new Error("could not reach the server")).kind, "network");
         assert.equal(classifySignIn("unsupported authorization model; upgrade your noXa client").kind, "version");
         assert.equal(classifySignIn("this device was signed out; link it again").kind, "revoked");

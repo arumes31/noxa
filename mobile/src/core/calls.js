@@ -8,7 +8,15 @@
 //            "call-media" data channel carrying {camera, screen}
 //   signals  sealDM(JSON {call_id, from, to, type, sdp}) to the peer's
 //            verified call key; candidates go 16 per signal, 64 per peer
+//   e2ee     (#12) media frames are end-to-end encrypted with per-call keys
+//            sent over Olm (media-e2ee/call-media-e2ee.js); the data channel
+//            state carries {e2ee: CALL_E2EE_MARKER}; there is no plaintext mode
+//   native   main offers and answers list features ["screen-sub"]: a desktop
+//            peer sharing its screen natively then opens a second relay-only
+//            connection (sub "screen") that this phone answers receive-only
+//            (sub "screen-reply") and shows as that peer's screen share
 import { openDM, sealDM } from "./crypto.js";
+import { CALL_E2EE_MARKER, CALL_FEATURES, CallMediaE2EE, SCREEN_SUB, SCREEN_SUB_REPLY, ScreenSubReceiver, announcesCallE2EE } from "./media-e2ee/call-media-e2ee.js";
 import { get as setting } from "./settings.js";
 import { CameraSource, callOutcome, callPeer, capSender, classifyCall } from "./video.js";
 
@@ -27,10 +35,22 @@ export function callRTCConfiguration(iceServers = []) {
 }
 
 export class Calls extends EventTarget {
-    constructor(session, dm) {
+    /**
+     * options.mediaAdapter: the encrypted-media adapter of the session
+     * (app.js mediaAdapter); without it calls cannot encrypt and fail closed.
+     * options.mediaFactory: tests only, replaces the media session.
+     */
+    constructor(session, dm, { mediaAdapter = null, mediaFactory = null } = {}) {
         super();
         this.session = session;
         this.dm = dm;
+        this.e2ee = new CallMediaE2EE({
+            adapter: mediaAdapter || { status: async () => ({ supported: false, reason: "server_outdated" }) },
+            sessionFactory: mediaFactory,
+            onStatus: () => this.#emit("state"),
+            // Without its media session the call cannot be heard: end it.
+            onError: error => this.#failEncryption(error),
+        });
         this.conn = session.conn;
         this.uid = session.uniqueID;
         this.call = null;
@@ -277,6 +297,7 @@ export class Calls extends EventTarget {
             return;
         }
         const accepted = call.participants.filter(p => p.state === "accepted");
+        this.e2ee.update(call);
         for (const [uid, peer] of this.peers) {
             if (!accepted.some(p => p.unique_id === uid)) {
                 this.#closePeer(peer);
@@ -285,6 +306,7 @@ export class Calls extends EventTarget {
         }
         this.#emit("state");
         if (me.state !== "accepted" || accepted.length < 2) return;
+        if (!(await this.#encrypt())) return;
         if (!(await this.#capture())) return;
         for (const participant of accepted) {
             if (participant.unique_id === this.uid) continue;
@@ -358,6 +380,7 @@ export class Calls extends EventTarget {
         this.rtc = null;
         for (const peer of this.peers.values()) this.#closePeer(peer);
         this.peers.clear();
+        this.e2ee.stop();
         this.#source?.stop();
         this.#source = null;
         for (const stream of [this.stream, this.camera, this.screen]) for (const track of stream?.getTracks() || []) track.stop();
@@ -409,6 +432,39 @@ export class Calls extends EventTarget {
 
     // --- Peers --------------------------------------------------------------------
 
+    /** Starts the call's encrypted media; false (and an error event) when it cannot. */
+    async #encrypt() {
+        const call = this.call;
+        try {
+            await this.e2ee.start(call);
+            if (this.call?.id === call.id && !this.e2ee.active) throw Object.assign(new Error("encrypted media stopped"), { reason: "closed" });
+            return this.call?.id === call.id;
+        } catch (error) {
+            if (this.call?.id === call.id) this.#failEncryption(error);
+            return false;
+        }
+    }
+
+    // One error event and one hang-up per call, whichever path fails first.
+    #failedCall = "";
+    #failEncryption(error) {
+        const id = this.call?.id;
+        if (!id || this.#failedCall === id) return;
+        this.#failedCall = id;
+        this.#emit("error", Object.assign(error instanceof Error ? error : new Error(String(error)), { code: "e2ee", reason: error?.reason || "unavailable" }));
+        this.hangUp().catch(() => {});
+    }
+
+    /** A delivered media-key control whose scope is a private call (app.js). */
+    receiveMediaKey(control) { return this.e2ee.receive(control); }
+
+    /** Encryption state of the current call: off, keying, encrypted or partial. */
+    get encryption() { return this.e2ee.status()?.state || "off"; }
+
+    #clientOf(uid) {
+        return this.call?.participants.find(p => p.unique_id === uid)?.client_id || "";
+    }
+
     async #peerKey(uid) {
         const participant = this.call?.participants.find(p => p.unique_id === uid);
         if (!participant?.public_key) return null;
@@ -419,7 +475,8 @@ export class Calls extends EventTarget {
         if (this.peers.has(uid)) return this.peers.get(uid);
         this.rtc ||= callRTCConfiguration(await this.session.relayServers());
         this.#stopRenewal ||= this.session.onRelayRenewal(servers => this.#renew(servers));
-        const pc = new RTCPeerConnection(this.rtc);
+        // (#12) Every transceiver carries the frame transform from creation on.
+        const pc = this.e2ee.protectPeer(new RTCPeerConnection(this.e2ee.peerConfig(this.rtc)));
         const peer = { pc, started: false, chain: Promise.resolve(), local: [], remote: [], localCount: 0, remoteCount: 0, sent: false, timer: 0, audio: null, video: null, channel: null };
         this.peers.set(uid, peer);
         peer.connectTimer = setTimeout(() => {
@@ -451,7 +508,8 @@ export class Calls extends EventTarget {
             } else if (event.track.kind === "video") {
                 const slot = video.indexOf(event.transceiver) === 1 ? "screen" : "camera";
                 peer.video ||= {};
-                peer.video[slot] = event.track;
+                if (slot === "screen" && "mainScreen" in peer) peer.mainScreen = event.track;
+                else peer.video[slot] = event.track;
                 this.#emit("state");
             }
         };
@@ -478,7 +536,14 @@ export class Calls extends EventTarget {
         channel.onmessage = event => {
             try {
                 const state = JSON.parse(event.data);
+                if (!announcesCallE2EE(state)) {
+                    // An app without call encryption cannot be heard here.
+                    this.#emit("error", Object.assign(new Error("The other participant needs to update noXa: private calls are now end-to-end encrypted."), { code: "peer_outdated" }));
+                    this.hangUp().catch(() => {});
+                    return;
+                }
                 peer.remoteMedia = { camera: !!state.camera, screen: !!state.screen };
+                if (!state.screen) peer.screenSub?.close(); // the peer's native share ended
                 this.#emit("state");
             } catch {
                 // Ignore malformed state.
@@ -487,7 +552,7 @@ export class Calls extends EventTarget {
     }
 
     #sendMediaState(peer) {
-        if (peer.channel?.readyState === "open") peer.channel.send(JSON.stringify({ camera: !!this.camera, screen: !!this.screen }));
+        if (peer.channel?.readyState === "open") peer.channel.send(JSON.stringify({ camera: !!this.camera, screen: !!this.screen, e2ee: CALL_E2EE_MARKER }));
     }
 
     async #syncMedia(uid, peer) {
@@ -502,6 +567,8 @@ export class Calls extends EventTarget {
     }
 
     #closePeer(peer) {
+        peer.screenSub?.close();
+        this.e2ee.releasePeer(peer.pc).catch(() => {});
         clearTimeout(peer.connectTimer);
         clearTimeout(peer.timer);
         peer.pc.close();
@@ -513,10 +580,14 @@ export class Calls extends EventTarget {
 
     // --- Signalling -------------------------------------------------------------
 
-    async #send(uid, type, sdp) {
+    // sub: "screen-reply" for this phone's side of a peer's screen sub-connection.
+    async #send(uid, type, sdp, sub = "") {
         const key = await this.#peerKey(uid);
         if (!key) throw Object.assign(new Error("The other device's key could not be verified."), { code: "untrusted" });
-        const body = sealDM(JSON.stringify({ call_id: this.call.id, from: this.uid, to: uid, type, sdp }), key, this.session.identity.xSecret);
+        const description = { call_id: this.call.id, from: this.uid, to: uid, type, sdp };
+        if (sub) description.sub = sub;
+        else if (type === "offer" || type === "answer") description.features = CALL_FEATURES;
+        const body = sealDM(JSON.stringify(description), key, this.session.identity.xSecret);
         // One account shares a small signal allowance across a call.
         const sending = this.#signals.then(async () => {
             await new Promise(resolve => setTimeout(resolve, 55));
@@ -527,6 +598,7 @@ export class Calls extends EventTarget {
     }
 
     async #sendOffer(uid, peer) {
+        await this.e2ee.bindPeer(peer.pc, this.#clientOf(uid));
         await peer.pc.setLocalDescription(await peer.pc.createOffer());
         await this.#sendDescription(uid, peer);
     }
@@ -552,6 +624,7 @@ export class Calls extends EventTarget {
         }
         const from = this.call?.participants.find(p => p.unique_id === signal.from);
         if (!from || from.state !== "accepted" || this.me()?.state !== "accepted") return;
+        if (!(await this.#encrypt())) return;
         if (!(await this.#capture())) return;
         const peer = await this.#ensurePeer(signal.from);
         peer.chain = peer.chain.then(async () => {
@@ -560,6 +633,12 @@ export class Calls extends EventTarget {
             if (!plain) throw Object.assign(new Error("A call message could not be verified."), { code: "untrusted" });
             const description = JSON.parse(plain);
             if (description.call_id !== this.call.id || description.from !== signal.from || description.to !== this.uid) throw new Error("misaddressed call message");
+            if (description.sub !== undefined) {
+                // Only a desktop sharer sends "screen"; this phone never shares natively.
+                if (description.sub === SCREEN_SUB) await this.#screenSub(signal.from, peer).signal(description).catch(() => peer.screenSub?.close());
+                else if (description.sub !== SCREEN_SUB_REPLY) throw new Error("unknown call sub-connection");
+                return;
+            }
             if (description.type === "candidates") {
                 const candidates = JSON.parse(description.sdp);
                 if (!Array.isArray(candidates) || candidates.length > 16 || peer.remoteCount + candidates.length > 64) throw new Error("invalid call candidates");
@@ -579,6 +658,7 @@ export class Calls extends EventTarget {
                 const track = this.stream?.getAudioTracks()[0] || null;
                 if (microphone && microphone.sender.track !== track) await microphone.sender.replaceTrack(track);
                 await this.#syncMedia(signal.from, peer);
+                await this.e2ee.bindPeer(peer.pc, this.#clientOf(signal.from));
                 await peer.pc.setLocalDescription(await peer.pc.createAnswer());
                 await this.#sendDescription(signal.from, peer);
             } else if (description.type === "answer" && peer.pc.signalingState === "have-local-offer") {
@@ -589,6 +669,36 @@ export class Calls extends EventTarget {
             }
         }).catch(error => this.#emit("error", error));
         await peer.chain;
+    }
+
+    /** The viewer side of a peer's native screen share; failures end only that picture. */
+    #screenSub(uid, peer) {
+        peer.screenSub ||= new ScreenSubReceiver({
+            e2ee: this.e2ee, config: () => this.rtc, peerClientID: () => this.#clientOf(uid),
+            send: (type, sdp) => this.#send(uid, type, sdp, SCREEN_SUB_REPLY),
+            onTrack: track => {
+                if (this.peers.get(uid) !== peer) return;
+                if (track.kind === "audio") {
+                    peer.audio ||= Object.assign(document.createElement("audio"), { autoplay: true, hidden: true });
+                    if (!peer.audio.isConnected) document.body.append(peer.audio);
+                    peer.audio.muted = this.deafened;
+                    const stream = peer.audio.srcObject || new MediaStream();
+                    stream.addTrack(track);
+                    peer.audio.srcObject = stream;
+                    peer.audio.play().catch(() => {});
+                    return;
+                }
+                peer.video ||= {};
+                if (!("mainScreen" in peer)) peer.mainScreen = peer.video.screen;
+                peer.video.screen = track;
+                this.#emit("state");
+            },
+            onClose: () => {
+                if ("mainScreen" in peer) { peer.video.screen = peer.mainScreen; delete peer.mainScreen; }
+                this.#emit("state");
+            },
+        });
+        return peer.screenSub;
     }
 
     /** Bytes sent and received across this call's peers. */

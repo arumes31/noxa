@@ -100,7 +100,28 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 			return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "internal error"})
 		}
 	}
-	var rejection string
+	// A presented resume token continues an earlier session of this identity
+	// (an ephemeral guest gets its old guest identity back). Everything below
+	// is still checked afresh: bans, devices, capacity and channel access.
+	if client.handoverRequested() {
+		return s.enterHandoverStandby(client, id)
+	}
+	resumed := s.claimResume(ctx, client, id.uniqueID)
+	if hook := afterHandoverTakeover; hook != nil && client.handoverCommitting() {
+		hook()
+	}
+	if resumed == nil && client.handoverCommitting() {
+		// The session ended or was resumed elsewhere meanwhile: never let a
+		// commit become a second, fresh session.
+		_ = s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: netproto.ReasonHandoverUnavailable})
+		return errHandoverUnavailable
+	}
+	var parked *resumeParked
+	if resumed != nil {
+		parked = resumed.parked
+		id.uniqueID = parked.uniqueID
+	}
+	var rejection, rejectionLabel, keptToken string
 	err := s.withRolePolicy(ctx, func(ctx context.Context) error {
 		s.roleMetadataMu.Lock()
 		defer s.roleMetadataMu.Unlock()
@@ -116,6 +137,7 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 			return err
 		}
 		if rejection != "" {
+			rejectionLabel = "banned"
 			return authorization.ErrRoleForbidden
 		}
 		rejection, err = s.sessionDeviceRejection(ctx, client, id.uniqueID)
@@ -123,6 +145,7 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 			return err
 		}
 		if rejection != "" {
+			rejectionLabel = "device_revoked"
 			return authorization.ErrRoleForbidden
 		}
 		// A role manager may have enrolled this proven identity while its
@@ -136,30 +159,69 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 				return err
 			}
 		}
+		if id.userID > 0 {
+			// Every login path of the account ends here: password, identity
+			// key, linked device, resume and handover commit.
+			if limited, err := s.integrationOnly(ctx, id.uniqueID); err != nil {
+				return err
+			} else if limited {
+				rejection, rejectionLabel = integrationOnlyReason, "integration_only"
+				return authorization.ErrRoleForbidden
+			}
+		}
 		if id.guest && client.isWebTransport() {
 			if allowed, _ := s.WebGuestLoginPolicy(); !allowed {
-				rejection = "guest login is disabled on this server"
+				rejection, rejectionLabel = "guest login is disabled on this server", "guest_disabled"
 				return authorization.ErrRoleForbidden
 			}
 		}
 		// Metadata serialization makes capacity check and publication atomic.
 		// Idle sockets are deliberately excluded from the configured user limit.
-		if max := s.EffectiveMaxClients(ctx); max > 0 && s.authenticatedClientCount() >= max {
-			rejection = "server is full"
+		// Sessions are counted by client ID, live or reserved for a handover
+		// commit, each once; a commit does not count the session it takes over.
+		if max := s.EffectiveMaxClients(ctx); max > 0 && s.sessionCount(client.handoverTarget()) >= max {
+			rejection, rejectionLabel = "server is full", "full"
+			return authorization.ErrRoleForbidden
+		}
+		if id.userID == 0 && s.guestSessionsFrom(client) >= s.guestSessionsPerAddress() {
+			rejection, rejectionLabel = "too many guest sessions from your address", "guest_limit"
 			return authorization.ErrRoleForbidden
 		}
 		if id.customName || client.isWebTransport() {
 			id.nickname = s.dedupeNickname(id.nickname, client.isWebTransport(), "")
 		}
+		if parked != nil {
+			if _, stale := s.deps.State.GetClient(parked.clientID); stale || !s.adoptClientID(client, parked.clientID) {
+				parked = nil
+			}
+		}
 		client.setIdentity(id.uniqueID, id.nickname, id.userID, id.bot)
+		s.deps.SpeechNames.Touch(id.nickname) // keeps this name's clips from retention
 		s.publishAuthenticatedSession(ctx, client, id)
+		s.releaseHandoverSlot(client) // now counted as a session, atomically
+		if token := client.handoverToken(); token != "" && parked != nil {
+			// A handover commit keeps the token both processes hold, and
+			// registers it at once: a failure after publication (or a lost
+			// reply) still leaves the session resumable with it.
+			keptToken = s.resume.reissue(client, id.uniqueID, resumeBinding(id.uniqueID, client.sessionKey()), token)
+		}
+		if parked != nil {
+			s.restoreResumedSession(ctx, client, parked, id.guest)
+			key, _ := client.presenceSessionKey()
+			s.presence.dropKept(key, client.ID)
+		}
 		return nil
 	})
 	if err != nil {
+		if resumed != nil {
+			// Refused before publication (full, banned, ...): a retry within
+			// the grace window may still resume; every check runs again then.
+			s.resume.reinstate(resumed)
+		}
 		if rejection == "" {
 			rejection = "internal error"
 		} else {
-			s.metricsSink().IncAuthFailure("tcp", "banned")
+			s.metricsSink().IncAuthFailure("tcp", rejectionLabel)
 		}
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: rejection})
 	}
@@ -197,10 +259,23 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 		Nickname:           id.nickname,
 		Guest:              id.guest,
 		TLSFingerprint:     s.tlsFingerprint,
-		Capabilities:       []string{netproto.CapabilityLobbyPrivacy, netproto.CapabilityLinkPreview, netproto.CapabilityAudioState, netproto.CapabilityVoiceTelemetry, netproto.CapabilityStreamVideoQuality, netproto.CapabilityStreamDiagnostics, netproto.CapabilityStreamSourceQuality, netproto.CapabilityStreamCodec, netproto.CapabilityStreamHEVC, netproto.CapabilityStreamCodecRefresh, netproto.CapabilityStreamReceiverRecovery, netproto.CapabilityConversationActivity},
+		Capabilities:       []string{netproto.CapabilityIngressShield, netproto.CapabilityLobbyPrivacy, netproto.CapabilityLinkPreview, netproto.CapabilityAudioState, netproto.CapabilityVoiceTelemetry, netproto.CapabilityStreamVideoQuality, netproto.CapabilityStreamDiagnostics, netproto.CapabilityStreamSourceQuality, netproto.CapabilityStreamCodec, netproto.CapabilityStreamHEVC, netproto.CapabilityStreamCodecRefresh, netproto.CapabilityStreamReceiverRecovery, netproto.CapabilityConversationActivity, netproto.CapabilityHandover, netproto.CapabilityFastHeartbeat},
+	}
+	s.announceClientVersions(&resp)
+	if keptToken != "" {
+		resp.ResumeToken = keptToken
+	} else {
+		resp.ResumeToken = s.resume.issue(client, id.uniqueID, resumeBinding(id.uniqueID, client.sessionKey()))
+	}
+	resp.Resumed = parked != nil
+	if s.deps.SpeechNames.Enabled() {
+		resp.Capabilities = append(resp.Capabilities, netproto.CapabilitySpokenNames)
 	}
 	if s.deps.Relay != nil {
 		resp.Capabilities = append(resp.Capabilities, netproto.CapabilityManagedRelay)
+	}
+	if _, ok := s.deps.Voice.(nativePeerBackend); ok {
+		resp.Capabilities = append(resp.Capabilities, netproto.CapabilityNativeMediaPeer)
 	}
 	if s.deps.Devices != nil {
 		if s.cfg.Web.Enabled {
@@ -244,6 +319,13 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 		return err
 	}
 
+	// A shutdown announced before this login still applies to it.
+	if payload, ok := s.pendingShutdownEvent(time.Now()); ok {
+		if err := s.writeRoleBroadcastInContext(ctx, client, payload); err != nil {
+			return err
+		}
+	}
+
 	// (133) active announcement, if any — after the snapshot so clients
 	// process it as the first live event. It stays here rather than moving
 	// behind key publish: deliverScopeKey skips clients that never published
@@ -263,19 +345,45 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 	}
 
 	// Guests have no users row, so no offline spool (spool inserts require a
-	// users.id).
+	// users.id). The replay takes no policy lease (see deliverSpooled).
+	if !id.guest {
+		s.deliverSpooled(ctx, client, id.userID)
+	}
 	return s.withRoleSession(ctx, client, func(ctx context.Context) error {
-		if !id.guest {
-			s.deliverSpooled(ctx, client, id.userID)
-		}
-
 		// Arm the rules gate after identity and the tree reach the client.
 		s.sendPendingRules(ctx, client, id.guest)
+		if parked != nil {
+			// The same client ID simply continues: observers' snapshots lose
+			// the kept place's badge, with no join or reconnect cue.
+			s.broadcastEvent(eventUserJoined, userEvent{
+				ClientID: client.ID,
+				UniqueID: id.uniqueID,
+				Nickname: id.nickname,
+				OnMobile: client.isWebTransport(),
+				Resumed:  true,
+			})
+			// The client also gets the restored channel's key with its current
+			// encryption key (it publishes it again too; a duplicate is harmless).
+			if member, ok := s.deps.State.GetClient(client.ID); ok && member.ChannelID > 0 {
+				if err := s.deliverScopeKey(ctx, client, member.ChannelID); err != nil {
+					s.logger.Debug("channel key after resume", zap.Error(err))
+				}
+			}
+			s.resumeStreamWatches(client, parked)
+			return nil
+		}
+		key, _ := client.presenceSessionKey()
+		now := time.Now()
+		overlapping := s.markReplacedSessions(client, now)
+		returned := s.presence.noteReturn(client.ID, key, now)
+		reconnected := !returned && s.presence.noteJoin(client.ID, key, overlapping, now)
 		s.broadcastEvent(eventUserJoined, userEvent{
-			ClientID: client.ID,
-			UniqueID: id.uniqueID,
-			Nickname: id.nickname,
-			OnMobile: client.isWebTransport(),
+			ClientID:    client.ID,
+			UniqueID:    id.uniqueID,
+			Nickname:    id.nickname,
+			OnMobile:    client.isWebTransport(),
+			Reconnected: reconnected,
+			Returned:    returned,
 		})
 		return nil
 	})

@@ -3,9 +3,12 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -34,6 +37,7 @@ type PushStore interface {
 	SetPushFilters(ctx context.Context, principal, deviceID string, filters []byte) error
 	PushSubscriptionForDevice(ctx context.Context, principal, deviceID string) (store.PushSubscription, error)
 	PushSubscriptions(ctx context.Context, principal string) ([]store.PushSubscription, error)
+	PushAccounts(ctx context.Context) ([]store.PushAccount, error)
 	DeletePushSubscription(ctx context.Context, principal, deviceID string) error
 	DeletePushEndpoint(ctx context.Context, endpoint string) error
 	RecordPushResult(ctx context.Context, endpoint string, ok bool, maxFailures int) error
@@ -44,8 +48,11 @@ const (
 	pushDesktopActiveWindow = 2 * time.Minute
 	pushMaxFailures         = 5
 	// pushShownMemory bounds how long a sent notification can be cleared.
-	pushShownMemory  = 24 * time.Hour
-	pushConcurrency  = 16
+	pushShownMemory = 24 * time.Hour
+	pushConcurrency = 16
+	// pushPerUser caps one account's sends in flight, so its devices cannot
+	// hold every global slot.
+	pushPerUser      = 2
 	pushCallTTL      = 30 * time.Second
 	pushMessageTTL   = 24 * time.Hour
 	pushSendDeadline = 20 * time.Second
@@ -81,6 +88,9 @@ type pushNotice struct {
 }
 
 type pushPayload struct {
+	// To is the receiving account, so a browser that meanwhile holds another
+	// account drops the notification.
+	To    string `json:"to,omitempty"`
 	Kind  string `json:"kind"`
 	Tag   string `json:"tag"`
 	From  string `json:"from,omitempty"`
@@ -104,22 +114,26 @@ type pushState struct {
 	shown     map[pushKey]time.Time
 	lastSweep time.Time
 	sem       chan struct{}
-	// reachable remembers accounts whose phones subscribed since start, so
-	// a mention can reach a phone whose app is closed.
-	reachable map[string]pushAccount
+	// userSem holds each recipient account's slots while it has sends
+	// waiting or in flight.
+	userSem map[string]*userSlots
 }
 
-type pushAccount struct {
-	nickname string
-	userID   int64
+type userSlots struct {
+	ch   chan struct{}
+	refs int
 }
+
+// errPushNotSent reports that the context ended while the send waited for a
+// slot: nothing reached the push service, so it is not a delivery failure.
+var errPushNotSent = errors.New("push not sent: no send slot before the deadline")
 
 func newPushState() *pushState {
 	return &pushState{
-		pending:   make(map[pushKey]*pendingPush),
-		shown:     make(map[pushKey]time.Time),
-		sem:       make(chan struct{}, pushConcurrency),
-		reachable: make(map[string]pushAccount),
+		pending: make(map[pushKey]*pendingPush),
+		shown:   make(map[pushKey]time.Time),
+		sem:     make(chan struct{}, pushConcurrency),
+		userSem: make(map[string]*userSlots),
 	}
 }
 
@@ -133,8 +147,11 @@ func (s *TCPServer) pushStore() (PushStore, bool) {
 
 // pushTopic maps a tag to an RFC 8030 topic, so a newer push for the same
 // conversation (including a clear) replaces one the service still holds.
-func pushTopic(tag string) string {
-	sum := sha256.Sum256([]byte(tag))
+// The topic travels in clear, so it is keyed with the subscription's private
+// auth secret: the push service cannot link it to a conversation or match it
+// across subscriptions.
+func pushTopic(auth []byte, tag string) string {
+	sum := sha256.Sum256(append(append([]byte(nil), auth...), tag...))
 	return base64.RawURLEncoding.EncodeToString(sum[:24])
 }
 
@@ -203,7 +220,7 @@ func (s *TCPServer) pushNotify(principal string, n pushNotice) {
 				s.schedulePush(sub, n)
 				continue
 			}
-			s.deliverPush(ctx, sub, n)
+			s.deliverPushWithin(sub, n)
 		}
 	}()
 }
@@ -293,54 +310,86 @@ func (s *TCPServer) schedulePush(sub store.PushSubscription, n pushNotice) {
 	s.push.pending[key] = p
 }
 
+// deliverPushWithin gives one subscription its own send budget, so retries
+// for a slow device cannot use up the time of the devices after it.
+func (s *TCPServer) deliverPushWithin(sub store.PushSubscription, n pushNotice) {
+	ctx, cancel := context.WithTimeout(context.Background(), pushSendDeadline)
+	defer cancel()
+	s.deliverPush(ctx, sub, n)
+}
+
+// pushRecordTimeout bounds bookkeeping after a send, which may run after the
+// send's own deadline has passed.
+const pushRecordTimeout = 5 * time.Second
+
 func (s *TCPServer) deliverPush(ctx context.Context, sub store.PushSubscription, n pushNotice) {
 	pushes, ok := s.pushStore()
 	if !ok {
 		return
 	}
+	// A banned account gets no notifications (the lookup sign-in uses), also
+	// not one scheduled before the ban; a temporary ban simply ends.
+	if s.deps.Auth != nil {
+		if ban, err := s.deps.Auth.LookupActiveBan(ctx, sub.Principal, ""); err != nil || ban != nil {
+			return
+		}
+	}
 	// A notice can wait behind desktop activity or another send. Re-read the
 	// subscription so a later mute, sign-out or privacy change takes effect.
+	// This check lets filtered notices skip the slot queue; prepare repeats it
+	// once the slots are held.
 	current, err := pushes.PushSubscriptionForDevice(ctx, sub.Principal, sub.DeviceID)
 	if err != nil || pushFiltered(current.Filters, n, time.Now()) {
 		return
 	}
 	sub = current
-	payload := pushPayload{Kind: n.Kind, Tag: n.Tag, Video: n.Video, At: time.Now().Unix()}
-	if !sub.HideDetails {
-		payload.From, payload.Place = n.From, n.Place
+	// prepare runs for each attempt after both slots are acquired, so a
+	// mute or HideDetails set while the send waited still applies.
+	prepare := func(ctx context.Context) (webpush.Subscription, webpush.Message, error) {
+		current, err := pushes.PushSubscriptionForDevice(ctx, sub.Principal, sub.DeviceID)
+		if err != nil || pushFiltered(current.Filters, n, time.Now()) {
+			return webpush.Subscription{}, webpush.Message{}, errPushNotSent
+		}
+		sub = current
+		payload := pushPayload{To: sub.Principal, Kind: n.Kind, Tag: n.Tag, Video: n.Video, At: time.Now().Unix()}
+		if !sub.HideDetails {
+			payload.From, payload.Place = n.From, n.Place
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return webpush.Subscription{}, webpush.Message{}, errPushNotSent
+		}
+		msg := webpush.Message{Payload: body, TTL: pushMessageTTL, Urgency: webpush.UrgencyNormal, Topic: pushTopic(sub.Auth, n.Tag)}
+		switch n.Kind {
+		case pushKindCall:
+			msg.TTL, msg.Urgency = pushCallTTL, webpush.UrgencyHigh
+		case pushKindClear:
+			msg.TTL = time.Hour
+		}
+		return webpush.Subscription{Endpoint: sub.Endpoint, P256dh: sub.P256dh, Auth: sub.Auth}, msg, nil
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	msg := webpush.Message{Payload: body, TTL: pushMessageTTL, Urgency: webpush.UrgencyNormal, Topic: pushTopic(n.Tag)}
-	switch n.Kind {
-	case pushKindCall:
-		msg.TTL, msg.Urgency = pushCallTTL, webpush.UrgencyHigh
-	case pushKindClear:
-		msg.TTL = time.Hour
-	}
-	select {
-	case s.push.sem <- struct{}{}:
-		defer func() { <-s.push.sem }()
-	case <-ctx.Done():
-		return
-	}
-	err = s.deps.Push.Send(ctx, webpush.Subscription{Endpoint: sub.Endpoint, P256dh: sub.P256dh, Auth: sub.Auth}, msg)
+	err = s.sendPushWithRetry(ctx, sub.Principal, prepare)
+	recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), pushRecordTimeout)
+	defer cancelRecord()
 	switch {
 	case errors.Is(err, webpush.ErrGone):
-		if err := pushes.DeletePushEndpoint(ctx, sub.Endpoint); err != nil {
+		s.metricsSink().IncPushDelivery("gone")
+		if err := pushes.DeletePushEndpoint(recordCtx, sub.Endpoint); err != nil {
 			s.logger.Warn("dropping expired push subscription failed", zap.Error(err))
 		}
 		return
+	case errors.Is(err, context.Canceled), errors.Is(err, errPushNotSent):
+		return // shutdown, a superseded notice or no slot: not a delivery failure
 	case err != nil:
-		s.logger.Debug("push delivery failed", zap.String("device_id", sub.DeviceID), zap.Error(err))
-		if err := pushes.RecordPushResult(ctx, sub.Endpoint, false, pushMaxFailures); err != nil {
-			s.logger.Warn("recording push failure failed", zap.Error(err))
+		s.metricsSink().IncPushDelivery("failed")
+		s.logger.Info("push delivery failed", zap.String("device_id", sub.DeviceID), zap.Error(err))
+		if recordErr := pushes.RecordPushResult(recordCtx, sub.Endpoint, false, pushMaxFailures); recordErr != nil {
+			s.logger.Warn("recording push failure failed", zap.Error(recordErr), zap.NamedError("delivery_error", err))
 		}
 		return
 	}
-	_ = pushes.RecordPushResult(ctx, sub.Endpoint, true, pushMaxFailures)
+	s.metricsSink().IncPushDelivery("ok")
+	_ = pushes.RecordPushResult(recordCtx, sub.Endpoint, true, pushMaxFailures)
 	key := pushKey{sub.DeviceID, n.Tag}
 	now := time.Now()
 	s.push.mu.Lock()
@@ -398,7 +447,7 @@ func (s *TCPServer) pushClear(principal, tag, skipDevice string) {
 			_, wasShown := s.push.shown[key]
 			s.push.mu.Unlock()
 			if wasShown && sub.DeviceID != skipDevice && !silentPushRevokes(sub.Endpoint) {
-				s.deliverPush(ctx, sub, pushNotice{Kind: pushKindClear, Tag: tag})
+				s.deliverPushWithin(sub, pushNotice{Kind: pushKindClear, Tag: tag})
 			}
 		}
 	}()
@@ -457,11 +506,6 @@ func (s *TCPServer) handlePushRequest(ctx context.Context, client *Client, r net
 	pushes, ok := s.pushStore()
 	if !ok {
 		return s.writeMessage(client, netproto.MsgDeviceResult, netproto.DeviceResult{Action: r.Action, Preferences: &netproto.PushPreferences{}})
-	}
-	if nick := client.nickname(); nick != "" {
-		s.push.mu.Lock()
-		s.push.reachable[principal] = pushAccount{nickname: nick, userID: client.userID()}
-		s.push.mu.Unlock()
 	}
 	prefs := func() (*netproto.PushPreferences, error) {
 		sub, err := pushes.PushSubscriptionForDevice(ctx, principal, deviceID)
@@ -541,9 +585,11 @@ const maxMentionPushes = 200
 
 // pushMentions notifies mentioned members' phones. mentioned holds members
 // resolved among online sessions; phones whose app is closed are matched by
-// nickname and must be allowed to view the channel themselves.
+// the stored name of each account with a push subscription, and the account
+// must be allowed to view the channel itself.
 func (s *TCPServer) pushMentions(ctx context.Context, client *Client, channelID int64, body string, mentioned ...[]string) {
-	if _, ok := s.pushStore(); !ok {
+	pushes, ok := s.pushStore()
+	if !ok {
 		return
 	}
 	targets := make(map[string]bool)
@@ -554,14 +600,16 @@ func (s *TCPServer) pushMentions(ctx context.Context, client *Client, channelID 
 	}
 	lower := strings.ToLower(body)
 	if strings.Contains(lower, "@") {
-		s.push.mu.Lock()
-		candidates := make(map[string]pushAccount)
-		for principal, account := range s.push.reachable {
-			if !targets[principal] && mentionsNickname(lower, account.nickname) {
-				candidates[principal] = account
+		accounts, err := pushes.PushAccounts(ctx)
+		if err != nil {
+			s.logger.Warn("loading push accounts failed", zap.Error(err))
+		}
+		candidates := make(map[string]store.PushAccount)
+		for _, account := range accounts {
+			if !targets[account.Principal] && mentionsNickname(lower, account.Nickname) {
+				candidates[account.Principal] = account
 			}
 		}
-		s.push.mu.Unlock()
 		if len(candidates) > 0 {
 			_ = s.withRolePolicy(ctx, func(ctx context.Context) error {
 				lease, ok := ctx.Value(roleLeaseKey{}).(roleLease)
@@ -569,7 +617,7 @@ func (s *TCPServer) pushMentions(ctx context.Context, client *Client, channelID 
 					return nil
 				}
 				for principal, account := range candidates {
-					if account.userID > 0 && lease.evaluator.Evaluate(account.userID, channelID, authorization.ViewChannel).Allowed {
+					if account.UserID > 0 && lease.evaluator.Evaluate(account.UserID, channelID, authorization.ViewChannel).Allowed {
 						targets[principal] = true
 					}
 				}
@@ -593,4 +641,106 @@ func (s *TCPServer) pushMentions(ctx context.Context, client *Client, channelID 
 		s.pushNotify(uid, pushNotice{Kind: pushKindMention, Tag: tag, From: client.nickname(), Place: place})
 		sent++
 	}
+}
+
+// pushRetryDelays are the waits before each retry when the push service
+// gives no Retry-After. Retries stay inside the caller's deadline.
+var pushRetryDelays = []time.Duration{2 * time.Second, 6 * time.Second}
+
+// sendPushWithRetry sends once and retries a temporary failure (429, 5xx or
+// a network error) up to len(pushRetryDelays) times, honouring Retry-After.
+// The send slot is held only while a request is in flight. A wait that would
+// pass the context deadline ends the attempts with the last error, as does
+// a retry that gets no slot: errPushNotSent means no attempt was made at all.
+func (s *TCPServer) sendPushWithRetry(ctx context.Context, principal string, prepare pushPrepare) error {
+	var last error
+	for attempt := 0; ; attempt++ {
+		err := s.sendPushOnce(ctx, principal, prepare)
+		if errors.Is(err, errPushNotSent) && last != nil {
+			return last
+		}
+		last = err
+		if err == nil || attempt >= len(pushRetryDelays) || !pushRetryable(err) {
+			return err
+		}
+		delay := pushRetryDelays[attempt]
+		var status *webpush.StatusError
+		if errors.As(err, &status) && status.RetryAfter > 0 {
+			delay = status.RetryAfter
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < delay {
+			return err
+		}
+		s.metricsSink().IncPushDelivery("retry")
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+}
+
+// pushPrepare builds one attempt's request from the current subscription, or
+// returns errPushNotSent when the notice should no longer be sent.
+type pushPrepare func(ctx context.Context) (webpush.Subscription, webpush.Message, error)
+
+// sendPushOnce takes one of the recipient account's slots, then a global
+// slot, so an account's extra sends wait without holding global slots.
+func (s *TCPServer) sendPushOnce(ctx context.Context, principal string, prepare pushPrepare) error {
+	s.push.mu.Lock()
+	user := s.push.userSem[principal]
+	if user == nil {
+		user = &userSlots{ch: make(chan struct{}, pushPerUser)}
+		s.push.userSem[principal] = user
+	}
+	user.refs++
+	s.push.mu.Unlock()
+	defer func() {
+		s.push.mu.Lock()
+		if user.refs--; user.refs == 0 {
+			delete(s.push.userSem, principal)
+		}
+		s.push.mu.Unlock()
+	}()
+	select {
+	case user.ch <- struct{}{}:
+		defer func() { <-user.ch }()
+	case <-ctx.Done():
+		return errPushNotSent
+	}
+	select {
+	case s.push.sem <- struct{}{}:
+		defer func() { <-s.push.sem }()
+	case <-ctx.Done():
+		return errPushNotSent
+	}
+	sub, msg, err := prepare(ctx)
+	if err != nil {
+		return err
+	}
+	return s.deps.Push.Send(ctx, sub, msg)
+}
+
+// pushRetryable reports a failure worth retrying: a temporary status from the
+// push service, or a transport error that is not the caller giving up.
+func pushRetryable(err error) bool {
+	if errors.Is(err, webpush.ErrGone) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var status *webpush.StatusError
+	if errors.As(err, &status) {
+		return status.Retryable()
+	}
+	// A certificate the push service presents will not verify on a retry.
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var verification *tls.CertificateVerificationError
+	if errors.As(err, &unknownAuthority) || errors.As(err, &hostname) || errors.As(err, &invalid) || errors.As(err, &verification) {
+		return false
+	}
+	var network net.Error
+	return errors.As(err, &network)
 }

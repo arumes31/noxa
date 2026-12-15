@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -84,17 +85,22 @@ func TestLoginFailureLimiterEvictionPreservesActiveLockouts(t *testing.T) {
 		MaxFailures:     1,
 		LockoutDuration: time.Minute,
 		FailureTTL:      time.Hour,
-		MaxEntries:      1,
+		MaxEntries:      2,
 		Now:             func() time.Time { return now },
 	})
 	lockedScope := LoginFailureScope("tcp", "locked")
+	sourceScope := LoginFailureScope("tcp:192.0.2.1", "")
 	locked.RecordFailure(lockedScope)
+	locked.RecordFailure(sourceScope)
 	locked.RecordFailure(LoginFailureScope("tcp", "new"))
 	if locked.Allowed(lockedScope) {
-		t.Fatal("active lockout was evicted under capacity pressure")
+		t.Fatal("a principal lockout was evicted before a source lockout")
 	}
-	if len(locked.entries) != 1 {
-		t.Fatalf("locked entries = %d, want 1", len(locked.entries))
+	if !locked.Allowed(sourceScope) {
+		t.Fatal("the source lockout was not the one evicted")
+	}
+	if len(locked.entries) != 2 {
+		t.Fatalf("locked entries = %d, want 2", len(locked.entries))
 	}
 }
 
@@ -120,7 +126,9 @@ func TestLoginFailureScopeNormalizesComponents(t *testing.T) {
 	}
 }
 
-func TestLoginFailureLimiterSaturationFailsClosedForNewScopes(t *testing.T) {
+// Principal lockouts on invented names must not fill the table and refuse
+// every new caller: the one expiring soonest makes room.
+func TestLoginFailureLimiterPrincipalLockoutsCannotFillTheTable(t *testing.T) {
 	now := time.Date(2026, time.August, 21, 12, 0, 0, 0, time.UTC)
 	limiter := NewLoginFailureLimiter(LoginFailureLimiterConfig{
 		MaxFailures:     1,
@@ -129,14 +137,80 @@ func TestLoginFailureLimiterSaturationFailsClosedForNewScopes(t *testing.T) {
 		MaxEntries:      2,
 		Now:             func() time.Time { return now },
 	})
-	limiter.RecordFailure(LoginFailureScope("tcp", "first"))
-	limiter.RecordFailure(LoginFailureScope("tcp", "second"))
+	first := LoginFailureScope("tcp", "first")
+	second := LoginFailureScope("tcp", "second")
+	limiter.RecordFailure(first)
+	now = now.Add(time.Second)
+	limiter.RecordFailure(second)
 	newScope := LoginFailureScope("tcp", "third")
-	if limiter.Allowed(newScope) {
-		t.Fatal("new scope was allowed when every bounded entry was actively locked")
+	attempt, ok := limiter.Reserve(newScope)
+	if !ok {
+		t.Fatal("principal lockouts filled the table and refused a new scope")
 	}
-	if _, ok := limiter.Reserve(newScope); ok {
-		t.Fatal("new scope reserved KDF work when every bounded entry was actively locked")
+	attempt.Cancel()
+	if !limiter.Allowed(first) || limiter.Allowed(second) {
+		t.Fatal("eviction did not pick the principal lockout expiring soonest")
+	}
+	// Every slot held by KDF work in flight still fails closed.
+	busy := NewLoginFailureLimiter(LoginFailureLimiterConfig{MaxEntries: 1, Now: func() time.Time { return now }})
+	held, ok := busy.Reserve(first)
+	if !ok {
+		t.Fatal("first reservation rejected")
+	}
+	defer held.Cancel()
+	if _, ok := busy.Reserve(second); ok {
+		t.Fatal("a reservation evicted KDF work in flight")
+	}
+}
+
+func TestLoginFailureLimiterReportsBusySlotsApartFromLockout(t *testing.T) {
+	limiter := NewLoginFailureLimiter(LoginFailureLimiterConfig{MaxFailures: 1, MaxConcurrentKDF: 2})
+	locked := LoginFailureScope("tcp", "locked")
+	attempt, ok, busy := limiter.ReservePassword(locked)
+	if !ok || busy {
+		t.Fatalf("free limiter: ok=%v busy=%v", ok, busy)
+	}
+	attempt.Fail()
+	held, ok := limiter.Reserve(LoginFailureScope("tcp", "a"))
+	if !ok {
+		t.Fatal("reservation rejected")
+	}
+	defer held.Cancel()
+	other, ok := limiter.Reserve(LoginFailureScope("tcp", "b"))
+	if !ok {
+		t.Fatal("reservation rejected")
+	}
+	defer other.Cancel()
+	if _, ok, busy := limiter.ReservePassword(LoginFailureScope("tcp", "c")); ok || !busy {
+		t.Fatalf("saturated KDF slots: ok=%v busy=%v, want refused as busy", ok, busy)
+	}
+	if _, ok, busy := limiter.ReservePassword(locked); ok || busy {
+		t.Fatalf("locked scope: ok=%v busy=%v, want refused as lockout", ok, busy)
+	}
+}
+
+func TestLoginFailureLimiterSignatureReservationTakesNoKDFSlot(t *testing.T) {
+	limiter := NewLoginFailureLimiter(LoginFailureLimiterConfig{MaxFailures: 1, MaxConcurrentKDF: 1})
+	held, ok := limiter.Reserve(LoginFailureScope("tcp", "busy"))
+	if !ok {
+		t.Fatal("reservation rejected")
+	}
+	defer held.Cancel()
+	source := LoginFailureScope("tcp:192.0.2.9", "")
+	attempt, ok := limiter.ReserveSignature(source)
+	if !ok {
+		t.Fatal("a saturated KDF pool locked a signature path out")
+	}
+	if _, ok := limiter.ReserveSignature(source); ok {
+		t.Fatal("a second signature check for the same scope ran concurrently")
+	}
+	attempt.Fail()
+	if _, ok := limiter.ReserveSignature(source); ok {
+		t.Fatal("a signature lockout was not enforced")
+	}
+	// Finishing a signature attempt released no KDF slot it never held.
+	if _, ok := limiter.Reserve(LoginFailureScope("tcp", "other")); ok {
+		t.Fatal("a signature attempt freed a KDF slot")
 	}
 }
 
@@ -397,5 +471,52 @@ func TestLoginFailureLimiterConcurrentAccessRemainsBounded(t *testing.T) {
 	wg.Wait()
 	if len(limiter.entries) > 32 {
 		t.Fatalf("entries = %d, cap = 32", len(limiter.entries))
+	}
+}
+
+func TestLoginFailureLimiterSourceLockoutsCannotFillTheTable(t *testing.T) {
+	now := time.Date(2026, time.November, 11, 12, 0, 0, 0, time.UTC)
+	limiter := NewLoginFailureLimiter(LoginFailureLimiterConfig{
+		MaxFailures:     1,
+		LockoutDuration: time.Minute,
+		FailureTTL:      time.Hour,
+		MaxEntries:      4,
+		Now:             func() time.Time { return now },
+	})
+	// An attacker locks more sources than the table holds.
+	for i := 0; i < 10; i++ {
+		now = now.Add(time.Second)
+		limiter.RecordFailure(LoginFailureScope(fmt.Sprintf("passkey:2001:db8:%x::/64", i), ""))
+	}
+	// A real user from a new source with a new principal can still try.
+	user := []string{LoginFailureScope("tcp:198.51.100.7", ""), LoginFailureScope("", "alice")}
+	attempt, ok := limiter.Reserve(user...)
+	if !ok {
+		t.Fatal("source lockouts filled the table and refused a new source")
+	}
+	attempt.Cancel()
+	// The newest source lockout is still in force.
+	if limiter.Allowed(LoginFailureScope("passkey:2001:db8:9::/64", "")) {
+		t.Fatal("the newest source lockout was evicted")
+	}
+}
+
+func TestLoginFailureLimiterPrincipalLockoutsSurviveSourcePressure(t *testing.T) {
+	now := time.Date(2026, time.November, 11, 12, 0, 0, 0, time.UTC)
+	limiter := NewLoginFailureLimiter(LoginFailureLimiterConfig{
+		MaxFailures:     1,
+		LockoutDuration: time.Minute,
+		FailureTTL:      time.Hour,
+		MaxEntries:      2,
+		Now:             func() time.Time { return now },
+	})
+	account := LoginFailureScope("tcp", "admin")
+	limiter.RecordFailure(account)
+	for i := 0; i < 10; i++ {
+		now = now.Add(time.Second)
+		limiter.RecordFailure(LoginFailureScope(fmt.Sprintf("ssh:2001:db8:%x::/64", i), ""))
+	}
+	if limiter.Allowed(account) {
+		t.Fatal("a principal lockout was evicted under source pressure")
 	}
 }

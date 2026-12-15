@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -43,7 +44,9 @@ type Server struct {
 	// IdleTimeout closes connections that send no command for this long.
 	// Defaults to 5 minutes.
 	IdleTimeout time.Duration
-	// MaxLineLength is the longest accepted command line. Defaults to 4096.
+	// MaxLineLength is the longest accepted command line. The default fits the
+	// largest valid command: 64 KiB of server text where JSON and query
+	// escaping turn one byte into up to seven, plus framing.
 	MaxLineLength int
 	// MaxLoginFailures is the number of failed logins from one scoped
 	// principal before it is locked out. Defaults to 5.
@@ -60,6 +63,9 @@ type Server struct {
 	// MaxConcurrentLoginKDF caps concurrent password verifications across all
 	// ServerQuery, SSH, and gRPC admin login attempts. Defaults to 8.
 	MaxConcurrentLoginKDF int
+	// AllowedPrefixes restricts source addresses for the raw and SSH
+	// listeners. Empty allows every source.
+	AllowedPrefixes []netip.Prefix
 
 	listener net.Listener
 
@@ -84,7 +90,7 @@ func New(addr string, logger *zap.Logger, backend Backend) *Server {
 		Addr:                   addr,
 		MaxConns:               10,
 		IdleTimeout:            5 * time.Minute,
-		MaxLineLength:          4096,
+		MaxLineLength:          defaultMaxLineLength,
 		MaxLoginFailures:       auth.DefaultLoginFailureMaxFailures,
 		LockoutDuration:        auth.DefaultLoginFailureLockout,
 		LoginFailureTTL:        auth.DefaultLoginFailureTTL,
@@ -174,6 +180,12 @@ func (s *Server) Start(ctx context.Context) error {
 			}
 		}
 
+		if !s.sourceAllowed(conn) {
+			s.logger.Warn("query connection refused: source not in query_allowed_cidrs",
+				zap.String("remote", conn.RemoteAddr().String()))
+			_ = conn.Close()
+			continue
+		}
 		if !s.registerConn(conn) {
 			s.logger.Warn("query connection refused: too many connections",
 				zap.String("remote", conn.RemoteAddr().String()))
@@ -207,6 +219,25 @@ func (s *Server) Close() error {
 	})
 	s.wg.Wait()
 	return err
+}
+
+// sourceAllowed reports whether conn's remote address is permitted by
+// AllowedPrefixes. Refused sources get no banner or error line.
+func (s *Server) sourceAllowed(conn net.Conn) bool {
+	if len(s.AllowedPrefixes) == 0 {
+		return true
+	}
+	addrPort, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err != nil {
+		return false
+	}
+	addr := addrPort.Addr().Unmap().WithZone("")
+	for _, prefix := range s.AllowedPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // registerConn adds conn to the active set if below the cap.
@@ -254,7 +285,7 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 		setReadDeadline:  conn.SetReadDeadline,
 		setWriteDeadline: conn.SetWriteDeadline,
 		closeTransport:   conn.Close,
-		remoteIP:         remoteIP(conn),
+		remoteIP:         auth.HostOnly(conn.RemoteAddr().String()),
 	})
 }
 
@@ -296,13 +327,15 @@ func (s *Server) runSession(ctx context.Context, sess *session) {
 	}
 }
 
+const defaultMaxLineLength = 512 * 1024
+
 var errQueryLineTooLong = errors.New("query command line too long")
 
 // readQueryLine bounds accumulation even when the peer never sends a newline.
 // One optional CR before LF does not count toward the command length.
 func readQueryLine(r *bufio.Reader, limit int) (string, error) {
 	if limit <= 0 {
-		limit = 4096
+		limit = defaultMaxLineLength
 	}
 	var line []byte
 	for {
@@ -325,13 +358,4 @@ func (sess *session) armIdleTimeout(d time.Duration) {
 	if d > 0 && sess.setReadDeadline != nil {
 		_ = sess.setReadDeadline(time.Now().Add(d))
 	}
-}
-
-// remoteIP extracts the host part of a connection's remote address.
-func remoteIP(conn net.Conn) string {
-	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
-	if err != nil {
-		return conn.RemoteAddr().String()
-	}
-	return host
 }

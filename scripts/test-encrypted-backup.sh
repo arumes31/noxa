@@ -33,4 +33,21 @@ if ROTATE_KEYS=1 sh "$repo/scripts/postgres-backup.sh"; then exit 1; fi
 if BACKUP_AGE_RECIPIENTS_FILE="$work/missing" sh "$repo/scripts/postgres-backup.sh"; then exit 1; fi
 [ "$(find "$work/out" -type f | wc -l)" -eq 1 ]
 [ -z "$(find /dev/shm -maxdepth 1 -type d -name 'noxa-backup.??????')" ]
-printf 'encrypted backup round-trip and failure boundaries passed\n'
+# A failed remote upload must not let retention delete the archives that never
+# reached the remote; the next run uploads them and only then prunes.
+touch -d '2000-01-01 00:00:00' "$archive"
+export RCLONE_CONFIG="$work/rclone.conf"
+: > "$RCLONE_CONFIG"
+if BACKUP_REMOTE=unconfigured:noxa sh "$repo/scripts/postgres-backup.sh" 2>/dev/null; then exit 1; fi
+[ -f "$archive" ]
+[ "$(find "$work/out" -type f | wc -l)" -eq 2 ]
+BACKUP_REMOTE="$work/remote/" sh "$repo/scripts/postgres-backup.sh"
+[ "$(find "$work/remote" -type f -name '*.tar.gz.age' | wc -l)" -eq 3 ]
+[ -f "$work/remote/$(basename "$archive")" ]
+[ ! -e "$archive" ]
+[ "$(find "$work/out" -type f | wc -l)" -eq 2 ]
+# Without a remote, retention still prunes by age alone.
+for file in "$work/out"/*.tar.gz.age; do touch -d '2000-01-01 00:00:00' "$file"; done
+sh "$repo/scripts/postgres-backup.sh"
+[ "$(find "$work/out" -type f | wc -l)" -eq 1 ]
+printf 'encrypted backup round-trip, failure boundaries and offsite retry passed\n'

@@ -19,7 +19,7 @@ UPDATE_LDFLAGS = \
 	-X noxa/internal/version.UpdateRepo=$(NOXA_UPDATE_REPO) \
 	-X noxa/internal/version.UpdatePublicKeys=$(NOXA_UPDATE_PUBLIC_KEYS)
 
-.PHONY: all build client-build run version version-check migrate proto tidy test cover fmt vet docker-build docker-run docker-stop compose-up compose-down compose-logs chaos chaos-webrtc profile-db query-load webrtc-load canary clean help
+.PHONY: all build client-build run version version-check migrate proto tidy test cover fmt vet docker-build compose-up compose-down compose-logs chaos chaos-webrtc profile-db webrtc-load canary clean help
 
 all: build
 
@@ -95,15 +95,7 @@ docker-build:
 		--build-arg NOXA_UPDATE_REPO=$(NOXA_UPDATE_REPO) \
 		-t $(NOXA_IMAGE) .
 
-## docker-run: run the $(NOXA_IMAGE) image with default ports published
-docker-run:
-	$(DOCKER) run --rm -p 12333:12333 -p 12334:12334/udp -p 12335:12335 -p 12336:12336 -p 12337:12337 $(NOXA_IMAGE)
-
-## docker-stop: stop and remove any running noxa containers
-docker-stop:
-	-$(DOCKER) rm -f noxa 2>/dev/null || true
-
-## compose-up: build and start the full stack (noxa + postgres + redis) detached
+## compose-up: build and start the full stack (noxa + postgres) detached
 compose-up:
 	@set -e; \
 	version_args="$$($(VERSION_TOOL) -format docker)"; \
@@ -129,10 +121,6 @@ chaos-webrtc:
 ## profile-db: EXPLAIN ANALYZE the hot chat and permission queries (701)
 profile-db:
 	psql "$(DATABASE_URL)" -v ON_ERROR_STOP=1 -f scripts/profile-hot-queries.sql
-
-## query-load: drive the ServerQuery listener at 5,000 requests/sec (934)
-query-load:
-	$(GO) run ./cmd/queryload -rate 5000
 
 ## webrtc-load: simulate 100 authenticated Opus publishers against the SFU (916)
 webrtc-load:

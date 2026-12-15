@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="412" viewBox="0 0 1200 412" role="img" aria-labelledby="title desc">
+  <title id="title">What noXa encrypts end to end</title>
+  <desc id="desc">End-to-end encrypted: direct messages and private groups with their attachments, channel voice, video and screen sharing, and private calls. Readable by the server: channel and global chat, forum posts, and metadata such as who talks to whom and when.</desc>
+
+  <rect width="1200" height="412" rx="26" fill="#0b0e11"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <g id="end-to-end" transform="translate(48 44)">
+      <rect width="540" height="324" rx="16" fill="#111417" stroke="#00f2ff" stroke-width="2"/>
+      <g transform="translate(32 30)" fill="none" stroke="#00f2ff" stroke-width="3">
+        <rect x="0" y="11" width="22" height="17" rx="3" fill="#00f2ff" stroke="none"/>
+        <path d="M5 11 V7 a6 6 0 0 1 12 0 V11"/>
+      </g>
+      <text x="68" y="56" font-size="28" font-weight="700" fill="#e1e2e7">End-to-end encrypted</text>
+      <text x="32" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#00f2ff">only the members' devices can read it</text>
+      <path d="M32 114 H508" stroke="#272a2e" stroke-width="2"/>
+      <g font-size="22" fill="#e1e2e7">
+        <text x="32" y="158">Direct messages and private groups</text>
+        <text x="32" y="202">Their attachments, edits and deletes</text>
+        <text x="32" y="246">Channel voice, video, screen sharing</text>
+        <text x="32" y="290">Private calls, direct and group</text>
+      </g>
+    </g>
+
+    <g id="server-readable" transform="translate(612 44)">
+      <rect width="540" height="324" rx="16" fill="#111417" stroke="#272a2e" stroke-width="2"/>
+      <g transform="translate(32 30)" fill="none" stroke="#849495" stroke-width="3">
+        <rect x="0" y="11" width="22" height="17" rx="3"/>
+        <path d="M5 11 V7 a6 6 0 0 1 11 -3"/>
+      </g>
+      <text x="68" y="56" font-size="28" font-weight="700" fill="#e1e2e7">Readable by the server</text>
+      <text x="32" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#849495">protected in transit by TLS only</text>
+      <path d="M32 114 H508" stroke="#272a2e" stroke-width="2"/>
+      <g font-size="22" fill="#b9cacb">
+        <text x="32" y="158">Channel and global chat</text>
+        <text x="32" y="202">Forum posts</text>
+        <text x="32" y="246">Who talks to whom, and when</text>
+        <text x="32" y="290">Message sizes and device lists</text>
+      </g>
+    </g>
+  </g>
+</svg>

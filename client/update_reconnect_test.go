@@ -109,17 +109,17 @@ func TestUpdateReconnectSnapshotUsesActiveConnection(t *testing.T) {
 	tab.cm.conn = local
 	tab.cm.displayName = "Daniel"
 	a.activate(active)
-	got := a.snapshotUpdateConnection()
+	got, _ := a.snapshotUpdateConnection()
 	if got == nil || got.ChannelID != 42 || got.Nickname != "account" || got.DisplayName != "Daniel" || got.Bookmark != "home" || got.Identity.PublicKey != id.PublicKey || got.Passwords != *tab.loginPasswords {
 		t.Fatal("active connection snapshot incomplete")
 	}
 	tab.reconnectSuppressed = true
-	if a.snapshotUpdateConnection() != nil {
+	if got, _ := a.snapshotUpdateConnection(); got != nil {
 		t.Fatal("intentional disconnect was captured")
 	}
 	tab.reconnectSuppressed = false
 	tab.cm.closed = true
-	if a.snapshotUpdateConnection() != nil {
+	if got, _ := a.snapshotUpdateConnection(); got != nil {
 		t.Fatal("closed socket was captured")
 	}
 }
@@ -129,18 +129,28 @@ func TestUpdateReconnectRequiresUpdateLaunchAndConsumesOnce(t *testing.T) {
 	defer func() { startedAfterUpdate = previous }()
 	for _, afterUpdate := range []bool{false, true} {
 		startedAfterUpdate = afterUpdate
-		t.Setenv(updateReconnectEnv, "invalid")
+		launchUpdateReconnect = "invalid"
 		a := newTabApp(t)
 		got := a.RestoreUpdateConnection()
 		if got["attempted"] != afterUpdate {
 			t.Fatalf("unexpected restore for update=%v: %v", afterUpdate, got)
 		}
-		if os.Getenv(updateReconnectEnv) != "" {
-			t.Fatal("handoff remained in process environment")
+		if launchUpdateReconnect != "" {
+			t.Fatal("handoff remained after consumption")
 		}
 		if a.RestoreUpdateConnection()["attempted"] != false {
 			t.Fatal("handoff consumed twice")
 		}
+	}
+}
+
+// The envelope leaves the environment at startup, before WebView2 starts.
+func TestLaunchUpdateReconnectLeavesEnvironment(t *testing.T) {
+	defer func() { launchUpdateReconnect = "" }()
+	t.Setenv(updateReconnectEnv, "sealed")
+	takeLaunchUpdateReconnect()
+	if _, present := os.LookupEnv(updateReconnectEnv); present || launchUpdateReconnect != "sealed" {
+		t.Fatal("reconnect envelope stayed inheritable")
 	}
 }
 

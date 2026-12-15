@@ -213,6 +213,7 @@ type Settings struct {
 	SpeechAdmin              bool            `json:"speech_admin"`
 	SpeechRemoval            bool            `json:"speech_removal"`
 	SpeechPermissions        bool            `json:"speech_permissions"`
+	SpeechNames              bool            `json:"speech_names"` // name clips from the server (default on)
 	SpeechEvents             map[string]bool `json:"speech_events,omitempty"`
 	EventSounds              map[string]bool `json:"event_sounds"`         // event name -> enabled
 	WhisperReplyHotkey       string          `json:"whisper_reply_hotkey"` // default "Ctrl+R"
@@ -256,6 +257,7 @@ type Settings struct {
 
 	// Security (wave 4a).
 	AllowPlaintext bool              `json:"allow_plaintext"`         // allow plaintext control connections (dev servers)
+	DisableQUIC    bool              `json:"disable_quic,omitempty"`  // connect over TCP only
 	E2EEVerified   map[string]string `json:"e2ee_verified,omitempty"` // uniqueID -> verified safety number
 
 	// Chat display (wave 5b).
@@ -269,6 +271,11 @@ type Settings struct {
 	SysKick               bool             `json:"sys_kick"`                // show kick system lines (default on)
 	LastReadChannels      map[string]int64 `json:"last_read_channels"`      // channelID -> last-read message id (121)
 	DismissedAnnouncement string           `json:"dismissed_announcement"`  // hash of the dismissed announcement (132)
+	SkipOwnDeleteConfirm  bool             `json:"skip_own_delete_confirm"` // delete own messages without asking (moderation always asks)
+
+	// Emoji picker (607): most recent first, favorites in the user's order.
+	EmojiRecents   []string `json:"emoji_recents,omitempty"`
+	EmojiFavorites []string `json:"emoji_favorites,omitempty"`
 
 	// Social & meta (wave 8b).
 	Contacts           []Contact `json:"contacts,omitempty"`      // (316)
@@ -292,6 +299,11 @@ type Settings struct {
 	// one is available, "off" = always plaintext. "" deliberately means auto
 	// so a settings file predating the option keeps the protected default.
 	IdentityKeyProtection string `json:"identity_key_protection,omitempty"`
+
+	// (501) Windows Action Center notifications; nil means on. Previews off
+	// shows "New message" without sender or text.
+	WindowsNotifications       *bool `json:"windows_notifications,omitempty"`
+	NativeNotificationPreviews *bool `json:"native_notification_previews,omitempty"`
 
 	// Notifications (wave 9).
 	NotifyMatrix   map[string]NotifyChannels  `json:"notify_matrix,omitempty"`  // (385) event -> outputs
@@ -317,7 +329,7 @@ func DefaultSettings() Settings {
 		NoiseSuppression:      true,
 		Volume:                100,
 		HotkeyPTT:             "",
-		HotkeyMute:            "Ctrl+M",
+		HotkeyMute:            "", // unbound: a reset must never bind mute to a Ctrl chord
 		HotkeyZen:             "Ctrl+Shift+Z",
 		Theme:                 "midnight",
 		UIFont:                "outfit",
@@ -350,6 +362,7 @@ func DefaultSettings() Settings {
 		SpeechAdmin:       true,
 		SpeechRemoval:     true,
 		SpeechPermissions: true,
+		SpeechNames:       true,
 		// (385) one entry per notification-matrix event plus the connection,
 		// channel, and voice-action cues. Legacy join/leave entries stay in the
 		// file so version-7 migration can preserve earlier choices.
@@ -455,15 +468,55 @@ func loadSettingsAt(path string) Settings {
 	}
 	defer func() { _ = root.Close() }()
 	data, err := root.ReadFile(name)
+	// The previous client may still be replacing the file while an update
+	// hands over; defaults taken now would overwrite the user's settings
+	// (hotkeys included) at the next save.
+	for try := 0; err != nil && !errors.Is(err, os.ErrNotExist) && try < 10; try++ {
+		time.Sleep(100 * time.Millisecond)
+		data, err = root.ReadFile(name)
+	}
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("settings: file unreadable, using defaults: %v", err)
+		}
 		return s
 	}
 	// Merge onto defaults so new fields added in later versions get their
 	// default values.
-	if err := json.Unmarshal(data, &s); err != nil {
-		return DefaultSettings()
+	var fields map[string]json.RawMessage
+	for {
+		err := json.Unmarshal(data, &s)
+		if err == nil {
+			break
+		}
+		// A setting of an unexpected type keeps its default as a whole (a
+		// half-decoded map would lose defaults); every other setting is
+		// still loaded and must not be thrown away with it.
+		var typeErr *json.UnmarshalTypeError
+		key, _, _ := strings.Cut(typeErrField(err, &typeErr), ".")
+		if fields == nil && typeErr != nil {
+			_ = json.Unmarshal(data, &fields)
+		}
+		if _, known := fields[key]; !known {
+			log.Printf("settings: file invalid, using defaults: %v", err)
+			return DefaultSettings()
+		}
+		log.Printf("settings: ignoring %q, unexpected type", key)
+		delete(fields, key)
+		if data, err = json.Marshal(fields); err != nil {
+			return DefaultSettings()
+		}
+		s = DefaultSettings()
 	}
 	return normalizeSettings(migrateSettings(s))
+}
+
+// typeErrField returns the path of the mistyped field, or "" for other errors.
+func typeErrField(err error, typeErr **json.UnmarshalTypeError) string {
+	if errors.As(err, typeErr) {
+		return (*typeErr).Field
+	}
+	return ""
 }
 
 // migrateSettings repairs a file written by an older client. A field the older
@@ -604,7 +657,33 @@ func normalizeSettings(s Settings) Settings {
 	s.SidebarWidth = normalizePanelWidth(s.SidebarWidth)
 	s.DetailsWidth = normalizePanelWidth(s.DetailsWidth)
 	s.ChatMaxLines = clampSetting(s.ChatMaxLines, 10, 5000)
+	s.EmojiRecents = boundedEmojiList(s.EmojiRecents, 24)
+	s.EmojiFavorites = boundedEmojiList(s.EmojiFavorites, 48)
 	return s
+}
+
+// boundedEmojiList keeps at most max unique, short emoji entries (a unicode
+// emoji or a ":custom:" token), dropping anything else.
+func boundedEmojiList(list []string, max int) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(list), max))
+	seen := make(map[string]struct{}, len(list))
+	for _, item := range list {
+		if item == "" || len(item) > 64 {
+			continue
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+		if len(out) == max {
+			break
+		}
+	}
+	return out
 }
 
 func clampSetting(value, min, max int) int {

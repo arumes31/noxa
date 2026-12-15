@@ -4,7 +4,9 @@ package webrtc
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
@@ -299,7 +301,7 @@ func TestKeyframeRequestOnJoinRequiresVideoConsumer(t *testing.T) {
 }
 
 // TestKeyframeRequestOnQualityChange verifies SetVideoQuality triggers a PLI
-// for the newly selected layer.
+// for the newly selected layer, only for video the subscriber watches.
 func TestKeyframeRequestOnQualityChange(t *testing.T) {
 	r := NewRouter(nil)
 	pub := &fakeRTCPWriter{}
@@ -308,11 +310,19 @@ func TestKeyframeRequestOnQualityChange(t *testing.T) {
 	r.JoinChannel(1, "viewer")
 	r.mu.Lock()
 	r.rtcpWriters["pub"] = pub
+	r.pubTracks["viewer"] = map[string]*pubTrack{"pub": {video: map[string]*pubSlot{SlotCam: {sender: &webrtc.RTPSender{}}}}}
 	r.mu.Unlock()
 	registerVideoSource(r, "pub", SlotCam, "f", 9001)
 	registerVideoSource(r, "pub", SlotCam, "q", 9003)
 
 	before := pub.pliCount()
+	if err := r.SetVideoQuality("viewer", "low"); err != nil {
+		t.Fatalf("SetVideoQuality: %v", err)
+	}
+	if got := pub.pliCount(); got != before {
+		t.Fatalf("unwatched camera asked for a keyframe: PLIs = %d", got)
+	}
+	activateTestWatch(r, "viewer", "pub", SlotCam)
 	if err := r.SetVideoQuality("viewer", "low"); err != nil {
 		t.Fatalf("SetVideoQuality: %v", err)
 	}
@@ -470,3 +480,24 @@ func TestOwnerKeyframeRequiresActivePublicationAndSource(t *testing.T) {
 		t.Fatal("stopped publication requested keyframe")
 	}
 }
+
+// The publish gate never waits, so it answers "no" while a policy commit is
+// in progress. Admission of a new track must retry instead of ending the
+// reader for good.
+func TestVideoAdmissionRetriesARefusedGate(t *testing.T) {
+	r := NewRouter(nil)
+	var calls atomic.Int32
+	r.SetVideoHandlers(func(string) bool { return calls.Add(1) > 3 })
+	r.JoinChannel(1, "publisher")
+	track := &fakeVideoTrack{
+		fakeTrackReader: fakeTrackReader{packets: []*rtp.Packet{makeAudioPacket(t, 1, -1)}},
+		ssrc:            9002,
+	}
+	r.ReadVideoLoop("publisher", SlotCam, track)
+	if calls.Load() < 4 {
+		t.Fatalf("admission gave up after %d gate calls", calls.Load())
+	}
+}
+
+// Tests that expect a denial should not wait out the production window.
+func init() { videoAdmissionWait = 500 * time.Millisecond }

@@ -1,4 +1,4 @@
-import { expect, test, chooseShareOption } from "./fixtures.js";
+import { expect, test, chooseShareOption, sharedModule } from "./fixtures.js";
 
 test.describe("Midnight workspace concepts", () => {
     test.beforeEach(async ({ page }) => {
@@ -2069,7 +2069,7 @@ test.describe("tab-bound chat sending and attachments", () => {
         test(`native activation cannot redirect ${kind}`, async ({ page }) => {
             if (kind === "upload") await attach(page);
             if (["reply", "save"].includes(kind)) {
-                await page.evaluate(kind => window.__noxaChat.addChat({ enc_verified: true, enc_mode: "server", id: 71, channel_id: 1, from: "Me", text: kind === "save" ? "[file:original.vcx#dGVzdA==#original.txt]" : "parent" }), kind);
+                await page.evaluate(kind => window.__noxaChat.addChat({ enc_verified: true, enc_mode: "server", id: 71, channel_id: 1, from: "Me", text: kind === "save" ? "[file:original.vcx#dGVzdA==#original.zip]" : "parent" }), kind);
                 if (kind === "reply") await page.locator('#chat-log button[title="reply"]').evaluate(button => button.click());
             }
             await page.evaluate(() => { window.__sendScope.nativeTab = "server-b"; });
@@ -2228,9 +2228,22 @@ test.describe("tab-bound chat sending and attachments", () => {
             expect(await page.evaluate(() => window.__sendScope.messages)).toEqual([]);
         });
     }
+    test("code blocks show line numbers, highlight lazily and copy only the code", async ({ page }) => {
+        await page.evaluate(() => {
+            window.runtime.ClipboardSetText = async value => { window.__copiedCode = value; return true; };
+            window.__noxaChat.addChat({ enc_verified: true, enc_mode: "server", id: 74, channel_id: 1, from: "Dev", text: "```rust\nfn main() {\n    println!(\"hi\");\n}\n```" });
+        });
+        const pre = page.locator('.msg[data-msg-id="74"] pre.md-pre');
+        await expect(pre.locator(".md-gutter")).toHaveText("1\n2\n3");
+        await expect(pre).toHaveAttribute("data-hl", "done");
+        await expect(pre.locator("code.hljs .hljs-keyword").first()).toHaveText("fn");
+        await pre.hover();
+        await pre.locator(".md-copy").click();
+        await expect.poll(() => page.evaluate(() => window.__copiedCode)).toBe("fn main() {\n    println!(\"hi\");\n}");
+    });
     test("detached attachment save controls cannot invoke the native dialog", async ({ page }) => {
         await page.evaluate(() => {
-            window.__noxaChat.addChat({ enc_verified: true, enc_mode: "server", id: 71, channel_id: 1, from: "Me", text: "[file:original.vcx#dGVzdA==#original.txt]" });
+            window.__noxaChat.addChat({ enc_verified: true, enc_mode: "server", id: 71, channel_id: 1, from: "Me", text: "[file:original.vcx#dGVzdA==#original.zip]" });
             const button = document.querySelector(".msg-file .file-chip");
             button.remove();
             button.click();
@@ -2243,8 +2256,53 @@ test.describe("tab-bound chat sending and attachments", () => {
         await page.locator(".msg-file .file-chip").click();
         expect(await page.evaluate(() => window.__sendScope.effects)).toEqual([
             ["DownloadChatAttachment", "server-a", 1, "photo.vcx", "dGVzdA=="],
+            // (575) a text attachment is downloaded for its inline preview too
+            ["DownloadChatAttachment", "server-a", 1, "doc.vcx", "dGVzdA=="],
             ["SaveChatAttachment", "server-a", 1, "doc.vcx", "dGVzdA==", "doc.txt"],
         ]);
+    });
+    test("text and audio attachments preview inline beside their download", async ({ page }) => {
+        await page.evaluate(() => window.__noxaChat.addChat({ enc_verified: true, enc_mode: "server", id: 75, channel_id: 1, from: "Me", text: "[file:notes.vcx#dGVzdA==#notes.txt] [file:clip.vcx#dGVzdA==#clip.mp3] [file:tool.vcx#dGVzdA==#tool.exe]" }));
+        const message = page.locator('.msg[data-msg-id="75"]');
+        await expect(message.locator("pre.msg-text-file")).toHaveText("hello");
+        await expect(message.locator("audio.msg-audio")).toHaveAttribute("src", "data:audio/mpeg;base64,aGVsbG8=");
+        await expect(message.locator(".msg-file .file-chip")).toHaveCount(3);
+        await expect(message.locator(".msg-file", { hasText: "tool.exe" }).locator("pre, audio")).toHaveCount(0);
+    });
+    test("right-clicking an attachment adds its actions to the message menu", async ({ page }) => {
+        await page.evaluate(() => window.__noxaChat.addChat({ enc_verified: true, enc_mode: "server", id: 73, channel_id: 1, from: "Me", text: "[file:photo.vcx#dGVzdA==#photo.png] [file:doc.vcx#dGVzdA==#doc.txt]" }));
+        await expect(page.locator(".msg-img")).toHaveAttribute("src", "data:image/png;base64,aGVsbG8=");
+        await page.locator(".msg-file .file-chip").click({ button: "right" });
+        const menu = page.locator(".msg-context-menu");
+        await expect(menu).toBeVisible();
+        await expect(menu.locator(".ctx-action").nth(0)).toHaveText("Save as…");
+        await expect(menu.locator(".ctx-action").nth(1)).toHaveText("Copy file name");
+        await expect(menu.locator(".msg-quick-reactions button")).toHaveCount(8);
+        await menu.locator(".ctx-action", { hasText: "Save as…" }).click();
+        await expect(menu).toHaveCount(0);
+        expect((await page.evaluate(() => window.__sendScope.effects)).at(-1)).toEqual(["SaveChatAttachment", "server-a", 1, "doc.vcx", "dGVzdA==", "doc.txt"]);
+        await page.locator(".msg-img").click({ button: "right" });
+        await expect(menu.locator(".ctx-action").nth(1)).toHaveText("Open full size");
+        await page.keyboard.press("Escape");
+        await expect(menu).toHaveCount(0);
+        // Right-clicking the message text keeps the plain message menu.
+        await page.locator('.msg[data-msg-id="73"]').click({ button: "right", position: { x: 4, y: 4 } });
+        await expect(menu.locator(".ctx-action", { hasText: "Save as…" })).toHaveCount(0);
+    });
+    test("a pasted PNG screenshot is staged as WebP", async ({ page }) => {
+        await page.evaluate(async () => {
+            const canvas = new OffscreenCanvas(320, 200);
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#123456"; ctx.fillRect(0, 0, 320, 200);
+            ctx.fillStyle = "#fff"; ctx.font = "20px sans-serif"; ctx.fillText("screenshot text", 20, 100);
+            const png = await canvas.convertToBlob({ type: "image/png" });
+            const data = new DataTransfer();
+            data.items.add(new File([png], "shot.png", { type: "image/png" }));
+            document.getElementById("chat-text").dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+        });
+        await expect(page.locator(".file-preview")).toHaveCount(1);
+        await expect(page.locator(".file-preview img")).toHaveAttribute("alt", /^shot.*\.webp$/);
+        await expect(page.locator(".file-preview img")).toHaveAttribute("src", /^data:image\/webp;base64,/);
     });
     test("clearing a direct target during upload stops follow-up delivery", async ({ page }) => {
         await page.evaluate(() => window.__noxaChat.openPM("peer", "Peer"));
@@ -2718,7 +2776,7 @@ test.describe("tab-bound chat history and pins", () => {
                     f.calls.push([method, tab, ...args]);
                     if (tab !== f.nativeTab) throw new Error("server changed");
                     f.effects.push([method, tab, ...args]);
-                    const result = structuredClone(method === "ChatPins" ? f.pins : (f.history || { messages: [] }));
+                    const result = structuredClone(method === "ChatPins" ? f.pins : (f.historyFor ? f.historyFor(args[1]) : f.history || { messages: [] }));
                     if (method === "ChatPins" && f.gate) { const gate = f.gate; f.gate = null; await gate; }
                     if (method === "ChatHistory" && f.historyGate) { const gate = f.historyGate; f.historyGate = null; await gate; }
                     if (f.reject) throw new Error("old private error");
@@ -2726,6 +2784,34 @@ test.describe("tab-bound chat history and pins", () => {
                 };
             } });
         });
+    });
+    test("jumping to a pinned message pages older history into view", async ({ page }) => {
+        await page.evaluate(() => {
+            const f = window.__chatReadScope;
+            const message = id => ({ id, from_unique_id: "bene", from_nickname: "Bene", body: `history ${id}`, sent_at: id, enc_verified: true, enc_mode: "server" });
+            // Pages of 50, newest first: 200..151, then 150..101, then 100..51.
+            f.historyFor = before => ({ messages: Array.from({ length: 50 }, (_, i) => (before || 201) - 1 - i).filter(id => id > 0).map(message) });
+            f.pins = { pins: [{ message_id: 60, message: { body: "history 60", from_nickname: "Bene" } }] };
+            window.__noxaChat.onMyChannelChanged();
+        });
+        await expect(page.locator('#chat-log .msg[data-msg-id="200"]')).toHaveCount(1);
+        await expect(page.locator('#chat-log .msg[data-msg-id="60"]')).toHaveCount(0);
+        await page.locator("#chat-pins-btn").evaluate(button => button.click());
+        await expect(page.locator(".pin-row")).toHaveCount(1);
+        await expect(page.locator(".pins-panel")).toHaveAttribute("role", "complementary");
+        // A search that would hide the target is cleared by the jump.
+        await page.evaluate(() => {
+            document.getElementById("chat-search-btn").click();
+            const search = document.getElementById("chat-search");
+            search.value = "history 200";
+            search.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await page.locator('.pin-row button[title="jump to message"]').click();
+        await expect(page.locator('#chat-log .msg[data-msg-id="60"]')).toHaveClass(/flash/);
+        await expect(page.locator('#chat-log .msg[data-msg-id="60"]')).not.toHaveClass(/(^|\s)hidden(\s|$)/);
+        await expect(page.locator("#chat-search")).toHaveValue("");
+        const pages = await page.evaluate(() => window.__chatReadScope.calls.filter(call => call[0] === "ChatHistory").map(call => call[3]));
+        expect(pages).toEqual([0, 151, 101]);
     });
     test("native activation cannot redirect history or pin preload", async ({ page }) => {
         await page.evaluate(() => {
@@ -3235,8 +3321,9 @@ test.describe("tab-bound custom emoji", () => {
         await page.locator("#chat-emoji").click();
         await expect(page.locator('.emoji-panel img[alt=":new:"]')).toBeVisible();
         await page.evaluate(() => window.__emoji.release());
-        await expect.poll(() => page.evaluate(() => window.__emoji.completed.filter(n => n === "EmojiGet").length)).toBe(2);
-        expect(await page.evaluate(() => window.__emoji.calls.some(c => c.name === "EmojiGet" && c.tabID === "server-b" && c.args[0] === "hello"))).toBe(false);
+        // wave and hello load in parallel on server-a, then new on server-b.
+        await expect.poll(() => page.evaluate(() => window.__emoji.completed.filter(n => n === "EmojiGet").length)).toBe(3);
+        expect(await page.evaluate(() => window.__emoji.calls.some(c => c.name === "EmojiGet" && c.tabID === "server-b" && c.args[0] !== "new"))).toBe(false);
         await expect(page.locator('.emoji-panel img[alt=":wave:"]')).toHaveCount(0);
     });
 });
@@ -4228,7 +4315,11 @@ test("@quickwins file actions and checksum stay accessible in both languages", a
     await expect(page.getByRole("button", { name: "Verify checksum", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Verify checksum", exact: true }).click();
     await expect(page.locator(".fb-sha")).toHaveText("✓ ok");
-    expect(await page.evaluate(() => window.__callArgs.VerifyFileForTab.at(-1))).toEqual([await page.evaluate(() => window.__noxa.state.activeTabID), 42, "", "notes.txt", "a".repeat(64)]);
+    const verifyArgs = await page.evaluate(() => window.__callArgs.VerifyFileForTab.at(-1));
+    expect(verifyArgs[0]).toBe(await page.evaluate(() => window.__noxa.state.activeTabID));
+    expect(typeof verifyArgs[1]).toBe("string");
+    expect(verifyArgs[1].startsWith("vf-")).toBe(true);
+    expect(verifyArgs.slice(2)).toEqual([42, "", "notes.txt", "a".repeat(64)]);
     await page.evaluate(() => { window.__noxa.state.settings.language = "de"; window.__noxa.applyAppearance(); });
     await expect(page.locator(".fb-details summary")).toHaveText("Dateidetails");
     await page.locator(".fb-details summary").click();
@@ -5025,8 +5116,13 @@ test("sound previews use draft volume, finish Test All, and cancel on close @a11
     await page.evaluate(() => { window.__previewedSounds = []; });
     await page.getByRole("button", { name: "Test all sounds", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: "Preview finished" })).toBeVisible({ timeout: 70_000 });
-    expect(await page.evaluate(() => new Set(window.__previewedSounds.map(x => x.name)).size)).toBe(35 + 8);
+    expect(await page.evaluate(() => new Set(window.__previewedSounds.map(x => x.name)).size)).toBe(37 + 8);
     expect(await page.evaluate(() => window.__previewedSounds.map(x => x.name))).toContain("speech_en_client_updating");
+    // Exact English Test All order (sounds.spec.js runs only the German pass).
+    expect(await page.evaluate(() => window.__previewedSounds.map(x => x.name))).toEqual(await page.evaluate(async () => {
+        const { SPEECH_EVENTS, SOUND_EVENTS } = await import("/src/sounds.js");
+        return [...Object.keys(SPEECH_EVENTS).map(event => `speech_en_${event}`), ...SOUND_EVENTS];
+    }));
     await page.getByRole("button", { name: "Preview Speak connection status", exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.__noxa.speechQueue.current?.preview)).toBe(true);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -6058,6 +6154,7 @@ test.beforeEach(async ({ page }) => {
         const app = new Proxy({}, {
             get(_target, nativeMethod) {
                 if (nativeMethod === "UploadChatAttachmentProgressForTab") return undefined;
+                if (nativeMethod === "OpenExternalURL") return async url => { await window.runtime.BrowserOpenURL(url); return ""; };
                 // The production send entry: routed through window.go.main.App to
                 // the SendChat/SendChatReply handlers (so per-suite proxies see
                 // it), recording the stable operation ID of every call.
@@ -6066,7 +6163,6 @@ test.beforeEach(async ({ page }) => {
                     const api = window.go.main.App;
                     return parent ? api.SendChatReplyForTab(tab, scope, target, text, parent) : api.SendChatForTab(tab, scope, target, text);
                 };
-                if (nativeMethod === "ReconnectTab" && !window.__tabScopedReconnect) return undefined;
                 // Encrypted channel media (Task 2): the voice session runs the real
                 // worker; keys go nowhere (no peers), offers keep their per-suite mock.
                 if (nativeMethod === "WebRTCOfferSecureForTab") return async (tab, sdp, slots) => {
@@ -6084,7 +6180,7 @@ test.beforeEach(async ({ page }) => {
                     let method = nativeMethod;
                     window.__calls[method] = (window.__calls[method] || 0) + 1;
                     (window.__callArgs[method] ||= []).push(structuredClone(args));
-                    if (method === "ReconnectTab") return window.__reconnectTabHandler(...args);
+                    if (method === "ReconnectTab") return (window.__reconnectTabHandler || (async () => ({ error: "connection refused" })))(...args);
                     if (method.endsWith("ForContext")) {
                         method = method.replace(/ForContext$/, "");
                         args = args.slice(1);
@@ -6321,64 +6417,6 @@ for (const flow of ["login", "reconnect"]) test(`session snapshot keeps an offli
     await expect.poll(() => page.evaluate(() => window.__offlineSnapshotCalls)).toBe(1);
     await expect(page.locator("#conn-pill")).not.toHaveClass(/\bup\b/);
     expect(await page.evaluate(() => window.__calls.MOTDForTab || 0)).toBe(0);
-});
-
-test("session snapshot leaves one retry scheduled after a disconnect during recovery", async ({ page }) => {
-    await page.clock.install();
-    await page.evaluate(() => {
-        Math.random = () => 0;
-        const original = window.go.main.App;
-        window.__sessionSnapshotPending = false;
-        const gate = new Promise((resolve) => { window.__releaseSessionSnapshot = resolve; });
-        window.go.main.App = new Proxy(original, { get(target, method) {
-            if (method === "SessionInfoForTab") return async () => {
-                window.__sessionSnapshotPending = true;
-                await gate;
-                return { client_id: "closed-client", is_admin: true, is_guest: false, connected: true, security: "TLS" };
-            };
-            return target[method];
-        } });
-        const state = window.__noxa.state;
-        state.settings.reconnect_on_loss = true;
-        state.lastConnect = { addr: "closed.example:12333", nick: "Alice", pw: "", spw: "", bookmark: "" };
-        for (const callback of window.__events.disconnected) callback();
-    });
-    await page.clock.runFor(5000);
-    await expect.poll(() => page.evaluate(() => window.__sessionSnapshotPending)).toBe(true);
-    await page.evaluate(() => {
-        for (const callback of window.__events.disconnected) callback();
-        window.__releaseSessionSnapshot();
-    });
-    await page.clock.runFor(100);
-    expect(await page.evaluate(() => window.__noxa.state.reconnectAttempts)).toBe(2);
-    await page.clock.runFor(7900);
-    expect(await page.evaluate(() => window.__calls.ConnectBookmarkTabWithID)).toBe(2);
-});
-
-test("session snapshot keeps retrying during a prolonged outage", async ({ page }) => {
-    await page.clock.install();
-    await page.evaluate(() => {
-        Math.random = () => 0;
-        const original = window.go.main.App;
-        window.go.main.App = new Proxy(original, { get(target, method) {
-            if (method === "SessionInfoForTab") return async () => ({
-                client_id: "", is_admin: false, is_guest: true, connected: false, security: "offline",
-            });
-            return target[method];
-        } });
-        const state = window.__noxa.state;
-        state.settings.reconnect_on_loss = true;
-        state.lastConnect = { addr: "closed.example:12333", nick: "Alice", pw: "", spw: "", bookmark: "" };
-        for (const callback of window.__events.disconnected) callback();
-    });
-    for (let attempt = 1; attempt <= 8; attempt++) {
-        await page.clock.runFor(attempt === 1 ? 5000 : attempt === 2 ? 8000 : attempt === 3 ? 16000 : 24000);
-        await expect.poll(() => page.evaluate(() => window.__calls.ConnectBookmarkTabWithID || 0)).toBe(attempt);
-    }
-    await page.clock.runFor(10000);
-    expect(await page.evaluate(() => window.__calls.ConnectBookmarkTabWithID)).toBe(8);
-    expect(await page.evaluate(() => window.__noxa.state.reconnectAttempts)).toBe(9);
-    await expect(page.locator("#conn-pill")).not.toHaveClass(/\bup\b/);
 });
 
 for (const flow of ["tab", "login", "reconnect"]) test(`session snapshot cannot revive a disconnected ${flow}`, async ({ page }) => {
@@ -8460,38 +8498,17 @@ test("reconnects the last server from the tray only while disconnected", async (
     expect(await page.evaluate(() => window.__calls.ConnectBookmarkTabWithID)).toBe(1);
 });
 
-test("keeps an automatic reconnect pinned to the server that dropped", async ({ page }) => {
+test("tray reconnect replaces only the exact dropped server tab", async ({ page }) => {
     await page.evaluate(() => {
         const state = window.__noxa.state;
-        state.settings.reconnect_on_loss = true;
-        state.lastConnect = {
-            addr: "dropped.example:12333", nick: "Alice", pw: "secret", spw: "", bookmark: "Dropped",
-        };
-        for (const callback of window.__events.disconnected || []) callback();
-        state.lastConnect = {
-            addr: "switched.example:12333", nick: "Bob", pw: "other", spw: "", bookmark: "Switched",
-        };
-    });
-
-    await expect.poll(
-        () => page.evaluate(() => window.__calls.ConnectBookmarkTabWithID || 0),
-        { timeout: 7000 },
-    ).toBe(1);
-    expect(await page.evaluate(() => window.__callArgs.ConnectBookmarkTabWithID[0])).toEqual([
-        "Dropped", "dropped.example:12333", "Alice", "secret", "",
-    ]);
-});
-
-test("successful automatic reconnect replaces only the exact dropped server tab", async ({ page }) => {
-    await page.clock.install();
-    await page.evaluate(async () => {
-        const state = window.__noxa.state;
         state.activeTabID = "dropped-tab";
-        state.settings.reconnect_on_loss = true;
-        state.lastConnect = { addr: "voice.example:12333", nick: "Alice", pw: "secret", spw: "", bookmark: "" };
+        state.lastConnect = null;
+        state.lastSuccessfulConnect = { addr: "voice.example:12333", nick: "Alice", pw: "secret", spw: "", bookmark: "" };
+        document.getElementById("conn-pill").classList.remove("up");
+        // Both tabs share an address: cleanup must target the tab that dropped.
         window.__tabs = [
-            { id: "dropped-tab", addr: state.lastConnect.addr, nickname: "Alice", connected: false, active: true },
-            { id: "other-tab", addr: state.lastConnect.addr, nickname: "Alice", connected: false, active: false },
+            { id: "dropped-tab", addr: "voice.example:12333", nickname: "Alice", connected: false, active: true },
+            { id: "other-tab", addr: "voice.example:12333", nickname: "Alice", connected: false, active: false },
         ];
         window.__connectBookmarkHandler = async (_bookmark, addr, nickname) => {
             const tabID = `replacement-${window.__calls.ConnectBookmarkTabWithID}`;
@@ -8504,130 +8521,10 @@ test("successful automatic reconnect replaces only the exact dropped server tab"
             window.__tabs = window.__tabs.filter((tab) => tab.id !== tabID);
             for (const callback of window.__events.tab_update || []) callback(structuredClone(window.__tabs));
         };
-        for (const callback of window.__events.disconnected || []) callback();
-        // A user changes tabs during the retry countdown. Cleanup must still
-        // target the tab that dropped, including when both addresses match.
-        await window.go.main.App.SetActiveTab("other-tab");
+        for (const callback of window.__events.tray_reconnect || []) callback();
     });
-    await page.clock.runFor(5000);
     await expect.poll(() => page.evaluate(() => window.__tabs.map((tab) => tab.id))).toEqual(["other-tab", "replacement-1"]);
     expect(await page.evaluate(() => window.__callArgs.CloseTab)).toEqual([["dropped-tab"]]);
-
-    await page.evaluate(() => {
-        window.__tabs.find((tab) => tab.active).connected = false;
-        for (const callback of window.__events.disconnected || []) callback();
-    });
-    await page.clock.runFor(5000);
-    await expect.poll(() => page.evaluate(() => window.__tabs.map((tab) => tab.id))).toEqual(["other-tab", "replacement-2"]);
-    expect(await page.evaluate(() => window.__callArgs.CloseTab)).toEqual([["dropped-tab"], ["replacement-1"]]);
-});
-
-test("failed automatic reconnect preserves the dropped server tab", async ({ page }) => {
-    await page.clock.install();
-    await page.evaluate(() => {
-        const state = window.__noxa.state;
-        state.activeTabID = "dropped-tab";
-        state.settings.reconnect_on_loss = true;
-        state.lastConnect = { addr: "voice.example:12333", nick: "Alice", pw: "secret", spw: "", bookmark: "" };
-        window.__tabs = [{ id: "dropped-tab", addr: state.lastConnect.addr, nickname: "Alice", connected: false, active: true }];
-        window.__connectBookmarkResult = "connection refused";
-        for (const callback of window.__events.disconnected || []) callback();
-    });
-    await page.clock.runFor(5000);
-    await expect.poll(() => page.evaluate(() => window.__calls.ConnectBookmarkTabWithID || 0)).toBe(1);
-    expect(await page.evaluate(() => window.__calls.CloseTab || 0)).toBe(0);
-    expect(await page.evaluate(() => window.__tabs.map((tab) => tab.id))).toEqual(["dropped-tab"]);
-});
-
-test("automatic reconnect spreads repeated login admission collisions", async ({ page }) => {
-    await page.clock.install({ time: new Date("2026-09-28T12:00:00Z") });
-    await page.clock.pauseAt(new Date("2026-09-28T12:00:01Z"));
-    await page.evaluate(() => {
-        Math.random = () => 0.8;
-        const started = Date.now();
-        const state = window.__noxa.state;
-        state.activeTabID = "dropped-tab";
-        state.settings.reconnect_on_loss = true;
-        state.lastConnect = { addr: "voice.example:12333", nick: "Alice", pw: "secret", spw: "", bookmark: "" };
-        window.__tabs = [{ id: "dropped-tab", addr: state.lastConnect.addr, nickname: "Alice", connected: false, active: true }];
-        // Another client sharing the source address reserves the login slot
-        // on each synchronized five-second retry. A later retry can succeed.
-        window.__connectBookmarkHandler = async (_bookmark, addr, nickname) => {
-            if ((Date.now() - started) % 5000 < 500) return { error: "too many failed logins, try again later" };
-            window.__tabs = [{ id: "replacement", addr, nickname, connected: true, active: true }];
-            for (const callback of window.__events.tab_reset || []) callback("replacement");
-            return { tab_id: "replacement", error: "" };
-        };
-        for (const callback of window.__events.disconnected || []) callback();
-    });
-    await page.clock.runFor(5000);
-    await expect(page.locator("#conn-pill")).toHaveText("retry 2 in 10s…");
-    await page.clock.runFor(9599);
-    expect(await page.evaluate(() => window.__calls.ConnectBookmarkTabWithID)).toBe(1);
-    await page.clock.runFor(1);
-    await expect(page.locator("#conn-pill")).toHaveClass(/\bup\b/);
-    expect(await page.evaluate(() => window.__calls.ConnectBookmarkTabWithID)).toBe(2);
-});
-
-test("background reconnect failures preserve the selected connected server", async ({ page }) => {
-    await page.clock.install({ time: new Date("2026-09-28T12:00:00Z") });
-    await page.clock.pauseAt(new Date("2026-09-28T12:00:01Z"));
-    await page.evaluate(async () => {
-        Math.random = () => 0;
-        const state = window.__noxa.state;
-        state.activeTabID = "dropped-tab";
-        state.settings.reconnect_on_loss = true;
-        state.lastConnect = { addr: "dropped.example:12333", nick: "Alice", pw: "secret", spw: "", bookmark: "" };
-        state.tabConnects.set("other-tab", { addr: "other.example:12333", nick: "Bob", pw: "other", spw: "", bookmark: "" });
-        window.__tabs = [
-            { id: "dropped-tab", addr: state.lastConnect.addr, nickname: "Alice", connected: false, active: true },
-            { id: "other-tab", addr: "other.example:12333", nickname: "Bob", connected: true, active: false },
-        ];
-        window.__connectBookmarkResult = "connection refused";
-        window.__noxa.showWorkspace(false);
-        for (const callback of window.__events.disconnected || []) callback();
-        await window.go.main.App.SetActiveTab("other-tab");
-    });
-    await expect(page.locator("#conn-pill")).toHaveText("other.example:12333");
-    await page.clock.runFor(1000);
-    await expect(page.locator("#conn-pill")).toHaveText("other.example:12333");
-    for (let attempt = 1; attempt <= 5; attempt++) {
-        await page.clock.runFor(attempt === 1 ? 4000 : attempt === 2 ? 8000 : attempt === 3 ? 16000 : 24000);
-        await expect.poll(() => page.evaluate(() => window.__calls.ConnectBookmarkTabWithID || 0)).toBe(attempt);
-    }
-    await expect(page.locator("#conn-pill")).toHaveText("other.example:12333");
-    await expect(page.locator("#conn-pill")).toHaveClass(/\bup\b/);
-    await expect(page.locator("#login-overlay")).not.toBeVisible();
-    expect(await page.evaluate(() => window.__callArgs.ConnectBookmarkTabWithID.every((args) => args[1] === "dropped.example:12333"))).toBe(true);
-});
-
-test("a newly disconnected foreground tab owns the automatic reconnect timer", async ({ page }) => {
-    await page.clock.install({ time: new Date("2026-09-28T12:00:00Z") });
-    await page.clock.pauseAt(new Date("2026-09-28T12:00:01Z"));
-    await page.evaluate(async () => {
-        Math.random = () => 0;
-        const state = window.__noxa.state;
-        state.activeTabID = "dropped-tab";
-        state.settings.reconnect_on_loss = true;
-        state.lastConnect = { addr: "dropped.example:12333", nick: "Alice", pw: "secret", spw: "", bookmark: "" };
-        state.tabConnects.set("other-tab", { addr: "other.example:12333", nick: "Bob", pw: "other", spw: "", bookmark: "" });
-        window.__tabs = [
-            { id: "dropped-tab", addr: state.lastConnect.addr, nickname: "Alice", connected: false, active: true },
-            { id: "other-tab", addr: "other.example:12333", nickname: "Bob", connected: true, active: false },
-        ];
-        window.__connectBookmarkResult = "connection refused";
-        for (const callback of window.__events.disconnected || []) callback();
-        await window.go.main.App.SetActiveTab("other-tab");
-    });
-    await expect(page.locator("#conn-pill")).toHaveText("other.example:12333");
-    await page.clock.runFor(1000);
-    await page.evaluate(() => {
-        window.__tabs.find(tab => tab.id === "other-tab").connected = false;
-        for (const callback of window.__events.disconnected || []) callback();
-    });
-    await page.clock.runFor(5000);
-    expect(await page.evaluate(() => window.__callArgs.ConnectBookmarkTabWithID.map(args => args[1]))).toEqual(["other.example:12333"]);
-    expect(await page.evaluate(() => window.__noxa.state.reconnectAttempts)).toBe(2);
 });
 
 test.describe("per-tab automatic reconnect", () => {
@@ -8636,7 +8533,6 @@ test.describe("per-tab automatic reconnect", () => {
         await page.clock.pauseAt(new Date("2026-09-28T12:00:01Z"));
         await page.evaluate(async () => {
             Math.random = () => 0;
-            window.__tabScopedReconnect = true;
             const state = window.__noxa.state;
             state.settings.reconnect_on_loss = true;
             window.__tabs = [
@@ -9019,6 +8915,37 @@ test.describe("per-tab automatic reconnect", () => {
         expect(await page.evaluate(() => window.__callArgs.DisconnectTab.at(-1))).toEqual(["tab-a"]);
     });
 
+    test("scheduled server shutdown shows the remaining time", async ({ page }) => {
+        await page.evaluate(() => {
+            window.__noxa.state.settings.notify_connection = true;
+            const emit = (seconds) => {
+                for (const callback of window.__events.event) {
+                    callback(JSON.stringify({ type: "server_shutdown_scheduled", data: { seconds } }));
+                }
+            };
+            emit(300);
+            emit(90);
+            emit(30);
+        });
+        await expect(page.locator("#toasts .toast").filter({ hasText: "shuts down in 5 min" })).toHaveCount(1);
+        await expect(page.locator("#toasts .toast").filter({ hasText: "shuts down in 90 s" })).toHaveCount(1);
+        await expect(page.locator("#toasts .toast").filter({ hasText: "shuts down in 30 s" })).toHaveCount(1);
+        // The countdown is informational: the session stays connected.
+        await expect(page.locator("#reconnect-cancel")).toBeHidden();
+    });
+
+    test("a transient broadcast leaves the stored announcement banner unchanged", async ({ page }) => {
+        const emit = (data) => page.evaluate((payload) => {
+            for (const callback of window.__events.event) callback(JSON.stringify({ type: "announcement", data: payload }));
+        }, data);
+        await emit({ text: "Maintenance tonight" });
+        await expect(page.locator("#banner-box .announce-banner")).toContainText("Maintenance tonight");
+        await emit({ text: "Restart in 5 minutes", transient: true });
+        await expect(page.locator("#banner-box .announce-banner")).toHaveCount(1);
+        await expect(page.locator("#banner-box .announce-banner")).toContainText("Maintenance tonight");
+        await expect(page.locator("#banner-box")).not.toContainText("Restart in 5 minutes");
+    });
+
     test("reconnect controls remain actionable in German", async ({ page }, testInfo) => {
         await page.evaluate(() => {
             window.__noxa.state.settings.language = "de";
@@ -9162,14 +9089,14 @@ test.describe("per-tab automatic reconnect", () => {
     });
 });
 
-test("automatic reconnect does not retire a source tab that is connected again", async ({ page }) => {
-    await page.clock.install();
+test("tray reconnect does not retire a source tab that is connected again", async ({ page }) => {
     await page.evaluate(() => {
         const state = window.__noxa.state;
         state.activeTabID = "dropped-tab";
-        state.settings.reconnect_on_loss = true;
-        state.lastConnect = { addr: "voice.example:12333", nick: "Alice", pw: "secret", spw: "", bookmark: "" };
-        window.__tabs = [{ id: "dropped-tab", addr: state.lastConnect.addr, nickname: "Alice", connected: false, active: true }];
+        state.lastConnect = null;
+        state.lastSuccessfulConnect = { addr: "voice.example:12333", nick: "Alice", pw: "secret", spw: "", bookmark: "" };
+        document.getElementById("conn-pill").classList.remove("up");
+        window.__tabs = [{ id: "dropped-tab", addr: "voice.example:12333", nickname: "Alice", connected: false, active: true }];
         window.__connectBookmarkHandler = async (_bookmark, addr, nickname) => {
             window.__tabs[0].connected = true;
             window.__tabs[0].active = false;
@@ -9177,9 +9104,8 @@ test("automatic reconnect does not retire a source tab that is connected again",
             for (const callback of window.__events.tab_reset || []) callback("replacement");
             return { tab_id: "replacement", error: "" };
         };
-        for (const callback of window.__events.disconnected || []) callback();
+        for (const callback of window.__events.tray_reconnect || []) callback();
     });
-    await page.clock.runFor(5000);
     await expect(page.locator("#conn-pill")).toHaveClass(/\bup\b/);
     expect(await page.evaluate(() => window.__calls.CloseTab || 0)).toBe(0);
     expect(await page.evaluate(() => window.__tabs.map((tab) => tab.id))).toEqual(["dropped-tab", "replacement"]);
@@ -9252,9 +9178,10 @@ test("labels screen-share controls and explains low-bandwidth data use", async (
 
     await shareButton.click();
     const shareDialog = page.getByRole("dialog", { name: "Share screen" });
-    await expect(shareDialog.getByRole("group", { name: "Source" })).toBeVisible();
-    await expect(shareDialog.getByRole("radio")).toHaveCount(3);
-    await expect(shareDialog.getByRole("radio", { name: "Screen", exact: true })).toBeChecked();
+    await expect(shareDialog.getByRole("radiogroup", { name: "Source" })).toBeVisible();
+    // Without the desktop bridge there is nothing to list.
+    await expect(shareDialog.getByRole("radio")).toHaveCount(0);
+    await expect(shareDialog.getByRole("button", { name: "Area", exact: true })).toBeDisabled();
     await expect(shareDialog.locator(".sp-quality-toggle")).toContainText("Full HD");
     await expect(shareDialog.locator(".sp-quality-toggle")).toContainText("1080p · 30 fps · Auto");
     await expect(shareDialog.getByRole("button", { name: "Share audio: No audio", exact: true })).toBeVisible();
@@ -9277,18 +9204,13 @@ test("labels screen-share controls and explains low-bandwidth data use", async (
     await page.screenshot({ path: testInfo.outputPath("custom-share-quality-narrow.png") });
     await page.setViewportSize({ width: 1280, height: 720 });
 
-    await page.evaluate(() => {
-        navigator.mediaDevices.getDisplayMedia = async () => document.createElement("canvas").captureStream(1);
-    });
-    await page.getByRole("button", { name: "Choose screen or window…", exact: true }).click();
-    await shareDialog.getByRole("button", { name: "Start sharing" }).click();
-    await expect(shareButton).toHaveAttribute("title", "Stop sharing");
-    await expect(shareButton).toHaveAccessibleName("Stop sharing");
-    expect(await page.evaluate(() => window.__noxa.state.shareVideoTransceiver.sender.getParameters().encodings[0].maxBitrate)).toBe(150000);
-
-    await shareButton.click();
+    // Sharing is native only: without the desktop bridge the dialog says why
+    // and Start stays disabled; there is no browser picker to fall back to.
+    await expect(shareDialog.locator(".sp-native-note")).toContainText("Screen sharing");
+    await expect(shareDialog.getByRole("button", { name: "Start sharing" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Choose screen or window…", exact: true })).toHaveCount(0);
+    await shareDialog.getByRole("button", { name: "Cancel" }).click();
     await expect(shareButton).toHaveAttribute("title", "Start sharing");
-    await expect(shareButton).toHaveAccessibleName("Start sharing");
 });
 
 test("switches active server tabs without retaining stale identity", async ({ page }) => {
@@ -9686,7 +9608,12 @@ test.describe("tab-bound file inspection", () => {
         await page.locator(".fb-action-menu summary").click();
         await page.evaluate(() => { window.__fileScope.nativeTab = "server-b"; });
         await page.getByRole("button", { name: "Verify checksum", exact: true }).click();
-        await expect.poll(() => page.evaluate(() => window.__fileScope.calls)).toEqual([["VerifyFile", "server-a", 42, "", "report.txt", "abc"]]);
+        await expect.poll(() => page.evaluate(() => window.__fileScope.calls.length)).toBe(1);
+        const verifyCall = await page.evaluate(() => window.__fileScope.calls[0]);
+        expect(verifyCall.slice(0, 2)).toEqual(["VerifyFile", "server-a"]);
+        expect(typeof verifyCall[2]).toBe("string");
+        expect(verifyCall[2].startsWith("vf-")).toBe(true);
+        expect(verifyCall.slice(3)).toEqual([42, "", "report.txt", "abc"]);
         expect(await page.evaluate(() => window.__fileScope.effects)).toEqual([]);
     });
     test("late checksum cannot render after frontend tab identity changes", async ({ page }) => {
@@ -10338,6 +10265,25 @@ test("discards stale inline attachment previews and configures lazy image and vi
     expect(await page.locator(".lightbox video").evaluate(el => el.paused)).toBe(true);
 });
 
+test("large inline images render a capped thumbnail and open the original in the viewer", async ({ page }) => {
+    await page.evaluate(() => {
+        window.__noxa.showWorkspace(false);
+        const state = window.__noxa.state;
+        state.myChannelID = 42;
+        state.channels = [{ ChannelID: 42, Name: "Uploads" }];
+        window.__noxaChat.onMyChannelChanged();
+        const canvas = Object.assign(document.createElement("canvas"), { width: 1600, height: 800 });
+        canvas.getContext("2d").fillRect(0, 0, 1600, 800);
+        window.__attachmentData = canvas.toDataURL("image/png").split(",")[1];
+        window.__noxaChat.addChat({ enc_verified: true, enc_mode: "server", id: 704, channel_id: 42, from: "Bob", text: "[file:big.vcx#dGVzdA==#big.png]" });
+    });
+    const image = page.locator(".msg-file img.msg-img");
+    await expect(image).toHaveAttribute("src", /^blob:/);
+    await expect.poll(() => image.evaluate(el => [el.naturalWidth, el.naturalHeight])).toEqual([640, 320]);
+    await image.click();
+    await expect(page.locator(".lightbox img")).toHaveAttribute("src", /^data:image\/png;base64,/);
+});
+
 test("does not construct stale attachment data URLs after channel or view changes", async ({ page }) => {
     await page.evaluate(() => {
         window.__noxa.showWorkspace(false);
@@ -10441,13 +10387,19 @@ test("contains disconnect and ICE-candidate rejections and reports ICE exhaustio
         document.getElementById("conn-pill").classList.add("up");
         window.__disconnectReject = true;
         await window.__noxa.disconnect();
+        // The hook below records every page timer with an ICE-ladder delay.
+        // Settings preloads on idle, and loading it injects its stylesheet
+        // through a 0 ms timer; load it (and let that timer run) first so an
+        // unrelated timer can never count as an ICE retry.
+        await import("/src/settings-ui.js");
+        await new Promise((resolve) => setTimeout(resolve, 50));
 
         const originalSetTimeout = window.setTimeout;
         const originalClearTimeout = window.clearTimeout;
         const iceTimers = [];
         const delays = [];
         window.setTimeout = (callback, delay, ...args) => {
-            if ([1000, 2000, 5000, 15000].includes(delay)) {
+            if ([0, 500, 1000, 2000, 5000, 15000].includes(delay)) {
                 const timer = { delay, ran: false, cancelled: false, callback: () => callback(...args) };
                 delays.push(delay);
                 iceTimers.push(timer);
@@ -10528,7 +10480,7 @@ test("contains disconnect and ICE-candidate rejections and reports ICE exhaustio
             pendingBeforeOldEvents,
             pendingAfterOldEvents: iceTimers.filter((entry) => !entry.ran && !entry.cancelled).length,
         };
-        for (let i = 0; i < 4; i++) await runNextICETimer();
+        for (let i = 0; i < 5; i++) await runNextICETimer();
         window.__terminalToastsBeforeRecovery = [...document.querySelectorAll("#toasts .toast")]
             .filter((toast) => toast.textContent.includes("Voice connection unstable")).length;
         await window.__noxa.ensureVoiceForChannel();
@@ -10537,7 +10489,7 @@ test("contains disconnect and ICE-candidate rejections and reports ICE exhaustio
         window.__inPlaceVoiceStatus=document.querySelector("#voice-status").dataset.state;
         pc.iceConnectionState = "failed";
         pc.oniceconnectionstatechange();
-        for (let i = 0; i < 4; i++) await runNextICETimer();
+        for (let i = 0; i < 5; i++) await runNextICETimer();
         window.__iceRetryDelays = delays.slice();
         const iceReads = window.__calls.GetICEServersForTab || 0;
         state.muted = true; state.deafened = true;
@@ -10556,8 +10508,10 @@ test("contains disconnect and ICE-candidate rejections and reports ICE exhaustio
     expect(await page.evaluate(() => window.__calls.DisconnectTab)).toBe(1);
     expect(await page.evaluate(() => window.__calls.SendICECandidateForTab)).toBe(1);
     expect(await page.evaluate(() => window.__oldPeerIsolation)).toEqual({ pendingBeforeOldEvents: 1, pendingAfterOldEvents: 1 });
-    expect(await page.evaluate(() => window.__iceRetryDelays)).toEqual([1000, 2000, 5000, 15000, 1000, 1000, 2000, 5000, 15000, 1000]);
-    expect(await page.evaluate(() => window.__transportReplacement)).toEqual({offer:{type:"offer",sdp:"ice-test"},answer:{type:"answer",sdp:"ice-answer"},negotiated:true, encrypted:true, secureOffers:11, replaced: true, oldClosed: true, freshICEReads: 1, muted: true, deafened: true, mediaStarts: 2});
+    // A failed transport restarts at once, then backs off; the trailing 1000 is
+    // transport recovery replacing the peer after the ladder is exhausted.
+    expect(await page.evaluate(() => window.__iceRetryDelays)).toEqual([0, 1000, 2000, 5000, 15000, 1000, 0, 1000, 2000, 5000, 15000, 1000]);
+    expect(await page.evaluate(() => window.__transportReplacement)).toEqual({offer:{type:"offer",sdp:"ice-test"},answer:{type:"answer",sdp:"ice-answer"},negotiated:true, encrypted:true, secureOffers:13, replaced: true, oldClosed: true, freshICEReads: 1, muted: true, deafened: true, mediaStarts: 2});
     expect(await page.evaluate(() => window.__inPlaceVoiceStatus)).toBe("connected");
     expect(await page.evaluate(() => window.__terminalToastsBeforeRecovery)).toBe(1);
     expect(await page.locator("#toasts .toast", { hasText: "Voice connection unstable" }).count()).toBe(2);
@@ -11250,11 +11204,15 @@ test("preserves reconnect batching across the tab created by a real reconnect", 
 
 test("keeps reconnect countdown changes visual and announces the failure once", async ({ page }) => {
     await page.evaluate(() => {
+        const { state } = window.__noxa;
         window.__noxa.showWorkspace(false);
-        delete window.__noxa.state.settings.reconnect_on_loss;
-        window.__noxa.state.settings.notify_connection = true;
-        window.__noxa.state.lastConnect = { addr: "voice.example:12333", nick: "Alice", pw: "", spw: "" };
+        delete state.settings.reconnect_on_loss;
+        state.settings.notify_connection = true;
+        state.activeTabID = "dropped-tab";
+        state.lastConnect = { addr: "voice.example:12333", nick: "Alice", pw: "", spw: "" };
+        state.tabConnects.set("dropped-tab", { ...state.lastConnect });
         for (const callback of window.__events.disconnected || []) callback();
+        for (const callback of window.__events.tab_disconnected || []) callback("dropped-tab");
     });
     await expect(page.locator("#conn-pill")).toContainText("retry 1 in 5s");
     await expect(page.locator("#alert-announcer")).toHaveText("Connection lost");
@@ -12061,7 +12019,8 @@ test("disabled speech stays silent while unrelated effects work and history stay
         window.__noxa.syncOwnChannel();
         const liveMoveInitialMedia = media.length - mediaBeforeLiveMove;
         const liveMoveCueCleared = state.pendingInitialChannelCueTabID === "";
-        window.__noxa.openSettings("notifications");
+        // Settings loads on demand (idle preload); opening resolves once shown.
+        await window.__noxa.openSettings("notifications");
         const groups = [...document.querySelectorAll("#settings-content .set-subhead")].map((element) => element.querySelector("span")?.textContent || element.textContent);
         return { moveIn, moveOut, matrixOff, custom, replay, disabledSpecific, afterReplay,
             keywordChat, roleChat, ordinaryChat,
@@ -13183,8 +13142,8 @@ for (const cancelled of [false, true]) test(`early channel keys during desktop m
         window.__startupAttempt = v.ensureVoiceForChannel();
     });
     await expect.poll(() => page.evaluate(() => typeof window.__finishStartupMic)).toBe("function");
-    await page.evaluate(async cancelled => {
-        const { buildMediaKeyBody } = await import("/src/media-keys.js");
+    await page.evaluate(async ([cancelled, url]) => {
+        const { buildMediaKeyBody } = await import(url);
         const body = buildMediaKeyBody({ channelID: 42, epoch: 98765, nowSeconds: Math.floor(Date.now()/1000), client: "peer", session: "session", kid: 0, members: "digest", count: 2,
             keys: Object.fromEntries(["mic", "cam", "screen", "screenaudio"].map(s => [s, new Uint8Array(32).fill(5)])) });
         const event = { ...body, sender: "peer-user", sender_device: "peer-device" };
@@ -13192,7 +13151,7 @@ for (const cancelled of [false, true]) test(`early channel keys during desktop m
         if (cancelled) window.__noxa.resetVoiceSession();
         window.__finishStartupMic();
         await window.__startupAttempt;
-    }, cancelled);
+    }, [cancelled, sharedModule("media-keys.js")]);
     expect(await page.evaluate(() => window.__startupReceived)).toEqual(cancelled ? [] : [98765]);
     await page.evaluate(() => window.__noxa.resetVoiceSession());
 });

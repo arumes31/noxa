@@ -86,6 +86,7 @@ export const SETTINGS_SEARCH_TERMS = Object.freeze({
     chat_font_size: { de: ["Chat Schrift", "Nachrichten zu klein", "Chat zu groß"], en: ["chat text size", "messages too small", "chat too big"] },
     sys_join_leave: { de: ["Systemnachrichten", "beigetreten Zeile", "Beitritt anzeigen"], en: ["system messages", "join lines", "show joins"] },
     sys_kick: { de: ["Kick Nachricht", "Rauswurf anzeigen"], en: ["kick message", "show kicks"] },
+    skip_own_delete_confirm: { de: ["Löschen bestätigen", "Nachricht löschen nachfragen"], en: ["delete confirmation", "ask before deleting"] },
     chat_max_lines: { de: ["Verlauf Länge", "alte Nachrichten verschwinden"], en: ["history length", "old messages disappear"] },
     keywords: { de: ["Stichwort", "Erwähnung", "Hervorhebung", "Schlüsselwort", "Highlight"], en: ["keyword", "mention", "highlight", "watch word"] },
     chat_undo_seconds: { de: ["Nachricht zurückholen", "Rückgängig senden", "Senden abbrechen"], en: ["undo send", "take back message", "cancel sending"] },
@@ -97,6 +98,7 @@ export const SETTINGS_SEARCH_TERMS = Object.freeze({
     spoken_messages: { de: ["Sprachausgabe", "Vorlesen", "Stimme liest vor", "Text zu Sprache"], en: ["text to speech", "read aloud", "spoken messages", "voice reads"] },
     speech_volume: { de: ["Sprachausgabe Lautstärke", "Vorlesen zu laut"], en: ["speech volume", "read aloud too loud"] },
     speech_language: { de: ["Sprachausgabe Sprache"], en: ["speech language"] },
+    speech_names: { de: ["Namen ansagen", "Benutzername vorlesen", "sagt nur Benutzer"], en: ["announce names", "spoken username", "says user instead of name"] },
     event_sounds: { de: ["Ereignistöne", "Ton bei Beitritt", "Ton pro Ereignis"], en: ["event sounds", "join sound", "sound per event"] },
     chat_notification_level: { de: ["Benachrichtigung kommt nicht", "keine Benachrichtigung", "zu viele Benachrichtigungen", "Benachrichtigungen", "Hinweis bei Nachricht"], en: ["notification not showing", "no notifications", "too many notifications", "notifications", "alert on message"] },
     notify_matrix: { de: ["Benachrichtigung pro Ereignis", "Benachrichtigungsmatrix", "Popup", "Desktop Benachrichtigung"], en: ["notification per event", "notification matrix", "popup", "desktop notification"] },
@@ -114,6 +116,7 @@ export const SETTINGS_SEARCH_TERMS = Object.freeze({
     whisper_reply_hotkey: { de: ["Flüstern antworten Taste"], en: ["whisper reply key"] },
     // Connection
     reconnect_on_loss: { de: ["Verbindung bricht ab", "verbindet nicht neu", "Reconnect", "Verbindungsabbruch", "automatisch verbinden"], en: ["connection drops", "does not reconnect", "reconnect", "disconnects", "auto reconnect"] },
+    disable_quic: { de: ["QUIC", "UDP", "TCP", "Transport", "Netzwerkwechsel", "WLAN zu LAN"], en: ["QUIC", "UDP", "TCP", "transport", "network change", "Wi-Fi to LAN"] },
 });
 
 // Synonym groups: any token in a group matches any other (after

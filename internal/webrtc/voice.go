@@ -45,6 +45,9 @@ type renegState struct {
 	offeredAt   time.Time
 	answerTimer renegTimer
 	expired     int
+	// ignored counts redeliveries actually sent to the client and left
+	// unanswered; refused ones (e.g. while parked in the lobby) do not count.
+	ignored     int
 	outstanding string // SDP of the unanswered offer, for redelivery
 }
 
@@ -82,6 +85,9 @@ const (
 	// renegAnswerTimeoutMax caps the watchdog backoff for a client that keeps
 	// ignoring offers (one SDP per interval, never a constant cost).
 	renegAnswerTimeoutMax = 30 * time.Second
+	// renegMaxRedeliveries bounds redeliveries of one unanswered offer; the
+	// next expiry closes the peer connection instead.
+	renegMaxRedeliveries = 5
 	// renegStaleOffer is the age after which a client offer colliding with an
 	// outstanding server offer triggers immediate redelivery of that offer:
 	// the client evidently did not receive it, and is waiting for it to
@@ -366,6 +372,7 @@ func (v *Voice) sendRenegotiation(clientID string, expected *renegState, generat
 		st.offeredAt = st.lastSent
 		st.outstanding = offer
 		st.expired = 0
+		st.ignored = 0
 		v.renegMu.Unlock()
 
 		if sender != nil {
@@ -469,6 +476,24 @@ func (v *Voice) redeliverOffer(clientID string, st *renegState, seq uint64, wrap
 		v.resumePending(clientID)
 		return
 	}
+	v.renegMu.Lock()
+	abandon := v.reneg[clientID] == st && st.ignored >= renegMaxRedeliveries
+	v.renegMu.Unlock()
+	if abandon {
+		// Every redelivery reruns the publisher pass and the peer keeps
+		// gaining unnegotiated outputs. Closing it (channel kept, like a
+		// rebuild) makes the client recover its transport with a fresh offer.
+		v.logger.Warn("client ignored renegotiation offers; closing its peer connection",
+			zap.String("client_id", clientID))
+		// Only this exact peer: a rebuild may have replaced it meanwhile, and
+		// then owns the reneg state and router attachment.
+		if v.engine.closePeerIf(clientID, wrapper) {
+			v.stopRenegIf(clientID, st)
+			v.router.detachPeerKeepChannelIf(clientID, wrapper)
+			v.closeNativeOwnedBy(clientID, wrapper)
+		}
+		return
+	}
 	send := func() error {
 		if v.engine.PeerConnection(clientID) != wrapper || wrapper.SignalingState() != webrtc.SignalingStateHaveLocalOffer {
 			return ErrNoPeer
@@ -497,6 +522,9 @@ func (v *Voice) redeliverOffer(clientID string, st *renegState, seq uint64, wrap
 	v.renegMu.Lock()
 	if v.reneg[clientID] == st && st.offerSeq == seq {
 		st.expired++
+		if err == nil {
+			st.ignored++
+		}
 	}
 	v.renegMu.Unlock()
 	if errors.Is(err, ErrNoPeer) {
@@ -626,6 +654,8 @@ func (v *Voice) HandleOffer(clientID, offerSDP string, onLocalCandidate func(can
 	v.stopReneg(clientID)
 	v.router.DetachPeerKeepChannel(clientID)
 	_ = v.engine.ClosePeerConnection(clientID)
+	// The detach above retired the native peer's claims and publications.
+	_ = v.CloseNativePeer(clientID)
 
 	wrapper, err := v.engine.NewPeerConnection(clientID)
 	if err != nil {
@@ -662,33 +692,40 @@ func (v *Voice) HandleOffer(clientID, offerSDP string, onLocalCandidate func(can
 		v.resumePending(clientID)
 	}
 
-	if onLocalCandidate != nil {
-		go func() {
-			candidates := wrapper.LocalCandidates()
-			for {
-				select {
-				case c, ok := <-candidates:
-					if !ok {
-						return
-					}
-					var mid string
-					if c.SDPMid != nil {
-						mid = *c.SDPMid
-					}
-					var idx uint16
-					if c.SDPMLineIndex != nil {
-						idx = *c.SDPMLineIndex
-					}
-					onLocalCandidate(c.Candidate, mid, idx)
-				case <-wrapper.Done():
-					return
-				}
-			}
-		}()
-	}
+	forwardLocalCandidates(wrapper, onLocalCandidate)
 
 	v.logger.Info("voice session established", zap.String("client_id", clientID))
 	return answer, nil
+}
+
+// forwardLocalCandidates invokes onLocalCandidate (if non-nil) for every
+// locally gathered ICE candidate until the peer connection is closed.
+func forwardLocalCandidates(wrapper *PeerConnectionWrapper, onLocalCandidate func(candidate, sdpMid string, mlineIndex uint16)) {
+	if onLocalCandidate == nil {
+		return
+	}
+	go func() {
+		candidates := wrapper.LocalCandidates()
+		for {
+			select {
+			case c, ok := <-candidates:
+				if !ok {
+					return
+				}
+				var mid string
+				if c.SDPMid != nil {
+					mid = *c.SDPMid
+				}
+				var idx uint16
+				if c.SDPMLineIndex != nil {
+					idx = *c.SDPMLineIndex
+				}
+				onLocalCandidate(c.Candidate, mid, idx)
+			case <-wrapper.Done():
+				return
+			}
+		}
+	}()
 }
 
 // The bundled transport must have one unambiguous DTLS identity. Media-level
@@ -749,6 +786,7 @@ func (v *Voice) HandleAnswer(clientID, answerSDP string) error {
 	if current := v.reneg[clientID]; st != nil && current == st {
 		st.unanswered = 0
 		st.expired = 0
+		st.ignored = 0
 		st.outstanding = ""
 		st.offerSeq++
 		if st.answerTimer != nil {
@@ -784,7 +822,11 @@ func (v *Voice) AddICECandidate(clientID, candidate, sdpMid string, mlineIndex u
 func (v *Voice) ClosePeer(clientID string) error {
 	v.stopReneg(clientID)
 	v.router.DetachPeer(clientID)
-	return v.engine.ClosePeerConnection(clientID)
+	err := v.engine.ClosePeerConnection(clientID)
+	// After the browser peer is gone, so a concurrent native offer either
+	// sees no browser peer or registers before this close.
+	_ = v.CloseNativePeer(clientID)
+	return err
 }
 
 // stopReneg drops the peer's renegotiation scheduling state, cancelling a
@@ -803,14 +845,36 @@ func (v *Voice) stopReneg(clientID string) {
 	}
 }
 
+// stopRenegIf is stopReneg limited to st, so it spares a replacement's state.
+func (v *Voice) stopRenegIf(clientID string, st *renegState) {
+	v.renegMu.Lock()
+	defer v.renegMu.Unlock()
+	if v.reneg[clientID] != st {
+		return
+	}
+	if st.timer != nil {
+		st.timer.Stop()
+	}
+	if st.answerTimer != nil {
+		st.answerTimer.Stop()
+	}
+	delete(v.reneg, clientID)
+}
+
 // JoinChannel records channel membership for routing.
 func (v *Voice) JoinChannel(clientID string, channelID int64) {
+	previous, joined := v.router.ChannelOf(clientID)
 	v.router.JoinChannel(channelID, clientID)
+	if joined && previous != channelID {
+		// A move retires the client's publications, like a leave.
+		_ = v.CloseNativePeer(clientID)
+	}
 }
 
 // LeaveChannel removes channel membership for routing.
 func (v *Voice) LeaveChannel(clientID string, channelID int64) {
 	v.router.LeaveChannel(channelID, clientID)
+	_ = v.CloseNativePeer(clientID)
 }
 
 // SetWhisper replaces the client's whisper configuration.
@@ -827,4 +891,21 @@ func (v *Voice) WhisperTargets(clientID string) []string {
 // PeerCount returns the number of active peer connections.
 func (v *Voice) PeerCount() int {
 	return v.engine.PeerCount()
+}
+
+// SetPeerStateHandler reports when a client's peer connection becomes
+// connected (true) or loses its connection (false: disconnected or failed).
+// Install it before the first peer is created; it runs on Pion's callback
+// goroutine and must not block.
+func (v *Voice) SetPeerStateHandler(fn func(clientID string, connected bool)) {
+	v.engine.mu.Lock()
+	defer v.engine.mu.Unlock()
+	v.engine.peerState = func(clientID string, state webrtc.PeerConnectionState) {
+		switch state {
+		case webrtc.PeerConnectionStateConnected:
+			fn(clientID, true)
+		case webrtc.PeerConnectionStateDisconnected, webrtc.PeerConnectionStateFailed:
+			fn(clientID, false)
+		}
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +23,7 @@ import (
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"noxa/internal/updatemanifest"
+	"noxa/internal/updatepatch"
 	"noxa/internal/version"
 )
 
@@ -36,6 +38,8 @@ type UpdateInfo struct {
 	SHA256URL    string `json:"sha256url"`
 	SignatureURL string `json:"signatureUrl"`
 	Size         int64  `json:"size"`
+	// patchURL is the delta from the running version, if the release has one.
+	patchURL string
 }
 
 // githubRelease is the subset of the GitHub release API response we use.
@@ -52,6 +56,8 @@ const (
 	clientAssetName        = "noxa-client-windows-amd64.exe"
 	checksumsName          = "checksums.txt"
 	checksumsSignatureName = "checksums.txt.sig"
+	clientPatchPrefix      = "noxa-client-windows-amd64-from-"
+	clientPatchFile        = "client.patch"
 	metadataTimeout        = 10 * time.Second
 	updateTimeout          = 10 * time.Minute
 	maxReleaseMetadata     = 1 << 20
@@ -59,6 +65,14 @@ const (
 	maxSignatureSize       = 16 << 10
 	maxClientAssetSize     = 512 << 20
 )
+
+// currentExecutable is the patch base (overridable in tests).
+var currentExecutable = os.Executable
+
+// clientPatchName is the release asset that patches the running version.
+func clientPatchName() string {
+	return clientPatchPrefix + version.Short() + ".patch"
+}
 
 var updateHTTPClient = &http.Client{
 	Timeout: updateTimeout,
@@ -246,6 +260,8 @@ func checkForUpdateContext(ctx context.Context) (UpdateInfo, error) {
 			info.SHA256URL = asset.URL
 		case checksumsSignatureName:
 			info.SignatureURL = asset.URL
+		case clientPatchName():
+			info.patchURL = asset.URL
 		}
 	}
 	if info.URL == "" {
@@ -265,6 +281,9 @@ func checkForUpdateContext(ctx context.Context) (UpdateInfo, error) {
 			return UpdateInfo{}, fmt.Errorf("release %s has unsafe asset URL: %w", rel.TagName, err)
 		}
 	}
+	if _, err := parseUpdateURL(info.patchURL); err != nil {
+		info.patchURL = "" // the full download stays available
+	}
 	return info, nil
 }
 
@@ -273,6 +292,8 @@ type updateProgress struct {
 	TotalBytes      int64   `json:"total_bytes"`
 	Percent         int     `json:"percent"`
 	BytesPerSecond  float64 `json:"bytes_per_second"`
+	// Patch marks the delta-patch download; the full-client fallback clears it.
+	Patch bool `json:"patch"`
 }
 
 type updateProgressSampler struct {
@@ -408,6 +429,79 @@ func verifyChecksum(root *os.Root, fileName, checksumsText, assetName string) er
 	return nil
 }
 
+// manifestChecksum returns the SHA-256 listed for assetName, or "".
+func manifestChecksum(checksumsText, assetName string) string {
+	for _, line := range strings.Split(checksumsText, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[1] == assetName {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+// downloadClientAsset stores the new client as clientAssetName in root. It
+// prefers a signed delta patch from the running version and falls back to the
+// full executable on any patch failure, so every version can still update.
+func downloadClientAsset(ctx context.Context, root *os.Root, info UpdateInfo, sums string, onProgress func(updateProgress)) error {
+	if info.patchURL != "" && manifestChecksum(sums, clientPatchName()) != "" {
+		patchProgress := func(p updateProgress) {
+			if onProgress != nil {
+				p.Patch = true
+				onProgress(p)
+			}
+		}
+		err := downloadPatchedClient(ctx, root, info, sums, patchProgress)
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		log.Printf("delta update failed, downloading the full client: %v", err)
+		_ = root.Remove(clientAssetName)
+	}
+	return downloadTo(ctx, info.URL, root, clientAssetName, maxClientAssetSize, onProgress)
+}
+
+// downloadPatchedClient rebuilds the new client from the running executable.
+// Both the patch and its output must match the signed manifest.
+func downloadPatchedClient(ctx context.Context, root *os.Root, info UpdateInfo, sums string, onProgress func(updateProgress)) error {
+	// A patch larger than the full executable would save nothing.
+	if err := downloadTo(ctx, info.patchURL, root, clientPatchFile, info.Size, onProgress); err != nil {
+		return err
+	}
+	if err := verifyChecksum(root, clientPatchFile, sums, clientPatchName()); err != nil {
+		return fmt.Errorf("patch: %w", err)
+	}
+	exe, err := currentExecutable()
+	if err != nil {
+		return err
+	}
+	base, err := os.Open(exe) // #nosec G304 -- the running executable, not user input
+	if err != nil {
+		return err
+	}
+	baseBytes, err := readLimited(base, updatepatch.MaxFileSize)
+	_ = base.Close()
+	if err != nil {
+		return fmt.Errorf("read running executable: %w", err)
+	}
+	patch, err := root.Open(clientPatchFile)
+	if err != nil {
+		return err
+	}
+	patched, err := updatepatch.Apply(baseBytes, patch, maxClientAssetSize)
+	_ = patch.Close()
+	if err != nil {
+		return err
+	}
+	if err := root.WriteFile(clientAssetName, patched, 0o600); err != nil {
+		return err
+	}
+	if err := verifyChecksum(root, clientAssetName, sums, clientAssetName); err != nil {
+		return fmt.Errorf("patched client: %w", err)
+	}
+	return nil
+}
+
 // DownloadAndApply downloads the update asset, verifies its checksum, and
 // self-applies it (renaming the running exe via minio/selfupdate). It emits
 // update_progress events with percentage and transfer-rate details. Returns ""
@@ -464,7 +558,7 @@ func (a *App) DownloadAndApply(info UpdateInfo) (result string) {
 	if err := verifySignedManifest(sums, signature, info.Version); err != nil {
 		return "update rejected: " + err.Error()
 	}
-	if err := downloadTo(ctx, info.URL, tmpRoot, clientAssetName, maxClientAssetSize, a.emitUpdateProgress); err != nil {
+	if err := downloadClientAsset(ctx, tmpRoot, info, string(sums), a.emitUpdateProgress); err != nil {
 		return err.Error()
 	}
 	if err := a.updatePhase(ctx, "verifying"); err != nil {
@@ -474,6 +568,10 @@ func (a *App) DownloadAndApply(info UpdateInfo) (result string) {
 		return "update rejected: " + err.Error()
 	}
 
+	signed, err := hex.DecodeString(manifestChecksum(string(sums), clientAssetName))
+	if err != nil || len(signed) != sha256.Size {
+		return "update rejected: invalid checksum in signed manifest"
+	}
 	f, err := tmpRoot.Open(clientAssetName)
 	if err != nil {
 		return err.Error()
@@ -486,7 +584,7 @@ func (a *App) DownloadAndApply(info UpdateInfo) (result string) {
 		_ = f.Close()
 		return err.Error()
 	}
-	if err := applyClientUpdate(f); err != nil {
+	if err := applyClientUpdate(f, [sha256.Size]byte(signed)); err != nil {
 		_ = f.Close()
 		return fmt.Sprintf("self-update failed (old version still running): %v", err)
 	}
@@ -518,8 +616,8 @@ func (a *App) ApplyAndRestart() string {
 		return "an update is already processing"
 	}
 	a.update.running = true
-	resume := a.updateReconnect
-	a.updateReconnect = ""
+	resume, target, token := a.updateReconnect, a.updateHandoverCM, a.updateHandoverToken
+	a.updateReconnect, a.updateHandoverCM, a.updateHandoverToken = "", nil, ""
 	a.update.mu.Unlock()
 	defer func() {
 		a.update.mu.Lock()
@@ -548,6 +646,21 @@ func (a *App) ApplyAndRestart() string {
 			_ = os.Unsetenv(updateReconnectEnv)
 		}
 	}()
+	// Move the session to the replacement before quitting when possible;
+	// otherwise restart as before (the session resumes after the restart).
+	if a.updateHandoverPossible(resume, target, token) {
+		moved, fallback, err := handOverSession(a, exe, target)
+		if moved {
+			quitForUpdate.Store(true)
+			a.quitting.Store(true)
+			wailsQuit(a.ctx)
+			return ""
+		}
+		if !fallback {
+			return err.Error()
+		}
+		log.Printf("update handover fell back to a restart: %v", err)
+	}
 	// #nosec G204 -- exe is the current executable path returned by the OS, not user input.
 	if err := restartLaunch(exe); err != nil {
 		if errors.Is(err, errUpdateRestored) {
@@ -555,11 +668,14 @@ func (a *App) ApplyAndRestart() string {
 		}
 		return err.Error()
 	}
+	quitForUpdate.Store(true)
 	a.quitting.Store(true)
 	wailsQuit(a.ctx)
 	return ""
 }
 
 var restartLaunch = launchClientUpdateAfterExit
+
+var handOverSession = (*App).handOverUpdate
 
 var wailsQuit = wailsRuntime.Quit

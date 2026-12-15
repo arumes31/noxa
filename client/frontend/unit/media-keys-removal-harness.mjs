@@ -1,7 +1,7 @@
 // Virtual-clock harness around the real MediaKeyEngine (adopted from the
 // review 2b fix2 repros): timers run on a monotonic clock, now() is the wall
 // clock (it can step), and events are ordered by a sequence number.
-const SRC = new URL("../src/media-keys.js", import.meta.url).href;
+const SRC = new URL("../../../shared/media-keys.js", import.meta.url).href;
 const mk = await import(SRC);
 export const { MediaKeyEngine, REMOVAL_BOUND_MS } = mk;
 let worldN = 0;

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -18,6 +19,9 @@ import (
 // candidates and the local/remote SDP through buffered channels for the
 // signaling layer to consume.
 type PeerConnectionWrapper struct {
+	// stateHook reports connection state changes (Engine.peerState). It is
+	// set by the engine before any remote description, so before callbacks.
+	stateHook   func(clientID string, state webrtc.PeerConnectionState)
 	mediaPolicy MediaPolicy
 	pc          *webrtc.PeerConnection
 	clientID    string
@@ -39,11 +43,14 @@ type PeerConnectionWrapper struct {
 	// applies them to the underlying PeerConnection.
 	remoteCandidates chan webrtc.ICECandidateInit
 
-	// localSDP / remoteSDP carry the negotiated session descriptions.
-	localSDP  chan webrtc.SessionDescription
-	remoteSDP chan webrtc.SessionDescription
+	// candidateMu guards the distinct remote candidates seen since the last
+	// ICE restart (see AddICECandidate).
+	candidateMu     sync.Mutex
+	seenCandidates  map[string]struct{}
+	candidateWarned bool
 
 	onTrack             func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver)
+	layerTracks         atomic.Int32 // simulcast layer tracks handed to onTrack
 	videoStartupMu      sync.Mutex
 	videoStartupWake    chan struct{}
 	videoStartupDone    chan struct{}
@@ -87,8 +94,6 @@ func newPeerConnectionWrapper(pc *webrtc.PeerConnection, clientID string, logger
 		logger:           logger,
 		localCandidates:  make(chan webrtc.ICECandidateInit, 64),
 		remoteCandidates: make(chan webrtc.ICECandidateInit, 64),
-		localSDP:         make(chan webrtc.SessionDescription, 4),
-		remoteSDP:        make(chan webrtc.SessionDescription, 4),
 		closed:           make(chan struct{}),
 		videoStartupWake: make(chan struct{}, 1),
 	}
@@ -98,6 +103,9 @@ func newPeerConnectionWrapper(pc *webrtc.PeerConnection, clientID string, logger
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		if state == webrtc.PeerConnectionStateConnected {
 			w.notifyVideoStartup()
+		}
+		if w.stateHook != nil {
+			w.stateHook(w.clientID, state)
 		}
 	})
 
@@ -115,18 +123,6 @@ func (w *PeerConnectionWrapper) LocalCandidates() <-chan webrtc.ICECandidateInit
 	return w.localCandidates
 }
 
-// LocalSDP returns a channel that receives the local session description once
-// it has been set (after HandleOffer or a future CreateOffer).
-func (w *PeerConnectionWrapper) LocalSDP() <-chan webrtc.SessionDescription {
-	return w.localSDP
-}
-
-// RemoteSDP returns a channel that receives the remote session description once
-// it has been set via HandleOffer or HandleAnswer.
-func (w *PeerConnectionWrapper) RemoteSDP() <-chan webrtc.SessionDescription {
-	return w.remoteSDP
-}
-
 // maxRemoteSSRCAttributes bounds the a=ssrc and a=ssrc-group lines a client
 // description may carry. Pion collects receiver SSRCs with repeated linear
 // scans, so a 1 MiB signaling frame of SSRC attributes would cost quadratic
@@ -134,18 +130,136 @@ func (w *PeerConnectionWrapper) RemoteSDP() <-chan webrtc.SessionDescription {
 // simulcast and RTX uses a few dozen.
 const maxRemoteSSRCAttributes = 512
 
+// maxRemoteMediaSections bounds the m= sections of a client description.
+// Each one becomes a Pion transceiver. A subscriber's description carries one
+// section per received slot (mic, cam, screen, screen audio) of every other
+// member, so a full 64-seat voice channel needs about 4*63 plus its own few
+// and the data channel; the rest is headroom for recycled sections.
+const maxRemoteMediaSections = 384
+
+// maxRemoteICECandidates bounds the distinct remote candidates of one peer
+// (per set of remote ICE credentials), trickled or in a description. Pion
+// pairs every remote candidate with every local one using linear checklist
+// scans; a browser sends a handful (connectionbenchmark uses the same cap).
+const maxRemoteICECandidates = 64
+
+// maxRemoteRIDs bounds the a=rid lines of a client description, and the
+// simulcast layer tracks one peer may start (see handleTrack). Every started
+// layer keeps readers and state until the peer closes. A publisher sends at
+// most two video slots (camera, screen) of three layers (f/h/q) each; the
+// clients in this repository send one encoding without a RID.
+const maxRemoteRIDs = 16
+
+// ErrSDPTooManyRIDs rejects a remote description over the simulcast layer budget.
+var ErrSDPTooManyRIDs = errors.New("webrtc: session description declares too many simulcast layers")
+
+// ErrTooManyICECandidates rejects remote candidates over that budget.
+var ErrTooManyICECandidates = errors.New("webrtc: too many remote ICE candidates")
+
 // ErrSDPTooManySSRCs rejects a remote description over the SSRC budget.
 var ErrSDPTooManySSRCs = errors.New("webrtc: session description declares too many SSRCs")
 
+// ErrSDPTooManyMediaSections rejects a remote description with too many m= lines.
+var ErrSDPTooManyMediaSections = errors.New("webrtc: session description declares too many media sections")
+
 func checkRemoteSDPBudget(sdp string) error {
-	n := 0
-	for line := range strings.Lines(sdp) {
-		if strings.HasPrefix(strings.TrimSpace(line), "a=ssrc") {
-			if n++; n > maxRemoteSSRCAttributes {
+	ssrcs, sections, candidates, rids := 0, 0, 0, 0
+	// Pion's lexer also ends a line at a bare CR, so split at CR and LF alike.
+	for _, line := range strings.FieldsFunc(sdp, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "a=ssrc") {
+			if ssrcs++; ssrcs > maxRemoteSSRCAttributes {
 				return ErrSDPTooManySSRCs
 			}
 		}
+		if strings.HasPrefix(line, "a=rid") {
+			if rids++; rids > maxRemoteRIDs {
+				return ErrSDPTooManyRIDs
+			}
+		}
+		if strings.HasPrefix(line, "m=") {
+			if sections++; sections > maxRemoteMediaSections {
+				return ErrSDPTooManyMediaSections
+			}
+		}
+		if strings.HasPrefix(line, "a=candidate:") {
+			if candidates++; candidates > maxRemoteICECandidates {
+				return ErrTooManyICECandidates
+			}
+		}
 	}
+	return nil
+}
+
+// descriptionCandidates lists the candidates a remote description carries.
+// Pion adds them on every SetRemoteDescription, so re-offers count too.
+func descriptionCandidates(sdp string) (candidates []string) {
+	for _, line := range strings.FieldsFunc(sdp, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "a=candidate:") {
+			candidates = append(candidates, line[len("a="):])
+		}
+	}
+	return candidates
+}
+
+// remoteICEUfrag is the remote ICE username fragment Pion uses now, "" before
+// it has one.
+func (w *PeerConnectionWrapper) remoteICEUfrag() string {
+	params, err := w.pc.SCTP().Transport().ICETransport().GetRemoteParameters()
+	if err != nil {
+		return ""
+	}
+	return params.UsernameFragment
+}
+
+// offerRestartsICE reports whether Pion, if it applies offer, sees new remote
+// ICE credentials and so restarts ICE, discarding its remote candidates. The
+// offer is parsed with Pion's own parser: Pion takes the fragment from the
+// session or from one media section, so an offer that names the current one
+// anywhere is not treated as a restart.
+func offerRestartsICE(offer webrtc.SessionDescription, current string) bool {
+	parsed, err := offer.Unmarshal()
+	if err != nil || current == "" {
+		return false
+	}
+	if ufrag, _ := parsed.Attribute("ice-ufrag"); ufrag == current {
+		return false
+	}
+	for _, media := range parsed.MediaDescriptions {
+		if ufrag, _ := media.Attribute("ice-ufrag"); ufrag == current {
+			return false
+		}
+	}
+	return true
+}
+
+// admitCandidatesLocked records new candidates, refusing all of them once
+// the budget would be exceeded. Repeats are free. It unlocks candidateMu.
+func (w *PeerConnectionWrapper) admitCandidatesLocked(candidates ...string) error {
+	fresh := make(map[string]struct{})
+	for _, c := range candidates {
+		if _, seen := w.seenCandidates[c]; !seen {
+			fresh[c] = struct{}{}
+		}
+	}
+	if len(w.seenCandidates)+len(fresh) > maxRemoteICECandidates {
+		warn := !w.candidateWarned
+		w.candidateWarned = true
+		w.candidateMu.Unlock()
+		if warn {
+			w.logger.Warn("webrtc remote ice candidate budget exhausted",
+				zap.String("client_id", w.clientID),
+				zap.Int("limit", maxRemoteICECandidates))
+		}
+		return ErrTooManyICECandidates
+	}
+	if w.seenCandidates == nil {
+		w.seenCandidates = make(map[string]struct{})
+	}
+	for c := range fresh {
+		w.seenCandidates[c] = struct{}{}
+	}
+	w.candidateMu.Unlock()
 	return nil
 }
 
@@ -174,12 +288,36 @@ func (w *PeerConnectionWrapper) handleOffer(sdp string, bounds *VideoBounds) (re
 		return "", err
 	}
 	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdp}
-	if err := w.pc.SetRemoteDescription(offer); err != nil {
-		return "", fmt.Errorf("setting remote offer: %w", err)
+	// The candidate budget restarts only together with Pion's candidate set:
+	// an ICE restart offer is not charged to the old budget (checkRemoteSDPBudget
+	// capped it at the limit), every other description is.
+	candidates := descriptionCandidates(sdp)
+	ufrag := w.remoteICEUfrag()
+	restart := offerRestartsICE(offer, ufrag)
+	if !restart {
+		w.candidateMu.Lock()
+		if err := w.admitCandidatesLocked(candidates...); err != nil {
+			return "", err
+		}
 	}
-	select {
-	case w.remoteSDP <- offer:
-	default:
+	err := w.pc.SetRemoteDescription(offer)
+	if restart {
+		// Pion may have restarted ICE even when it then rejected the offer.
+		restarted := w.remoteICEUfrag() != ufrag
+		w.candidateMu.Lock()
+		if restarted {
+			w.seenCandidates, w.candidateWarned = nil, false
+		}
+		if w.seenCandidates == nil {
+			w.seenCandidates = make(map[string]struct{})
+		}
+		for _, c := range candidates {
+			w.seenCandidates[c] = struct{}{}
+		}
+		w.candidateMu.Unlock()
+	}
+	if err != nil {
+		return "", fmt.Errorf("setting remote offer: %w", err)
 	}
 
 	if bounds != nil {
@@ -194,11 +332,6 @@ func (w *PeerConnectionWrapper) handleOffer(sdp string, bounds *VideoBounds) (re
 	}
 	if err := w.pc.SetLocalDescription(answer); err != nil {
 		return "", fmt.Errorf("setting local answer: %w", err)
-	}
-
-	select {
-	case w.localSDP <- answer:
-	default:
 	}
 
 	w.logger.Info("webrtc offer handled",
@@ -218,13 +351,14 @@ func (w *PeerConnectionWrapper) HandleAnswer(sdp string) error {
 	if err := checkRemoteSDPBudget(sdp); err != nil {
 		return err
 	}
+	// An answer never restarts ICE, so it never restarts the candidate budget.
+	w.candidateMu.Lock()
+	if err := w.admitCandidatesLocked(descriptionCandidates(sdp)...); err != nil {
+		return err
+	}
 	answer := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp}
 	if err := w.pc.SetRemoteDescription(answer); err != nil {
 		return fmt.Errorf("setting remote answer: %w", err)
-	}
-	select {
-	case w.remoteSDP <- answer:
-	default:
 	}
 	w.logger.Info("webrtc answer handled",
 		zap.String("client_id", w.clientID),
@@ -266,10 +400,6 @@ func (w *PeerConnectionWrapper) CreateOffer() (string, error) {
 	if err := w.pc.SetLocalDescription(offer); err != nil {
 		return "", fmt.Errorf("setting local offer: %w", err)
 	}
-	select {
-	case w.localSDP <- wireOffer:
-	default:
-	}
 	w.logger.Info("webrtc renegotiation offer created",
 		zap.String("client_id", w.clientID),
 		zap.Int("sdp_len", len(wireOffer.SDP)),
@@ -286,8 +416,15 @@ func (w *PeerConnectionWrapper) SignalingState() webrtc.SignalingState {
 
 // AddICECandidate enqueues a remote ICE candidate for application to the
 // underlying PeerConnection. Candidates are applied asynchronously by an
-// internal goroutine to avoid blocking the signaling path.
+// internal goroutine to avoid blocking the signaling path. Repeated
+// candidates are free; new ones beyond maxRemoteICECandidates are rejected.
 func (w *PeerConnectionWrapper) AddICECandidate(candidate webrtc.ICECandidateInit) error {
+	if candidate.Candidate != "" { // "" is end-of-candidates
+		w.candidateMu.Lock()
+		if err := w.admitCandidatesLocked(candidate.Candidate); err != nil {
+			return err
+		}
+	}
 	select {
 	case w.remoteCandidates <- candidate:
 		return nil
@@ -396,11 +533,9 @@ func (w *PeerConnectionWrapper) OnTrack(fn func(track *webrtc.TrackRemote, recei
 // Close closes the underlying PeerConnection and releases all resources. It is
 // safe to call multiple times.
 //
-// Note: localCandidates, localSDP, and remoteSDP are deliberately NOT closed
-// here. Pion's ICE gatherer and late signaling calls (e.g. a renegotiation
-// answer racing with Close) may send on them concurrently with Close, and
-// sending on a closed channel would race/panic. Consumers should select on
-// Done() instead; sends fall through the non-blocking default once closed.
+// Note: localCandidates is deliberately NOT closed here. Pion's ICE gatherer
+// may send on it concurrently with Close, and sending on a closed channel
+// would race/panic. Consumers should select on Done() instead.
 func (w *PeerConnectionWrapper) Close() error {
 	var err error
 	w.closeOnce.Do(func() {
@@ -442,6 +577,18 @@ func (w *PeerConnectionWrapper) handleLocalICECandidate(c *webrtc.ICECandidate) 
 // handleTrack is the OnTrack callback. It logs the event and forwards to the
 // user-registered handler if one is set.
 func (w *PeerConnectionWrapper) handleTrack(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+	// A layer can be reported more than once, so the reports are bounded
+	// here as well as in the description budget.
+	if track.RID() != "" {
+		if n := w.layerTracks.Add(1); n > maxRemoteRIDs {
+			if n == maxRemoteRIDs+1 {
+				w.logger.Warn("webrtc simulcast layer budget exhausted",
+					zap.String("client_id", w.clientID),
+					zap.Int("limit", maxRemoteRIDs))
+			}
+			return
+		}
+	}
 	w.logger.Info("webrtc remote track received",
 		zap.String("client_id", w.clientID),
 		zap.String("track_id", track.ID()),

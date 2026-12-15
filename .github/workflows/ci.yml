@@ -33,7 +33,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Select one version for every artifact
@@ -57,14 +57,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
       # Pinned official Buf action, used only to install the exact CLI. The
       # individual checks below remain visible in the CI log.
       - name: Set up Buf 1.72.0
-        uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1
+        uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1
         with:
           setup_only: true
           version: 1.72.0
@@ -112,7 +112,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -137,12 +137,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: client/frontend/package-lock.json
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - run: npm ci
@@ -164,10 +164,10 @@ jobs:
         run: node --test internal/webrtc/testdata/browser_desktop_workload.test.mjs internal/webrtc/testdata/browser_fanout_metrics.test.mjs internal/webrtc/testdata/browser_source_timing.test.mjs
       - name: Verify single-quality streams and codec switching through the SFU
         working-directory: .
-        run: go test -tags integration -count=1 -timeout=4m -run '^TestBrowser(ScreenSingleSource|SingleCodecSwitch)$' -v ./internal/webrtc
-      - name: Verify end-to-end encrypted channel media and Studio output through the SFU
+        run: go test -tags integration -count=1 -timeout=4m -run '^TestBrowserSingleCodecSwitch$' -v ./internal/webrtc
+      - name: Verify end-to-end encrypted channel media through the SFU
         working-directory: .
-        run: go test -tags integration -count=1 -timeout=12m -run '^TestBrowser(E2EE(H264)?ChannelMediaThroughSFU|StudioOutputThroughSFU|FirstVideoOfferCollisionPreservesExtensions)$' -v ./internal/webrtc
+        run: go test -tags integration -count=1 -timeout=12m -run '^TestBrowser(E2EE(H264)?ChannelMediaThroughSFU|FirstVideoOfferCollisionPreservesExtensions)$' -v ./internal/webrtc
 
   frontend-e2e-shard:
     name: Browser tests (${{ matrix.shard }}/4)
@@ -184,12 +184,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: client/frontend/package-lock.json
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - run: npm ci
@@ -232,7 +232,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: client/third_party/go-webview2/go.mod
           cache-dependency-path: client/third_party/go-webview2/go.sum
@@ -245,8 +245,30 @@ jobs:
       - name: Build standalone module
         run: go build -mod=readonly ./...
 
+  libopus:
+    name: libopus DLL (reproducible)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Pinned release tarball (SHA-256), pinned image and toolchain; the DLL
+      # must reproduce the committed opus.dll.sha256 byte for byte.
+      - name: build libopus with mingw-w64
+        run: docker run --rm -v "$PWD:/src" -w /src debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc sh tools/libopus/build.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libopus
+          path: client/internal/nativecapture/libopus/opus.dll
+          if-no-files-found: error
+          retention-days: 7
+
   client-windows:
     name: Client Windows validation
+    needs: libopus
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -254,11 +276,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - name: bundle libopus (native share audio)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: libopus
+          path: client/internal/nativecapture/libopus
+
+      - name: verify bundled libopus
+        shell: bash
+        working-directory: client/internal/nativecapture/libopus
+        run: sha256sum -c opus.dll.sha256
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: client/go.mod
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -270,13 +303,24 @@ jobs:
           npm ci
           npm run build
 
+      # nativecapture reads memory owned by COM, WASAPI and GDI through uintptr
+      # values, which vet's unsafeptr check cannot tell from misuse.
+      - name: vet client
+        shell: bash
+        working-directory: client
+        run: |
+          go list ./... | grep -v '/internal/nativecapture$' | xargs go vet -tags=integration
+          go vet -tags=integration -unsafeptr=false ./internal/nativecapture
+
       - name: test client
         working-directory: client
+        env:
+          NOXA_REQUIRE_OPUS: "1"
         run: go test -tags=integration -count=1 ./...
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777 # 16.14-alpine3.24
@@ -291,21 +335,17 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-      redis:
-        image: redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2 # 7.4.10-alpine
-        ports:
-          - 6379:6379
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -344,7 +384,7 @@ jobs:
 
       - name: vet
         run: |
-          go vet ./...
+          go vet -tags integration ./...
           (cd client && go vet ./...)
 
       - name: build
@@ -383,16 +423,32 @@ jobs:
           printf "root internal coverage: %s%%\nclient coverage: %s%%\n" "$root_pct" "$client_pct"
         env:
           NOXA_TEST_DATABASE_URL: postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable
-          NOXA_REDIS_ADDR: localhost:6379
 
       - name: signed Olm directory PostgreSQL authority integration
         run: go test -tags integration -count=1 ./internal/server -run '^TestIntegrationOlm(Directory|Admission)'
         env:
           NOXA_TEST_DATABASE_URL: postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable
-      - name: Olm admission lifecycle PostgreSQL transactions
-        run: go test -count=1 ./internal/store -run '^TestOlm(Admission|ClaimSurvives|Terminal|Reset|Directory)'
+
+      # Tests behind the integration build tag in the database-backed packages.
+      # internal/recorder's tagged tests need ffmpeg and are not run here.
+      - name: database integration tests
         env:
+          PGHOST: localhost
+          PGUSER: noxa
+          PGPASSWORD: noxa
           NOXA_TEST_DATABASE_URL: postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable
+        run: |
+          # cmd/adduser claims its database as a fresh install, and the steps
+          # above have already migrated the shared one.
+          createdb noxa_adduser
+          NOXA_TEST_DATABASE_URL="postgres://noxa:noxa@localhost:5432/noxa_adduser?sslmode=disable" go test -tags integration -count=1 ./cmd/adduser
+          # cmd/role-setup allows five seconds to drop its scratch database, so
+          # it runs alone, before the other suites load the server.
+          go test -tags integration -count=1 ./cmd/role-setup
+          go test -tags integration -count=1 -timeout 30m ./internal/store ./internal/grpcserver ./internal/channels ./internal/auth ./cmd/e2e
+
+      - name: verify container entrypoint scripts
+        run: sh scripts/test-container-entrypoints.sh
 
       - name: upload coverage profiles
         if: always()
@@ -485,9 +541,69 @@ jobs:
       pull-requests: read
       security-events: write
 
+  # Pull request image build: a check only, never pushed, read-only token.
+  # Keep its build inputs in step with docker-publish below.
   docker:
     needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, security-gate]
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NOXA_VERSION: ${{ needs.build-metadata.outputs.version }}
+      NOXA_COMMIT: ${{ needs.build-metadata.outputs.commit }}
+      NOXA_BUILD_DATE: ${{ needs.build-metadata.outputs.build-date }}
+      NOXA_DIRTY: ${{ needs.build-metadata.outputs.dirty }}
+      NOXA_PRERELEASE: ${{ needs.build-metadata.outputs.prerelease }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          labels: |
+            org.opencontainers.image.version=${{ env.NOXA_VERSION }}
+          tags: |
+            type=ref,event=pr
+            type=sha,format=short
+
+      - name: Build Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            NOXA_VERSION=${{ env.NOXA_VERSION }}
+            NOXA_COMMIT=${{ env.NOXA_COMMIT }}
+            NOXA_DIRTY=${{ env.NOXA_DIRTY }}
+            NOXA_BUILD_DATE=${{ env.NOXA_BUILD_DATE }}
+            NOXA_UPDATE_REPO=${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+  # Branch and tag pushes publish the image; only this job may write packages.
+  # It waits for the published release, so no image is published for a
+  # version that gets no release.
+  docker-publish:
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, client-windows, webview2, security-gate, release-lint, release-publish]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -505,10 +621,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
@@ -516,8 +628,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -531,9 +642,7 @@ jobs:
           labels: |
             org.opencontainers.image.version=${{ env.NOXA_VERSION }}
           tags: |
-            type=schedule
             type=ref,event=branch
-            type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
@@ -545,7 +654,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -560,7 +669,6 @@ jobs:
           sbom: true
 
       - name: Verify published server build version
-        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           image="ghcr.io/$GITHUB_REPOSITORY:sha-${NOXA_COMMIT:0:7}"
@@ -573,7 +681,7 @@ jobs:
     uses: ./.github/workflows/golangci-lint.yml
 
   release-build:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, client-windows, webview2, security-gate, release-lint]
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, client-windows, webview2, security-gate, release-lint]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     timeout-minutes: 45
@@ -595,13 +703,24 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+
+      - name: bundle libopus (native share audio)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: libopus
+          path: client/internal/nativecapture/libopus
+
+      - name: verify bundled libopus
+        shell: bash
+        working-directory: client/internal/nativecapture/libopus
+        run: sha256sum -c opus.dll.sha256
 
       - name: validate update public-key configuration
         shell: bash
@@ -672,7 +791,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -682,6 +801,35 @@ jobs:
           name: release-binaries
           path: release
 
+      - name: build delta patches from previous releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Patches are optional: a client without a matching patch downloads
+          # the full executable, so a missing older release only skips a patch.
+          go build -trimpath -o "$RUNNER_TEMP/mkpatch" ./cmd/mkpatch
+          tags="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+            --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == "noxa-client-windows-amd64.exe")) | .tag_name' \
+            | awk -v current="$NOXA_RELEASE_TAG" '$0 != current && n < 3 { print; n++ }')" || {
+            echo "::warning::could not list previous releases; publishing without delta patches"
+            exit 0
+          }
+          for tag in $tags; do
+            [[ "$tag" =~ ^v[0-9A-Za-z.+-]+$ ]] || continue
+            previous="$RUNNER_TEMP/previous/$tag"
+            patch="release/noxa-client-windows-amd64-from-${tag#v}.patch"
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+                --pattern noxa-client-windows-amd64.exe --dir "$previous" &&
+              "$RUNNER_TEMP/mkpatch" -old "$previous/noxa-client-windows-amd64.exe" \
+                -new release/noxa-client-windows-amd64.exe -out "$patch"; then
+              ls -l "$patch"
+            else
+              rm -f "$patch"
+              echo "::warning::skipping delta patch from $tag"
+            fi
+          done
+
       - name: create release manifest
         shell: bash
         run: |
@@ -689,8 +837,10 @@ jobs:
             echo "repository variable NOXA_UPDATE_PUBLIC_KEYS is required" >&2
             exit 1
           }
+          shopt -s nullglob
           printf '# noxa-version: %s\n' "$NOXA_RELEASE_TAG" > release/checksums.txt
           sha256sum release/noxa-client-windows-amd64.exe release/noxa-server-linux-amd64 \
+            release/noxa-client-windows-amd64-from-*.patch \
             | sed 's#  release/#  #' >> release/checksums.txt
 
       - name: build release signer
@@ -711,8 +861,10 @@ jobs:
           (
             cd release
             test "$(head -n 1 checksums.txt)" = "# noxa-version: $NOXA_RELEASE_TAG"
-            test "$(tail -n +2 checksums.txt | wc -l)" -eq 2
-            test "$(tail -n +2 checksums.txt | awk '{print $2}')" = "$(printf '%s\n%s' noxa-client-windows-amd64.exe noxa-server-linux-amd64)"
+            test "$(tail -n +2 checksums.txt | awk 'NR <= 2 {print $2}')" = "$(printf '%s\n%s' noxa-client-windows-amd64.exe noxa-server-linux-amd64)"
+            # Up to three optional delta patches follow the two binaries.
+            test "$(tail -n +4 checksums.txt | wc -l)" -le 3
+            tail -n +4 checksums.txt | awk '$2 !~ /^noxa-client-windows-amd64-from-[0-9A-Za-z.+-]+[.]patch$/ { exit 1 }'
             tail -n +2 checksums.txt | sha256sum --check --strict
           )
 
@@ -739,7 +891,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -757,21 +909,32 @@ jobs:
           (
             cd release
             test "$(head -n 1 checksums.txt)" = "# noxa-version: $NOXA_RELEASE_TAG"
-            test "$(tail -n +2 checksums.txt | wc -l)" -eq 2
-            test "$(tail -n +2 checksums.txt | awk '{print $2}')" = "$(printf '%s\n%s' noxa-client-windows-amd64.exe noxa-server-linux-amd64)"
+            test "$(tail -n +2 checksums.txt | awk 'NR <= 2 {print $2}')" = "$(printf '%s\n%s' noxa-client-windows-amd64.exe noxa-server-linux-amd64)"
+            # Up to three optional delta patches follow the two binaries.
+            test "$(tail -n +4 checksums.txt | wc -l)" -le 3
+            tail -n +4 checksums.txt | awk '$2 !~ /^noxa-client-windows-amd64-from-[0-9A-Za-z.+-]+[.]patch$/ { exit 1 }'
             tail -n +2 checksums.txt | sha256sum --check --strict
           )
 
+      - name: list verified release assets
+        id: assets
+        shell: bash
+        run: |
+          {
+            echo 'files<<EOF'
+            tail -n +2 release/checksums.txt | awk '{print "release/" $2}'
+            echo release/checksums.txt
+            echo release/checksums.txt.sig
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
       - name: upload verified release assets
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.release-build.outputs.tag }}
           target_commitish: ${{ github.sha }}
           prerelease: ${{ needs.release-build.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.release-build.outputs.prerelease == 'false' }}
           fail_on_unmatched_files: true
-          files: |
-            release/noxa-client-windows-amd64.exe
-            release/noxa-server-linux-amd64
-            release/checksums.txt
-            release/checksums.txt.sig
+          # Every asset is listed in the verified signed manifest.
+          files: ${{ steps.assets.outputs.files }}

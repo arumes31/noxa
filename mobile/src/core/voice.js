@@ -16,13 +16,22 @@
 // push-to-talk with a release delay) and the data saver. Received audio is
 // mixed per member through Web Audio (core/voice-audio.js).
 import { Msg } from "./frame.js";
+import { createIceRestartLadder, iceTransportState } from "./ice-ladder.js";
 import { get as setting } from "./settings.js";
 import { CameraSource, capSender, preferReceiveCodecs, watchCodecNames, wireQuality } from "./video.js";
 import * as settings from "./settings.js";
 import { LevelMeter, Mixer, installAudioUnlock } from "./voice-audio.js";
 import { MutedTalkingWarning, PushToTalkLatch, VoiceGate, parseKeyKind, playbackGain } from "./voice-gate.js";
 import { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, MediaSession, MediaSessionError } from "./media-e2ee/media-session.js";
-import { MediaKeyStartupInbox } from "./media-e2ee/media-keys.js";
+import { MediaKeyStartupInbox } from "../../../shared/media-keys.js";
+import { createResumeWatches } from "../../../shared/stream-resume.js";
+
+// Watches to restore after a session resume (stream_watch_resume); shared by
+// the Voice of the old and of the new session.
+const resumeWatches = createResumeWatches();
+// Failed automatic watches retry a few times, then the hint is dropped.
+const RESUME_WATCH_ATTEMPTS = 3;
+const resumeRetries = new Map();
 
 const MsgChannelJoined = 158;
 const STATS_INTERVAL = 2000;
@@ -334,7 +343,7 @@ export class Voice extends EventTarget {
             this.#stopRenewal = this.session.onRelayRenewal(servers => {
                 if (this.pc !== pc) return;
                 try { pc.setConfiguration({ iceServers: servers }); } catch { return; }
-                this.#enqueue(() => this.#offer({ iceRestart: true })).catch(() => {});
+                this.#enqueue(() => (this.pc === pc ? this.#offer({ iceRestart: true }) : undefined)).catch(() => {});
             });
             this.pc = pc;
             pc.onicecandidate = event => {
@@ -342,7 +351,15 @@ export class Voice extends EventTarget {
                 this.conn.send(Msg.ICECandidate, { candidate: event.candidate.candidate, sdp_mid: event.candidate.sdpMid ?? "", sdp_mline_index: event.candidate.sdpMLineIndex ?? 0 });
             };
             pc.ontrack = () => this.#reconcile();
-            pc.onconnectionstatechange = () => this.#emit("state");
+            const ladder = createIceRestartLadder({
+                state: () => (this.pc === pc ? iceTransportState(pc) : ""),
+                // A queued restart may run after leave() and rejoin: it only
+                // applies to the peer this ladder belongs to.
+                restart: () => this.#enqueue(() => (this.pc === pc ? this.#offer({ iceRestart: true }) : undefined)),
+            });
+            this.#iceLadder = ladder;
+            pc.onconnectionstatechange = () => { ladder.update(); this.#emit("state"); };
+            pc.oniceconnectionstatechange = () => ladder.update();
             const track = this.mic?.getAudioTracks()[0];
             if (track) {
                 this.#watchMicrophone(track);
@@ -378,6 +395,12 @@ export class Voice extends EventTarget {
     }
 
     #stopRenewal = null;
+    #iceLadder = null;
+
+    /** The network changed (back online): retry a waiting ICE restart now. */
+    networkChanged() {
+        this.#iceLadder?.nudge();
+    }
 
     #teardown() {
         ++this.#joinGeneration;
@@ -400,6 +423,8 @@ export class Voice extends EventTarget {
         this.mediaStatus = { state: "off" };
         this.#stopRenewal?.();
         this.#stopRenewal = null;
+        this.#iceLadder?.stop();
+        this.#iceLadder = null;
         clearInterval(this.#statsTimer);
         this.pc?.close();
         this.pc = null;
@@ -784,7 +809,8 @@ export class Voice extends EventTarget {
             await pc.setLocalDescription({ type: "rollback" }).catch(() => {});
             // The server offered at the same time: answer it first (queued
             // behind us), then offer again.
-            if (/collision/i.test(error.message)) this.#enqueue(() => this.#offer());
+            // The retry keeps its options (an ICE restart stays one) and its peer.
+            if (/collision/i.test(error.message)) this.#enqueue(() => (this.pc === pc ? this.#offer(options) : undefined));
             else throw error;
         }
     }
@@ -986,6 +1012,10 @@ export class Voice extends EventTarget {
     // --- Server events and statistics ---------------------------------------
 
     #serverEvent({ type, data }) {
+        if (type === "stream_watch_resume") {
+            if (resumeWatches.note(data?.publisher_id, data?.slot)) this.#emit("tracks");
+            return;
+        }
         if (!data?.client_id) return;
         if (type === "priority_speaker_changed") {
             // No snapshot follows this event; update the tree in place.
@@ -1161,7 +1191,37 @@ export class Voice extends EventTarget {
     async streams() {
         const result = await this.conn.request(Msg.VideoStreamControl, { action: "list" }, Msg.VideoStreamResult, { accept: r => r.action === "list" });
         this.#watchSession = String(result.session ?? "0");
+        // A watch held before a session resume restarts through the normal request.
+        for (const stream of result.streams || []) {
+            const key = `${stream.publisher_id}|${stream.slot}`;
+            if (resumeWatches.take(key)) this.#resumeWatch(key, stream);
+        }
         return result.streams || [];
+    }
+
+    /**
+     * Restores one watch a resumed session asked for. A key still selected
+     * (its publisher resumed and republished) is refreshed to the listed
+     * publication. A failure rolls back what it set, unless the user acted in
+     * the meantime, and keeps the hint for a bounded number of retries.
+     */
+    #resumeWatch(key, stream) {
+        const current = this.watched.get(key);
+        if (this.watching.has(key) && current && String(current.generation) === String(stream.generation)) return;
+        const wasWatching = this.watching.has(key), previous = current;
+        const revision = this.#watchRevision + 1;
+        this.watch(stream).then(() => resumeRetries.delete(key)).catch(() => {
+            if (this.#watchRevision === revision) {
+                if (wasWatching) this.watched.set(key, previous);
+                else { this.watching.delete(key); this.watched.delete(key); }
+                this.#emit("tracks");
+            }
+            const attempts = (resumeRetries.get(key) || 0) + 1;
+            if (attempts < RESUME_WATCH_ATTEMPTS && this.#watchRevision === revision) {
+                resumeRetries.set(key, attempts);
+                resumeWatches.note(stream.publisher_id, stream.slot);
+            } else resumeRetries.delete(key);
+        });
     }
 
     /** Starts or stops receiving one published stream. */

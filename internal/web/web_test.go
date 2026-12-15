@@ -355,3 +355,92 @@ func TestAdmissionGroupsIPv6ByPrefix(t *testing.T) {
 		t.Fatal("neighbouring IPv4 address shared a bucket")
 	}
 }
+
+// deadlineRecorder records the write deadline a handler sets.
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	d.deadline = t
+	return nil
+}
+
+func TestStaticResponsesHaveAWriteDeadline(t *testing.T) {
+	srv, err := New(testConfig(t), "noXa test", &echoControl{}, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/app/", "/app/assets/main-abc.js", "/link", "/invite/42"} {
+		rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		srv.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://chat.example"+path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s = %d", path, rec.Code)
+		}
+		if left := time.Until(rec.deadline); left <= 0 || left > staticWriteTimeout {
+			t.Fatalf("%s write deadline in %s, want within %s", path, left, staticWriteTimeout)
+		}
+	}
+}
+
+func TestSlowBodyIsCutWhileWebSocketsStayOpen(t *testing.T) {
+	old := requestReadTimeout
+	requestReadTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { requestReadTimeout = old })
+	ts := newTestServer(t, testConfig(t), &echoControl{})
+
+	ws, err := dialWS(t, ts, "https://chat.example")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = ws.Close() }()
+
+	// POST /ws is no upgrade: the mux refuses it and net/http drains the body.
+	for _, target := range []string{"/app/share", "/ws", "/ft"} {
+		slowBodyIsCut(t, ts, target)
+	}
+
+	// The hijacked WebSocket outlives the request read deadline.
+	if _, err := ws.Write([]byte{7}); err != nil {
+		t.Fatal(err)
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got := make([]byte, 1)
+	if _, err := io.ReadFull(ws, got); err != nil || got[0] != 7 {
+		t.Fatalf("websocket after deadline: %v %v", got, err)
+	}
+}
+
+func slowBodyIsCut(t *testing.T, ts *httptest.Server, target string) {
+	t.Helper()
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	// A body under net/http's post-handler discard limit is drained after
+	// the reply, so only the read deadline ends a trickle.
+	if _, err := io.WriteString(conn, "POST "+target+" HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nContent-Length: 200000\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, conn)
+		close(closed)
+	}()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	timeout := time.After(5 * time.Second)
+trickle:
+	for {
+		select {
+		case <-closed:
+			break trickle
+		case <-timeout:
+			t.Fatalf("slow body to %s kept the connection open past the read deadline", target)
+		case <-tick.C:
+			_, _ = conn.Write([]byte{'x'})
+		}
+	}
+}

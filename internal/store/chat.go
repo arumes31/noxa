@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"sync/atomic"
 	"time"
 
 	"github.com/lib/pq"
@@ -99,6 +98,45 @@ func (s *Store) ChatHistory(ctx context.Context, channelID, beforeID int64, limi
 		q += ` ORDER BY id DESC LIMIT $2`
 		args = append(args, limit)
 	}
+	return s.queryChatHistory(ctx, channelID, q, args...)
+}
+
+// chatHistoryColumns is the column list every history query scans.
+const chatHistoryColumns = `id, from_unique_id, from_nickname, reply_to_id, version,
+	             COALESCE(client_msg_id, ''), body_enc, key_id, sent_at, edited_at, deleted_at`
+
+// ChatHistoryAround returns a window of up to limit messages centred on
+// aroundID (601), newest first: the message itself and older ones fill the
+// first half, newer ones the rest. A missing aroundID still returns its
+// neighbours. Both halves use the (channel_id, id) index.
+func (s *Store) ChatHistoryAround(ctx context.Context, channelID, aroundID int64, limit int) ([]ChatMessage, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	older := limit/2 + 1
+	newer := limit - older
+	q := `SELECT ` + chatHistoryColumns + ` FROM (
+	        (SELECT * FROM chat_messages WHERE channel_id = $1 AND id <= $2 ORDER BY id DESC LIMIT $3)
+	        UNION ALL
+	        (SELECT * FROM chat_messages WHERE channel_id = $1 AND id > $2 ORDER BY id ASC LIMIT $4)
+	      ) AS around_window ORDER BY id DESC`
+	return s.queryChatHistory(ctx, channelID, q, channelID, aroundID, older, newer)
+}
+
+// ChatHistoryAfter returns up to limit messages with id strictly above
+// afterID, newest first, so a window opened by ChatHistoryAround can page
+// towards the present.
+func (s *Store) ChatHistoryAfter(ctx context.Context, channelID, afterID int64, limit int) ([]ChatMessage, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	q := `SELECT ` + chatHistoryColumns + ` FROM (
+	        SELECT * FROM chat_messages WHERE channel_id = $1 AND id > $2 ORDER BY id ASC LIMIT $3
+	      ) AS page ORDER BY id DESC`
+	return s.queryChatHistory(ctx, channelID, q, channelID, afterID, limit)
+}
+
+func (s *Store) queryChatHistory(ctx context.Context, channelID int64, q string, args ...any) ([]ChatMessage, error) {
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("querying chat history: %w", err)
@@ -267,99 +305,47 @@ func (s *Store) ChatPins(ctx context.Context, channelID int64) ([]PinnedMessage,
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	// Fetch every pinned message in one query instead of one GetChatMessage per
+	// pin (bounded to MaxPinsPerChannel). A missing row leaves Message nil, as
+	// GetChatMessage returned nil for sql.ErrNoRows.
+	ids := make([]int64, len(out))
 	for i := range out {
-		m, err := s.GetChatMessage(ctx, out[i].MessageID)
-		if err != nil {
-			return nil, err
+		ids[i] = out[i].MessageID
+	}
+	const mq = `SELECT id, channel_id, from_unique_id, from_nickname, reply_to_id, version,
+	                 COALESCE(client_msg_id, ''), body_enc, key_id, sent_at, edited_at, deleted_at
+	          FROM chat_messages WHERE id = ANY($1)`
+	msgRows, err := s.db.QueryContext(ctx, mq, pq.Array(ids))
+	if err != nil {
+		return nil, fmt.Errorf("querying pinned messages: %w", err)
+	}
+	defer closeRows(msgRows)
+	byID := make(map[int64]*ChatMessage, len(ids))
+	for msgRows.Next() {
+		m := &ChatMessage{}
+		var keyID int64
+		var replyToID sql.NullInt64
+		if err := msgRows.Scan(&m.ID, &m.ChannelID, &m.FromUniqueID, &m.FromNickname, &replyToID, &m.Version,
+			&m.ClientMsgID, &m.BodyEnc, &keyID, &m.SentAt, &m.EditedAt, &m.DeletedAt); err != nil {
+			return nil, fmt.Errorf("scanning pinned message: %w", err)
 		}
-		out[i].Message = m
+		m.KeyID, err = safecast.Int64ToUint32(keyID)
+		if err != nil {
+			return nil, fmt.Errorf("querying chat message %d returned invalid key id %d: %w", m.ID, keyID, err)
+		}
+		m.ReplyToID = replyToID.Int64
+		byID[m.ID] = m
+	}
+	if err := msgRows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Message = byID[out[i].MessageID]
 	}
 	return out, nil
-}
-
-// ToggleReaction adds the (message, user, emoji) reaction if absent, removes
-// it if present. It returns the full updated reaction map (emoji -> count)
-// and whether the reaction is now present for this user.
-type reactionCacheEntry struct {
-	counts    atomic.Pointer[map[string]int]
-	expiresAt atomic.Int64
-}
-
-const (
-	reactionCacheTTL        = 30 * time.Second
-	maxReactionCacheEntries = 10_000
-)
-
-func cloneReactionCounts(in map[string]int) map[string]int {
-	out := make(map[string]int, len(in))
-	for emoji, count := range in {
-		out[emoji] = count
-	}
-	return out
-}
-
-func (s *Store) cacheReactions(messageID int64, counts map[string]int) {
-	s.reactionCacheMu.Lock()
-	defer s.reactionCacheMu.Unlock()
-	value, loaded := s.reactionCache.LoadOrStore(messageID, &reactionCacheEntry{})
-	if !loaded {
-		s.reactionCacheSize++
-	}
-	entry := value.(*reactionCacheEntry)
-	snapshot := cloneReactionCounts(counts)
-	entry.counts.Store(&snapshot)
-	entry.expiresAt.Store(time.Now().Add(reactionCacheTTL).UnixNano())
-	s.pruneReactionCacheLocked(time.Now())
-}
-
-func (s *Store) cachedReactions(messageID int64) (map[string]int, bool) {
-	value, ok := s.reactionCache.Load(messageID)
-	if !ok {
-		return nil, false
-	}
-	entry := value.(*reactionCacheEntry)
-	if expiresAt := entry.expiresAt.Load(); expiresAt == 0 || time.Now().UnixNano() >= expiresAt {
-		s.invalidateReactionCache(messageID)
-		return nil, false
-	}
-	snapshot := entry.counts.Load()
-	if snapshot == nil {
-		return nil, false
-	}
-	return cloneReactionCounts(*snapshot), true
-}
-
-func (s *Store) invalidateReactionCache(messageID int64) {
-	s.reactionCacheMu.Lock()
-	defer s.reactionCacheMu.Unlock()
-	if _, loaded := s.reactionCache.LoadAndDelete(messageID); loaded {
-		s.reactionCacheSize--
-	}
-}
-
-func (s *Store) pruneReactionCacheLocked(now time.Time) {
-	if s.reactionCacheSize <= maxReactionCacheEntries {
-		return
-	}
-	nowNanos := now.UnixNano()
-	s.reactionCache.Range(func(key, value any) bool {
-		entry := value.(*reactionCacheEntry)
-		if entry.expiresAt.Load() <= nowNanos {
-			if _, loaded := s.reactionCache.LoadAndDelete(key); loaded {
-				s.reactionCacheSize--
-			}
-		}
-		return true
-	})
-	if s.reactionCacheSize <= maxReactionCacheEntries {
-		return
-	}
-	s.reactionCache.Range(func(key, _ any) bool {
-		if _, loaded := s.reactionCache.LoadAndDelete(key); loaded {
-			s.reactionCacheSize--
-		}
-		return s.reactionCacheSize > maxReactionCacheEntries
-	})
 }
 
 // Reaction limits keep a message's aggregated reaction map, which every
@@ -373,6 +359,9 @@ const (
 // per-message reaction limits.
 var ErrReactionLimit = errors.New("too many reactions on this message")
 
+// ToggleReaction adds the (message, user, emoji) reaction if absent, removes
+// it if present. It returns the full updated reaction map (emoji -> count)
+// and whether the reaction is now present for this user.
 func (s *Store) ToggleReaction(ctx context.Context, messageID int64, uniqueID, emoji string) (map[string]int, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -425,21 +414,7 @@ func (s *Store) ToggleReaction(ctx context.Context, messageID int64, uniqueID, e
 	if err := tx.Commit(); err != nil {
 		return nil, false, fmt.Errorf("committing reaction toggle: %w", err)
 	}
-	s.invalidateReactionCache(messageID)
-	s.cacheReactions(messageID, counts)
 	return counts, added, nil
-}
-
-// Reactions returns the reaction counts (emoji -> count) for a message.
-func (s *Store) Reactions(ctx context.Context, messageID int64) (map[string]int, error) {
-	if counts, ok := s.cachedReactions(messageID); ok {
-		return counts, nil
-	}
-	counts, err := queryReactions(ctx, s.db, messageID)
-	if err == nil {
-		s.cacheReactions(messageID, counts)
-	}
-	return counts, err
 }
 
 type reactionQuerier interface {
@@ -469,21 +444,15 @@ func queryReactions(ctx context.Context, qx reactionQuerier, messageID int64) (m
 // (history pages).
 func (s *Store) ReactionsFor(ctx context.Context, ids []int64) (map[int64]map[string]int, error) {
 	out := make(map[int64]map[string]int, len(ids))
-	missing := make([]int64, 0, len(ids))
 	for _, id := range ids {
-		if counts, ok := s.cachedReactions(id); ok {
-			out[id] = counts
-		} else {
-			out[id] = map[string]int{}
-			missing = append(missing, id)
-		}
+		out[id] = map[string]int{}
 	}
-	if len(missing) == 0 {
+	if len(ids) == 0 {
 		return out, nil
 	}
 	const q = `SELECT message_id, emoji, COUNT(*) FROM chat_reactions
 	          WHERE message_id = ANY($1) GROUP BY message_id, emoji`
-	rows, err := s.db.QueryContext(ctx, q, pq.Array(missing))
+	rows, err := s.db.QueryContext(ctx, q, pq.Array(ids))
 	if err != nil {
 		return nil, fmt.Errorf("querying reactions page: %w", err)
 	}
@@ -499,9 +468,6 @@ func (s *Store) ReactionsFor(ctx context.Context, ids []int64) (map[int64]map[st
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
-	}
-	for _, id := range missing {
-		s.cacheReactions(id, out[id])
 	}
 	return out, nil
 }
@@ -677,4 +643,58 @@ func (s *Store) ValidateChatNoPlaintext(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// BulkDeleteChatMessages tombstones the live messages among ids that belong
+// to channelID, in one transaction. authorize receives their authors (message
+// id -> sender unique ID) while the rows are locked; an error from it rolls
+// everything back. It returns the deleted ids in ascending order.
+func (s *Store) BulkDeleteChatMessages(ctx context.Context, channelID int64, ids []int64, authorize func(map[int64]string) error) ([]int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("bulk deleting chat messages: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT id, from_unique_id FROM chat_messages
+		WHERE channel_id = $1 AND id = ANY($2) AND deleted_at IS NULL
+		ORDER BY id FOR UPDATE`, channelID, pq.Array(ids))
+	if err != nil {
+		return nil, fmt.Errorf("locking chat messages: %w", err)
+	}
+	authors := make(map[int64]string, len(ids))
+	live := make([]int64, 0, len(ids))
+	for rows.Next() {
+		var id int64
+		var author string
+		if err := rows.Scan(&id, &author); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("reading chat messages: %w", err)
+		}
+		authors[id] = author
+		live = append(live, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("reading chat messages: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("reading chat messages: %w", err)
+	}
+	if len(live) == 0 {
+		return []int64{}, nil
+	}
+	if authorize != nil {
+		if err := authorize(authors); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE chat_messages
+		SET body = '', body_enc = '', key_id = 0, deleted_at = NOW()
+		WHERE id = ANY($1)`, pq.Array(live)); err != nil {
+		return nil, fmt.Errorf("bulk deleting chat messages: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("bulk deleting chat messages: %w", err)
+	}
+	return live, nil
 }

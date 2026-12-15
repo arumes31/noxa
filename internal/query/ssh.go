@@ -62,6 +62,12 @@ type SSHServer struct {
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
+	// handshaking holds connections that have not authenticated yet, keyed
+	// to their source; pendingBySource counts them per source. They never
+	// take a ServerQuery slot, so idle handshakes cannot lock the local
+	// admin port out.
+	handshaking     map[net.Conn]string
+	pendingBySource map[string]int
 
 	// channels counts accepted session channels across all connections.
 	channels atomic.Int64
@@ -72,12 +78,14 @@ type SSHServer struct {
 // NewSSH constructs an SSH transport in front of base.
 func NewSSH(addr, hostKeyPath string, base *Server) *SSHServer {
 	return &SSHServer{
-		base:        base,
-		logger:      base.logger,
-		Addr:        addr,
-		HostKeyPath: hostKeyPath,
-		stopCh:      make(chan struct{}),
-		conns:       make(map[net.Conn]struct{}),
+		base:            base,
+		logger:          base.logger,
+		Addr:            addr,
+		HostKeyPath:     hostKeyPath,
+		stopCh:          make(chan struct{}),
+		conns:           make(map[net.Conn]struct{}),
+		handshaking:     make(map[net.Conn]string),
+		pendingBySource: make(map[string]int),
 	}
 }
 
@@ -98,7 +106,17 @@ func (s *SSHServer) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("query ssh listen on %s: %w", s.Addr, err)
 	}
+	// Close may run concurrently (or first); it reads listener under mu.
+	s.mu.Lock()
+	select {
+	case <-s.stopCh:
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	default:
+	}
 	s.listener = ln
+	s.mu.Unlock()
 	s.logger.Info("ServerQuery SSH listener started",
 		zap.String("addr", s.Addr),
 		zap.String("host_key_fingerprint", ssh.FingerprintSHA256(signer.PublicKey())))
@@ -123,8 +141,14 @@ func (s *SSHServer) Start(ctx context.Context) error {
 				return fmt.Errorf("query ssh accept: %w", err)
 			}
 		}
-		if !s.base.registerConn(conn) {
-			s.logger.Warn("query ssh connection refused: too many connections",
+		if !s.base.sourceAllowed(conn) {
+			s.logger.Warn("query ssh connection refused: source not in query_allowed_cidrs",
+				zap.String("remote", conn.RemoteAddr().String()))
+			_ = conn.Close()
+			continue
+		}
+		if !s.beginHandshake(conn) {
+			s.logger.Warn("query ssh connection refused: too many pending handshakes",
 				zap.String("remote", conn.RemoteAddr().String()))
 			_ = conn.Close()
 			continue
@@ -133,10 +157,43 @@ func (s *SSHServer) Start(ctx context.Context) error {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			defer s.base.unregisterConn(conn)
+			defer s.endHandshake(conn)
 			defer s.track(conn, false)
 			s.serve(ctx, conn, cfg)
 		}()
+	}
+}
+
+// Unauthenticated SSH handshakes allowed at once, per source and in total.
+const (
+	maxSSHHandshakesPerSource = 2
+	maxSSHHandshakes          = 16
+)
+
+// beginHandshake admits an unauthenticated connection within the handshake
+// caps; endHandshake (idempotent) releases it.
+func (s *SSHServer) beginHandshake(conn net.Conn) bool {
+	source := auth.SourceAddressKey(auth.HostOnly(conn.RemoteAddr().String()))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.handshaking) >= maxSSHHandshakes || s.pendingBySource[source] >= maxSSHHandshakesPerSource {
+		return false
+	}
+	s.handshaking[conn] = source
+	s.pendingBySource[source]++
+	return true
+}
+
+func (s *SSHServer) endHandshake(conn net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	source, ok := s.handshaking[conn]
+	if !ok {
+		return
+	}
+	delete(s.handshaking, conn)
+	if s.pendingBySource[source]--; s.pendingBySource[source] <= 0 {
+		delete(s.pendingBySource, source)
 	}
 }
 
@@ -157,11 +214,11 @@ func (s *SSHServer) track(conn net.Conn, add bool) {
 func (s *SSHServer) Close() error {
 	var err error
 	s.stopOnce.Do(func() {
+		s.mu.Lock()
 		close(s.stopCh)
 		if s.listener != nil {
 			err = s.listener.Close()
 		}
-		s.mu.Lock()
 		for conn := range s.conns {
 			_ = conn.Close()
 		}
@@ -176,10 +233,11 @@ func (s *SSHServer) Close() error {
 func (s *SSHServer) passwordCallback(ctx context.Context, principal *auth.IntegrationPrincipal) func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
 	authFailed := errors.New("invalid loginname or password")
 	return func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
-		ip := hostOnly(meta.RemoteAddr().String())
-		sourceScope := auth.LoginFailureScope("ssh:"+ip, "")
-		principalScope := auth.LoginFailureScope("", meta.User())
-		attempt, allowed := s.base.ReserveLoginAttempt(sourceScope, principalScope)
+		ip := auth.HostOnly(meta.RemoteAddr().String())
+		sourceScope := auth.LoginFailureScope("ssh:"+auth.SourceAddressKey(ip), "")
+		principalScope := auth.LoginFailureScope("ssh", meta.User())
+		accountScope := auth.AccountPasswordScope(meta.User())
+		attempt, allowed := s.base.ReserveLoginAttempt(sourceScope, principalScope, accountScope)
 		if !allowed {
 			s.base.RecordAuthFailure("ssh", "locked_out")
 			return nil, errors.New("too many failed logins, try again later")
@@ -200,7 +258,7 @@ func (s *SSHServer) passwordCallback(ctx context.Context, principal *auth.Integr
 			return nil, errors.New("integration authentication unavailable")
 		}
 		*principal = p
-		attempt.Succeed(principalScope)
+		attempt.Succeed(principalScope, accountScope)
 		return nil, nil
 	}
 }
@@ -231,6 +289,7 @@ func (s *SSHServer) serve(ctx context.Context, nConn net.Conn, cfg *ssh.ServerCo
 		}
 		return
 	}
+	s.endHandshake(nConn)
 	if err != nil {
 		s.logger.Debug("query ssh handshake failed",
 			zap.String("remote", nConn.RemoteAddr().String()), zap.Error(err))
@@ -241,11 +300,18 @@ func (s *SSHServer) serve(ctx context.Context, nConn net.Conn, cfg *ssh.ServerCo
 			s.logger.Debug("closing query ssh connection failed", zap.Error(err))
 		}
 	}()
+	// Only an authenticated session takes one of the shared ServerQuery slots.
+	if !s.base.registerConn(nConn) {
+		s.logger.Warn("query ssh connection refused: too many connections",
+			zap.String("remote", nConn.RemoteAddr().String()))
+		return
+	}
+	defer s.base.unregisterConn(nConn)
 	go ssh.DiscardRequests(globalReqs)
 
 	s.logger.Info("query ssh client logged in",
 		zap.String("unique_id", sshConn.User()),
-		zap.String("remote", hostOnly(nConn.RemoteAddr().String())))
+		zap.String("remote", auth.HostOnly(nConn.RemoteAddr().String())))
 
 	var roleWrites sync.Mutex
 	perConn := new(atomic.Int64)
@@ -309,7 +375,7 @@ func (s *SSHServer) serveChannel(ctx context.Context, sshConn *ssh.ServerConn, n
 		setReadDeadline:  nConn.SetReadDeadline,
 		setWriteDeadline: nConn.SetWriteDeadline,
 		closeTransport:   nConn.Close,
-		remoteIP:         hostOnly(nConn.RemoteAddr().String()),
+		remoteIP:         auth.HostOnly(nConn.RemoteAddr().String()),
 		authed:           true,
 		username:         sshConn.User(),
 		principal:        principal,
@@ -396,15 +462,6 @@ func execCommand(payload []byte) string {
 		return ""
 	}
 	return string(payload[4 : 4+n])
-}
-
-// hostOnly strips the port from a host:port address.
-func hostOnly(addr string) string {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return addr
-	}
-	return host
 }
 
 // readPrivateKeyFile reads a private key from one opened descriptor. On

@@ -41,6 +41,8 @@ const parse = b => JSON.parse(dec.decode(b instanceof Uint8Array ? b : Uint8Arra
 const rk = (kind, id) => JSON.stringify([kind, id]);
 const rec = (s, kind, id) => s.records[rk(kind, id)];
 const b64 = b => { let s = ""; for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192)); return btoa(s); };
+/** Identity of one direct message for disappearing-message redaction. */
+export const disappearKey = (sender, logicalID) => JSON.stringify([sender || "", logicalID || ""]);
 const fail = (code, extra = {}) => Object.assign(new Error(`ratchet: ${code}`), { code, ...extra });
 const now = () => Math.floor(Date.now() / 1000);
 // A pin left behind by a verified reset receives delayed deliveries only this
@@ -109,11 +111,13 @@ export async function deterministic(code, work) {
 /** Deterministic failures that a concurrent commit of the SAME delivery by another tab can cause. */
 const RACE_RECEIVE = new Set(["lost_key", "unauthenticated"]);
 /**
- * What #drain does with a receive failure: "retry" next poll, "skip" (another
- * tab committed this delivery; its stored outcome is used next poll, no
- * placeholder) or "quarantine" (locked placeholder, never ACKed).
+ * What #drain does with a receive failure: "retry" next poll, "full" (the
+ * same, and the drain reports that the protected store has no room), "skip"
+ * (another tab committed this delivery; its stored outcome is used next poll,
+ * no placeholder) or "quarantine" (locked placeholder, never ACKed).
  */
 export function receiveDisposition(code, committedElsewhere) {
+    if (code === "exhausted") return "full";
     if (!DETERMINISTIC_RECEIVE.has(code)) return "retry";
     if (committedElsewhere && RACE_RECEIVE.has(code)) return "skip";
     return "quarantine";
@@ -253,6 +257,16 @@ export class RatchetConsumer {
     }
     async #ready() {
         const a = await this.#authority();
+        // Once per session, before anything is written: free the finished key
+        // records earlier versions kept. A full store refuses every send and
+        // receive, and voice keys stop without any other trace.
+        if (!this.swept) {
+            this.swept = true;
+            try {
+                const freed = await this.store.forgetRetiredControls(await this.store.read());
+                if (freed) console.info("ratchet: freed " + freed + " finished key records");
+            } catch (e) { console.warn("ratchet: finished key records not freed: " + (e.code || "failed")); }
+        }
         let s = await this.store.read([["account", a.accountID]]);
         if (!rec(s, "account", a.accountID).revision) {
             // Only a fresh epoch-1 namespace may create an account. The server
@@ -738,6 +752,9 @@ export class RatchetConsumer {
             const r = original.record;
             // A short-lived control is never resealed: its outcome stands.
             if (r.purpose === "control") return this.#resolve(logical.attemptID, a, true);
+            // A disappeared message's archive is redacted: never seal the
+            // marker as new content; its outcome stands (plan item 28).
+            if (r.body?.expired === true) return this.#resolve(logical.attemptID, a, true);
             return this.#seal(a, { logicalID: r.logicalID, scope: r.scope, peer: r.scope === "direct" ? r.peer : "", conversation: r.conversation,
                 purpose: r.purpose, reference: r.reference, body: r.body }, true);
         }
@@ -986,6 +1003,41 @@ export class RatchetConsumer {
         return out.sort((x, y) => x.sentAt - y.sentAt);
     }
 
+    /**
+     * Disappearing messages (plan item 28): replaces the archived body of every
+     * direct record of the given messages, and of their edits, with the
+     * expired marker, so a history replay cannot bring the text back.
+     * targets: a Set of disappearKey(sender, logicalID). Resolves
+     * { found, blocked }: found = fully redacted in this archive; blocked = an
+     * own send without a terminal receipt, retried later. Mirrors
+     * ratchetConsumer.redact in Go.
+     */
+    redact(targets) { return this.ready().then(() => this.#serial(() => this.#redact(targets))); }
+    async #redact(targets) {
+        const found = new Set(), blocked = new Set();
+        for (const kind of ["inbox", "outbox"]) {
+            for (const [ref, r] of await this.#readMany(await this.#refs(kind))) {
+                let record;
+                try { record = parse(parse(r.data).archive); } catch { continue; }
+                if (record?.scope !== "direct") continue;
+                const k = disappearKey(record.sender, record.purpose === "edit" ? record.reference : record.logicalID);
+                if (!targets.has(k)) continue;
+                if (record.body?.expired === true) { found.add(k); continue; }
+                const s = await this.store.read([ref]);
+                this.#check();
+                try {
+                    await this.store.redactArchive(s, ref, enc.encode(JSON.stringify({ ...record, body: { expired: true } })));
+                    found.add(k);
+                } catch (e) {
+                    if (e.code !== "conflict") throw e;
+                    blocked.add(k);
+                }
+            }
+        }
+        for (const k of blocked) found.delete(k);
+        return { found, blocked };
+    }
+
     drain() { return this.ready().then(() => this.#serial(() => this.#drain())); }
     async #drain() {
         const a = await this.#authority();
@@ -1001,7 +1053,7 @@ export class RatchetConsumer {
                 if (!e.committed) console.warn(`ratchet: attempt ${id} not resolved: ${e.code || e.message}`);
             }
         }
-        let after = "";
+        let after = "", full = false;
         for (let pages = 0; pages < 4096; pages++) {
             const page = await this.#handoff(a, { action: "deliveries", after });
             // A successful page always carries a deliveries array (possibly
@@ -1031,7 +1083,9 @@ export class RatchetConsumer {
                     if (qid === d?.id && RACE_RECEIVE.has(e.code)) {
                         try { committedElsewhere = !!rec(await this.store.read([["inbox", qid]]), "inbox", qid).revision; } catch { /* treat as not committed */ }
                     }
-                    if (receiveDisposition(e.code, committedElsewhere) !== "quarantine") continue;
+                    const disposition = receiveDisposition(e.code, committedElsewhere);
+                    if (disposition === "full") full = true;
+                    if (disposition !== "quarantine") continue;
                     // Unreadable ciphertext stays pending on the server and is
                     // NEVER passed to legacy decoders or acknowledged.
                     const m = d?.manifest && typeof d.manifest === "object" ? d.manifest : {}, own = m.sender === this.namespace.principal;
@@ -1042,7 +1096,7 @@ export class RatchetConsumer {
             }
             // Continue across filtered empty pages; a fresh drain restarts at "".
             // An unreadable control is never shown as a chat placeholder.
-            if (!page.has_more) return { quarantined: [...this.quarantined.values()].filter(q => !q.control) };
+            if (!page.has_more) return { quarantined: [...this.quarantined.values()].filter(q => !q.control), full };
             if (!page.after || page.after === after) throw fail("invalid");
             after = page.after;
         }
@@ -1055,6 +1109,28 @@ export class RatchetConsumer {
      * anything by itself.
      */
     resetTrust(principal) { return this.#serial(() => this.#resetTrustRecords(principal)); }
+
+    /**
+     * Records a permanent revoked trust record for one device (38): a
+     * revocation a device of that account signed and this app verified. Its
+     * sessions end and its future messages are refused; an identity reset
+     * (resetTrust) keeps revoked records.
+     */
+    revokeDevice(principal, device) {
+        return this.#serial(async () => {
+            if (!principal || !device) throw fail("invalid");
+            const id = RatchetConsumer.trustID(principal, device);
+            const s = await this.store.read([["trust", id]]), r = rec(s, "trust", id);
+            let value = { principal, device, noxa: null };
+            if (r.revision) {
+                const saved = parse(r.data);
+                if (saved.revoked) return;
+                value = saved.value || value;
+            }
+            await this.store.setTrust(s, id, value, true);
+            this.#check();
+        });
+    }
     async #resetTrustRecords(principal) {
         for (const ref of await this.#refs("trust")) {
             let parsed;
@@ -1165,6 +1241,11 @@ export class RatchetConsumer {
         await this.#emit(record, isNew);
         try { await this.#handoff(a, { action: "receive_ack", delivery_id: d.id, digest: d.digest }); }
         catch (e) { throw Object.assign(e, { afterCommit: true }); }
+        // An acknowledged control is never listed again and keeps nothing
+        // worth replaying: its record would only fill the store.
+        if (record.purpose === "control") {
+            try { await this.store.forgetReceived(await this.store.read(), d.id); } catch { /* best effort; the record is small */ }
+        }
     }
 }
 

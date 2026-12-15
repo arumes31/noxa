@@ -13,14 +13,11 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
-
-	"noxa/internal/netproto"
 )
 
 // ConnectTabResult identifies the tab created or recovered by a connection.
@@ -185,6 +182,12 @@ func (a *App) relayTabEventFrom(tabID string, owner *connManager, name string, p
 		}
 	}
 	a.tabsMu.Unlock()
+	if name == "event" && !provisional {
+		if hint, ok := shutdownHint(tabID, text); ok {
+			// (#52) Every tab, also a background one, learns its reconnect window.
+			a.emitPlain("tab_shutdown_hint", hint)
+		}
+	}
 	if suppressed {
 		a.activationPublishMu.Lock()
 		a.tabsMu.Lock()
@@ -385,12 +388,18 @@ func (a *App) newTabManager(id string, identity *identity) *connManager {
 		defer a.settingsMu.Unlock()
 		return a.settings.HideLobbyPresence
 	}
+	cm.quicDisabled = func() bool {
+		a.settingsMu.Lock()
+		defer a.settingsMu.Unlock()
+		return a.settings.DisableQUIC
+	}
 	cm.id = identity
 	cm.tabID = id
 	cm.reconcileLobbyPrivacy = func() error { return a.applyLobbyPrivacyFor(cm) }
 	cm.sink = tabSink{app: a, tabID: id, owner: cm}
 	cm.dmChanges = a.recordDMChange
-	cm.ratchetProject = a.projectRatchetRecord
+	cm.ratchetProject = a.projectRatchetRecords
+	cm.dmTTL = func(peer string) int64 { return a.dmDisappearingTTL(cm, peer) }
 	cm.allowPlaintext = allowPlaintext
 	if a.knownServers != nil {
 		cm.knownServers = a.knownServers
@@ -457,6 +466,7 @@ func (a *App) finishActivateSerialized(tabID string, activeCM *connManager, jour
 	if !a.isCurrentActivation(generation) {
 		return
 	}
+	a.applyActiveTabHotkeys()
 	traySetConnected(activeCM != nil && activeCM.connected())
 
 	// The frontend clears chat/tree on tab_reset; the replay below rebuilds
@@ -677,27 +687,32 @@ func (a *App) lookupBookmark(name, addr, nickname string) *Bookmark {
 	return match
 }
 
-// onTabConnected records the recents entry (282), applies the bookmark's
-// hotkey profile (300), and uploads the avatar override (335). cm is the
-// newly connected tab's manager (it is not active yet); bookmark is the
-// originating bookmark's Name ("" = direct login).
+// applyActiveTabHotkeys applies the hotkey profile of the active tab's
+// bookmark (300); a tab without one, or no tab, uses the base keys.
+func (a *App) applyActiveTabHotkeys() {
+	a.tabsMu.Lock()
+	var bookmark, addr, nickname string
+	if ts := a.tabs[a.activeID]; ts != nil {
+		bookmark, addr, nickname = ts.bookmark, ts.info.Addr, ts.info.Nickname
+	}
+	a.tabsMu.Unlock()
+	profile := ""
+	if b := a.lookupBookmark(bookmark, addr, nickname); b != nil {
+		profile = b.Profile
+	}
+	a.ApplyHotkeyProfile(profile)
+}
+
+// onTabConnected records the recents entry (282) and uploads the avatar
+// override (335). The bookmark's hotkey profile (300) follows the activation.
+// cm is the newly connected tab's manager (it is not active yet); bookmark is
+// the originating bookmark's Name ("" = direct login).
 func (a *App) onTabConnected(cm *connManager, bookmark, addr, nickname, displayName string) {
 	a.recordRecentConnection(addr, nickname, displayName)
 	b := a.lookupBookmark(bookmark, addr, nickname)
-	if b == nil {
-		a.ApplyHotkeyProfile("default")
-		return
-	}
-	if b.Profile != "" {
-		a.ApplyHotkeyProfile(b.Profile)
-	} else {
-		a.ApplyHotkeyProfile("default")
-	}
 	// (335) per-server avatar override: upload after connect.
-	if b.AvatarOverrideB64 != "" {
-		if err := cm.write(netproto.MsgAvatarSet, netproto.AvatarSet{DataBase64: b.AvatarOverrideB64}); err != nil {
-			log.Printf("avatar override upload failed: %v", err)
-		}
+	if b != nil && b.AvatarOverrideB64 != "" {
+		go cm.applyAvatarOverride(b.AvatarOverrideB64)
 	}
 }
 
@@ -817,4 +832,29 @@ func (a *App) removeTab(tabID string) {
 		}
 	}
 	a.tabsMu.Unlock()
+}
+
+// tabShutdownHint tells the frontend how a tab's server wants clients to
+// spread their reconnect after an announced shutdown (#52).
+type tabShutdownHint struct {
+	TabID           string `json:"tab_id"`
+	Seconds         int    `json:"seconds"`
+	ReconnectJitter int    `json:"reconnect_jitter"`
+}
+
+func shutdownHint(tabID, text string) (tabShutdownHint, bool) {
+	if !strings.Contains(text, `"server_shutdown_scheduled"`) {
+		return tabShutdownHint{}, false
+	}
+	var env struct {
+		Type string `json:"type"`
+		Data struct {
+			Seconds         int `json:"seconds"`
+			ReconnectJitter int `json:"reconnect_jitter"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(text), &env) != nil || env.Type != "server_shutdown_scheduled" || env.Data.ReconnectJitter <= 0 {
+		return tabShutdownHint{}, false
+	}
+	return tabShutdownHint{TabID: tabID, Seconds: env.Data.Seconds, ReconnectJitter: min(env.Data.ReconnectJitter, 60)}, true
 }

@@ -12,7 +12,10 @@ func (cm *connManager) mutateAsset(kind netproto.MessageType, name, newName, dat
 	var msg any
 	switch kind {
 	case netproto.MsgAvatarSet:
-		msg = netproto.AvatarSet{AckRequested: ack, DataBase64: dataBase64}
+		if ack {
+			return cm.avatarSetAcknowledged(netproto.AvatarSet{AckRequested: true, DataBase64: dataBase64})
+		}
+		msg = netproto.AvatarSet{DataBase64: dataBase64}
 	case netproto.MsgServerIconSet:
 		msg = netproto.ServerIconSet{AckRequested: ack, DataBase64: dataBase64}
 	case netproto.MsgServerBannerSet:
@@ -29,6 +32,16 @@ func (cm *connManager) mutateAsset(kind netproto.MessageType, name, newName, dat
 	if !ack {
 		return cm.write(kind, msg)
 	}
+	return cm.assetAcknowledged(kind, name, newName, msg)
+}
+
+// avatarSetAcknowledged sends an acknowledged avatar change: an upload, or
+// only the hash of an avatar the server keeps.
+func (cm *connManager) avatarSetAcknowledged(msg netproto.AvatarSet) error {
+	return cm.assetAcknowledged(netproto.MsgAvatarSet, "", "", msg)
+}
+
+func (cm *connManager) assetAcknowledged(kind netproto.MessageType, name, newName string, msg any) error {
 	want := netproto.AssetMutationSaved{Operation: kind, ClientID: cm.clientIDSnapshot(), Name: name, NewName: newName}
 	if want.ClientID == "" {
 		return fmt.Errorf("invalid asset request; refresh the session")

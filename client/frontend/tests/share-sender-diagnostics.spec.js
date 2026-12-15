@@ -1,4 +1,4 @@
-import { test, expect } from "./fixtures.js";
+import { test, expect, sharedModule } from "./fixtures.js";
 
 test.beforeEach(async ({ page }, testInfo) => {
     if (testInfo.title.includes("hung sender stats") || testInfo.title.includes("manual recording") || testInfo.title.includes("sender trace")) await page.clock.install();
@@ -116,12 +116,12 @@ test("hung sender stats stay single-flight across timeout and panel restart, the
     });
     await page.clock.runFor(6000);
     expect(await page.evaluate(() => window.__sender.calls)).toBe(1);
-    await page.evaluate(async () => {
-        const { sampleSenderStats } = await import("/src/peer-stats.js");
+    await page.evaluate(async url => {
+        const { sampleSenderStats } = await import(url);
         // Recovery's fresh request shares the timed-out status request too.
         await sampleSenderStats(window.__noxa.state.shareVideoTransceiver.sender, { fresh: true }).catch(() => {});
         window.__sender.stop(); window.__sender.start();
-    });
+    }, sharedModule("peer-stats.js"));
     await page.clock.runFor(30000);
     expect(await page.evaluate(() => window.__sender.calls)).toBe(1);
     await expect(page.locator(".sharing-meta")).toContainText("\u2014 fps");

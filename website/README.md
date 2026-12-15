@@ -193,3 +193,17 @@ application commit, capture method, and refresh procedure.
 
 The canonical URL and social metadata use <https://noxa.wowcraft.pw/>.
 Update those values and browser tests together if the public domain changes.
+
+## README demo GIF
+
+`assets/readme/demo.gif` is a recording of the actual frontend with the same
+kind of fictional, local-only native API fixtures: a self-update, connecting
+to `community.example`, joining a voice channel with several speakers, channel
+chat, an encrypted direct message and an accepted private call. The call uses
+a stand-in encryption session and a loopback TURN entry; no media is
+negotiated. Regenerate it from the repository root (Docker is used for
+ffmpeg):
+
+```sh
+node website/scripts/record-demo.mjs
+```

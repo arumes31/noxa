@@ -33,6 +33,7 @@ import (
 	"noxa/internal/config"
 	"noxa/internal/health"
 	"noxa/internal/netproto"
+	"noxa/internal/tlscert"
 	"noxa/internal/version"
 )
 
@@ -167,7 +168,24 @@ func (s *Server) Handle(pattern string, h http.Handler) {
 
 // Handler returns the full handler chain, for tests and embedding.
 func (s *Server) Handler() http.Handler {
-	return securityHeaders(health.RequireSecureCredentials(s.mux, s.proxies...))
+	return bodyReadDeadline(securityHeaders(health.RequireSecureCredentials(s.mux, s.proxies...)))
+}
+
+// requestReadTimeout bounds how long a request may take to arrive, body
+// included. Without it a client that trickles a large declared body holds the
+// connection while net/http discards it. It is set per request, not as
+// http.Server.ReadTimeout, which would also end hijacked WebSockets; only a
+// real upgrade skips it, and the WebSocket then manages its own deadlines.
+var requestReadTimeout = 30 * time.Second
+
+func bodyReadDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrade := r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+		if !upgrade || (r.URL.Path != "/ws" && r.URL.Path != "/ft") {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(requestReadTimeout))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Start serves until Shutdown. It returns nil after a graceful shutdown.
@@ -203,7 +221,7 @@ func (s *Server) tlsConfig() (*tls.Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("web: loading TLS certificate: %w", err)
 		}
-		return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil
+		return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, CurvePreferences: tlscert.CurvePreferences()}, nil
 	case s.cfg.ACME:
 		manager := &autocert.Manager{
 			Prompt:     autocert.AcceptTOS,
@@ -213,6 +231,7 @@ func (s *Server) tlsConfig() (*tls.Config, error) {
 		}
 		cfg := manager.TLSConfig()
 		cfg.MinVersion = tls.VersionTLS12
+		cfg.CurvePreferences = tlscert.CurvePreferences()
 		return cfg, nil
 	default:
 		// A trusted reverse proxy terminates TLS.
@@ -292,7 +311,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, target C
 		Handler: func(conn *websocket.Conn) {
 			conn.PayloadType = websocket.BinaryFrame
 			conn.MaxPayloadBytes = netproto.MaxFrameSize + frameHeaderSize
-			err := target.ServeExternalConn(r.Context(), &wsConn{Conn: conn, remote: remote})
+			err := target.ServeExternalConn(r.Context(), &wsConn{Conn: conn, remote: remote, origin: r.Header.Get("Origin")})
 			if err != nil {
 				s.logger.Debug("web connection rejected", zap.String("path", r.URL.Path), zap.Error(err))
 			}
@@ -341,6 +360,7 @@ func (s *Server) trusted(addr netip.Addr) bool {
 func (s *Server) appHandler() http.Handler {
 	files := http.StripPrefix("/app/", http.FileServer(http.Dir(s.cfg.AppDir)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setStaticWriteDeadline(w)
 		rel := strings.TrimPrefix(path.Clean(r.URL.Path), "/app")
 		rel = strings.TrimPrefix(rel, "/")
 		if rel == "" || rel == "index.html" {
@@ -373,7 +393,17 @@ func (s *Server) appHandler() http.Handler {
 	})
 }
 
+// staticWriteTimeout cuts a static response to a reader that stalls. It is
+// set per handler, not as http.Server.WriteTimeout, which would also end
+// hijacked WebSockets.
+const staticWriteTimeout = 60 * time.Second
+
+func setStaticWriteDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(staticWriteTimeout))
+}
+
 func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
+	setStaticWriteDeadline(w)
 	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeFile(w, r, filepath.Join(s.cfg.AppDir, "index.html"))
 }
@@ -398,12 +428,17 @@ func securityHeaders(next http.Handler) http.Handler {
 type wsConn struct {
 	*websocket.Conn
 	remote net.Addr
+	origin string
 }
 
 func (c *wsConn) RemoteAddr() net.Addr { return c.remote }
 
 // WebTransport marks the session as a mobile web app connection.
 func (c *wsConn) WebTransport() bool { return true }
+
+// WebOrigin is the allowed Origin of the handshake: what a login proof from
+// this page is bound to.
+func (c *wsConn) WebOrigin() string { return c.origin }
 
 // admission bounds WebSocket attempts per minute and open sessions per IP.
 type admission struct {

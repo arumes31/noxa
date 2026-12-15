@@ -273,3 +273,4 @@ test("local recording identity distinguishes RTC lifetimes without exporting raw
     assert.equal(videoSenderRecordingIdentity(geometry), identity);
     assert.equal(videoSenderRecordingIdentity([{ ...baseline[0] }]), null, "unbound copies must not invent an identity");
 });
+

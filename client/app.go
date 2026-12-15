@@ -64,7 +64,11 @@ type App struct {
 	// Explicit Quit and update restart bypass close-to-tray.
 	quitting atomic.Bool
 	// update.mu guards the one-shot native restart envelope.
-	updateReconnect         string
+	updateReconnect string
+	// The session captured with updateReconnect and its token: the only one
+	// an update handover may move (protected by update.mu).
+	updateHandoverCM        *connManager
+	updateHandoverToken     string
 	updateReconnectConsumed bool
 	// closeMu guards the renderer readiness and one pending goodbye handshake.
 	closeMu                 sync.Mutex
@@ -122,6 +126,8 @@ type App struct {
 	hotkeys          map[string]*hotkeyReg
 	hotkeyGeneration map[string]uint64
 	hotkeysClosed    bool
+	// hotkeyProfile is the profile of the active tab's bookmark ("" = base keys).
+	hotkeyProfile string
 
 	// opacityMu serialises OS-level setWindowOpacity calls so the background
 	// watcher and SetWindowOpacity cannot interleave and leave persisted vs.
@@ -134,6 +140,8 @@ type App struct {
 	// dmPending holds direct-message edits and deletions whose original has
 	// not reached the local log yet (guarded by dmMu, see dm_changes.go).
 	dmPending dmPendingChanges
+	// dmDisappear schedules disappearing-message expiry (dm_disappearing.go).
+	dmDisappear dmDisappearState
 
 	// identityMu serializes identity-store reads and mutations. Identity files
 	// are account credentials, so interleaving a switch/regeneration/delete
@@ -147,6 +155,10 @@ type App struct {
 	// selected identity is changed away and back before the UI catches up.
 	// It is guarded by identityMu.
 	identityGeneration uint64
+	// toasts holds Windows notification registration and issued tokens (501).
+	toasts nativeToastState
+	// deepLink holds a noxa:// link until the frontend is ready (90).
+	deepLink deepLinkInbox
 }
 
 // NewApp creates a new App.
@@ -155,6 +167,8 @@ func NewApp() *App {
 		settings: loadSettings(),
 		hotkeys:  make(map[string]*hotkeyReg),
 		tabs:     make(map[string]*tabState),
+		// Queued before Wails runs, so a second-instance link always arrives later and wins.
+		deepLink: deepLinkInbox{pending: launchDeepLink},
 	}
 }
 
@@ -189,7 +203,10 @@ func (a *App) requireCM() (*connManager, error) {
 func (a *App) cmStore(cm *connManager) { a.cm.Store(cm) }
 
 func (a *App) domReady(ctx context.Context) {
-	restoreUpdateWindow()
+	// A handover window stays hidden until it takes over the session.
+	if incomingHandover == nil {
+		restoreUpdateWindow()
+	}
 	if err := a.restoreWindowOpacityOnce(ctx); err != nil && err != context.Canceled {
 		log.Printf("window opacity at DOM-ready: %v", err)
 	}
@@ -199,6 +216,9 @@ func (a *App) domReady(ctx context.Context) {
 // startup is called when the app starts.
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	if startDesktopTray != nil {
+		startDesktopTray()
+	}
 	// Finish identity deletions interrupted by a crash (restore or erase).
 	go guardCrash("ratchet store sweep", a.sweepRatchetStores)
 	if path, err := knownServersPath(); err == nil {
@@ -207,6 +227,15 @@ func (a *App) startup(ctx context.Context) {
 		a.knownServers = &knownServers{Servers: map[string]string{}, loadErr: trustStoreUnavailable("locate path: %v", err)}
 	}
 	a.registerHotkeys()
+	if h := incomingHandover; h != nil {
+		h.watchParent(a)
+	}
+	// (501) Windows Action Center notifications: per-user registration only.
+	go guardCrash("native notifications", a.initNativeToasts)
+	// (88, 90) startup entry path refresh and noxa:// registration.
+	go guardCrash("desktop integration", registerDesktopIntegration)
+	// (F8) an update-started process becomes the single instance once the old one is gone.
+	go guardCrash("single instance", a.adoptSingleInstance)
 	// (291) restore always-on-top.
 	a.settingsMu.Lock()
 	alwaysOnTop := a.settings.AlwaysOnTop
@@ -224,6 +253,8 @@ func (a *App) startup(ctx context.Context) {
 	a.lifecycleMu.Unlock()
 	go guardCrash("window-opacity", func() { a.restoreWindowOpacity(watchCtx) })
 	go guardCrash("window-watch", func() { a.watchMinimized(watchCtx) })
+	// (28) Disappearing direct messages expire on this device.
+	go guardCrash("disappearing messages", func() { a.runDisappearingSweeper(watchCtx.Done()) })
 }
 
 // windowWatch restores the persisted opacity once the native window exists
@@ -690,7 +721,11 @@ func (a *App) SendChatOperationForTab(tabID, scope, target, text string, replyTo
 	if tracked {
 		store, storeErr = a.outboxStore(cm)
 	}
-	result, err := sendChatOperationErr(cm, scope, target, text, replyToID, operationID)
+	var ttl int64
+	if scope == "direct" {
+		ttl = cm.disappearingTTL(target)
+	}
+	result, err := sendChatOperationTTL(cm, scope, target, text, replyToID, operationID, ttl)
 	// An uncertain new-protocol send becomes an "uncertain" outbox entry under
 	// the SAME operation ID: it survives a restart, and only an explicit Retry
 	// of that entry resolves the original (a new identical message is a new
@@ -703,7 +738,7 @@ func (a *App) SendChatOperationForTab(tabID, scope, target, text string, replyTo
 			}
 		} else if ratchetUncertain(err) {
 			if storeErr == nil {
-				storeErr = a.keepOutboxOperation(cm, store, scope, target, text, operationID, result)
+				storeErr = a.keepOutboxOperation(cm, store, scope, target, text, operationID, result, ttl)
 			}
 			if storeErr != nil {
 				result += " (it could not be kept in the outbox for a later retry: " + storeErr.Error() + ")"
@@ -725,6 +760,16 @@ func sendChatOperation(cm *connManager, scope, target, text string, replyToID in
 // sendChatOperationErr also returns the new-protocol error, so the caller can
 // tell an uncertain committed attempt from a send that never started.
 func sendChatOperationErr(cm *connManager, scope, target, text string, replyToID int64, operationID string) (string, error) {
+	var ttl int64
+	if scope == "direct" {
+		ttl = cm.disappearingTTL(target)
+	}
+	return sendChatOperationTTL(cm, scope, target, text, replyToID, operationID, ttl)
+}
+
+// sendChatOperationTTL sends with the disappearing-messages timer captured by
+// the caller (direct, new protocol only).
+func sendChatOperationTTL(cm *connManager, scope, target, text string, replyToID int64, operationID string, ttl int64) (string, error) {
 	if text == "" {
 		return "empty message", nil
 	}
@@ -737,7 +782,7 @@ func sendChatOperationErr(cm *connManager, scope, target, text string, replyToID
 		if !validOperationID(operationID) {
 			return "invalid message operation", nil
 		}
-		if _, err := cm.sendRatchetDirect(nil, operationID, target, text); err != nil {
+		if _, err := cm.sendRatchetDirect(nil, operationID, target, text, ttl); err != nil {
 			return ratchetFailure(err).Error(), err
 		}
 		return "", nil
@@ -947,19 +992,6 @@ func (a *App) GetAvatarForTab(tabID, uniqueID string) (netproto.AvatarData, erro
 		return netproto.AvatarData{}, err
 	}
 	return cm.getAvatar(uniqueID)
-}
-
-func (cm *connManager) getAvatar(uniqueID string) (netproto.AvatarData, error) {
-	f, err := cm.request(netproto.MsgAvatarGet, netproto.MsgAvatarData,
-		netproto.AvatarGet{UniqueID: uniqueID}, 5*time.Second)
-	if err != nil {
-		return netproto.AvatarData{}, err
-	}
-	var data netproto.AvatarData
-	if err := decodeJSON(f, &data); err != nil {
-		return netproto.AvatarData{}, err
-	}
-	return data, nil
 }
 
 // GetClientInfo fetches the connection info of an online client (TS3-style

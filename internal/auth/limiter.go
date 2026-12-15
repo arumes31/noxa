@@ -38,8 +38,11 @@ type LoginFailureLimiterConfig struct {
 
 // LoginFailureLimiter bounds failed-login state. It has no background
 // goroutine: every operation prunes expired state while holding the mutex.
-// Active lockouts are never evicted to make capacity pressure unable to bypass
-// an existing lockout.
+// Under capacity pressure idle failure streaks are evicted first, then
+// source-only lockouts, and only then the principal lockout that expires
+// soonest: otherwise one attacker with enough addresses or invented names
+// could fill the table and lock every new caller out. Only scopes with KDF
+// work in flight are never evicted.
 type LoginFailureLimiter struct {
 	mu sync.Mutex
 
@@ -68,6 +71,7 @@ type loginFailureEntry struct {
 type LoginAttempt struct {
 	limiter *LoginFailureLimiter
 	scopes  []string
+	kdf     bool // holds a global KDF slot
 	once    sync.Once
 }
 
@@ -109,16 +113,65 @@ func NewLoginFailureLimiter(cfg LoginFailureLimiterConfig) *LoginFailureLimiter 
 func LoginFailureScope(source, principal string) string {
 	source = strings.ToLower(strings.TrimSpace(source))
 	digest := sha256.Sum256([]byte(source + "\x00" + principal))
+	if principal == "" {
+		return sourceScopePrefix + hex.EncodeToString(digest[:])
+	}
 	return hex.EncodeToString(digest[:])
+}
+
+// AccountPasswordScope is the failure budget an account's real password
+// shares across the public transports (tcp, /events, ssh, grpc), so rotating
+// interfaces does not multiply guesses. The loopback ServerQuery port keeps
+// only its own per-transport budget so public failures cannot lock it out.
+func AccountPasswordScope(principal string) string {
+	return LoginFailureScope("account", principal)
+}
+
+// sourceScopePrefix marks a scope without a principal, whose lockout may be
+// evicted under capacity pressure (see LoginFailureLimiter).
+const sourceScopePrefix = "s:"
+
+// evictionRank: idle streaks (0) go before source lockouts (1), which go
+// before principal lockouts (2).
+func evictionRank(scope string, entry loginFailureEntry, now time.Time) int {
+	switch {
+	case !entry.lockedUntil.After(now):
+		return 0
+	case strings.HasPrefix(scope, sourceScopePrefix):
+		return 1
+	default:
+		return 2
+	}
+}
+
+// ReserveSignature is Reserve for verifications that do no KDF work (a
+// signature check, a challenge issue): it checks lockouts and holds the
+// per-scope slots but takes no global KDF slot, so saturated password work
+// cannot block key logins.
+func (l *LoginFailureLimiter) ReserveSignature(scopes ...string) (*LoginAttempt, bool) {
+	attempt, ok, _ := l.reserve(false, scopes)
+	return attempt, ok
 }
 
 // Reserve atomically checks scopes, reserves their per-scope verification slots,
 // and acquires a bounded global KDF slot. A false result means no expensive
 // password work may be started for that attempt.
 func (l *LoginFailureLimiter) Reserve(scopes ...string) (*LoginAttempt, bool) {
+	attempt, ok, _ := l.reserve(true, scopes)
+	return attempt, ok
+}
+
+// ReservePassword is Reserve that also reports busy: the refusal was only
+// because every global KDF slot is in use, so the caller may say "try again
+// in a moment" instead of reporting a lockout.
+func (l *LoginFailureLimiter) ReservePassword(scopes ...string) (attempt *LoginAttempt, ok, busy bool) {
+	return l.reserve(true, scopes)
+}
+
+func (l *LoginFailureLimiter) reserve(kdf bool, scopes []string) (*LoginAttempt, bool, bool) {
 	scopes = uniqueLoginScopes(scopes)
 	if l == nil || len(scopes) == 0 {
-		return &LoginAttempt{}, true
+		return &LoginAttempt{}, true, false
 	}
 
 	l.mu.Lock()
@@ -127,8 +180,11 @@ func (l *LoginFailureLimiter) Reserve(scopes ...string) (*LoginAttempt, bool) {
 	now := l.now()
 	l.pruneExpiredLocked(now)
 	protectedScopes := loginScopeSet(scopes)
-	if l.inFlight >= l.maxConcurrentKDF || !l.scopesAvailableLocked(scopes, protectedScopes, now) {
-		return nil, false
+	if !l.scopesAvailableLocked(scopes, protectedScopes, now) {
+		return nil, false, false
+	}
+	if kdf && l.inFlight >= l.maxConcurrentKDF {
+		return nil, false, true
 	}
 	newScopes := 0
 	for _, scope := range scopes {
@@ -137,15 +193,17 @@ func (l *LoginFailureLimiter) Reserve(scopes ...string) (*LoginAttempt, bool) {
 		}
 	}
 	if !l.makeRoomLocked(now, newScopes, protectedScopes) {
-		return nil, false
+		return nil, false, false
 	}
 	for _, scope := range scopes {
 		entry := l.entries[scope]
 		entry.inFlight = true
 		l.entries[scope] = entry
 	}
-	l.inFlight++
-	return &LoginAttempt{limiter: l, scopes: scopes}, true
+	if kdf {
+		l.inFlight++
+	}
+	return &LoginAttempt{limiter: l, scopes: scopes, kdf: kdf}, true, false
 }
 
 // Succeed releases every reserved scope after a successful verification and
@@ -226,7 +284,9 @@ func (a *LoginAttempt) finish(result loginAttemptResult, successScopes []string)
 			}
 		}
 		if finished {
-			l.inFlight--
+			if a.kdf {
+				l.inFlight--
+			}
 			l.clearOverflowWhenEvictableLocked(now)
 		}
 	})
@@ -268,6 +328,31 @@ func (l *LoginFailureLimiter) RecordFailure(scopes ...string) {
 	l.clearOverflowWhenEvictableLocked(now)
 }
 
+// RecordAliasFailure mirrors a failed verification reserved under scope onto
+// the account's other identifier scopes, so alternating nickname and unique
+// ID shares one budget. Nothing is recorded unless scope is reserved right
+// now: a transport that does not reserve the account budget never feeds it.
+// The reserved scope itself is skipped here; its attempt's Fail counts it.
+// An alias with its own attempt in flight still counts: that attempt's Fail
+// counts only itself, and concurrent nickname/ID pairs must share the budget.
+func (l *LoginFailureLimiter) RecordAliasFailure(scope string, aliases ...string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if entry, ok := l.entries[scope]; !ok || !entry.inFlight {
+		return
+	}
+	now := l.now()
+	for _, alias := range uniqueLoginScopes(aliases) {
+		if alias != scope {
+			l.countFailureLocked(alias, now)
+		}
+	}
+	l.clearOverflowWhenEvictableLocked(now)
+}
+
 func (l *LoginFailureLimiter) recordFailureLocked(scope string, now time.Time) {
 	entry, ok := l.entries[scope]
 	if !ok {
@@ -279,6 +364,19 @@ func (l *LoginFailureLimiter) recordFailureLocked(scope string, now time.Time) {
 
 	if entry.inFlight {
 		return
+	}
+	l.countFailureLocked(scope, now)
+}
+
+// countFailureLocked adds one failure to scope even while an attempt is in
+// flight; finishing that attempt keeps it (it reads the entry back).
+func (l *LoginFailureLimiter) countFailureLocked(scope string, now time.Time) {
+	entry, ok := l.entries[scope]
+	if !ok {
+		if !l.makeRoomLocked(now, 1, nil) {
+			return
+		}
+		entry = loginFailureEntry{}
 	}
 	entry.failures++
 	entry.lastFailure = now
@@ -327,7 +425,7 @@ func (l *LoginFailureLimiter) scopesAvailableLocked(scopes []string, protectedSc
 		if _, protected := protectedScopes[scope]; protected {
 			continue
 		}
-		if !entry.inFlight && !entry.lockedUntil.After(now) {
+		if !entry.inFlight {
 			available++
 		}
 	}
@@ -335,8 +433,8 @@ func (l *LoginFailureLimiter) scopesAvailableLocked(scopes []string, protectedSc
 		l.overflowUntil = time.Time{}
 		return true
 	}
-	// All bounded slots hold active lockouts or KDF work. Fail closed for new
-	// scopes until a slot naturally becomes available.
+	// All bounded slots hold KDF work in flight. Fail closed for
+	// new scopes until a slot naturally becomes available.
 	l.overflowUntil = now.Add(l.lockoutDuration)
 	return false
 }
@@ -356,10 +454,10 @@ func (l *LoginFailureLimiter) pruneExpiredLocked(now time.Time) {
 	l.clearOverflowWhenEvictableLocked(now)
 }
 
-func (l *LoginFailureLimiter) evictableCapacityLocked(now time.Time) int {
+func (l *LoginFailureLimiter) evictableCapacityLocked() int {
 	available := l.maxEntries - len(l.entries)
 	for _, entry := range l.entries {
-		if !entry.inFlight && !entry.lockedUntil.After(now) {
+		if !entry.inFlight {
 			available++
 		}
 	}
@@ -367,27 +465,34 @@ func (l *LoginFailureLimiter) evictableCapacityLocked(now time.Time) int {
 }
 
 func (l *LoginFailureLimiter) clearOverflowWhenEvictableLocked(now time.Time) {
-	if l.evictableCapacityLocked(now) > 0 || !l.overflowUntil.After(now) {
+	if l.evictableCapacityLocked() > 0 || !l.overflowUntil.After(now) {
 		l.overflowUntil = time.Time{}
 	}
 }
 
 func (l *LoginFailureLimiter) makeRoomLocked(now time.Time, needed int, protectedScopes map[string]struct{}) bool {
 	for len(l.entries)+needed > l.maxEntries {
+		// Lowest rank first (see evictionRank); within a rank the oldest
+		// failure or the lockout that expires soonest.
 		var (
 			oldestScope string
 			oldestTime  time.Time
+			oldestRank  int
 		)
 		for scope, entry := range l.entries {
 			if _, protected := protectedScopes[scope]; protected {
 				continue
 			}
-			if entry.inFlight || entry.lockedUntil.After(now) {
+			if entry.inFlight {
 				continue
 			}
-			if oldestScope == "" || entry.lastFailure.Before(oldestTime) {
-				oldestScope = scope
-				oldestTime = entry.lastFailure
+			rank := evictionRank(scope, entry, now)
+			at := entry.lastFailure
+			if rank > 0 {
+				at = entry.lockedUntil
+			}
+			if oldestScope == "" || rank < oldestRank || (rank == oldestRank && at.Before(oldestTime)) {
+				oldestScope, oldestTime, oldestRank = scope, at, rank
 			}
 		}
 		if oldestScope == "" {

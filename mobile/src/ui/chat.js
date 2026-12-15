@@ -25,6 +25,7 @@ import { chatSearch } from "./chat-search.js";
 import { threadsButton, watchOpenThread } from "./chat-tools.js";
 import { isPoll, openCreatePoll, pollCard } from "./poll.js";
 import { aboutEncryption, blockedLine, encryptionBadge, headerActions, isBlockedUser, lineCache, menuButton, relativeTicker, timeNode, watchDisplaySettings, withDays } from "./message-view.js";
+import { bindRichPaste } from "../core/rich-paste.js";
 import {
     actionSheet, bindMessageTaps, canShare, composerBar, copyText, excerpt, flash, holdChannelMessage, mentionCompleter, newMessagesPill,
     openThread, pinBadge, pinsSheet, reactionChips, replyQuote, reportMessage, saveMessage, sessionMentionChoices, shareText, undoCountdown,
@@ -43,13 +44,16 @@ export function renderChat(root, scope) {
     const log = h("div", { class: "chat-log", role: "log", "aria-live": "polite", "aria-label": name });
     const typing = h("div", { class: "typing" });
     const input = h("textarea", { rows: "1", "aria-label": t("chat.placeholder", { channel: name }), placeholder: t("chat.placeholder", { channel: name }), enterkeyhint: "send" });
+    bindRichPaste(input); // formatted paste keeps its formatting as markdown
     const sendButton = h("button", { class: "send", type: "submit", "aria-label": t("chat.send") }, icon("send"));
     const { button: attachButton, picker } = attachControls(async file => {
         try {
             const token = await uploadAttachment(session.conn, scope, file);
-            const caption = input.value.trim();
-            input.value = "";
-            await session.send(scope, caption ? `${caption} ${token}` : token);
+            // An edit in progress keeps its text; the file goes out on its own.
+            const caption = editing ? "" : input.value.trim();
+            const reply = replyTo?.id || 0;
+            if (!editing) { input.value = ""; stopReply(); }
+            await sendText(caption ? `${caption} ${token}` : token, reply);
         } catch (error) {
             toast(t("file.uploadFailed", { error: error.message }), "warn");
         }
@@ -63,7 +67,11 @@ export function renderChat(root, scope) {
     const older = h("button", { class: "btn", style: "align-self:center;margin:8px 0" }, t("chat.loadOlder"));
     older.onclick = async () => {
         older.disabled = true;
-        try { hasOlder = await session.loadHistory(scope); } catch (error) { toast(t("common.error", { error: error.message }), "warn"); }
+        // Older-pagination exempts the scope from the message cap; the auto-click
+        // that fills an empty scope on open (below) is an initial load, not
+        // scrollback, so only flag it when messages are already shown.
+        const older_ = (session.messages.get(scope) || []).length > 0;
+        try { hasOlder = await session.loadHistory(scope, { older: older_ }); } catch (error) { toast(t("common.error", { error: error.message }), "warn"); }
         older.disabled = false;
         render(false);
     };
@@ -145,7 +153,8 @@ export function renderChat(root, scope) {
     });
 
     function systemLine(item) {
-        const text = entry => t(scope === 0 ? (entry.kind === "joined" ? "act.joinedServer" : "act.leftServer") : (entry.kind === "joined" ? "act.joined" : "act.left"), { name: entry.name });
+        const text = entry => t(entry.kind === "lost" ? "act.connectionLost" : entry.kind === "updating" ? "act.updating" : entry.kind === "reconnecting" ? "act.reconnecting" : entry.kind === "reconnected" ? "act.reconnected"
+            : scope === 0 ? (entry.kind === "joined" ? "act.joinedServer" : "act.leftServer") : (entry.kind === "joined" ? "act.joined" : "act.left"), { name: entry.name });
         if (!item.group) return h("div", { class: "sys-line", role: "note" }, text(item));
         return h("div", { class: "sys-line", role: "note" }, h("details", {},
             h("summary", {}, t("act.joinLeaveRun", { count: item.group.length })),
@@ -190,7 +199,7 @@ export function renderChat(root, scope) {
         tag: `channel:${scope}`, log,
         entries: () => (session.messages.get(scope) || []).filter(m => m.id).map(m => channelEntry(scope, m)),
         loadOlder: async () => {
-            if (hasOlder) hasOlder = await session.loadHistory(scope);
+            if (hasOlder) hasOlder = await session.loadHistory(scope, { older: true });
             render(false);
             return hasOlder;
         },
@@ -289,7 +298,7 @@ export function renderChat(root, scope) {
 
     /** Loads up to EXPORT_PAGES older pages and returns the normalized log. */
     async function exportLoad() {
-        for (let page = 0; page < EXPORT_PAGES && hasOlder; page++) hasOlder = await session.loadHistory(scope);
+        for (let page = 0; page < EXPORT_PAGES && hasOlder; page++) hasOlder = await session.loadHistory(scope, { older: true });
         render(false);
         const messages = (session.messages.get(scope) || []).filter(m => m.id).map(m => ({
             id: m.id, from: m.from, fromUniqueID: m.fromUniqueID, sentAt: m.sentAt, text: m.text, deleted: !!m.deleted, edited: !!m.edited, encryption: "server",

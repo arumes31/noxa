@@ -11,6 +11,11 @@ func TestVideoSenderTelemetryIsBoundedAndAllowlisted(t *testing.T) {
 	if !valid.Valid() {
 		t.Fatal("valid video sender rejected")
 	}
+	for _, backend := range []string{"native", "browser"} {
+		if r := valid; func() bool { r.CaptureBackend = backend; return !r.Valid() }() {
+			t.Fatalf("capture backend %q rejected", backend)
+		}
+	}
 	for _, change := range []func(*VideoSenderDiagnostics){
 		func(r *VideoSenderDiagnostics) { r.SSRC = 0 },
 		func(r *VideoSenderDiagnostics) { r.Generation = 0 },
@@ -19,6 +24,7 @@ func TestVideoSenderTelemetryIsBoundedAndAllowlisted(t *testing.T) {
 		func(r *VideoSenderDiagnostics) { r.Codec = "192.0.2.1" },
 		func(r *VideoSenderDiagnostics) { r.EncoderImplementation = "private device name" },
 		func(r *VideoSenderDiagnostics) { r.QualityReason = "arbitrary text" },
+		func(r *VideoSenderDiagnostics) { r.CaptureBackend = "gpu" },
 		func(r *VideoSenderDiagnostics) { v := math.NaN(); r.EncodedFPS = &v },
 		func(r *VideoSenderDiagnostics) { v := 241.0; r.CaptureFPS = &v },
 		func(r *VideoSenderDiagnostics) { v := -1.0; r.BytesSent = &v },
@@ -137,6 +143,21 @@ func TestVideoSenderCaptureDimensionsRemainOptionalAndSeparate(t *testing.T) {
 		value := VideoSenderDiagnostics{SSRC: 123, Slot: "screen", Generation: 42, CaptureWidth: &invalid}
 		if value.Valid() {
 			t.Fatal("nonfinite capture dimension accepted")
+		}
+	}
+}
+
+func TestVideoSenderEncoderVendorIsAllowlisted(t *testing.T) {
+	for _, vendor := range []string{"", "nvidia", "amd", "intel"} {
+		r := VideoSenderDiagnostics{SSRC: 123, RID: "f", Slot: "screen", Generation: 9, Codec: "video/vp8", QualityReason: "none", EncoderImplementation: "MediaFoundationVideoEncoder", EncoderVendor: vendor}
+		if !r.Valid() {
+			t.Errorf("vendor %q rejected", vendor)
+		}
+	}
+	for _, vendor := range []string{"NVIDIA", "qualcomm", "NVIDIA GeForce RTX 4090 driver 560.94"} {
+		r := VideoSenderDiagnostics{SSRC: 123, RID: "f", Slot: "screen", Generation: 9, Codec: "video/vp8", QualityReason: "none", EncoderImplementation: "MediaFoundationVideoEncoder", EncoderVendor: vendor}
+		if r.Valid() {
+			t.Errorf("vendor %q accepted", vendor)
 		}
 	}
 }

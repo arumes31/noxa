@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400" role="img" aria-labelledby="title desc">
+  <title id="title">noXa</title>
+  <desc id="desc">noXa: self-hosted voice, video, screen sharing and chat. A voice channel with three members, two of them speaking, marked end-to-end encrypted.</desc>
+
+  <rect width="1200" height="400" rx="26" fill="#0b0e11"/>
+
+  <g id="title-block" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <!-- the logo mark: ring, X, voice bars -->
+    <g id="mark" transform="translate(64 56)" stroke="#00f2ff" stroke-linecap="round" fill="none">
+      <circle cx="28" cy="28" r="26" stroke-width="3"/>
+      <path d="M19 15 L37 41 M37 15 L19 41" stroke-width="6" stroke-linecap="butt"/>
+      <path d="M8 25 V31 M13 21 V35 M43 21 V35 M48 25 V31" stroke-width="2.5"/>
+    </g>
+    <text x="136" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" letter-spacing="2" fill="#00f2ff">SELF-HOSTED · OPEN SOURCE</text>
+    <text x="60" y="218" font-size="104" font-weight="800" letter-spacing="-3" fill="#e1e2e7">noXa</text>
+    <text x="64" y="272" font-size="29" font-weight="600" fill="#e1e2e7">Voice, video, screen sharing and chat</text>
+    <text x="64" y="310" font-size="29" font-weight="600" fill="#b9cacb">on a server you run yourself.</text>
+    <text x="64" y="356" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#849495">Go server · Windows desktop · web app · PostgreSQL</text>
+  </g>
+
+  <g id="voice-channel" transform="translate(716 48)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <rect width="420" height="304" rx="16" fill="#111417" stroke="#272a2e" stroke-width="2"/>
+    <text x="28" y="46" font-size="22" font-weight="700" fill="#e1e2e7">Voice channel</text>
+    <!-- lock -->
+    <g transform="translate(28 64)" fill="none" stroke="#00f2ff" stroke-width="2.5">
+      <rect x="0" y="9" width="18" height="14" rx="3" fill="#00f2ff" stroke="none"/>
+      <path d="M4 9 V6 a5 5 0 0 1 10 0 V9"/>
+    </g>
+    <text x="56" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#00f2ff">end-to-end encrypted</text>
+    <path d="M28 106 H392" stroke="#272a2e" stroke-width="2"/>
+
+    <g id="member-1" transform="translate(28 126)">
+      <circle cx="20" cy="20" r="20" fill="#1d2023" stroke="#00f2ff" stroke-width="3"/>
+      <text x="56" y="27" font-size="22" fill="#e1e2e7">Mara</text>
+      <path d="M250 14 V26 M262 6 V34 M274 11 V29 M286 2 V38 M298 9 V31 M310 15 V25 M322 5 V35 M334 12 V28 M346 16 V24" stroke="#00f2ff" stroke-width="5" stroke-linecap="round"/>
+    </g>
+    <g id="member-2" transform="translate(28 184)">
+      <circle cx="20" cy="20" r="20" fill="#1d2023" stroke="#00f2ff" stroke-width="3"/>
+      <text x="56" y="27" font-size="22" fill="#e1e2e7">Jonas</text>
+      <path d="M250 16 V24 M262 10 V30 M274 4 V36 M286 12 V28 M298 15 V25 M310 7 V33 M322 13 V27 M334 9 V31 M346 17 V23" stroke="#00f2ff" stroke-width="5" stroke-linecap="round"/>
+    </g>
+    <g id="member-3" transform="translate(28 242)">
+      <circle cx="20" cy="20" r="20" fill="#1d2023" stroke="#272a2e" stroke-width="3"/>
+      <text x="56" y="27" font-size="22" fill="#b9cacb">Ines</text>
+      <path d="M250 20 H346" stroke="#272a2e" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 11"/>
+    </g>
+  </g>
+</svg>

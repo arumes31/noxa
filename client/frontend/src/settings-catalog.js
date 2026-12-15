@@ -37,19 +37,19 @@ export const SETTINGS_CATEGORIES = Object.freeze([
     ] },
     { id: "chat", icon: "chat", rail: "more", keys: [
         "chat_timestamps", "chat_density", "chat_layout", "chat_font_size", "sys_join_leave", "sys_kick",
-        "chat_max_lines", "keywords", "chat_undo_seconds",
+        "chat_max_lines", "keywords", "chat_undo_seconds", "skip_own_delete_confirm",
     ] },
     { id: "notifications", icon: "bell", rail: "more", keys: [
         "play_sounds", "sound_volume", "effects_enabled", "duck_effects_while_speaking", "spoken_messages",
         "speech_volume", "speech_language", "speech_connection", "speech_admin", "speech_removal",
-        "speech_permissions", "speech_channel", "speech_events", "event_sounds", "chat_notification_level",
-        "notify_matrix", "dnd_enabled", "dnd_from", "dnd_to", "notify_join_leave", "notify_connection",
+        "speech_permissions", "speech_names", "speech_channel", "speech_events", "event_sounds", "chat_notification_level",
+        "notify_matrix", "windows_notifications", "native_notification_previews", "dnd_enabled", "dnd_from", "dnd_to", "notify_join_leave", "notify_connection",
         "warn_muted_talking", "warn_empty_channel",
     ] },
     { id: "whisper", icon: "whisper", rail: "more", keys: ["whisper_active", "whisper_clients", "whisper_channels", "whisper_channels_server"] },
     // Runtime server configuration (admins) is edited live on the server, not
     // in the local settings file, so it owns no local keys besides reconnect.
-    { id: "connection", icon: "signal", rail: "more", keys: ["reconnect_on_loss"] },
+    { id: "connection", icon: "signal", rail: "more", keys: ["reconnect_on_loss", "disable_quic"] },
 ].map(category => Object.freeze({ ...category, keys: Object.freeze(category.keys) })));
 
 export const SETTINGS_PAGE_IDS = Object.freeze(SETTINGS_CATEGORIES.map(category => category.id));
@@ -75,6 +75,8 @@ export const SETTINGS_OUTSIDE_DIALOG = Object.freeze({
     e2ee_verified: "safety-number verification dialog",
     last_read_channels: "chat read markers",
     dismissed_announcement: "announcement banner",
+    emoji_recents: "emoji picker",
+    emoji_favorites: "emoji picker",
     contacts: "contacts list",
     blocked_users: "member context menu",
     muted_conversations: "conversation menu",

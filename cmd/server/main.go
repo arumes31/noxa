@@ -12,6 +12,7 @@ import (
 	"noxa/internal/traffic"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -35,11 +36,11 @@ import (
 	"noxa/internal/netproto"
 	"noxa/internal/query"
 	"noxa/internal/recorder"
-	"noxa/internal/redisx"
 	"noxa/internal/retention"
 	"noxa/internal/rules"
 	"noxa/internal/safecast"
 	"noxa/internal/server"
+	"noxa/internal/speechnames"
 	"noxa/internal/state"
 	"noxa/internal/store"
 	"noxa/internal/tlscert"
@@ -108,6 +109,7 @@ func recorderConfig(cfg config.RecordingConfig) recorder.Config {
 		VideoArgs:       append([]string(nil), cfg.VideoArgs...),
 		AudioArgs:       append([]string(nil), cfg.AudioArgs...),
 		MaxConcurrent:   cfg.MaxConcurrent,
+		MaxSeconds:      cfg.MaxSeconds,
 		WindowsACLReady: cfg.WindowsACLReady,
 	}
 }
@@ -311,8 +313,24 @@ func resetChatKeys(ctx context.Context, dbStore *store.Store, logger *zap.Logger
 }
 
 func run() (retErr error) {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Services run on ctx. A signal cancels it, after the optional shutdown
+	// grace hook (installed once serving) has announced and waited.
+	ctx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	var beforeStop atomic.Pointer[func()]
+	go func() {
+		select {
+		case <-signalCtx.Done():
+		case <-ctx.Done():
+			return
+		}
+		if hook := beforeStop.Load(); hook != nil {
+			(*hook)()
+		}
+		cancelRun()
+	}()
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -337,7 +355,6 @@ func run() (retErr error) {
 		zap.String("udp_addr", cfg.UDPAddr),
 		zap.String("grpc_addr", cfg.GRPCAddr),
 		zap.String("database_url", cfg.RedactedDatabaseURL()),
-		zap.String("redis_addr", cfg.RedactedRedisAddr()),
 		zap.Int("max_clients", cfg.MaxClients),
 	)
 	logger.Info("config summary", zap.String("config", cfg.Summary()))
@@ -456,9 +473,6 @@ func run() (retErr error) {
 	// the database and the in-memory state manager, including automatic cleanup
 	// of empty temporary channels.
 	channelMgr := channels.New(dbStore, stateManager, logger)
-	// Enter role mode before loading persisted channels so legacy cleanup timers
-	// and resource writers can never run during startup.
-	channelMgr.EnableRoleMode(nil)
 	// (165) operator-configurable temporary channel lifetime; <= 0 keeps the default.
 	channelMgr.SetCleanupDelay(time.Duration(cfg.ChannelTempLifetimeSeconds) * time.Second)
 	defer channelMgr.Close()
@@ -492,8 +506,7 @@ func run() (retErr error) {
 	// active users and delivers them to registered clients via per-client
 	// outbound channels.
 	broadcaster := broadcast.New(logger, stateManager, broadcast.Observers{
-		ObserveSnapshotDuration: m.ObserveBroadcastSnapshot,
-		ObserveClientBacklog:    m.ObserveBroadcastClientBacklog,
+		ObserveClientBacklog: m.ObserveBroadcastClientBacklog,
 	})
 	defer broadcaster.Close()
 	logger.Info("broadcaster ready")
@@ -569,49 +582,19 @@ func run() (retErr error) {
 		}
 	}()
 
+	// Spoken names need the engine shipped in the server image; without it
+	// the feature stays off and clients keep their generic announcements.
+	var speechNames *speechnames.Service
+	if cfg.SpeechNames {
+		speechNames = speechnames.Open(filepath.Join(cfg.FileRoot, "speech-names"), logger)
+	}
 	stopRetention := retention.Start(ctx, logger,
+		retention.Task{Name: "spoken names", Run: speechNames.Prune},
 		retention.Task{Name: "delivered DMs and audit", Run: dbStore.PruneExpiredData},
 		retention.Task{Name: "recordings", Run: rec.PruneExpiredRecordings},
+		retention.Task{Name: "audit partition coverage", Run: auditPartitionWarner(dbStore, logger)},
 	)
 	defer stopRetention()
-
-	// Initialize the optional Redis client. A startup ping failure is degraded
-	// rather than fatal, but the client is retained so later readiness probes
-	// can observe go-redis reconnecting without a process restart.
-	var redisClient *redisx.Client
-	if cfg.RedisEnabled && cfg.RedisAddr != "" {
-		redisClient, err = redisx.New(redisx.Options{
-			Addr:          cfg.RedisAddr,
-			Password:      cfg.RedisPassword,
-			DialTimeout:   cfg.RedisDialTimeout,
-			ReadTimeout:   cfg.RedisReadTimeout,
-			WriteTimeout:  cfg.RedisWriteTimeout,
-			TLSEnabled:    cfg.RedisTLSEnabled,
-			TLSServerName: cfg.RedisTLSServerName,
-			TLSCAFile:     cfg.RedisTLSCAFile,
-		}, logger)
-		if err != nil {
-			return fmt.Errorf("configuring Redis client: %w", err)
-		}
-		defer func() {
-			if err := redisClient.Close(); err != nil {
-				logger.Warn("redis close error", zap.Error(err))
-			}
-		}()
-		pingCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		pingErr := redisClient.Ping(pingCtx)
-		cancel()
-		if pingErr != nil {
-			logger.Warn("redis unavailable, continuing in degraded mode",
-				zap.String("addr", cfg.RedactedRedisAddr()),
-				zap.Error(pingErr),
-			)
-		} else {
-			logger.Info("redis connected", zap.String("addr", cfg.RedactedRedisAddr()))
-		}
-	} else {
-		logger.Info("redis disabled")
-	}
 
 	// Construct the UDP listener and register its scrape-time queue callback
 	// before the metrics endpoint starts serving.
@@ -673,6 +656,25 @@ func run() (retErr error) {
 		Fingerprint:     tlsFP,
 	}, dbStore, logger)
 	ftServer.OnTransferComplete = m.IncFileTransfer
+	ftServer.SetOrphanPolicy(filetransfer.OrphanPolicy{
+		Disabled:          !cfg.FileOrphanCleanup,
+		DryRun:            cfg.FileOrphanDryRun,
+		Grace:             cfg.FileOrphanGrace,
+		DeleteMissingRows: cfg.FileOrphanDeleteMissingRows,
+	})
+	ftServer.OnOrphanSweep = func(r filetransfer.OrphanSweepResult) {
+		m.AddFileReconcile("stale_partial", r.StalePartials)
+		m.AddFileReconcile("orphan_blob", r.OrphanBlobs)
+		m.AddFileReconcile("missing_blob", r.MissingBlobs)
+		m.AddFileReconcile("row_removed", r.RowsRemoved)
+		m.AddFileReconcile("removal_failed", r.RemovalFailure)
+	}
+	// Stale upload partials and unreferenced blobs (61): bounded per tick,
+	// a full pass at most every six hours.
+	stopFileSweep := retention.Start(ctx, logger,
+		retention.Task{Name: "file storage reconcile", Run: ftServer.PruneOrphanedFiles},
+	)
+	defer stopFileSweep()
 	storageProbe := newCachedProbe(storageProbeTTL, time.Now, ftServer.CheckRoot)
 	if err := storageProbe.Check(context.Background()); err != nil {
 		logger.Warn("file storage root not writable, file transfers will fail",
@@ -683,28 +685,19 @@ func run() (retErr error) {
 
 	// Health/readiness is constructed only after every dependency it checks is
 	// available. The handler's single three-second request context is shared
-	// by the mandatory Postgres/storage checks and optional Redis check.
+	// by the mandatory Postgres/storage checks.
 	components := []readinessComponent{
 		{
-			name:     "postgres",
-			required: true,
+			name: "postgres",
 			check: func(ctx context.Context) error {
 				return retryOnce(ctx, readinessRetryDelay, dbStore.Ping)
 			},
 		},
 	}
 	components = append(components, readinessComponent{
-		name:     "storage",
-		required: true,
-		check:    storageProbe.Check,
+		name:  "storage",
+		check: storageProbe.Check,
 	})
-	if redisClient != nil {
-		components = append(components, readinessComponent{
-			name:     "redis",
-			required: false,
-			check:    redisClient.Ping,
-		})
-	}
 	readiness := newReadinessChecker(components, m.ObserveReadiness)
 	voiceRouter.SetForwardObserver(m.IncRTPForwarded)
 	var servingReady atomic.Bool
@@ -751,7 +744,10 @@ func run() (retErr error) {
 	}
 	// One limiter owns every expensive credential verification in this process.
 	// Transports use separate source scopes while sharing this KDF gate.
-	loginLimiter := auth.NewLoginFailureLimiter(auth.LoginFailureLimiterConfig{})
+	// Three 64 MiB Argon2id verifications (plus two channel-password ones)
+	// fit a 1 GiB container next to the media server.
+	loginLimiter := auth.NewLoginFailureLimiter(auth.LoginFailureLimiterConfig{MaxConcurrentKDF: 3})
+	authSvc.SetLoginLimiter(loginLimiter)
 	for _, warning := range server.AssetStorageSecurityWarnings() {
 		logger.Error("ASSET STORAGE SECURITY LIMITATION", zap.String("warning", warning))
 	}
@@ -790,6 +786,7 @@ func run() (retErr error) {
 		TrafficHistory:          trafficHistory,
 		Auth:                    authSvc,
 		State:                   stateManager,
+		SpeechNames:             speechNames,
 		Channels:                channelMgr,
 		Broadcast:               broadcaster,
 		Authority:               roleAuthority,
@@ -806,6 +803,7 @@ func run() (retErr error) {
 		Roles:                   dbStore,
 		BanAdmin:                dbStore,
 		Metrics:                 m,
+		ObserveSnapshot:         m.ObserveBroadcastSnapshot,
 		LoginLimiter:            loginLimiter,
 		Rules:                   rulesSvc,
 		ScopeKeys:               dbStore,
@@ -818,6 +816,7 @@ func run() (retErr error) {
 	healthServer.HandleLocalGET("/debug/streams", tcpServer.StreamOperatorDiagnosticsHandler())
 	healthServer.HandleLocalGET("/debug/stream-route", tcpServer.StreamRouteDiagnosticsHandler())
 	healthServer.Handle("/debug/stream-timing", tcpServer.StreamTimingDiagnosticsHandler())
+	go tcpServer.LogStreamStatus(signalCtx, 10*time.Second)
 	// Remove orphaned file data before serving. Role-mode channel timers remain
 	// disabled until the Authority is attached and its initial Reload completes.
 	// No listener is accepting file work yet.
@@ -874,6 +873,11 @@ func run() (retErr error) {
 	qBackend := &queryBackend{tcp: tcpServer}
 	queryServer := query.New(cfg.QueryAddr, logger, qBackend)
 	queryServer.SetLoginLimiter(loginLimiter)
+	queryAllowed, err := config.ParseQueryAllowedCIDRs(cfg.QueryAllowedCIDRs)
+	if err != nil {
+		return err
+	}
+	queryServer.AllowedPrefixes = queryAllowed
 	queryServer.SetMetrics(m)
 	// (231) the event stream for bots, on the health listener next to
 	// /metrics. Integration roles govern the filtered stream.
@@ -935,6 +939,20 @@ func run() (retErr error) {
 		startService(serviceExits, "web listener", webServer.Start)
 	}
 	servingReady.Store(true)
+	if grace := cfg.ShutdownGracePeriod; grace > 0 {
+		hook := func() {
+			// Readiness drops first so load balancers stop sending new clients.
+			servingReady.Store(false)
+			skip := make(chan os.Signal, 1)
+			signal.Notify(skip, os.Interrupt, syscall.SIGTERM)
+			defer signal.Stop(skip)
+			logger.Info("shutdown grace period started; signal again to stop now", zap.Duration("grace", grace))
+			if skipped := runShutdownGrace(grace, tcpServer.AnnounceShutdown, skip); skipped {
+				logger.Info("second shutdown signal: skipping the remaining grace period")
+			}
+		}
+		beforeStop.Store(&hook)
+	}
 	logger.Info("noxa server running, waiting for shutdown signal")
 	var runErr error
 	select {
@@ -943,6 +961,7 @@ func run() (retErr error) {
 	case exit := <-serviceExits:
 		runErr = unexpectedServiceExit(exit)
 	}
+	beforeStop.Store(nil)
 	servingReady.Store(false)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
@@ -1062,4 +1081,62 @@ func registerEventBusMetrics(reg *prometheus.Registry, bus *eventbus.Bus, logger
 // queryBackend exposes the server's role-scoped integration operations.
 type queryBackend struct {
 	tcp *server.TCPServer
+}
+
+// shutdownReminders are the remaining times at which a running grace period
+// repeats its announcement, so clients that connected late still see it.
+var shutdownReminders = []time.Duration{5 * time.Minute, time.Minute, 30 * time.Second, 10 * time.Second}
+
+// runShutdownGrace announces the shutdown, repeats it at each reminder that
+// falls inside grace, and returns when grace elapses (false) or skip
+// receives (true).
+func runShutdownGrace(grace time.Duration, announce func(time.Duration), skip <-chan os.Signal) bool {
+	deadline := time.Now().Add(grace)
+	// Announcing fans out to every client; it must never delay the deadline
+	// or a second signal.
+	go announce(grace)
+	for _, remaining := range shutdownReminders {
+		if remaining >= grace {
+			continue
+		}
+		timer := time.NewTimer(time.Until(deadline.Add(-remaining)))
+		select {
+		case <-timer.C:
+			go announce(time.Until(deadline))
+		case <-skip:
+			timer.Stop()
+			return true
+		}
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return false
+	case <-skip:
+		return true
+	}
+}
+
+// auditPartitionWarner (301) warns at most daily when next month's audit_log
+// partition is missing or rows reached the DEFAULT partition. Inserts keep
+// working either way; only noxa-migrate (owner privileges) can add
+// partitions.
+func auditPartitionWarner(st *store.Store, logger *zap.Logger) func(context.Context, time.Time) error {
+	var lastWarn time.Time
+	return func(ctx context.Context, now time.Time) error {
+		if now.Sub(lastWarn) < 24*time.Hour && !lastWarn.IsZero() {
+			return nil
+		}
+		ready, defaultHasRows, ok, err := st.AuditPartitionCoverage(ctx, now)
+		if err != nil || !ok {
+			return err
+		}
+		if !ready || defaultHasRows {
+			lastWarn = now
+			logger.Warn("audit_log needs partition maintenance; run noxa-migrate offline",
+				zap.Bool("next_month_partition", ready), zap.Bool("default_partition_has_rows", defaultHasRows))
+		}
+		return nil
+	}
 }

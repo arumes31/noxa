@@ -118,6 +118,18 @@ func (q *queryBackend) SetIntegrationChatFilters(ctx context.Context, principal 
 	return q.tcp.SetIntegrationChatFilters(ctx, principal, patch)
 }
 
+func (q *queryBackend) IntegrationIngressShield(ctx context.Context, principal auth.IntegrationPrincipal) (netproto.IngressShieldStatus, error) {
+	return q.tcp.IntegrationIngressShield(ctx, principal)
+}
+
+func (q *queryBackend) SetIntegrationIngressShield(ctx context.Context, principal auth.IntegrationPrincipal, request netproto.IngressShieldSet) (netproto.IngressShieldStatus, error) {
+	return q.tcp.SetIntegrationIngressShield(ctx, principal, request)
+}
+
+func (q *queryBackend) BroadcastIntegrationAlert(ctx context.Context, principal auth.IntegrationPrincipal, request netproto.ServerBroadcast) (netproto.ServerBroadcastResult, error) {
+	return q.tcp.BroadcastIntegrationAlert(ctx, principal, request)
+}
+
 func (q *queryBackend) SetIntegrationServerText(ctx context.Context, principal auth.IntegrationPrincipal, request netproto.ServerTextSet) (netproto.ServerTextResult, error) {
 	return q.tcp.SetIntegrationServerText(ctx, principal, request)
 }
@@ -136,4 +148,16 @@ func (q *queryBackend) WithIntegrationMediaLimits(ctx context.Context, principal
 
 func (q *queryBackend) SetIntegrationMediaLimits(ctx context.Context, principal auth.IntegrationPrincipal, limits netproto.MediaLimits) (netproto.MediaLimitsSaved, error) {
 	return q.tcp.SetIntegrationMediaLimits(ctx, principal, limits)
+}
+
+func (q *queryBackend) BulkDeleteIntegrationMessages(ctx context.Context, principal auth.IntegrationPrincipal, request netproto.MessageBulkDelete) (netproto.MessageBulkDeleteResult, error) {
+	return q.tcp.BulkDeleteIntegrationMessages(ctx, principal, request)
+}
+
+func (q *queryBackend) GetIntegrationScopes(ctx context.Context, principal auth.IntegrationPrincipal, request netproto.IntegrationScopesQuery) (netproto.IntegrationScopes, error) {
+	return q.tcp.GetIntegrationScopes(ctx, principal, request)
+}
+
+func (q *queryBackend) SetIntegrationScopes(ctx context.Context, principal auth.IntegrationPrincipal, request netproto.IntegrationScopesSet) (netproto.IntegrationScopes, error) {
+	return q.tcp.SetIntegrationScopes(ctx, principal, request)
 }

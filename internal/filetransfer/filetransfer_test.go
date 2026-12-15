@@ -18,9 +18,10 @@ import (
 
 // fakeFileStore implements FileStore in memory.
 type fakeFileStore struct {
-	mu    sync.Mutex
-	files map[string]store.FileRecord
-	added []store.FileRecord
+	mu     sync.Mutex
+	files  map[string]store.FileRecord
+	added  []store.FileRecord
+	addErr error // returned by AddFile when set
 }
 
 func TestServerCloseBeforeStart(t *testing.T) {
@@ -174,6 +175,9 @@ func key(channelID int64, folder, name string) string {
 func (f *fakeFileStore) AddFile(_ context.Context, rec store.FileRecord) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.addErr != nil {
+		return f.addErr
+	}
 	f.files[key(rec.ChannelID, rec.Folder, rec.Name)] = rec
 	f.added = append(f.added, rec)
 	return nil
@@ -462,6 +466,25 @@ func TestInitUploadLimits(t *testing.T) {
 	}
 }
 
+// TestScopeZeroSkipsChannelQuota: scope 0 holds every DM/group attachment
+// and global file, so the channel quota must not cap it; the uploader quota
+// still does.
+func TestScopeZeroSkipsChannelQuota(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeFileStore()
+	_ = fs.AddFile(ctx, store.FileRecord{ChannelID: 0, Name: "dm.bin", Size: 2 << 20, SHA256: "a", Uploader: "someone"})
+	s := New(Config{Addr: ":0", RootDir: t.TempDir(), ChannelQuotaMB: 2}, fs, nil)
+	if _, _, err := s.InitUpload(ctx, 0, "", "next.bin", 1<<20, "u", 0); err != nil {
+		t.Fatalf("scope 0 upload over the channel quota = %v, want nil", err)
+	}
+	if _, quota, err := s.ChannelQuota(ctx, 0); err != nil || quota != 0 {
+		t.Fatalf("scope 0 listing quota = %d, %v; want 0", quota, err)
+	}
+	if _, _, err := s.InitUpload(ctx, 0, "", "big.bin", 2<<20, "someone", 3); !errors.Is(err, ErrUploaderQuotaExceeded) {
+		t.Fatalf("scope 0 upload over the uploader quota = %v, want ErrUploaderQuotaExceeded", err)
+	}
+}
+
 // TestQuotaAxes covers the two quota axes (265/266): the channel axis ignores
 // deduped copies, and the uploader axis follows the user across channels.
 func TestQuotaAxes(t *testing.T) {
@@ -544,6 +567,48 @@ func TestQuietHours(t *testing.T) {
 	busy := time.Date(2024, 1, 1, 12, 0, 0, 0, time.Local)
 	if lim := s.limiterFor(busy); lim.bytesPerSec != 64*1024 {
 		t.Errorf("daytime limiter = %v B/s, want %d", lim.bytesPerSec, 64*1024)
+	}
+}
+
+// TestDeleteAndMovePruneEmptyFolders verifies deleting or moving the last
+// file of a folder removes the now-empty directory chain, but not the
+// channel directory or a folder that still holds files.
+func TestDeleteAndMovePruneEmptyFolders(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeFileStore()
+	s := New(Config{Addr: ":0", RootDir: t.TempDir()}, fs, nil)
+	seed := func(folder, name string) {
+		t.Helper()
+		p := s.filePath(7, folder, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.AddFile(ctx, store.FileRecord{ChannelID: 7, Folder: folder, Name: name, Size: int64(len(name)), SHA256: "sha-" + name, Uploader: "u"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("a", "keep.txt")
+	seed("a/b/c", "del.txt")
+	seed("a/x/y", "mv.txt")
+
+	if err := s.DeleteFile(ctx, 7, "a/b/c", "del.txt"); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+	if err := s.MoveFile(ctx, 7, "a/x/y", "mv.txt", 7, "", "mv.txt"); err != nil {
+		t.Fatalf("MoveFile: %v", err)
+	}
+	for _, gone := range []string{"a/b", "a/x"} {
+		if _, err := os.Stat(filepath.Join(s.cfg.RootDir, "7", gone)); !os.IsNotExist(err) {
+			t.Errorf("empty folder %s left behind: %v", gone, err)
+		}
+	}
+	for _, kept := range []string{"a/keep.txt", "mv.txt"} {
+		if _, err := os.Stat(filepath.Join(s.cfg.RootDir, "7", kept)); err != nil {
+			t.Errorf("%s missing: %v", kept, err)
+		}
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"noxa/internal/netproto"
 	"noxa/internal/version"
 )
 
@@ -33,8 +34,12 @@ type Sink interface {
 	IncRTPForwarded(media string, n int)
 	IncFileTransfer(direction, result string)
 	IncAuthFailure(transport, reason string)
+	IncControlDisconnect(transport, reason string)
 	IncRecordingError(operation string)
 	IncChatCryptoFailure(operation string)
+	IncPushDelivery(result string)
+	AddFileReconcile(action string, n int)
+	IncIngressShield(event string)
 }
 
 // RegisterDBPool exports database/sql pool pressure so MaxOpenConns,
@@ -83,8 +88,12 @@ type Metrics struct {
 	rtpForwarded      *prometheus.CounterVec
 	fileTransfers     *prometheus.CounterVec
 	authFailures      *prometheus.CounterVec
+	controlDisconnect *prometheus.CounterVec
 	recordingErrors   *prometheus.CounterVec
 	chatCryptoFailure *prometheus.CounterVec
+	pushDeliveries    *prometheus.CounterVec
+	fileReconcile     *prometheus.CounterVec
+	ingressShield     *prometheus.CounterVec
 	readinessDuration *prometheus.HistogramVec
 	broadcastDuration prometheus.Histogram
 	broadcastBacklog  prometheus.Histogram
@@ -131,6 +140,22 @@ func New() *Metrics {
 			Namespace: "noxa", Name: "auth_failures_total",
 			Help: "Rejected authentication attempts by transport and stable reason.",
 		}, []string{"transport", "reason"}),
+		fileReconcile: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "noxa", Name: "file_reconcile_total",
+			Help: "File storage sweep results: stale_partial, orphan_blob, missing_blob, row_removed, removal_failed.",
+		}, []string{"action"}),
+		ingressShield: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "noxa", Name: "ingress_shield_events_total",
+			Help: "Anti-raid shield events: raised, lowered, challenged, solved, failed or rejected.",
+		}, []string{"event"}),
+		pushDeliveries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "noxa", Name: "push_deliveries_total",
+			Help: "Web Push delivery attempts by result: ok, retry, gone or failed.",
+		}, []string{"result"}),
+		controlDisconnect: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "noxa", Name: "control_disconnects_total",
+			Help: "Closed control connections by transport and fixed close reason.",
+		}, []string{"transport", "reason"}),
 		recordingErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "noxa", Name: "recording_errors_total",
 			Help: "Recording lifecycle failures by stable operation.",
@@ -146,7 +171,7 @@ func New() *Metrics {
 		}, []string{"component", "result"}),
 		broadcastDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Namespace: "noxa", Name: "broadcast_snapshot_duration_seconds",
-			Help:    "Time to build and marshal a broadcast snapshot.",
+			Help:    "Time to build the channel tree snapshot for one viewer.",
 			Buckets: []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5},
 		}),
 		broadcastBacklog: prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -187,8 +212,8 @@ func New() *Metrics {
 			Help: "Currently active recording sessions.",
 		}, func() float64 { return nonNegative(m.currentRecorderSessionCount()) }),
 		m.udpPackets, m.udpDropped, m.udpRateLimited, m.tcpConnections,
-		m.chatMessages, m.rtpForwarded, m.fileTransfers, m.authFailures,
-		m.recordingErrors, m.chatCryptoFailure, m.readinessDuration,
+		m.chatMessages, m.rtpForwarded, m.fileTransfers, m.authFailures, m.controlDisconnect,
+		m.recordingErrors, m.chatCryptoFailure, m.pushDeliveries, m.fileReconcile, m.ingressShield, m.readinessDuration,
 		m.broadcastDuration, m.broadcastBacklog, m.buildInfo,
 	)
 	m.buildInfo.WithLabelValues(version.String(), version.Commit).Set(1)
@@ -227,6 +252,38 @@ func (m *Metrics) IncFileTransfer(direction, result string) {
 }
 func (m *Metrics) IncAuthFailure(transport, reason string) {
 	m.authFailures.WithLabelValues(authTransportLabel(transport), authFailureReasonLabel(reason)).Inc()
+}
+func (m *Metrics) AddFileReconcile(action string, n int) {
+	switch action {
+	case "stale_partial", "orphan_blob", "missing_blob", "row_removed", "removal_failed":
+	default:
+		action = "unknown"
+	}
+	if n > 0 {
+		m.fileReconcile.WithLabelValues(action).Add(float64(n))
+	}
+}
+
+func (m *Metrics) IncIngressShield(event string) {
+	switch event {
+	case "raised", "lowered", "challenged", "solved", "failed", "rejected":
+	default:
+		event = "unknown"
+	}
+	m.ingressShield.WithLabelValues(event).Inc()
+}
+
+func (m *Metrics) IncPushDelivery(result string) {
+	switch result {
+	case "ok", "retry", "gone", "failed":
+	default:
+		result = "unknown"
+	}
+	m.pushDeliveries.WithLabelValues(result).Inc()
+}
+
+func (m *Metrics) IncControlDisconnect(transport, reason string) {
+	m.controlDisconnect.WithLabelValues(controlTransportLabel(transport), controlCloseReasonLabel(reason)).Inc()
 }
 func (m *Metrics) IncRecordingError(operation string) {
 	m.recordingErrors.WithLabelValues(recordingOperationLabel(operation)).Inc()
@@ -390,11 +447,30 @@ func authTransportLabel(value string) string {
 
 func authFailureReasonLabel(value string) string {
 	switch value {
-	case "invalid_credentials", "server_password", "not_admin", "locked_out", "banned", "malformed_metadata":
+	case "invalid_credentials", "server_password", "not_admin", "locked_out", "busy", "banned", "malformed_metadata",
+		"full", "guest_limit", "guest_disabled", "device_revoked", "integration_only":
 		return value
 	default:
 		return "unknown"
 	}
+}
+
+func controlTransportLabel(value string) string {
+	switch value {
+	case "tcp", "ws", "quic":
+		return value
+	default:
+		return "unknown"
+	}
+}
+
+func controlCloseReasonLabel(value string) string {
+	for _, reason := range netproto.ControlCloseReasons {
+		if string(reason) == value {
+			return value
+		}
+	}
+	return "unknown"
 }
 
 func recordingOperationLabel(value string) string {
@@ -417,7 +493,7 @@ func chatCryptoOperationLabel(value string) string {
 
 func readinessComponentLabel(value string) string {
 	switch value {
-	case "postgres", "redis", "storage":
+	case "postgres", "storage":
 		return value
 	default:
 		return "unknown"
@@ -450,13 +526,17 @@ func nonNegativeDurationSeconds(value time.Duration) float64 {
 // Noop is a Sink that discards everything, for tests and partial startups.
 type Noop struct{}
 
-func (Noop) IncUDPPackets(string)           {}
-func (Noop) IncUDPPacketsDropped()          {}
-func (Noop) IncUDPPacketsRateLimited()      {}
-func (Noop) IncTCPConnections()             {}
-func (Noop) IncChatMessage(string)          {}
-func (Noop) IncRTPForwarded(string, int)    {}
-func (Noop) IncFileTransfer(string, string) {}
-func (Noop) IncAuthFailure(string, string)  {}
-func (Noop) IncRecordingError(string)       {}
-func (Noop) IncChatCryptoFailure(string)    {}
+func (Noop) IncUDPPackets(string)                {}
+func (Noop) IncUDPPacketsDropped()               {}
+func (Noop) IncUDPPacketsRateLimited()           {}
+func (Noop) IncTCPConnections()                  {}
+func (Noop) IncChatMessage(string)               {}
+func (Noop) IncRTPForwarded(string, int)         {}
+func (Noop) IncFileTransfer(string, string)      {}
+func (Noop) IncAuthFailure(string, string)       {}
+func (Noop) IncControlDisconnect(string, string) {}
+func (Noop) IncRecordingError(string)            {}
+func (Noop) IncChatCryptoFailure(string)         {}
+func (Noop) IncPushDelivery(string)              {}
+func (Noop) AddFileReconcile(string, int)        {}
+func (Noop) IncIngressShield(string)             {}
