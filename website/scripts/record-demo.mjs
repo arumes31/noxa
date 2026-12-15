@@ -4,8 +4,8 @@
 // Run from the repository root: node website/scripts/record-demo.mjs
 // Needs Docker for ffmpeg (WebM -> GIF). Output: assets/readme/demo.gif
 import { execFileSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +19,23 @@ const { createServer } = await import(pathToFileURL(require.resolve('vite')).hre
 const output = path.join(root, 'assets/readme/demo.gif');
 const videoDir = await mkdtemp(path.join(os.tmpdir(), 'noxa-demo-'));
 const size = { width: 1280, height: 800 };
+const docker = (...args) => execFileSync('docker', ['run', '--rm', ...args], { stdio: 'inherit', env: { ...process.env, MSYS_NO_PATHCONV: '1' } });
+
+// Shared screens play a clip of Big Buck Bunny (c) Blender Foundation,
+// CC BY 3.0, peach.blender.org. Downloaded once into a local cache.
+const cache = path.join(os.homedir(), '.cache/noxa-demo');
+const clip = path.join(cache, 'clip.webm');
+if (!existsSync(clip)) {
+  mkdirSync(cache, { recursive: true });
+  const response = await fetch('https://upload.wikimedia.org/wikipedia/commons/transcoded/c/c0/Big_Buck_Bunny_4K.webm/Big_Buck_Bunny_4K.webm.480p.vp9.webm',
+    { headers: { 'user-agent': 'noxa-demo-recorder/1.0' } });
+  if (!response.ok) throw new Error(`clip download failed: ${response.status}`);
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(path.join(cache, 'source.webm'), Buffer.from(await response.arrayBuffer()));
+  docker('-v', `${cache}:/c`, 'linuxserver/ffmpeg:latest', '-loglevel', 'error', '-y', '-ss', '70', '-t', '24', '-i', '/c/source.webm',
+    '-an', '-c:v', 'libvpx', '-b:v', '1M', '-deadline', 'realtime', '-cpu-used', '8', '/c/clip.webm');
+  await rm(path.join(cache, 'source.webm'), { force: true });
+}
 
 const server = await createServer({ root: frontend, logLevel: 'error', server: {
   host: '127.0.0.1', port: 12368, strictPort: true,
@@ -34,11 +51,14 @@ try {
   // Never connect the fixture to a public server or third-party asset host.
   await context.route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1'
     ? route.continue() : route.abort());
+  const clipBody = await readFile(clip);
+  await context.route('**/__demo/clip.webm', route => route.fulfill({ body: clipBody, contentType: 'video/webm' }));
   const page = await context.newPage();
   page.setDefaultNavigationTimeout(120000);
   page.on('pageerror', error => console.warn('page error:', error.message));
   page.on('console', message => { if (message.type() === 'error' || message.type() === 'warning') console.warn('console:', message.text()); });
   await page.addInitScript(fixture);
+  await page.addInitScript(`window.demoScreen = ${demoScreen};`);
   await page.goto('http://127.0.0.1:12368/');
   await page.waitForFunction(() => !!window.__noxa?.openSettings);
   await page.evaluate(() => document.fonts.ready);
@@ -128,7 +148,22 @@ try {
   await emit('speaking_changed', { client_id: 'sage', channel_id: 2, speaking: false });
   await pause(1200);
 
-  // 5. Private, end-to-end encrypted direct message.
+  // 5. Channel streaming: Sage shares a screen to the lounge, Rowan watches.
+  await page.evaluate(startChannelStream);
+  await page.locator('#stream-catalog .stream-watch').waitFor();
+  await pause(1200);
+  await glide('#stream-catalog .stream-watch');
+  await page.locator('#stream-catalog .stream-watch').click();
+  await page.mouse.move(900, 640, { steps: 12 });
+  await page.locator('#video-grid video').first().waitFor({ timeout: 15000 });
+  await pause(4000);
+  await page.evaluate(async () => {
+    window.__noxa.state.clients.find(c => c.client_id === 'sage').sharing = false;
+    (await import('/src/stream-controls.js')).stopStreamSession();
+    window.__noxa.state.pc?.close(); window.__noxa.state.pc = null;
+  });
+
+  // 6. Private, end-to-end encrypted direct message.
   const dm = (n, self, text) => emit('ratchet_message', { protocol: 'noxa-olm-v1', scope: 'direct', purpose: 'chat',
     peer: 'fictional-avery', self, sender: self ? 'fictional-rowan' : 'fictional-avery', key: 'demo-' + n,
     reference: 'demo-' + n, status: 'accepted', body: { text }, sent_at: Date.now() / 1000 });
@@ -142,7 +177,7 @@ try {
   await dm(2, true, 'Sure, call me');
   await pause(900);
 
-  // 6. Private call: incoming ring, accept, then Avery shares a screen.
+  // 7. Private call: incoming ring, accept, then Avery shares a screen.
   // The fixture has no media keys: a no-op call encryption session stands in,
   // and Avery is a real in-page WebRTC peer on loopback (no TURN needed).
   await page.evaluate(async () => {
@@ -177,15 +212,39 @@ try {
   await context.close();
   const [video] = (await readdir(videoDir)).filter(name => name.endsWith('.webm'));
   // Two-pass palette keeps the dark UI clean; 8 fps at 800 px keeps it small.
-  execFileSync('docker', ['run', '--rm', '-v', `${videoDir}:/in`, '-v', `${path.dirname(output)}:/out`,
+  docker('-v', `${videoDir}:/in`, '-v', `${path.dirname(output)}:/out`,
     'linuxserver/ffmpeg:latest', '-y', '-i', `/in/${video}`, '-vf',
     'fps=8,scale=800:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=64:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle',
-    '-loop', '0', '/out/demo.gif'], { stdio: 'inherit', env: { ...process.env, MSYS_NO_PATHCONV: '1' } });
+    '-loop', '0', '/out/demo.gif');
   console.log('wrote', output);
 } finally {
   await browser?.close();
   await server.close();
-  await rm(videoDir, { recursive: true, force: true });
+  await rm(videoDir, { recursive: true, force: true }).catch(() => {}); // never mask the real failure
+}
+
+// A looping open-movie clip stands in for a shared screen.
+async function demoScreen(startAt) {
+  const video = Object.assign(document.createElement('video'), { src: '/__demo/clip.webm', muted: true, loop: true, playsInline: true });
+  video.style.cssText = 'position:fixed;left:-10000px;width:854px'; // must stay rendered to keep producing frames
+  document.body.append(video);
+  await new Promise(done => video.addEventListener('loadeddata', done, { once: true }));
+  video.currentTime = startAt;
+  await video.play();
+  return video.captureStream(24).getVideoTracks()[0];
+}
+
+// Sage's channel stream: the server catalogue is mocked, the picture is local.
+async function startChannelStream() {
+  const app = window.__noxa;
+  app.state.pc = new RTCPeerConnection();
+  app.state.clients.find(c => c.client_id === 'sage').sharing = true;
+  const [{ startStreamSession, receiveStreamTrack }, { videoTrackAdded, videoTrackRemoved }] =
+    await Promise.all([import('/src/stream-controls.js'), import('/src/video.js')]);
+  startStreamSession(app.state.pc, videoTrackAdded, videoTrackRemoved);
+  await new Promise(done => setTimeout(done, 300));
+  receiveStreamTrack(await demoScreen(0), { client_id: 'sage' }, 'sage|screen');
+  app.renderTree();
 }
 
 // Avery's side of the call: voice, a shared "screen" and the call-media state.
@@ -195,20 +254,9 @@ async function startAvery() {
   const audio = new AudioContext(), tone = audio.createOscillator(), level = audio.createGain(), out = audio.createMediaStreamDestination();
   tone.frequency.value = 180; level.gain.value = 0; tone.connect(level).connect(out); tone.start();
   setInterval(() => { level.gain.value = level.gain.value ? 0 : 0.25; }, 900); // talk, pause, talk
-  const canvas = Object.assign(document.createElement('canvas'), { width: 960, height: 540 }), g = canvas.getContext('2d');
-  const draw = () => {
-    const t = performance.now() / 1000;
-    g.fillStyle = '#10202a'; g.fillRect(0, 0, 960, 540);
-    g.fillStyle = '#2dd4bf'; g.font = 'bold 54px sans-serif'; g.fillText('Stream setup test', 60, 110);
-    g.fillStyle = '#cbd5e1'; g.font = '30px sans-serif';
-    ['Scene: Game night', 'Bitrate: 6 Mbit/s', 'Encoder: hardware'].forEach((line, i) => g.fillText(line, 60, 200 + i * 52));
-    g.fillStyle = '#f59e0b'; g.beginPath(); g.arc(700 + Math.sin(t * 2) * 140, 360, 50, 0, 7); g.fill();
-    requestAnimationFrame(draw);
-  };
-  draw();
   pc.addTrack(out.stream.getAudioTracks()[0], out.stream);
   pc.addTransceiver('video', { direction: 'sendrecv' });
-  pc.addTransceiver(canvas.captureStream(15).getVideoTracks()[0], { direction: 'sendrecv' });
+  pc.addTransceiver(await demoScreen(12), { direction: 'sendrecv' });
   pc.addTransceiver('audio', { direction: 'sendrecv' });
   const channel = pc.createDataChannel('call-media');
   channel.onopen = () => channel.send(JSON.stringify({ camera: false, screen: true, e2ee: CALL_E2EE_MARKER }));
@@ -273,6 +321,9 @@ function fixture() {
         if (args[1]?.action === 'accept') window.__demoCallState = 'accepted';
         return { call: call() };
       }
+      if (method === 'DMHistoryContextForTab') return { tab_id: args[0], identity_uid: 'fictional-rowan', activation: '1', identity_revision: '0' };
+      if (method === 'VideoStreamControlForTab') return args[1].action === 'list' ? { session: '1', streams: [{ publisher_id: 'sage',
+        slot: 'screen', generation: '1', watch_revision: '0', quality_mode: 'auto', viewers: ['rowan', 'morgan'] }] } : {};
       // Call signaling between Rowan and the in-page Avery peer.
       if (method === 'OpenPrivateCallDescriptionForTab') return { type: args[1].kind, sdp: args[1].sdp };
       if (method === 'SendPrivateCallDescriptionForTab') {
