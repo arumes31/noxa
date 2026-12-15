@@ -29,10 +29,10 @@ run_backup() {
 	# One command, so a trap never sees the new PID with the old kind.
 	child_pid=$! child_kind='backup'
 	if ! wait "$child_pid"; then
-		child_pid=
+		child_pid='' child_kind=''
 		return 1
 	fi
-	child_pid=
+	child_pid='' child_kind=''
 }
 
 if [ "${BACKUP_RUN_ONCE:-0}" = 1 ]; then
