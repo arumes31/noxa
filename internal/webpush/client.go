@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"noxa/internal/netguard"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,30 +21,7 @@ var errDestinationNotPublic = errors.New("webpush: push endpoint address is not 
 
 var errRedirect = errors.New("webpush: push service redirects are not followed")
 
-var nonPublicPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("3fff::/20"),
-}
-
-func publicAddr(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-		return false
-	}
-	if ip.Is6() && !netip.MustParsePrefix("2000::/3").Contains(ip) {
-		return false
-	}
-	for _, prefix := range nonPublicPrefixes {
-		if prefix.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
+var publicAddr = netguard.Public
 
 // publicOnlyControl runs after DNS resolution, on the exact address being
 // connected, so a rebinding resolver cannot redirect delivery inward.

@@ -27,9 +27,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.`;
 
 // qrcode-generator states "Copyright (c) 2009 Kazuhiko Arase ... Licensed
-// under the MIT license" in the header of qrcode.js and ships no LICENSE file.
+// under the MIT license" in the header of dist/qrcode.js and ships no LICENSE file.
 function qrcodeGeneratorLicense(dir) {
-    const header = readFileSync(join(dir, "qrcode.js"), "utf8").split("\n").slice(0, 16)
+    const header = readFileSync(join(dir, "dist", "qrcode.js"), "utf8").split("\n").slice(0, 16)
         .filter(line => line.startsWith("//")).map(line => line.replace(/^\/\/ ?/, "").trimEnd())
         .filter(line => !/^-+$/.test(line)).join("\n").trim();
     if (!/Copyright \(c\) 2009 Kazuhiko Arase/.test(header) || !/MIT license/.test(header)) {

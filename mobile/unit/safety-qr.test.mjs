@@ -32,7 +32,7 @@ test("a rendered safety code decodes back to its payload", async () => {
 test("third-party notices cover the QR libraries the app bundles", () => {
     const notices = frontendNotices(fileURLToPath(new URL("../node_modules/", import.meta.url)), MOBILE_PACKAGES);
     assert.match(notices, /^jsqr 1\.4\.0 \(Apache-2\.0\)$/m);
-    assert.match(notices, /^qrcode-generator 1\.4\.4 \(MIT\)$/m);
+    assert.match(notices, /^qrcode-generator 2\.0\.4 \(MIT\)$/m);
     assert.match(notices, /Copyright \(c\) 2009 Kazuhiko Arase/);
     assert.match(notices, /Permission is hereby granted/);
 });

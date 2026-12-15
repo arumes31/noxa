@@ -87,7 +87,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # Speech engine stage: the sherpa-onnx TTS CLI and the Supertonic 3 int8 model
 # for spoken names (internal/speechnames), pinned in tools/voices/ST13.json.
 # -----------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS speech
+FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS speech
 ARG TARGETARCH
 RUN apk add --no-cache curl jq bzip2
 COPY tools/voices/ST13.json /tmp/ST13.json
@@ -120,14 +120,16 @@ RUN set -eu; triplet=$(uname -m)-linux-gnu; mkdir -p /out/lib; \
 # -----------------------------------------------------------------------------
 # Runtime stage
 # -----------------------------------------------------------------------------
-FROM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS runtime
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
 
 # ca-certificates: required for outbound TLS (e.g. HTTPS clients, webhooks).
 # tzdata:         required for proper timezone handling in logs/scheduling.
 # wget:           used by the HEALTHCHECK below.
 # Require the patched OpenSSL libraries even when the pinned base contains older
 # packages. Keep upgrades scoped to these libraries and their package dependencies.
-RUN apk add --no-cache --upgrade ca-certificates tzdata wget ffmpeg \
+# The FFmpeg floor (security release 8.1.4) also keeps a cached layer from
+# shipping an older build.
+RUN apk add --no-cache --upgrade ca-certificates tzdata wget 'ffmpeg>=8.1.4-r0' \
     'libcrypto3>=3.5.8-r0' 'libssl3>=3.5.8-r0'
 
 # Create a non-root user/group with a fixed UID for predictable permissions.

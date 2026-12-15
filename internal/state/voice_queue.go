@@ -14,8 +14,10 @@ func (m *Manager) UpdateVoiceQueue(channelID int64, clientID, action string) (st
 	}
 	if action == "next" || action == "clear" {
 		var first *Client
-		for _, member := range m.clients {
-			if member.ChannelID != channelID {
+		for id := range m.membership[channelID] {
+			member := m.clients[id]
+			// A replaced client can leave a stale membership entry behind.
+			if member == nil || member.ChannelID != channelID {
 				continue
 			}
 			if action == "clear" {
@@ -28,8 +30,8 @@ func (m *Manager) UpdateVoiceQueue(channelID int64, clientID, action string) (st
 			}
 		}
 		if first != nil {
-			for _, member := range m.clients {
-				if member.ChannelID == channelID {
+			for id := range m.membership[channelID] {
+				if member := m.clients[id]; member != nil && member.ChannelID == channelID {
 					member.HandCalled = false
 				}
 			}

@@ -1963,6 +1963,7 @@ func (s *TCPServer) unregister(id string) {
 	s.mu.Unlock()
 	if c != nil {
 		c.detachDeviceIndex()
+		s.forgetSpoolWaits(c)
 	}
 }
 
@@ -1978,6 +1979,7 @@ func (s *TCPServer) unregisterClient(c *Client) {
 	if owned {
 		c.detachDeviceIndex()
 	}
+	s.forgetSpoolWaits(c)
 }
 
 // clientCount returns the number of registered connections (217).
