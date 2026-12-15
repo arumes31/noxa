@@ -101,3 +101,12 @@ func TestErrorLine(t *testing.T) {
 		t.Errorf("errorLine(2568) = %q", got)
 	}
 }
+
+// A no-break space is not escaped, so it must stay inside the value.
+func TestParseCommandKeepsUnicodeSpaces(t *testing.T) {
+	name := "Lobby\u00a0EU\u3000x"
+	cmd := parseCommand("channeledit cid=5 channel_name=" + escape(name) + "\t")
+	if cmd.args["channel_name"] != name || len(cmd.positional) != 0 {
+		t.Fatalf("args = %q positional = %q", cmd.args, cmd.positional)
+	}
+}

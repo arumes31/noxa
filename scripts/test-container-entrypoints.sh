@@ -189,7 +189,10 @@ while [ ! -f "$tmpdir/backup-ready" ] && [ "$attempt" -lt 50 ]; do
 done
 [ -f "$tmpdir/backup-ready" ] || fail 'scheduler did not start blocking backup child'
 kill -TERM "$scheduler_pid"
-wait "$scheduler_pid" || fail 'scheduler did not exit cleanly on TERM'
+# A stopped backup wrote nothing, so the scheduler must not report success.
+scheduler_status=0
+wait "$scheduler_pid" || scheduler_status=$?
+[ "$scheduler_status" -eq 143 ] || fail "scheduler stopped mid-backup exited $scheduler_status, want 143"
 scheduler_pid=
 [ -f "$tmpdir/backup-term" ] || fail 'scheduler did not forward TERM through backup wrapper to pg_dump'
 

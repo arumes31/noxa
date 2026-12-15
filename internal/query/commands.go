@@ -52,7 +52,9 @@ type command struct {
 // argument is base64 (which may END in '='); splitting it as key=value would
 // eat the ID, so login's arguments are always parsed positionally.
 func parseCommand(line string) command {
-	fields := strings.Fields(line)
+	// Split on ASCII whitespace only: escape() leaves other Unicode spaces in
+	// values, so strings.Fields would cut a returned name apart.
+	fields := strings.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '\t' || r == '\r' || r == '\n' })
 	cmd := command{args: make(map[string]string)}
 	if len(fields) == 0 {
 		return cmd
