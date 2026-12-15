@@ -341,6 +341,24 @@ function selectOf(options, value, onchange) {
     return sel;
 }
 
+// (88) The Windows Run entry is the source of truth and, like window opacity,
+// changes immediately rather than with the dialog's Apply. Windows only.
+function startWithWindowsRow() {
+    // One write at a time; the switch then shows what the registry holds.
+    const toggle = checkbox(false, async (on) => {
+        toggle.disabled = true;
+        try { await window.go.main.App.SetStartWithWindows(on); } catch { /* the read below shows the real state */ }
+        try { toggle.checked = await window.go.main.App.GetStartWithWindows() === true; } catch { toggle.checked = !on; }
+        toggle.disabled = false;
+    });
+    const el = row(t("settings.start.with.windows"), toggle, "", { help: t("settings.start.with.windows.help") });
+    el.hidden = true;
+    void Promise.all([window.runtime?.Environment?.(), window.go?.main?.App?.GetStartWithWindows?.()])
+        .then(([environment, on]) => { el.hidden = environment?.platform !== "windows"; toggle.checked = on === true; })
+        .catch(() => {});
+    return el;
+}
+
 function pageGeneral() {
     const s = settings();
     const langSel = selectOf([["system", t("settings.system.default")], ["en", "English"], ["de", "Deutsch"]],
@@ -382,7 +400,8 @@ function pageGeneral() {
         group(t("settings.group.window"), "window",
             row(t("settings.always.on.top"), checkbox(s.always_on_top, (v) => { s.always_on_top = v; }), "", { key: "always_on_top" }),
             row(t("settings.close.to.tray"), checkbox(s.close_to_tray, (v) => { s.close_to_tray = v; }), "", { key: "close_to_tray" }),
-            row(t("settings.minimize.to.tray"), checkbox(s.minimize_to_tray, (v) => { s.minimize_to_tray = v; }), "", { key: "minimize_to_tray" })),
+            row(t("settings.minimize.to.tray"), checkbox(s.minimize_to_tray, (v) => { s.minimize_to_tray = v; }), "", { key: "minimize_to_tray" }),
+            startWithWindowsRow()),
         group(t("settings.group.updates"), "updates",
             row(t("settings.install.updates.at.startup"), checkbox(s.updates_auto_install !== false, (v) => { s.updates_auto_install = v; }), "saved", { key: "updates_auto_install", help: t("settings.install.updates.at.startup.help") }),
             row(t("settings.check.for.updates.at.startup"), checkbox(s.updates_auto_check !== false, (v) => { s.updates_auto_check = v; }), "startup", { key: "updates_auto_check" }),
@@ -621,7 +640,47 @@ function pageServer({ load = true } = {}) {
     controls();
     // Search builds detached pages solely to index their static labels.
     if (load) queueMicrotask(refresh);
+    el.appendChild(ingressShieldForm(tabID, current, load));
     return el;
+}
+
+// Anti-raid shield: stays hidden unless the server offers the controls and
+// this member may manage the server.
+function ingressShieldForm(tabID, current, load) {
+    const form = document.createElement("form");
+    form.hidden = true;
+    const heading = document.createElement("h4");
+    heading.className = "set-subhead";
+    heading.textContent = t("settings.shield.title");
+    const status = hint("");
+    status.setAttribute("role", "status");
+    const override = selectOf([["auto", t("settings.shield.auto")], ["on", t("settings.shield.on")], ["off", t("settings.shield.off")]], "auto", () => {});
+    const apply = document.createElement("button");
+    apply.type = "submit";
+    apply.textContent = t("settings.shield.apply");
+    form.append(heading, hint(t("settings.shield.help")), status, row(t("settings.shield.override"), override), row(t("settings.shield.title"), apply));
+    const show = shield => {
+        override.value = shield.override;
+        const until = shield.until_unix ? new Date(shield.until_unix * 1000).toLocaleTimeString() : "";
+        status.textContent = !shield.active ? t("settings.shield.lowered")
+            : until ? t("settings.shield.raisedUntil", { time: until }) : t("settings.shield.raised");
+        form.hidden = false;
+    };
+    const call = async value => {
+        apply.disabled = true;
+        try {
+            const shield = await window.go.main.App.IngressShieldForTab(tabID, value);
+            if (current()) show(shield);
+        } catch (err) {
+            // A failed read means "not offered here"; a failed change is reported.
+            if (value && current()) V().toast(t("settings.shield.failed") + err, "warn");
+        } finally {
+            apply.disabled = false;
+        }
+    };
+    form.onsubmit = event => { event.preventDefault(); if (current()) void call(override.value); };
+    if (load) queueMicrotask(() => call(""));
+    return form;
 }
 
 // --- theme editor (295) --------------------------------------------------------
@@ -842,7 +901,8 @@ function pageConnection({ detached = false } = {}) {
     const s = settings();
     return page(
         group(t("settings.group.connection"), "reconnect",
-            row(t("settings.reconnect.on.connection.loss.5.tries"), checkbox(s.reconnect_on_loss, (v) => { s.reconnect_on_loss = v; }), "", { key: "reconnect_on_loss" })),
+            row(t("settings.reconnect.on.connection.loss.5.tries"), checkbox(s.reconnect_on_loss, (v) => { s.reconnect_on_loss = v; }), "", { key: "reconnect_on_loss" }),
+            row(t("settings.connection.quic"), checkbox(!s.disable_quic, (v) => { s.disable_quic = !v; }), "", { key: "disable_quic", help: t("settings.connection.quicHelp") })),
         group(t("settings.group.diagnostics"), "diagnostics", createNetworkEchoTest(), createConnectionBenchmark()),
         group(t("settings.server"), "server", pageServer({ load: !detached })),
     );
@@ -1050,12 +1110,12 @@ function pageHotkeys() {
     // action with rebind/unbind. Overrides land in the selected profile;
     // "default" edits the base bindings.
     const ACTIONS = [
-        ["ptt", t("settings.push.to.talk.alternate"), "hotkey_ptt", "ptt"],
-        ["mute_toggle", t("settings.mute.toggle"), "hotkey_mute", "mute"],
-        ["deafen_toggle", t("settings.deafen.toggle"), "hotkey_deafen", "deafen"],
-        ["whisper_reply", t("settings.whisper.reply"), "whisper_reply_hotkey", "whisper_reply"],
-        ["compact_toggle", t("settings.compact.mode.toggle"), "hotkey_compact", "compact"],
-        ["zen_toggle", t("settings.zen.mode.toggle"), "hotkey_zen", "zen"],
+        ["ptt", t("settings.push.to.talk.alternate"), "hotkey_ptt"],
+        ["mute_toggle", t("settings.mute.toggle"), "hotkey_mute"],
+        ["deafen_toggle", t("settings.deafen.toggle"), "hotkey_deafen"],
+        ["whisper_reply", t("settings.whisper.reply"), "whisper_reply_hotkey"],
+        ["compact_toggle", t("settings.compact.mode.toggle"), "hotkey_compact"],
+        ["zen_toggle", t("settings.zen.mode.toggle"), "hotkey_zen"],
     ];
     const profiles = Object.keys(s.hotkey_profiles || {}).sort();
     let curProfile = "default";
@@ -1076,11 +1136,8 @@ function pageHotkeys() {
         const name = prompt(t("settings.profile.name.assign.it.to.a.bookmark.in.the.bookmark.manager"));
         if (!name) return;
         s.hotkey_profiles = s.hotkey_profiles || {};
-        s.hotkey_profiles[name] = {
-            ptt: s.hotkey_ptt, mute: s.hotkey_mute, deafen: s.hotkey_deafen,
-            whisper_reply: s.whisper_reply_hotkey,
-            compact: s.hotkey_compact,
-        };
+        // A profile holds overrides only; unset actions follow the default keys.
+        s.hotkey_profiles[name] = s.hotkey_profiles[name] || {};
         renderPage("hotkeys");
     };
     head.appendChild(sel);
@@ -1094,8 +1151,8 @@ function pageHotkeys() {
         cancelHotkeyCapture();
         rowsEl.innerHTML = "";
         const prof = (s.hotkey_profiles || {})[curProfile];
-        for (const [action, label, field, profField] of ACTIONS) {
-            const override = curProfile !== "default" && prof && prof[profField];
+        for (const [action, label, field] of ACTIONS) {
+            const override = curProfile !== "default" && prof && prof[action];
             const spec = curProfile === "default" ? (s[field] || "") : (override || t("settings.default") + (s[field] || t("settings.unbound")) + ")");
             const wrap = document.createElement("div");
             wrap.className = "hk-map-row";
@@ -1110,7 +1167,7 @@ function pageHotkeys() {
                 } else {
                     s.hotkey_profiles = s.hotkey_profiles || {};
                     s.hotkey_profiles[curProfile] = s.hotkey_profiles[curProfile] || {};
-                    s.hotkey_profiles[curProfile][profField] = v;
+                    s.hotkey_profiles[curProfile][action] = v;
                 }
                 if (/^[A-Z]$/.test(v)) V().toast(t("settings.warning.bare.letter.hotkeys.fire.while.typing"), "warn");
             }, errEl);
@@ -1121,7 +1178,7 @@ function pageHotkeys() {
             unbind.setAttribute("aria-label", unbind.title + ": " + label);
             unbind.onclick = () => {
                 if (curProfile === "default") s[field] = "";
-                else if (prof) prof[profField] = "";
+                else if (prof) prof[action] = "";
                 renderRows();
             };
             if (hotkeyErrors.has(action)) errEl.textContent = hotkeyErrors.get(action);
@@ -1364,6 +1421,7 @@ function pageNotifications() {
     speech.appendChild(row(t("settings.speak.administrative.actions"), checkbox(s.speech_admin !== false, v => { s.speech_admin = v; })));
     speech.appendChild(row(t("settings.speak.removal"), checkbox(s.speech_removal !== false, v => { s.speech_removal = v; })));
     speech.appendChild(row(t("settings.speak.permissions"), checkbox(s.speech_permissions !== false, v => { s.speech_permissions = v; })));
+    speech.appendChild(row(t("settings.speak.names"), checkbox(s.speech_names !== false, v => { s.speech_names = v; }), "", { key: "speech_names" }));
     const speechTest = document.createElement("button");
     speechTest.type = "button";
     speechTest.textContent = t("settings.test.spoken.message");

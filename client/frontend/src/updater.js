@@ -4,9 +4,10 @@ import { t } from "./i18n.js";
 import { formatBytes } from "./connection-stats.js";
 import { createUpdateCountdown } from "./update-countdown.js";
 import { createPeriodicUpdateCheck } from "./update-periodic.js";
-import { measuredUpdateProgress } from "./update-core.js";
+import { measuredUpdateProgress, updateDownloadLabel } from "./update-core.js";
 import { createUpdateLogo } from "./update-logo.js";
-import { announceConnectedUpdate } from "./update-announcement.js";
+import { announceConnectedUpdate, UPDATE_ANNOUNCEMENT_DELAY_MS } from "./update-announcement.js";
+import { createRecommendedUpdate } from "./update-recommended.js";
 import { playUpdateAnnouncement } from "./sounds.js";
 import { updateShareSettings } from "./video.js";
 import "./updater.css";
@@ -157,6 +158,7 @@ async function startDownload(m, info) {
     const cancel = m.querySelector(".upd-cancel");
     let phase = "downloading";
     let attemptActive = true;
+    let cancelError = false; // a failed cancel keeps its message over progress labels
     cancel.classList.remove("hidden");
     cancel.disabled = false;
     cancel.textContent = t("updater.cancelDownload");
@@ -169,6 +171,7 @@ async function startDownload(m, info) {
             if (!accepted) cancel.classList.add("hidden");
         } catch (error) {
             if (!attemptActive || phase !== "downloading") return;
+            cancelError = true;
             status.textContent = t("updater.cancelFailed", { error });
             cancel.disabled = false;
             cancel.textContent = t("updater.cancelDownload");
@@ -208,6 +211,8 @@ async function startDownload(m, info) {
     const onProgress = (p, details) => {
         if (!attemptActive || phase !== "downloading" || !m.isConnected) return;
         const measured = measuredUpdateProgress(p, details);
+        const label = updateDownloadLabel(details);
+        if (!cancelError) status.textContent = t(label.key, { size: label.size === null ? "" : formatBytes(label.size) });
         const percent = measured.ratio === null ? null : Math.floor(measured.ratio * 100);
         fill.style.width = `${percent ?? 0}%`;
         pct.textContent = percent === null ? "—" : `${percent}%`;
@@ -339,6 +344,66 @@ function showRestart(m) {
     btn.onclick = () => restartUpdate(m);
 }
 
+// Saves the session for the new process, then restarts into the staged update.
+async function prepareAndRestart() {
+    const app = window.go.main.App;
+    // Spoken only if the update is still running after the delay; a fast
+    // handover or restart cancels it (this process exits or hands over).
+    const announcement = announceConnectedUpdate({ getState: () => V()?.state, delayMs: UPDATE_ANNOUNCEMENT_DELAY_MS,
+        sessionInfo: tab => app.SessionInfoForTab(tab), play: playUpdateAnnouncement });
+    try { await restartIntoUpdate(app); } finally { announcement.cancel(); }
+}
+
+async function restartIntoUpdate(app) {
+    if (typeof app.PrepareUpdateReconnect === "function") {
+        const audio = window.__noxa.updateReconnectAudio();
+        const preparationError = await app.PrepareUpdateReconnect(audio.muted, audio.deafened, audio.mutedBeforeDeafen);
+        if (preparationError) throw new Error(preparationError);
+        const streamSettings = updateShareSettings();
+        if (streamSettings && typeof app.PrepareUpdateStreamResume === "function") {
+            try {
+                const streamError = await app.PrepareUpdateStreamResume(JSON.stringify(streamSettings));
+                if (streamError) V().sysMsg(t("share.resumeUnavailable"));
+            } catch { V().sysMsg(t("share.resumeUnavailable")); }
+        }
+    }
+    const error = await app.ApplyAndRestart();
+    if (error) throw new Error(error);
+    restartCompleted = true;
+}
+
+// The previous version was relaunched after a failed update: this run still
+// offers updates but installs none automatically, or it would fail the same way.
+let restoredRun = null;
+let autoInstallHeld = false;
+const readRestoredRun = () => restoredRun ||= Promise.resolve()
+    .then(() => window.go.main.App.UpdateRestored?.())
+    .then(restored => { autoInstallHeld = restored === true; }, () => {});
+const autoInstall = () => !autoInstallHeld && !!V().state.settings && V().state.settings.updates_auto_install !== false;
+
+// Server-recommended (soft) update: no dialog, no countdown, no idle wait.
+export const recommendedUpdateCheck = createRecommendedUpdate({
+    app: () => window.go.main.App,
+    settings: () => autoInstallHeld ? null : V()?.state?.settings,
+    busy: () => !!modal || downloading || restarting || applied,
+    notify: (key, values) => V().sysMsg(t(key, values)),
+    download: async info => {
+        downloading = true;
+        try {
+            const error = await window.go.main.App.DownloadAndApply(info);
+            if (!error) applied = true; // staged: the update dialog can restart into it
+            return error;
+        } finally { downloading = false; }
+    },
+    restart: async () => {
+        restarting = true;
+        try { await prepareAndRestart(); } finally { restarting = false; }
+        return true;
+    },
+    // The launcher rolled the old version back: allow a fresh download later.
+    unstage: () => { applied = false; },
+});
+
 async function restartUpdate(m) {
     const status = m.querySelector(".upd-status");
     const btn = m.querySelector(".upd-update");
@@ -350,24 +415,7 @@ async function restartUpdate(m) {
     m.querySelector(".upd-close").disabled = true;
     status.textContent = t("updater.starting");
     try {
-        const app = window.go.main.App;
-        await announceConnectedUpdate({ getState: () => V()?.state,
-            sessionInfo: tab => app.SessionInfoForTab(tab), play: playUpdateAnnouncement });
-        if (typeof app.PrepareUpdateReconnect === "function") {
-            const audio = window.__noxa.updateReconnectAudio();
-            const preparationError = await app.PrepareUpdateReconnect(audio.muted, audio.deafened, audio.mutedBeforeDeafen);
-            if (preparationError) throw new Error(preparationError);
-            const streamSettings = updateShareSettings();
-            if (streamSettings && typeof app.PrepareUpdateStreamResume === "function") {
-                try {
-                    const streamError = await app.PrepareUpdateStreamResume(JSON.stringify(streamSettings));
-                    if (streamError) V().sysMsg(t("share.resumeUnavailable"));
-                } catch { V().sysMsg(t("share.resumeUnavailable")); }
-            }
-        }
-        const error = await app.ApplyAndRestart();
-        if (error) throw new Error(error);
-        restartCompleted = true;
+        await prepareAndRestart();
         return true;
     } catch (error) {
         status.textContent = t("updater.restartFailed", { error });
@@ -445,8 +493,8 @@ export function startupAutoCheck() {
     if (startupChecked) return startupCheck;
     startupChecked = true;
     // A failed settings load cannot silently grant installation permission.
-    const install = () => !!V().state.settings && V().state.settings.updates_auto_install !== false;
-    startupCheck = quietUpdateCheck(() => install() || V().state.settings?.updates_auto_check !== false, undefined, install);
+    startupCheck = readRestoredRun().then(() =>
+        quietUpdateCheck(() => autoInstall() || V().state.settings?.updates_auto_check !== false, undefined, autoInstall));
     return startupCheck;
 }
 
@@ -460,7 +508,7 @@ export async function reconnectAutoCheck(tabID) {
         await quietUpdateCheck(enabled, async () => {
             const latest = await window.go.main.App.SessionInfoForTab(tabID);
             return latest?.connected && latest.client_id === session.client_id;
-        }, () => !!V().state.settings && V().state.settings.updates_auto_install !== false);
+        }, autoInstall);
     } catch { /* A closing or disconnected tab cannot offer an update. */ }
 }
 
@@ -468,8 +516,8 @@ let periodicTimer;
 export function initUpdater() {
     clearInterval(periodicTimer);
     const periodic = createPeriodicUpdateCheck({ settings: () => V().state.settings,
-        check: enabled => quietUpdateCheck(enabled, undefined,
-            () => !!V().state.settings && V().state.settings.updates_auto_install !== false) });
+        check: enabled => quietUpdateCheck(enabled, undefined, autoInstall) });
+    void readRestoredRun();
     void periodic();
     periodicTimer = setInterval(periodic, 30000);
     window.__noxa.checkForUpdatesInteractive = checkForUpdatesInteractive;

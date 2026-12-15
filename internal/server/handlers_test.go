@@ -4,7 +4,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -59,20 +61,13 @@ type fakeAuth struct {
 	bans           map[string]*auth.Ban  // uniqueID or IP -> active ban
 	identifierAuth func(identifier, password string) (*auth.User, error)
 	challengeAuth  func(uniqueID string, challenge, signature []byte) (bool, error)
+	loginBinding   string // the server binding of the last challenge login
 	getE2EKeyFn    func(context.Context, string) (string, error)
 
 	mu       sync.Mutex
-	bindings [][2]any // (userID, publicKey) recorded by BindPublicKey
+	bindings [][3]any // (userID, publicKey, proven) recorded by BindPublicKey
 	e2eKeys  map[int64]string
 	e2eByUID map[string]string
-}
-
-func (f *fakeAuth) AuthenticatePassword(_ context.Context, uniqueID, password string) (bool, error) {
-	pw, ok := f.passwords[uniqueID]
-	if !ok {
-		return false, auth.ErrUserNotFound
-	}
-	return pw == password, nil
 }
 
 func (f *fakeAuth) AuthenticateIdentifier(_ context.Context, identifier, password string) (*auth.User, error) {
@@ -95,37 +90,23 @@ func (f *fakeAuth) AuthenticateIdentifier(_ context.Context, identifier, passwor
 	return u, nil
 }
 
-func (f *fakeAuth) AuthenticateIdentityChallenge(ctx context.Context, uid string, challenge, signature []byte) (string, bool, error) {
-	ok, err := f.AuthenticateChallenge(ctx, uid, challenge, signature)
-	if !ok || err != nil {
-		return "", ok, err
-	}
-	return f.pubkeys[uid], true, nil
-}
-
-func (f *fakeAuth) AuthenticateChallenge(_ context.Context, uniqueID string, challenge, signature []byte) (bool, error) {
+func (f *fakeAuth) AuthenticateIdentityChallenge(_ context.Context, uid, binding string, challenge, signature []byte) (string, bool, error) {
+	f.loginBinding = binding
 	if f.challengeAuth != nil {
-		return f.challengeAuth(uniqueID, challenge, signature)
+		ok, err := f.challengeAuth(uid, challenge, signature)
+		if !ok || err != nil {
+			return "", ok, err
+		}
+		return f.pubkeys[uid], true, nil
 	}
-	pub, ok := f.pubkeys[uniqueID]
+	pub, ok := f.pubkeys[uid]
 	if !ok {
-		return false, auth.ErrUserNotFound
+		return "", false, auth.ErrUserNotFound
 	}
-	if err := auth.VerifyLoginChallenge(pub, challenge, signature); err != nil { // mirrors AuthService
-		return false, nil
+	if err := auth.VerifyLoginChallenge(pub, binding, challenge, signature); err != nil { // mirrors AuthService
+		return "", false, nil
 	}
-	return true, nil
-}
-
-func (f *fakeAuth) AuthenticateNickname(_ context.Context, nickname, password string) (*auth.User, error) {
-	u, ok := f.nicknames[nickname]
-	if !ok {
-		return nil, auth.ErrUserNotFound
-	}
-	if f.passwords[u.UniqueID] != password {
-		return nil, nil
-	}
-	return u, nil
+	return pub, true, nil
 }
 
 func (f *fakeAuth) LookupUser(_ context.Context, uniqueID string) (*auth.User, error) {
@@ -137,6 +118,8 @@ func (f *fakeAuth) LookupUser(_ context.Context, uniqueID string) (*auth.User, e
 }
 
 func (f *fakeAuth) LookupUserByPublicKey(_ context.Context, publicKey string) (*auth.User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	u, ok := f.pubkeyIndex[publicKey]
 	if !ok {
 		return nil, auth.ErrUserNotFound
@@ -144,10 +127,17 @@ func (f *fakeAuth) LookupUserByPublicKey(_ context.Context, publicKey string) (*
 	return u, nil
 }
 
-func (f *fakeAuth) BindPublicKey(_ context.Context, userID int64, publicKey string) error {
+// BindPublicKey records the binding and, like the real store, makes a proven
+// key resolve to the account.
+func (f *fakeAuth) BindPublicKey(_ context.Context, userID int64, publicKey string, proven bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.bindings = append(f.bindings, [2]any{userID, publicKey})
+	f.bindings = append(f.bindings, [3]any{userID, publicKey, proven})
+	for _, u := range f.users {
+		if proven && u.ID == userID && f.pubkeyIndex != nil {
+			f.pubkeyIndex[publicKey] = u
+		}
+	}
 	return nil
 }
 
@@ -187,7 +177,16 @@ func (f *fakeAuth) GetE2EPublicKey(ctx context.Context, uniqueID string) (string
 	return key, nil
 }
 
+// setBan adds a ban while the server may be reading bans.
+func (f *fakeAuth) setBan(key string, ban *auth.Ban) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bans[key] = ban
+}
+
 func (f *fakeAuth) LookupActiveBan(_ context.Context, uniqueID, ip string) (*auth.Ban, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if b, ok := f.bans[uniqueID]; ok {
 		return b, nil
 	}
@@ -202,116 +201,19 @@ func (f *fakeAuth) LookupActiveBan(_ context.Context, uniqueID, ip string) (*aut
 type fakeChannels struct {
 	state *state.Manager
 
-	mu            sync.Mutex
-	nextID        int64
-	created       []channels.ChannelSpec
-	deleted       []int64
-	joinLog       []int64
-	leftLog       []int64
-	deleteAttempt chan struct{}
-}
-
-func (f *fakeChannels) CreateChannel(_ context.Context, spec channels.ChannelSpec) (int64, error) {
-	if err := spec.Validate(); err != nil {
-		return 0, err
-	}
-	var passwordHash string
-	if spec.Password != "" {
-		hash, err := auth.HashPassword(spec.Password)
-		if err != nil {
-			return 0, err
-		}
-		passwordHash = hash
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.nextID++
-	f.created = append(f.created, spec)
-	f.state.AddChannel(&state.Channel{
-		ChannelID:    f.nextID,
-		ParentID:     spec.ParentID,
-		Name:         spec.Name,
-		Topic:        spec.Topic,
-		ChannelType:  int(spec.Type),
-		MaxClients:   spec.MaxClients,
-		CreatedAt:    time.Now(),
-		PasswordHash: passwordHash,
-	})
-	return f.nextID, nil
-}
-
-func deleteFakeChannelSubtree(sm *state.Manager, channelID int64) (channels.DeleteResult, error) {
-	if _, ok := sm.GetChannel(channelID); !ok {
-		return channels.DeleteResult{}, channels.ErrChannelNotFound
-	}
-	children := make(map[int64][]int64)
-	for _, channel := range sm.ListChannels() {
-		children[channel.ParentID] = append(children[channel.ParentID], channel.ChannelID)
-	}
-	queue := []int64{channelID}
-	seen := make(map[int64]struct{})
-	var ids []int64
-	for len(queue) > 0 {
-		id := queue[0]
-		queue = queue[1:]
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-		queue = append(queue, children[id]...)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	removed := sm.RemoveChannels(ids)
-	members := make([]channels.DeletedMember, 0, len(removed.Members))
-	for _, member := range removed.Members {
-		members = append(members, channels.DeletedMember{
-			ClientID:  member.ClientID,
-			ChannelID: member.ChannelID,
-		})
-	}
-	return channels.DeleteResult{
-		RootID:        channelID,
-		ChannelIDs:    ids,
-		SubscriberIDs: removed.SubscriberIDs,
-		Members:       members,
-	}, nil
-}
-
-func (f *fakeChannels) DeleteChannelSubtree(_ context.Context, channelID int64) (channels.DeleteResult, error) {
-	if f.deleteAttempt != nil {
-		f.deleteAttempt <- struct{}{}
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	result, err := deleteFakeChannelSubtree(f.state, channelID)
-	if err != nil {
-		return channels.DeleteResult{}, err
-	}
-	f.deleted = append(f.deleted, channelID)
-	return result, nil
-}
-
-func (f *fakeChannels) MoveClientWithLifecycle(clientID string, channelID int64, afterMove func(int64)) (int64, error) {
-	return f.moveClientWithLifecycle(clientID, channelID, afterMove, false)
+	mu      sync.Mutex
+	joinLog []int64
+	leftLog []int64
 }
 
 func (f *fakeChannels) MoveClientWithinCapacity(clientID string, channelID int64, afterMove func(int64)) (int64, error) {
-	return f.moveClientWithLifecycle(clientID, channelID, afterMove, true)
-}
-
-func (f *fakeChannels) moveClientWithLifecycle(clientID string, channelID int64, afterMove func(int64), enforceCapacity bool) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	oldChannelID, _, ok := f.state.ClientChannelState(clientID)
 	if !ok {
 		return 0, state.ErrClientNotFound
 	}
-	move := f.state.MoveClient
-	if enforceCapacity {
-		move = f.state.MoveClientWithinCapacity
-	}
-	if err := move(clientID, channelID); err != nil {
+	if err := f.state.MoveClientWithinCapacity(clientID, channelID); err != nil {
 		return oldChannelID, err
 	}
 	if oldChannelID != 0 && oldChannelID != channelID {
@@ -360,29 +262,6 @@ func (f *fakeChannels) WithChannelLifecycle(channelID int64, operation func() er
 		return channels.ErrChannelNotFound
 	}
 	return operation()
-}
-
-// UpdateChannel applies the non-nil fields of upd to the in-memory channel.
-func (f *fakeChannels) UpdateChannel(_ context.Context, channelID int64, upd channels.ChannelUpdate) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if !f.state.UpdateChannel(channelID, state.ChannelUpdate{
-		Topic:       upd.Topic,
-		MaxClients:  upd.MaxClients,
-		OpusBitrate: upd.OpusBitrate,
-		OpusFEC:     upd.OpusFEC,
-		OpusDTX:     upd.OpusDTX,
-		OpusStereo:  upd.OpusStereo,
-	}) {
-		return channels.ErrChannelNotFound
-	}
-	return nil
-}
-
-func (f *fakeChannels) OnClientLeftChannel(channelID int64) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.leftLog = append(f.leftLog, channelID)
 }
 
 // fakeChat implements ChatStore in memory.
@@ -1045,11 +924,35 @@ func dialRetry(t *testing.T, addr string) net.Conn {
 func send(t *testing.T, conn net.Conn, mt netproto.MessageType, msg any) {
 	t.Helper()
 	if mt == netproto.MsgAuthenticate {
-		if request, ok := msg.(netproto.Authenticate); ok && len(request.AuthorizationModels) == 0 {
-			request.AuthorizationModels = []string{netproto.AuthorizationModelRolesV1}
+		if request, ok := msg.(netproto.Authenticate); ok {
+			if len(request.AuthorizationModels) == 0 {
+				request.AuthorizationModels = []string{netproto.AuthorizationModelRolesV1}
+			}
+			// Like every current client; sendFrame writes a request as given.
+			if !slices.Contains(request.ClientFeatures, netproto.ClientFeatureBoundLogin) {
+				request.ClientFeatures = append(slices.Clone(request.ClientFeatures), netproto.ClientFeatureBoundLogin)
+			}
 			msg = request
 		}
 	}
+	sendFrame(t, conn, mt, msg)
+}
+
+// loginBindingOf is the server binding a login proof on conn names, taken
+// like a client takes it: from the certificate of its own TLS connection, or
+// (the web app, here every connection without TLS) from its page origin.
+func loginBindingOf(conn net.Conn) string {
+	secured, ok := conn.(*tls.Conn)
+	if !ok || len(secured.ConnectionState().PeerCertificates) == 0 {
+		return netproto.LoginBindingOrigin(passkeyTestOrigin)
+	}
+	sum := sha256.Sum256(secured.ConnectionState().PeerCertificates[0].Raw)
+	return "tls-sha256:" + hex.EncodeToString(sum[:])
+}
+
+// sendFrame writes msg exactly as given.
+func sendFrame(t *testing.T, conn net.Conn, mt netproto.MessageType, msg any) {
+	t.Helper()
 	f, err := netproto.Encode(mt, msg)
 	if err != nil {
 		t.Fatalf("encode %s: %v", mt, err)
@@ -1498,77 +1401,51 @@ func TestServerPasswordSuccessDoesNotClearAccountSourceFailures(t *testing.T) {
 	}
 }
 
-func TestImmediateGuestDoesNotClearAccountSourceFailures(t *testing.T) {
-	limiter := auth.NewLoginFailureLimiter(auth.LoginFailureLimiterConfig{
-		MaxFailures:     2,
-		LockoutDuration: time.Minute,
-		FailureTTL:      time.Minute,
-		MaxEntries:      32,
-	})
-	env := startTestEnvDeps(t, nil, nil, func(deps *Deps) { deps.LoginLimiter = limiter })
-	defer env.stop()
+func TestOtherSuccessfulLoginDoesNotClearAccountSourceFailures(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		success netproto.Authenticate
+		locked  string
+	}{
+		{name: "immediate guest", success: netproto.Authenticate{Anonymous: true, Nickname: "guest"}, locked: "admin-uid"},
+		{name: "other account", success: netproto.Authenticate{Username: "admin-uid", Password: "pw"}, locked: "user-uid"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			limiter := auth.NewLoginFailureLimiter(auth.LoginFailureLimiterConfig{
+				MaxFailures:     2,
+				LockoutDuration: time.Minute,
+				FailureTTL:      time.Minute,
+				MaxEntries:      32,
+			})
+			env := startTestEnvDeps(t, nil, nil, func(deps *Deps) { deps.LoginLimiter = limiter })
+			defer env.stop()
 
-	authenticate := func(msg netproto.Authenticate) netproto.AuthResponse {
-		t.Helper()
-		conn := dialRetry(t, env.addr)
-		defer func() { _ = conn.Close() }()
-		send(t, conn, netproto.MsgAuthenticate, msg)
-		frame := readOfType(t, conn, netproto.MsgAuthResponse)
-		var response netproto.AuthResponse
-		if err := netproto.Decode(frame, &response); err != nil {
-			t.Fatalf("decode auth response: %v", err)
-		}
-		return response
-	}
+			authenticate := func(msg netproto.Authenticate) netproto.AuthResponse {
+				t.Helper()
+				conn := dialRetry(t, env.addr)
+				defer func() { _ = conn.Close() }()
+				send(t, conn, netproto.MsgAuthenticate, msg)
+				frame := readOfType(t, conn, netproto.MsgAuthResponse)
+				var response netproto.AuthResponse
+				if err := netproto.Decode(frame, &response); err != nil {
+					t.Fatalf("decode auth response: %v", err)
+				}
+				return response
+			}
 
-	if response := authenticate(netproto.Authenticate{Username: "first", Password: "wrong"}); response.OK {
-		t.Fatalf("initial failed login = %+v", response)
-	}
-	if response := authenticate(netproto.Authenticate{Anonymous: true, Nickname: "guest"}); !response.OK {
-		t.Fatalf("immediate guest login = %+v", response)
-	}
-	if response := authenticate(netproto.Authenticate{Username: "second", Password: "wrong"}); response.OK {
-		t.Fatalf("second failed login = %+v", response)
-	}
-	if response := authenticate(netproto.Authenticate{Username: "admin-uid", Password: "pw"}); response.Reason != "too many failed logins, try again later" {
-		t.Fatalf("immediate guest cleared account source failures: %+v", response)
-	}
-}
-
-func TestSuccessfulOtherAccountDoesNotClearAccountSourceFailures(t *testing.T) {
-	limiter := auth.NewLoginFailureLimiter(auth.LoginFailureLimiterConfig{
-		MaxFailures:     2,
-		LockoutDuration: time.Minute,
-		FailureTTL:      time.Minute,
-		MaxEntries:      32,
-	})
-	env := startTestEnvDeps(t, nil, nil, func(deps *Deps) { deps.LoginLimiter = limiter })
-	defer env.stop()
-
-	authenticate := func(msg netproto.Authenticate) netproto.AuthResponse {
-		t.Helper()
-		conn := dialRetry(t, env.addr)
-		defer func() { _ = conn.Close() }()
-		send(t, conn, netproto.MsgAuthenticate, msg)
-		frame := readOfType(t, conn, netproto.MsgAuthResponse)
-		var response netproto.AuthResponse
-		if err := netproto.Decode(frame, &response); err != nil {
-			t.Fatalf("decode auth response: %v", err)
-		}
-		return response
-	}
-
-	if response := authenticate(netproto.Authenticate{Username: "first", Password: "wrong"}); response.OK {
-		t.Fatalf("initial failed login = %+v", response)
-	}
-	if response := authenticate(netproto.Authenticate{Username: "admin-uid", Password: "pw"}); !response.OK {
-		t.Fatalf("successful other account login = %+v", response)
-	}
-	if response := authenticate(netproto.Authenticate{Username: "second", Password: "wrong"}); response.OK {
-		t.Fatalf("second failed login = %+v", response)
-	}
-	if response := authenticate(netproto.Authenticate{Username: "user-uid", Password: "pw"}); response.Reason != "too many failed logins, try again later" {
-		t.Fatalf("successful other account cleared source failures: %+v", response)
+			if response := authenticate(netproto.Authenticate{Username: "first", Password: "wrong"}); response.OK {
+				t.Fatalf("initial failed login = %+v", response)
+			}
+			if response := authenticate(test.success); !response.OK {
+				t.Fatalf("%s login = %+v", test.name, response)
+			}
+			if response := authenticate(netproto.Authenticate{Username: "second", Password: "wrong"}); response.OK {
+				t.Fatalf("second failed login = %+v", response)
+			}
+			if response := authenticate(netproto.Authenticate{Username: test.locked, Password: "pw"}); response.Reason != "too many failed logins, try again later" {
+				t.Fatalf("%s cleared account source failures: %+v", test.name, response)
+			}
+		})
 	}
 }
 
@@ -1618,7 +1495,7 @@ func TestGuestSignatureDoesNotClearAccountSourceFailures(t *testing.T) {
 	if err := netproto.Decode(challengeFrame, &challenge); err != nil {
 		t.Fatalf("decode guest challenge: %v", err)
 	}
-	signature, err := auth.SignChallenge(privateKey, challenge.Challenge)
+	signature, err := auth.SignLoginChallenge(privateKey, loginBindingOf(guest), challenge.Challenge)
 	if err != nil {
 		t.Fatalf("sign guest challenge: %v", err)
 	}
@@ -2044,7 +1921,7 @@ func TestChallengeAuthHandshake(t *testing.T) {
 	}
 
 	// Round 2: sign the challenge and reply.
-	sig, err := auth.SignChallenge(privPEM, ch.Challenge)
+	sig, err := auth.SignLoginChallenge(privPEM, loginBindingOf(conn), ch.Challenge)
 	if err != nil {
 		t.Fatalf("SignChallenge: %v", err)
 	}
@@ -2387,4 +2264,110 @@ func TestBanEventsCarryExpiryAndTargetChannel(t *testing.T) {
 		}
 	})
 
+}
+
+// Wrong passwords against an account must not block its key login, and
+// failures on the public port must not lock the same name on other
+// transports (audit #8).
+func TestPasswordLockoutDoesNotBlockKeyLogin(t *testing.T) {
+	limiter := auth.NewLoginFailureLimiter(auth.LoginFailureLimiterConfig{
+		MaxFailures:     2,
+		LockoutDuration: time.Minute,
+		FailureTTL:      time.Minute,
+		MaxEntries:      32,
+	})
+	env := startTestEnvDeps(t, nil, nil, func(deps *Deps) { deps.LoginLimiter = limiter })
+	defer env.stop()
+
+	pubPEM, privPEM, err := auth.GenerateIdentityKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateIdentityKeyPair: %v", err)
+	}
+	uid, err := auth.UniqueIDFromPublicKey(pubPEM)
+	if err != nil {
+		t.Fatalf("UniqueIDFromPublicKey: %v", err)
+	}
+	env.auth.pubkeys[uid] = pubPEM
+	env.auth.users[uid] = &auth.User{ID: 3, UniqueID: uid, Nickname: "keyuser"}
+
+	// An attacker has locked the account's password scope on the TCP port.
+	for range 2 {
+		limiter.RecordFailure(auth.LoginFailureScope("tcp", uid))
+	}
+	if limiter.Allowed(auth.LoginFailureScope("tcp", uid)) {
+		t.Fatal("setup: password scope is not locked")
+	}
+	for _, other := range []string{"query", "ssh", "grpc", "events"} {
+		if !limiter.Allowed(auth.LoginFailureScope(other, uid)) {
+			t.Fatalf("TCP password failures locked the %s login of the same name", other)
+		}
+	}
+
+	conn := dialRetry(t, env.addr)
+	defer func() { _ = conn.Close() }()
+	send(t, conn, netproto.MsgAuthenticate, netproto.Authenticate{Username: uid, AuthorizationModels: []string{netproto.AuthorizationModelRolesV1}})
+	var ch netproto.AuthChallenge
+	if err := netproto.Decode(readOfType(t, conn, netproto.MsgAuthChallenge), &ch); err != nil {
+		t.Fatalf("decode auth challenge: %v", err)
+	}
+	sig, err := auth.SignLoginChallenge(privPEM, loginBindingOf(conn), ch.Challenge)
+	if err != nil {
+		t.Fatalf("SignChallenge: %v", err)
+	}
+	send(t, conn, netproto.MsgAuthSignature, netproto.AuthSignature{UniqueID: uid, Signature: sig})
+	var resp netproto.AuthResponse
+	if err := netproto.Decode(readOfType(t, conn, netproto.MsgAuthResponse), &resp); err != nil {
+		t.Fatalf("decode auth response: %v", err)
+	}
+	if !resp.OK || resp.UniqueID != uid {
+		t.Fatalf("key login refused while only the password scope is locked: %+v", resp)
+	}
+}
+
+// The verified-password cache saves the KDF only: a source locked out for
+// wrong server passwords stays locked when it presents the right one, also
+// after an earlier login put that password in the cache.
+func TestServerPasswordLockoutHoldsForAKnownPassword(t *testing.T) {
+	limiter := auth.NewLoginFailureLimiter(auth.LoginFailureLimiterConfig{
+		MaxFailures:     2,
+		LockoutDuration: time.Minute,
+		FailureTTL:      time.Minute,
+		MaxEntries:      32,
+	})
+	env := startTestEnvDeps(t, nil, nil, func(deps *Deps) {
+		deps.LoginLimiter = limiter
+		deps.ServerPasswordHash = "test-server-password-hash"
+		deps.VerifyServerPassword = func(password, _ string) error {
+			if password == "correct" {
+				return nil
+			}
+			return errors.New("password mismatch")
+		}
+	})
+	defer env.stop()
+	login := func(password string) netproto.AuthResponse {
+		t.Helper()
+		conn := dialRetry(t, env.addr)
+		defer func() { _ = conn.Close() }()
+		send(t, conn, netproto.MsgAuthenticate, netproto.Authenticate{Anonymous: true, Nickname: "visitor", ServerPassword: password})
+		var response netproto.AuthResponse
+		if err := netproto.Decode(readOfType(t, conn, netproto.MsgAuthResponse), &response); err != nil {
+			t.Fatalf("decode auth response: %v", err)
+		}
+		return response
+	}
+	if response := login("correct"); !response.OK {
+		t.Fatalf("login that fills the cache: %+v", response)
+	}
+	if response := login("correct"); !response.OK {
+		t.Fatalf("login with the cached password: %+v", response)
+	}
+	for range 2 {
+		if response := login("wrong"); response.Reason != "invalid server password" {
+			t.Fatalf("failed-password response = %+v", response)
+		}
+	}
+	if response := login("correct"); response.OK || response.Reason != "too many failed logins, try again later" {
+		t.Fatalf("locked-out source with the cached password = %+v, want the lockout", response)
+	}
 }

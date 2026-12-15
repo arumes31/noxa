@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"noxa/internal/auth"
 	"noxa/internal/config"
 	"noxa/internal/netproto"
 	"noxa/internal/store"
@@ -21,8 +23,16 @@ import (
 // fakePushes adds an in-memory PushStore to fakeDevices.
 type fakePushes struct {
 	*fakeDevices
-	pmu  sync.Mutex
-	subs map[string]store.PushSubscription // by device ID
+	pmu      sync.Mutex
+	subs     map[string]store.PushSubscription // by device ID
+	records  int                               // RecordPushResult calls
+	accounts []store.PushAccount               // returned by PushAccounts
+}
+
+func (f *fakePushes) PushAccounts(context.Context) ([]store.PushAccount, error) {
+	f.pmu.Lock()
+	defer f.pmu.Unlock()
+	return f.accounts, nil
 }
 
 func (f *fakePushes) SavePushSubscription(_ context.Context, p store.PushSubscription) error {
@@ -103,7 +113,12 @@ func (f *fakePushes) DeletePushEndpoint(_ context.Context, endpoint string) erro
 	return nil
 }
 
-func (f *fakePushes) RecordPushResult(context.Context, string, bool, int) error { return nil }
+func (f *fakePushes) RecordPushResult(context.Context, string, bool, int) error {
+	f.pmu.Lock()
+	defer f.pmu.Unlock()
+	f.records++
+	return nil
+}
 
 type sentPush struct {
 	endpoint string
@@ -205,6 +220,33 @@ func browserSubscription(t *testing.T, endpoint string) *netproto.PushSubscripti
 	}
 }
 
+// subAuth is the auth secret of the account's only push subscription.
+func (p pushTestEnv) subAuth(t *testing.T) []byte {
+	t.Helper()
+	subs, _ := p.pushes.PushSubscriptions(t.Context(), "user-uid")
+	if len(subs) != 1 {
+		t.Fatalf("subscriptions = %d, want 1", len(subs))
+	}
+	return subs[0].Auth
+}
+
+func TestPushTopicIsKeyedPerSubscription(t *testing.T) {
+	a, b := []byte("auth-secret-a"), []byte("auth-secret-b")
+	topic := pushTopic(a, "dm:ivy")
+	if pushTopic(bytes.Clone(a), "dm:ivy") != topic {
+		t.Fatal("topic changes for the same subscription and tag")
+	}
+	if pushTopic(a, "dm:ivy") == pushTopic(b, "dm:ivy") {
+		t.Fatal("topic links the same conversation across subscriptions")
+	}
+	if pushTopic(a, "dm:ivy") == pushTopic(a, "dm:rowan") {
+		t.Fatal("topic does not separate conversations")
+	}
+	if len(pushTopic(a, "dm:ivy")) > 32 {
+		t.Fatal("topic longer than RFC 8030 allows")
+	}
+}
+
 func TestPushSubscriptionAndPreferences(t *testing.T) {
 	p := startPushTestEnv(t)
 	phone, _ := p.phoneSession(t, "Pixel")
@@ -258,7 +300,7 @@ func TestPushSkipsForegroundPhoneAndHidesDetails(t *testing.T) {
 	})
 	p.env.srv.pushNotify("user-uid", pushNotice{Kind: pushKindDM, Tag: "dm:ivy", From: "Ivy"})
 	got := p.sender.next(t)
-	if got.payload.Kind != pushKindDM || got.payload.From != "Ivy" || got.payload.Tag != "dm:ivy" || got.msg.Topic != pushTopic("dm:ivy") {
+	if got.payload.To != "user-uid" || got.payload.Kind != pushKindDM || got.payload.From != "Ivy" || got.payload.Tag != "dm:ivy" || got.msg.Topic != pushTopic(p.subAuth(t), "dm:ivy") {
 		t.Fatalf("push = %+v", got)
 	}
 
@@ -269,8 +311,8 @@ func TestPushSkipsForegroundPhoneAndHidesDetails(t *testing.T) {
 		t.Fatalf("hidden-details push = %+v", got.payload)
 	}
 	raw, _ := json.Marshal(got.payload)
-	if string(raw) != `{"kind":"mention","tag":"channel:4","at":`+jsonInt(got.payload.At)+`}` {
-		t.Fatalf("hidden-details payload carries more than kind and tag: %s", raw)
+	if string(raw) != `{"to":"user-uid","kind":"mention","tag":"channel:4","at":`+jsonInt(got.payload.At)+`}` {
+		t.Fatalf("hidden-details payload carries more than the receiving account, kind and tag: %s", raw)
 	}
 }
 
@@ -330,7 +372,7 @@ func TestPushWaitsWhileDesktopIsActiveAndReadCancels(t *testing.T) {
 
 	// Reading a conversation whose notification was shown clears it.
 	send(t, desktop, netproto.MsgDeviceRequest, netproto.DeviceRequest{Action: netproto.DeviceActionRead, Read: &netproto.ReadMarker{Scope: netproto.ReadScopeDM, ID: "rowan"}})
-	if got := p.sender.next(t); got.payload.Kind != pushKindClear || got.payload.Tag != "dm:rowan" || got.msg.Topic != pushTopic("dm:rowan") {
+	if got := p.sender.next(t); got.payload.Kind != pushKindClear || got.payload.Tag != "dm:rowan" || got.msg.Topic != pushTopic(p.subAuth(t), "dm:rowan") {
 		t.Fatalf("clear push = %+v", got.payload)
 	}
 
@@ -366,6 +408,7 @@ func TestPushDropsGoneSubscriptions(t *testing.T) {
 type webPipe struct{ net.Conn }
 
 func (webPipe) WebTransport() bool { return true }
+func (webPipe) WebOrigin() string  { return passkeyTestOrigin }
 
 func TestWebSessionsAreMarkedOnMobile(t *testing.T) {
 	p := startPushTestEnv(t)
@@ -419,4 +462,74 @@ func TestReadMarkerValidation(t *testing.T) {
 	if (netproto.DeviceRequest{Action: netproto.DeviceActionRead}).Valid() {
 		t.Fatal("read without marker accepted")
 	}
+}
+
+// A banned account's phones get no notifications: neither new ones nor one
+// that was already waiting behind desktop activity when the ban was set.
+func TestPushSkipsBannedAccount(t *testing.T) {
+	previous := pushDesktopDelay
+	pushDesktopDelay = 300 * time.Millisecond
+	defer func() { pushDesktopDelay = previous }()
+
+	p := startPushTestEnv(t)
+	phone, session := p.phoneSession(t, "Pixel")
+	deviceCall(t, phone, netproto.DeviceRequest{Action: netproto.DeviceActionPushSubscribe, Subscription: browserSubscription(t, "https://push.example/1")})
+	session.mu.Lock()
+	session.webHidden = true
+	session.mu.Unlock()
+	p.env.srv.pushNotify("user-uid", pushNotice{Kind: pushKindDM, Tag: "dm:ivy", From: "Ivy"})
+	if got := p.sender.next(t); got.payload.Kind != pushKindDM {
+		t.Fatalf("push before the ban = %+v", got.payload)
+	}
+
+	desktop := desktopLogin(t, p.env.addr, newLinkTestKeys(t))
+	defer func() { _ = desktop.Close() }()
+	send(t, desktop, netproto.MsgDeviceRequest, netproto.DeviceRequest{Action: netproto.DeviceActionActivity, Active: true})
+	waitFor(t, "desktop activity", func() bool { return p.env.srv.desktopActive("user-uid", time.Now()) })
+	p.env.srv.pushNotify("user-uid", pushNotice{Kind: pushKindConversation, Tag: "conversation:g1", From: "Ivy"})
+	waitFor(t, "delayed push", func() bool {
+		p.env.srv.push.mu.Lock()
+		defer p.env.srv.push.mu.Unlock()
+		return len(p.env.srv.push.pending) == 1
+	})
+
+	p.env.auth.setBan("user-uid", &auth.Ban{ID: 1, Type: 1, Value: "user-uid"})
+	for _, n := range []pushNotice{
+		{Kind: pushKindDM, Tag: "dm:rowan", From: "Rowan"},
+		{Kind: pushKindConversation, Tag: "conversation:g2", From: "Rowan"},
+		{Kind: pushKindMention, Tag: "channel:4", From: "Rowan", Place: "design"},
+		{Kind: pushKindCall, Tag: "call:1", From: "Rowan"},
+	} {
+		p.env.srv.pushNotify("user-uid", n)
+	}
+	p.sender.none(t, 3*pushDesktopDelay)
+	waitFor(t, "no notice left waiting", func() bool {
+		p.env.srv.push.mu.Lock()
+		defer p.env.srv.push.mu.Unlock()
+		return len(p.env.srv.push.pending) == 0
+	})
+}
+
+// A mention reaches the phone of an account with a stored subscription even
+// when no phone asked for push settings since the server started.
+func TestMentionPushAfterRestartUsesStoredSubscriptions(t *testing.T) {
+	p := startPushTestEnv(t)
+	device, err := p.pushes.AddDevice(t.Context(), store.NewDevice{Principal: "user-uid", UserID: 2, Kind: store.DeviceKindWeb, Name: "Pixel", Ed25519Public: "ed", X25519Public: "x"}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.pushes.SavePushSubscription(t.Context(), store.PushSubscription{DeviceID: device.DeviceID, Principal: "user-uid", Endpoint: "https://push.example/stored", P256dh: []byte{4}, Auth: []byte("0123456789abcdef")}); err != nil {
+		t.Fatal(err)
+	}
+	p.pushes.accounts = []store.PushAccount{{Principal: "user-uid", Nickname: "Robin", UserID: 2}}
+	conn, senderID := dialAuthed(t, p.env.addr, "admin-uid")
+	defer func() { _ = conn.Close() }()
+	sender, _ := p.env.srv.clientByID(senderID)
+
+	p.env.srv.pushMentions(t.Context(), sender, 0, "ping @robin")
+	if got := p.sender.next(t); got.payload.To != "user-uid" || got.payload.Kind != pushKindMention {
+		t.Fatalf("push = %+v", got.payload)
+	}
+	p.env.srv.pushMentions(t.Context(), sender, 0, "ping @robinson")
+	p.sender.none(t, 200*time.Millisecond)
 }

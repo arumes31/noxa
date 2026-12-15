@@ -315,8 +315,70 @@ func TestGRPCLoginFailuresArePrincipalScoped(t *testing.T) {
 		t.Fatalf("other principal was locked out: %v", err)
 	}
 	_, err = server.authenticateRoleIntegration(context.Background(), backend, "admin-uid", "pw")
-	if !errors.Is(err, auth.ErrIntegrationDenied) {
+	if !errors.Is(err, errIntegrationLoginBusy) {
 		t.Fatalf("locked principal was accepted: %v", err)
+	}
+	if code := status.Code(roleStatus(err)); code != codes.ResourceExhausted {
+		t.Fatalf("locked principal code = %v, want ResourceExhausted (retryable)", code)
+	}
+}
+
+// gRPC shares the account password budget with the other public transports,
+// so failures elsewhere count toward its lockout (audit2 #9).
+func TestGRPCLoginSharesAccountBudget(t *testing.T) {
+	backend := &roleGRPCBackend{authenticate: func(_ context.Context, _, password, _ string) (auth.IntegrationPrincipal, error) {
+		if password == "pw" {
+			return auth.IntegrationPrincipal{}, nil
+		}
+		return auth.IntegrationPrincipal{}, auth.ErrIntegrationDenied
+	}}
+	limiter := query.New("127.0.0.1:0", zap.NewNop(), backend)
+	limiter.MaxLoginFailures = 2
+	bus := eventbus.New(zap.NewNop())
+	defer bus.Close()
+	server := New("127.0.0.1:12338", backend, bus, zap.NewNop(), limiter)
+
+	if _, err := server.authenticateRoleIntegration(context.Background(), backend, "bot", "wrong"); !errors.Is(err, auth.ErrIntegrationDenied) {
+		t.Fatalf("failed login = %v", err)
+	}
+	// One failure on another transport (for example SSH or /events).
+	attempt, ok := limiter.ReserveLoginAttempt(auth.LoginFailureScope("ssh", "bot"), auth.AccountPasswordScope("bot"))
+	if !ok {
+		t.Fatal("other transport reservation refused")
+	}
+	attempt.Fail()
+	if _, err := server.authenticateRoleIntegration(context.Background(), backend, "bot", "pw"); !errors.Is(err, errIntegrationLoginBusy) {
+		t.Fatalf("login after shared budget spent = %v, want errIntegrationLoginBusy", err)
+	}
+}
+
+// Two calls from one integration at once must not turn into "invalid
+// credentials" for the second one (audit #19).
+func TestGRPCConcurrentLoginIsRetryableNotUnauthenticated(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	backend := &roleGRPCBackend{authenticate: func(context.Context, string, string, string) (auth.IntegrationPrincipal, error) {
+		close(entered)
+		<-release
+		return auth.IntegrationPrincipal{}, nil
+	}}
+	limiter := query.New("127.0.0.1:0", zap.NewNop(), backend)
+	bus := eventbus.New(zap.NewNop())
+	defer bus.Close()
+	server := New("127.0.0.1:12338", backend, bus, zap.NewNop(), limiter)
+	done := make(chan error, 1)
+	go func() {
+		_, err := server.authenticateRoleIntegration(context.Background(), backend, "bot", "pw")
+		done <- err
+	}()
+	<-entered
+	_, err := server.authenticateRoleIntegration(context.Background(), backend, "bot", "pw")
+	if code := status.Code(roleStatus(err)); code != codes.ResourceExhausted {
+		t.Fatalf("parallel login code = %v (%v), want ResourceExhausted", code, err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("first login failed: %v", err)
 	}
 }
 
@@ -560,17 +622,5 @@ func TestUnauthenticatedRPCsAreRefused(t *testing.T) {
 	}
 	if status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("unauthenticated Subscribe = %v", status.Code(err))
-	}
-}
-
-// TestFileTransferRPCsAreUnimplemented pins the deliberate refusal to mint
-// transfer tokens from the bot API (232).
-func TestFileTransferRPCsAreUnimplemented(t *testing.T) {
-	bus := eventbus.New(zap.NewNop())
-	defer bus.Close()
-	client := noxav1.NewControlClient(dialGRPC(t, startGRPC(t, &stubBackend{}, bus)))
-	_, err := client.StartFileTransfer(authCtx(t, "admin-uid", "pw"), &noxav1.StartFileTransferRequest{})
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("StartFileTransfer = %v", status.Code(err))
 	}
 }

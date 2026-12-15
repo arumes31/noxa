@@ -8,7 +8,7 @@ import (
 // The offline spool is bounded per mailbox and per sender, so a registered
 // sender cannot grow a victim's undelivered backlog without limit.
 func TestSpoolMessageEnforcesMailboxQuota(t *testing.T) {
-	s := testScratchStore(t)
+	s := testMigratedStore(t)
 	if err := s.Migrate(); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestSpoolMessageEnforcesMailboxQuota(t *testing.T) {
 // Revoking a device drops the offline copies only that device could open, so
 // they neither linger forever nor keep counting against its mailbox.
 func TestRevokeDeviceDropsItsSpooledCopies(t *testing.T) {
-	s := testScratchStore(t)
+	s := testMigratedStore(t)
 	if err := s.Migrate(); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestRevokeDeviceDropsItsSpooledCopies(t *testing.T) {
 
 // A channel holds at most MaxPinsPerChannel pins; re-pinning stays idempotent.
 func TestPinChatMessageEnforcesChannelCap(t *testing.T) {
-	s := testScratchStore(t)
+	s := testMigratedStore(t)
 	if err := s.Migrate(); err != nil {
 		t.Fatal(err)
 	}
@@ -132,5 +132,11 @@ func TestPinChatMessageEnforcesChannelCap(t *testing.T) {
 	pins, err := s.ChatPins(ctx, 0)
 	if err != nil || len(pins) != MaxPinsPerChannel {
 		t.Fatalf("pins = %d, %v", len(pins), err)
+	}
+	// The batch message fetch must populate every pin with its own message.
+	for i, p := range pins {
+		if p.Message == nil || p.Message.ID != p.MessageID {
+			t.Fatalf("pin %d: message = %+v, want id %d", i, p.Message, p.MessageID)
+		}
 	}
 }

@@ -14,12 +14,12 @@ import (
 	"noxa/internal/auth"
 	"noxa/internal/authorization"
 	"noxa/internal/broadcast"
-	"noxa/internal/channels"
 	"noxa/internal/chatcrypto"
 	"noxa/internal/filetransfer"
 	"noxa/internal/metrics"
 	"noxa/internal/netproto"
 	"noxa/internal/recorder"
+	"noxa/internal/speechnames"
 	"noxa/internal/state"
 	"noxa/internal/store"
 	"noxa/internal/turn"
@@ -28,14 +28,12 @@ import (
 
 // AuthBackend is the subset of auth.AuthService the TCP server needs.
 type AuthBackend interface {
-	AuthenticatePassword(ctx context.Context, uniqueID, password string) (bool, error)
 	AuthenticateIdentifier(ctx context.Context, identifier, password string) (*auth.User, error)
-	AuthenticateIdentityChallenge(ctx context.Context, uniqueID string, challenge, signature []byte) (string, bool, error)
-	AuthenticateNickname(ctx context.Context, nickname, password string) (*auth.User, error)
+	AuthenticateIdentityChallenge(ctx context.Context, uniqueID, serverBinding string, challenge, signature []byte) (string, bool, error)
 	LookupUser(ctx context.Context, uniqueID string) (*auth.User, error)
 	LookupUserByPublicKey(ctx context.Context, publicKey string) (*auth.User, error)
 	LookupActiveBan(ctx context.Context, uniqueID, ip string) (*auth.Ban, error)
-	BindPublicKey(ctx context.Context, userID int64, publicKey string) error
+	BindPublicKey(ctx context.Context, userID int64, publicKey string, proven bool) error
 	// E2EE key directory (wave 4b): registered users' X25519 keys persist.
 	SetE2EPublicKey(ctx context.Context, userID int64, publicKey string) error
 	GetE2EPublicKey(ctx context.Context, uniqueID string) (string, error)
@@ -43,14 +41,9 @@ type AuthBackend interface {
 
 // ChannelBackend is the subset of channels.ChannelManager the TCP server needs.
 type ChannelBackend interface {
-	CreateChannel(ctx context.Context, spec channels.ChannelSpec) (int64, error)
-	DeleteChannelSubtree(ctx context.Context, channelID int64) (channels.DeleteResult, error)
-	UpdateChannel(ctx context.Context, channelID int64, upd channels.ChannelUpdate) error
-	MoveClientWithLifecycle(clientID string, channelID int64, afterMove func(oldChannelID int64)) (oldChannelID int64, err error)
 	LeaveClient(clientID string) (oldChannelID int64, err error)
 	RemoveClient(clientID string) (*state.Client, error)
 	WithChannelLifecycle(channelID int64, operation func() error) error
-	OnClientLeftChannel(channelID int64)
 }
 
 // BanStore is the minimal store surface needed to record bans. It is
@@ -269,6 +262,8 @@ type Deps struct {
 	Authority *authorization.Authority
 	BanAdmin  BanAdminStore
 	Metrics   metrics.Sink
+	// ObserveSnapshot receives the time taken to build each viewer snapshot.
+	ObserveSnapshot func(time.Duration)
 	// LoginLimiter limits failed TCP control-channel passwords. Nil installs
 	// the production default; tests can inject a clock-controlled limiter.
 	LoginLimiter *auth.LoginFailureLimiter
@@ -296,6 +291,9 @@ type Deps struct {
 	// entry with time-limited REST API credentials minted for the client's
 	// unique ID. Delivered in the auth response (446).
 	ICEServers func(clientUniqueID string) []netproto.ICEServer
+
+	// SpeechNames voices session names; nil or a failed engine disables it.
+	SpeechNames *speechnames.Service
 }
 
 // ResumableUploadBackend is implemented by file-transfer backends that can

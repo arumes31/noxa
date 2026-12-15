@@ -27,11 +27,29 @@ type PushSubscription struct {
 
 const pushColumns = `device_id, principal, endpoint, p256dh, auth_secret, hide_details, always_notify, filters, created_at, updated_at, failures`
 
-func scanPush(row rowScanner) (PushSubscription, error) {
+func (s *Store) scanPush(row rowScanner) (PushSubscription, error) {
 	var p PushSubscription
-	err := row.Scan(&p.DeviceID, &p.Principal, &p.Endpoint, &p.P256dh, &p.Auth, &p.HideDetails, &p.AlwaysNotify, &p.Filters, &p.CreatedAt, &p.UpdatedAt, &p.Failures)
-	return p, err
+	if err := row.Scan(&p.DeviceID, &p.Principal, &p.Endpoint, &p.P256dh, &p.Auth, &p.HideDetails, &p.AlwaysNotify, &p.Filters, &p.CreatedAt, &p.UpdatedAt, &p.Failures); err != nil {
+		return p, err
+	}
+	// A Web Push auth secret is exactly 16 bytes, so any other length is a
+	// sealed one; rows saved before encryption stay readable as they are.
+	if len(p.Auth) != pushAuthLen {
+		if s.pii == nil {
+			return p, errors.New("push auth secret is encrypted but the PII cipher is not configured")
+		}
+		plain, err := s.pii.open(p.Auth, pushAuthAAD(p.DeviceID))
+		if err != nil {
+			return p, fmt.Errorf("decrypting push auth secret: %w", err)
+		}
+		p.Auth = []byte(plain)
+	}
+	return p, nil
 }
+
+const pushAuthLen = 16
+
+func pushAuthAAD(deviceID string) []byte { return []byte("voicx:push:" + deviceID + ":auth") }
 
 // SavePushSubscription stores or replaces the subscription of an active
 // web device of the principal. An endpoint moves to the newest device that
@@ -42,6 +60,14 @@ func (s *Store) SavePushSubscription(ctx context.Context, p PushSubscription) er
 		return fmt.Errorf("saving push subscription: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	authStored := p.Auth
+	if s.pii != nil {
+		// Database readers without the application key cannot recover the
+		// subscription's auth secret, which encrypts every push payload.
+		if authStored, err = s.pii.seal(string(p.Auth), pushAuthAAD(p.DeviceID)); err != nil {
+			return fmt.Errorf("encrypting push auth secret: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM push_subscriptions WHERE endpoint=$1 AND device_id<>$2`, p.Endpoint, p.DeviceID); err != nil {
 		return fmt.Errorf("saving push subscription: %w", err)
 	}
@@ -52,7 +78,7 @@ func (s *Store) SavePushSubscription(ctx context.Context, p PushSubscription) er
 		ON CONFLICT (device_id) DO UPDATE SET endpoint=EXCLUDED.endpoint, p256dh=EXCLUDED.p256dh,
 			auth_secret=EXCLUDED.auth_secret, hide_details=EXCLUDED.hide_details,
 			always_notify=EXCLUDED.always_notify, updated_at=now(), failures=0`,
-		p.DeviceID, p.Principal, p.Endpoint, p.P256dh, p.Auth, p.HideDetails, p.AlwaysNotify)
+		p.DeviceID, p.Principal, p.Endpoint, p.P256dh, authStored, p.HideDetails, p.AlwaysNotify)
 	if err != nil {
 		return fmt.Errorf("saving push subscription: %w", err)
 	}
@@ -95,7 +121,7 @@ func (s *Store) SetPushFilters(ctx context.Context, principal, deviceID string, 
 
 // PushSubscriptionForDevice returns the device's subscription.
 func (s *Store) PushSubscriptionForDevice(ctx context.Context, principal, deviceID string) (PushSubscription, error) {
-	p, err := scanPush(s.db.QueryRowContext(ctx, `SELECT `+pushColumns+` FROM push_subscriptions
+	p, err := s.scanPush(s.db.QueryRowContext(ctx, `SELECT `+pushColumns+` FROM push_subscriptions
 		WHERE principal=$1 AND device_id=$2`, principal, deviceID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return PushSubscription{}, ErrDeviceNotFound
@@ -117,11 +143,42 @@ func (s *Store) PushSubscriptions(ctx context.Context, principal string) ([]Push
 	defer func() { _ = rows.Close() }()
 	var out []PushSubscription
 	for rows.Next() {
-		p, err := scanPush(rows)
+		p, err := s.scanPush(rows)
 		if err != nil {
 			return nil, fmt.Errorf("listing push subscriptions: %w", err)
 		}
 		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// PushAccount is an account with a push subscription on an active device.
+// Nickname is the account's stored name (its identity display name, else its
+// registered nickname).
+type PushAccount struct {
+	Principal string
+	Nickname  string
+	UserID    int64
+}
+
+// PushAccounts lists the accounts that have a push subscription on an
+// active device.
+func (s *Store) PushAccounts(ctx context.Context) ([]PushAccount, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT u.unique_id, COALESCE(NULLIF(u.identity_display_name, ''), u.nickname, ''), u.id
+		FROM push_subscriptions p
+		JOIN user_devices d ON d.device_id=p.device_id AND d.revoked_at IS NULL
+		JOIN users u ON u.unique_id=p.principal`)
+	if err != nil {
+		return nil, fmt.Errorf("listing push accounts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []PushAccount
+	for rows.Next() {
+		var a PushAccount
+		if err := rows.Scan(&a.Principal, &a.Nickname, &a.UserID); err != nil {
+			return nil, fmt.Errorf("listing push accounts: %w", err)
+		}
+		out = append(out, a)
 	}
 	return out, rows.Err()
 }

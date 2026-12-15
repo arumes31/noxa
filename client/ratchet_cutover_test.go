@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"noxa/internal/e2ee/durable"
 	"noxa/internal/netproto"
 )
 
@@ -61,6 +62,17 @@ func TestRatchetCutoverGates(t *testing.T) {
 	// CodeRabbit: local store exhaustion never blames a contact's device.
 	if got := ratchetFailure(rfail("exhausted")).Error(); !strings.Contains(got, "store is full") || strings.Contains(got, "device in this conversation") {
 		t.Fatalf("local exhaustion text: %q", got)
+	}
+	// A peer device without a claimable key is the peer's setup, not this store.
+	claim := ratchetClaimError(rfail("exhausted"))
+	if got := ratchetFailure(claim).Error(); !strings.Contains(got, "has not set up secure messaging yet") {
+		t.Fatalf("claim exhaustion text: %q", got)
+	}
+	if got := ratchetDetail(claim); got != "device_unpublished: ratchet: exhausted" {
+		t.Fatalf("claim detail: %q", got)
+	}
+	if err := ratchetClaimError(rfail("limit")); ratchetCode(err) != "limit" {
+		t.Fatalf("other claim codes pass through: %v", err)
 	}
 	if got := ratchetFailure(errRatchetServerOutdated).Error(); got != errRatchetServerOutdated.Error() {
 		t.Fatalf("server outdated text: %q", got)
@@ -176,5 +188,22 @@ func TestRatchetFrameRateLimitIsRetryable(t *testing.T) {
 	}
 	if got := ratchetFailureCode(&requestFailure{response: netproto.Error{Message: "invalid Olm admission request"}}); got != "unavailable" {
 		t.Fatal(got)
+	}
+}
+
+// A full local store is reported once per session; the server's "exhausted"
+// answers (no claimable key, over-long drain) are not a full store.
+func TestRatchetStoreFullIsReportedOnce(t *testing.T) {
+	reported := 0
+	c := &ratchetConsumer{d: ratchetDeps{StoreFull: func() { reported++ }}}
+	c.noteStoreFull(rfail("exhausted"))
+	c.noteStoreFull(nil)
+	if reported != 0 {
+		t.Fatalf("reported without a full store: %d", reported)
+	}
+	c.noteStoreFull(withCommitted(durable.ErrExhausted, RatchetOutcome{}))
+	c.noteStoreFull(durable.ErrExhausted)
+	if reported != 1 {
+		t.Fatalf("full store reported %d times", reported)
 	}
 }

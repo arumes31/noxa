@@ -171,7 +171,7 @@ func New() *Metrics {
 		}, []string{"component", "result"}),
 		broadcastDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Namespace: "noxa", Name: "broadcast_snapshot_duration_seconds",
-			Help:    "Time to build and marshal a broadcast snapshot.",
+			Help:    "Time to build the channel tree snapshot for one viewer.",
 			Buckets: []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5},
 		}),
 		broadcastBacklog: prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -447,7 +447,8 @@ func authTransportLabel(value string) string {
 
 func authFailureReasonLabel(value string) string {
 	switch value {
-	case "invalid_credentials", "server_password", "not_admin", "locked_out", "banned", "malformed_metadata":
+	case "invalid_credentials", "server_password", "not_admin", "locked_out", "busy", "banned", "malformed_metadata",
+		"full", "guest_limit", "guest_disabled", "device_revoked", "integration_only":
 		return value
 	default:
 		return "unknown"
@@ -456,7 +457,7 @@ func authFailureReasonLabel(value string) string {
 
 func controlTransportLabel(value string) string {
 	switch value {
-	case "tcp", "ws":
+	case "tcp", "ws", "quic":
 		return value
 	default:
 		return "unknown"
@@ -492,7 +493,7 @@ func chatCryptoOperationLabel(value string) string {
 
 func readinessComponentLabel(value string) string {
 	switch value {
-	case "postgres", "redis", "storage":
+	case "postgres", "storage":
 		return value
 	default:
 		return "unknown"

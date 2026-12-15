@@ -160,15 +160,24 @@ func (s *Server) cmdLogin(ctx context.Context, sess *session, cmd command) bool 
 		return s.write(sess, errorLine(errInsufficientPermissions, authorizationModelUpgrade))
 	}
 	uniqueID, password := cmd.positional[0], cmd.positional[1]
-	sourceScope := auth.LoginFailureScope("query:"+auth.SourceAddressKey(sess.remoteIP), "")
-	principalScope := auth.LoginFailureScope("", uniqueID)
-	attempt, allowed := s.ReserveLoginAttempt(sourceScope, principalScope)
+	// A login inside an SSH session stays in the SSH limiter namespace, so
+	// it shares lockouts with SSH password auth, not the loopback raw port.
+	transport := "query"
+	if sess.sshModelRequired {
+		transport = "ssh"
+	}
+	sourceScope := auth.LoginFailureScope(transport+":"+auth.SourceAddressKey(sess.remoteIP), "")
+	scopes := []string{sourceScope, auth.LoginFailureScope(transport, uniqueID)}
+	if transport == "ssh" {
+		scopes = append(scopes, auth.AccountPasswordScope(uniqueID))
+	}
+	attempt, allowed := s.ReserveLoginAttempt(scopes...)
 	if !allowed {
-		s.RecordAuthFailure("query", "locked_out")
+		s.RecordAuthFailure(transport, "locked_out")
 		return s.write(sess, errorLine(errLoginFailed, "too many failed logins, try again later"))
 	}
 	defer attempt.Cancel()
-	return s.roleLogin(ctx, sess, roleBackend, uniqueID, password, attempt, principalScope)
+	return s.roleLogin(ctx, sess, roleBackend, uniqueID, password, attempt, scopes[1:]...)
 }
 
 // LoginAllowed reports whether the shared ServerQuery brute-force limiter

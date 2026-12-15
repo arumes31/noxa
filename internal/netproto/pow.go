@@ -26,6 +26,9 @@ const (
 	// ClientFeatureRetryHint: the client understands RetryAfterReason and
 	// keeps reconnecting after it (a shutting-down server tells it when).
 	ClientFeatureRetryHint = "retry-hint-v1"
+	// ClientFeatureBusy: the client retries ReasonServerBusy; others get the
+	// legacy lockout text, which they already retry.
+	ClientFeatureBusy = "busy-v1"
 )
 
 // PowAlgorithm identifies the hash construction below.
@@ -99,6 +102,10 @@ func SolvePow(ctx context.Context, ch PowChallenge) (uint64, bool) {
 // raised: it cannot solve the challenge.
 const ReasonIngressShieldUpdate = "the server is under heavy load; update noXa to connect"
 
+// ReasonServerBusy refuses a password login while every password-check slot
+// is in use. Unlike a lockout, it clears within moments.
+const ReasonServerBusy = "server is busy, try again in a moment"
+
 // ReasonIngressShieldBusy refuses device linking while the shield is raised.
 const ReasonIngressShieldBusy = "the server is under heavy load; try again in a few minutes"
 
@@ -127,7 +134,15 @@ func ParseRestartingReason(reason string) (int, bool) {
 	return n, true
 }
 
-// IngressShieldStatus reports the shield to operators (ServerQuery).
+// MsgIngressShield reads the shield (empty override) or forces it; the server
+// answers with MsgIngressShieldResult. Both need manage_server.
+const (
+	MsgIngressShield        MessageType = 209 // client -> server: IngressShieldSet
+	MsgIngressShieldResult  MessageType = 210 // server -> client: IngressShieldStatus
+	CapabilityIngressShield             = "ingress_shield_control_v1"
+)
+
+// IngressShieldStatus reports the shield to operators (ServerQuery and clients).
 type IngressShieldStatus struct {
 	Mode string `json:"mode"`
 	// Override is "on" or "off" while an operator forces the shield, else "auto".

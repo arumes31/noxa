@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"noxa/internal/auth"
 	"noxa/internal/netproto"
 	"noxa/internal/tlscert"
 	"noxa/internal/traffic"
@@ -73,6 +74,13 @@ const maxFolderLen = 4096
 // ErrTooManyPendingTransfers is returned at issuance when the pending token
 // registry is full.
 var ErrTooManyPendingTransfers = errors.New("filetransfer: too many pending transfers")
+
+// maxActivePerPrincipal stops one account from holding every file-port slot.
+const maxActivePerPrincipal = 8
+
+// ErrTooManyActiveTransfers is returned when the principal already runs
+// maxActivePerPrincipal transfers.
+var ErrTooManyActiveTransfers = errors.New("filetransfer: too many active transfers")
 
 // ErrQuotaExceeded is returned at issuance or commit when the channel's file quota
 // would be exceeded.
@@ -372,7 +380,7 @@ func (s *Server) initUpload(ctx context.Context, channelID int64, folder, name s
 	if s.channelDeleted(channelID) {
 		return "", "", ErrChannelDeleted
 	}
-	name, err := sanitizeName(name)
+	name, err := creatableName(name)
 	if err != nil {
 		return "", "", err
 	}
@@ -515,6 +523,7 @@ func (s *Server) DeleteFile(ctx context.Context, channelID int64, folder, name s
 			zap.Error(err),
 		)
 	}
+	pruneEmptyDirs(root, filepath.Dir(blobPath(channelID, folder, name)))
 	return nil
 }
 
@@ -574,7 +583,7 @@ func (s *Server) MoveFile(ctx context.Context, channelID int64, folder, name str
 	if err != nil {
 		return err
 	}
-	newName, err = sanitizeName(newName)
+	newName, err = creatableName(newName)
 	if err != nil {
 		return err
 	}
@@ -619,6 +628,12 @@ func (s *Server) MoveFile(ctx context.Context, channelID int64, folder, name str
 	defer func() { _ = root.Close() }()
 	oldPath := blobPath(channelID, folder, name)
 	newPath := blobPath(newChannelID, newFolder, newName)
+	// Whichever side ends up empty (the source after a move, the created
+	// target after a failure) must not stay behind as an uncounted directory.
+	defer func() {
+		pruneEmptyDirs(root, filepath.Dir(newPath))
+		pruneEmptyDirs(root, filepath.Dir(oldPath))
+	}()
 	if err := root.MkdirAll(filepath.Dir(newPath), 0o700); err != nil {
 		return fmt.Errorf("creating target folder: %w", err)
 	}
@@ -801,8 +816,13 @@ func copyBlobAndRemove(root *os.Root, oldPath, newPath string, renameErr error) 
 }
 
 // ChannelQuotaState resolves the per-channel axis (265): physical usage
-// against the configured channel ceiling.
+// against the configured channel ceiling. Scope 0 is not a channel: it holds
+// every DM/group attachment and global file, so only the uploader axis
+// applies there and its usage is not reported.
 func (s *Server) ChannelQuotaState(ctx context.Context, channelID int64) (Quota, error) {
+	if channelID == 0 {
+		return Quota{}, nil
+	}
 	used, err := s.store.ChannelFileUsage(ctx, channelID)
 	if err != nil {
 		return Quota{}, err
@@ -1059,6 +1079,17 @@ func (s *Server) activateTransferLocked(tr *transfer, conn net.Conn) (*activeTra
 	if s.channelDeletedLocked(tr.ChannelID) {
 		return nil, ErrChannelDeleted
 	}
+	if key, ok := principalKeyOf(tr.Principal); ok {
+		n := 0
+		for _, a := range s.activeTransfers {
+			if k, ok := principalKeyOf(a.authorization.Principal); ok && k == key {
+				n++
+			}
+		}
+		if n >= maxActivePerPrincipal {
+			return nil, ErrTooManyActiveTransfers
+		}
+	}
 	active := &activeTransfer{
 		authorization: tr,
 		transferID:    tr.ID,
@@ -1068,6 +1099,17 @@ func (s *Server) activateTransferLocked(tr *transfer, conn net.Conn) (*activeTra
 	}
 	s.activeTransfers[tr.ID] = active
 	return active, nil
+}
+
+// principalKeyOf keys accounts by user ID and guests (user ID 0) by session.
+func principalKeyOf(p *Principal) (Principal, bool) {
+	if p == nil {
+		return Principal{}, false
+	}
+	if p.UserID != 0 {
+		return Principal{UserID: p.UserID}, true
+	}
+	return Principal{SessionID: p.SessionID}, true
 }
 
 func (s *Server) deactivateTransfer(active *activeTransfer) {
@@ -1132,6 +1174,22 @@ func sanitizeName(name string) (string, error) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidName, name)
 	}
 	if isDOSDeviceName(name) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidName, name)
+	}
+	return name, nil
+}
+
+// creatableName is sanitizeName for a name a file is created or renamed to.
+// It also refuses the upload-partial namespace: a stored file named like a
+// partial could be hard-linked (dedup) to another member's blob and then be
+// truncated and rewritten by a resume. Existing files keep working through
+// sanitizeName, so they can still be downloaded and deleted.
+func creatableName(name string) (string, error) {
+	name, err := sanitizeName(name)
+	if err != nil {
+		return "", err
+	}
+	if isResumablePartialName(name) || isLegacyPartialName(name) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidName, name)
 	}
 	return name, nil
@@ -1202,6 +1260,24 @@ func sanitizeFolder(folder string) (string, error) {
 // the final confinement layer for every filesystem operation.
 func blobPath(channelID int64, folder, name string) string {
 	return filepath.Join(strconv.FormatInt(channelID, 10), filepath.FromSlash(folder), name)
+}
+
+// pruneEmptyDirs removes dir and its parents while they are empty
+// directories, never the channel directory (the first path component).
+// Folders live in the files table, so an empty directory holds nothing.
+// Root.Remove also deletes regular files, so each step checks for a
+// directory first; callers hold fileOpsMu for writing, which keeps a checked
+// directory from being replaced by a file before removal.
+func pruneEmptyDirs(root *os.Root, dir string) {
+	for ; filepath.Dir(dir) != "."; dir = filepath.Dir(dir) {
+		info, err := root.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // a partial MkdirAll may have created only the parents
+		}
+		if err != nil || !info.IsDir() || root.Remove(dir) != nil {
+			return
+		}
+	}
 }
 
 // filePath returns the absolute on-disk path for APIs that require one. Blob
@@ -1396,6 +1472,9 @@ func (s *Server) ServeExternalConn(ctx context.Context, conn net.Conn) error {
 	return nil
 }
 
+// maxPreauthPerSource bounds unauthenticated connections from one source.
+const maxPreauthPerSource = 8
+
 // admit reserves one bounded connection slot and registers conn before its
 // worker starts. Close can therefore close every blocking accepted connection
 // without racing an admission that would escape its snapshot.
@@ -1431,7 +1510,10 @@ func (s *Server) admit(conn net.Conn) bool {
 	if err != nil {
 		ip = conn.RemoteAddr().String()
 	}
-	if s.preauthByIP[ip] >= 8 {
+	// One IPv6 /64 counts as one source, like the control server; pre-auth
+	// connections may hold at most half the slots so transfers keep room.
+	ip = auth.SourceAddressKey(ip)
+	if s.preauthByIP[ip] >= maxPreauthPerSource || len(s.preauth) >= max(1, cap(s.connSlots)/2) {
 		s.lifecycleMu.Unlock()
 		<-s.connSlots
 		return false

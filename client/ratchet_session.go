@@ -21,6 +21,7 @@ import (
 	"net"
 	"noxa/internal/e2ee"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -279,7 +280,7 @@ func (m *connManager) startRatchet(conn net.Conn) error {
 		},
 		OwnKey:        signing.Public().(ed25519.PublicKey),
 		AssertCurrent: assertCurrent, AttemptTTL: cfg.AttemptTTL,
-		TrustReset: m.ratchetResetPending, TrustResetDone: m.clearRatchetReset,
+		TrustReset: m.ratchetResetPending, TrustResetDone: m.clearRatchetReset, StoreFull: m.emitRatchetStoreFull,
 	})
 	if err != nil {
 		_ = handle.Close()
@@ -310,26 +311,32 @@ func (m *connManager) startRatchet(conn net.Conn) error {
 	}
 	go guardCrash("ratchet drain", func() {
 		defer close(s.done)
+		consumer.forgetRetiredControls()
 		// The protected archive is authoritative: restore the persisted views
 		// it holds (idempotent). Live views load the DM log/group history
 		// themselves, so the replay emits no per-record frontend events.
 		if records, err := consumer.history(); err == nil {
-			for _, r := range records {
-				if consumer.check() != nil {
-					return
+			if consumer.check() != nil {
+				return
+			}
+			if hook := m.ratchetProject; hook != nil {
+				current := records[:0]
+				for _, r := range records {
+					if r.Protocol == ratchetProtocol {
+						current = append(current, r)
+					}
 				}
-				if hook := m.ratchetProject; hook != nil && r.Protocol == ratchetProtocol {
-					hook(m, r, false)
-				}
+				hook(m, current, false)
 			}
 		} else {
 			log.Printf("ratchet: history replay: %v", err)
 		}
-		last := ""
+		last, lastErr := "", ""
 		for {
 			drainedAt := time.Now()
 			list, err := consumer.drain()
 			if err == nil {
+				lastErr = ""
 				// Placeholders are announced only when the list changes.
 				if key := string(ratchetJSON(list)); key != last && consumer.check() == nil {
 					last = key
@@ -337,6 +344,10 @@ func (m *connManager) startRatchet(conn net.Conn) error {
 				}
 			} else if ratchetCode(err) == "fenced" {
 				return
+			} else if detail := ratchetDetail(err); detail != lastErr {
+				// Once per distinct error, not on every retry.
+				lastErr = detail
+				log.Printf("ratchet: drain failed: %s", detail)
 			}
 			select {
 			case <-s.quit:
@@ -490,6 +501,9 @@ func ratchetSent(out RatchetOutcome, err error) (RatchetOutcome, bool) {
 // committed attempt without a terminal receipt is still pending: its ORIGINAL
 // text stays queued and later resolves exactly; it is never resent changed.
 func ratchetFailure(err error) error {
+	if err != nil {
+		log.Printf("ratchet: send failed: %s", ratchetDetail(err))
+	}
 	var r *ratchetError
 	if ratchetCode(err) == "logical_mismatch" {
 		return errors.New("a different message was already sent with this operation; nothing new was sent")
@@ -632,7 +646,7 @@ func (m *connManager) projectRatchet(r RatchetRecord, isNew bool, current func()
 		return
 	}
 	if hook := m.ratchetProject; hook != nil {
-		hook(m, r, isNew)
+		hook(m, []RatchetRecord{r}, isNew)
 	}
 	// Ownership recheck after the projector's disk I/O (P3-3).
 	if current != nil && current() != nil {
@@ -672,12 +686,25 @@ func ratchetBodyText(body json.RawMessage) string {
 // client message IDs in the shared dmPending map.
 func ratchetPendingRef(ref string) string { return "olm\x00" + ref }
 
-// projectRatchetRecord merges one direct record into the identity's sealed DM
-// log, idempotently: entries are keyed by (protocol, sender, logical ID), so
+// projectRatchetRecords merges direct records into the identity's sealed DM
+// logs, idempotently: entries are keyed by (protocol, sender, logical ID), so
 // legacy entries and other senders reusing a logical string never collide.
-// The log is a view; the protected archive replays it after a crash.
-func (a *App) projectRatchetRecord(m *connManager, r RatchetRecord, _ bool) {
-	if r.Scope != "direct" || r.Peer == "" {
+// The log is a view; the protected archive replays it after a crash. Each
+// conversation's log is read once and written once if it changed, so a replay
+// of the whole archive does not reread a log per record.
+func (a *App) projectRatchetRecords(m *connManager, records []RatchetRecord, isNew bool) {
+	var peers []string
+	byPeer := map[string][]RatchetRecord{}
+	for _, r := range records {
+		if r.Scope != "direct" || r.Peer == "" {
+			continue
+		}
+		if _, seen := byPeer[r.Peer]; !seen {
+			peers = append(peers, r.Peer)
+		}
+		byPeer[r.Peer] = append(byPeer[r.Peer], r)
+	}
+	if len(peers) == 0 {
 		return
 	}
 	dir, err := a.dmHistoryDir()
@@ -692,14 +719,89 @@ func (a *App) projectRatchetRecord(m *connManager, r RatchetRecord, _ bool) {
 	if err != nil {
 		return
 	}
+	dropped := map[string]bool{}
+	for _, peer := range peers {
+		a.projectRatchetPeer(m, store, peer, byPeer[peer], isNew, dropped)
+	}
+	if len(dropped) > 0 {
+		dmClearRedact(m, dropped)
+	}
+}
+
+// dmClearRedact erases from the protected archive the text of messages whose
+// conversation history the user deleted (a variable so tests can observe it).
+// A record that cannot be erased yet is found again by the next replay.
+// It runs on its own goroutine: a projection can run inside a consumer
+// operation, and erasing waits for that operation to finish.
+var dmClearRedact = func(m *connManager, keys map[string]bool) {
+	c, err := m.ratchetConsumerOn(nil)
+	if err != nil {
+		return
+	}
+	go func() {
+		if _, _, err := c.redact(keys); err != nil {
+			log.Printf("deleted history: archive not erased: %s", logCode(ratchetCode(err)))
+		}
+	}()
+}
+
+// eraseClearedArchive replays peer's archive records of every connected
+// session, so the ones a deleted history keeps out lose their text now.
+func (a *App) eraseClearedArchive(peer string) {
+	a.tabsMu.Lock()
+	managers := make([]*connManager, 0, len(a.tabs))
+	for _, ts := range a.tabs {
+		if ts != nil && ts.cm != nil {
+			managers = append(managers, ts.cm)
+		}
+	}
+	a.tabsMu.Unlock()
+	for _, m := range managers {
+		c, err := m.ratchetConsumerOn(nil)
+		if err != nil {
+			continue // erased by the replay of its next session start
+		}
+		records, err := c.history()
+		if err != nil {
+			continue
+		}
+		var mine []RatchetRecord
+		for _, r := range records {
+			if r.Protocol == ratchetProtocol && r.Scope == "direct" && r.Peer == peer {
+				mine = append(mine, r)
+			}
+		}
+		a.projectRatchetRecords(m, mine, false)
+	}
+}
+
+func (a *App) projectRatchetPeer(m *connManager, store dmHistoryStore, peer string, records []RatchetRecord, isNew bool, dropped map[string]bool) {
 	a.dmMu.Lock()
 	defer a.dmMu.Unlock()
-	l, err := store.load(r.Peer)
+	l, err := store.load(peer)
 	if err != nil {
 		log.Printf("ratchet projection: %v", err)
 		return
 	}
-	l.Peer = r.Peer
+	l.Peer = peer
+	changed := false
+	for _, r := range records {
+		if a.applyRatchetRecord(m, store, &l, r, isNew, dropped) {
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	if err := store.save(l); err != nil {
+		log.Printf("ratchet projection: %v", err)
+	}
+}
+
+// applyRatchetRecord merges one direct record into its loaded log and reports
+// whether the log changed. The caller holds dmMu and saves. dropped collects
+// the messages a deleted history keeps out whose archive still has text.
+func (a *App) applyRatchetRecord(m *connManager, store dmHistoryStore, l *dmLog, r RatchetRecord, isNew bool, dropped map[string]bool) bool {
 	find := func(sender, logical string) *DMEntry {
 		for i := range l.Messages {
 			e := &l.Messages[i]
@@ -709,63 +811,91 @@ func (a *App) projectRatchetRecord(m *connManager, r RatchetRecord, _ bool) {
 		}
 		return nil
 	}
-	if r.Purpose == netproto.DMActionEdit || r.Purpose == netproto.DMActionDelete {
+	change := r.Purpose == netproto.DMActionEdit || r.Purpose == netproto.DMActionDelete
+	target := r.LogicalID
+	if change {
+		target = r.Reference
+	}
+	e := find(r.Sender, target)
+	// "Delete history": a replayed record from before the clear stays out and
+	// loses its text in the archive. A new delivery is kept whatever its send
+	// time (it may have waited on the server, or come from a slow clock).
+	key := ratchetSemanticKey(r.Sender, target)
+	if e == nil && !isNew && l.ClearedAt > 0 && (r.SentAt <= l.ClearedAt || slices.Contains(l.ClearedKeys, key)) {
+		// A delete record has no text and is never redacted: not collected.
+		if _, _, erased := ratchetBodyDisappearing(r.Body); !erased && r.Purpose != netproto.DMActionDelete {
+			dropped[key] = true
+		}
+		return false
+	}
+	if change {
 		// An own change applies only once accepted (a linked copy from another
 		// own device carries no status and was accepted there).
 		if r.Self && r.Status != "" && r.Status != "accepted" {
-			return
+			return false
 		}
 		c := dmChange{Action: r.Purpose, Ref: r.Reference, From: r.Sender, Body: ratchetBodyText(r.Body), At: int64(r.SentAt)}
 		if r.Purpose == netproto.DMActionEdit && strings.TrimSpace(c.Body) == "" {
-			return
+			return false
 		}
-		if e := find(r.Sender, r.Reference); e != nil {
-			applyDMChange(e, c)
-			e.EncVerified, e.EncMode = true, "e2e"
-			_ = store.save(l)
-		} else {
+		if e == nil {
 			a.dmPending.add(store.path(r.Peer), dmChange{Action: c.Action, Ref: ratchetPendingRef(c.Ref), From: c.From, Body: c.Body, At: c.At}, time.Now())
+			return false
 		}
-		return
+		before := *e
+		if reopenRedactionForLateEdit(e, r.Purpose) {
+			a.dmDisappear.reopened.Add(1) // under dmMu: a running redaction cannot settle this entry
+			a.reopenDisappearingRedaction()
+		}
+		applyDMChange(e, c)
+		e.EncVerified, e.EncMode = true, "e2e"
+		return *e != before
 	}
 	status := r.Status
 	if status == "" && !r.Self {
 		status = "received"
 	}
-	if e := find(r.Sender, r.LogicalID); e != nil {
+	if e != nil {
 		// A terminal state never regresses to pending (stale replay snapshot).
 		if e.Status == status || status == "pending" && (e.Status == "accepted" || e.Status == "rejected" || e.Status == "aborted") {
-			return
+			return false
 		}
 		e.Status = status
-		_ = store.save(l)
-		return
+		return true
 	}
-	e := DMEntry{FromUniqueID: r.Sender, Body: ratchetBodyText(r.Body), SentAt: int64(r.SentAt), Self: r.Self, ClientMsgID: r.LogicalID,
+	// A replayed record not newer than a full log's first entry (whole seconds)
+	// would be appended and push out the next record of the same replay.
+	if !isNew && len(l.Messages) >= dmHistoryMax && int64(r.SentAt) <= l.Messages[0].SentAt {
+		return false
+	}
+	entry := DMEntry{FromUniqueID: r.Sender, Body: ratchetBodyText(r.Body), SentAt: int64(r.SentAt), Self: r.Self, ClientMsgID: r.LogicalID,
 		EncVerified: true, EncMode: "e2e", Protocol: ratchetProtocol, Key: r.Key, Status: status}
 	// Disappearing messages: a redacted (expired) archive record never comes
 	// back as a message; a TTL or a setting change is recorded on the entry.
-	if !applyRatchetDisappearing(&l, &e, r, time.Now()) {
-		return
+	if !applyRatchetDisappearing(l, &entry, r, time.Now()) {
+		return false
 	}
-	if e.TTL > 0 {
-		e.Archive = m.ratchetArchiveServer()
+	if entry.TTL > 0 {
+		entry.Archive = m.ratchetArchiveServer()
 	}
-	a.noteDisappearing(e.ExpiresAt)
+	a.noteDisappearing(entry.ExpiresAt)
 	if n := len(l.Messages); n > 0 {
-		e.Seq = l.Messages[n-1].Seq + 1
+		entry.Seq = l.Messages[n-1].Seq + 1
 	} else {
-		e.Seq = 1
+		entry.Seq = 1
 	}
-	l.Messages = append(l.Messages, e)
+	l.Messages = append(l.Messages, entry)
 	for _, change := range a.dmPending.take(store.path(r.Peer), ratchetPendingRef(r.LogicalID), time.Now()) {
 		if change.From == r.Sender {
 			applyDMChange(&l.Messages[len(l.Messages)-1], change)
 		}
 	}
-	if err := store.save(l); err != nil {
-		log.Printf("ratchet projection: %v", err)
+	// The cap save applies, so later records of a batch see the same log as
+	// when each record was saved on its own.
+	if n := len(l.Messages); n > dmHistoryMax {
+		l.Messages = l.Messages[n-dmHistoryMax:]
 	}
+	return true
 }
 
 // RatchetConversationHistoryForTab returns the authoritative new-protocol
@@ -829,6 +959,12 @@ func (m *connManager) emitRatchetTrust(uid, state string, err error) {
 	}
 	data, _ := json.Marshal(map[string]any{"type": "ratchet_trust", "data": payload})
 	m.emit("event", string(data))
+}
+
+// emitRatchetStoreFull tells the user that this device's secure message store
+// reached its quota: new secure messages wait until the store has room.
+func (m *connManager) emitRatchetStoreFull() {
+	m.emit("event", `{"type":"ratchet_store_full","data":{}}`)
 }
 
 var ratchetPrompts sync.Map // manager+contact -> confirmation in flight

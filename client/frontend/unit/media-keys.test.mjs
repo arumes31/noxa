@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MediaKeyStartupInbox, CONTROL_TTL_S, MediaKeyEngine, parseMediaKeyControl, recipientsOf, buildMediaKeyBody, publicationPid, senderPid, MEDIA_KEY_KIND } from "../src/media-keys.js";
+import { DEBOUNCE_MS, JOIN_DEBOUNCE_MS, MediaKeyStartupInbox, CONTROL_TTL_S, MediaKeyEngine, parseMediaKeyControl, recipientsOf, buildMediaKeyBody, publicationPid, senderPid, MEDIA_KEY_KIND } from "../../../shared/media-keys.js";
 
 const flush = async (n = 30) => { for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 0)); };
 // Delays collapse to zero; the send timeout is disabled (Infinity).
@@ -81,6 +81,20 @@ test("a joiner gets only the new epoch and a departed device gets nothing after 
     const third = sent.at(-1).body.epoch;
     assert.ok(third > second);
     assert.equal(sent.filter(c => c.device === "d1" && c.body.epoch >= third).length, 0, "the departed device gets no new key");
+    e.stop();
+});
+
+test("a join that needs a fresh rekey keeps the long debounce, so close joins share one rekey", async () => {
+    const delays = [];
+    const timers = { ...fastTimers, setTimeout: (fn, ms) => { delays.push(ms); return setTimeout(fn, 0); } };
+    const e = new MediaKeyEngine({ media: fakeMedia(), timers, sendTimeoutMs: Infinity, now: () => 1_700_000_000_000, send: async () => ({ ok: true }) });
+    e.setRoster([member("c1", "u1", "d1")]);
+    e.start(me);
+    await flush();
+    delays.length = 0;
+    // d1 never announced ratchet support: this join cannot ratchet.
+    e.setRoster([member("c1", "u1", "d1"), member("c2", "u2", "d2")]);
+    assert.ok(delays.includes(DEBOUNCE_MS) && !delays.includes(JOIN_DEBOUNCE_MS), `delays ${delays}`);
     e.stop();
 });
 
@@ -361,7 +375,7 @@ test("a tile's verified account is the roster account whose device delivered the
 // keeps encrypting under the epoch the removed device holds. Stalled
 // recipients are reported as waiting, then get the key when it arrives.
 test("a removal epoch activates on a short deadline even when deliveries stall", async () => {
-    const { REMOVAL_ACTIVATE_DEADLINE_MS, DEBOUNCE_MS } = await import("../src/media-keys.js");
+    const { REMOVAL_ACTIVATE_DEADLINE_MS, DEBOUNCE_MS } = await import("../../../shared/media-keys.js");
     // The roster debounce plus the activation deadline: at most 2.2 s after the removal.
     const bound = DEBOUNCE_MS + REMOVAL_ACTIVATE_DEADLINE_MS;
     assert.ok(bound <= 2500, `removal bound ${bound} ms`);
@@ -432,7 +446,7 @@ test("a removal epoch activates on a short deadline even when deliveries stall",
 // publication, renewal) or repeated removals; and D never receives an epoch
 // created after its removal. Real engine, virtual clock.
 async function removalScenario(name, { members = 20, script }) {
-    const { REMOVAL_BOUND_MS } = await import("../src/media-keys.js");
+    const { REMOVAL_BOUND_MS } = await import("../../../shared/media-keys.js");
     let now = 1_900_000_000_000 + Math.floor(Math.random() * 1e9);
     const queue = [];
     const timers = {
@@ -669,4 +683,34 @@ test("startup inbox bounds devices, expires controls and clears on cancellation"
     const expired = startupControl(); expired.expiresAt = Math.floor(now / 1000);
     assert.equal(inbox.receive(expired, 5).reason, "expired");
     assert.equal(inbox.receive({ ...startupControl(), sender: "" }, 5).reason, "sender");
+});
+
+function connected(connection) {
+    const media = fakeMedia();
+    const e = new MediaKeyEngine({ media, connection, timers: fastTimers, sendTimeoutMs: Infinity, send: async () => ({ ok: true }) });
+    e.setRoster([member("c1", "u-line", "d-line"), member("c-me", "u-me", "d-me")]);
+    e.start(me);
+    return { e, media };
+}
+test("an epoch accepted on one server connection never makes another connection's control stale", async () => {
+    const other = connected("tab-other");
+    assert.equal(other.e.receive(control(Number.MAX_SAFE_INTEGER, { sender: "u-line", device: "d-line" })).ok, true);
+    other.e.stop();
+    const { e, media } = connected("tab-here");
+    assert.deepEqual(e.receive(control(500, { sender: "u-line", device: "d-line" })), { ok: true, epoch: 500 });
+    await flush();
+    assert.ok(media.keys.has("c1|mic#500"));
+    e.stop();
+});
+test("a later engine on the same server connection still refuses a replayed or older epoch", async () => {
+    const first = connected("tab-same");
+    assert.equal(first.e.receive(control(700, { sender: "u-line", device: "d-line" })).ok, true);
+    first.e.stop();
+    const { e, media } = connected("tab-same");
+    assert.equal(e.receive(control(700, { sender: "u-line", device: "d-line" })).reason, "stale");
+    assert.equal(e.receive(control(699, { sender: "u-line", device: "d-line" })).reason, "stale");
+    await flush();
+    assert.ok(![...media.keys.keys()].some(key => key.startsWith("c1|")));
+    assert.equal(e.receive(control(701, { sender: "u-line", device: "d-line" })).ok, true);
+    e.stop();
 });

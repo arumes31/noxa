@@ -222,7 +222,7 @@ func (s *Server) channelDirectories() ([]int64, error) {
 			continue
 		}
 		id, err := strconv.ParseInt(entry.Name(), 10, 64)
-		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != entry.Name() {
+		if err != nil || id < 0 || strconv.FormatInt(id, 10) != entry.Name() {
 			continue
 		}
 		out = append(out, id)
@@ -379,6 +379,7 @@ func (s *Server) removeUnreferenced(ctx context.Context, channelID int64, rel st
 		s.logger.Warn("orphan sweep could not remove a file", zap.String("path", filepath.ToSlash(rel)), zap.Error(err))
 		return false
 	}
+	pruneEmptyDirs(root, filepath.Dir(rel))
 	return true
 }
 

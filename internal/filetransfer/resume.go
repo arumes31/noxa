@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"noxa/internal/store"
 )
 
 const (
@@ -51,9 +53,10 @@ var ErrUploadInProgress = errors.New("this upload is already in progress")
 // adopted when its owner resumes it, and an abandoned one is removed by the
 // orphan sweep after resumablePartialTTL.
 type partialUpload struct {
-	path     string // relative to RootDir
-	uploader string
-	size     int64
+	path      string // relative to RootDir
+	channelID int64
+	uploader  string
+	size      int64
 	// active is the transfer currently writing the partial (nil when idle).
 	active *activeTransfer
 	// released closes when the active transfer has closed the file.
@@ -116,7 +119,8 @@ func isHex(s string, n int) bool {
 // SHA-256. It returns the offset the client should resume from (0 for a new
 // upload) and whether the transfer is resumable at all: when the uploader
 // already keeps the maximum number of partials, or the partials would push
-// them past their quota, the upload is issued as a plain single-shot one.
+// them or the channel past a quota, the upload is issued as a plain
+// single-shot one.
 func (s *Server) InitResumableUpload(ctx context.Context, channelID int64, folder, name string, size int64, uploader string, uploaderQuotaMB int64, sum string) (string, string, int64, bool, error) {
 	if !validSHA256(sum) || uploader == "" {
 		id, token, err := s.InitUpload(ctx, channelID, folder, name, size, uploader, uploaderQuotaMB)
@@ -132,7 +136,23 @@ func (s *Server) InitResumableUpload(ctx context.Context, channelID int64, folde
 		return "", "", 0, false, err
 	}
 	path := resumablePartialPath(channelID, cleanFolder, cleanName, uploader, size, sum)
-	offset, resumable := s.partialOffset(channelID, path, uploader, size, uploaderQuotaMB)
+	// A stored file already sitting at the partial's path (planted before
+	// partial names were refused) is never resumed into, and checked before
+	// partialOffset, which may remove the path.
+	var offset int64
+	resumable := false
+	if !s.partialIsStoredFile(ctx, channelID, cleanFolder, path) {
+		// Bytes the channel quota still leaves for unfinished uploads (-1:
+		// no channel quota). A failed usage lookup leaves none.
+		channelFree := int64(-1)
+		if s.cfg.ChannelQuotaMB > 0 && channelID != 0 {
+			channelFree = 0
+			if q, err := s.ChannelQuotaState(ctx, channelID); err == nil {
+				channelFree = max(0, q.Limit-q.Used)
+			}
+		}
+		offset, resumable = s.partialOffset(channelID, path, uploader, size, uploaderQuotaMB, channelFree)
+	}
 	var complete func(*transfer)
 	if resumable {
 		complete = func(tr *transfer) { tr.SHA256, tr.PartialPath = sum, path }
@@ -150,12 +170,26 @@ func (s *Server) InitResumableUpload(ctx context.Context, channelID int64, folde
 	return id, token, offset, true, nil
 }
 
+// partialIsStoredFile reports whether a files row names the partial's path.
+// Such a path may be a dedup hard link to another member's blob, so writing
+// to it would rewrite that member's file. A lookup error counts as stored.
+func (s *Server) partialIsStoredFile(ctx context.Context, channelID int64, folder, path string) bool {
+	_, err := s.store.GetFile(ctx, channelID, folder, filepath.Base(path))
+	return !errors.Is(err, store.ErrFileNotFound)
+}
+
 // partialOffset reports the bytes already held for path and whether this
-// uploader may keep another resumable partial.
-func (s *Server) partialOffset(channelID int64, path, uploader string, size, uploaderQuotaMB int64) (int64, bool) {
+// uploader may keep another resumable partial. channelFree is what the
+// channel quota leaves for unfinished uploads (negative: unlimited).
+func (s *Server) partialOffset(channelID int64, path, uploader string, size, uploaderQuotaMB, channelFree int64) (int64, bool) {
 	// Reservations whose token expired unused, or whose partial is gone,
-	// must not count against this uploader's limit.
-	s.pruneIdlePartials(uploader, time.Now())
+	// must not count against this uploader's limit, nor anyone's against
+	// the channel's.
+	if channelFree >= 0 {
+		s.pruneIdlePartials("", time.Now())
+	} else {
+		s.pruneIdlePartials(uploader, time.Now())
+	}
 	var held int64
 	if root, err := s.openBlobRoot(); err == nil {
 		if info, statErr := root.Lstat(path); statErr == nil && info.Mode().IsRegular() {
@@ -174,15 +208,28 @@ func (s *Server) partialOffset(channelID int64, path, uploader string, size, upl
 		return 0, false
 	}
 	count := 0
-	var otherBytes int64
+	var otherBytes, channelBytes int64
 	for p, partial := range s.partials {
-		if p == path || partial.uploader != uploader {
+		if p == path {
+			continue
+		}
+		if partial.channelID == channelID {
+			channelBytes += partial.size
+		}
+		if partial.uploader != uploader {
 			continue
 		}
 		count++
 		otherBytes += partial.size
 	}
 	if count >= maxResumablePartialsPerUploader {
+		return 0, false
+	}
+	// The same for the channel, whoever uploads: unfinished uploads kept in
+	// it must fit into what its quota has left.
+	// shortcut: the registry is per process, so partials left by a previous
+	// run count only once resumed; scan the channel directory if that matters.
+	if channelFree >= 0 && channelBytes+size > channelFree {
 		return 0, false
 	}
 	// Partials are not charged to the quota. To keep users from parking
@@ -192,7 +239,7 @@ func (s *Server) partialOffset(channelID int64, path, uploader string, size, upl
 		return 0, false
 	}
 	if _, ok := s.partials[path]; !ok {
-		s.partials[path] = &partialUpload{path: path, uploader: uploader, size: size}
+		s.partials[path] = &partialUpload{path: path, channelID: channelID, uploader: uploader, size: size}
 	}
 	return held, true
 }
@@ -253,7 +300,7 @@ func (s *Server) claimPartial(tr *transfer, active *activeTransfer) (func(), err
 	s.mu.Lock()
 	partial, ok := s.partials[tr.PartialPath]
 	if !ok {
-		partial = &partialUpload{path: tr.PartialPath, uploader: tr.Uploader, size: tr.Size}
+		partial = &partialUpload{path: tr.PartialPath, channelID: tr.ChannelID, uploader: tr.Uploader, size: tr.Size}
 		s.partials[tr.PartialPath] = partial
 	}
 	if partial.uploader != tr.Uploader {
@@ -308,19 +355,22 @@ func (s *Server) partialInUse(path string) bool {
 // a hash already fed with the bytes the server holds below offset. A client
 // offset beyond the held bytes is refused; a lower one truncates, so a client
 // that lost track can always restart from zero.
-func openResumablePartial(root *os.Root, path string, offset int64) (*os.File, hashWriter, error) {
+func (s *Server) openResumablePartial(root *os.Root, channelID int64, path string, offset int64) (*os.File, hashWriter, error) {
 	if offset < 0 {
 		return nil, nil, errors.New("negative resume offset")
 	}
-	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, nil, fmt.Errorf("creating channel dir: %w", err)
-	}
-	if info, err := root.Lstat(path); err == nil && !info.Mode().IsRegular() {
-		return nil, nil, errors.New("partial upload is not a regular file")
-	}
-	f, err := root.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := s.mkdirOpen(root, channelID, path, func() (*os.File, error) {
+		if info, err := root.Lstat(path); err == nil && !info.Mode().IsRegular() {
+			return nil, errors.New("partial upload is not a regular file")
+		}
+		f, err := root.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("opening partial upload: %w", err)
+		}
+		return f, nil
+	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening partial upload: %w", err)
+		return nil, nil, err
 	}
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
@@ -345,6 +395,22 @@ func openResumablePartial(root *os.Root, path string, offset int64) (*os.File, h
 		return nil, nil, fmt.Errorf("seeking partial upload: %w", err)
 	}
 	return f, h, nil
+}
+
+// mkdirOpen creates the parent directories of path and runs open on the
+// read side of fileOpsMu. Failed-upload pruning holds the write side, so it
+// cannot remove a directory between the two; channel cleanup also holds it,
+// and the tombstone check keeps a late upload from recreating its data.
+func (s *Server) mkdirOpen(root *os.Root, channelID int64, path string, open func() (*os.File, error)) (*os.File, error) {
+	s.fileOpsMu.RLock()
+	defer s.fileOpsMu.RUnlock()
+	if s.channelDeleted(channelID) {
+		return nil, ErrChannelDeleted
+	}
+	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("creating channel dir: %w", err)
+	}
+	return open()
 }
 
 // hashWriter is the subset of hash.Hash the upload loop uses.

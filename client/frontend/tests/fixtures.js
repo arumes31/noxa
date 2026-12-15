@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { test as base, expect } from "@playwright/test";
 
 // Install before test hooks/navigation, and observe the whole context so errors
@@ -40,6 +41,9 @@ export const test = base.extend({
 });
 
 export { expect };
+
+// The dev server's URL of a module in /shared, which lies outside its root.
+export const sharedModule = name => "/@fs/" + fileURLToPath(new URL(`../../../shared/${name}`, import.meta.url)).replaceAll("\\", "/").replace(/^\//, "");
 
 // chooseShareOption picks a share-dialog option (group: preset, bitrate or
 // audio), opening its panel in the share bar first when it is closed.

@@ -416,6 +416,10 @@ func (s assetStorage) writeAvatar(uniqueID, extension string, data []byte) (stri
 		return "", err
 	}
 	defer func() { _ = root.Close() }()
+	return writeAvatarAtRoot(root, uniqueID, base, extension, data)
+}
+
+func writeAvatarAtRoot(root *os.Root, uniqueID, base, extension string, data []byte) (string, error) {
 	legacy, err := safeLegacyAvatarVariants(root, uniqueID, base)
 	if err != nil {
 		return "", err

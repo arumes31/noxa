@@ -136,6 +136,10 @@ func (m MessageType) String() string {
 	switch m {
 	case MsgPowChallenge:
 		return "PowChallenge"
+	case MsgGoodbye:
+		return "Goodbye"
+	case MsgHandoverCommit:
+		return "HandoverCommit"
 	case MsgLinkPreviewRequest:
 		return "LinkPreviewRequest"
 	case MsgLinkPreviewResult:
@@ -214,6 +218,10 @@ func (m MessageType) String() string {
 		return "MediaLimitsSet"
 	case MsgMediaLimitsSaved:
 		return "MediaLimitsSaved"
+	case MsgIngressShield:
+		return "IngressShield"
+	case MsgIngressShieldResult:
+		return "IngressShieldResult"
 	case MsgRoleBanRemove:
 		return "RoleBanRemove"
 	case MsgRoleBanRemoved:
@@ -462,8 +470,8 @@ func (m MessageType) String() string {
 // the server starts a challenge-response handshake and replies with an
 // AuthChallenge. ServerPassword is required when the server has a global
 // password set. PublicKey is the client's Ed25519 identity key (PEM); on a
-// successful nickname login the server binds it to the account so future
-// challenge logins work with the same key.
+// successful password login that also proves it (PublicKeyProof) the server
+// binds it to the account so future challenge logins work with the same key.
 //
 // Anonymous guest login (TS3-style): with Anonymous set and no Username or
 // Password, the server authenticates the client immediately as a guest with
@@ -491,13 +499,26 @@ type Authenticate struct {
 	Nickname  string `json:"nickname,omitempty"`
 	Anonymous bool   `json:"anonymous,omitempty"`
 	PublicKey string `json:"public_key,omitempty"`
-	Token     string `json:"token,omitempty"`
+	// PublicKeyProof proves PublicKey on a password login: the login signature
+	// (AuthChallengeSchemeV2) over the AuthChallenge this connection received
+	// for an earlier password-less Authenticate. Without it the key is neither
+	// bound nor used as the session's signing key.
+	PublicKeyProof []byte `json:"public_key_proof,omitempty"`
+	Token          string `json:"token,omitempty"`
 	// X25519PublicKey is the client's ENCRYPTION key (base64, 32 bytes) — the
 	// same value MsgKeyPublish carries. PublicKey above is the Ed25519
 	// identity key and cannot be sealed to, so this is supplied at auth time
 	// so the server can seal the global scope key and the MOTD into
 	// AuthResponse (133).
 	X25519PublicKey string `json:"x25519_public_key,omitempty"`
+	// ResumeToken is the token of an earlier AuthResponse. It never replaces
+	// the login above: it only lets the server continue that session (same
+	// client ID and channel) when it still holds it for this account, device
+	// key and grace window. Absent or stale tokens mean a fresh session.
+	ResumeToken string `json:"resume_token,omitempty"`
+	// Handover asks for a standby login that continues the token's live
+	// session only on MsgHandoverCommit (ClientFeatureHandover).
+	Handover bool `json:"handover,omitempty"`
 }
 
 // CapabilityGroupAssignAck advertises support for GroupAssign.AckRequested.
@@ -530,6 +551,11 @@ type AuthResponse struct {
 	UniqueID string `json:"unique_id,omitempty"`
 	Nickname string `json:"nickname,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+	// ClientMinVersion is the server's hard client minimum (empty: none).
+	// ClientRecommendedVersion is the version clients below it should update
+	// to in the background (empty: none). Both are normalized SemVer.
+	ClientMinVersion         string `json:"client_min_version,omitempty"`
+	ClientRecommendedVersion string `json:"client_recommended_version,omitempty"`
 	// ICEServers carries the ICE servers the client should use for WebRTC
 	// (STUN defaults plus TURN entries with time-limited credentials when the
 	// server has TURN configured). Empty means "client defaults".
@@ -549,6 +575,14 @@ type AuthResponse struct {
 	// Connect() returns — no new frame, no ordering rule, no race. Channel
 	// keys still arrive via MsgChannelKey after key publish.
 	ChatKeys []ChannelKey `json:"chat_keys,omitempty"`
+	// ResumeToken is a single-use secret for continuing this session after a
+	// lost connection or an update restart; keep it in memory only. Resumed
+	// reports that the presented token continued an earlier session.
+	ResumeToken string `json:"resume_token,omitempty"`
+	Resumed     bool   `json:"resumed,omitempty"`
+	// Standby answers a handover login: the connection waits invisibly for
+	// MsgHandoverCommit. ClientID names the session it would continue.
+	Standby bool `json:"standby,omitempty"`
 }
 
 // ICEServer describes one ICE server for a WebRTC RTCPeerConnection,
@@ -564,15 +598,27 @@ type ICEServer struct {
 // private key and reply with an AuthSignature.
 type AuthChallenge struct {
 	Challenge []byte `json:"challenge"`
-	// Scheme advertises how the challenge must be signed. Servers that verify
-	// the domain-separated login signature set AuthChallengeSchemeV1; updated
-	// clients sign only then and refuse older servers (never raw signing).
+	// Scheme advertises how the challenge must be signed: always
+	// AuthChallengeSchemeV2. Clients sign only that scheme and refuse a
+	// server that offers another (never raw signing).
 	Scheme string `json:"scheme,omitempty"`
 }
 
-// AuthChallengeSchemeV1: sign "noxa-auth-challenge-v1\n" || challenge
-// (auth.SignLoginChallenge).
-const AuthChallengeSchemeV1 = "noxa-auth-challenge-v1"
+// AuthChallengeSchemeV2: sign "noxa-auth-challenge-v2\n" || server binding ||
+// "\n" || challenge (auth.SignLoginChallenge). The binding is the server
+// identity as the client observed it and is not carried in any message: the
+// pinned control-channel certificate, or the page origin for the web app
+// (LoginBindingOrigin). The server verifies against its own. It is the only
+// accepted scheme.
+const AuthChallengeSchemeV2 = "noxa-auth-challenge-v2"
+
+// ClientFeatureBoundLogin: the client signs AuthChallengeSchemeV2. A client
+// that does not announce it is refused before a challenge is issued.
+const ClientFeatureBoundLogin = "login-bound-v2"
+
+// LoginBindingOrigin is the login server binding of a web app session: the
+// origin of the page that opened the connection.
+func LoginBindingOrigin(origin string) string { return "origin:" + origin }
 
 // AuthSignature is the client's reply to an AuthChallenge, completing the
 // challenge-response handshake. PublicKey (PEM) is optional: registered
@@ -749,6 +795,9 @@ type WebRTCOffer struct {
 	// the encoded-frame encryption transform (MediaE2EEVersion). Servers that
 	// advertise CapabilityMediaE2EE refuse client offers without it.
 	MediaE2EE string `json:"media_e2ee,omitempty"`
+	// Peer selects the client peer: "" is the browser peer, PeerNative the
+	// publish-only native media peer (CapabilityNativeMediaPeer).
+	Peer string `json:"peer,omitempty"`
 }
 
 // TrackSlot names the media slot one outbound track of a WebRTC offer
@@ -771,6 +820,8 @@ type TrackSlot struct {
 // WebRTCAnswer carries an SDP answer to a previously received offer.
 type WebRTCAnswer struct {
 	SDP string `json:"sdp"`
+	// Peer is the WebRTCOffer.Peer of the offer this answers.
+	Peer string `json:"peer,omitempty"`
 }
 
 // ICECandidate carries a single trickle ICE candidate in either direction.
@@ -778,6 +829,8 @@ type ICECandidate struct {
 	Candidate     string `json:"candidate"`
 	SDPMid        string `json:"sdp_mid,omitempty"`
 	SDPMLineIndex uint16 `json:"sdp_mline_index,omitempty"`
+	// Peer names the peer the candidate belongs to (see WebRTCOffer.Peer).
+	Peer string `json:"peer,omitempty"`
 }
 
 // MaxWhisperTargets bounds each WhisperSet target list. Every entry is
@@ -1031,13 +1084,36 @@ type ServerIconSet struct {
 }
 
 // ServerIconGet fetches the server icon.
-type ServerIconGet struct{}
+type ServerIconGet struct {
+	AssetChunkRequest
+}
 
 // ServerIconData carries the server icon (empty = none set).
 type ServerIconData struct {
 	DataBase64  string `json:"data_base64,omitempty"`
 	ContentType string `json:"content_type,omitempty"`
+	AssetChunk
 }
+
+// AssetChunkRequest asks for one piece of a large asset reply, so a slow link
+// never has to carry a whole image within one write window. Servers without
+// chunk support ignore it and send the whole asset.
+type AssetChunkRequest struct {
+	Chunked bool `json:"chunked,omitempty"`
+	Offset  int  `json:"offset,omitempty"`
+}
+
+// AssetChunk describes the piece in a chunked reply: DataBase64 holds the raw
+// bytes [Offset, Offset+len) of an asset of Total bytes whose SHA-256 is
+// SHA256 (hex). Total 0 means the reply carries the whole asset.
+type AssetChunk struct {
+	Offset int    `json:"offset,omitempty"`
+	Total  int    `json:"total,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// AssetChunkSize bounds one chunked reply's raw bytes.
+const AssetChunkSize = 16 * 1024
 
 // SetStatus sets the caller's presence (307-309): Status is "online",
 // "away", or "busy"; Message is a free-form status line ("" clears).
@@ -1131,11 +1207,16 @@ type PreKeyBundle struct {
 type AvatarSet struct {
 	AckRequested bool   `json:"ack_requested,omitempty"`
 	DataBase64   string `json:"data_base64"`
+	// SHA256 (hex) with no data selects an avatar the server still keeps for
+	// this user (the current or the previous one), so a reconnect need not
+	// upload it again. An unknown hash fails with not found.
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 // AvatarGet requests another user's avatar.
 type AvatarGet struct {
 	UniqueID string `json:"unique_id"`
+	AssetChunkRequest
 }
 
 // AvatarData is the server's reply to AvatarGet.
@@ -1143,6 +1224,7 @@ type AvatarData struct {
 	UniqueID    string `json:"unique_id"`
 	DataBase64  string `json:"data_base64"`
 	ContentType string `json:"content_type"`
+	AssetChunk
 }
 
 // ChannelIconSet uploads a channel icon (same validation as avatars).
@@ -1560,6 +1642,7 @@ type ClientInfoResponse struct {
 	PingMs           int64             `json:"ping_ms"`
 	IP               string            `json:"ip,omitempty"`
 	Port             int               `json:"port,omitempty"`
+	Transport        string            `json:"transport,omitempty"` // control transport: tcp, quic or ws
 	BytesIn          int64             `json:"bytes_in"`
 	BytesOut         int64             `json:"bytes_out"`
 	VoiceDiagnostics *VoiceDiagnostics `json:"voice_diagnostics,omitempty"`

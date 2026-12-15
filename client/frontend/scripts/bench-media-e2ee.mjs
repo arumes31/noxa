@@ -14,7 +14,7 @@ globalThis.onmessage = null;
 const replies = [];
 globalThis.postMessage = () => {};
 await import("livekit-client/e2ee-worker");
-const { installMediaE2EEWorker } = await import("../src/media-e2ee-core.js");
+const { installMediaE2EEWorker } = await import("../../../shared/media-e2ee-core.js");
 installMediaE2EEWorker(globalThis, { reply: message => replies.push(message) });
 
 const FRAMES = Number(process.argv[2]) || 300;

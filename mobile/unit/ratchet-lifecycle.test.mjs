@@ -46,7 +46,7 @@ test("app lifecycle owns, polls and fences the ratchet consumer across reconnect
     const keyPublished = [];
     class RatchetConsumer {
         constructor(options) { Object.assign(this, options); this.closed = false; this.drains = 0; this.sent = []; consumers.push(this); }
-        async drain() { this.drains++; return { quarantined: [{ id: "q" + consumers.indexOf(this), scope: "direct" }] }; }
+        async drain() { this.drains++; return { quarantined: [{ id: "q" + consumers.indexOf(this), scope: "direct" }], full: true }; }
         // Mirrors the real consumer: every operation first runs the app's
         // assertCurrent closure, so a stale session can never transport.
         async send(intent) { this.assertCurrent(); this.sent.push(intent); return { receipt: { state: "accepted" } }; }
@@ -87,7 +87,7 @@ test("app lifecycle owns, polls and fences the ratchet consumer across reconnect
                 try { await dm.send("bob", "queued while signing out", "", { id: "o1" }); flushResult = "sent"; } catch (e) { flushResult = e.code; }
             },
         },
-        "./core/push.js": { announceRead: none, closeAllNotifications: none, closeNotifications: none, reportVisibility: none, setBadge: none, syncPush: async () => ({}) },
+        "./core/push.js": { announceRead: none, closeAllNotifications: none, closeNotifications: none, dropPushSubscription: none, reportVisibility: none, setBadge: none, syncPush: async () => ({}) },
         "./core/settings.js": { get: () => [] }, "./core/servers.js": { addServer: () => [] },
         "./notifier.js": { notifier: { install() {}, decide() { return { count: true }; }, read() {} } },
         "./core/conversation-prefs.js": { activityShared: () => false, isMuted: () => false, syncMuted: () => {}, watchCallLog: () => {}, resetCallLog: async () => {} },
@@ -101,6 +101,8 @@ test("app lifecycle owns, polls and fences the ratchet consumer across reconnect
     await mod.evaluate();
     const { app, connect, disconnect, forgetDevice, configureRatchetForTests, secureMessagingStatus, confirmGuestCertificateChange, mediaAdapter } = mod.namespace;
 
+    let fullNotices = 0;
+    app.addEventListener("secure-store-full", () => fullNotices++);
     configureRatchetForTests({
         pollMS: 10,
         modules: async () => [{ openRatchetStore: async ns => ({ ns }) }, { createRatchetCore: async () => { const core = { closed: false, close() { core.closed = true; } }; cores.push(core); return core; } }],
@@ -171,6 +173,7 @@ test("app lifecycle owns, polls and fences the ratchet consumer across reconnect
     const drained = a.drains;
     await tick();
     assert.equal(a.drains, drained, "old poll stopped");
+    assert.equal(fullNotices, 1, "a full store is reported once, not on every poll or reconnect");
     assert.notEqual(app.session, first);
 
     // Disconnect stops and fences the current consumer.

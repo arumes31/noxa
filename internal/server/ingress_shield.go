@@ -456,3 +456,29 @@ func shieldStatus(state IngressShieldState) netproto.IngressShieldStatus {
 	}
 	return status
 }
+
+// handleIngressShield lets a member with manage_server read the shield or
+// force it from the client; an empty override only reads.
+func (s *TCPServer) handleIngressShield(ctx context.Context, client *Client, f *netproto.Frame) error {
+	var request netproto.IngressShieldSet
+	if err := netproto.Decode(f, &request); err != nil || (request.Override != "" && !request.Valid()) {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "ingress shield override must be on, off or auto")
+	}
+	if s.deps == nil || s.deps.Authority == nil {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "ingress shield management requires roles-v1 authorization")
+	}
+	return s.roleAction(ctx, client, 0, authorization.ManageServer, func(ctx context.Context) error {
+		state := s.IngressShieldStatus(time.Now())
+		if request.Override != "" {
+			override := request.Override
+			if override == "auto" {
+				override = shieldOverrideNone
+			}
+			var err error
+			if state, err = s.SetIngressShieldOverride(ctx, client.uniqueID(), override); err != nil {
+				return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, err.Error())
+			}
+		}
+		return s.writeMessageInContext(ctx, client, netproto.MsgIngressShieldResult, shieldStatus(state))
+	})
+}

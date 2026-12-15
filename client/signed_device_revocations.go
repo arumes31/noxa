@@ -131,14 +131,19 @@ func (m *connManager) pinSignedRevocations(uid string, verified []devicetrust.Ve
 }
 
 // withoutPinnedRevocations drops devices whose ID or signing key a pin names.
+// The first device is the account identity and is never dropped by key: only
+// a pin that names its ID and that it signed itself removes it, whatever pins
+// were stored earlier.
 func withoutPinnedRevocations(devices []dmTrustedDevice, pins []signedRevocationPin) []dmTrustedDevice {
 	if len(pins) == 0 {
 		return devices
 	}
 	ids := map[string]bool{}
+	selfRevoked := map[string]bool{}
 	var keys []ed25519.PublicKey
 	for _, p := range pins {
 		ids[p.DeviceID] = true
+		selfRevoked[p.DeviceID] = selfRevoked[p.DeviceID] || p.SignerID == p.DeviceID
 		if k, err := auth.LoadPublicKey(p.Ed25519Public); err == nil {
 			keys = append(keys, k)
 		}
@@ -151,7 +156,66 @@ func withoutPinnedRevocations(devices []dmTrustedDevice, pins []signedRevocation
 				revoked = true
 			}
 		}
+		if d.First {
+			revoked = selfRevoked[d.DeviceID]
+		}
 		if !revoked {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// revokedDevice reports whether a pin or a local revocation names a device by
+// ID or signing key. The first device is the account identity itself and is
+// never treated as revoked here: its approvals anchor every other device.
+func revokedDevice(d netproto.DMDevice, pins []signedRevocationPin, ownRevoked ownDeviceRevocations) bool {
+	if d.FirstDevice {
+		return false
+	}
+	key, keyErr := auth.LoadPublicKey(d.Ed25519Public)
+	if keyErr != nil {
+		key = nil
+	}
+	if ownRevoked.names(d.DeviceID, key) {
+		return true
+	}
+	for _, p := range pins {
+		if p.DeviceID == d.DeviceID {
+			return true
+		}
+		if pinned, err := auth.LoadPublicKey(p.Ed25519Public); keyErr == nil && err == nil && bytes.Equal(pinned, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownRevocationState returns uid's pinned signed revocations and, for this
+// account, the devices revoked from this desktop. Unreadable records are
+// errors: callers must not treat them as "nothing revoked".
+func (m *connManager) ownRevocationState(uid string) ([]signedRevocationPin, ownDeviceRevocations, error) {
+	var pins []signedRevocationPin
+	if path, err := m.signedRevocationsPath(uid); err == nil {
+		signedRevocationsMu.Lock()
+		r, err := readSignedRevocations(path)
+		signedRevocationsMu.Unlock()
+		if err != nil {
+			return nil, ownDeviceRevocations{}, err
+		}
+		pins = r.Pins
+	}
+	ownRevoked, err := m.ownRevokedDevices()
+	return pins, ownRevoked, err
+}
+
+// withoutRevokedApprovers drops revoked devices from a directory listing
+// before the approval chain is walked, so a revoked device cannot vouch for
+// a device the server lists as approved by it.
+func withoutRevokedApprovers(list []netproto.DMDevice, pins []signedRevocationPin, ownRevoked ownDeviceRevocations) []netproto.DMDevice {
+	out := make([]netproto.DMDevice, 0, len(list))
+	for _, d := range list {
+		if !revokedDevice(d, pins, ownRevoked) {
 			out = append(out, d)
 		}
 	}
@@ -169,12 +233,19 @@ func trustedForRevocations(devices []dmTrustedDevice) []devicetrust.Device {
 // applyDeviceRevocations verifies the directory's revocations against the
 // verified devices of uid, pins the signed ones, drops every pinned device,
 // records the revocations in the secure-messaging store and tells the
-// frontend about revocations it has not seen yet.
-func (m *connManager) applyDeviceRevocations(uid string, devices []dmTrustedDevice, listed []netproto.DeviceRevocation) ([]dmTrustedDevice, error) {
-	verified := devicetrust.VerifyRevocations(uid, trustedForRevocations(devices), listed)
+// frontend about revocations it has not seen yet. It also returns every pin
+// it applied, for the second chain walk without revoked approvers.
+func (m *connManager) applyDeviceRevocations(uid string, devices []dmTrustedDevice, listed []netproto.DeviceRevocation) ([]dmTrustedDevice, []signedRevocationPin, error) {
+	// A device already pinned as revoked signs no further revocations, even
+	// when the directory lists it as active again.
+	stored, _, err := m.pinSignedRevocations(uid, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	verified := devicetrust.VerifyRevocations(uid, trustedForRevocations(withoutPinnedRevocations(devices, stored)), listed)
 	pins, added, err := m.pinSignedRevocations(uid, verified)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Revocations verified in this response apply even when they could not be
 	// pinned (no pin namespace yet, or the record is full); they are not
@@ -193,7 +264,7 @@ func (m *connManager) applyDeviceRevocations(uid string, devices []dmTrustedDevi
 		}
 	}
 	m.noticeDeviceRevocations(uid, listed, added)
-	return filtered, nil
+	return filtered, pins, nil
 }
 
 // noticeDeviceRevocations emits one event per revocation this session has not

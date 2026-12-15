@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createMicrophoneSenderOwner } from "../src/microphone-recovery.js";
 import { registerHooks } from "node:module";
+import { moduleSource } from "./module-source.mjs";
 
 // Vite owns stylesheet loading; these Node tests exercise module behavior.
 registerHooks({
@@ -412,6 +413,34 @@ test("frontend UI module behaviors", { concurrency: false }, async (t) => {
         assert.equal(chat.directStoreForTest("bob").msgs.some(m => m.quarantined), false);
     });
 
+    await t.test("a full secure message store is reported once per tab", async (t) => {
+        const shown = [];
+        replaceGlobal(t, "window", { __noxa: { state: { activeTabID: "a" }, toast: (_text, kind) => shown.push(kind), sysMsg() {} } });
+        const chat = await import("../src/chat-ui.js");
+        chat.onRatchetStoreFull();
+        chat.onRatchetStoreFull(); // journal replay on a tab switch
+        window.__noxa.state.activeTabID = "b";
+        chat.onRatchetStoreFull();
+        assert.deepEqual(shown, ["warn", "warn"]);
+    });
+
+    await t.test("chat link cards cache only successful preview fetches", async (t) => {
+        let calls = 0, busy = true;
+        const LinkPreviewForTab = async () => {
+            calls++;
+            if (busy) throw new Error("link preview busy");
+            return { title: "Example" };
+        };
+        replaceGlobal(t, "window", { __noxa: { state: { activeTabID: "a" } }, go: { main: { App: { LinkPreviewForTab } } } });
+        const chat = await import("../src/chat-ui.js");
+        const url = "https://example.test/link-card-retry";
+        assert.equal((await chat.linkPreviewForTest(url)).title, null, "a failure still shows a domain-only card");
+        busy = false;
+        assert.equal((await chat.linkPreviewForTest(url)).title, "Example", "a transient failure is not cached");
+        assert.equal((await chat.linkPreviewForTest(url)).title, "Example");
+        assert.equal(calls, 2, "a successful card is cached");
+    });
+
     await t.test("chat notifications never carry attachment keys or unopened bodies", async (t) => {
         replaceGlobal(t, "window", { __noxa: { state: { myNickname: "Dan" } } });
         const chat = await import("../src/chat-ui.js");
@@ -430,6 +459,10 @@ test("frontend UI module behaviors", { concurrency: false }, async (t) => {
         const addChat = source.slice(source.indexOf("export function addChat("), source.indexOf("function pushMsg("));
         assert.doesNotMatch(addChat, /m\.text \|\| ""\)\.slice/);
         assert.equal(addChat.match(/notificationLine\(m\)/g)?.length, 3);
+        // A channel message is a duplicate only of the same sender's message with that client ID.
+        const pushMsg = source.slice(source.indexOf("function pushMsg("), source.indexOf("if (duplicate)"));
+        assert.match(pushMsg, /\(m\.direct && !m\.protocol\) \|\| existing\.fromUID === m\.fromUID/);
+        assert.doesNotMatch(pushMsg, /!m\.protocol \|\| existing\.fromUID/);
     });
 
     await t.test("chat keyword highlights match only sanitized message text", async (t) => {
@@ -453,7 +486,7 @@ test("frontend UI module behaviors", { concurrency: false }, async (t) => {
         window.__noxa.state.settings.keywords.srv = ["raid", "secretkey"];
         assert.equal(matchKeyword(chat.keywordText(token)), "");
         assert.equal(matchKeyword(chat.keywordText(channel(long))), "raid");
-        const source = await (await import("node:fs/promises")).readFile(new URL("../src/chat-ui.js", import.meta.url), "utf8");
+        const source = moduleSource("chat-ui");
         assert.match(source, /matchKeyword\(keywordText\(m\)\)/);
         assert.doesNotMatch(source, /matchKeyword\(m\.text/);
     });
@@ -491,7 +524,7 @@ test("frontend UI module behaviors", { concurrency: false }, async (t) => {
         // A live DM in "server" mode is a warning too; channels keep the shield.
         assert.equal(encryptionBadge(chat.normalize({ direct: true, text: "x", enc_verified: true, enc_mode: "server" })).kind, "warning");
         assert.equal(encryptionBadge(chat.normalize({ text: "x", enc_verified: true, enc_mode: "server" }, 4)).kind, "shield");
-        const source = await (await import("node:fs/promises")).readFile(new URL("../src/chat-ui.js", import.meta.url), "utf8");
+        const source = moduleSource("chat-ui");
         // The local log keeps the mode, and search hits map it the same way.
         assert.match(source, /enc_mode: m\.encVerified \? m\.encMode : encModeFrom\(false, m\.encMode\)/);
         assert.equal(chat.searchEncryptionBadge({ body: "raid", enc_mode: "downgraded" }, true).label, "chat.downgradedHelp");

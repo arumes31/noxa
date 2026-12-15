@@ -52,6 +52,19 @@ type ClientInfo struct {
 	OnMobile bool `json:"on_mobile,omitempty"`
 	// MediaDevice names the session's device for encrypted media keys.
 	MediaDevice string `json:"media_device,omitempty"`
+	// Updating marks the kept place of a member restarting into an update;
+	// the session itself is gone.
+	Updating bool `json:"updating,omitempty"`
+	// Reconnecting marks the kept place of a member whose connection dropped
+	// and that may still resume its session.
+	Reconnecting bool `json:"reconnecting,omitempty"`
+	// LostAloud: that reconnecting desktop dropped without a goodbye
+	// (shutdown, crash, heartbeat), so others announce it and its resume
+	// aloud.
+	LostAloud bool `json:"lost_aloud,omitempty"`
+	// Connecting marks a member whose voice is not connected yet: from a
+	// channel join or resume until its peer connects, and every kept place.
+	Connecting bool `json:"connecting,omitempty"`
 }
 
 // ChannelNode represents a single channel in the tree snapshot. It embeds the
@@ -102,6 +115,14 @@ type TreeSnapshot struct {
 	TotalClients      int           `json:"total_clients"`
 	TotalChannels     int           `json:"total_channels"`
 	GeneratedAt       time.Time     `json:"generated_at"`
+	// Departures maps recently departed client IDs the recipient could see to
+	// a reason (netproto.DepartureConnectionLost, DepartureReplaced or
+	// DepartureDisconnected). Reconnected lists present members whose previous
+	// session of the same device was lost moments ago. Returned lists present
+	// members that came back from an update (announce quietly).
+	Departures  map[string]string `json:"departures,omitempty"`
+	Reconnected []string          `json:"reconnected,omitempty"`
+	Returned    []string          `json:"returned,omitempty"`
 }
 
 // clientToInfo converts a state.Client into a serializable ClientInfo, stripping

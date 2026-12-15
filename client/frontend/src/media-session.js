@@ -11,7 +11,7 @@
 // runtime, the server or the session cannot encrypt, and the caller must not
 // create a peer connection then.
 import { MediaE2EE, MediaE2EEUnsupported, MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, mediaE2EESupport } from "./media-e2ee.js";
-import { MediaKeyStartupInbox, MediaKeyEngine, normalizeScopeKey, publicationPid, senderPid } from "./media-keys.js";
+import { MediaKeyStartupInbox, MediaKeyEngine, normalizeScopeKey, publicationPid, senderPid } from "../../../shared/media-keys.js";
 
 export { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, mediaE2EESupport };
 
@@ -79,8 +79,8 @@ export function remoteTrackIDsByMid(sdp = "") {
 }
 
 export class MediaSession {
-    constructor({ adapter, onStatus = () => {}, onError = () => {}, onKeyframeNeeded = () => {}, hardwareVideoRequired = true, onHardwareUnavailable = () => {}, api, workerURL, scope = globalThis }) {
-        this.adapter = adapter; this.onStatus = onStatus; this.onError = onError; this.onKeyframeNeeded = onKeyframeNeeded;
+    constructor({ adapter, onStatus = () => {}, onError = () => {}, onKeyframeNeeded = () => {}, hardwareVideoRequired = true, onHardwareUnavailable = () => {}, api, workerURL, scope = globalThis, owner }) {
+        this.adapter = adapter; this.onStatus = onStatus; this.onError = onError; this.onKeyframeNeeded = onKeyframeNeeded; this.owner = owner;
         this.hardwareVideoRequired = hardwareVideoRequired; this.onHardwareUnavailable = onHardwareUnavailable;
         this.api = api; this.workerURL = workerURL; this.scope = scope;
         this.media = null; this.engine = null; this.identity = null; this.closed = false;
@@ -102,7 +102,7 @@ export class MediaSession {
         if (!status.principal || !status.device || !status.clientID) throw new MediaSessionError("no_device");
         if (this.roster?.find?.(c => String(c.client_id) === String(status.clientID))?.status === "invisible") throw new MediaSessionError("invisible");
         try {
-            this.media = new MediaE2EE({ hardwareVideoRequired: this.hardwareVideoRequired, onHardwareUnavailable: this.onHardwareUnavailable, api: this.api, workerURL: this.workerURL, scope: this.scope, onError: error => this.#fail(error),
+            this.media = new MediaE2EE({ hardwareVideoRequired: this.hardwareVideoRequired, onHardwareUnavailable: this.onHardwareUnavailable, api: this.api, workerURL: this.workerURL, scope: this.scope, owner: this.owner, onError: error => this.#fail(error),
                 onKeyframeNeeded: (receiver, pid) => { const target = keyframeTarget(pid); if (target) { if (target.publisher === "self" && this.identity) target.publisher = this.identity.clientID; this.onKeyframeNeeded(target, receiver); } } });
         } catch (error) {
             throw new MediaSessionError(error instanceof MediaE2EEUnsupported ? "unsupported_runtime" : "worker", String(error?.message || error));
@@ -119,6 +119,7 @@ export class MediaSession {
         this.engine = new MediaKeyEngine({
             media: this.media,
             send: control => this.adapter.send(control),
+            connection: this.adapter.connection,
             onStatus: s => this.onStatus({ ...s, api: this.media?.api }),
         });
         this.engine.onInvisible = () => this.#fail(new MediaSessionError("invisible"));

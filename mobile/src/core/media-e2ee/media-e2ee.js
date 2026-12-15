@@ -3,11 +3,18 @@
 // receiver is protected the moment it exists (addTransceiver / addTrack /
 // track event), before any negotiation can carry its media. Unsupported
 // runtimes fail with an explicit error; there is no plaintext mode.
-import { sampleSenderStats } from "./peer-stats.js";
-import { hardwareVideoEvidence } from "./hardware-video.js";
-import { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, SLOTS, validEpoch, validKid, validPid } from "./media-e2ee-core.js";
+import { sampleSenderStats } from "../../../../shared/peer-stats.js";
+import { hardwareVideoEvidence, hardwareVideoRow } from "../../../../shared/hardware-video.js";
+import { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, SLOTS, validEpoch, validKid, validPid } from "../../../../shared/media-e2ee-core.js";
 
 export { MEDIA_E2EE_VERSION, MEDIA_E2EE_CODEC_VERSION, SLOTS };
+
+// A platform observer of key operations (desktop native capture mirrors the
+// own screen slot's keys into Go). Shared with the PWA, which sets none. It
+// gets the instance's opaque owner option; a closed instance notifies none.
+// A hoisted function property, not a module binding: observers may register
+// while this module is still evaluating (import cycles).
+export function observeMediaKeys(observer) { observeMediaKeys.observer = typeof observer === "function" ? observer : null; }
 
 export class MediaE2EEUnsupported extends Error {
     constructor(reason) { super(`Encrypted media is not supported here (${reason})`); this.name = "MediaE2EEUnsupported"; this.reason = reason; }
@@ -28,7 +35,8 @@ let endpointCounter = 0;
 const nextEndpointID = prefix => `${prefix}:${(++endpointCounter).toString(36)}${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`;
 
 export class MediaE2EE {
-    constructor({ api, onError = () => {}, onKeyframeNeeded = () => {}, hardwareVideoRequired = true, onHardwareUnavailable = () => {}, workerURL, scope = globalThis } = {}) {
+    constructor({ api, onError = () => {}, onKeyframeNeeded = () => {}, hardwareVideoRequired = true, onHardwareUnavailable = () => {}, workerURL, scope = globalThis, owner } = {}) {
+        this.owner = owner;
         const support = mediaE2EESupport(scope);
         if (!support.ok) throw new MediaE2EEUnsupported(support.reason);
         if (api && api !== support.api && !(api === "streams" && typeof scope.RTCRtpSender?.prototype?.createEncodedStreams === "function")) throw new MediaE2EEUnsupported(api);
@@ -155,7 +163,7 @@ export class MediaE2EE {
     #watchHardware(sender, id) {
         const owner = this.endpoints.get(sender), generation = owner.gen;
         let track = null, started = null, hardwareSeen = false, recoveringSoftware = false, checking = false, watching = true;
-        let scheduled = null, deadline = null, deadlineAt = null;
+        let scheduled = null, deadline = null, deadlineAt = null, encoded = 0, captured = 0, encoderRow;
         const clearTimer = timer => { if (timer !== null) { clearTimeout(timer); this.hardwareTimers.delete(timer); } };
         const clearDeadline = () => { clearTimer(deadline); deadline = deadlineAt = null; };
         const stopWatch = () => {
@@ -207,7 +215,7 @@ export class MediaE2EE {
             try {
                 const cryptor = await this.stats(sender);
                 if (!current(source) || !active()) return;
-                if (!cryptor.endpoint?.activeEpoch) { resetDeadline(); return; }
+                if (!cryptor.endpoint?.activeEpoch) { armDeadline(); return; }
                 const report = await sampleSenderStats(sender, { fresh: true });
                 if (!current(source) || !active()) return;
                 const evidence = hardwareVideoEvidence(report, source.id);
@@ -220,11 +228,24 @@ export class MediaE2EE {
                 if (evidence === "software" && !hardwareSeen) stopUnverified("hardware_encoder");
                 await proof;
                 if (!current(source) || !active()) return;
-                if (evidence === "hardware") {
-                    // Measure loss of proof, not total capture age. A positive
-                    // acknowledgement must still belong to this live source.
-                    resetDeadline(); hardwareSeen = true;
-                } else armDeadline();
+                // Measure loss of proof, not total capture age. A positive
+                // acknowledgement must still belong to this live source. A
+                // hardware encoder that stops encoding while capture delivers
+                // frames loses its proof; a static source delivers none.
+                // Both counters compare with the previous sample.
+                const row = evidence === "hardware" && hardwareVideoRow(report, source.id);
+                const capture = row && report.get(row.mediaSourceId);
+                // A new outbound row (SSRC or encoder) restarts its counter.
+                const encodedGrew = row && (row.id !== encoderRow || row.framesEncoded > encoded);
+                // Unknown capture progress counts as static on purpose: runtimes
+                // without media-source counters must not end static shares.
+                const captureGrew = capture?.frames !== undefined ? capture.frames > captured : capture?.framesPerSecond > 0;
+                // Chrome pauses encoding while the transport is down: not a stalled encoder.
+                const ice = sender.transport?.iceTransport?.state;
+                const offline = ice !== undefined && !["connected", "completed"].includes(ice);
+                if (row) { hardwareSeen = true; encoded = row.framesEncoded ?? encoded; captured = capture?.frames ?? captured; encoderRow = row.id; }
+                if (row && (encodedGrew || !captureGrew || offline)) resetDeadline();
+                else armDeadline();
             } catch {
                 // The independent timer also covers never-settling requests.
                 // Worker-side hardware permission still expires independently.
@@ -384,12 +405,14 @@ export class MediaE2EE {
     async setKey(pid, epoch, kid, key) {
         if (!validPid(pid) || !validEpoch(epoch) || !validKid(kid) || !(key instanceof Uint8Array) || key.length !== 32) throw new Error("Invalid media key");
         const copy = new Uint8Array(key);
+        this.#observe(pid, { op: "key", epoch, kid, key: copy });
         return this.request("key", { pid, epoch, kid, key: copy });
     }
-    activate(pid, epoch) { return this.request("activate", { pid, epoch }); }
-    retire(pid, through) { return this.request("retire", { pid, through }); }
-    retireOne(pid, epoch) { return this.request("retireOne", { pid, epoch }); }
-    forget(pid) { return this.request("forget", { pid }); }
+    activate(pid, epoch) { this.#observe(pid, { op: "activate", epoch }); return this.request("activate", { pid, epoch }); }
+    retire(pid, through) { this.#observe(pid, { op: "retire", epoch: through }); return this.request("retire", { pid, through }); }
+    retireOne(pid, epoch) { this.#observe(pid, { op: "retireOne", epoch }); return this.request("retireOne", { pid, epoch }); }
+    forget(pid) { this.#observe(pid, { op: "forget" }); return this.request("forget", { pid }); }
+    #observe(pid, op) { if (!this.closed) observeMediaKeys.observer?.(pid, op, this.owner); }
     stats(endpoint) { return this.request("stats", { id: endpoint ? this.endpointID(endpoint) : undefined }); }
 
     close() {

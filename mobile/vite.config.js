@@ -39,5 +39,6 @@ export default {
             },
         },
     },
-    server: { port: 5174 },
+    // Modules shared with the desktop frontend live outside this project root.
+    server: { port: 5174, fs: { allow: [".", "../shared"] } },
 };

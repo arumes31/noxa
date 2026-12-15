@@ -22,7 +22,7 @@ func TestChannelAccessImpactMatchesCommittedPolicyWithoutMutation(t *testing.T) 
 	before := cloneRolePolicy(p)
 	change := RoleChange{Kind: ChannelAccessSet, ExpectedRevision: 1,
 		Channel: ChannelPolicy{ChannelID: 101, ParentID: 100, Overrides: []RoleOverride{{RoleID: 10, Capability: ViewChannel, Effect: Deny}}}}
-	impact, err := PreviewChannelAccess(context.Background(), p, 1, change, []int64{0, 1, 2, 3})
+	impact, err := PreviewChannelAccessInScope(context.Background(), p, 1, change, 0, []int64{0, 1, 2, 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,14 +78,14 @@ func TestChannelAccessImpactRejectsInvalidOrUnauthorizedDrafts(t *testing.T) {
 		{"oversized", 1, change, make([]int64, 102), ErrRoleInvalid},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := PreviewChannelAccess(context.Background(), p, tt.actor, tt.change, tt.users); !errors.Is(err, tt.want) {
+			if _, err := PreviewChannelAccessInScope(context.Background(), p, tt.actor, tt.change, 0, tt.users); !errors.Is(err, tt.want) {
 				t.Fatalf("got %v, want %v", err, tt.want)
 			}
 		})
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := PreviewChannelAccess(ctx, p, 1, change, []int64{3}); !errors.Is(err, context.Canceled) {
+	if _, err := PreviewChannelAccessInScope(ctx, p, 1, change, 0, []int64{3}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled: %v", err)
 	}
 }
@@ -94,7 +94,7 @@ func TestChannelAccessImpactResyncAndMemberException(t *testing.T) {
 	p := impactFixture()
 	p.Channels[0].Overrides = []RoleOverride{{RoleID: 10, Capability: Speak, Effect: Deny}, {UserID: 3, Capability: Speak, Effect: Allow}}
 	change := RoleChange{Kind: ChannelAccessSet, ExpectedRevision: 1, Channel: ChannelPolicy{ChannelID: 101, ParentID: 100, Synced: true}}
-	impact, err := PreviewChannelAccess(context.Background(), p, 1, change, []int64{3, 4})
+	impact, err := PreviewChannelAccessInScope(context.Background(), p, 1, change, 0, []int64{3, 4})
 	if err != nil {
 		t.Fatal(err)
 	}

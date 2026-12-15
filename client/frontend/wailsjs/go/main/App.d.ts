@@ -297,6 +297,8 @@ export function GetServerConfigForTab(arg1:string):Promise<netproto.ServerConfig
 
 export function GetSettings():Promise<main.Settings>;
 
+export function GetStartWithWindows():Promise<boolean>;
+
 export function GetUpdatePhase():Promise<string>;
 
 export function Greet(arg1:string):Promise<string>;
@@ -339,11 +341,21 @@ export function MoveClient(arg1:string,arg2:number):Promise<string>;
 
 export function MoveClientForTab(arg1:string,arg2:string,arg3:number):Promise<string>;
 
+export function NativeScreenDiagnosticsForTab(arg1:string):Promise<netproto.VideoSenderDiagnostics>;
+
+export function NativeScreenKeyForTab(arg1:string,arg2:any):Promise<void>;
+
+export function NativeScreenShareStatusForTab(arg1:string):Promise<any>;
+
+export function NativeScreenThumbnails(arg1:Array<string>):Promise<Record<string, string>>;
+
 export function NativeToastsAvailable():Promise<boolean>;
 
 export function Notify(arg1:string,arg2:string):Promise<string>;
 
 export function OpenDownloadFolderForTab(arg1:string,arg2:string):Promise<string>;
+
+export function OpenExternalURL(arg1:string):Promise<string>;
 
 export function OpenLogFolder():Promise<string>;
 
@@ -457,6 +469,7 @@ export function SendICECandidateForTab(arg1:string,arg2:string,arg3:string,arg4:
 
 export function SendPrivateCallDescriptionForTab(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string):Promise<void>;
 
+export function SendPrivateCallScreenReplyForTab(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string):Promise<void>;
 export function SendTyping(arg1:number,arg2:string):Promise<string>;
 
 export function SendTypingForTab(arg1:string,arg2:number,arg3:string):Promise<string>;
@@ -505,6 +518,8 @@ export function SetHotkey(arg1:string,arg2:string):Promise<string>;
 
 export function SetHotkeys(arg1:string,arg2:string,arg3:string):Promise<string>;
 
+export function IngressShieldForTab(arg1:string,arg2:string):Promise<netproto.IngressShieldStatus>;
+
 export function SetMediaLimitsForTab(arg1:string,arg2:netproto.MediaLimits):Promise<netproto.MediaLimitsSaved>;
 
 export function SetMemberVoice(arg1:netproto.MemberVoiceSet):Promise<netproto.MemberVoiceState>;
@@ -535,6 +550,8 @@ export function SetServerConfig(arg1:netproto.ServerConfig):Promise<netproto.Ser
 
 export function SetServerConfigForTab(arg1:string,arg2:netproto.ServerConfig):Promise<netproto.ServerConfig>;
 
+export function SetStartWithWindows(arg1:boolean):Promise<void>;
+
 export function SetStatus(arg1:string,arg2:string):Promise<string>;
 
 export function SetStatusForTab(arg1:string,arg2:string,arg3:string):Promise<string>;
@@ -557,7 +574,12 @@ export function StartConnectionBenchmark(arg1:string):Promise<main.ConnectionBen
 
 export function StartDirectDisappearingForTab(arg1:string,arg2:string):Promise<Array<main.DMExpiry>>;
 
+export function StartNativeCallShareForTab(arg1:string,arg2:any):Promise<void>;
+export function StartNativeScreenShareForTab(arg1:string,arg2:any):Promise<void>;
+
 export function StartedAfterUpdate():Promise<boolean>;
+
+export function StopNativeScreenShareForTab(arg1:string,arg2:string):Promise<void>;
 
 export function StopPrivateCallForTab(arg1:string,arg2:string):Promise<void>;
 
@@ -585,6 +607,8 @@ export function SwitchIdentity(arg1:string):Promise<string>;
 
 export function SystemCPUPercent():Promise<number>;
 
+export function TakeDeepLink():Promise<string>;
+
 export function TrayClearMentions():Promise<void>;
 
 export function TrayMention():Promise<void>;
@@ -592,6 +616,11 @@ export function TrayMention():Promise<void>;
 export function TrustServerFingerprint(arg1:string,arg2:string):Promise<string>;
 
 export function UpdateGamingOverlay(arg1:main.GamingOverlaySnapshot):Promise<string>;
+
+export function UpdateNativeCallShareTargetsForTab(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;
+export function UpdateNativeScreenShareForTab(arg1:string,arg2:any):Promise<void>;
+
+export function UpdateRestored():Promise<boolean>;
 
 export function UploadChatAttachment(arg1:number,arg2:string,arg3:string):Promise<string>;
 
@@ -609,9 +638,9 @@ export function UploadPathProgress(arg1:string,arg2:number,arg3:string,arg4:stri
 
 export function UploadPathProgressForTab(arg1:string,arg2:string,arg3:number,arg4:string,arg5:string):Promise<string>;
 
-export function VerifyFile(arg1:number,arg2:string,arg3:string,arg4:string):Promise<boolean>;
+export function VerifyFile(arg1:string,arg2:number,arg3:string,arg4:string,arg5:string):Promise<boolean>;
 
-export function VerifyFileForTab(arg1:string,arg2:number,arg3:string,arg4:string,arg5:string):Promise<boolean>;
+export function VerifyFileForTab(arg1:string,arg2:string,arg3:number,arg4:string,arg5:string,arg6:string):Promise<boolean>;
 
 export function VideoStreamControlForTab(arg1:string,arg2:netproto.VideoStreamControl):Promise<netproto.VideoStreamResult>;
 

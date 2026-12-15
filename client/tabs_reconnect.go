@@ -2,11 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"log"
 	"slices"
 
 	"noxa/internal/broadcast"
-	"noxa/internal/netproto"
 )
 
 // ReconnectTab recovers an unexpectedly disconnected tab in place. Its address,
@@ -14,6 +12,11 @@ import (
 // the in-memory credentials are supplied by the caller. A candidate connection
 // cannot publish into the selected view until its ownership is committed.
 func (a *App) ReconnectTab(tabID, password, serverPassword string) ConnectTabResult {
+	// A handover replacement may rotate the session's token only once the
+	// old process can no longer fall back to it (see handoverSettled).
+	if h := incomingHandover; h != nil && !h.settled() {
+		return ConnectTabResult{Error: "waiting for the previous version to close"}
+	}
 	a.tabsMu.Lock()
 	source := a.tabs[tabID]
 	if source == nil || !source.reconnectAllowed || source.replacement != nil {
@@ -42,6 +45,9 @@ func (a *App) ReconnectTab(tabID, password, serverPassword string) ConnectTabRes
 		return ConnectTabResult{Error: "the original server connection is unavailable"}
 	}
 	cm := a.newTabManager(tabID, identity)
+	// The session's resume token lets the server continue it (same client ID
+	// and channel) instead of announcing a leave and a join.
+	cm.setResumeToken(old.resumeTokenSnapshot())
 	candidate := &tabState{cm: cm, info: info, bookmark: bookmark,
 		loginPasswords: &loginPasswords{Password: password, ServerPassword: serverPassword}}
 	candidate.info.Connected = false
@@ -95,9 +101,7 @@ func (a *App) ReconnectTab(tabID, password, serverPassword string) ConnectTabRes
 	// Reapply only this connection's avatar. A background recovery must never
 	// replace the selected server's hotkey profile or selected local identity.
 	if b := a.lookupBookmark(bookmark, info.Addr, info.Nickname); b != nil && b.AvatarOverrideB64 != "" {
-		if err := cm.write(netproto.MsgAvatarSet, netproto.AvatarSet{DataBase64: b.AvatarOverrideB64}); err != nil {
-			log.Printf("avatar override upload failed: %v", err)
-		}
+		go cm.applyAvatarOverride(b.AvatarOverrideB64)
 	}
 	a.activationPublishMu.Lock()
 	defer a.activationPublishMu.Unlock()
@@ -138,6 +142,18 @@ func (a *App) ReconnectTab(tabID, password, serverPassword string) ConnectTabRes
 		a.emitTabsUpdate()
 	}
 	return ConnectTabResult{TabID: tabID, Warning: warning}
+}
+
+func (m *connManager) resumeTokenSnapshot() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.resumeToken
+}
+
+func (m *connManager) setResumeToken(token string) {
+	m.mu.Lock()
+	m.resumeToken = token
+	m.mu.Unlock()
 }
 
 func (m *connManager) markReconnectTerminal() {

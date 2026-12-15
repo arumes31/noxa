@@ -12,6 +12,7 @@ test("server password and blocked admission are distinct from account credential
     assert.equal(loginFailure("invalid server password").field, "login-serverpw");
     assert.equal(loginFailure("banned").field, undefined);
     assert.equal(loginFailure("too many failed logins, try again later").kind, "rateLimit");
+    assert.equal(loginFailure("server is busy, try again in a moment").kind, "busy");
 });
 
 test("network errors offer address recovery without marking valid input invalid", () => {
@@ -101,4 +102,14 @@ test("a restarting server is a retryable network condition with its delay (#52)"
     assert.equal(loginFailure("server is restarting; try again in 0 seconds").retryAfter, 1, "at least a second");
     const shield = loginFailure("the server is under heavy load; update noXa to connect");
     assert.equal(shield.kind, "version");
+});
+
+test("a ban sent with its reason is still a ban and keeps the reason as written", async () => {
+    const failure = loginFailure("banned: Spam in #General");
+    assert.deepEqual(failure, { kind: "banned", reason: "Spam in #General" });
+    assert.equal(loginErrorsModule.connectFailureIsDefinitive(failure), true, "a ban is never retried automatically");
+    assert.deepEqual(loginFailure("banned"), { kind: "banned" });
+    assert.equal(loginFailure("banned for good").kind, "unknown");
+    const text = JSON.stringify(await import("../src/login-error-messages.js"));
+    assert.equal(text.split("login.failure.bannedReason").length - 1, 2, "en and de");
 });

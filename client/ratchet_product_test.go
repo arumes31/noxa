@@ -108,6 +108,7 @@ type productEvents struct {
 	quar    []RatchetQuarantine
 	trusts  [][2]string
 	history []historyCopyProgress
+	full    int // ratchet_store_full events
 }
 
 func (r *productEvents) Emit(name string, payload any) {
@@ -144,6 +145,8 @@ func (r *productEvents) Emit(name string, payload any) {
 		if json.Unmarshal(env.Data, &t) == nil {
 			r.trusts = append(r.trusts, [2]string{t.Contact, t.State})
 		}
+	case "ratchet_store_full":
+		r.full++
 	case "ratchet_quarantine":
 		var q struct {
 			Placeholders []RatchetQuarantine `json:"placeholders"`
@@ -498,6 +501,11 @@ func TestRatchetProductBridge(t *testing.T) {
 	g1, g2, g3, gx := fixture.Groups["g1"], fixture.Groups["g2"], fixture.Groups["g3"], fixture.Groups["gx"]
 	step := func(name string) { t.Logf("[%6.1fs] %s", time.Since(started).Seconds(), name) }
 
+	// The fixture's PWA devices publish when their pages boot, and a linked
+	// device that has not published blocks every send of its account. The
+	// PWA side answers steps only once those pages are up, so wait for it
+	// instead of racing the browser start.
+	b.pwa("nalice-phone", `return true;`)
 	// 1. Direct send through SendChatForTab; typed archive; receive projection.
 	step("1 direct send")
 	if e := A.app.SendChatForTab(A.tab, "direct", "nbob", "hello nbob"); e != "" {
@@ -642,6 +650,12 @@ func TestRatchetProductBridge(t *testing.T) {
 	}
 	if e := A.app.SendChatForTab(A.tab, "direct", "nbob", "never sent"); !strings.Contains(e, "exhausted") {
 		t.Fatalf("commit failure: %q", e)
+	}
+	A.events.mu.Lock()
+	full := A.events.full
+	A.events.mu.Unlock()
+	if full != 1 {
+		t.Fatalf("full store reported %d times", full)
 	}
 	if d := productTransport(b.counts(), "nalice-desk") - productTransport(before, "nalice-desk"); d != 0 {
 		t.Fatalf("transport before durable commit: %d", d)

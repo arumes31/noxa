@@ -13,13 +13,11 @@ const (
 	storageProbeTTL     = 5 * time.Second
 )
 
-// readinessComponent describes one dependency checked by /readyz. Optional
-// components are still observed, but only required failures make the process
-// unready.
+// readinessComponent describes one dependency checked by /readyz. Any failure
+// makes the process unready.
 type readinessComponent struct {
-	name     string
-	required bool
-	check    func(context.Context) error
+	name  string
+	check func(context.Context) error
 }
 
 // readinessObserver records one bounded observation for each configured
@@ -28,23 +26,11 @@ type readinessObserver func(component, result string, duration time.Duration)
 
 // newReadinessChecker evaluates every configured component under the caller's
 // context. It never short-circuits: an operator needs to see every dependency
-// state from one readiness scrape, while only required failures are returned.
+// state from one readiness scrape.
 func newReadinessChecker(components []readinessComponent, observe readinessObserver) func(context.Context) error {
 	components = append([]readinessComponent(nil), components...)
-	ordered := make([]readinessComponent, 0, len(components))
-	for _, component := range components {
-		if component.required {
-			ordered = append(ordered, component)
-		}
-	}
-	for _, component := range components {
-		if !component.required {
-			ordered = append(ordered, component)
-		}
-	}
-	components = ordered
 	return func(ctx context.Context) error {
-		var requiredErrors []error
+		var failures []error
 		for _, component := range components {
 			started := time.Now()
 			var err error
@@ -60,11 +46,11 @@ func newReadinessChecker(components []readinessComponent, observe readinessObser
 				}
 				observe(component.name, result, time.Since(started))
 			}
-			if err != nil && component.required {
-				requiredErrors = append(requiredErrors, fmt.Errorf("%s: %w", component.name, err))
+			if err != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", component.name, err))
 			}
 		}
-		return errors.Join(requiredErrors...)
+		return errors.Join(failures...)
 	}
 }
 

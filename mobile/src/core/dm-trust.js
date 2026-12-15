@@ -13,7 +13,7 @@ import {
     verifySignature,
 } from "./olm-keys.js";
 
-import { fromBase64, toBase64, utf8 } from "./crypto.js";
+import { fromBase64, toBase64, uniqueIDFromPublicKey, utf8 } from "./crypto.js";
 
 const RECORD_PREFIX = "noxa-dm-key-v1:";
 
@@ -74,6 +74,16 @@ export function parseKeyRecord(encoded, uid) {
     ]);
     if (!nacl.sign.detached.verify(message, signature, signingKey)) return null;
     return { signingKey, encryptionKey };
+}
+
+/**
+ * Whether uid is the key-derived unique ID of signingKey (raw bytes), as a
+ * key-login account has. Such a contact can never legitimately have another
+ * key. Password accounts carry uids of the same shape from a key nobody holds,
+ * so the shape alone proves nothing: only a pinned matching key does.
+ */
+export function keyCertifiesUID(signingKey, uid) {
+    return signingKey?.length === 32 && uniqueIDFromPublicKey(signingKey) === uid;
 }
 
 /**
@@ -256,14 +266,17 @@ function validSignedRevocation(r) {
 export function verifyRevocations(principal, trusted, list) {
     if (!Array.isArray(trusted) || !Array.isArray(list)) return [];
     const byID = new Map(trusted.map(d => [d.deviceID, d]));
-    const root = trusted.find(d => d.first)?.deviceID || "";
+    const first = trusted.find(d => d.first);
+    const root = first?.deviceID || "";
     const seen = new Set(), out = [];
     for (const r of list.slice(0, MAX_LISTED_REVOCATIONS)) {
         if (!validSignedRevocation(r) || seen.has(r.device_id)) continue;
         const signer = byID.get(r.signer_device_id);
         if (!signer?.signingKey) continue;
-        if (r.device_id === root && r.signer_device_id !== root) continue;
         const signingKey = ed25519FromPEM(r.ed25519_public_key);
+        // The first device is the account identity: an entry that names its ID
+        // or carries its key counts only as its own revocation of itself.
+        if ((r.device_id === root || equalBytes(signingKey, first?.signingKey)) && !(r.device_id === root && r.signer_device_id === root)) continue;
         let signature;
         try { signature = fromBase64(r.signature); } catch { continue; }
         if (!signingKey || signature.length !== 64 || toBase64(signature) !== r.signature) continue;
@@ -292,9 +305,32 @@ export function mergeRevocationPins(pins, verified) {
     return { pins: all, added };
 }
 
-/** Drops devices a pin names by ID or signing key. */
+/**
+ * Drops directory entries a pin names by ID or signing key before the
+ * approval chain is walked, so a revoked device cannot vouch for a device the
+ * server lists as approved by it. The first device is the account identity
+ * and anchors every approval, so it is never dropped here.
+ */
+export function withoutRevokedApprovers(devices, pins) {
+    if (!Array.isArray(pins) || !pins.length || !Array.isArray(devices)) return devices;
+    const ids = new Set(pins.map(p => p.device_id)), keys = new Set(pins.map(p => p.key));
+    return devices.filter(d => {
+        if (!d || d.first_device) return true;
+        if (ids.has(d.device_id)) return false;
+        const key = typeof d.ed25519_public_key === "string" ? ed25519FromPEM(d.ed25519_public_key) : null;
+        return !(key && keys.has(toBase64(key)));
+    });
+}
+
+/**
+ * Drops devices a pin names by ID or signing key. The first device is never
+ * dropped by key: only a pin that names its ID and that it signed itself
+ * removes it, whatever pins were stored earlier.
+ */
 export function withoutRevokedPins(devices, pins) {
     if (!Array.isArray(pins) || !pins.length) return devices;
     const ids = new Set(pins.map(p => p.device_id)), keys = new Set(pins.map(p => p.key));
-    return devices.filter(d => !ids.has(d.deviceID) && !(d.signingKey && keys.has(toBase64(d.signingKey))));
+    return devices.filter(d => d.first
+        ? !pins.some(p => p.device_id === d.deviceID && p.signer === d.deviceID)
+        : !ids.has(d.deviceID) && !(d.signingKey && keys.has(toBase64(d.signingKey))));
 }

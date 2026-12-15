@@ -18,13 +18,21 @@ import { signIn } from "./core/device.js";
 import { signKeyRecord } from "./core/dm-trust.js";
 import { assertIdentityFence, beginIdentity, clearIdentity, loadIdentity, saveIdentity, updateMeta } from "./core/identity-store.js";
 import { enqueue, flush as flushOutbox, showPending, waitingCount } from "./core/outbox.js";
-import { announceRead, closeAllNotifications, closeNotifications, reportVisibility, setBadge, syncPush } from "./core/push.js";
+import { announceRead, closeAllNotifications, closeNotifications, dropPushSubscription, reportVisibility, setBadge, syncPush } from "./core/push.js";
 import { get as setting } from "./core/settings.js";
 import { addServer } from "./core/servers.js";
 import { notifier } from "./notifier.js";
 import { activityShared, isMuted, syncMuted, watchCallLog, resetCallLog } from "./core/conversation-prefs.js";
 
 export const app = new EventTarget();
+
+// An unloading page closes its socket without the app's help: say goodbye so
+// the server reports a leave rather than a lost connection. A page kept in the
+// back/forward cache stays connected and says nothing.
+globalThis.addEventListener?.("pagehide", event => {
+    if (event.persisted) return;
+    try { app.session?.conn?.send(Msg.Goodbye, {}); } catch { /* the page is going away */ }
+});
 notifier.install(app);
 
 app.info = null;
@@ -58,6 +66,9 @@ app.saved = typeof indexedDB === "undefined" ? null : new SavedMessages();
 const RECONNECT_STEPS = [1000, 2000, 5000, 10000, 20000, 30000];
 let reconnectAttempt = 0;
 let reconnectTimer = 0;
+// The session resume token (memory only: never stored, so a page reload
+// starts a new session). Bound to the identity it was issued to.
+let resume = { identity: null, token: "" };
 let connectionGeneration = 0;
 
 function emit(type, detail) {
@@ -124,7 +135,10 @@ export async function rememberLinkedIdentity(identity, meta, fence) {
 /** Drops the in-memory state of a replaced account (its stores are already cleared). */
 async function resetAccountMemory() {
     clearReminders();
-    // Shown notifications name the departed account's contacts and channels.
+    // Shown notifications name the departed account's contacts and channels,
+    // and its push subscription would keep delivering new ones. A session
+    // still open here is the departed account's (the new one is not published yet).
+    await dropPushSubscription(app.session?.conn);
     await closeAllNotifications();
     await resetCallLog();
     await app.saved?.clear();
@@ -138,6 +152,9 @@ export async function forgetDevice(fence) {
     connectionGeneration++;
     stopRatchet();
     clearReminders();
+    // The server already removed this device's subscription (sign-out,
+    // revocation); the browser must not keep it for the next account.
+    await dropPushSubscription();
     await closeAllNotifications();
     app.groups?.close();
     app.groups = null;
@@ -149,7 +166,7 @@ export async function forgetDevice(fence) {
     app.dm = null;
     const previousSession = app.session;
     app.session = null;
-    previousSession?.close();
+    previousSession?.close({ goodbye: true });
     await resetCallLog();
     await app.saved?.clear();
     await clearIdentity(fence);
@@ -475,6 +492,8 @@ function stopRatchet() {
 }
 
 const DOORBELL_DRAIN_MS = 250;
+// The full protected store is reported once per page load, not on every poll.
+let storeFullNoticed = false;
 
 function pollRatchet(owner, session) {
     const current = () => app.ratchet === owner && app.session === session && !owner.consumer.closed;
@@ -501,9 +520,19 @@ function pollRatchet(owner, session) {
         // Unreadable authenticated-protocol copies stay pending on the server
         // and are shown as locked placeholders, never dropped or ACKed.
         if (!current()) return;
+        if (result?.full && !storeFullNoticed) {
+            storeFullNoticed = true;
+            emit("secure-store-full");
+        }
         owner.dm?.showQuarantined(result?.quarantined || []).catch(() => {});
         owner.groups?.showQuarantined(result?.quarantined || []);
-    }).catch(() => {}).finally(() => {
+    }).catch(error => {
+        // The store can be full before any delivery is read.
+        if (error?.code === "exhausted" && current() && !storeFullNoticed) {
+            storeFullNoticed = true;
+            emit("secure-store-full");
+        }
+    }).finally(() => {
         if (current()) owner.timer = setTimeout(tick, ratchetOptions.pollMS);
         else owner.stopDoorbell?.();
     });
@@ -530,6 +559,9 @@ export async function connect({ guest = null, fence } = {}) {
             version: app.info?.version || "0.0.0",
             nickname: guest ? guest.nickname : app.meta.guest ? (app.meta.guestNickname || app.meta.nickname) : "",
             serverPassword: guest ? guest.serverPassword : app.guestPassword || "",
+            goodbye: true,
+            resumeToken: resume.identity === identity ? resume.token : "",
+            keyClaim: !guest && !app.meta.guest,
         });
     } catch (error) {
         conn.close();
@@ -540,6 +572,8 @@ export async function connect({ guest = null, fence } = {}) {
         }
         throw error;
     }
+    // A disconnect or a newer attempt since this sign-in keeps its own token state.
+    if (attempt === connectionGeneration) resume = { identity, token: auth.resume_token || "" };
     const session = new ChatSession(conn, identity, auth, { deferIncoming: true });
     let activated = false;
     let ratchet = null, ratchetError = null;
@@ -706,6 +740,10 @@ export async function connect({ guest = null, fence } = {}) {
         dm.importHistory().catch(() => {});
         flushOutbox(session, dm, app.groups).then(outboxChanged).catch(() => {});
     });
+    // A channel message queued before its chat key arrived is sent once it does.
+    session.addEventListener("keys", event => {
+        if (app.session === session && session.messages.get(event.detail.scope)?.some(m => m.queued)) flushOutbox(session, dm, app.groups).then(outboxChanged).catch(() => {});
+    });
     session.addEventListener("incoming", event => {
         const { scope, message } = event.detail;
         if (!message.own) noteUnread(`channel:${scope}`, message.mentioned || !!message.keyword, { kind: "channel", channelID: scope, from: message.fromUniqueID, name: message.from, text: message.text });
@@ -722,8 +760,14 @@ export async function connect({ guest = null, fence } = {}) {
         await updateMeta({ deviceID: session.deviceID || auth.device_id, uniqueID: auth.unique_id, nickname: auth.nickname, priorPrincipal: undefined }, fence);
         checkAttempt();
     } catch (error) {
-        if (app.session === session) disconnect();
-        else session.close();
+        if (app.session === session) {
+            disconnect();
+            // This attempt's own rollback, not a deliberate leave: it stays retryable.
+            if (error?.code !== "fenced") {
+                app.paused = false;
+                error.rollback = true;
+            }
+        } else session.close();
         conn.close();
         throw error;
     }
@@ -761,6 +805,7 @@ export async function joinVoice(channelID, password = "") {
  */
 export function disconnect() {
     connectionGeneration++;
+    resume = { identity: null, token: "" }; // a deliberate leave ends the session
     clearTimeout(reconnectTimer);
     stopRatchet();
     const session = app.session;
@@ -774,7 +819,7 @@ export function disconnect() {
     app.dm?.close();
     app.dm = null;
     app.paused = true;
-    session?.close();
+    session?.close({ goodbye: true });
     emit("disconnected");
 }
 
@@ -986,13 +1031,41 @@ function scheduleReconnect(nextDelay) {
     app.reconnects++;
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => {
-        if (!app.identity || app.paused) return;
+        // A newer attempt may have connected since this timer was set.
+        if (!app.identity || app.paused || (app.session && app.online)) return;
+        const attempt = connectionGeneration + 1;
         connect().catch(error => {
-            // Revoked devices and servers that need an update never loop.
-            if (error.kind === "restarting") scheduleReconnect(error.retryAfter * 1000);
-            else if (!error.revoked && error.kind !== "serverOutdated") scheduleReconnect();
+            // A superseded attempt leaves retrying to the newer one.
+            if ((attempt !== connectionGeneration && !error.rollback) || retryConnect(error) || error.revoked) return;
+            disconnect();
+            emit("refused", error);
         });
     }, delay);
+}
+
+/**
+ * After a failed sign-in: schedules another attempt and returns true, or
+ * returns false for a refusal that waiting cannot fix (a ban, a wrong server
+ * password, an unsupported version, a revoked device: core/login-errors.js).
+ */
+export function retryConnect(error) {
+    if (error.revoked || error.definitive) return false;
+    scheduleReconnect(error.kind === "restarting" ? error.retryAfter * 1000 : undefined);
+    return true;
+}
+
+/**
+ * Runs a start that failed before the server answered again, once: when the
+ * network returns or after the next reconnect step.
+ */
+export function retryStart(start) {
+    const again = () => {
+        clearTimeout(timer);
+        window.removeEventListener("online", again);
+        start();
+    };
+    const timer = setTimeout(again, RECONNECT_STEPS[Math.min(reconnectAttempt++, RECONNECT_STEPS.length - 1)]);
+    window.addEventListener("online", again);
 }
 
 // Reconnect promptly when the phone comes back online or to the foreground.

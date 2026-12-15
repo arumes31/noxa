@@ -59,7 +59,7 @@ func TestAuditDB(t *testing.T) {
 
 	actor := "w6a_audit_" + suffix
 	for i := 0; i < 3; i++ {
-		s.Audit(ctx, actor, "group_create", fmt.Sprintf("server:g%d", i), "")
+		s.AuditScoped(ctx, actor, "group_create", fmt.Sprintf("server:g%d", i), "", nil)
 	}
 	t.Cleanup(func() {
 		_, _ = s.DB().ExecContext(ctx, `DELETE FROM audit_log WHERE actor_unique_id = $1`, actor)

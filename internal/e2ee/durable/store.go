@@ -1,6 +1,6 @@
 // Package durable is the local transaction boundary for candidate Olm state.
 // It deliberately has no transport callbacks. Only successfully committed return
-// values may be published; see README.md for trust and backup requirements.
+// values may be published; see docs/guide/security.md for trust and backup requirements.
 package durable
 
 import (
@@ -90,6 +90,9 @@ type control struct {
 	// Retired is durable retire_receipt progress (see NoteRetired).
 	Retired *RetiredMark `json:",omitempty"`
 }
+
+// namespaceBytes is MaxNamespaceBytes; tests lower it to fill a namespace quickly.
+var namespaceBytes = MaxNamespaceBytes
 
 var bucket = []byte("protected-v1")
 var keyBucket = []byte("key-v1")
@@ -430,7 +433,7 @@ func (s *Store) changes(tx *bolt.Tx, c control, snap Snapshot, changes map[Ref][
 			return e
 		}
 	}
-	if total > MaxBatchBytes || c.Count > MaxRecords || c.Bytes > MaxNamespaceBytes || c.Outstanding > 100 {
+	if total > MaxBatchBytes || c.Count > MaxRecords || c.Bytes > namespaceBytes || c.Outstanding > 100 {
 		return ErrExhausted
 	}
 	old, e := s.get(tx, controlRef)

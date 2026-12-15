@@ -165,6 +165,14 @@ const maxInlineAttachmentBase64Bytes = 8 << 20
 
 var errChatAttachmentPreviewTooLarge = errors.New("attachment is too large to preview")
 
+// Each attachment download holds one of its server's 8 per-user transfer
+// slots (shared with uploads), and a chat fetches every inline image at once.
+// The limit is per server connection: one slow server must not stall others.
+func attachmentSlots(cm *connManager) chan struct{} {
+	cm.attachmentSlotsOnce.Do(func() { cm.attachmentSlotCh = make(chan struct{}, 4) })
+	return cm.attachmentSlotCh
+}
+
 // chatAttachmentBytesForCM fetches and opens one attachment with the captured
 // manager. A native save dialog may suspend the UI; retaining this manager
 // prevents a concurrent tab switch from redirecting the later download to a
@@ -200,6 +208,8 @@ func (a *App) chatAttachmentBytesAt(cm *connManager, location attachmentLocation
 		// legacy plaintext reference is never resolved inside a group folder.
 		return nil, errors.New("invalid attachment key")
 	}
+	slots := attachmentSlots(cm)
+	slots <- struct{}{}
 	if a.chatAttachmentFetch != nil {
 		blob, err = a.chatAttachmentFetch(cm, channelID, location.folder, storage)
 	} else {
@@ -209,6 +219,7 @@ func (a *App) chatAttachmentBytesAt(cm *connManager, location attachmentLocation
 		}
 		blob, err = a.ftGetBytesInFolderWithLimit(cm, channelID, location.folder, storage, int64(maxWireBytes))
 	}
+	<-slots
 	if err != nil {
 		return nil, err
 	}
@@ -371,10 +382,9 @@ func writeChatAttachmentAtomically(dest string, data []byte) (err error) {
 		}
 		return fmt.Errorf("publishing attachment: %w", err)
 	}
-	if err := os.Remove(temp); err != nil {
-		return fmt.Errorf("cleaning attachment temporary file: %w", err)
-	}
-	temp = ""
+	// The hard link succeeded: the attachment is saved. Removing the temp name
+	// is best-effort via the defer; its failure must not fail the save, or the
+	// user's retry would hit errChatAttachmentDestinationExists on a real file.
 	return nil
 }
 
@@ -425,5 +435,6 @@ func (a *App) saveChatAttachmentAt(cm *connManager, location attachmentLocation,
 	if err := write(dest, plain); err != nil {
 		return "", err
 	}
+	markDownloaded(dest)
 	return dest, nil
 }

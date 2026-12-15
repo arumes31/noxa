@@ -30,6 +30,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -85,7 +86,7 @@ var ErrInvalidPacket = errors.New("recorder: RTP packet is nil")
 const (
 	defaultStopGracePeriod = 5 * time.Second
 	defaultKillWait        = 5 * time.Second
-	defaultMaxConcurrent   = 4
+	defaultMaxConcurrent   = 16
 	maxConcurrentLimit     = 64
 )
 
@@ -115,6 +116,8 @@ type Config struct {
 	// MaxConcurrent bounds starting plus active ffmpeg processes. Zero uses
 	// the conservative default; values above maxConcurrentLimit are rejected.
 	MaxConcurrent int
+	// MaxSeconds caps each recording's duration via ffmpeg -t. 0 = unlimited.
+	MaxSeconds int
 	// WindowsACLReady is an explicit operator assertion that Dir has a
 	// restricted inheritable NTFS DACL. os.Chmod cannot establish that policy.
 	WindowsACLReady bool
@@ -159,6 +162,9 @@ func (c Config) validate() error {
 	}
 	if len(c.AudioArgs)+len(c.VideoArgs) > 128 {
 		return fmt.Errorf("%w: too many ffmpeg arguments", ErrInvalidConfig)
+	}
+	if c.MaxSeconds < 0 {
+		return fmt.Errorf("%w: max recording seconds must not be negative", ErrInvalidConfig)
 	}
 	if c.MaxConcurrent < 1 || c.MaxConcurrent > maxConcurrentLimit {
 		return fmt.Errorf("%w: max concurrent recordings must be between 1 and %d", ErrInvalidConfig, maxConcurrentLimit)
@@ -499,12 +505,14 @@ func (r *Recorder) reportError(operation string) {
 // taps in the router so a copy of the channel's audio and video reaches the
 // process.
 func (r *Recorder) Start(ctx context.Context, channelID int64, router TapRouter) (_ *Session, retErr error) {
-	return r.start(ctx, channelID, router, "", nil)
+	return r.start(ctx, channelID, router, "", nil, nil)
 }
 
 // start owns one process. ChannelRecorder supplies exactly one media kind for
 // each source segment, so FFmpeg never waits for an absent second input.
-func (r *Recorder) start(ctx context.Context, channelID int64, router TapRouter, kind string, expectedRoot *os.Root) (_ *Session, retErr error) {
+// reserve, when set, is told the output file name after the files exist and
+// before ffmpeg starts; an error aborts the start and removes the files.
+func (r *Recorder) start(ctx context.Context, channelID int64, router TapRouter, kind string, expectedRoot *os.Root, reserve func(outputName string) error) (_ *Session, retErr error) {
 	defer func() {
 		if retErr != nil {
 			r.reportError("start")
@@ -620,6 +628,11 @@ func (r *Recorder) start(ctx context.Context, channelID int64, router TapRouter,
 	}
 	if err := verifyRecordingRoot(recordingDir, root); err != nil {
 		return nil, err
+	}
+	if reserve != nil {
+		if err := reserve(outputName); err != nil {
+			return nil, err
+		}
 	}
 
 	processCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -1493,7 +1506,15 @@ func (r *Recorder) monitor(s *Session, processResult *processWait) {
 		r.logger.Warn("recording cleanup completed after stop deadline", fields...)
 	}
 
-	if !s.stopping.Load() {
+	if !s.stopping.Load() && waitErr == nil && r.cfg.MaxSeconds > 0 {
+		// ffmpeg ends cleanly once -t is reached; finalize already ran as for a stop.
+		r.logger.Info("recording reached its maximum duration",
+			zap.Int64("channel_id", s.channelID), zap.Int("max_seconds", r.cfg.MaxSeconds))
+		if resultErr := s.result(); resultErr != nil {
+			r.logger.Warn("recording cleanup failed after reaching its maximum duration",
+				zap.Int64("channel_id", s.channelID), zap.String("output", s.filePath), zap.Error(resultErr))
+		}
+	} else if !s.stopping.Load() {
 		r.reportError("unexpected_exit")
 		fields := []zap.Field{
 			zap.Int64("channel_id", s.channelID),
@@ -1803,6 +1824,9 @@ func (r *Recorder) buildStreamArgs(sdpPath, outPath, kind string) []string {
 	}
 	if kind != "audio" {
 		args = append(args, r.cfg.VideoArgs...)
+	}
+	if r.cfg.MaxSeconds > 0 {
+		args = append(args, "-t", strconv.Itoa(r.cfg.MaxSeconds))
 	}
 	return append(args, "-n", outPath)
 }

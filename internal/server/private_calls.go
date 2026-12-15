@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,8 +43,11 @@ func (s *TCPServer) handlePrivateCall(ctx context.Context, client *Client, frame
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "private calls unavailable")
 		}
 		if request.Action == "history" {
-			s.privateCallsMu.Lock()
-			defer s.privateCallsMu.Unlock()
+			if s.chatRate != nil && !s.chatRate.allowLimit("call-history:"+client.UniqueID, time.Now(), 4) {
+				return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "call history rate limit exceeded")
+			}
+			// Database work stays outside privateCallsMu so history reads
+			// cannot stall call signaling; the lock only covers the live overlay.
 			var history []netproto.CallSession
 			var err error
 			next := ""
@@ -65,11 +69,12 @@ func (s *TCPServer) handlePrivateCall(ctx context.Context, client *Client, frame
 			if err != nil {
 				return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "call history unavailable")
 			}
+			stored := slices.Clone(history)
+			s.privateCallsMu.Lock()
 			for i := range history {
-				stored := history[i]
-				if live, found := s.privateCalls[stored.ID]; found {
+				if live, found := s.privateCalls[history[i].ID]; found {
 					history[i] = live
-				} else if stored.EndedAt == 0 {
+				} else if history[i].EndedAt == 0 {
 					history[i].Revision++
 					history[i].EndedAt = time.Now().Unix()
 					for j := range history[i].Participants {
@@ -81,7 +86,12 @@ func (s *TCPServer) handlePrivateCall(ctx context.Context, client *Client, frame
 						}
 					}
 				}
-				if history[i].Revision > stored.Revision {
+			}
+			s.privateCallsMu.Unlock()
+			// SavePrivateCall only applies a higher revision, so a repair racing
+			// a call that ended meanwhile cannot overwrite the real end.
+			for i := range history {
+				if history[i].Revision > stored[i].Revision {
 					if err := backend.SavePrivateCall(ctx, history[i]); err != nil {
 						return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "call history recovery unavailable")
 					}
@@ -95,85 +105,114 @@ func (s *TCPServer) handlePrivateCall(ctx context.Context, client *Client, frame
 			}
 			return s.roleAction(ctx, client, 0, authorization.Connect, func(ctx context.Context) error { return s.startPrivateCall(ctx, client, request, backend) })
 		}
-		s.privateCallsMu.Lock()
-		defer s.privateCallsMu.Unlock()
-		call, found := s.privateCalls[request.ID]
-		participant, member := call.Participant(client.UniqueID)
-		// A callee ringing on several devices is unbound: any of its sessions
-		// may read, accept or decline; the answering session binds.
-		unbound := participant.ClientID == "" && participant.State == "ringing"
-		if !found || !member || (participant.ClientID != client.ID && !unbound) {
-			if found && member && request.Action == "get" {
-				view := projectCall(call, client)
-				return s.writeCommittedReply(client, netproto.MsgCallResult, netproto.CallResult{Action: "get", Call: &view})
-			}
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, netproto.ErrCallDenied.Error())
+		return s.changePrivateCall(ctx, client, request, backend)()
+	})
+}
+
+// changePrivateCall checks and applies one action on a live call under
+// privateCallsMu and returns the reply, which the caller writes after the
+// lock is released: a session that stopped reading must not hold up every
+// other call action and disconnect cleanup for the write ceiling.
+//
+// A state change is computed, saved and published without releasing the
+// lock. SavePrivateCall ignores a revision that is not higher than the stored
+// one, so two changes computed from the same state would leave the store and
+// the live call disagreeing, and a change whose save failed must not be
+// published.
+func (s *TCPServer) changePrivateCall(ctx context.Context, client *Client, request netproto.CallRequest, backend privateCallStore) func() error {
+	refuse := func(code uint16, message string) func() error {
+		return func() error { return s.sendErrorFor(client, requestOrigin(ctx), code, message) }
+	}
+	answer := func(call netproto.CallSession) func() error {
+		view := projectCall(call, client)
+		return func() error {
+			return s.writeCommittedReply(client, netproto.MsgCallResult, netproto.CallResult{Action: request.Action, Call: &view})
 		}
-		if unbound && request.Action != "get" && request.Action != "accept" && request.Action != "decline" {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, netproto.ErrCallDenied.Error())
+	}
+	s.privateCallsMu.Lock()
+	defer s.privateCallsMu.Unlock()
+	call, found := s.privateCalls[request.ID]
+	participant, member := call.Participant(client.UniqueID)
+	// A callee ringing on several devices is unbound: any of its sessions
+	// may read, accept or decline; the answering session binds.
+	unbound := participant.ClientID == "" && participant.State == "ringing"
+	if !found || !member || (participant.ClientID != client.ID && !unbound) {
+		if found && member && request.Action == "get" {
+			return answer(call)
 		}
-		if request.Action == "signal" {
-			if s.callSignalRate != nil && !s.callSignalRate.allow(client.UniqueID, time.Now()) {
-				return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "call signal rate limit exceeded")
-			}
-			if call.EndedAt != 0 || participant.State != "accepted" {
-				return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, netproto.ErrCallDenied.Error())
-			}
-			target, found := call.Participant(request.Target)
-			if !found || target.State != "accepted" || target.UniqueID == client.UniqueID || len(request.Signal) > 96000 {
-				return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "invalid call signal")
-			}
-			raw, err := base64.StdEncoding.Strict().DecodeString(request.Signal)
-			if err != nil || len(raw) < 40 || base64.StdEncoding.EncodeToString(raw) != request.Signal {
-				return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "invalid encrypted call signal")
-			}
-			payload, err := eventEnvelope(eventPrivateCallSignal, netproto.CallSignal{CallID: call.ID, From: client.UniqueID, To: target.UniqueID, Body: request.Signal})
-			if err != nil {
-				return err
-			}
-			if s.deps.Broadcast == nil {
-				return errors.New("call broadcaster unavailable")
-			}
+		return refuse(errCodePermissionDenied, netproto.ErrCallDenied.Error())
+	}
+	if unbound && request.Action != "get" && request.Action != "accept" && request.Action != "decline" {
+		return refuse(errCodePermissionDenied, netproto.ErrCallDenied.Error())
+	}
+	switch request.Action {
+	case "get":
+	case "signal":
+		if s.callSignalRate != nil && !s.callSignalRate.allow(client.UniqueID, time.Now()) {
+			return refuse(errCodeMalformed, "call signal rate limit exceeded")
+		}
+		if call.EndedAt != 0 || participant.State != "accepted" {
+			return refuse(errCodePermissionDenied, netproto.ErrCallDenied.Error())
+		}
+		target, found := call.Participant(request.Target)
+		if !found || target.State != "accepted" || target.UniqueID == client.UniqueID || len(request.Signal) > 96000 {
+			return refuse(errCodeMalformed, "invalid call signal")
+		}
+		raw, err := base64.StdEncoding.Strict().DecodeString(request.Signal)
+		if err != nil || len(raw) < 40 || base64.StdEncoding.EncodeToString(raw) != request.Signal {
+			return refuse(errCodeMalformed, "invalid encrypted call signal")
+		}
+		payload, err := eventEnvelope(eventPrivateCallSignal, netproto.CallSignal{CallID: call.ID, From: client.UniqueID, To: target.UniqueID, Body: request.Signal})
+		if err != nil {
+			return func() error { return err }
+		}
+		if s.deps.Broadcast == nil {
+			return func() error { return errors.New("call broadcaster unavailable") }
+		}
+		reply := answer(call)
+		// The delivery checks the call again; a signal queued for a call
+		// that ended meanwhile is dropped there.
+		return func() error {
 			if err := s.deps.Broadcast.BroadcastToClient(target.ClientID, payload); err != nil {
 				return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "call peer unavailable")
 			}
-		} else if request.Action != "get" {
-			if request.Action == "accept" && !s.roleAllowed(ctx, client, 0, authorization.Connect) {
-				return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "calling is not permitted")
-			}
-			// A session belongs to at most one live call: binding it to a
-			// second would overwrite the first binding, leaving that call
-			// with an accepted participant disconnect cleanup never removes.
-			if request.Action == "accept" {
-				if bound := s.privateCallByClient[client.ID]; bound != "" && bound != call.ID {
-					return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "this session is already in another call")
-				}
-			}
-			next, err := call.Change(client.UniqueID, request.Action, time.Now().Unix())
-			if err != nil {
-				return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, err.Error())
-			}
-			if unbound && request.Action == "accept" {
-				key, published := s.senderDMKey(client)
-				if !published {
-					return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, errCallKeyUnavailable.Error())
-				}
-				for i := range next.Participants {
-					if next.Participants[i].UniqueID == client.UniqueID {
-						next.Participants[i].ClientID, next.Participants[i].PublicKey = client.ID, key
-						next.Participants[i].DeviceID = client.currentDeviceID()
-					}
-				}
-			}
-			if err := backend.SavePrivateCall(ctx, next); err != nil {
-				return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "call change could not be saved")
-			}
-			s.publishPrivateCallLocked(next)
-			call = next
+			return reply()
 		}
-		view := projectCall(call, client)
-		return s.writeCommittedReply(client, netproto.MsgCallResult, netproto.CallResult{Action: request.Action, Call: &view})
-	})
+	default:
+		if request.Action == "accept" && !s.roleAllowed(ctx, client, 0, authorization.Connect) {
+			return refuse(errCodePermissionDenied, "calling is not permitted")
+		}
+		// A session belongs to at most one live call: binding it to a
+		// second would overwrite the first binding, leaving that call
+		// with an accepted participant disconnect cleanup never removes.
+		if request.Action == "accept" {
+			if bound := s.privateCallByClient[client.ID]; bound != "" && bound != call.ID {
+				return refuse(errCodePermissionDenied, "this session is already in another call")
+			}
+		}
+		next, err := call.Change(client.UniqueID, request.Action, time.Now().Unix())
+		if err != nil {
+			return refuse(errCodeMalformed, err.Error())
+		}
+		if unbound && request.Action == "accept" {
+			key, published := s.senderDMKey(client)
+			if !published {
+				return refuse(errCodeUnavailable, errCallKeyUnavailable.Error())
+			}
+			for i := range next.Participants {
+				if next.Participants[i].UniqueID == client.UniqueID {
+					next.Participants[i].ClientID, next.Participants[i].PublicKey = client.ID, key
+					next.Participants[i].DeviceID = client.currentDeviceID()
+				}
+			}
+		}
+		if err := backend.SavePrivateCall(ctx, next); err != nil {
+			return refuse(errCodeUnavailable, "call change could not be saved")
+		}
+		s.publishPrivateCallLocked(next)
+		call = next
+	}
+	return answer(call)
 }
 
 // projectCall shows a session its account's participation: once another
@@ -190,24 +229,47 @@ func projectCall(call netproto.CallSession, client *Client) netproto.CallSession
 	return view
 }
 
-// callTargets lists the sessions a callee can ring on. bindable is the one
-// session to bind at once when it is the account's only way to answer.
-// callTargets returns the callee's sessions the caller may ring. hidden
-// reports that the callee is online but every session failed the caller's
-// visibility or connect authorization: such an account must not be reached
-// through push either, or push availability would override the rejection.
-func (s *TCPServer) callTargets(e *authorization.RoleEvaluator, caller *Client, uid string) (sessions []*Client, hidden bool) {
+// callTargets returns the callee's sessions the caller may ring, and those
+// the caller may not see (presence privacy or channel visibility). The hidden
+// ones count as absent: the callee is then rung like an offline account and
+// they get no events of the call, so a start answers the same whether or not
+// they are connected.
+func (s *TCPServer) callTargets(e *authorization.RoleEvaluator, caller *Client, uid string) (sessions, hidden []*Client) {
 	for _, target := range s.sessionsOf(uid) {
-		if !target.isAuthed() || target.userID() <= 0 || target.rulesBlocked() || s.privateCallByClient[target.ID] != "" {
+		if !target.isAuthed() || target.userID() <= 0 {
 			continue
 		}
-		if !s.rolePokeTargetVisible(e, caller, target.ID) || !e.Evaluate(target.userID(), 0, authorization.Connect).Allowed {
-			hidden = true
+		if !s.rolePokeTargetVisible(e, caller, target.ID) {
+			hidden = append(hidden, target)
+			continue
+		}
+		if target.rulesBlocked() || s.privateCallByClient[target.ID] != "" {
 			continue
 		}
 		sessions = append(sessions, target)
 	}
-	return sessions, hidden && len(sessions) == 0
+	return sessions, hidden
+}
+
+// calleeAccountID resolves a callee's registered account, from a session
+// when it is online and from the account store otherwise, so a Connect check
+// on it does not depend on whether it is online.
+func (s *TCPServer) calleeAccountID(ctx context.Context, uid string) (int64, bool) {
+	for _, session := range s.sessionsOf(uid) {
+		if id := session.userID(); id > 0 {
+			return id, true
+		}
+	}
+	if s.deps.Auth == nil {
+		return 0, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	user, err := s.deps.Auth.LookupUser(ctx, uid)
+	if err != nil || user == nil {
+		return 0, false
+	}
+	return user.ID, true
 }
 
 // pushReachable reports whether a callee has phones that push can ring.
@@ -230,6 +292,14 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 	if !published {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, errCallKeyUnavailable.Error())
 	}
+	// A direct call names its callee up front: resolve the account before the
+	// call locks. A group's members are known only inside the store call.
+	accounts := map[string]int64{}
+	if request.Target != "" {
+		if id, ok := s.calleeAccountID(ctx, request.Target); ok {
+			accounts[request.Target] = id
+		}
+	}
 	s.roleMetadataMu.Lock()
 	defer s.roleMetadataMu.Unlock()
 	s.privateCallsMu.Lock()
@@ -241,8 +311,9 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 		s.privateCallByClient = map[string]string{}
 	}
 	if s.privateCallByClient[client.ID] != "" || len(s.privateCalls) >= 1024 {
-		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "already in a call or call capacity reached")
+		return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "already in a call or call capacity reached")
 	}
+	hidden := map[string]bool{}
 	build := func(uids []string) (netproto.CallSession, error) {
 		now := time.Now().Unix()
 		call := netproto.CallSession{ID: uuid.NewString(), ConversationID: request.ConversationID, Caller: client.UniqueID, CreatedAt: now, RingUntil: now + 30, Revision: 1, KeyBinding: true, Participants: []netproto.CallParticipant{{UniqueID: client.UniqueID, ClientID: client.ID, State: "accepted", PublicKey: callerKey, DeviceID: client.currentDeviceID()}}}
@@ -251,9 +322,16 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 			if uid == client.UniqueID {
 				continue
 			}
-			sessions, hidden := s.callTargets(e, client, uid)
-			if hidden {
+			account, known := accounts[uid]
+			if !known && request.ConversationID != "" {
+				account, known = s.calleeAccountID(ctx, uid)
+			}
+			if !known || !e.Evaluate(account, 0, authorization.Connect).Allowed {
 				continue
+			}
+			sessions, unseen := s.callTargets(e, client, uid)
+			for _, session := range unseen {
+				hidden[session.ID] = true
 			}
 			phones := s.pushReachable(uid)
 			switch {
@@ -294,13 +372,19 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 	}
 	if err != nil {
 		if errors.Is(err, errCallKeyUnavailable) {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, err.Error())
+			return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodeUnavailable, err.Error())
 		}
-		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "call unavailable: no available participants or storage failure")
+		return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "call unavailable: no available participants or storage failure")
+	}
+	if len(hidden) > 0 {
+		if s.privateCallHidden == nil {
+			s.privateCallHidden = map[string]map[string]bool{}
+		}
+		s.privateCallHidden[call.ID] = hidden
 	}
 	s.publishPrivateCallLocked(call)
 	time.AfterFunc(30*time.Second, func() { s.expirePrivateCall(call.ID) })
-	return s.writeCommittedReply(client, netproto.MsgCallResult, netproto.CallResult{Action: "start", Call: &call})
+	return s.writeMetadataReply(client, netproto.MsgCallResult, netproto.CallResult{Action: "start", Call: &call})
 }
 
 // Caller holds privateCallsMu. Events carry only an invalidation; clients fetch
@@ -322,11 +406,13 @@ func (s *TCPServer) publishPrivateCallLocked(call netproto.CallSession) {
 		payload, err := eventEnvelope(eventPrivateCall, map[string]string{"id": call.ID})
 		if err == nil {
 			// Every session of every participant: devices that did not
-			// answer must stop ringing.
+			// answer must stop ringing. A session the caller could not see
+			// at the start gets none unless it joined the call itself.
 			sent := map[string]bool{}
+			hidden := s.privateCallHidden[call.ID]
 			for _, participant := range call.Participants {
 				for _, session := range s.sessionsOf(participant.UniqueID) {
-					if !sent[session.ID] {
+					if !sent[session.ID] && (!hidden[session.ID] || participant.ClientID == session.ID) {
 						sent[session.ID] = true
 						_ = s.deps.Broadcast.BroadcastToClient(session.ID, payload)
 					}
@@ -423,6 +509,7 @@ func (s *TCPServer) retirePrivateCall(id string) {
 		return
 	}
 	delete(s.privateCalls, id)
+	delete(s.privateCallHidden, id)
 }
 
 func (s *TCPServer) disconnectPrivateCall(clientID string) {

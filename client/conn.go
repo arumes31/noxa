@@ -15,11 +15,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"noxa/internal/auth"
+	"noxa/internal/framecrypt"
 	"noxa/internal/netproto"
 	"noxa/internal/tlscert"
 	"noxa/internal/version"
@@ -86,24 +88,53 @@ type connManager struct {
 	connEpoch                    uint64
 	addr                         string // control address (tab info)
 	clientID                     string
-	uniqueID                     string
-	deviceID                     string              // linked device of this session (devices_v1)
-	callMediaCache               callMediaStateCache // call state behind call media-key targets (#12)
-	supportsDevices              bool
-	supportsWebLogin             bool
-	supportsLinkPreview          bool
-	supportsDMDevices            bool                      // per-device direct messages (dm_devices_v1)
-	activityReportedAt           time.Time                 // last input report (devices_v1)
-	deviceLinks                  map[string]deviceLinkKeys // links created by this session
-	nickname                     string
-	displayName                  string // requested public name; separate from the account login
-	isGuest                      bool
+	// resumeToken continues this session after a lost connection or an
+	// update restart. Memory only: never persisted or given to the renderer.
+	resumeToken string
+	// supportsHandover: the server keeps an update handover login in standby
+	// until it commits (handover_v1).
+	supportsHandover bool
+	// fastHeartbeat: the server watches this connection's fast heartbeat
+	// (heartbeat_fast_v1), so ping every netproto.FastHeartbeatInterval.
+	fastHeartbeat bool
+	// handoverBegin, set only on an update handover login, is called once the
+	// server holds the login in standby; true commits it.
+	handoverBegin func() bool
+	// handoverCommitted: the server accepted this login's handover commit, so
+	// the session lives here now even if the connection setup fails later.
+	handoverCommitted   bool
+	uniqueID            string
+	deviceID            string              // linked device of this session (devices_v1)
+	callMediaCache      callMediaStateCache // call state behind call media-key targets (#12)
+	callSignalMu        sync.Mutex          // paces call signals (paceCallSignal)
+	callSignalNext      time.Time
+	supportsDevices     bool
+	supportsWebLogin    bool
+	supportsLinkPreview bool
+	supportsSpokenNames bool
+	supportsShield      bool
+	supportsDMDevices   bool                      // per-device direct messages (dm_devices_v1)
+	activityReportedAt  time.Time                 // last input report (devices_v1)
+	deviceLinks         map[string]deviceLinkKeys // links created by this session
+	nickname            string
+	displayName         string // requested public name; separate from the account login
+	isGuest             bool
 	// keyless: an ephemeral "guest:" session without an identity key (only a
 	// third-party client can get one: the desktop always signs in with its key).
 	keyless bool
 	// supportsMediaE2EE: the server requires end-to-end encrypted channel
 	// media and supports its key transport (Task 2).
 	supportsMediaE2EE bool
+	// Native screen share (native_share.go): server capability, the running
+	// share and the mirrored "self|screen" media keys of this session.
+	supportsNativeMediaPeer bool
+	nativeShare             *nativeShare
+	nativeKeyring           *framecrypt.Encryptor
+	nativeAudioKeyring      *framecrypt.Encryptor
+	nativeCallKeys          *nativeCallKeys // the private call's "self|screen" keys
+	detachedNative          []*nativeShare  // detached with their connection, closed by finishDetach
+	// mediaKeyFailures: when each key send failure code was last logged.
+	mediaKeyFailures map[string]time.Time
 	// ratchetWake: the server's olm_pending doorbell wakes the drain loop.
 	ratchetWake        chan struct{}
 	authorizationModel string
@@ -119,6 +150,7 @@ type connManager struct {
 	// AuthResponse (nil = use client defaults).
 	iceServers          []netproto.ICEServer
 	managedRelay        bool
+	recommendedVersion  string // the server's recommended client version from AUTH
 	relayLease          netproto.RelayResponse
 	relayRefreshAt      time.Time
 	mediaLimits         netproto.MediaLimits
@@ -133,9 +165,15 @@ type connManager struct {
 
 	// E2EE chat (wave 4b): peer key cache + per-scope channel keys.
 	pubKeys           *pubKeyCache
+	legacyDMs         legacyDMReplay
 	scopeKeys         *scopeKeyStore
 	confirmPeerChange func(server, uid, oldFingerprint, newFingerprint string) bool
 	decryptSem        chan struct{}
+
+	// attachmentSlotCh limits concurrent attachment downloads (see attachmentSlots).
+	attachmentSlotsOnce sync.Once
+	attachmentSlotCh    chan struct{}
+
 	// dmDevices caches verified device lists per account (dm_devices_v1).
 	dmDevices dmDeviceCache
 	// dmChanges persists a received direct-message edit or deletion and
@@ -146,12 +184,13 @@ type connManager struct {
 	// in-memory transports, store dir, protection). Every authenticated
 	// session uses the new protocol (ratchetDefault); supportsOlm records the
 	// server's capability. ratchetSess is the consumer of the current
-	// (conn, epoch); ratchetProject persists its records (App).
+	// (conn, epoch); ratchetProject persists its records (App): one live
+	// record, or the whole archive replayed at session start.
 	ratchetCfg     *ratchetConfig
 	ratchetDefault bool
 	supportsOlm    bool
 	ratchetSess    *ratchetSession
-	ratchetProject func(m *connManager, r RatchetRecord, isNew bool)
+	ratchetProject func(m *connManager, records []RatchetRecord, isNew bool)
 	// dmTTL returns a direct conversation's disappearing-messages timer
 	// (App, dm_disappearing.go); nil = off.
 	dmTTL func(peer string) int64
@@ -178,6 +217,8 @@ type connManager struct {
 	debugFrames bool
 
 	// Transport security (wave 4a): TLS with TOFU fingerprint pinning.
+	// quicDisabled reports the user's "use QUIC" setting; nil means enabled.
+	quicDisabled func() bool
 	// allowPlaintext permits falling back to plaintext for dev servers.
 	// knownServers nil disables verification (tests, tools).
 	allowPlaintext bool
@@ -244,6 +285,12 @@ const (
 	defaultHeartbeatInterval = 15 * time.Second
 	defaultReadTimeout       = 45 * time.Second
 	defaultWriteTimeout      = 10 * time.Second
+	// minUploadBytesPerSecond extends a frame's write deadline by its size.
+	minUploadBytesPerSecond = 4096
+	// fastReadTimeout replaces the read timeout on a fast-heartbeat connection,
+	// whose server answers a ping every 1.5 s. It stays above the server's own
+	// 5 s window and tolerates a slow server handler delaying the pong.
+	fastReadTimeout = 10 * time.Second
 )
 
 func newConnManager(wailsCtx context.Context) *connManager {
@@ -309,48 +356,11 @@ func (m *connManager) dialEndpoint(ctx context.Context, addr, trustAddr string) 
 			return nil, trustStoreUnavailable("normalize server address %q: %v", addr, err)
 		}
 	}
-	var fingerprint string
-	var peerCertificateDER []byte
-	var firstSeen bool
-	var certNotBefore time.Time
-	var certNotAfter time.Time
-	tlsConf := &tls.Config{
-		// #nosec G402 -- VerifyConnection enforces the TOFU pin on every full or resumed handshake.
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS13,
-		CurvePreferences:   tlscert.CurvePreferences(),
-		VerifyConnection: func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 0 {
-				return fmt.Errorf("server presented no TLS certificate")
-			}
-			leaf := state.PeerCertificates[0]
-			fingerprint = tlscert.FingerprintDER(leaf.Raw)
-			peerCertificateDER = append(peerCertificateDER[:0], leaf.Raw...)
-			certNotBefore = leaf.NotBefore
-			certNotAfter = leaf.NotAfter
-			if ks == nil {
-				return nil
-			}
-			status, err := ks.verify(canonicalAddr, fingerprint)
-			if err != nil {
-				return fmt.Errorf("TLS trust store unavailable: %w", err)
-			}
-			switch status {
-			case trustUnknown:
-				firstSeen = true
-				return nil
-			case trustMismatch:
-				return errFingerprintMismatch
-			default:
-				return nil
-			}
-		},
-	}
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: 5 * time.Second},
-		Config:    tlsConf,
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	useQUIC := m.quicDisabled == nil || !m.quicDisabled()
+	dialed := dialPinned(ctx, addr, ks, canonicalAddr, useQUIC)
+	conn, err := dialed.conn, dialed.err
+	fingerprint, peerCertificateDER, firstSeen := dialed.fingerprint, dialed.certDER, dialed.firstSeen
+	certNotBefore, certNotAfter := dialed.notBefore, dialed.notAfter
 	if err == nil {
 		if ks != nil && firstSeen {
 			if err := ks.trust(canonicalAddr, fingerprint); err != nil {
@@ -465,7 +475,7 @@ func (m *connManager) connectNamed(addr, nickname, displayName, password, server
 			ServerPassword:  serverPassword,
 			PublicKey:       id.PublicKey,
 			X25519PublicKey: encPub,
-		}, nil)
+		}, loginSigner(id)) // proves PublicKey (Authenticate.PublicKeyProof)
 	}
 
 	// Guest login with the client's own identity (key-derived unique ID). The
@@ -486,28 +496,31 @@ func (m *connManager) connectNamed(addr, nickname, displayName, password, server
 	}, loginSigner(id))
 }
 
-// loginSigner answers a login challenge: domain-separated and fixed-size
-// only, so a server can never obtain a signature over a transcript of its
-// choosing (a device approval or link binding statement).
+// loginSigner answers a login challenge: domain-separated, fixed-size and
+// bound to one server, so a server can never obtain a signature over a
+// transcript of its choosing (a device approval or link binding statement)
+// or one that signs this identity in anywhere else.
 func loginSigner(id *identity) challengeSigner {
-	return func(challenge []byte) ([]byte, string, error) {
-		sig, err := auth.SignLoginChallenge(id.PrivateKey, challenge)
+	return func(serverBinding string, challenge []byte) ([]byte, string, error) {
+		sig, err := auth.SignLoginChallenge(id.PrivateKey, serverBinding, challenge)
 		return sig, id.PublicKey, err
 	}
 }
 
-// errServerLoginOutdated: the server does not advertise the domain-separated
+// errServerLoginOutdated: the server does not advertise the server-bound
 // login scheme, so this client refuses to sign its challenge.
 const errServerLoginOutdated = "this server needs an update: it does not support secure sign-in; ask the administrator to update the server"
 
 // answerChallenge signs a login challenge only under the advertised
-// domain-separated scheme. An older server gets no signature at all (never a
-// raw fallback); the reason is errServerLoginOutdated.
-func answerChallenge(ch netproto.AuthChallenge, signer challengeSigner) ([]byte, string, string) {
-	if ch.Scheme != netproto.AuthChallengeSchemeV1 {
+// server-bound scheme and only for serverBinding, the certificate of this
+// client's own connection (never a value the server sent). Another scheme
+// gets no signature at all (the reason is errServerLoginOutdated), and so
+// does a connection without TLS (auth.ErrNoServerBinding).
+func answerChallenge(ch netproto.AuthChallenge, serverBinding string, signer challengeSigner) ([]byte, string, string) {
+	if ch.Scheme != netproto.AuthChallengeSchemeV2 {
 		return nil, "", errServerLoginOutdated
 	}
-	sig, pub, err := signer(ch.Challenge)
+	sig, pub, err := signer(serverBinding, ch.Challenge)
 	if err != nil {
 		return nil, "", err.Error()
 	}
@@ -515,16 +528,18 @@ func answerChallenge(ch netproto.AuthChallenge, signer challengeSigner) ([]byte,
 }
 
 // loginReasonTerminal reports login refusals that retrying cannot fix: an
-// outdated server, or a challenge this client refuses to sign (a malicious
-// or broken server must not keep the desktop retrying).
+// outdated server, a connection without TLS, or a challenge this client
+// refuses to sign (a malicious or broken server must not keep the desktop
+// retrying).
 func loginReasonTerminal(reason string) bool {
-	return reason == errServerLoginOutdated || reason == auth.ErrUnsafeChallenge.Error()
+	return reason == errServerLoginOutdated || reason == auth.ErrUnsafeChallenge.Error() || reason == auth.ErrNoServerBinding.Error()
 }
 
 // loginReasonRetryable reports refusals that a later attempt can overcome:
-// a server error, the login rate limit, or a server that is restarting (#52).
+// a server error, the login rate limit, busy password checks, or a server
+// that is restarting (#52).
 func loginReasonRetryable(reason string) bool {
-	if reason == "internal error" || reason == "too many failed logins, try again later" {
+	if reason == "internal error" || reason == "too many failed logins, try again later" || reason == netproto.ReasonServerBusy {
 		return true
 	}
 	_, restarting := netproto.ParseRestartingReason(reason)
@@ -542,9 +557,10 @@ func solvePowChallenge(ch netproto.PowChallenge) (uint64, bool) {
 	return netproto.SolvePow(ctx, ch)
 }
 
-// challengeSigner signs a server challenge and returns the signature and
-// the public key to present in AuthSignature.
-type challengeSigner func(challenge []byte) (signature []byte, publicKey string, err error)
+// challengeSigner signs a server challenge for the server named by
+// serverBinding and returns the signature and the public key to present in
+// AuthSignature.
+type challengeSigner func(serverBinding string, challenge []byte) (signature []byte, publicKey string, err error)
 
 // connectWith dials and authenticates using the given Authenticate message.
 // When the server replies with a challenge and signer is non-nil, the
@@ -553,10 +569,22 @@ type challengeSigner func(challenge []byte) (signature []byte, publicKey string,
 func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, signer challengeSigner) string {
 	m.mu.Lock()
 	m.reconnectTerminal = false
+	authMsg.ResumeToken = m.resumeToken
+	handoverBegin := m.handoverBegin
+	heartbeat := m.heartbeatInterval > 0
+	m.handoverBegin = nil // one handover attempt; later logins are ordinary
+	m.handoverCommitted = false
 	m.mu.Unlock()
 	authMsg.AuthorizationModels = []string{netproto.AuthorizationModelRolesV1}
 	authMsg.ClientVersion = version.Short()
-	authMsg.ClientFeatures = []string{netproto.ClientFeaturePow, netproto.ClientFeatureRetryHint}
+	authMsg.ClientFeatures = []string{netproto.ClientFeaturePow, netproto.ClientFeatureRetryHint, netproto.ClientFeatureGoodbye, netproto.ClientFeatureResume, netproto.ClientFeatureBusy, netproto.ClientFeatureBoundLogin}
+	if heartbeat { // the server only watches a heartbeat that runs
+		authMsg.ClientFeatures = append(authMsg.ClientFeatures, netproto.ClientFeatureFastHeartbeat)
+	}
+	if handoverBegin != nil {
+		authMsg.Handover = true
+		authMsg.ClientFeatures = append(authMsg.ClientFeatures, netproto.ClientFeatureHandover)
+	}
 	if m.lobbyPrivacyPreference != nil {
 		authMsg.HideLobbyPresence = m.lobbyPrivacyPreference()
 	}
@@ -568,7 +596,23 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 		return err.Error()
 	}
 
-	if err := m.writeConn(conn, netproto.MsgAuthenticate, authMsg); err != nil {
+	// A login proof names the server it is for: the certificate this client
+	// saw on the connection it just opened and checked against its pin. A
+	// plaintext connection has none, so no proof is made on it.
+	_, fingerprint, _ := m.securitySnapshot()
+	serverBinding, _ := ratchetBindingFor(fingerprint, "")
+
+	// A password login proves its identity key: a password-less probe on this
+	// connection fetches a challenge, which the password login then signs.
+	// Servers only bind (and sign with) a proven key, and a probe answered
+	// without a challenge is the answer. Without TLS there is nothing to
+	// sign, so the password login goes out directly and the key stays unproven.
+	proving := authMsg.Password != "" && authMsg.PublicKey != "" && signer != nil && serverBinding != ""
+	pending := authMsg
+	if proving {
+		pending.Password, pending.PublicKey, pending.ResumeToken, pending.Handover = "", "", "", false
+	}
+	if err := m.writeConn(conn, netproto.MsgAuthenticate, pending); err != nil {
 		_ = conn.Close()
 		return err.Error()
 	}
@@ -577,8 +621,14 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 	// asks for one.
 	var resp netproto.AuthResponse
 	powAnswered := false
+	committed := false
 	for {
-		f, err := readOfType(conn, 5*time.Second, netproto.MsgAuthResponse, netproto.MsgAuthChallenge, netproto.MsgPowChallenge)
+		// A commit waits for the server to close the old session first.
+		timeout := 5 * time.Second
+		if committed {
+			timeout = 15 * time.Second
+		}
+		f, err := readOfType(conn, timeout, netproto.MsgAuthResponse, netproto.MsgAuthChallenge, netproto.MsgPowChallenge)
 		if err != nil {
 			_ = conn.Close()
 			return err.Error()
@@ -602,7 +652,7 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 				return "the server asked for an unsupported proof of work"
 			}
 			powAnswered = true
-			retry := authMsg
+			retry := pending
 			retry.PowPrefix, retry.PowNonce = ch.Prefix, nonce
 			if err := m.writeConn(conn, netproto.MsgAuthenticate, retry); err != nil {
 				_ = conn.Close()
@@ -610,8 +660,27 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 			}
 			continue
 		}
+		if netproto.MessageType(f.Type) == netproto.MsgAuthChallenge && proving {
+			proving = false
+			var ch netproto.AuthChallenge
+			if err := netproto.Decode(f, &ch); err != nil {
+				_ = conn.Close()
+				return err.Error()
+			}
+			// A challenge this client will not sign leaves the login unproven,
+			// as before; the password still decides.
+			if sig, _, reason := answerChallenge(ch, serverBinding, signer); reason == "" {
+				authMsg.PublicKeyProof = sig
+			}
+			pending = authMsg
+			if err := m.writeConn(conn, netproto.MsgAuthenticate, pending); err != nil {
+				_ = conn.Close()
+				return err.Error()
+			}
+			continue
+		}
 		if netproto.MessageType(f.Type) == netproto.MsgAuthChallenge {
-			if signer == nil {
+			if signer == nil || authMsg.Password != "" {
 				_ = conn.Close()
 				return "server requested a challenge but no identity is available"
 			}
@@ -620,7 +689,7 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 				_ = conn.Close()
 				return err.Error()
 			}
-			sig, pub, reason := answerChallenge(ch, signer)
+			sig, pub, reason := answerChallenge(ch, serverBinding, signer)
 			if reason != "" {
 				_ = conn.Close()
 				if loginReasonTerminal(reason) {
@@ -639,9 +708,58 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 			}
 			continue
 		}
+		resp = netproto.AuthResponse{} // a commit reply replaces the standby one
 		if err := netproto.Decode(f, &resp); err != nil {
 			_ = conn.Close()
 			return err.Error()
+		}
+		if proving && !resp.OK && resp.Reason == netproto.ReasonNoServerBinding {
+			// TLS ends at a proxy: the server has nothing to bind a proof to.
+			// The password still decides; the key stays unproven.
+			proving = false
+			pending = authMsg
+			if err := m.writeConn(conn, netproto.MsgAuthenticate, pending); err != nil {
+				_ = conn.Close()
+				return err.Error()
+			}
+			continue
+		}
+		if resp.OK && resp.Standby && handoverBegin != nil && !committed {
+			// Standby: the old process keeps the session until this commit.
+			if !handoverBegin() {
+				_ = conn.Close()
+				return "update handover cancelled"
+			}
+			committed = true
+			// From here on the session may already live here: never hand it
+			// back, whether or not the reply arrives (its token stays valid).
+			m.mu.Lock()
+			m.handoverCommitted = true
+			m.mu.Unlock()
+			if err := m.writeConn(conn, netproto.MsgHandoverCommit, struct{}{}); err != nil {
+				_ = conn.Close()
+				return err.Error()
+			}
+			continue
+		}
+		if resp.Standby {
+			_ = conn.Close()
+			return netproto.ReasonHandoverUnavailable
+		}
+		if resp.OK && handoverBegin != nil && !committed {
+			// A server that ignored the standby request already moved the
+			// session here: keep it like a commit, never as a plain login.
+			m.mu.Lock()
+			m.handoverCommitted = true
+			m.mu.Unlock()
+		}
+		if resp.OK {
+			// Keep the issued token before anything else can fail: the server
+			// now holds this session (after a handover commit, the only one)
+			// under it, and a resume needs it.
+			m.mu.Lock()
+			m.resumeToken = resp.ResumeToken
+			m.mu.Unlock()
 		}
 		if resp.OK && resp.MediaLimitsRevision != 0 && !hasCompleteAuthMediaLimits(f) {
 			m.markReconnectTerminal()
@@ -702,11 +820,14 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 	m.rulesPending = false
 	m.addr = addr
 	m.clientID = resp.ClientID
+	m.resumeToken = resp.ResumeToken
 	m.uniqueID = resp.UniqueID
 	m.deviceID = resp.DeviceID
 	m.supportsDevices = slices.Contains(resp.Capabilities, netproto.CapabilityDevices)
 	m.supportsWebLogin = slices.Contains(resp.Capabilities, netproto.CapabilityWebLogin)
 	m.supportsLinkPreview = slices.Contains(resp.Capabilities, netproto.CapabilityLinkPreview)
+	m.supportsSpokenNames = slices.Contains(resp.Capabilities, netproto.CapabilitySpokenNames)
+	m.supportsShield = slices.Contains(resp.Capabilities, netproto.CapabilityIngressShield)
 	m.supportsDMDevices = m.supportsDevices && slices.Contains(resp.Capabilities, netproto.CapabilityDMDevices)
 	m.applySecureAuthLocked(resp, authMsg.Anonymous)
 	m.activityReportedAt = time.Time{}
@@ -726,8 +847,16 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 	m.supportsStreamCodecRefresh = slices.Contains(resp.Capabilities, netproto.CapabilityStreamCodecRefresh)
 	m.supportsStreamReceiverRecovery = slices.Contains(resp.Capabilities, netproto.CapabilityStreamReceiverRecovery)
 	m.supportsConversationActivity = slices.Contains(resp.Capabilities, netproto.CapabilityConversationActivity)
+	m.supportsHandover = slices.Contains(resp.Capabilities, netproto.CapabilityHandover)
+	m.fastHeartbeat = slices.Contains(resp.Capabilities, netproto.CapabilityFastHeartbeat)
 	m.iceServers = resp.ICEServers
+	m.supportsNativeMediaPeer = slices.Contains(resp.Capabilities, netproto.CapabilityNativeMediaPeer)
+	m.nativeKeyring, m.nativeAudioKeyring, m.nativeCallKeys = nil, nil, nil
+	// A native share never outlives its connection's keys.
+	staleNative := m.nativeShare
+	m.nativeShare = nil
 	m.managedRelay = slices.Contains(resp.Capabilities, netproto.CapabilityManagedRelay)
+	m.recommendedVersion = resp.ClientRecommendedVersion
 	m.relayLease = netproto.RelayResponse{}
 	m.relayRefreshAt = time.Time{}
 	m.mediaLimits = netproto.MediaLimits{}
@@ -740,6 +869,9 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 	m.transferEpoch++
 	m.acceptingTransfers = true
 	m.mu.Unlock()
+	if staleNative != nil {
+		staleNative.close()
+	}
 	m.rememberOutboxServer()
 
 	// The KeyPublish above triggers the server to answer with sealed
@@ -762,6 +894,7 @@ func (m *connManager) connectWith(addr string, authMsg netproto.Authenticate, si
 		m.ensureDeviceRegistered(conn)
 		m.approvePasskeyDevices(conn)
 		m.startRatchetRecorded(conn)
+		m.publishKeyClaim(conn)
 	})
 	// Settings may change during authentication. The reader now permits a
 	// confirmed correction without exposing another tab's settings failure.
@@ -853,6 +986,10 @@ func (m *connManager) detachLocked() (net.Conn, []chan requestResult, []net.Conn
 	m.controlQueue = nil
 	// The media-key roster belongs to its connection too.
 	m.mediaRoster, m.mediaRosterLast = nil, nil
+	// So does a native share: finishDetach stops its capture and peer.
+	if m.nativeShare != nil {
+		m.detachedNative, m.nativeShare = append(m.detachedNative, m.nativeShare), nil
+	}
 	// The consumer is fenced by the epoch change; stopping awaits its
 	// in-flight operation (which takes m.mu), so it runs after unlocking.
 	if s := m.takeRatchetLocked(); s != nil {
@@ -871,12 +1008,52 @@ func (m *connManager) disconnect() {
 	conn, waiters, transferConns := m.detachLocked()
 	m.mu.Unlock()
 	if conn != nil {
+		m.sendGoodbye(conn)
 		log.Printf("control connection closed reason=%s epoch=%d", netproto.ControlCloseLocal, epoch)
 	}
 	m.finishDetach(conn, waiters, transferConns, false)
 }
 
+// goodbyeWriteTimeout keeps a quit on a dead network from waiting for the
+// regular write timeout.
+const goodbyeWriteTimeout = 500 * time.Millisecond
+
+// quitForUpdate is set once the process quits to restart into an update, so
+// the goodbyes of the shutdown tell observers it will be back shortly.
+var quitForUpdate atomic.Bool
+
+// sendGoodbye tells the server this close is deliberate, so observers hear a
+// leave rather than a lost connection. Best effort and bounded as a whole: a
+// write stuck on the lock or the wire only changes which cue other users hear.
+func (m *connManager) sendGoodbye(conn net.Conn) {
+	var goodbye netproto.Goodbye
+	if quitForUpdate.Load() {
+		goodbye.Reason = netproto.GoodbyeReasonUpdate
+	}
+	f, err := netproto.Encode(netproto.MsgGoodbye, goodbye)
+	if err != nil {
+		return
+	}
+	deadline := time.Now().Add(goodbyeWriteTimeout)
+	for !m.writeMu.TryLock() {
+		if time.Now().After(deadline) {
+			return // a write is stuck; the close below unblocks it
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	defer m.writeMu.Unlock()
+	_ = conn.SetWriteDeadline(deadline)
+	_ = netproto.WriteFrame(conn, f)
+}
+
 func (m *connManager) finishDetach(conn net.Conn, waiters []chan requestResult, transferConns []net.Conn, emitDisconnected bool) {
+	m.mu.Lock()
+	detached := m.detachedNative
+	m.detachedNative = nil
+	m.mu.Unlock()
+	for _, native := range detached {
+		native.close() // conn is detached: no native offer reaches a later session
+	}
 	if m.pubKeys != nil {
 		m.pubKeys.clear()
 	}
@@ -886,7 +1063,7 @@ func (m *connManager) finishDetach(conn net.Conn, waiters []chan requestResult, 
 	}
 	m.notifyWaiters(waiters, requestResult{err: net.ErrClosed})
 	closeTransfers(transferConns)
-	if emitDisconnected {
+	if emitDisconnected && !deferHandoverDisconnect(m) {
 		m.emit("disconnected", "")
 	}
 }
@@ -991,6 +1168,8 @@ func (m *connManager) writeConn(conn net.Conn, mt netproto.MessageType, msg any)
 		return err
 	}
 	if timeout > 0 {
+		// A large frame (an avatar upload) may cross a slow uplink at a few KiB/s.
+		timeout += time.Duration(len(f.Payload)) * time.Second / minUploadBytesPerSecond
 		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 	}
 	err = netproto.WriteFrame(conn, f)
@@ -1011,6 +1190,9 @@ func (m *connManager) writeConn(conn net.Conn, mt netproto.MessageType, msg any)
 func (m *connManager) heartbeatPeriod() time.Duration {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.fastHeartbeat && m.heartbeatInterval > netproto.FastHeartbeatInterval {
+		return netproto.FastHeartbeatInterval
+	}
 	return m.heartbeatInterval
 }
 
@@ -1128,7 +1310,7 @@ func (m *connManager) requestOn(expected net.Conn, send, reply netproto.MessageT
 		}
 		return f, nil
 	case <-time.After(timeout):
-		if canDrainRequest(send) || isPollRead(send, msg) || isConversationRead(send, msg) || isPrivateCallRead(send, msg) || isStreamDiagnosticsRead(send, msg) {
+		if canDrainRequest(send) || isPollRead(send, msg) || isConversationRead(send, msg) || isPrivateCallRead(send, msg) || isStreamDiagnosticsRead(send, msg) || isShieldRead(send, msg) {
 			m.abandonRequest(conn, reply, ch)
 		} else {
 			// Mutations may have succeeded without a reply. Disconnect until
@@ -1145,7 +1327,7 @@ func canDrainRequest(send netproto.MessageType) bool {
 	switch send {
 	case netproto.MsgLinkPreviewRequest, netproto.MsgRelayRequest, netproto.MsgAvatarGet, netproto.MsgClientInfoQuery, netproto.MsgServerInfoQuery,
 		netproto.MsgServerIconGet, netproto.MsgServerBannerGet, netproto.MsgChannelIconGet,
-		netproto.MsgEmojiGet:
+		netproto.MsgEmojiGet, netproto.MsgSpokenNameGet:
 		return true
 	default:
 		return false
@@ -1210,7 +1392,7 @@ func (m *connManager) readLoop(conn net.Conn) {
 		m.deadlineMu.Lock()
 		_ = conn.SetReadDeadline(m.nextReadDeadline())
 		m.deadlineMu.Unlock()
-		f, err := netproto.ReadFrame(conn)
+		f, err := netproto.ReadFrame(progressReader{conn: conn, m: m})
 		if err != nil {
 			// Intentional closes (Disconnect/CloseTab) end the loop quietly;
 			// only unexpected drops are reported. An old loop may only detach
@@ -1278,7 +1460,11 @@ func (m *connManager) dispatchAccepted(conn net.Conn, epoch uint64, checkSource 
 		}
 		changed := m.mediaLimits != mediaUpdate.MediaLimits
 		m.mediaLimits, m.mediaLimitsRevision = mediaUpdate.MediaLimits, mediaUpdate.Revision
+		native := m.nativeShare
 		m.mu.Unlock()
+		if changed && native != nil {
+			native.applyLimits(mediaUpdate.MediaLimits)
+		}
 		m.teeFrame("in", f)
 		if changed {
 			// An invalidation carries no snapshot that could become stale while
@@ -1373,6 +1559,10 @@ func (m *connManager) dispatchAccepted(conn net.Conn, epoch uint64, checkSource 
 			}
 		}
 	case netproto.MsgICECandidate:
+		var candidate netproto.ICECandidate
+		if netproto.Decode(f, &candidate) == nil && m.routeNativeCandidate(candidate) {
+			return
+		}
 		m.emit("ice", string(f.Payload))
 	case netproto.MsgWebRTCOffer:
 		m.emit("offer", string(f.Payload))
@@ -1432,4 +1622,41 @@ func readOfType(conn net.Conn, timeout time.Duration, wanted ...netproto.Message
 // decodeJSON is a small helper for the bound API.
 func decodeJSON(f *netproto.Frame, v any) error {
 	return json.Unmarshal(f.Payload, v)
+}
+
+// tlsConfig checks the server certificate against the TOFU store on either
+// transport and records it in d.
+func (d *pinnedDial) tlsConfig(ks *knownServers, canonicalAddr string) *tls.Config {
+	return &tls.Config{
+		// #nosec G402 -- VerifyConnection enforces the TOFU pin on every full or resumed handshake.
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+		CurvePreferences:   tlscert.CurvePreferences(),
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return fmt.Errorf("server presented no TLS certificate")
+			}
+			leaf := state.PeerCertificates[0]
+			d.fingerprint = tlscert.FingerprintDER(leaf.Raw)
+			d.certDER = append(d.certDER[:0], leaf.Raw...)
+			d.notBefore = leaf.NotBefore
+			d.notAfter = leaf.NotAfter
+			if ks == nil {
+				return nil
+			}
+			status, err := ks.verify(canonicalAddr, d.fingerprint)
+			if err != nil {
+				return fmt.Errorf("TLS trust store unavailable: %w", err)
+			}
+			switch status {
+			case trustUnknown:
+				d.firstSeen = true
+				return nil
+			case trustMismatch:
+				return errFingerprintMismatch
+			default:
+				return nil
+			}
+		},
+	}
 }

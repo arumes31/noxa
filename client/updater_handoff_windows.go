@@ -447,7 +447,7 @@ func launchRestoredUpdateAttempt(parent context.Context, target string) error {
 	defer readiness.close()
 	// #nosec G204 -- target is the authenticated original executable restored by the updater and hash checked by the caller immediately before each attempt.
 	cmd := exec.CommandContext(context.Background(), target)
-	cmd.Env = updateChildEnvironment(os.Environ(), readiness.address(), readiness.nonce)
+	cmd.Env = restoredChildEnvironment(os.Environ(), readiness.address(), readiness.nonce)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
 		return err

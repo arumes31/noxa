@@ -13,7 +13,11 @@ export function loginFailure(error, request = {}) {
     if (reason === "invalid credentials" || reason === "account password is incorrect") return { kind: "account", field: "login-accountpw", invalid: true };
     if (reason === "authentication failed") return { kind: "authentication", field: "login-accountpw" };
     if (reason === "banned") return { kind: "banned" };
+    // The server appends the ban's reason; show it in its original case.
+    const ban = /^(?:TLS connection failed: )?banned: ([\s\S]+)$/i.exec(text);
+    if (ban) return { kind: "banned", reason: ban[1] };
     if (reason === "too many failed logins, try again later") return { kind: "rateLimit" };
+    if (reason === "server is busy, try again in a moment") return { kind: "busy" };
     if (reason === "server address is required") return { kind: "addressRequired", field: "login-addr", invalid: true };
     if (reason === "nickname is required") return { kind: "nameRequired", field: "login-nick", invalid: true };
     if (reason.startsWith("display name must ")) return { kind: "displayName", field: request.displayName ? "login-display-name" : "login-nick", invalid: true };
@@ -39,7 +43,7 @@ export function loginFailure(error, request = {}) {
 // Coarse category for the connect dialog and support logs. Every kind maps to
 // exactly one category so the UI can show a label and one next step.
 const FAILURE_CATEGORIES = {
-    dns: "dns", certificate: "tls", network: "network", restarting: "network", permission: "permission",
+    dns: "dns", certificate: "tls", network: "network", restarting: "network", busy: "network", permission: "permission",
     serverPassword: "authentication", account: "authentication", authentication: "authentication", banned: "authentication", rateLimit: "authentication", savedPassword: "authentication",
     minimumVersion: "version", version: "version", serverOutdated: "version",
     addressRequired: "input", nameRequired: "input", displayName: "input",
@@ -81,7 +85,7 @@ export function createLoginFeedback($) {
             const badge = document.createElement("span"); badge.className = "login-failure-category"; badge.dataset.category = category;
             badge.textContent = t(`login.category.${category}`); area.append(badge);
         }
-        const message = document.createElement("p"); message.textContent = t(`login.failure.${failure.kind}`, failure); area.append(message);
+        const message = document.createElement("p"); message.textContent = t(failure.reason ? "login.failure.bannedReason" : `login.failure.${failure.kind}`, failure); area.append(message);
         const action = t(`login.recovery.${failure.kind}`, failure);
         const field = failure.field && $(failure.field);
         if (field) {
@@ -96,6 +100,14 @@ export function createLoginFeedback($) {
             }
         } else {
             const hint = document.createElement("p"); hint.textContent = action; area.append(hint);
+        }
+        // Below the server's hard minimum: offer the update right here.
+        const updateNow = window.__noxa?.checkForUpdatesInteractive;
+        if (failure.kind === "minimumVersion" && typeof updateNow === "function") {
+            const button = document.createElement("button");
+            button.type = "button"; button.className = "login-update-now"; button.textContent = t("updater.updateNow");
+            button.onclick = () => void updateNow();
+            area.append(button);
         }
         // Native reasons remain available for support; never interpret server text as HTML.
         if (!["addressRequired", "nameRequired"].includes(failure.kind)) {
