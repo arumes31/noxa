@@ -26,22 +26,22 @@
     "test:unit:workspace": "node --test unit/local-join-intent.test.mjs unit/youtube-previews.test.mjs unit/search-workspace.test.mjs unit/channel-invite-links.test.mjs unit/login-memory.test.mjs unit/x-previews.test.mjs unit/video-portal-previews.test.mjs unit/client-usability.test.mjs unit/activity-history.test.mjs unit/preview-source-policy.test.mjs unit/preview-privacy.test.mjs unit/search-synonyms.test.mjs unit/member-picker.test.mjs unit/unified-search.test.mjs unit/read-markers.test.mjs unit/my-devices-model.test.mjs unit/upload-stage.test.mjs unit/status-expiry.test.mjs unit/status-expiry-runtime.test.mjs unit/bookmark-export.test.mjs unit/permission-denied.test.mjs unit/ban-filter.test.mjs unit/ratchet-projection.test.mjs unit/dm-disappearing.test.mjs unit/shutdown-notice.test.mjs"
   },
   "dependencies": {
-    "@fontsource-variable/jetbrains-mono": "^5.3.0",
-    "@fontsource-variable/outfit": "^5.3.0",
-    "@fontsource-variable/sora": "^5.3.0",
-    "@mediapipe/tasks-vision": "1.2.0",
-    "highlight.js": "11.11.1",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@fontsource-variable/outfit": "^5.3.1",
+    "@fontsource-variable/sora": "^5.3.1",
+    "@mediapipe/tasks-vision": "1.4.0",
+    "highlight.js": "11.12.0",
     "jsqr": "1.4.0",
-    "livekit-client": "2.23.0",
+    "livekit-client": "2.26.3",
     "markdown-it": "15.0.3",
-    "turndown": "7.2.4",
+    "turndown": "7.2.5",
     "turndown-plugin-gfm": "1.0.2"
   },
   "devDependencies": {
-    "@playwright/test": "^1.64.1",
-    "acorn": "8.19.0",
-    "eslint-scope": "9.1.2",
+    "@playwright/test": "^1.66.0",
+    "acorn": "8.19.2",
+    "eslint-scope": "9.1.3",
     "qrcode-generator": "2.0.4",
-    "vite": "^8.3.5"
+    "vite": "^8.4.2"
   }
 }
