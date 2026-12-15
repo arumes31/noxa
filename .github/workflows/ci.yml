@@ -32,6 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -55,6 +56,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -120,6 +122,13 @@ jobs:
       - run: npm ci
       - run: npm run test:unit
       - run: npm run build
+      - name: Cache Playwright Chromium
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-mobile-${{ hashFiles('mobile/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-mobile-
       - run: npx playwright install --with-deps chromium
       - run: npm run test:directory
       - run: npm run test:media-worker
@@ -136,6 +145,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -148,6 +158,13 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: bash "$GITHUB_WORKSPACE/scripts/ci-apt-setup.sh"
+      - name: Cache Playwright Chromium
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-frontend-${{ hashFiles('client/frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-frontend-
       - run: npx playwright install --with-deps chromium
       - run: npm run build
       - run: npm run test:build
@@ -194,6 +211,13 @@ jobs:
           go-version-file: go.mod
       - run: npm ci
       - run: bash "$GITHUB_WORKSPACE/scripts/ci-apt-setup.sh"
+      - name: Cache Playwright Chromium
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-frontend-${{ hashFiles('client/frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-frontend-
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e -- --shard=${{ matrix.shard }}/4
       - name: Preserve browser failure diagnostics
@@ -339,6 +363,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -351,11 +376,24 @@ jobs:
           cache: npm
           cache-dependency-path: client/frontend/package-lock.json
 
+      - name: Cache apt packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/apt/archives
+          key: ${{ runner.os }}-apt-test-${{ hashFiles('scripts/ci-apt-setup.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-apt-test-
+
       - name: install linux client dependencies
         run: |
           bash "$GITHUB_WORKSPACE/scripts/ci-apt-setup.sh"
+          if [ -d "$HOME/.cache/apt/archives" ]; then
+            sudo cp -n "$HOME"/.cache/apt/archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
+          fi
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxtst-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev postgresql-client xvfb
+          mkdir -p "$HOME/.cache/apt/archives"
+          cp -n /var/cache/apt/archives/*.deb "$HOME/.cache/apt/archives/" 2>/dev/null || true
 
       - name: build frontend assets
         working-directory: client/frontend
@@ -544,7 +582,8 @@ jobs:
   # Pull request image build: a check only, never pushed, read-only token.
   # Keep its build inputs in step with docker-publish below.
   docker:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, security-gate]
+    # Validation build only; runs beside the tests, publishing still waits for them.
+    needs: [build-metadata]
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -560,6 +599,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Set up QEMU
@@ -619,6 +659,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Set up QEMU
@@ -701,6 +742,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -889,6 +931,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0

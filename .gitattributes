@@ -13,3 +13,4 @@ mobile/src/core/ratchet-integrity.js text eol=lf
 scripts/build-ratchet-core.mjs text eol=lf
 mobile/unit/fixtures/history-envelope.txt -text
 *.sha256 text eol=lf
+*.go text eol=lf
