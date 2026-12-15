@@ -26,8 +26,8 @@ trap stop INT TERM
 
 run_backup() {
 	"$backup_command" &
-	child_pid=$!
-	child_kind='backup'
+	# One command, so a trap never sees the new PID with the old kind.
+	child_pid=$! child_kind='backup'
 	if ! wait "$child_pid"; then
 		child_pid=
 		return 1
@@ -65,8 +65,7 @@ next_delay() {
 while :; do
 	delay=$(next_delay)
 	sleep "$delay" &
-	child_pid=$!
-	child_kind='sleep'
+	child_pid=$! child_kind='sleep'
 	if ! wait "$child_pid"; then
 		exit 1
 	fi

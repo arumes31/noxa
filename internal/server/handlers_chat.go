@@ -498,13 +498,16 @@ func (s *TCPServer) ackSpooled(ctx context.Context, client *Client, fromUniqueID
 	s.spoolAwaitMu.Unlock()
 }
 
-// forgetSpoolWaits drops the receipts a closed session still awaited; the rows
-// stay pending in the database and are replayed on the next login.
+// forgetSpoolWaits releases a closed session from the receipts it still
+// awaited. The entry stays as the record that the row was already written
+// once, so the next session's replay marks it delivered; the map is bounded by
+// the pending rows of the mailbox quota.
 func (s *TCPServer) forgetSpoolWaits(client *Client) {
 	s.spoolAwaitMu.Lock()
 	for id, w := range s.spoolAwait {
 		if w.client == client {
-			delete(s.spoolAwait, id)
+			w.client = nil
+			s.spoolAwait[id] = w
 		}
 	}
 	s.spoolAwaitMu.Unlock()
