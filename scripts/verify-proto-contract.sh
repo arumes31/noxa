@@ -83,11 +83,11 @@ require_job(
     "full-history SHA-pinned checkout",
 )
 require_job(
-    r"actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e.*?go-version-file: go\.mod",
+    r"actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5.*?go-version-file: go\.mod",
     "SHA-pinned setup-go using go.mod",
 )
 require_job(
-    r"bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7.*?setup_only: true.*?version: 1\.72\.0",
+    r"bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6.*?setup_only: true.*?version: 1\.72\.0",
     "SHA-pinned Buf 1.72.0 setup-only action",
 )
 require_job(r"name: lint protobuf contracts\n\s+run: buf lint", "visible buf lint")
