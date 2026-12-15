@@ -30,11 +30,17 @@ if (!existsSync(clip)) {
   const response = await fetch('https://upload.wikimedia.org/wikipedia/commons/transcoded/c/c0/Big_Buck_Bunny_4K.webm/Big_Buck_Bunny_4K.webm.480p.vp9.webm',
     { headers: { 'user-agent': 'noxa-demo-recorder/1.0' } });
   if (!response.ok) throw new Error(`clip download failed: ${response.status}`);
-  const { writeFile } = await import('node:fs/promises');
-  await writeFile(path.join(cache, 'source.webm'), Buffer.from(await response.arrayBuffer()));
-  docker('-v', `${cache}:/c`, 'linuxserver/ffmpeg:latest', '-loglevel', 'error', '-y', '-ss', '70', '-t', '24', '-i', '/c/source.webm',
-    '-an', '-c:v', 'libvpx', '-b:v', '1M', '-deadline', 'realtime', '-cpu-used', '8', '/c/clip.webm');
-  await rm(path.join(cache, 'source.webm'), { force: true });
+  const { rename, writeFile } = await import('node:fs/promises');
+  try {
+    await writeFile(path.join(cache, 'source.webm'), Buffer.from(await response.arrayBuffer()));
+    // Trim to a temp name: an interrupted run must never leave a cached half clip.
+    docker('-v', `${cache}:/c`, 'linuxserver/ffmpeg:latest', '-loglevel', 'error', '-y', '-ss', '70', '-t', '24', '-i', '/c/source.webm',
+      '-an', '-c:v', 'libvpx', '-b:v', '1M', '-deadline', 'realtime', '-cpu-used', '8', '/c/clip.tmp.webm');
+    await rename(path.join(cache, 'clip.tmp.webm'), clip);
+  } finally {
+    await rm(path.join(cache, 'source.webm'), { force: true });
+    await rm(path.join(cache, 'clip.tmp.webm'), { force: true });
+  }
 }
 
 const server = await createServer({ root: frontend, logLevel: 'error', server: {
