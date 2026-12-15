@@ -366,6 +366,10 @@ export function DeleteIdentity(arg1, arg2) {
   return window['go']['main']['App']['DeleteIdentity'](arg1, arg2);
 }
 
+export function DirectDisappearingForTab(arg1, arg2) {
+  return window['go']['main']['App']['DirectDisappearingForTab'](arg1, arg2);
+}
+
 export function Disconnect() {
   return window['go']['main']['App']['Disconnect']();
 }
@@ -582,6 +586,10 @@ export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
 }
 
+export function GetStartWithWindows() {
+  return window['go']['main']['App']['GetStartWithWindows']();
+}
+
 export function GetUpdatePhase() {
   return window['go']['main']['App']['GetUpdatePhase']();
 }
@@ -666,6 +674,22 @@ export function MoveClientForTab(arg1, arg2, arg3) {
   return window['go']['main']['App']['MoveClientForTab'](arg1, arg2, arg3);
 }
 
+export function NativeScreenDiagnosticsForTab(arg1) {
+  return window['go']['main']['App']['NativeScreenDiagnosticsForTab'](arg1);
+}
+
+export function NativeScreenKeyForTab(arg1, arg2) {
+  return window['go']['main']['App']['NativeScreenKeyForTab'](arg1, arg2);
+}
+
+export function NativeScreenShareStatusForTab(arg1) {
+  return window['go']['main']['App']['NativeScreenShareStatusForTab'](arg1);
+}
+
+export function NativeScreenThumbnails(arg1) {
+  return window['go']['main']['App']['NativeScreenThumbnails'](arg1);
+}
+
 export function NativeToastsAvailable() {
   return window['go']['main']['App']['NativeToastsAvailable']();
 }
@@ -676,6 +700,10 @@ export function Notify(arg1, arg2) {
 
 export function OpenDownloadFolderForTab(arg1, arg2) {
   return window['go']['main']['App']['OpenDownloadFolderForTab'](arg1, arg2);
+}
+
+export function OpenExternalURL(arg1) {
+  return window['go']['main']['App']['OpenExternalURL'](arg1);
 }
 
 export function OpenLogFolder() {
@@ -902,6 +930,10 @@ export function SendPrivateCallDescriptionForTab(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['SendPrivateCallDescriptionForTab'](arg1, arg2, arg3, arg4, arg5);
 }
 
+export function SendPrivateCallScreenReplyForTab(arg1, arg2, arg3, arg4, arg5) {
+  return window['go']['main']['App']['SendPrivateCallScreenReplyForTab'](arg1, arg2, arg3, arg4, arg5);
+}
+
 export function SendTyping(arg1, arg2) {
   return window['go']['main']['App']['SendTyping'](arg1, arg2);
 }
@@ -982,6 +1014,10 @@ export function SetDebugFrames(arg1) {
   return window['go']['main']['App']['SetDebugFrames'](arg1);
 }
 
+export function SetDirectDisappearingForTab(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['SetDirectDisappearingForTab'](arg1, arg2, arg3, arg4);
+}
+
 export function SetDisplayNameForTab(arg1, arg2) {
   return window['go']['main']['App']['SetDisplayNameForTab'](arg1, arg2);
 }
@@ -992,6 +1028,10 @@ export function SetHotkey(arg1, arg2) {
 
 export function SetHotkeys(arg1, arg2, arg3) {
   return window['go']['main']['App']['SetHotkeys'](arg1, arg2, arg3);
+}
+
+export function IngressShieldForTab(arg1, arg2) {
+  return window['go']['main']['App']['IngressShieldForTab'](arg1, arg2);
 }
 
 export function SetMediaLimitsForTab(arg1, arg2) {
@@ -1054,6 +1094,10 @@ export function SetServerConfigForTab(arg1, arg2) {
   return window['go']['main']['App']['SetServerConfigForTab'](arg1, arg2);
 }
 
+export function SetStartWithWindows(arg1) {
+  return window['go']['main']['App']['SetStartWithWindows'](arg1);
+}
+
 export function SetStatus(arg1, arg2) {
   return window['go']['main']['App']['SetStatus'](arg1, arg2);
 }
@@ -1094,8 +1138,24 @@ export function StartConnectionBenchmark(arg1) {
   return window['go']['main']['App']['StartConnectionBenchmark'](arg1);
 }
 
+export function StartDirectDisappearingForTab(arg1, arg2) {
+  return window['go']['main']['App']['StartDirectDisappearingForTab'](arg1, arg2);
+}
+
+export function StartNativeCallShareForTab(arg1, arg2) {
+  return window['go']['main']['App']['StartNativeCallShareForTab'](arg1, arg2);
+}
+
+export function StartNativeScreenShareForTab(arg1, arg2) {
+  return window['go']['main']['App']['StartNativeScreenShareForTab'](arg1, arg2);
+}
+
 export function StartedAfterUpdate() {
   return window['go']['main']['App']['StartedAfterUpdate']();
+}
+
+export function StopNativeScreenShareForTab(arg1, arg2) {
+  return window['go']['main']['App']['StopNativeScreenShareForTab'](arg1, arg2);
 }
 
 export function StopPrivateCallForTab(arg1, arg2) {
@@ -1150,6 +1210,10 @@ export function SystemCPUPercent() {
   return window['go']['main']['App']['SystemCPUPercent']();
 }
 
+export function TakeDeepLink() {
+  return window['go']['main']['App']['TakeDeepLink']();
+}
+
 export function TrayClearMentions() {
   return window['go']['main']['App']['TrayClearMentions']();
 }
@@ -1164,6 +1228,18 @@ export function TrustServerFingerprint(arg1, arg2) {
 
 export function UpdateGamingOverlay(arg1) {
   return window['go']['main']['App']['UpdateGamingOverlay'](arg1);
+}
+
+export function UpdateNativeCallShareTargetsForTab(arg1, arg2, arg3) {
+  return window['go']['main']['App']['UpdateNativeCallShareTargetsForTab'](arg1, arg2, arg3);
+}
+
+export function UpdateNativeScreenShareForTab(arg1, arg2) {
+  return window['go']['main']['App']['UpdateNativeScreenShareForTab'](arg1, arg2);
+}
+
+export function UpdateRestored() {
+  return window['go']['main']['App']['UpdateRestored']();
 }
 
 export function UploadChatAttachment(arg1, arg2, arg3) {
@@ -1198,12 +1274,12 @@ export function UploadPathProgressForTab(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['UploadPathProgressForTab'](arg1, arg2, arg3, arg4, arg5);
 }
 
-export function VerifyFile(arg1, arg2, arg3, arg4) {
-  return window['go']['main']['App']['VerifyFile'](arg1, arg2, arg3, arg4);
+export function VerifyFile(arg1, arg2, arg3, arg4, arg5) {
+  return window['go']['main']['App']['VerifyFile'](arg1, arg2, arg3, arg4, arg5);
 }
 
-export function VerifyFileForTab(arg1, arg2, arg3, arg4, arg5) {
-  return window['go']['main']['App']['VerifyFileForTab'](arg1, arg2, arg3, arg4, arg5);
+export function VerifyFileForTab(arg1, arg2, arg3, arg4, arg5, arg6) {
+  return window['go']['main']['App']['VerifyFileForTab'](arg1, arg2, arg3, arg4, arg5, arg6);
 }
 
 export function VideoStreamControlForTab(arg1, arg2) {

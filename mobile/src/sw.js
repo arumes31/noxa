@@ -12,10 +12,15 @@ import { SYNC_TAG, enqueue, flush, pending } from "./core/outbox.js";
 import { Msg } from "./core/frame.js";
 import { INTENT_CACHE, announceRead, registerSubscription, saveAnswerIntent } from "./core/push.js";
 import { currentFence } from "./core/db.js";
-import { putShare, shareText } from "./core/share-store.js";
+import { MAX_SHARED_BYTES, MAX_SHARED_FILES, putShare, shareText } from "./core/share-store.js";
 
-const VERSION = "noxa-shell-v3";
-const SHELL = ["/app/", "/app/manifest.webmanifest", "/app/icons/icon-192.png", "/app/icons/icon-512.png"];
+// One cache per build (vite.sw.config.js), so activate drops the previous
+// build's content-hashed assets instead of piling them up forever.
+const VERSION = `noxa-shell-${typeof __SHELL_BUILD__ === "string" ? __SHELL_BUILD__ : "dev"}`;
+// The build adds its scripts and styles (vite.sw.config.js): activation drops
+// the previous build's cache, so screens not opened yet would fail offline.
+const SHELL = ["/app/", "/app/manifest.webmanifest", "/app/icons/icon-192.png", "/app/icons/icon-512.png",
+    ...(typeof __SHELL_BUILD__ === "string" ? __SHELL_ASSETS__ : [])];
 
 self.addEventListener("install", event => {
     event.waitUntil(caches.open(VERSION).then(cache => cache.addAll(SHELL)));
@@ -52,8 +57,10 @@ async function mutedTags() {
 async function receiveShare(request) {
     try {
         const form = await request.formData();
-        const files = form.getAll("files").filter(file => typeof file === "object" && file.size > 0);
-        await putShare({ text: shareText({ title: form.get("title"), text: form.get("text"), url: form.get("url") }), files });
+        const files = form.getAll("files").filter(file => typeof file === "object" && file.size > 0).slice(0, MAX_SHARED_FILES);
+        const tooLarge = files.reduce((sum, file) => sum + file.size, 0) > MAX_SHARED_BYTES;
+        const text = shareText({ title: form.get("title"), text: form.get("text"), url: form.get("url") });
+        await putShare({ text, files: tooLarge ? [] : files, tooLarge });
     } catch {
         // The share screen reports that nothing arrived.
     }
@@ -164,7 +171,28 @@ async function currentNotification(data) {
     return generation > 0 && data?.generation === generation;
 }
 
+/**
+ * Whether a push belongs to the account this browser holds now. A push for a
+ * replaced or signed-out account is dropped: the subscription can outlive the
+ * account when the unsubscribe at replacement did not reach the browser.
+ */
+async function forStoredAccount(push) {
+    try {
+        const meta = (await loadIdentity())?.meta;
+        return !!meta?.linked && !!push.to && push.to === (meta.uniqueID || meta.priorPrincipal || "");
+    } catch {
+        return false;
+    }
+}
+
+/** The identity generation a push was accepted under, or -1 when it is not for the stored account. */
+async function pushGeneration(push) {
+    return await forStoredAccount(push) ? identityGeneration() : -1;
+}
+
 async function onPush(push) {
+    const generation = await pushGeneration(push);
+    if (generation < 0) return;
     if (push.kind === "clear") {
         await closeTag(push.tag);
         await updateBadge();
@@ -181,6 +209,8 @@ async function onPush(push) {
     if (!apple && (foreground || (muted && windows.length))) return;
     const quiet = muted || foreground;
     const text = describe(push);
+    // The account can be replaced during the awaits above: show nothing then.
+    if (await pushGeneration(push) !== generation) return;
     await self.registration.showNotification(text.title, {
         body: text.body,
         tag: push.tag,
@@ -194,7 +224,7 @@ async function onPush(push) {
         ...(quiet ? {} : { vibrate: text.call ? [400, 200, 400, 200, 400] : [120] }),
         // iOS shows no actions; Android gets Answer and Decline on calls, Reply and Mark as read on messages.
         actions: text.call ? [{ action: "answer", title: words().answer }, { action: "decline", title: words().decline }] : messageActions(push),
-        data: { url: routeFor(push.tag), tag: push.tag, generation: await identityGeneration() },
+        data: { url: routeFor(push.tag), tag: push.tag, generation },
     });
     await updateBadge();
 }
@@ -255,6 +285,10 @@ async function notificationAction(action, tag, reply, data) {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     if (windows.length) {
         for (const client of windows) client.postMessage({ type: "notification-action", action, tag, flush: !!(target && reply) });
+    } else if (target && reply && target.kind !== "channel") {
+        // The worker has no ratchet consumer, so a private reply could not be
+        // sent here; the app opened on the conversation flushes it on start.
+        await self.clients.openWindow(routeFor(tag));
     } else {
         await signedIn(async session => {
             announceRead(session.conn, scope, id);

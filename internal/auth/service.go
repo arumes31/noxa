@@ -43,8 +43,15 @@ type AuthService struct {
 	store            *store.Store
 	logger           *zap.Logger
 	verifyPassword   func(password, encodedHash string) error
-	verifyChallenge  func(string, []byte, []byte) error
+	verifyChallenge  func(string, string, []byte, []byte) error
 	lookupIdentifier func(context.Context, string) (passwordCredential, error)
+	loginLimiter     *LoginFailureLimiter // set before serving; nil disables alias budgets
+}
+
+// SetLoginLimiter installs the process-wide login limiter so a failed password
+// also counts against the account budget of the account's other identifier.
+func (a *AuthService) SetLoginLimiter(limiter *LoginFailureLimiter) {
+	a.loginLimiter = limiter
 }
 
 type passwordCredential struct {
@@ -113,38 +120,15 @@ func validateRegistrationPassword(password string) error {
 	return nil
 }
 
-// AuthenticatePassword looks up the user by unique ID and verifies the supplied
-// password against the stored Argon2id hash. It returns true on success and
-// false (with a nil error) on a password mismatch. Every call verifies.
-func (a *AuthService) AuthenticatePassword(ctx context.Context, uniqueID, password string) (bool, error) {
-	var hash string
-	// Accounts without a password (enrolled identities) have a NULL hash; they
-	// take the same dummy-verification path as a wrong password.
-	const q = `SELECT COALESCE(password_hash, '') FROM users WHERE unique_id = $1`
-	err := a.store.DB().QueryRowContext(ctx, q, uniqueID).Scan(&hash)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			a.verifyUnknownPassword(password)
-			return false, ErrUserNotFound
-		}
-		return false, fmt.Errorf("querying user password hash: %w", err)
-	}
-	return a.verifyCredential(password, hash), nil
-}
-
-// AuthenticateChallenge looks up the user's public key by unique ID and
-// verifies the Ed25519 signature over the challenge. It returns true on success
-// and false (with a nil error) on a signature mismatch. Every call verifies.
-func (a *AuthService) AuthenticateChallenge(ctx context.Context, uniqueID string, challenge, signature []byte) (bool, error) {
-	_, ok, err := a.AuthenticateIdentityChallenge(ctx, uniqueID, challenge, signature)
-	return ok, err
-}
-
-// AuthenticateIdentityChallenge returns the exact identity used for verification,
-// avoiding a second lookup that could race an account key replacement.
-func (a *AuthService) AuthenticateIdentityChallenge(ctx context.Context, uniqueID string, challenge, signature []byte) (string, bool, error) {
+// AuthenticateIdentityChallenge verifies the Ed25519 login signature over the
+// challenge, bound to this server (serverBinding, see LoginChallengeMessage),
+// with the user's proven public key and returns that exact key, avoiding a
+// second lookup that could race an account key replacement. A signature
+// mismatch returns false with a nil error. Every call verifies.
+func (a *AuthService) AuthenticateIdentityChallenge(ctx context.Context, uniqueID, serverBinding string, challenge, signature []byte) (string, bool, error) {
 	var pubPEM string
-	const q = `SELECT COALESCE(public_key, '') FROM users WHERE unique_id = $1`
+	// An unproven binding never authenticates; it verifies like an unbound key.
+	const q = `SELECT CASE WHEN public_key_proven THEN COALESCE(public_key, '') ELSE '' END FROM users WHERE unique_id = $1`
 	err := a.store.DB().QueryRowContext(ctx, q, uniqueID).Scan(&pubPEM)
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {
@@ -167,7 +151,7 @@ func (a *AuthService) AuthenticateIdentityChallenge(ctx context.Context, uniqueI
 	if verify == nil {
 		verify = VerifyLoginChallenge
 	}
-	verificationErr := verify(verificationKey, challenge, signature)
+	verificationErr := verify(verificationKey, serverBinding, challenge, signature)
 	if missing {
 		return "", false, ErrUserNotFound
 	}
@@ -254,33 +238,6 @@ func (a *AuthService) LookupActiveBan(ctx context.Context, uniqueID, ip string) 
 	return nil, rows.Err()
 }
 
-// AuthenticateNickname looks up a user by nickname and verifies the supplied
-// password against the stored Argon2id hash. It returns the user on success,
-// (nil, nil) on a password mismatch, and ErrUserNotFound when no user has
-// the nickname. Migration 023 enforces nickname uniqueness for registered
-// accounts, so this query has one unambiguous result.
-func (a *AuthService) AuthenticateNickname(ctx context.Context, nickname, password string) (*User, error) {
-	var (
-		u    User
-		hash string
-	)
-	const q = `SELECT id, unique_id, COALESCE(nickname, ''), is_bot, COALESCE(password_hash, '')
-	          FROM users WHERE nickname = $1`
-	err := a.store.DB().QueryRowContext(ctx, q, nickname).
-		Scan(&u.ID, &u.UniqueID, &u.Nickname, &u.IsBot, &hash)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			a.verifyUnknownPassword(password)
-			return nil, ErrUserNotFound
-		}
-		return nil, fmt.Errorf("querying user by nickname: %w", err)
-	}
-	if !a.verifyCredential(password, hash) {
-		return nil, nil
-	}
-	return &u, nil
-}
-
 // AuthenticateIdentifier authenticates either a unique ID or nickname with
 // unique-ID precedence. It performs exactly one real or dummy Argon2
 // verification for each external password attempt.
@@ -298,6 +255,11 @@ func (a *AuthService) AuthenticateIdentifier(ctx context.Context, identifier, pa
 		return nil, fmt.Errorf("querying user credential: %w", err)
 	}
 	if !a.verifyCredential(password, credential.hash) {
+		aliases := []string{AccountPasswordScope(credential.user.UniqueID)}
+		if credential.user.Nickname != "" {
+			aliases = append(aliases, AccountPasswordScope(credential.user.Nickname))
+		}
+		a.loginLimiter.RecordAliasFailure(AccountPasswordScope(identifier), aliases...)
 		return nil, nil
 	}
 	return &credential.user, nil
@@ -353,7 +315,7 @@ func (a *AuthService) LookupUserByPublicKey(ctx context.Context, publicKey strin
 	if c, err := CanonicalPublicKey(publicKey); err == nil {
 		canonical = c
 	}
-	const q = `SELECT id, unique_id, COALESCE(nickname, ''), is_bot, COALESCE(identity_display_name, '') FROM users WHERE public_key = $1 OR public_key = $2 LIMIT 2`
+	const q = `SELECT id, unique_id, COALESCE(nickname, ''), is_bot, COALESCE(identity_display_name, '') FROM users WHERE (public_key = $1 OR public_key = $2) AND public_key_proven LIMIT 2`
 	rows, err := a.store.DB().QueryContext(ctx, q, canonical, publicKey)
 	if err != nil {
 		return nil, fmt.Errorf("querying user by public key: %w", err)
@@ -381,11 +343,17 @@ func (a *AuthService) LookupUserByPublicKey(ctx context.Context, publicKey strin
 }
 
 // BindPublicKey records a client's identity public key on an account (after
-// a successful nickname login), enabling future challenge-response logins
-// with that key. A key already bound to another account, or one whose derived
-// unique ID is another account's, is refused with ErrPublicKeyInUse so a
-// password login cannot claim someone else's identity key.
-func (a *AuthService) BindPublicKey(ctx context.Context, userID int64, publicKey string) error {
+// a password login that also proved the key), enabling future
+// challenge-response logins with that key. A key already bound to another
+// account, one whose derived unique ID is another account's or a linked
+// guest's principal, or another principal's device key is refused with
+// ErrPublicKeyInUse so a login cannot claim someone else's identity key.
+//
+// proven says the login signed for the key. An unproven binding (an older
+// client's password login) serves that account's sessions but never routes
+// a key login; a proven binding upgrades it, and replaces another account's
+// unproven claim of the same key.
+func (a *AuthService) BindPublicKey(ctx context.Context, userID int64, publicKey string, proven bool) error {
 	derivedUniqueID, err := UniqueIDFromPublicKey(publicKey)
 	if err != nil {
 		return fmt.Errorf("binding public key: %w", err)
@@ -397,12 +365,33 @@ func (a *AuthService) BindPublicKey(ctx context.Context, userID int64, publicKey
 	if err != nil {
 		return fmt.Errorf("binding public key: %w", err)
 	}
-	const q = `UPDATE users SET public_key = $2
+	tx, err := a.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("binding public key: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if proven {
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET public_key = NULL, public_key_proven = TRUE
+			WHERE id <> $1 AND NOT public_key_proven AND (public_key = $2 OR public_key = $3)`, userID, canonical, publicKey); err != nil {
+			return fmt.Errorf("binding public key: %w", err)
+		}
+	}
+	// An unproven bind never displaces a proven key: an older client's
+	// password login must not break the newer client's key login. The
+	// conflict checks still run, so the session may use its key.
+	const q = `UPDATE users SET public_key = CASE
+				WHEN NOT $5::boolean AND public_key_proven AND public_key IS NOT NULL AND public_key NOT IN ($2, $4) THEN public_key
+				ELSE $2 END,
+			public_key_proven = $5::boolean OR COALESCE(public_key_proven AND public_key IS NOT NULL, FALSE)
 		WHERE id = $1 AND NOT EXISTS (
 			SELECT 1 FROM users other
 			WHERE other.id <> $1 AND (other.public_key = $2 OR other.public_key = $4 OR other.unique_id = $3)
+		) AND NOT EXISTS (
+			-- another principal's device key, or a linked guest derived from this key
+			SELECT 1 FROM user_devices d
+			WHERE d.key_proven AND d.user_id IS DISTINCT FROM $1 AND (d.principal = $3 OR d.ed25519_public = $2 OR d.ed25519_public = $4)
 		)`
-	result, err := a.store.DB().ExecContext(ctx, q, userID, canonical, derivedUniqueID, publicKey)
+	result, err := tx.ExecContext(ctx, q, userID, canonical, derivedUniqueID, publicKey, proven)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return ErrPublicKeyInUse
@@ -415,6 +404,9 @@ func (a *AuthService) BindPublicKey(ctx context.Context, userID int64, publicKey
 	}
 	if affected == 0 {
 		return ErrPublicKeyInUse
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("binding public key: %w", err)
 	}
 	return nil
 }

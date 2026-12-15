@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/pem"
@@ -16,14 +17,18 @@ import (
 
 	"noxa/internal/auth"
 	"noxa/internal/deviceproof"
+	"noxa/internal/devicetrust"
 	"noxa/internal/netproto"
 )
 
 // deviceLinkKeys are the link keys a creating session keeps so it can derive
-// the same comparison code (SAS) as the claiming device.
+// the same comparison code (SAS) as the claiming device, and the claimed keys
+// whose key claim it verified: only those are ever approved.
 type deviceLinkKeys struct {
 	secret []byte
 	code   string
+
+	claimedEd25519, claimedX25519 string
 }
 
 // DeviceLinkView is a created link as the "PWA / Mobile login"
@@ -100,10 +105,23 @@ func (m *connManager) handleDeviceEvent(f *netproto.Frame) {
 		if !ok {
 			return
 		}
-		linkKey := keys.secret
+		linkKey, ref := keys.secret, "link:"+event.LinkID
 		if event.Via == "code" {
-			linkKey = []byte(keys.code)
+			linkKey, ref = []byte(keys.code), "code:"+keys.code
 		}
+		// The fingerprint shown covers the signing key only: the claiming
+		// device's own signature ties the relayed encryption key to it.
+		if !devicetrust.VerifyKeyClaim(ref, event.Ed25519PublicKey, event.X25519PublicKey, event.KeyClaim) {
+			log.Printf("device link %s: dropping a claim without a valid key claim", event.LinkID)
+			return
+		}
+		keys.claimedEd25519 = event.Ed25519PublicKey
+		keys.claimedX25519 = event.X25519PublicKey
+		m.mu.Lock()
+		if _, ok := m.deviceLinks[event.LinkID]; ok {
+			m.deviceLinks[event.LinkID] = keys
+		}
+		m.mu.Unlock()
 		transcript := netproto.LinkClaimTranscript(event.LinkID, event.Ed25519PublicKey, event.X25519PublicKey)
 		view.SAS = netproto.LinkSAS(linkKey, transcript)
 		view.Fingerprint = netproto.KeyFingerprint(event.Ed25519PublicKey)
@@ -224,6 +242,12 @@ func (a *App) ConfirmDeviceForTab(tabID, deviceID, ed25519Public, x25519Public s
 	if !validClaimedDeviceKeys(signingKey, target.X25519Public) {
 		return netproto.DeviceInfo{}, errors.New("the device's keys are not in the expected format")
 	}
+	// The fingerprint the user compared covers the signing key only. The
+	// device's own signature must tie the listed encryption key to it, or a
+	// relay could have this desktop vouch for an encryption key it chose.
+	if !devicetrust.VerifyKeyClaim(netproto.DeviceKeyClaimRef(principal), signingKey, target.X25519Public, target.KeyClaim) {
+		return netproto.DeviceInfo{}, errors.New("this device has not proven its encryption key; sign in on it with an up-to-date noXa (the server must be up to date too), then confirm it again")
+	}
 	id, err := cm.identity()
 	if err != nil {
 		return netproto.DeviceInfo{}, err
@@ -266,10 +290,76 @@ func (a *App) RevokeDeviceForTab(tabID, deviceID string) error {
 	if err != nil {
 		return err
 	}
-	if _, err = cm.deviceRequest(netproto.DeviceRequest{Action: netproto.DeviceActionRevoke, DeviceID: deviceID}); err != nil {
+	return cm.revokeOwnDevice(deviceID)
+}
+
+func (m *connManager) revokeOwnDevice(deviceID string) error {
+	// Taken before the request: the answer and the device event that follows
+	// drop the verified list.
+	signing := m.verifiedOwnDeviceKey(deviceID)
+	req, listed, err := m.signedRevokeRequest(deviceID)
+	if err != nil {
 		return err
 	}
-	return cm.persistOwnDeviceRevocation(deviceID)
+	// The record may name only the key the request targets: two listings of
+	// the same device ID with different keys revoke nothing.
+	if target, keyErr := auth.LoadPublicKey(listed); keyErr != nil {
+		signing = nil
+	} else if signing != nil && !bytes.Equal(target, signing) {
+		return errors.New("the device list changed while revoking; try again")
+	}
+	if _, err = m.deviceRequest(req); err != nil {
+		return err
+	}
+	return m.persistOwnDeviceRevocation(deviceID, signing)
+}
+
+// signedRevokeRequest builds a revoke request signed by this desktop over the
+// target's current keys (38), so contacts and the account's other devices can
+// verify that this account revoked the device. A desktop that is not a
+// trusted device yet, or a target without published keys, revokes unsigned:
+// the server still revokes it, and clients show it as revoked by the server.
+// listed is the target's signing key in the listing the request was built on.
+func (m *connManager) signedRevokeRequest(deviceID string) (req netproto.DeviceRequest, listed string, err error) {
+	req = netproto.DeviceRequest{Action: netproto.DeviceActionRevoke, DeviceID: deviceID}
+	m.mu.Lock()
+	principal, selfDevice := m.uniqueID, m.deviceID
+	m.mu.Unlock()
+	if principal == "" || selfDevice == "" {
+		return req, "", nil
+	}
+	list, err := m.deviceRequest(netproto.DeviceRequest{Action: netproto.DeviceActionList})
+	if err != nil {
+		return req, "", err
+	}
+	var target, self *netproto.DeviceInfo
+	for i := range list.Devices {
+		switch list.Devices[i].DeviceID {
+		case deviceID:
+			target = &list.Devices[i]
+		case selfDevice:
+			self = &list.Devices[i]
+		}
+	}
+	if target == nil {
+		return req, "", errors.New("device not found")
+	}
+	if self == nil || !self.FirstDevice && !self.Confirmed || target.Ed25519Public == "" ||
+		!validClaimedDeviceKeys(target.Ed25519Public, target.X25519Public) {
+		return req, target.Ed25519Public, nil
+	}
+	id, err := m.identity()
+	if err != nil {
+		return req, "", err
+	}
+	signedAt := time.Now().Unix()
+	transcript := netproto.DeviceRevocationTranscript(principal, selfDevice, deviceID, target.Ed25519Public, target.X25519Public, signedAt, netproto.DeviceRevocationReasonUser)
+	signature, err := auth.SignChallenge(id.PrivateKey, transcript)
+	if err != nil {
+		return req, "", err
+	}
+	req.Signature, req.RevokedAt = signature, signedAt
+	return req, target.Ed25519Public, nil
 }
 
 // persistOwnDeviceRevocation records a revocation this user made here,
@@ -277,10 +367,13 @@ func (a *App) RevokeDeviceForTab(tabID, deviceID string) error {
 // approval cannot get new messages encrypted to it. The local record filters
 // this account's device list for every send path (legacy copies and the
 // ratchet's device-key lookup); the ratchet store additionally gets a
-// permanent revoked trust record now, or when its next session starts. Only
-// locally initiated revocations are persisted: server-sent revocation events
-// are not authenticated, and the record is permanent.
-func (m *connManager) persistOwnDeviceRevocation(deviceID string) error {
+// permanent revoked trust record now, or when its next session starts. With
+// signing (the key this desktop verified for the device before the
+// revocation) the record also covers the same key listed under another
+// device ID; without it the record names the ID only. Only locally initiated
+// revocations are persisted: server-sent revocation events are not
+// authenticated, and the record is permanent.
+func (m *connManager) persistOwnDeviceRevocation(deviceID string, signing ed25519.PublicKey) error {
 	m.mu.Lock()
 	principal, selfDevice := m.uniqueID, m.deviceID
 	m.mu.Unlock()
@@ -288,7 +381,7 @@ func (m *connManager) persistOwnDeviceRevocation(deviceID string) error {
 	if deviceID == "" || deviceID == selfDevice || principal == "" {
 		return nil
 	}
-	if err := m.recordOwnDeviceRevocation(deviceID); err != nil {
+	if err := m.recordOwnDeviceRevocation(deviceID, signing); err != nil {
 		return fmt.Errorf("the server signed the device out, but this desktop could not record the revocation: %w", err)
 	}
 	consumer, err := m.ratchetConsumerOn(nil)
@@ -381,11 +474,14 @@ func (a *App) DecideDeviceLinkForTab(tabID, linkID string, approve bool, ed25519
 		return netproto.DeviceResult{}, err
 	}
 	cm.mu.Lock()
-	_, known := cm.deviceLinks[linkID]
+	link, known := cm.deviceLinks[linkID]
 	principal, deviceID := cm.uniqueID, cm.deviceID
 	cm.mu.Unlock()
 	if !known {
 		return netproto.DeviceResult{}, errors.New("this link is no longer pending")
+	}
+	if approve && (link.claimedEd25519 == "" || link.claimedEd25519 != ed25519Public || link.claimedX25519 != x25519Public) {
+		return netproto.DeviceResult{}, errors.New("the claiming device's keys are not the ones it proved")
 	}
 	request := netproto.DeviceRequest{Action: netproto.DeviceActionLinkDecide, LinkID: linkID, Approve: approve}
 	if approve && !validClaimedDeviceKeys(ed25519Public, x25519Public) {
@@ -494,16 +590,56 @@ func (a *App) ReportReadForTab(tabID, scope, id, messageID string) error {
 	return cm.write(netproto.MsgDeviceRequest, request)
 }
 
+// publishKeyClaim sends this device's signature over its own signing and
+// encryption key. The account's other devices verify it before they confirm
+// this device, so a relay cannot swap the encryption key they vouch for.
+// Best effort: a server without the action refuses it.
+func (m *connManager) publishKeyClaim(conn net.Conn) {
+	m.mu.Lock()
+	due := m.conn == conn && conn != nil && m.supportsDevices && !m.keyless && !m.isGuest && m.deviceID != ""
+	principal := m.uniqueID
+	m.mu.Unlock()
+	if !due {
+		return
+	}
+	id, err := m.identity()
+	if err != nil {
+		return
+	}
+	// The server stores the canonical spelling and checks the claim over it.
+	signing, err := auth.CanonicalPublicKey(id.PublicKey)
+	if err != nil {
+		return
+	}
+	encryption, _, err := id.x25519()
+	if err != nil {
+		return
+	}
+	transcript := netproto.DeviceKeyClaimTranscript(netproto.DeviceKeyClaimRef(principal), signing, base64.StdEncoding.EncodeToString(encryption[:]))
+	claim, err := auth.SignChallenge(id.PrivateKey, transcript)
+	if err != nil {
+		return
+	}
+	if _, err := m.requestOn(conn, netproto.MsgDeviceRequest, netproto.MsgDeviceResult, netproto.DeviceRequest{Action: netproto.DeviceActionKeyClaim, Signature: claim}, 10*time.Second); err != nil {
+		log.Printf("devices: publishing this device's key claim failed: %v", err)
+	}
+}
+
 // approvePasskeyDevices issues normal device endorsements only after checking a
 // key-bound WebAuthn assertion against a delegation signed by a trusted device.
 // Every request stays on the captured connection; reconnects cannot cross accounts.
 func (m *connManager) approvePasskeyDevices(conn net.Conn) {
 	m.mu.Lock()
 	due := m.conn == conn && conn != nil && m.supportsDMDevices && !m.isGuest
-	principal, self := m.uniqueID, m.deviceID
+	principal, self, addr := m.uniqueID, m.deviceID, m.addr
 	m.mu.Unlock()
-	if !due || self == "" {
-		return
+	rpHost := passkeyRPHost(addr)
+	if !due || self == "" || rpHost == "" {
+		return // no known relying party: passkey devices need manual approval
+	}
+	pins, ownRevoked, err := m.ownRevocationState(principal)
+	if err != nil {
+		return // an unreadable revocation record must not count as "none"
 	}
 	id, err := m.identity()
 	if err != nil {
@@ -521,9 +657,32 @@ func (m *connManager) approvePasskeyDevices(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	trusted, err := verifyDMDevices(principal, pinned, encryption, directory.Devices)
+	// A revoked device cannot vouch here either (audit #6): not in the
+	// directory chain, and not inside a passkey certificate's own chain.
+	trusted, err := verifyDMDevices(principal, pinned, encryption, withoutRevokedApprovers(directory.Devices, pins, ownRevoked))
 	if err != nil {
 		return
+	}
+	// Signed revocations first listed in this response count as well: pin
+	// them, then walk the chain again without the approvers they revoke.
+	if _, pins, err = m.applyDeviceRevocations(principal, trusted, directory.Revocations); err != nil {
+		return
+	}
+	if trusted, err = verifyDMDevices(principal, pinned, encryption, withoutRevokedApprovers(directory.Devices, pins, ownRevoked)); err != nil {
+		return
+	}
+	trusted = withoutPinnedRevocations(trusted, pins)
+	// Server-revoked devices match by signing key too, so a revoked key cannot
+	// vouch inside a certificate's chain under a new device ID.
+	serverRevoked := map[string]bool{}
+	for _, d := range directory.Devices {
+		if d.RevokedAt != 0 {
+			serverRevoked[d.DeviceID] = true
+			pins = append(pins, signedRevocationPin{DeviceID: d.DeviceID, Ed25519Public: d.Ed25519Public})
+		}
+	}
+	revoked := func(d netproto.DMDevice) bool {
+		return serverRevoked[d.DeviceID] || revokedDevice(d, pins, ownRevoked)
 	}
 	known := map[string]bool{}
 	for _, d := range trusted {
@@ -547,7 +706,7 @@ func (m *connManager) approvePasskeyDevices(conn net.Conn) {
 		if !validClaimedDeviceKeys(target.Ed25519Public, target.X25519Public) {
 			continue
 		}
-		if deviceproof.Verify(principal, pinned, target.Ed25519Public, target.X25519Public, target.PasskeyProof) != nil {
+		if deviceproof.Verify(principal, pinned, target.Ed25519Public, target.X25519Public, target.PasskeyProof, rpHost, revoked) != nil {
 			continue
 		}
 		signature, err := auth.SignChallenge(id.PrivateKey, netproto.DeviceApprovalTranscript(principal, self, target.Ed25519Public, target.X25519Public))
@@ -560,6 +719,22 @@ func (m *connManager) approvePasskeyDevices(conn net.Conn) {
 		}
 		m.forgetDMDevices(principal)
 	}
+}
+
+// passkeyRPHost is the host this desktop dialed, which a passkey
+// certificate's relying-party ID must name. An IP address or an unparsable
+// address yields "": WebAuthn has no IP relying parties, so auto-endorsement
+// stays off and passkey devices need manual approval.
+func passkeyRPHost(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" || net.ParseIP(host) != nil {
+		return ""
+	}
+	return host
 }
 
 // validClaimedDeviceKeys checks relayed claim keys before the desktop signs

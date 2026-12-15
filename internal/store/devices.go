@@ -61,6 +61,13 @@ type Device struct {
 	ExpiryWarnedAt    time.Time
 	RevokedAt         time.Time
 	RevokedReason     string
+	// KeyUnproven marks a key an older client's password login presented
+	// without signing for it: it serves that account's sessions but never
+	// routes a key login, and a proven registration of the key replaces it.
+	KeyUnproven bool
+	// KeyClaim is the device's own signature binding its encryption key to
+	// its signing key (netproto.DeviceKeyClaimRef); nil until it publishes one.
+	KeyClaim []byte
 }
 
 // Active reports whether the device is not revoked.
@@ -81,23 +88,27 @@ type NewDevice struct {
 	// device. AddDevice rechecks under the roster lock (also held by passkey
 	// deletion and device revocation) that the credential still exists.
 	RequireCredentialID []byte
+	// KeyUnproven registers a key the session never signed for (Device).
+	KeyUnproven bool
 }
 
 const deviceColumns = `device_id, principal, COALESCE(user_id, 0), kind, name, ed25519_public,
 	x25519_public, first_device, approved_by, approval_signature, created_at, last_seen_at,
-	expiry_warned_at, revoked_at, revoked_reason, passkey_proof`
+	expiry_warned_at, revoked_at, revoked_reason, passkey_proof, key_proven, key_claim`
 
 type rowScanner interface{ Scan(dest ...any) error }
 
 func scanDevice(row rowScanner) (Device, error) {
 	var d Device
 	var warned, revoked sql.NullTime
+	var proven bool
 	err := row.Scan(&d.DeviceID, &d.Principal, &d.UserID, &d.Kind, &d.Name, &d.Ed25519Public,
 		&d.X25519Public, &d.FirstDevice, &d.ApprovedBy, &d.ApprovalSignature, &d.CreatedAt,
-		&d.LastSeenAt, &warned, &revoked, &d.RevokedReason, &d.PasskeyProof)
+		&d.LastSeenAt, &warned, &revoked, &d.RevokedReason, &d.PasskeyProof, &proven, &d.KeyClaim)
 	if err != nil {
 		return Device{}, err
 	}
+	d.KeyUnproven = !proven
 	d.ExpiryWarnedAt = warned.Time
 	d.RevokedAt = revoked.Time
 	return d, nil
@@ -144,7 +155,31 @@ func (s *Store) AddDevice(ctx context.Context, d NewDevice, limit int) (Device, 
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('user_devices:' || $1, 0))`, d.Principal); err != nil {
 		return Device{}, fmt.Errorf("adding device: locking principal: %w", err)
 	}
-	if _, err = lockOlmRosters(ctx, tx, []string{d.Principal}); err != nil {
+	// A proven key wins over another principal's unproven claim of it. The
+	// claimants' rosters change too, so they are locked with this one (in one
+	// sorted call) and bumped when their row goes.
+	rosters := []string{d.Principal}
+	var claimants []string
+	if !d.KeyUnproven {
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT principal FROM user_devices WHERE NOT key_proven AND principal <> $3
+			AND (ed25519_public=$1 OR ed25519_public=$2)`, d.Ed25519Public, submitted, d.Principal)
+		if err != nil {
+			return Device{}, fmt.Errorf("adding device: %w", err)
+		}
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				_ = rows.Close()
+				return Device{}, fmt.Errorf("adding device: %w", err)
+			}
+			claimants = append(claimants, p)
+		}
+		if err := rows.Close(); err != nil {
+			return Device{}, fmt.Errorf("adding device: %w", err)
+		}
+		rosters = append(rosters, claimants...)
+	}
+	if _, err = lockOlmRosters(ctx, tx, rosters); err != nil {
 		return Device{}, err
 	}
 	if d.RequireCredentialID != nil {
@@ -155,6 +190,19 @@ func (s *Store) AddDevice(ctx context.Context, d NewDevice, limit int) (Device, 
 		}
 		if !present {
 			return Device{}, ErrPasskeyNotFound
+		}
+	}
+	if len(claimants) > 0 {
+		// Dependent rows (push subscriptions, passkeys, Olm state, ...) cascade;
+		// Olm one-time-key rows have no FK and are swept by ExpireOlmDirectory.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM user_devices WHERE NOT key_proven AND principal = ANY($3)
+			AND (ed25519_public=$1 OR ed25519_public=$2)`, d.Ed25519Public, submitted, pq.Array(claimants)); err != nil {
+			return Device{}, fmt.Errorf("adding device: %w", err)
+		}
+		for _, p := range claimants {
+			if err := bumpOlmRoster(ctx, tx, p); err != nil {
+				return Device{}, err
+			}
 		}
 	}
 	var exists bool
@@ -170,9 +218,10 @@ func (s *Store) AddDevice(ctx context.Context, d NewDevice, limit int) (Device, 
 	// account ID comes from) would sign its holder into this principal.
 	if derived, ok := deviceKeyUniqueID(d.Ed25519Public); ok {
 		var identity bool
+		// An unproven account binding does not block a proven device key.
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE unique_id <> $1
-			AND (unique_id = $2 OR public_key = $3 OR public_key = $4))`,
-			d.Principal, derived, d.Ed25519Public, submitted).Scan(&identity); err != nil {
+			AND (unique_id = $2 OR ((public_key = $3 OR public_key = $4) AND (public_key_proven OR $5))))`,
+			d.Principal, derived, d.Ed25519Public, submitted, d.KeyUnproven).Scan(&identity); err != nil {
 			return Device{}, fmt.Errorf("adding device: %w", err)
 		}
 		if identity {
@@ -191,11 +240,11 @@ func (s *Store) AddDevice(ctx context.Context, d NewDevice, limit int) (Device, 
 		userID = d.UserID
 	}
 	row := tx.QueryRowContext(ctx, `INSERT INTO user_devices
-		(device_id, principal, user_id, kind, name, ed25519_public, x25519_public, first_device, approved_by, approval_signature, passkey_proof)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		(device_id, principal, user_id, kind, name, ed25519_public, x25519_public, first_device, approved_by, approval_signature, passkey_proof, key_proven)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING `+deviceColumns,
 		uuid.NewString(), d.Principal, userID, d.Kind, NormalizeDeviceName(d.Name), d.Ed25519Public,
-		d.X25519Public, active == 0, d.ApprovedBy, d.ApprovalSignature, d.PasskeyProof)
+		d.X25519Public, active == 0, d.ApprovedBy, d.ApprovalSignature, d.PasskeyProof, !d.KeyUnproven)
 	device, err := scanDevice(row)
 	if err != nil {
 		return Device{}, fmt.Errorf("adding device: %w", err)
@@ -207,6 +256,28 @@ func (s *Store) AddDevice(ctx context.Context, d NewDevice, limit int) (Device, 
 		return Device{}, fmt.Errorf("adding device: %w", err)
 	}
 	return device, nil
+}
+
+// MarkDeviceKeyProven records that a session signed for the device's key.
+func (s *Store) MarkDeviceKeyProven(ctx context.Context, deviceID string) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE user_devices SET key_proven = TRUE WHERE device_id = $1`, deviceID); err != nil {
+		return fmt.Errorf("marking device key proven: %w", err)
+	}
+	return nil
+}
+
+// SetDeviceKeyClaim stores an active device's own key claim. The caller
+// verified it against the device's stored keys.
+func (s *Store) SetDeviceKeyClaim(ctx context.Context, principal, deviceID string, claim []byte) (Device, error) {
+	d, err := scanDevice(s.db.QueryRowContext(ctx, `UPDATE user_devices SET key_claim=$3
+		WHERE principal=$1 AND device_id=$2 AND revoked_at IS NULL RETURNING `+deviceColumns, principal, deviceID, claim))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Device{}, ErrDeviceNotFound
+	}
+	if err != nil {
+		return Device{}, fmt.Errorf("storing device key claim: %w", err)
+	}
+	return d, nil
 }
 
 // DeviceByKey returns the device registered with the identity key, revoked
@@ -372,6 +443,29 @@ func (s *Store) SignOutDevice(ctx context.Context, principal, deviceID string) (
 
 // RevokeDevice revokes a device and any passkeys retained by a prior sign-out.
 func (s *Store) RevokeDevice(ctx context.Context, principal, deviceID, reason string) (Device, error) {
+	return s.revokeDevice(ctx, principal, deviceID, reason, nil)
+}
+
+// SignedRevocation is the revoking device's signature over
+// netproto.DeviceRevocationTranscript (38).
+type SignedRevocation struct {
+	SignerDeviceID string
+	SignedAt       int64
+	Signature      []byte
+}
+
+// RevokeDeviceSigned revokes the device for its user (DeviceRevokedByUser)
+// and stores the revoking device's signature in the same transaction, so a
+// listed revocation never lacks the signature it was made with. The caller
+// verifies the signature first.
+func (s *Store) RevokeDeviceSigned(ctx context.Context, principal, deviceID string, sig SignedRevocation) (Device, error) {
+	if sig.SignerDeviceID == "" || sig.SignedAt <= 0 || len(sig.Signature) != 64 {
+		return Device{}, errors.New("invalid device revocation signature")
+	}
+	return s.revokeDevice(ctx, principal, deviceID, DeviceRevokedByUser, &sig)
+}
+
+func (s *Store) revokeDevice(ctx context.Context, principal, deviceID, reason string, sig *SignedRevocation) (Device, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Device{}, err
@@ -390,6 +484,15 @@ func (s *Store) RevokeDevice(ctx context.Context, principal, deviceID, reason st
 	if err != nil {
 		return Device{}, fmt.Errorf("revoking device: %w", err)
 	}
+	if sig != nil {
+		// A device revoked again (a passkey device) keeps its first signed
+		// statement.
+		if _, err = tx.ExecContext(ctx, `INSERT INTO device_revocations (device_id, principal, signer_device_id, signed_at, reason, signature)
+			VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (device_id) DO NOTHING`,
+			d.DeviceID, principal, sig.SignerDeviceID, sig.SignedAt, reason, sig.Signature); err != nil {
+			return Device{}, fmt.Errorf("storing device revocation: %w", err)
+		}
+	}
 	if err = bumpOlmRoster(ctx, tx, principal); err != nil {
 		return Device{}, err
 	}
@@ -397,6 +500,51 @@ func (s *Store) RevokeDevice(ctx context.Context, principal, deviceID, reason st
 		return Device{}, err
 	}
 	return d, nil
+}
+
+// DeviceRevocation is a revoked device as the key directory lists it, with
+// the revoking device's signature when its user revoked it from a device
+// that signs revocations (SignerDeviceID empty otherwise).
+type DeviceRevocation struct {
+	DeviceID      string
+	Ed25519Public string
+	X25519Public  string
+	RevokedAt     time.Time
+	Reason        string
+	SignedRevocation
+}
+
+// deviceRevocationWindow is how long the directory keeps listing a revoked
+// device. Clients pin signed revocations when they first see them.
+const deviceRevocationWindow = "90 days"
+
+// ListDeviceRevocations returns the principal's recently revoked devices
+// that had been trusted (first device or approved), newest first, at most
+// limit.
+func (s *Store) ListDeviceRevocations(ctx context.Context, principal string, limit int) ([]DeviceRevocation, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT d.device_id, d.ed25519_public, d.x25519_public, d.revoked_at, d.revoked_reason,
+			COALESCE(r.signer_device_id, ''), COALESCE(r.signed_at, 0), r.signature
+		FROM user_devices d LEFT JOIN device_revocations r ON r.device_id = d.device_id
+		WHERE d.principal = $1 AND d.revoked_at IS NOT NULL AND d.revoked_at > now() - interval '`+deviceRevocationWindow+`'
+			AND (d.first_device OR octet_length(d.approval_signature) > 0)
+		ORDER BY d.revoked_at DESC, d.id DESC LIMIT $2`, principal, limit)
+	if err != nil {
+		return nil, fmt.Errorf("listing device revocations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DeviceRevocation
+	for rows.Next() {
+		var r DeviceRevocation
+		if err := rows.Scan(&r.DeviceID, &r.Ed25519Public, &r.X25519Public, &r.RevokedAt, &r.Reason,
+			&r.SignerDeviceID, &r.SignedAt, &r.Signature); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // updateLockedDevices locks the complete selected set before changing any row.

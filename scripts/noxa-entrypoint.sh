@@ -7,7 +7,6 @@ set -eu
 # the discrete PostgreSQL settings below, which keep the password out of its
 # generated YAML and command line.
 secret_env_load NOXA_DATABASE_URL optional
-secret_env_load NOXA_REDIS_PASSWORD optional
 secret_env_load NOXA_TURN_SECRET optional
 
 url_escape() {

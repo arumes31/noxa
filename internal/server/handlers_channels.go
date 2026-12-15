@@ -170,7 +170,7 @@ func (s *TCPServer) handleJoinChannel(ctx context.Context, client *Client, f *ne
 			client.lockRoleAction()
 			defer client.unlockRoleAction()
 			if err := s.leaveOwnChannelInContext(ctx, client); err != nil {
-				return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, err.Error())
+				return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodeUnavailable, err.Error())
 			}
 			return s.acknowledgeJoin(client, requested)
 		})
@@ -188,7 +188,9 @@ func (s *TCPServer) handleJoinChannel(ctx context.Context, client *Client, f *ne
 		if client.rulesBlocked() {
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "accept the server rules before joining a channel")
 		}
-		if !s.roleAllowed(ctx, client, msg.ChannelID, authorization.BypassChannelPassword) {
+		// A member already inside (e.g. a resumed session rejoining the
+		// channel it was restored to) needs no password to stay there.
+		if !s.clientInChannel(client.ID, msg.ChannelID) && !s.roleAllowed(ctx, client, msg.ChannelID, authorization.BypassChannelPassword) {
 			passwordHash = ch.PasswordHash
 		}
 		approved = true
@@ -196,10 +198,15 @@ func (s *TCPServer) handleJoinChannel(ctx context.Context, client *Client, f *ne
 	}); err != nil || !approved {
 		return err
 	}
-	if passwordHash != "" {
+	// A password that already verified for this hash skips the KDF, so a
+	// member who knows it cannot hold the two shared KDF slots by rejoining.
+	if passwordHash != "" && !s.verifiedSecrets.known(passwordHash, msg.Password) {
 		source := auth.LoginFailureScope("channel:"+auth.SourceAddressKey(remoteIP(client.Conn)), "")
 		principal := auth.LoginFailureScope("channel", fmt.Sprintf("%s:%d", client.UniqueID, msg.ChannelID))
-		attempt, allowed := s.channelPasswordLimiter.Reserve(source, principal)
+		attempt, allowed, busy := s.channelPasswordLimiter.ReservePassword(source, principal)
+		if busy {
+			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, netproto.ReasonServerBusy)
+		}
 		if !allowed {
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "too many channel password attempts, try again later")
 		}
@@ -209,6 +216,7 @@ func (s *TCPServer) handleJoinChannel(ctx context.Context, client *Client, f *ne
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "invalid channel password")
 		}
 		attempt.Succeed(principal)
+		s.verifiedSecrets.remember(passwordHash, msg.Password)
 	}
 	return s.roleAction(ctx, client, msg.ChannelID, authorization.Connect, func(ctx context.Context) error {
 		return s.joinChannelAllowed(ctx, client, msg, passwordHash)
@@ -224,28 +232,28 @@ func (s *TCPServer) joinChannelAllowed(ctx context.Context, client *Client, msg 
 	// rules prompt keeps the client in the lobby, where the only thing it can
 	// still do is answer.
 	if client.rulesBlocked() {
-		return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "accept the server rules before joining a channel")
+		return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "accept the server rules before joining a channel")
 	}
 	ch, ok := s.deps.State.GetChannel(msg.ChannelID)
 	if !ok {
-		return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "channel not found")
+		return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodeNotFound, "channel not found")
 	}
 	// Text channels are read and written through chat subscriptions. Refuse
 	// before the password check so a voice join never probes the password.
 	if ch.TextOnly {
-		return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, state.ErrTextChannel.Error())
+		return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, state.ErrTextChannel.Error())
 	}
 
-	bypassPassword := s.roleAllowed(ctx, client, msg.ChannelID, authorization.BypassChannelPassword)
+	bypassPassword := s.clientInChannel(client.ID, msg.ChannelID) || s.roleAllowed(ctx, client, msg.ChannelID, authorization.BypassChannelPassword)
 	if ch.PasswordHash != "" && !bypassPassword && ch.PasswordHash != verifiedHash {
-		return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "channel password changed, retry joining")
+		return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "channel password changed, retry joining")
 	}
 
 	if err := s.moveClient(ctx, client.ID, msg.ChannelID, client.ID); err != nil {
 		if errors.Is(err, errMediaE2EEChannelFull) {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, err.Error())
+			return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, err.Error())
 		}
-		return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, err.Error())
+		return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodeNotFound, err.Error())
 	}
 	return s.acknowledgeJoin(client, msg)
 }
@@ -271,6 +279,7 @@ func (s *TCPServer) leaveOwnChannelInContext(ctx context.Context, client *Client
 			return err
 		}
 	}
+	s.forgetVoiceConnecting(client.ID)
 	s.deps.State.SetPrioritySpeaker(client.ID, false)
 	// The voice peer outlives the channel: the seat is parked (counted
 	// nowhere) so the next join still meets the destination's cap.
@@ -327,6 +336,12 @@ func (s *TCPServer) moveClientWithCause(ctx context.Context, clientID string, ch
 		if previousChannelID != channelID {
 			if client, ok := s.clientByID(clientID); ok {
 				client.rememberOwnChannelMove(previousChannelID, channelID, forced)
+			}
+			// Shown as connecting until its voice peer connects (or the grace ends).
+			if channelID > 0 {
+				s.markVoiceConnecting(clientID, false)
+			} else {
+				s.forgetVoiceConnecting(clientID)
 			}
 			// Moving invalidates publications even when the destination permits sharing.
 			s.deps.State.SetSharing(clientID, false)

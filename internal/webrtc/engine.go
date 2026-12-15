@@ -26,7 +26,10 @@ import (
 // registry of active peer connections keyed by
 // clientID. The Engine is safe for concurrent use.
 type Engine struct {
-	logger           *zap.Logger
+	logger *zap.Logger
+	// peerState observes connection state changes of every peer (set once
+	// before peers are created; see SetPeerStateHandler).
+	peerState        func(clientID string, state webrtc.PeerConnectionState)
 	api              *webrtc.API
 	udpMux           ice.UDPMux
 	egress           *mediaEgressRegistry
@@ -277,6 +280,7 @@ func (e *Engine) NewPeerConnection(clientID string) (*PeerConnectionWrapper, err
 	}
 
 	wrapper := newPeerConnectionWrapper(pc, clientID, e.logger)
+	wrapper.stateHook = e.peerState
 	wrapper.egress = e.egress
 	wrapper.upstreamFeedback = e.upstreamFeedback.take(lease, pc.ID())
 	wrapper.videoBounds = e.videoBounds
@@ -310,6 +314,21 @@ func (e *Engine) PeerConnection(clientID string) *PeerConnectionWrapper {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.peers[clientID]
+}
+
+// closePeerIf closes the peer registered under clientID only if it is still
+// w, so a caller holding an older wrapper cannot close its replacement.
+func (e *Engine) closePeerIf(clientID string, w *PeerConnectionWrapper) bool {
+	e.mu.Lock()
+	if e.peers[clientID] != w {
+		e.mu.Unlock()
+		return false
+	}
+	delete(e.peers, clientID)
+	e.mu.Unlock()
+	err := w.Close()
+	e.logger.Info("webrtc peer connection closed", zap.String("client_id", clientID), zap.Error(err))
+	return true
 }
 
 // ClosePeerConnection closes and removes the peer connection registered under

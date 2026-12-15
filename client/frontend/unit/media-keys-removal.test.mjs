@@ -70,7 +70,7 @@ test("persistent rekey throws under roster churn keep a bounded rekey rate", asy
 // retired at tD + REMOVAL_BOUND_MS: nothing is encrypted under it afterwards,
 // the status says "paused", and a safe epoch resumes media once keys work.
 test("persistent rekey throws past a removal's deadline silence the sender until a safe epoch", async () => {
-    const { REMOVAL_BOUND_MS } = await import("../src/media-keys.js");
+    const { REMOVAL_BOUND_MS } = await import("../../../shared/media-keys.js");
     const W = world(); await W.start();
     let failing = true; W.hooks.setKey = async () => { if (failing) throw new Error("worker rejects"); };
     const held = W.e.activeEpoch;
@@ -93,7 +93,7 @@ test("persistent rekey throws past a removal's deadline silence the sender until
 // activation rejects or stalls never keeps the sender on the removed
 // device's epoch past its deadline.
 test("a covering epoch whose activation rejects or stalls never extends the exposure", async () => {
-    const { REMOVAL_BOUND_MS } = await import("../src/media-keys.js");
+    const { REMOVAL_BOUND_MS } = await import("../../../shared/media-keys.js");
     for (const mode of ["reject", "stall"]) {
         const W = world(); await W.start(); W.stall(() => true);
         const held = W.e.activeEpoch;
@@ -122,7 +122,7 @@ test("a covering epoch whose activation rejects or stalls never extends the expo
 // CodeRabbit (fix4) 2: a paused sender never resumes on an epoch whose
 // recipient snapshot predates a removal whose deadline has passed.
 test("an epoch that a later-removed device received never resumes sending after that device's deadline", async () => {
-    const { REMOVAL_BOUND_MS } = await import("../src/media-keys.js");
+    const { REMOVAL_BOUND_MS } = await import("../../../shared/media-keys.js");
     const W = world(); await W.start();
     W.stall(d => d !== "d1"); // d1 receives the removal epoch quickly; others stall
     let stallUntil = 0;

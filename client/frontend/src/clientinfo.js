@@ -20,7 +20,7 @@ import { memberIsInLobby } from "./member-presence.js";
 import { escapeHTML } from "./markdown.js";
 import { sessionUserID } from "./session-identity.js";
 import { renderReceiverDiagnostics } from "./voice-diagnostics-ui.js";
-import { samplePeerStats } from "./peer-stats.js";
+import { samplePeerStats } from "../../../shared/peer-stats.js";
 
 const V = () => window.__noxa;
 
@@ -486,6 +486,7 @@ function openClientInfo(client, account = null) {
                 <div class="ci-label">${escapeTranslation(t("desktop.idle.time"))}</div><div class="ci-val" data-f="idle"></div>
                 <div class="ci-label">${escapeTranslation(t("desktop.ping"))}</div><div class="ci-val" data-f="ping"></div>
                 <div class="ci-label">${escapeTranslation(t("desktop.client.address"))}</div><div class="ci-val" data-f="addr"></div>
+                <div class="ci-label">${escapeTranslation(t("desktop.client.transport"))}</div><div class="ci-val" data-f="transport"></div>
                 <div class="ci-label">${escapeTranslation(t("desktop.transfer.in"))}</div><div class="ci-val" data-f="bin"></div>
                 <div class="ci-label">${escapeTranslation(t("desktop.transfer.out"))}</div><div class="ci-val" data-f="bout"></div>
             </div>
@@ -569,6 +570,7 @@ function openClientInfo(client, account = null) {
         } else {
             setVal("addr", t("desktop.hidden.requires.b.client.remoteaddress.view"), "ci-muted");
         }
+        setVal("transport", { quic: "QUIC", tcp: "TCP", ws: "WebSocket" }[info.transport] || t("desktop.unknown"));
         setVal("bin", humanBytes(info.bytes_in));
         setVal("bout", humanBytes(info.bytes_out));
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,10 +45,30 @@ func (s *TCPServer) handleAuthenticate(ctx context.Context, client *Client, f *n
 	}
 	client.mu.Lock()
 	client.clientVersion = msg.ClientVersion
+	client.announcesGoodbye = slices.Contains(msg.ClientFeatures, netproto.ClientFeatureGoodbye)
+	client.announcesFastHB = slices.Contains(msg.ClientFeatures, netproto.ClientFeatureFastHeartbeat)
 	client.hideLobbyPresence = msg.HideLobbyPresence
 	client.mu.Unlock()
+	// Spent only after this login succeeds and only for the same identity.
+	client.setResumeOffer(msg.ResumeToken, slices.Contains(msg.ClientFeatures, netproto.ClientFeatureResume))
+	if !client.requestHandover(msg.Handover) {
+		return errHandoverUnavailable // a standby may only commit
+	}
 	if reason := s.clientVersionRejection(msg.ClientVersion); reason != "" {
 		return s.rejectClientVersion(client, reason)
+	}
+	// Every login that asks for a challenge must sign the server-bound proof.
+	// A client that cannot is told to update instead of failing a signature.
+	wantsChallenge := msg.Password == "" && (!msg.Anonymous || msg.Username != "")
+	if wantsChallenge && !slices.Contains(msg.ClientFeatures, netproto.ClientFeatureBoundLogin) {
+		return s.rejectClientVersion(client, boundLoginRejection(msg.ClientVersion))
+	}
+	// The challenge a key proof signs was issued for an earlier attempt on
+	// this connection; take it before negotiation clears it. It only ever
+	// proves the key, never authenticates, and is spent either way.
+	var proofChallenge []byte
+	if msg.Password != "" && len(msg.PublicKeyProof) > 0 {
+		proofChallenge, _, _ = client.takeChallenge("")
 	}
 	if !s.negotiateAuthorization(client, msg.AuthorizationModels) {
 		return s.rejectAuthorizationModel(client)
@@ -74,14 +95,20 @@ func (s *TCPServer) handleAuthenticate(ctx context.Context, client *Client, f *n
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "anonymous login takes no password"})
 	}
 
-	// Reject banned clients before verifying any password. IP bans apply to
-	// everyone, including guests, while account bans apply to the presented ID.
+	// Reject IP-banned clients before verifying any password; IP bans apply
+	// to everyone, including guests. Account bans are checked only after
+	// authentication (finishAuth, canonical unique ID), so an unauthenticated
+	// caller cannot ask whether, and why, an account is banned.
 	ip := remoteIP(client.Conn)
 	source := auth.SourceAddressKey(ip)
 	serverPasswordScope := auth.LoginFailureScope("tcp-server-password:"+source, "")
 	accountSourceScope := auth.LoginFailureScope("tcp:"+source, "")
-	principalScope := auth.LoginFailureScope("", msg.Username)
-	if reason, err := s.banRejectReason(ctx, client, msg.Username, ip); err != nil {
+	// Password failures are counted per transport and in the account budget
+	// shared with /events, SSH and gRPC; only the loopback ServerQuery port
+	// keeps a separate budget the public port cannot lock.
+	principalScope := auth.LoginFailureScope("tcp", msg.Username)
+	accountScope := auth.AccountPasswordScope(msg.Username)
+	if reason, err := s.banRejectReason(ctx, client, "", ip); err != nil {
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "internal error"})
 	} else if reason != "" {
 		s.metricsSink().IncAuthFailure("tcp", "banned")
@@ -89,19 +116,30 @@ func (s *TCPServer) handleAuthenticate(ctx context.Context, client *Client, f *n
 	}
 
 	// Global server password: when set, the client must supply it.
-	if s.deps.ServerPasswordHash != "" {
-		attempt, allowed := s.loginLimiter.Reserve(serverPasswordScope)
-		if !allowed {
-			s.metricsSink().IncAuthFailure("tcp", "locked_out")
-			return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "too many failed logins, try again later"})
+	// A password that already verified skips the KDF, so clients that know
+	// it cannot occupy the shared KDF slots by reconnecting. It skips only
+	// the KDF: a locked-out source stays locked whatever it presents.
+	if hash := s.deps.ServerPasswordHash; hash != "" {
+		if s.verifiedSecrets.known(hash, msg.ServerPassword) {
+			attempt, allowed := s.loginLimiter.ReserveSignature(serverPasswordScope)
+			if !allowed {
+				return s.refuseLoginAttempt(client, false, msg.ClientFeatures)
+			}
+			attempt.Cancel()
+		} else {
+			attempt, allowed, busy := s.loginLimiter.ReservePassword(serverPasswordScope)
+			if !allowed {
+				return s.refuseLoginAttempt(client, busy, msg.ClientFeatures)
+			}
+			defer attempt.Cancel()
+			if err := s.verifyServerPassword(msg.ServerPassword, hash); err != nil {
+				attempt.Fail()
+				s.metricsSink().IncAuthFailure("tcp", "server_password")
+				return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "invalid server password"})
+			}
+			attempt.Succeed(serverPasswordScope)
+			s.verifiedSecrets.remember(hash, msg.ServerPassword)
 		}
-		defer attempt.Cancel()
-		if err := s.verifyServerPassword(msg.ServerPassword, s.deps.ServerPasswordHash); err != nil {
-			attempt.Fail()
-			s.metricsSink().IncAuthFailure("tcp", "server_password")
-			return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "invalid server password"})
-		}
-		attempt.Succeed(serverPasswordScope)
 	}
 
 	// Immediate ephemeral guest login.
@@ -111,15 +149,19 @@ func (s *TCPServer) handleAuthenticate(ctx context.Context, client *Client, f *n
 
 	// No password: challenge-response handshake.
 	if msg.Password == "" {
-		// Reserve and release immediately to atomically reject lockouts before
-		// issuing a challenge. The signature verification below reserves the
-		// same scopes for its entire expensive authentication step.
-		attempt, allowed := s.loginLimiter.Reserve(accountSourceScope, principalScope)
+		// Reserve and release immediately to atomically reject source lockouts
+		// before issuing a challenge; no KDF slot is taken, as no password work
+		// happens. An Ed25519 signature cannot be guessed, so password failures
+		// against this name must not block it.
+		attempt, allowed := s.loginLimiter.ReserveSignature(accountSourceScope)
 		if !allowed {
 			s.metricsSink().IncAuthFailure("tcp", "locked_out")
 			return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "too many failed logins, try again later"})
 		}
 		attempt.Cancel()
+		if s.loginBinding(client) == "" {
+			return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: netproto.ReasonNoServerBinding})
+		}
 		challenge, err := auth.GenerateChallenge()
 		if err != nil {
 			s.logger.Warn("challenge generation failed",
@@ -129,13 +171,12 @@ func (s *TCPServer) handleAuthenticate(ctx context.Context, client *Client, f *n
 			return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "internal error"})
 		}
 		client.setChallenge(msg.Username, msg.Nickname, challenge, time.Now().Add(authChallengeTTL))
-		return s.writeMessage(client, netproto.MsgAuthChallenge, netproto.AuthChallenge{Challenge: challenge, Scheme: netproto.AuthChallengeSchemeV1})
+		return s.writeMessage(client, netproto.MsgAuthChallenge, netproto.AuthChallenge{Challenge: challenge, Scheme: netproto.AuthChallengeSchemeV2})
 	}
 
-	attempt, allowed := s.loginLimiter.Reserve(accountSourceScope, principalScope)
+	attempt, allowed, busy := s.loginLimiter.ReservePassword(accountSourceScope, principalScope, accountScope)
 	if !allowed {
-		s.metricsSink().IncAuthFailure("tcp", "locked_out")
-		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "too many failed logins, try again later"})
+		return s.refuseLoginAttempt(client, busy, msg.ClientFeatures)
 	}
 	defer attempt.Cancel()
 
@@ -159,26 +200,45 @@ func (s *TCPServer) handleAuthenticate(ctx context.Context, client *Client, f *n
 	}
 
 	client.mu.Lock()
-	client.authSigningKey = ""
+	client.authSigningKey, client.authKeyProven = "", false
 	client.mu.Unlock()
-	// Bind the client's identity key so future challenge logins work.
+	// Bind the client's identity key so future challenge logins work. Only a
+	// key signed for (a challenge issued on this connection) is proven and may
+	// route key logins or carry a device; an unproven key still verifies what
+	// this password session signs, which is harmless because the account
+	// holder cannot sign with someone else's key.
 	if msg.PublicKey != "" {
+		proven := len(proofChallenge) > 0 && auth.VerifyLoginChallenge(msg.PublicKey, s.loginBinding(client), proofChallenge, msg.PublicKeyProof) == nil
 		if canonical, err := auth.CanonicalPublicKey(msg.PublicKey); err == nil {
 			msg.PublicKey = canonical
 		}
-		if err := s.deps.Auth.BindPublicKey(ctx, user.ID, msg.PublicKey); err != nil {
+		if err := s.deps.Auth.BindPublicKey(ctx, user.ID, msg.PublicKey, proven); err != nil {
 			s.logger.Warn("public key binding failed",
 				zap.String("client_id", client.ID),
 				zap.Error(err),
 			)
 		} else {
 			client.mu.Lock()
-			client.authSigningKey = msg.PublicKey
+			client.authSigningKey, client.authKeyProven = msg.PublicKey, proven
 			client.mu.Unlock()
 		}
 	}
-	attempt.Succeed(principalScope)
+	attempt.Succeed(principalScope, accountScope)
 	return s.completeAuthForUser(ctx, client, user, msg.Nickname)
+}
+
+// refuseLoginAttempt answers a password login the limiter refused: busy KDF
+// slots clear in moments, a lockout only after its window.
+func (s *TCPServer) refuseLoginAttempt(client *Client, busy bool, features []string) error {
+	if busy {
+		s.metricsSink().IncAuthFailure("tcp", "busy")
+		if !slices.Contains(features, netproto.ClientFeatureBusy) {
+			return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "too many failed logins, try again later"})
+		}
+		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: netproto.ReasonServerBusy})
+	}
+	s.metricsSink().IncAuthFailure("tcp", "locked_out")
+	return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "too many failed logins, try again later"})
 }
 
 func (s *TCPServer) verifyServerPassword(password, encodedHash string) error {
@@ -221,16 +281,17 @@ func (s *TCPServer) handleAuthSignature(ctx context.Context, client *Client, f *
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "no pending challenge"})
 	}
 
+	// Only the source is limited: signatures cannot be guessed, and an account
+	// lock here would let anyone lock a key login out with wrong passwords.
 	sourceScope := auth.LoginFailureScope("tcp:"+auth.SourceAddressKey(remoteIP(client.Conn)), "")
-	principalScope := auth.LoginFailureScope("", msg.UniqueID)
-	attempt, allowed := s.loginLimiter.Reserve(sourceScope, principalScope)
+	attempt, allowed := s.loginLimiter.ReserveSignature(sourceScope)
 	if !allowed {
 		s.metricsSink().IncAuthFailure("tcp", "locked_out")
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "too many failed logins, try again later"})
 	}
 	defer attempt.Cancel()
 
-	verifiedKey, verified, err := s.deps.Auth.AuthenticateIdentityChallenge(ctx, msg.UniqueID, challenge, msg.Signature)
+	verifiedKey, verified, err := s.deps.Auth.AuthenticateIdentityChallenge(ctx, msg.UniqueID, s.loginBinding(client), challenge, msg.Signature)
 	if err != nil {
 		if errors.Is(err, auth.ErrUserNotFound) {
 			attempt.Fail()
@@ -250,9 +311,9 @@ func (s *TCPServer) handleAuthSignature(ctx context.Context, client *Client, f *
 	}
 
 	client.mu.Lock()
-	client.authSigningKey = verifiedKey
+	client.authSigningKey, client.authKeyProven = verifiedKey, true
 	client.mu.Unlock()
-	attempt.Succeed(principalScope)
+	attempt.Succeed()
 	return s.completeAuth(ctx, client, msg.UniqueID, nickname)
 }
 
@@ -267,11 +328,13 @@ func (s *TCPServer) handleGuestSignature(ctx context.Context, client *Client, ms
 	}
 
 	ip := remoteIP(client.Conn)
+	// Only the source is limited: a signature cannot be guessed, and an
+	// account scope keyed on the public, key-derived ID would let anyone lock
+	// this login out.
 	sourceScope := auth.LoginFailureScope("tcp:"+auth.SourceAddressKey(ip), "")
-	principalScope := auth.LoginFailureScope("", msg.PublicKey)
 	uniqueID, err := auth.UniqueIDFromPublicKey(msg.PublicKey)
 	if err != nil {
-		attempt, allowed := s.loginLimiter.Reserve(sourceScope, principalScope)
+		attempt, allowed := s.loginLimiter.ReserveSignature(sourceScope)
 		if !allowed {
 			s.metricsSink().IncAuthFailure("tcp", "locked_out")
 			return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "too many failed logins, try again later"})
@@ -280,7 +343,6 @@ func (s *TCPServer) handleGuestSignature(ctx context.Context, client *Client, ms
 		s.metricsSink().IncAuthFailure("tcp", "invalid_credentials")
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "invalid public key"})
 	}
-	principalScope = auth.LoginFailureScope("", uniqueID)
 	// Continue with the one canonical spelling, so device lookups, key
 	// binding lookups and the session key never depend on how the PEM was
 	// formatted.
@@ -288,29 +350,23 @@ func (s *TCPServer) handleGuestSignature(ctx context.Context, client *Client, ms
 		msg.PublicKey = canonical
 	}
 
-	// A guest could bypass the Authenticate-time unique-ID ban check by
-	// withholding the ID until now; re-check with the derived ID.
-	if reason, err := s.banRejectReason(ctx, client, uniqueID, ip); err != nil {
-		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "internal error"})
-	} else if reason != "" {
-		s.metricsSink().IncAuthFailure("tcp", "banned")
-		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: reason})
-	}
-	attempt, allowed := s.loginLimiter.Reserve(sourceScope, principalScope)
+	// Bans of the derived (or linked) identity are checked by finishAuth once
+	// the signature has proven it, never before.
+	attempt, allowed := s.loginLimiter.ReserveSignature(sourceScope)
 	if !allowed {
 		s.metricsSink().IncAuthFailure("tcp", "locked_out")
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "too many failed logins, try again later"})
 	}
 	defer attempt.Cancel()
 
-	if err := auth.VerifyLoginChallenge(msg.PublicKey, challenge, msg.Signature); err != nil {
+	if err := auth.VerifyLoginChallenge(msg.PublicKey, s.loginBinding(client), challenge, msg.Signature); err != nil {
 		attempt.Fail()
 		s.metricsSink().IncAuthFailure("tcp", "invalid_credentials")
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "invalid credentials"})
 	}
 
 	client.mu.Lock()
-	client.authSigningKey = msg.PublicKey
+	client.authSigningKey, client.authKeyProven = msg.PublicKey, true
 	client.mu.Unlock()
 
 	// A linked device signs in as the account that approved it.
@@ -322,7 +378,7 @@ func (s *TCPServer) handleGuestSignature(ctx context.Context, client *Client, ms
 		s.logger.Warn("device lookup failed", zap.String("client_id", client.ID), zap.Error(err))
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "internal error"})
 	} else if ok && principal != uniqueID {
-		attempt.Succeed(principalScope)
+		attempt.Succeed()
 		if userID > 0 {
 			return s.completeAuth(ctx, client, principal, nickname)
 		}
@@ -333,7 +389,7 @@ func (s *TCPServer) handleGuestSignature(ctx context.Context, client *Client, ms
 
 	// Registered user with this identity? Then it is a normal login.
 	if _, err := s.deps.Auth.LookupUser(ctx, uniqueID); err == nil {
-		attempt.Succeed(principalScope)
+		attempt.Succeed()
 		return s.completeAuth(ctx, client, uniqueID, nickname)
 	} else if !errors.Is(err, auth.ErrUserNotFound) {
 		s.logger.Warn("user lookup failed",
@@ -346,7 +402,7 @@ func (s *TCPServer) handleGuestSignature(ctx context.Context, client *Client, ms
 	// Account with this key bound via a nickname login? The account's unique
 	// ID stays canonical even though it differs from the key-derived one.
 	if user, err := s.deps.Auth.LookupUserByPublicKey(ctx, msg.PublicKey); err == nil {
-		attempt.Succeed(principalScope)
+		attempt.Succeed()
 		return s.completeAuthForUser(ctx, client, user, nickname)
 	} else if !errors.Is(err, auth.ErrUserNotFound) {
 		s.logger.Warn("user lookup by public key failed",
@@ -356,7 +412,7 @@ func (s *TCPServer) handleGuestSignature(ctx context.Context, client *Client, ms
 		return s.writeMessage(client, netproto.MsgAuthResponse, netproto.AuthResponse{Reason: "internal error"})
 	}
 
-	attempt.Succeed(principalScope)
+	attempt.Succeed()
 	client.mu.Lock()
 	client.verifiedGuestKey = msg.PublicKey
 	client.mu.Unlock()
@@ -445,9 +501,8 @@ func newGuestUniqueID() string {
 // remoteIP extracts the host part of the connection's remote address, used
 // for IP ban lookups.
 func remoteIP(conn net.Conn) string {
-	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
-	if err != nil {
-		return conn.RemoteAddr().String()
+	if conn == nil {
+		return ""
 	}
-	return host
+	return auth.HostOnly(conn.RemoteAddr().String())
 }

@@ -10,7 +10,7 @@ import (
 )
 
 func TestToggleReactionEnforcesLimits(t *testing.T) {
-	s := testScratchStore(t)
+	s := testMigratedStore(t)
 	if err := s.Migrate(); err != nil {
 		t.Fatal(err)
 	}
@@ -42,8 +42,8 @@ func TestToggleReactionEnforcesLimits(t *testing.T) {
 		}
 		added++
 	}
-	counts, err := s.Reactions(ctx, id)
-	if err != nil || len(counts) != MaxReactionLabelsPerMessage {
+	page, err := s.ReactionsFor(ctx, []int64{id})
+	if counts := page[id]; err != nil || len(counts) != MaxReactionLabelsPerMessage {
 		t.Fatalf("distinct labels at cap = %d (%v), want %d", len(counts), err, MaxReactionLabelsPerMessage)
 	}
 	// An existing label can still be joined at the cap.
@@ -66,7 +66,7 @@ func TestCanonicalDeviceKeyLookup(t *testing.T) {
 		t.Fatal("opaque value treated as key")
 	}
 
-	s := testScratchStore(t)
+	s := testMigratedStore(t)
 	if err := s.Migrate(); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestCanonicalDeviceKeyLookup(t *testing.T) {
 }
 
 func TestAddDeviceRequiresAuthorizingPasskey(t *testing.T) {
-	s := testScratchStore(t)
+	s := testMigratedStore(t)
 	if err := s.Migrate(); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestAddDeviceRequiresAuthorizingPasskey(t *testing.T) {
 }
 
 func TestPendingMessagesForFiltersBySession(t *testing.T) {
-	s := testScratchStore(t)
+	s := testMigratedStore(t)
 	if err := s.Migrate(); err != nil {
 		t.Fatal(err)
 	}

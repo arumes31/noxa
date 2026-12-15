@@ -18,41 +18,21 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"noxa/internal/netguard"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+	"golang.org/x/net/publicsuffix"
 	"noxa/internal/netproto"
 )
 
 var errUnavailable = errors.New("link preview unavailable")
-var blocked = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("3fff::/20"),
-}
+var publicIP = netguard.Public
 
-func publicIP(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-		return false
-	}
-	// Only globally allocated IPv6 space; excludes NAT64/translation, ULA and mapped local targets.
-	if ip.Is6() && !netip.MustParsePrefix("2000::/3").Contains(ip) {
-		return false
-	}
-	for _, prefix := range blocked {
-		if prefix.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
 func pageURL(value string) (*url.URL, error) {
 	if len(value) > 2048 {
 		return nil, errUnavailable
@@ -102,15 +82,17 @@ func resolvedDial(ctx context.Context, network, host, port string, lookup func(c
 	return nil, err
 }
 func newHTTPClient() *http.Client {
-	return &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{
+	return &http.Client{Timeout: previewTimeout, Transport: &http.Transport{
 		Proxy: nil, DialContext: safeDial, DisableKeepAlives: true, MaxResponseHeaderBytes: 16 << 10,
 		TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 4 * time.Second,
 	}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 3 {
 			return errUnavailable
 		}
-		_, err := pageURL(req.URL.String())
-		return err
+		if _, err := pageURL(req.URL.String()); err != nil {
+			return err
+		}
+		return holdFrom(req.Context()).admit(req.URL)
 	}}
 }
 
@@ -122,11 +104,84 @@ type Service struct {
 	mu     sync.Mutex
 	cache  map[netproto.LinkPreviewRequest]cacheEntry
 	slots  chan struct{}
+	hosts  map[string]struct{} // sites with a fetch in flight; mu guards it
 	client *http.Client
 }
 
+// previewTimeout bounds one preview, thumbnail included.
+const previewTimeout = 6 * time.Second
+
 func New() *Service {
-	return &Service{cache: make(map[netproto.LinkPreviewRequest]cacheEntry), slots: make(chan struct{}, 4), client: newHTTPClient()}
+	return &Service{cache: make(map[netproto.LinkPreviewRequest]cacheEntry), slots: make(chan struct{}, 8), hosts: make(map[string]struct{}), client: newHTTPClient()}
+}
+
+// siteKey names the site a web or image preview fetches, so one slow site
+// (or its many subdomains) holds at most one slot. Fixed providers have none.
+func siteKey(r netproto.LinkPreviewRequest) string {
+	if r.Provider != "web" && r.Provider != "image" {
+		return ""
+	}
+	u, err := url.Parse(r.Resource)
+	if err != nil {
+		return r.Resource
+	}
+	return siteOf(u)
+}
+
+func siteOf(u *url.URL) string {
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if site, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
+		return site
+	}
+	return host
+}
+
+func (s *Service) admitSite(site string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, busy := s.hosts[site]; busy {
+		return false
+	}
+	s.hosts[site] = struct{}{}
+	return true
+}
+
+// siteHold lists the sites one web or image preview occupies: its own, plus
+// redirect and thumbnail destinations, which must be free as well.
+type siteHold struct {
+	s     *Service
+	sites []string
+}
+type siteHoldKey struct{}
+
+func holdFrom(ctx context.Context) *siteHold {
+	h, _ := ctx.Value(siteHoldKey{}).(*siteHold)
+	return h
+}
+
+// admit claims the site of u for this preview; nil holds (fixed providers)
+// admit everything. Fetches of one preview are sequential.
+func (h *siteHold) admit(u *url.URL) error {
+	if h == nil {
+		return nil
+	}
+	site := siteOf(u)
+	if slices.Contains(h.sites, site) {
+		return nil
+	}
+	if !h.s.admitSite(site) {
+		return errUnavailable
+	}
+	h.sites = append(h.sites, site)
+	return nil
+}
+
+func (h *siteHold) release() {
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
+	for _, site := range h.sites {
+		delete(h.s.hosts, site)
+	}
 }
 func (s *Service) Preview(ctx context.Context, r netproto.LinkPreviewRequest) (netproto.LinkPreviewResult, error) {
 	var empty netproto.LinkPreviewResult
@@ -139,13 +194,21 @@ func (s *Service) Preview(ctx context.Context, r netproto.LinkPreviewRequest) (n
 	if ok && time.Now().Before(cached.expires) {
 		return cached.result, nil
 	}
+	if site := siteKey(r); site != "" {
+		if !s.admitSite(site) {
+			return empty, errUnavailable
+		}
+		hold := &siteHold{s: s, sites: []string{site}}
+		defer hold.release()
+		ctx = context.WithValue(ctx, siteHoldKey{}, hold)
+	}
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
 	default:
 		return empty, errUnavailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, previewTimeout)
 	defer cancel()
 	result, err := s.fetch(ctx, r)
 	if err != nil {
@@ -253,6 +316,9 @@ func (s *Service) metadataRequest(req *http.Request, client *http.Client) (*http
 func (s *Service) image(ctx context.Context, value string) (string, error) {
 	u, err := pageURL(value)
 	if err != nil {
+		return "", err
+	}
+	if err := holdFrom(ctx).admit(u); err != nil {
 		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)

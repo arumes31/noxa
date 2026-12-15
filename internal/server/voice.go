@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"sync/atomic"
-	"time"
 
 	"go.uber.org/zap"
 
@@ -32,10 +31,6 @@ const (
 	// cue, flash the taskbar (32) and remember who to whisper back to (33).
 	eventWhisper = "whisper"
 )
-
-// mediaPermissionTimeout bounds backend permission work triggered by voice
-// callbacks, which have no request context to inherit.
-const mediaPermissionTimeout = time.Second
 
 // whisperTargeter is the optional VoiceBackend capability that reports which
 // clients a speaker's active whisper currently reaches. webrtc.Voice
@@ -110,6 +105,9 @@ func (s *TCPServer) handleWebRTCOffer(ctx context.Context, client *Client, f *ne
 	}
 	if s.deps == nil || s.deps.Voice == nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "voice backend unavailable")
+	}
+	if msg.Peer != "" {
+		return s.handleNativeOffer(ctx, client, msg)
 	}
 	// Refused before the voice backend sees the offer: no peer, no media.
 	if reason := s.mediaE2EEOfferRejection(client, msg); reason != "" {
@@ -200,6 +198,10 @@ func (s *TCPServer) handleWebRTCAnswer(ctx context.Context, client *Client, f *n
 	if s.deps == nil || s.deps.Voice == nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "voice backend unavailable")
 	}
+	if msg.Peer != "" {
+		// The server never sends offers to the native media peer.
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "webrtc_answer for an unknown peer")
+	}
 	return s.roleChannelControl(ctx, client, authorization.Connect, true, func(ctx context.Context, _ int64) error {
 		return s.applyWebRTCAnswer(ctx, client, msg)
 	})
@@ -221,13 +223,20 @@ func (s *TCPServer) handleICECandidate(ctx context.Context, client *Client, f *n
 	if s.deps == nil || s.deps.Voice == nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "voice backend unavailable")
 	}
+	peerID := client.ID
+	switch _, native := s.deps.Voice.(nativePeerBackend); {
+	case msg.Peer == netproto.PeerNative && native:
+		peerID = webrtc.NativePeerID(client.ID)
+	case msg.Peer != "":
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "ice_candidate for an unknown peer")
+	}
 	return s.roleChannelControl(ctx, client, authorization.Connect, true, func(context.Context, int64) error {
-		return s.applyICECandidate(client, msg)
+		return s.applyICECandidate(client, peerID, msg)
 	})
 }
 
-func (s *TCPServer) applyICECandidate(client *Client, msg netproto.ICECandidate) error {
-	if err := s.deps.Voice.AddICECandidate(client.ID, msg.Candidate, msg.SDPMid, msg.SDPMLineIndex); err != nil {
+func (s *TCPServer) applyICECandidate(client *Client, peerID string, msg netproto.ICECandidate) error {
+	if err := s.deps.Voice.AddICECandidate(peerID, msg.Candidate, msg.SDPMid, msg.SDPMLineIndex); err != nil {
 		s.logger.Debug("ice candidate rejected",
 			zap.String("client_id", client.ID),
 			zap.Error(err),
@@ -307,9 +316,8 @@ func (s *TCPServer) handleVideoQuality(ctx context.Context, client *Client, f *n
 func (s *TCPServer) applyVideoQuality(ctx context.Context, client *Client, msg netproto.VideoQuality) error {
 	var err error
 	if msg.PublisherID != "" || msg.Slot != "" || msg.Generation != 0 || msg.Session != 0 {
-		// Refresh the immutable publisher-access snapshot under the same lease
-		// used for this control; hidden or revoked publications cannot be tuned.
-		s.refreshRolePublishers(ctx.Value(roleLeaseKey{}).(roleLease).evaluator)
+		// Hidden or revoked publications cannot be tuned: the router checks the
+		// publisher snapshot that policy and membership changes keep current.
 		err = s.deps.Voice.SetStreamVideoQuality(client.ID, msg.PublisherID, msg.Slot, msg.Generation, msg.Session, msg.Quality)
 	} else {
 		err = s.deps.Voice.SetVideoQuality(client.ID, msg.Quality)
@@ -379,6 +387,11 @@ func (s *TCPServer) recordingControlAllowed(ctx context.Context, client *Client,
 			zap.String("output", session.FilePath),
 		)
 	case "stop":
+		// Only the initiator or someone ranked above them may stop a recording.
+		if owner, ok := s.roleRecordingOwners.Load(msg.ChannelID); ok && owner.(int64) != client.userID() &&
+			!ctx.Value(roleLeaseKey{}).(roleLease).evaluator.CanManageMember(client.userID(), owner.(int64)) {
+			return authorization.ErrRoleForbidden
+		}
 		if err := s.deps.Recorder.Stop(msg.ChannelID); err != nil {
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "recording stop failed")
 		}
@@ -452,16 +465,26 @@ type talkDecision struct {
 }
 
 // canPublishVideo checks the client's current video capabilities and channel.
+// Like canTalk it runs for every packet and must never block on the policy
+// gate; guardRoleMedia re-authorizes each recipient write. A momentarily
+// busy gate without a remembered decision reads as false: the router retries
+// track admission (videoAdmissionWait) instead of this gate waiting.
 func (s *TCPServer) canPublishVideo(clientID string) bool {
 	client, ok := s.clientByID(clientID)
-	if !ok {
+	if !ok || s.deps == nil || s.deps.Authority == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), mediaPermissionTimeout)
-	defer cancel()
 	channelID, _, present := s.deps.State.ClientChannelState(clientID)
-	return present && channelID > 0 && !client.rulesBlocked() &&
-		(s.roleAllowed(ctx, client, channelID, authorization.ShareCamera) || s.roleAllowed(ctx, client, channelID, authorization.ShareScreen))
+	if !present || channelID <= 0 || client.rulesBlocked() || client.sessionRevoked() {
+		return false
+	}
+	allowed := false
+	err := s.deps.Authority.TryWithPolicy(func(e *authorization.RoleEvaluator) error {
+		allowed = e.Evaluate(client.userID(), channelID, authorization.ShareCamera).Allowed ||
+			e.Evaluate(client.userID(), channelID, authorization.ShareScreen).Allowed
+		return nil
+	})
+	return resolveTalk(&client.videoDecision, channelID, allowed, err)
 }
 
 // onSpeakingChanged is the router's speaking-state callback: it updates the

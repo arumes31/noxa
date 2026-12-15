@@ -10,7 +10,7 @@ import (
 )
 
 // safetyQRPrefix and the pairwise scheme tag match
-// frontend/src/safety-qr.js (205). The payload names who shows the code,
+// shared/safety-qr.js (205). The payload names who shows the code,
 // whom it is for and the full safety-number digest; it holds no secret.
 const (
 	safetyQRPrefix         = "noxa-sn:v1"

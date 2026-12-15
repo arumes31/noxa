@@ -38,6 +38,15 @@ type userEvent struct {
 	OnMobile      bool   `json:"on_mobile,omitempty"`
 	MediaDevice   string `json:"media_device,omitempty"`
 	PresenceToken string `json:"presence_token,omitempty"`
+	// Reason on user_left: netproto.DepartureConnectionLost, DepartureReplaced or DepartureUpdating.
+	Reason string `json:"reason,omitempty"`
+	// Reconnected on user_joined: the device's previous session was lost.
+	Reconnected bool `json:"reconnected,omitempty"`
+	// Returned on user_joined: the device came back from an update; announce quietly.
+	Returned bool `json:"returned,omitempty"`
+	// Resumed on user_joined: the session continued under the same client ID
+	// after a lost connection or an update; nothing to announce.
+	Resumed bool `json:"resumed,omitempty"`
 }
 
 // channelEvent is the payload of channel_created / channel_deleted events.
@@ -80,6 +89,14 @@ type kickEvent struct {
 // handlePing replies with a Pong.
 func (s *TCPServer) handlePing(ctx context.Context, client *Client, _ *netproto.Frame) error {
 	s.logger.Debug("ping received", zap.String("client_id", client.ID))
+	// Armed only once the client's post-login heartbeat runs, so slow login
+	// steps (proof of work, passkeys, a handover standby) keep the old timeout.
+	if !client.fastHeartbeat.Load() && client.isAuthed() && !client.inHandoverStandby() {
+		client.mu.RLock()
+		fast := client.announcesFastHB
+		client.mu.RUnlock()
+		client.fastHeartbeat.Store(fast)
+	}
 	return s.writeMessage(client, netproto.MsgPong, netproto.Pong{})
 }
 
@@ -100,8 +117,9 @@ func (s *TCPServer) sendSnapshot(client *Client) error {
 		// recorded digest always matches the client's latest snapshot.
 		s.roleMetadataMu.Lock()
 		defer s.roleMetadataMu.Unlock()
-		snapshot := buildRoleSnapshot(s.deps.State, e, client.userID(), client.uniqueID())
-		if err := s.writeMessage(client, netproto.MsgSnapshot, snapshot); err != nil {
+		snapshot, _ := s.roleSnapshot(context.Background(), e, client.userID(), client.uniqueID())
+		s.decorateConnecting(snapshot)
+		if err := s.writeMetadataReply(client, netproto.MsgSnapshot, snapshot); err != nil {
 			return err
 		}
 		client.recordSnapshot(snapshot)
@@ -134,13 +152,37 @@ func (s *TCPServer) broadcastEvent(eventType string, payload any) {
 	s.deps.Broadcast.BroadcastEvent(eventType, raw)
 }
 
-// broadcastToAdmins sends an event to every online server admin (used by
-// the invisible-status semantics, 381).
-func (s *TCPServer) broadcastToAdmins(eventType string, payload any) {
+// broadcastToAdmins sends an invisible member's event only to sessions that
+// may see it (381): ViewConnectionInfo, or the member's own other sessions.
+// Others must not even get the (unchanged) snapshot it would cause, whose
+// arrival times the hidden member's presence.
+func (s *TCPServer) broadcastToAdmins(eventType string, payload userEvent, uniqueID string) {
 	if s.deps == nil || s.deps.Broadcast == nil {
 		return
 	}
-	s.broadcastEvent(eventType, payload)
+	if s.deps.Authority == nil {
+		// Legacy mode sends no snapshots; callers' events name nobody there.
+		s.broadcastEvent(eventType, payload)
+		return
+	}
+	raw, err := eventEnvelope(eventType, payload)
+	if err != nil {
+		return
+	}
+	s.mu.RLock()
+	clients := make([]*Client, 0, len(s.clients))
+	for _, c := range s.clients {
+		clients = append(clients, c)
+	}
+	s.mu.RUnlock()
+	_ = s.deps.Authority.WithPolicy(context.Background(), func(e *authorization.RoleEvaluator) error {
+		for _, c := range clients {
+			if c.uniqueID() == uniqueID || e.Evaluate(c.userID(), 0, authorization.ViewConnectionInfo).Allowed {
+				_ = s.deps.Broadcast.BroadcastToClient(c.ID, raw)
+			}
+		}
+		return nil
+	})
 }
 
 // eventEnvelope wraps payload in the {"type": ..., "data": ...} envelope used
@@ -162,7 +204,24 @@ func eventEnvelope(eventType string, payload any) ([]byte, error) {
 // as MsgEvent frames until the broadcaster closes the channel (on Unregister)
 // or a write fails.
 func (s *TCPServer) broadcastWriter(client *Client, out <-chan []byte) {
-	for payload := range out {
+	var next []byte // taken from out while skipping structural events
+	taken := false
+	for {
+		payload, ok := next, taken
+		next, taken = nil, false
+		if !ok {
+			if payload, ok = <-out; !ok {
+				return
+			}
+		}
+		// The snapshot written for a structural event shows the state after
+		// every structural event queued directly behind it: those are skipped.
+		if len(out) > 0 && structuralPayload(client.ID, payload) {
+			for !taken && len(out) > 0 { // this goroutine is the only receiver
+				next = <-out
+				taken = !structuralPayload(client.ID, next)
+			}
+		}
 		if string(payload) == mediaLimitsNotification {
 			if err := s.writeCurrentMediaLimits(context.Background(), client); err != nil {
 				_ = client.Conn.Close()

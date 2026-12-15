@@ -31,6 +31,7 @@ test("N1/F5: only same-delivery races skip quarantine", () => {
     assert.equal(receiveDisposition("lost_key", false), "quarantine");
     assert.equal(receiveDisposition("digest_mismatch", true), "quarantine", "a genuine mismatch is never hidden");
     assert.equal(receiveDisposition("invalid", true), "quarantine");
+    assert.equal(receiveDisposition("exhausted", false), "full", "a full store is retried and reported, never quarantined");
 });
 
 function fakeStore({ authority } = {}) {
@@ -89,7 +90,7 @@ test("CodeRabbit: a page without a deliveries array is rejected, not treated as 
     }
     const ok = consumer(fakeStore(), async r => (r.action === "deliveries" ? { deliveries: [], after: "", has_more: false } : {}));
     ready(ok);
-    assert.deepEqual((await ok.drain()).quarantined, [], "a valid empty page still completes");
+    assert.deepEqual(await ok.drain(), { quarantined: [], full: false }, "a valid empty page still completes");
 });
 
 test("F7: a failed refresh keeps the valid readiness and backs off; recovery_required is sticky", async () => {

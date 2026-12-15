@@ -208,12 +208,6 @@ func (m *Manager) AddChannel(ch *Channel) {
 	m.logger.Debug("state: channel added", zap.Int64("channel_id", stored.ChannelID), zap.String("name", stored.Name))
 }
 
-// RemoveChannel removes one channel. All clients still in the channel have
-// their ChannelID reset to 0, and the channel's membership set is dropped.
-func (m *Manager) RemoveChannel(channelID int64) {
-	_ = m.RemoveChannels([]int64{channelID})
-}
-
 // RemovedChannelMember records a client displaced by channel deletion.
 type RemovedChannelMember struct {
 	ClientID  string
@@ -421,17 +415,6 @@ func (m *Manager) SetChannelHasIcon(channelID int64, hasIcon bool) bool {
 	return m.UpdateChannel(channelID, ChannelUpdate{HasIcon: &hasIcon})
 }
 
-// ChannelHasIcon returns a lock-protected value snapshot for one channel.
-func (m *Manager) ChannelHasIcon(channelID int64) (hasIcon bool, found bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	channel, ok := m.channels[channelID]
-	if !ok {
-		return false, false
-	}
-	return channel.HasIcon, true
-}
-
 // ChannelCount returns the number of registered channels.
 func (m *Manager) ChannelCount() int {
 	m.mu.RLock()
@@ -450,83 +433,9 @@ func (m *Manager) ListChannels() []*Channel {
 	return out
 }
 
-// ChannelTree returns channels sorted by ParentID then OrderIndex, suitable
-// for building a channel tree.
-func (m *Manager) ChannelTree() []*Channel {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]*Channel, 0, len(m.channels))
-	for _, ch := range m.channels {
-		out = append(out, cloneChannel(ch))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].ParentID != out[j].ParentID {
-			return out[i].ParentID < out[j].ParentID
-		}
-		return out[i].OrderIndex < out[j].OrderIndex
-	})
-	return out
-}
-
 // ---------------------------------------------------------------------------
 // Membership methods
 // ---------------------------------------------------------------------------
-
-// JoinChannel validates that the client and channel exist, updates the
-// client's ChannelID, adds the client to the channel's membership set, and
-// increments the channel's ClientCount.
-func (m *Manager) JoinChannel(clientID string, channelID int64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	c, ok := m.clients[clientID]
-	if !ok {
-		return ErrClientNotFound
-	}
-	ch, ok := m.channels[channelID]
-	if !ok {
-		return ErrChannelNotFound
-	}
-	if ch.TextOnly || ch.SystemKind == "home" {
-		return ErrTextChannel
-	}
-
-	// If already in this channel, nothing to do.
-	if c.ChannelID == channelID {
-		return nil
-	}
-
-	// Leave previous channel membership if any.
-	if c.ChannelID != 0 {
-		if members, ok := m.membership[c.ChannelID]; ok {
-			delete(members, clientID)
-			if len(members) == 0 {
-				delete(m.membership, c.ChannelID)
-			}
-			if prev, ok := m.channels[c.ChannelID]; ok && prev.ClientCount > 0 {
-				prev.ClientCount--
-			}
-		}
-	}
-
-	c.ChannelID = channelID
-	c.ChannelEpoch++
-	c.PresenceToken = rand.Text()
-	c.HandRaisedOrder = 0
-	c.HandCalled = false
-	members, ok := m.membership[channelID]
-	if !ok {
-		members = make(map[string]bool)
-		m.membership[channelID] = members
-	}
-	members[clientID] = true
-	ch.ClientCount++
-
-	m.logger.Debug("state: client joined channel",
-		zap.String("client_id", clientID),
-		zap.Int64("channel_id", channelID))
-	return nil
-}
 
 // LeaveChannel removes the client from its current channel's membership set,
 // decrements the channel's ClientCount, and sets the client's ChannelID to 0.
@@ -754,6 +663,30 @@ func (m *Manager) ClientChannelState(clientID string) (channelID int64, e2ePubli
 	return c.ChannelID, c.E2EPublicKey, true
 }
 
+// MediaState is the per-packet voice guard's view of one session.
+type MediaState struct {
+	ChannelID      int64
+	ServerMuted    bool
+	ServerDeafened bool
+	Hidden         bool // PresenceHidden
+}
+
+// MediaState reads what the voice guard needs in one shared lock and without
+// copying the client (GetClient clones it, metadata map included), since it
+// runs for every recipient of every voice packet.
+func (m *Manager) MediaState(clientID string) (MediaState, bool) {
+	m.mu.RLock()
+	c, ok := m.clients[clientID]
+	if !ok {
+		m.mu.RUnlock()
+		return MediaState{}, false
+	}
+	st := MediaState{ChannelID: c.ChannelID, ServerMuted: c.ServerMuted, ServerDeafened: c.ServerDeafened,
+		Hidden: presenceHidden(c, func(id int64) (*Channel, bool) { ch, ok := m.channels[id]; return ch, ok })}
+	m.mu.RUnlock()
+	return st, true
+}
+
 // ChannelSubscribers returns a snapshot of the clients that explicitly
 // subscribed to channelID.
 func (m *Manager) ChannelSubscribers(channelID int64) []*Client {
@@ -885,18 +818,21 @@ func (m *Manager) SetE2EPublicKey(clientID, publicKey string) {
 }
 
 // SetAudioState records self controls independently of moderator restrictions.
-func (m *Manager) SetAudioState(clientID string, muted, deafened bool) bool {
+// ok is false for an unknown client; changed reports whether anything differs.
+func (m *Manager) SetAudioState(clientID string, muted, deafened bool) (changed, ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := m.clients[clientID]
 	if !ok {
-		return false
+		return false, false
 	}
-	c.SelfMuted, c.SelfDeafened = muted || deafened, deafened
+	muted = muted || deafened
+	changed = c.SelfMuted != muted || c.SelfDeafened != deafened
+	c.SelfMuted, c.SelfDeafened = muted, deafened
 	if c.SelfMuted {
 		m.stopSpeakingLocked(c)
 	}
-	return true
+	return changed, true
 }
 
 // SetNickname changes a session's public name without changing its identity.
@@ -929,6 +865,12 @@ func (m *Manager) PresenceHidden(c *Client) bool {
 	if c == nil {
 		return false
 	}
+	return presenceHidden(c, m.GetChannel)
+}
+
+// presenceHidden is the PresenceHidden rule; channel looks up a channel
+// without locking when the caller already holds m.mu.
+func presenceHidden(c *Client, channel func(int64) (*Channel, bool)) bool {
 	if c.Status == "invisible" {
 		return true
 	}
@@ -938,7 +880,7 @@ func (m *Manager) PresenceHidden(c *Client) bool {
 	if c.ChannelID == 0 {
 		return true
 	}
-	ch, ok := m.GetChannel(c.ChannelID)
+	ch, ok := channel(c.ChannelID)
 	return ok && ch.SystemKind == "home"
 }
 
@@ -948,26 +890,6 @@ func (m *Manager) SetLobbyPrivacy(clientID string, hidden bool) {
 	if c := m.clients[clientID]; c != nil {
 		c.HideLobbyPresence = hidden
 	}
-}
-
-// SpeakingClients returns a snapshot slice of all current SpeakingStates.
-func (m *Manager) SpeakingClients() []*SpeakingState {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]*SpeakingState, 0, len(m.speaking))
-	for _, ss := range m.speaking {
-		cloned := *ss
-		out = append(out, &cloned)
-	}
-	return out
-}
-
-// IsSpeaking reports whether the given client is currently speaking.
-func (m *Manager) IsSpeaking(clientID string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	_, ok := m.speaking[clientID]
-	return ok
 }
 
 // ---------------------------------------------------------------------------

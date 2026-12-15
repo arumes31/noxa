@@ -11,8 +11,13 @@ export function classifySignIn(error) {
     if (reason === "invalid server password") return { kind: "serverPassword" };
     if (reason === "banned" || reason.startsWith("banned: ")) return { kind: "banned", detail: text.slice(8) };
     if (reason === "too many failed logins, try again later") return { kind: "rateLimit" };
+    if (reason === "server is busy, try again in a moment") return { kind: "busy" };
     if (/signed out|link it again/.test(reason)) return { kind: "revoked" };
     if (reason === "server is full") return { kind: "full" };
+    // (#52) Sent during a server's shutdown grace period.
+    const restarting = /^server is restarting; try again in ([0-9]{1,6}) seconds$/.exec(reason);
+    if (restarting) return { kind: "restarting", retryAfter: Math.min(Math.max(Number(restarting[1]), 1), 3600) };
+    if (reason === "the server is under heavy load; update noxa to connect") return { kind: "version" };
     if (reason === "guest login is disabled on this server") return { kind: "guestDisabled" };
     if (reason.startsWith("unsupported authorization model") || reason.startsWith("unsupported server authorization model")) return { kind: "version" };
     if (reason.startsWith("this server needs an update: it does not support secure sign-in")) return { kind: "serverOutdated" };
@@ -21,9 +26,16 @@ export function classifySignIn(error) {
     return { kind: "unknown" };
 }
 
+// Refusals that waiting cannot fix: the app stops reconnecting and shows
+// them. A full or busy server, a rate limit and network errors are retried.
+const DEFINITIVE = new Set(["banned", "serverPassword", "minimumVersion", "version", "guestDisabled", "serverOutdated", "revoked"]);
+
 /** An Error carrying the server's reason and its class. */
 export function signInError(reason) {
     const error = new Error(reason || "sign-in failed");
-    error.kind = classifySignIn(error).kind;
+    const failure = classifySignIn(error);
+    error.kind = failure.kind;
+    error.definitive = DEFINITIVE.has(failure.kind);
+    if (failure.retryAfter) error.retryAfter = failure.retryAfter;
     return error;
 }

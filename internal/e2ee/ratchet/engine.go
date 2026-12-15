@@ -1,7 +1,7 @@
 // Package ratchet wraps the pinned vodozemac Olm implementation shared with the
 // browser. It performs no network IO or persistent writes. Callers must verify
 // device-key bindings and commit returned snapshots atomically with their outbox
-// or authenticated receive record before using them. See README.md.
+// or authenticated receive record before using them. See docs/guide/security.md.
 package ratchet
 
 import (

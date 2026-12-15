@@ -16,7 +16,7 @@ import { t as tLabel, currentLanguage } from "./i18n.js";
 import { SLOT_SCREEN, parseTrackID } from "./media-track-id.js";
 import { streamQualityTarget, streamUsesSourceQuality } from "./stream-controls.js";
 import { allocateReceiveQuality, settleAutoQuality } from "./receive-quality.js";
-import { samplePeerStats } from "./peer-stats.js";
+import { samplePeerStats } from "../../../shared/peer-stats.js";
 import { observeVideoPresentation } from "./video-presentation-timing.js";
 import { createStreamStage } from "./stream-stage.js";
 const V = () => window.__noxa;

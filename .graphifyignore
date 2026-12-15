@@ -1,0 +1,13 @@
+# Vendored third-party Go module (wailsapp/go-webview2 fork)
+client/third_party/
+
+# Generated code (protobuf, Wails bindings)
+*.pb.go
+client/frontend/wailsjs/
+
+# Unmodified MediaPipe runtime bundles
+client/frontend/public/camera/vision_bundle.js
+client/frontend/public/camera/vision_wasm_nosimd_internal.js
+
+# Local security scan output
+strix_runs/

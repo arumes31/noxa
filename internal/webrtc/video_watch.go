@@ -30,11 +30,14 @@ type VideoPublication struct {
 	PreviewAt     int64  `json:"preview_at"`
 	WatchRevision uint64 `json:"watch_revision"`
 	ViewerCount   *int   `json:"viewer_count,omitempty"`
-	QualityMode   string `json:"quality_mode,omitempty"`
-	UploadActive  *bool  `json:"upload_active,omitempty"`
-	Codec         string `json:"codec,omitempty"`
-	HEVCLevelID   uint8  `json:"hevc_level_id,omitempty"`
-	CodecRevision uint64 `json:"codec_revision,string,omitempty"`
+	// Viewers lists the client IDs watching this source. The server layer
+	// removes invisible members before it reaches another client.
+	Viewers       []string `json:"-"`
+	QualityMode   string   `json:"quality_mode,omitempty"`
+	UploadActive  *bool    `json:"upload_active,omitempty"`
+	Codec         string   `json:"codec,omitempty"`
+	HEVCLevelID   uint8    `json:"hevc_level_id,omitempty"`
+	CodecRevision uint64   `json:"codec_revision,string,omitempty"`
 }
 
 func watchSlot(slot string) string {
@@ -280,17 +283,17 @@ func (r *Router) VideoPublications(subscriber string) []VideoPublication {
 				revision = watch.revision
 			}
 			stream := VideoPublication{PublisherID: key.publisher, Slot: key.slot, Generation: generation, PreviewAt: previewAt, WatchRevision: revision, QualityMode: r.publicationModes[key]}
-			// Only the publisher sees an aggregate count. Watcher identities,
-			// including invisible members, never leave the router.
-			if subscriber == key.publisher {
-				count := 0
-				for watcher, watch := range r.watches {
-					if watcher.publisher == key.publisher && watcher.slot == key.slot && watcher.subscriber != subscriber &&
-						watch.active && watch.publication == generation && watch.session == r.watchSessions[watcher.subscriber] &&
-						r.clientChan[watcher.subscriber] == r.clientChan[subscriber] && r.publisherAllowedLocked(watcher.subscriber, key.publisher) {
-						count++
-					}
+			for watcher, watch := range r.watches {
+				if watcher.publisher == key.publisher && watcher.slot == key.slot && watcher.subscriber != key.publisher &&
+					watch.active && watch.publication == generation && watch.session == r.watchSessions[watcher.subscriber] &&
+					r.clientChan[watcher.subscriber] == r.clientChan[key.publisher] && r.publisherAllowedLocked(watcher.subscriber, key.publisher) {
+					stream.Viewers = append(stream.Viewers, watcher.subscriber)
 				}
+			}
+			sort.Strings(stream.Viewers)
+			// Only the publisher sees the full count, which includes invisible members.
+			if subscriber == key.publisher {
+				count := len(stream.Viewers)
 				stream.ViewerCount = &count
 				active := count > 0 || r.videoRecordingConsumerLocked(key)
 				stream.UploadActive = &active
@@ -423,4 +426,36 @@ func (v *Voice) VideoWatchSession(subscriber string) uint64 {
 func (v *Voice) VideoPublications(subscriber string) []VideoPublication {
 	return v.router.VideoPublications(subscriber)
 }
-func (v *Voice) RevokeVideo(publisher, slot string) { v.router.RevokeVideo(publisher, slot) }
+func (v *Voice) RevokeVideo(publisher, slot string) {
+	v.router.RevokeVideo(publisher, slot)
+	if slot == SlotScreen {
+		// The native peer exists only to share the screen.
+		_ = v.CloseNativePeer(publisher)
+	}
+}
+
+// VideoWatchPairs lists clientID's active watches as {publisher, slot} and
+// the active watches of its publications as {subscriber, slot}, so a resumed
+// session can ask both sides to watch again after its peer is rebuilt.
+func (v *Voice) VideoWatchPairs(clientID string) (watching, watchers [][2]string) {
+	return v.router.videoWatchPairs(clientID)
+}
+
+func (r *Router) videoWatchPairs(clientID string) (watching, watchers [][2]string) {
+	r.watchMu.RLock()
+	defer r.watchMu.RUnlock()
+	for key, watch := range r.watches {
+		if !watch.active || key.subscriber == key.publisher {
+			continue
+		}
+		if key.subscriber == clientID {
+			watching = append(watching, [2]string{key.publisher, key.slot})
+		} else if key.publisher == clientID {
+			watchers = append(watchers, [2]string{key.subscriber, key.slot})
+		}
+	}
+	less := func(a, b [2]string) bool { return a[0]+"|"+a[1] < b[0]+"|"+b[1] }
+	sort.Slice(watching, func(i, j int) bool { return less(watching[i], watching[j]) })
+	sort.Slice(watchers, func(i, j int) bool { return less(watchers[i], watchers[j]) })
+	return watching, watchers
+}

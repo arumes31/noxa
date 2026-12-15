@@ -10,8 +10,8 @@ client_min_version: "0.0.0"
 # SECURITY: this sample is a development starting point, not a production
 # profile. Before production set dev_mode: false, choose a strong non-empty
 # server_password (or set allow_anonymous: true for a deliberately open server),
-# replace the development database credentials, set redis_password for a remote
-# Redis, and keep TLS enabled for both control and file-transfer listeners.
+# replace the development database credentials, and keep TLS enabled for both
+# control and file-transfer listeners.
 server_name: noXa
 server_password: ""  # DEVELOPMENT ONLY: production action: set a strong non-empty password
 allow_anonymous: false  # production refuses an empty server_password unless this is true
@@ -19,6 +19,8 @@ log_level: info        # debug | info | warn | error
 dev_mode: true        # DEVELOPMENT ONLY: production action: set false (JSON logging and production validation)
 
 tcp_addr: ":12333"    # TLS control channel
+quic_enabled: true    # the same channel over QUIC (UDP); survives client network changes
+quic_addr: ""         # UDP address; empty uses tcp_addr. Clients dial the control port number
 udp_addr: ":12334"    # Legacy ping/pong probe only; media uses WebRTC
 udp_rate_limit_pps: 200   # per-source-IP UDP rate limit (pkt/s); 0 = disabled
 udp_rate_burst: 400       # per-source-IP UDP burst allowance
@@ -29,9 +31,6 @@ health_tls_enabled: false  # native HTTPS with control certificate; browsers mus
 download_public_origin: ""
 # Canonical CIDRs of immediate HTTPS proxies. They must overwrite forwarded-proto.
 health_trusted_proxies: []
-# Production refuses /events credentials and /hooks secrets over plaintext from
-# remote peers (loopback and X-Forwarded-Proto: https proxies pass); true accepts the risk.
-health_allow_plaintext_credentials: false
 metrics_allow_remote: false  # explicit opt-in; exposes operational metrics
 pprof_enabled: false         # explicit opt-in; exposes profiling only to direct loopback callers
 shutdown_timeout: 30s        # total grace period shared by every service during orderly shutdown
@@ -45,6 +44,7 @@ query_ssh_host_key: "./data/keys/query_ssh_host.key"  # generated once; keep it,
 # File transfer (token-authorized uploads/downloads on its own port).
 file_addr: ":12336"
 file_root: "./data/files"     # on-disk layout: <channel_id>/<name>
+speech_names: true            # spoken names in desktop announcements (server image engine; off when missing)
 file_max_kbps: 0              # per-connection bandwidth cap in KiB/s; 0 = unlimited
 file_max_connections: 128     # concurrent accepted file-port connections; 1..10000
 file_channel_quota_mb: 0      # per-channel total file quota in MiB; 0 = unlimited
@@ -57,18 +57,9 @@ file_quiet_hours_end: 0
 # verify-ca, or verify-full. Never deploy the noxa:noxa default credentials.
 database_url: "postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable"
 pii_key_file: "./data/keys/pii.key"  # generated once, outside PostgreSQL
-redis_addr: "localhost:6379"
-redis_password: ""
-redis_enabled: true   # false = skip Redis entirely (server runs without it)
-redis_dial_timeout: 5s
-redis_read_timeout: 3s
-redis_write_timeout: 3s
-redis_tls_enabled: false       # enable for remote Redis; certificate verification remains mandatory
-redis_tls_server_name: ""      # optional; defaults to the host in redis_addr when TLS is enabled
-redis_tls_ca_file: ""          # optional PEM CA bundle; uses system roots when empty
 
 max_clients: 1024
-client_timeout_seconds: 90
+client_timeout_seconds: 90    # desktop clients with the fast heartbeat are dropped after 5 s of silence instead
 default_opus_bitrate: 32000
 video_max_bitrate: 0          # per-publisher relayed video RTP bits/s, all slots/layers; 1s burst; 0 = unlimited
 video_max_width: 0            # both dimensions 0 = unlimited; enabling requires VP8 video
@@ -106,7 +97,6 @@ file_tls_enabled: true  # DEVELOPMENT ONLY false: production action: leave true
 chat_master_key_file: "./data/keys/chat_master.key"
 chat_legacy_history: encrypt       # encrypt | purge
 chat_key_rotate_min_seconds: 60
-chat_search_max_messages: 2000
 server_info_motd: false            # true exposes MOTD plaintext after authentication
 
 # Chat moderation & limits (wave 5a). max_length is in UTF-8 plaintext bytes
@@ -150,8 +140,13 @@ recording:
   format: webm
   video_args: ["-c:v", "copy"]
   audio_args: ["-c:a", "copy"]
-  # Hard process/memory budget: starting and active sessions both count.
-  max_concurrent: 4
+  # Server-wide budget of recorded sources: each participant's mic, screen
+  # audio, camera and screen is one FFmpeg process (starting or active). A
+  # source over the limit is skipped and noted in the recording manifest; the
+  # rest of the recording continues. Also caps simultaneous channel recordings.
+  max_concurrent: 16
+  # Longest single recording in seconds (ffmpeg -t); 0 = unlimited.
+  max_seconds: 14400
   # Windows only: pre-create recording.dir, apply a restricted inheritable
   # NTFS DACL, then set true. Recording fails closed without both.
   windows_acl_ready: false

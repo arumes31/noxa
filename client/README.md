@@ -36,6 +36,57 @@ the current user's voice controls.
 - **Voice and video:** channel and private/group calls, explicit camera and
   screen capture, microphone recovery, per-member voice/share-audio controls,
   echo tests and stream diagnostics. Camera capture starts only on request.
+  **Screen sharing is native only** (the WebView2 browser picker and
+  `getDisplayMedia` are never used for sharing): Windows Graphics Capture, an
+  H.264 encoder through Media Foundation and a second, publish-only WebRTC
+  peer, with the same end-to-end frame encryption. While a share runs, this
+  process gets high GPU scheduling and above-normal CPU priority. Channel
+  shares need a server with `native-media-peer-v1`. Without Windows 10 1903+,
+  Media Foundation (N editions need the Media Feature Pack), a capable server
+  or encrypted voice, the share button stays and its dialog says why sharing
+  is not possible. The capture device is created on the GPU that drives the
+  captured monitor; encoders are tried in this order: hardware MFTs of that
+  adapter (listed by `MFTEnum2` with its LUID; by PCI vendor ID where
+  `MFTEnum2` is missing), other hardware MFTs, then the Microsoft software
+  H.264 MFT. A hardware encoder
+  that ignores the one-slice setting is skipped for the rest of the run and
+  the next one opens. A share ends with a notice naming the reason when
+  capture fails again after one restart, the encoder keeps producing
+  unusable output, the native peer fails after its retries, a viewer cannot
+  play H.264, or it stalls: the native peer is not connected 15 s after its
+  offer, or viewers want the share but no video packet has left for 10 s
+  (never while the share is paused for lack of viewers, its window is
+  minimized or no video key is active). `client.log` then has a
+  `native share failed` line; `native share stats` lines (2, 5 and 10 s
+  after the start, then every minute) count each pipeline stage, and
+  `native encoder` lines name the adapter and every encoder tried.
+  The picker lists every screen and window as a row with a live thumbnail
+  (refreshed about every 1.5 s while the dialog is open), a running game (a
+  window covering its monitor) first among the windows, and the last shared
+  source preselected (matched by executable and title, then by executable).
+  Beside the list it previews the picked source (a still of a screen, a
+  window's thumbnail enlarged) above the Area, quality and audio controls.
+  With **Area** on, a **Region** is dragged on the picked screen's still and
+  cropped on the GPU. **Studio**
+  composes its screens, windows and cameras (Media Foundation) with a
+  Direct3D 11 compositor in Go; text and images arrive from the webview as
+  transparent overlay PNGs, uploaded only on change. In a **private call**,
+  the call's screen button opens the same picker; Go then opens one
+  relay-only peer-to-peer connection per participant (the call's `screen`
+  sub-connection, signaled with the call's sealed signals) and encrypts with
+  the call's media keys. It needs no server support, but every participant's
+  app must advertise `screen-sub`; otherwise the share is refused with a
+  notice (and a running share ends when such a participant joins). Desktop
+  clients still show browser screen shares from PWA users.
+  Share audio follows the dialog's audio choice: a window share sends only
+  that application's audio, a monitor share sends system audio without
+  noXa's own voices (WASAPI process loopback, Windows build 20348 or later, i.e. Windows 11). If
+  application audio cannot be captured, system audio is shared instead, with
+  a notice. Audio is 48 kHz stereo Opus (about 128 kbps), encoded by the
+  reference libopus bundled in the exe (`tools/libopus/build.sh` builds it
+  reproducibly from the pinned release; BSD license in
+  `client/internal/nativecapture/libopus`), encrypted like the browser's share
+  audio and timed on the video's capture clock.
 - **Tools → Roles:** named roles, hierarchy, member assignments and role icon
   uploads with displayed/enforced limits. Channel access can be synced with a
   parent or customized per role/member.
@@ -73,10 +124,10 @@ Or in Windows PowerShell:
 
 Build output is under `client/build/bin/`. Version metadata comes from the
 source revision and release tags. Custom builds that use the signed updater
-must embed trusted **public** signing keys; see the [root README](../README.md#quick-start).
+must embed trusted **public** signing keys; see the [root README](../docs/guide/server-setup.md#quick-start).
 
 For frontend/native development, configure a local server using the
-[new-server setup](../README.md#new-server-setup), then run `wails dev` from
+[new-server setup](../docs/guide/server-setup.md#new-server-setup), then run `wails dev` from
 `client/`. The frontend expects the native Go bridge; opening the desktop
 frontend in a browser is not a standalone client. Use `mobile/` for the PWA.
 
@@ -111,7 +162,10 @@ channel media E2EE. See the root README for the precise encryption boundaries.
 
 A linked phone normally signs in with its saved device key or a passkey.
 Trusted desktops automatically endorse passkey-created devices only after
-verifying the signed proof. Normal phone sign-out preserves its passkeys; the
+verifying the signed proof. A device confirmed by hand (fingerprint comparison)
+must also present its own signature over its encryption key; a device linked
+before this was introduced publishes it the next time an up-to-date client
+signs in on it. Normal phone sign-out preserves its passkeys; the
 first/master device cannot be remotely signed out from another device.
 
 The updater verifies a signed manifest and artifact hash, then supervises

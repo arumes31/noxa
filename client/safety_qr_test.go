@@ -15,7 +15,7 @@ func TestSafetyQRPayloadMatchesTheFrontendFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// frontend/src/safety-qr.js parses exactly this layout.
+	// shared/safety-qr.js parses exactly this layout.
 	if want := "noxa-sn:v1:o:me+/=:peer_-:" + hex.EncodeToString(digest[:]); got != want {
 		t.Fatalf("payload = %q, want %q", got, want)
 	}

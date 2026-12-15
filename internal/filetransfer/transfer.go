@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -23,6 +24,9 @@ import (
 
 // connTimeout bounds a single transfer connection.
 const connTimeout = 10 * time.Minute
+
+// uploadIdleTimeout bounds the wait for each upload frame; a var for tests.
+var uploadIdleTimeout = 30 * time.Second
 
 // serve handles one file-transfer connection: validate the init frame's
 // token, then run the upload or download flow.
@@ -53,15 +57,20 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 		writeStatus(conn, false, err.Error())
 		return
 	}
-	defer s.deactivateTransfer(active)
+	// Release the slot before the final status: a client that opens its next
+	// transfer on OK must not be counted against this one (per-principal cap).
+	release := sync.OnceFunc(func() { s.deactivateTransfer(active) })
+	defer release()
 	s.releasePreauth(conn)
-	_ = conn.SetDeadline(time.Now().Add(connTimeout))
+	connDeadline := time.Now().Add(connTimeout)
+	_ = conn.SetDeadline(connDeadline)
 
 	if tr.Direction == "upload" {
-		err = s.receiveUpload(ctx, conn, tr)
+		err = s.receiveUpload(ctx, conn, tr, active, init.Offset, connDeadline)
 	} else {
 		err = s.sendDownload(ctx, conn, tr, init.Offset)
 	}
+	release()
 	if s.OnTransferComplete != nil {
 		result := "ok"
 		if err != nil {
@@ -81,41 +90,98 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 	writeStatus(conn, true, "")
 }
 
-// receiveUpload reads chunk frames into an exclusive, randomly named partial
-// file, verifies the declared size and SHA-256 digest, and atomically moves the
-// file into place with a files-table record. On failure the partial is removed.
-func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer) error {
+// receiveUpload reads chunk frames into a partial file, verifies the declared
+// size and SHA-256 digest, and atomically moves the file into place with a
+// files-table record. A single-shot upload writes an exclusive, randomly named
+// partial that is removed on any failure. A resumable upload (39) appends to
+// its deterministic partial from offset and keeps it when the connection is
+// interrupted, so the next token for the same file can continue.
+func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer, active *activeTransfer, offset int64, connDeadline time.Time) (retErr error) {
 	root, err := s.openBlobRoot()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
 	finalPath := blobPath(tr.ChannelID, tr.Folder, tr.Name)
-	if err := root.MkdirAll(filepath.Dir(finalPath), 0o700); err != nil {
-		return fmt.Errorf("creating channel dir: %w", err)
-	}
-	tmpID, err := randomHex(8)
-	if err != nil {
-		return fmt.Errorf("generating temporary upload name: %w", err)
-	}
-	tmpPath := finalPath + ".part-" + tmpID
+	// A failed upload must not leave empty folder directories behind:
+	// folders live in the files table, so empty directories are never reused
+	// or counted, and repeated aborted uploads would exhaust disk inodes.
+	// Uploads create directories and open their partial under the read lock,
+	// so pruning (write lock) never removes a directory between the two.
+	defer func() {
+		if retErr != nil {
+			s.fileOpsMu.Lock()
+			pruneEmptyDirs(root, filepath.Dir(finalPath))
+			s.fileOpsMu.Unlock()
+		}
+	}()
 
-	f, err := root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("creating temp file: %w", err)
+	resumable := tr.PartialPath != ""
+	var (
+		f        *os.File
+		h        hashWriter
+		tmpPath  string
+		received int64
+	)
+	if resumable {
+		release, err := s.claimPartial(tr, active)
+		if err != nil {
+			return err
+		}
+		defer release()
+		tmpPath = tr.PartialPath
+		if s.partialIsStoredFile(ctx, tr.ChannelID, tr.Folder, tmpPath) {
+			return errors.New("partial upload path is a stored file")
+		}
+		if f, h, err = s.openResumablePartial(root, tr.ChannelID, tmpPath, offset); err != nil {
+			return err
+		}
+		received = offset
+	} else {
+		if offset != 0 {
+			return errors.New("this upload cannot resume")
+		}
+		tmpID, err := randomHex(8)
+		if err != nil {
+			return fmt.Errorf("generating temporary upload name: %w", err)
+		}
+		tmpPath = finalPath + legacyPartialPrefix + tmpID
+		f, err = s.mkdirOpen(root, tr.ChannelID, tmpPath, func() (*os.File, error) {
+			return root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		})
+		if err != nil {
+			return fmt.Errorf("creating temp file: %w", err)
+		}
+		h = sha256.New()
 	}
-	// On any error path: close and remove the partial file.
-	fail := func(err error) error {
-		_ = f.Close()
+	// discard removes the partial; a resumable one also leaves the registry.
+	discard := func() {
 		_ = root.Remove(tmpPath)
+		if resumable {
+			s.forgetPartial(tmpPath)
+		}
+	}
+	// On an error path: close the partial, and remove it unless a resumable
+	// transfer was merely interrupted.
+	fail := func(err error) error {
+		if resumable && keepPartialOn(err) {
+			_ = f.Sync()
+			_ = f.Close()
+			return err
+		}
+		_ = f.Close()
+		discard()
 		return err
 	}
 
-	h := sha256.New()
 	limiter := s.limiterFor(time.Now())
-	var received int64
 
 	for {
+		deadline := time.Now().Add(uploadIdleTimeout)
+		if connDeadline.Before(deadline) {
+			deadline = connDeadline
+		}
+		_ = conn.SetReadDeadline(deadline)
 		frame, err := netproto.ReadFrame(conn)
 		if err != nil {
 			return fail(fmt.Errorf("reading chunk: %w", err))
@@ -147,23 +213,26 @@ func (s *Server) receiveUpload(ctx context.Context, conn net.Conn, tr *transfer)
 				return fail(fmt.Errorf("size mismatch: got %d bytes, declared %d", received, tr.Size))
 			}
 			sum := hex.EncodeToString(h.Sum(nil))
-			if digest.SHA256 != sum {
+			if digest.SHA256 != sum || (resumable && tr.SHA256 != sum) {
 				return fail(errors.New("checksum mismatch"))
 			}
 			if err := f.Sync(); err != nil {
 				_ = f.Close()
-				_ = root.Remove(tmpPath)
+				discard()
 				return fmt.Errorf("syncing file: %w", err)
 			}
 			if err := f.Close(); err != nil {
-				_ = root.Remove(tmpPath)
+				discard()
 				return fmt.Errorf("closing file: %w", err)
 			}
 			if err := s.withTransferAccess(ctx, tr, func(ctx context.Context) error {
 				return s.finalizeUpload(ctx, tr, root, tmpPath, finalPath, received, sum)
 			}); err != nil {
-				_ = root.Remove(tmpPath)
+				discard()
 				return err
+			}
+			if resumable {
+				s.forgetPartial(tmpPath)
 			}
 			s.logger.Info("upload complete",
 				zap.String("transfer_id", tr.ID),
@@ -193,6 +262,7 @@ const maxFileVersions = 3
 func (s *Server) finalizeUpload(ctx context.Context, tr *transfer, root *os.Root, tmpPath, finalPath string, size int64, sum string) error {
 	s.fileOpsMu.Lock()
 	defer s.fileOpsMu.Unlock()
+	published := false
 	if tr.revoked.Load() {
 		return ErrAccessRevoked
 	}
@@ -215,7 +285,13 @@ func (s *Server) finalizeUpload(ctx context.Context, tr *transfer, root *os.Root
 	}
 
 	// Identical re-upload of the current file: keep the blob, refresh the row.
-	if cur, err := s.store.GetFile(ctx, tr.ChannelID, tr.Folder, tr.Name); err == nil && cur.SHA256 == sum {
+	cur, err := s.store.GetFile(ctx, tr.ChannelID, tr.Folder, tr.Name)
+	if err != nil && !errors.Is(err, store.ErrFileNotFound) {
+		_ = root.Remove(tmpPath)
+		return fmt.Errorf("looking up %q: %w", tr.Name, err)
+	}
+	replaces := err == nil
+	if replaces && cur.SHA256 == sum {
 		if info, statErr := root.Lstat(finalPath); statErr == nil && info.Mode().IsRegular() {
 			_ = root.Remove(tmpPath)
 			return s.store.AddFile(ctx, store.FileRecord{
@@ -225,9 +301,22 @@ func (s *Server) finalizeUpload(ctx context.Context, tr *transfer, root *os.Root
 		}
 	}
 
+	// An object reachable at finalPath under another spelling belongs to a
+	// different metadata record, which the exact-name owner check above did
+	// not cover. Refuse before rotation, so a refused upload moves nothing.
+	// The exactly named current file is listed exactly and is not an alias.
+	if alias, err := blobAlias(root, finalPath, nil); err != nil {
+		_ = root.Remove(tmpPath)
+		return err
+	} else if alias {
+		_ = root.Remove(tmpPath)
+		return ErrNameAliasesExistingFile
+	}
+
 	// Content-derived .vcx names never collide, so rotation can only burn four
-	// store lookups on a guaranteed miss for them (91-135).
-	if !encrypted {
+	// store lookups on a guaranteed miss for them (91-135). Without a current
+	// file nothing is replaced, and files named like its versions stay put.
+	if !encrypted && replaces {
 		// Rotation also replaces/deletes names. A member cannot overwrite
 		// somebody else's file by claiming the corresponding base name.
 		for version := 1; version <= maxFileVersions; version++ {
@@ -235,18 +324,19 @@ func (s *Server) finalizeUpload(ctx context.Context, tr *transfer, root *os.Root
 				return err
 			}
 		}
-		s.rotateVersions(ctx, tr, root)
-	}
-
-	// Rotation moved any exactly named predecessor away. An object still
-	// reachable at finalPath under another spelling belongs to a different
-	// metadata record, which the exact-name owner check above did not cover.
-	if alias, err := blobAlias(root, finalPath, nil); err != nil {
-		_ = root.Remove(tmpPath)
-		return err
-	} else if alias {
-		_ = root.Remove(tmpPath)
-		return ErrNameAliasesExistingFile
+		finishRotation, undoRotation, err := s.rotateVersions(ctx, tr, root)
+		if err != nil {
+			_ = root.Remove(tmpPath)
+			return err
+		}
+		// Until the new file is published, a failure restores every version.
+		defer func() {
+			if published {
+				finishRotation()
+			} else {
+				undoRotation()
+			}
+		}()
 	}
 
 	// Dedup (275): point at an identical existing blob instead of storing a
@@ -267,10 +357,16 @@ func (s *Server) finalizeUpload(ctx context.Context, tr *transfer, root *os.Root
 			return fmt.Errorf("finalizing file: %w", err)
 		}
 	}
-	return s.store.AddFile(ctx, store.FileRecord{
+	if err := s.store.AddFile(ctx, store.FileRecord{
 		ChannelID: tr.ChannelID, Folder: tr.Folder, Name: tr.Name,
 		Size: size, SHA256: sum, Uploader: tr.Uploader, Encrypted: encrypted,
-	})
+	}); err != nil {
+		// Free the name so the rotation undo can put the previous file back.
+		_ = root.Remove(finalPath)
+		return err
+	}
+	published = true
+	return nil
 }
 
 // checkUploadCommitQuota runs under fileOpsMu, before rotation or publication.
@@ -304,41 +400,114 @@ func (s *Server) checkUploadCommitQuota(ctx context.Context, tr *transfer, size 
 	return nil
 }
 
-// rotateVersions shifts <name>.v1..v2 up one slot (dropping the oldest) and
-// renames the current file to <name>.v1 (264). Failures are logged, not
-// fatal: losing a version must not break the upload.
-func (s *Server) rotateVersions(ctx context.Context, tr *transfer, root *os.Root) {
-	rename := func(folder, from, to string) {
-		if _, err := s.store.GetFile(ctx, tr.ChannelID, folder, from); err != nil {
-			return // nothing to rotate
+// rotateVersions makes room for a new upload of tr.Name: name -> .v1 -> .v2
+// ... and the oldest version is set aside. Every step moves the row and the
+// blob together; a step that cannot (disk check, row rename or blob rename
+// failure) aborts the upload. undo restores every completed step; finish
+// drops the set-aside oldest version and runs only once the new file is
+// published, so a failed upload changes no retained version.
+func (s *Server) rotateVersions(ctx context.Context, tr *transfer, root *os.Root) (finish, undo func(), err error) {
+	type step struct{ from, to string }
+	var done []step
+	folder := tr.Folder
+	rollbackCtx := func() (context.Context, context.CancelFunc) {
+		// The upload's context may already be canceled (client gone).
+		return context.WithTimeout(context.WithoutCancel(ctx), rotateRollbackTimeout)
+	}
+	undo = func() {
+		rctx, cancel := rollbackCtx()
+		defer cancel()
+		for i := len(done) - 1; i >= 0; i-- {
+			st := done[i]
+			if err := rotateRename(root, blobPath(tr.ChannelID, folder, st.to), blobPath(tr.ChannelID, folder, st.from)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				s.logger.Error("version rotate undo (disk) failed", zap.String("from", st.to), zap.Error(err))
+			}
+			if err := s.store.RenameFile(rctx, tr.ChannelID, folder, st.to, folder, st.from); err != nil {
+				s.logger.Error("version rotate undo (db) failed", zap.String("from", st.to), zap.Error(err))
+			}
+		}
+		done = nil
+	}
+	rename := func(from, to string) error {
+		if _, err := s.store.GetFile(ctx, tr.ChannelID, folder, from); errors.Is(err, store.ErrFileNotFound) {
+			return nil // nothing to rotate
+		} else if err != nil {
+			return fmt.Errorf("rotating %q: %w", from, err)
 		}
 		oldPath := blobPath(tr.ChannelID, folder, from)
 		newPath := blobPath(tr.ChannelID, folder, to)
 		if info, err := root.Lstat(oldPath); err == nil && !info.Mode().IsRegular() {
-			s.logger.Warn("version rotate refused non-regular blob", zap.String("from", from))
-			return
+			return fmt.Errorf("rotating %q: not a regular file", from)
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			s.logger.Warn("version rotate (disk check) failed", zap.String("from", from), zap.Error(err))
-			return
+			return fmt.Errorf("rotating %q: %w", from, err)
 		}
 		if err := s.store.RenameFile(ctx, tr.ChannelID, folder, from, folder, to); err != nil {
-			s.logger.Warn("version rotate (db) failed", zap.String("from", from), zap.Error(err))
-			return
+			return fmt.Errorf("rotating %q to %q: %w", from, to, err)
 		}
-		if err := root.Rename(oldPath, newPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			s.logger.Warn("version rotate (disk) failed", zap.String("from", from), zap.Error(err))
+		if err := rotateRename(root, oldPath, newPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			// Row and blob must name the same place, or the sweep would later
+			// delete the "unreferenced" blob and lose this version.
+			rctx, cancel := rollbackCtx()
+			defer cancel()
+			if rbErr := s.store.RenameFile(rctx, tr.ChannelID, folder, to, folder, from); rbErr != nil {
+				s.logger.Error("version rotate rollback (db) failed", zap.String("from", from), zap.Error(rbErr))
+			}
+			return fmt.Errorf("rotating %q to %q: %w", from, to, err)
 		}
+		done = append(done, step{from, to})
+		return nil
 	}
-	// Oldest version falls off the end.
+	fail := func(err error) (func(), func(), error) {
+		undo()
+		return nil, nil, err
+	}
+
+	// The oldest version is set aside under a unique name, not deleted yet.
 	oldest := tr.Name + ".v" + strconv.Itoa(maxFileVersions)
-	if _, err := s.store.GetFile(ctx, tr.ChannelID, tr.Folder, oldest); err == nil {
-		_ = s.store.DeleteFile(ctx, tr.ChannelID, tr.Folder, oldest)
-		_ = root.Remove(blobPath(tr.ChannelID, tr.Folder, oldest))
+	aside := ""
+	if _, err := s.store.GetFile(ctx, tr.ChannelID, folder, oldest); err == nil {
+		suffix, err := randomHex(8)
+		if err != nil {
+			return nil, nil, err
+		}
+		aside = oldest + ".rotating-" + suffix
+		if err := rename(oldest, aside); err != nil {
+			return fail(err)
+		}
+	} else if !errors.Is(err, store.ErrFileNotFound) {
+		return nil, nil, fmt.Errorf("rotating %q: %w", oldest, err)
 	}
 	for v := maxFileVersions - 1; v >= 1; v-- {
-		rename(tr.Folder, tr.Name+".v"+strconv.Itoa(v), tr.Name+".v"+strconv.Itoa(v+1))
+		if err := rename(tr.Name+".v"+strconv.Itoa(v), tr.Name+".v"+strconv.Itoa(v+1)); err != nil {
+			return fail(err)
+		}
 	}
-	rename(tr.Folder, tr.Name, tr.Name+".v1")
+	if err := rename(tr.Name, tr.Name+".v1"); err != nil {
+		return fail(err)
+	}
+	finish = func() {
+		if aside == "" {
+			return
+		}
+		rctx, cancel := rollbackCtx()
+		defer cancel()
+		if err := s.store.DeleteFile(rctx, tr.ChannelID, folder, aside); err != nil {
+			s.logger.Warn("dropping oldest version (db) failed", zap.String("name", aside), zap.Error(err))
+			return // the sweep must not see a blob without its row
+		}
+		_ = root.Remove(blobPath(tr.ChannelID, folder, aside))
+	}
+	return finish, undo, nil
+}
+
+// rotateRollbackTimeout bounds rotation rollback and cleanup, which run on a
+// context detached from the (possibly canceled) upload.
+const rotateRollbackTimeout = 10 * time.Second
+
+// rotateRename renames a blob during version rotation; tests replace it to
+// simulate a rename the OS refuses (a file held open on Windows).
+var rotateRename = func(root *os.Root, oldPath, newPath string) error {
+	return root.Rename(oldPath, newPath)
 }
 
 // sendDownload streams the file in chunk frames followed by the digest

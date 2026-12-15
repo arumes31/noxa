@@ -176,17 +176,17 @@ func TestRegisterAuthenticatePasswordRoundTrip(t *testing.T) {
 		t.Fatal("expected non-empty unique id")
 	}
 
-	ok, err := svc.AuthenticatePassword(context.Background(), uid, pw)
+	ok, err := authenticatePassword(svc, context.Background(), uid, pw)
 	if err != nil {
-		t.Fatalf("AuthenticatePassword(correct): %v", err)
+		t.Fatalf("AuthenticateIdentifier(correct): %v", err)
 	}
 	if !ok {
 		t.Fatal("expected successful authentication with correct password")
 	}
 
-	ok, err = svc.AuthenticatePassword(context.Background(), uid, "wrong-password")
+	ok, err = authenticatePassword(svc, context.Background(), uid, "wrong-password")
 	if err != nil {
-		t.Fatalf("AuthenticatePassword(wrong): %v", err)
+		t.Fatalf("AuthenticateIdentifier(wrong): %v", err)
 	}
 	if ok {
 		t.Fatal("expected failed authentication with wrong password")
@@ -235,14 +235,22 @@ func TestRegisterAuthenticateChallengeRoundTrip(t *testing.T) {
 		t.Fatalf("expected 32-byte challenge, got %d", len(challenge))
 	}
 
-	sig, err := SignChallenge(privPEM, challenge)
+	sig, err := SignLoginChallenge(privPEM, testServerBinding, challenge)
 	if err != nil {
-		t.Fatalf("SignChallenge: %v", err)
+		t.Fatalf("SignLoginChallenge: %v", err)
+	}
+	// A proof without this server's binding, or for another server, is refused.
+	raw, _ := SignChallenge(privPEM, challenge)
+	if _, ok, _ := svc.AuthenticateIdentityChallenge(context.Background(), newUID, testServerBinding, challenge, raw); ok {
+		t.Fatal("an unbound signature authenticated")
+	}
+	if _, ok, _ := svc.AuthenticateIdentityChallenge(context.Background(), newUID, "origin:https://other.example", challenge, sig); ok {
+		t.Fatal("a proof for another server authenticated")
 	}
 
-	ok, err := svc.AuthenticateChallenge(context.Background(), newUID, challenge, sig)
+	_, ok, err := svc.AuthenticateIdentityChallenge(context.Background(), newUID, testServerBinding, challenge, sig)
 	if err != nil {
-		t.Fatalf("AuthenticateChallenge(valid): %v", err)
+		t.Fatalf("AuthenticateIdentityChallenge(valid): %v", err)
 	}
 	if !ok {
 		t.Fatal("expected successful challenge authentication")
@@ -252,9 +260,9 @@ func TestRegisterAuthenticateChallengeRoundTrip(t *testing.T) {
 	tampered := make([]byte, len(sig))
 	copy(tampered, sig)
 	tampered[0] ^= 0xff
-	ok, err = svc.AuthenticateChallenge(context.Background(), newUID, challenge, tampered)
+	_, ok, err = svc.AuthenticateIdentityChallenge(context.Background(), newUID, testServerBinding, challenge, tampered)
 	if err != nil {
-		t.Fatalf("AuthenticateChallenge(tampered): %v", err)
+		t.Fatalf("AuthenticateIdentityChallenge(tampered): %v", err)
 	}
 	if ok {
 		t.Fatal("expected failed authentication with tampered signature")
@@ -373,6 +381,12 @@ func TestLookupActiveBan(t *testing.T) {
 	})
 }
 
+// authenticatePassword reports whether a password authenticates uid.
+func authenticatePassword(svc *AuthService, ctx context.Context, uid, password string) (bool, error) {
+	u, err := svc.AuthenticateIdentifier(ctx, uid, password)
+	return u != nil, err
+}
+
 // TestAuthenticatePasswordVerifiesEveryCall is the BUG-1 regression test:
 // after a successful password auth, a wrong password for the same unique ID
 // must FAIL immediately (a positive-result cache keyed only by unique ID
@@ -389,27 +403,27 @@ func TestAuthenticatePasswordVerifiesEveryCall(t *testing.T) {
 	}
 
 	// First: correct password succeeds.
-	ok, err := svc.AuthenticatePassword(ctx, uid, pw)
+	ok, err := authenticatePassword(svc, ctx, uid, pw)
 	if err != nil {
-		t.Fatalf("AuthenticatePassword(correct): %v", err)
+		t.Fatalf("AuthenticateIdentifier(correct): %v", err)
 	}
 	if !ok {
 		t.Fatal("correct password rejected")
 	}
 
 	// Immediately after: a wrong password must fail (no positive caching).
-	ok, err = svc.AuthenticatePassword(ctx, uid, "wrong-password")
+	ok, err = authenticatePassword(svc, ctx, uid, "wrong-password")
 	if err != nil {
-		t.Fatalf("AuthenticatePassword(wrong): %v", err)
+		t.Fatalf("AuthenticateIdentifier(wrong): %v", err)
 	}
 	if ok {
 		t.Fatal("wrong password accepted immediately after a successful login")
 	}
 
 	// And the correct password still works afterwards.
-	ok, err = svc.AuthenticatePassword(ctx, uid, pw)
+	ok, err = authenticatePassword(svc, ctx, uid, pw)
 	if err != nil {
-		t.Fatalf("AuthenticatePassword(correct again): %v", err)
+		t.Fatalf("AuthenticateIdentifier(correct again): %v", err)
 	}
 	if !ok {
 		t.Fatal("correct password rejected on second attempt")
@@ -432,5 +446,78 @@ func TestLookupActiveBanEquivalentIPs(t *testing.T) {
 	}
 	if sameBanIP("", "") || sameBanIP("bad", "192.0.2.78") || sameBanIP("fe80::1%a", "fe80::1%b") {
 		t.Fatal("unrelated address matched")
+	}
+}
+
+func TestSameBanIPMatchesStoredPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		stored, peer string
+		want         bool
+	}{
+		{"2001:db8:1:2::/64", "2001:db8:1:2:ffff::9", true},
+		{"2001:db8:1:2::/64", "2001:db8:1:3::9", false},
+		{"2001:db8:1:2::/64", "192.0.2.1", false},
+		{"2001:db8:1:2::/64", "not-an-ip", false},
+		{"192.0.2.78", "192.0.2.78", true}, // exact admin/guest IPv4 bans
+		{"192.0.2.78", "192.0.2.79", false},
+	} {
+		if got := sameBanIP(tc.stored, tc.peer); got != tc.want {
+			t.Errorf("sameBanIP(%q, %q) = %v, want %v", tc.stored, tc.peer, got, tc.want)
+		}
+	}
+}
+
+func TestAuthenticateIdentifierAliasesShareAccountBudget(t *testing.T) {
+	limiter := NewLoginFailureLimiter(LoginFailureLimiterConfig{})
+	svc := &AuthService{
+		lookupIdentifier: func(context.Context, string) (passwordCredential, error) {
+			return passwordCredential{user: User{UniqueID: "uid", Nickname: "bob"}, hash: "stored"}, nil
+		},
+		verifyPassword: func(string, string) error { return errors.New("password mismatch") },
+		loginLimiter:   limiter,
+	}
+	identifiers := []string{"bob", "uid"}
+	for i := range DefaultLoginFailureMaxFailures {
+		identifier := identifiers[i%2]
+		attempt, ok := limiter.Reserve(AccountPasswordScope(identifier))
+		if !ok {
+			t.Fatalf("attempt %d via %q locked early", i, identifier)
+		}
+		if user, err := svc.AuthenticateIdentifier(context.Background(), identifier, "wrong"); user != nil || err != nil {
+			t.Fatalf("wrong password accepted: %v %v", user, err)
+		}
+		attempt.Fail()
+	}
+	for _, identifier := range identifiers {
+		if limiter.Allowed(AccountPasswordScope(identifier)) {
+			t.Fatalf("alternating identifiers kept a separate budget for %q", identifier)
+		}
+	}
+	// Concurrent nickname and unique-ID attempts still share one budget.
+	limiter = NewLoginFailureLimiter(LoginFailureLimiterConfig{})
+	svc.loginLimiter = limiter
+	for i := 0; i < (DefaultLoginFailureMaxFailures+1)/2; i++ {
+		byName, ok1 := limiter.Reserve(AccountPasswordScope("bob"))
+		byID, ok2 := limiter.Reserve(AccountPasswordScope("uid"))
+		if !ok1 || !ok2 {
+			t.Fatalf("pair %d locked early", i)
+		}
+		for _, identifier := range identifiers {
+			_, _ = svc.AuthenticateIdentifier(context.Background(), identifier, "wrong")
+		}
+		byName.Fail()
+		byID.Fail()
+	}
+	for _, identifier := range identifiers {
+		if limiter.Allowed(AccountPasswordScope(identifier)) {
+			t.Fatalf("concurrent pairs kept a separate budget for %q", identifier)
+		}
+	}
+	// A transport that never reserved the account budget does not feed it.
+	other := NewLoginFailureLimiter(LoginFailureLimiterConfig{MaxFailures: 1})
+	svc.loginLimiter = other
+	_, _ = svc.AuthenticateIdentifier(context.Background(), "bob", "wrong")
+	if !other.Allowed(AccountPasswordScope("uid")) {
+		t.Fatal("unreserved login fed the account budget")
 	}
 }

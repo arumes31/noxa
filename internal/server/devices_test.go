@@ -16,6 +16,7 @@ import (
 	"noxa/internal/authorization"
 	"noxa/internal/broadcast"
 	"noxa/internal/config"
+	"noxa/internal/devicetrust"
 	"noxa/internal/eventbus"
 	"noxa/internal/netproto"
 	"noxa/internal/store"
@@ -28,6 +29,7 @@ type fakeDevices struct {
 	mu      sync.Mutex
 	devices []store.Device
 	next    int
+	signed  map[string]store.SignedRevocation
 }
 
 func (f *fakeDevices) AddDevice(_ context.Context, d store.NewDevice, limit int) (store.Device, error) {
@@ -51,7 +53,7 @@ func (f *fakeDevices) AddDevice(_ context.Context, d store.NewDevice, limit int)
 		DeviceID: "dev-" + string(rune('a'+f.next)), Principal: d.Principal, UserID: d.UserID, Kind: d.Kind,
 		Name: store.NormalizeDeviceName(d.Name), Ed25519Public: d.Ed25519Public, X25519Public: d.X25519Public,
 		FirstDevice: active == 0, ApprovedBy: d.ApprovedBy, ApprovalSignature: d.ApprovalSignature, PasskeyProof: d.PasskeyProof,
-		CreatedAt: now, LastSeenAt: now,
+		CreatedAt: now, LastSeenAt: now, KeyUnproven: d.KeyUnproven,
 	}
 	f.devices = append(f.devices, device)
 	return device, nil
@@ -105,6 +107,25 @@ func (f *fakeDevices) TouchDevice(_ context.Context, id string, at time.Time) er
 	return nil
 }
 
+func (f *fakeDevices) MarkDeviceKeyProven(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i, ok := f.find(func(d store.Device) bool { return d.DeviceID == id }); ok {
+		f.devices[i].KeyUnproven = false
+	}
+	return nil
+}
+
+func (f *fakeDevices) SetDeviceKeyClaim(_ context.Context, principal, id string, claim []byte) (store.Device, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i, ok := f.find(func(d store.Device) bool { return d.Principal == principal && d.DeviceID == id && d.Active() }); ok {
+		f.devices[i].KeyClaim = claim
+		return f.devices[i], nil
+	}
+	return store.Device{}, store.ErrDeviceNotFound
+}
+
 func (f *fakeDevices) RenameDevice(_ context.Context, principal, id, name string) (store.Device, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -123,6 +144,37 @@ func (f *fakeDevices) RevokeDevice(_ context.Context, principal, id, reason stri
 		return f.devices[i], nil
 	}
 	return store.Device{}, store.ErrDeviceNotFound
+}
+
+// RevokeDeviceSigned and ListDeviceRevocations implement the optional
+// deviceRevocationStore (38).
+func (f *fakeDevices) RevokeDeviceSigned(ctx context.Context, principal, id string, sig store.SignedRevocation) (store.Device, error) {
+	d, err := f.RevokeDevice(ctx, principal, id, store.DeviceRevokedByUser)
+	if err != nil {
+		return d, err
+	}
+	f.mu.Lock()
+	if f.signed == nil {
+		f.signed = map[string]store.SignedRevocation{}
+	}
+	f.signed[id] = sig
+	f.mu.Unlock()
+	return d, nil
+}
+
+func (f *fakeDevices) ListDeviceRevocations(_ context.Context, principal string, limit int) ([]store.DeviceRevocation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []store.DeviceRevocation
+	for i := len(f.devices) - 1; i >= 0 && len(out) < limit; i-- {
+		d := f.devices[i]
+		if d.Principal != principal || d.Active() || (!d.FirstDevice && len(d.ApprovalSignature) == 0) {
+			continue
+		}
+		out = append(out, store.DeviceRevocation{DeviceID: d.DeviceID, Ed25519Public: d.Ed25519Public, X25519Public: d.X25519Public,
+			RevokedAt: d.RevokedAt, Reason: d.RevokedReason, SignedRevocation: f.signed[d.DeviceID]})
+	}
+	return out, nil
 }
 
 func (f *fakeDevices) SignOutDevice(ctx context.Context, principal, id string) (store.Device, error) {
@@ -221,10 +273,10 @@ func namedKeyLoginOn(t *testing.T, conn net.Conn, keys linkTestKeys, nickname st
 	if err := netproto.Decode(readOfType(t, conn, netproto.MsgAuthChallenge), &challenge); err != nil {
 		t.Fatal(err)
 	}
-	if challenge.Scheme != netproto.AuthChallengeSchemeV1 {
+	if challenge.Scheme != netproto.AuthChallengeSchemeV2 {
 		t.Fatalf("new servers advertise the login scheme: %+v", challenge)
 	}
-	signature, err := auth.SignLoginChallenge(keys.private, challenge.Challenge)
+	signature, err := auth.SignLoginChallenge(keys.private, loginBindingOf(conn), challenge.Challenge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +291,7 @@ func namedKeyLoginOn(t *testing.T, conn net.Conn, keys linkTestKeys, nickname st
 func desktopLogin(t *testing.T, addr string, keys linkTestKeys) net.Conn {
 	t.Helper()
 	conn := dialRetry(t, addr)
-	send(t, conn, netproto.MsgAuthenticate, netproto.Authenticate{Username: "user-uid", Password: "pw", PublicKey: keys.public})
+	sendProvenPasswordAuth(t, conn, netproto.Authenticate{Username: "user-uid", Password: "pw", PublicKey: keys.public}, keys.private)
 	var resp netproto.AuthResponse
 	if err := netproto.Decode(readOfType(t, conn, netproto.MsgAuthResponse), &resp); err != nil {
 		t.Fatal(err)
@@ -269,9 +321,68 @@ func linkSecret(t *testing.T, result netproto.DeviceResult) (id string, secret [
 
 func claimRequest(linkID string, secret []byte, phone linkTestKeys) netproto.DeviceRequest {
 	transcript := netproto.LinkClaimTranscript(linkID, phone.public, phone.x25519)
-	return netproto.DeviceRequest{
+	return signedClaim(netproto.DeviceRequest{
 		Action: netproto.DeviceActionLinkClaim, LinkID: linkID, Proof: netproto.LinkProof(secret, transcript),
 		Ed25519PublicKey: phone.public, X25519PublicKey: phone.x25519, Platform: "iPhone · Safari",
+	}, phone.private)
+}
+
+// signedClaim adds the claiming device's proof that it holds the claimed key.
+func signedClaim(r netproto.DeviceRequest, private string) netproto.DeviceRequest {
+	ref := "link:" + r.LinkID
+	if r.Code != "" {
+		ref = "code:" + NormalizeLinkCode(r.Code)
+	}
+	r.Signature, _ = auth.SignChallenge(private, netproto.DeviceKeyClaimTranscript(ref, r.Ed25519PublicKey, r.X25519PublicKey))
+	return r
+}
+
+// A key is linked only when the claim is signed with it: a claim naming
+// someone else's public key is refused and that key keeps signing in as itself.
+func TestDeviceLinkClaimNeedsProofOfTheClaimedKey(t *testing.T) {
+	env, devices := startDeviceTestEnv(t)
+	owner, other := newLinkTestKeys(t), newLinkTestKeys(t)
+	desktop := desktopLogin(t, env.addr, owner)
+	defer func() { _ = desktop.Close() }()
+	created := deviceCall(t, desktop, netproto.DeviceRequest{Action: netproto.DeviceActionLinkCreate})
+	linkID, secret := linkSecret(t, created)
+
+	pre := dialRetry(t, env.addr)
+	defer func() { _ = pre.Close() }()
+	unsigned := claimRequest(linkID, secret, other)
+	unsigned.Signature = nil
+	if e := deviceCallError(t, pre, unsigned); e.Message == "" {
+		t.Fatalf("unsigned claim = %+v", e)
+	}
+	// Signed by another key, for another link, or as a code claim: all refused.
+	wrongKey := signedClaim(unsigned, owner.private)
+	wrongLink := unsigned
+	wrongLink.Signature, _ = auth.SignChallenge(other.private, netproto.DeviceKeyClaimTranscript("link:other", other.public, other.x25519))
+	wrongKind := unsigned
+	wrongKind.Signature, _ = auth.SignChallenge(other.private, netproto.DeviceKeyClaimTranscript("code:"+linkID, other.public, other.x25519))
+	for name, request := range map[string]netproto.DeviceRequest{"another key": wrongKey, "another link": wrongLink, "another kind": wrongKind} {
+		if e := deviceCallError(t, pre, request); !strings.Contains(e.Message, "did not prove its key") {
+			t.Fatalf("claim signed for %s = %+v", name, e)
+		}
+	}
+	code := netproto.DeviceRequest{Action: netproto.DeviceActionLinkClaim, Code: created.Code, Ed25519PublicKey: other.public, X25519PublicKey: other.x25519}
+	if e := deviceCallError(t, pre, code); e.Message == "" {
+		t.Fatalf("unsigned code claim = %+v", e)
+	}
+	if e := deviceCallError(t, pre, signedClaim(code, owner.private)); !strings.Contains(e.Message, "did not prove its key") {
+		t.Fatalf("code claim signed by another key = %+v", e)
+	}
+	if _, err := devices.DeviceByKey(t.Context(), other.public); !errors.Is(err, store.ErrDeviceNotFound) {
+		t.Fatalf("refused claims stored a device: %v", err)
+	}
+	conn, resp := keyLogin(t, env.addr, other)
+	_ = conn.Close()
+	if !resp.OK || resp.UniqueID != other.uniqueID {
+		t.Fatalf("the key no longer signs in as itself: %+v", resp)
+	}
+	// The link is untouched and the key's holder can still claim it.
+	if claimed := deviceCall(t, pre, claimRequest(linkID, secret, other)); claimed.State != netproto.LinkStateClaimed {
+		t.Fatalf("signed claim = %+v", claimed)
 	}
 }
 
@@ -300,6 +411,11 @@ func TestDeviceLinkQRFlowSignsPhoneInAsAccount(t *testing.T) {
 	}
 	if event.Event != netproto.DeviceEventLinkClaimed || event.Ed25519PublicKey != phone.public || event.Via != "qr" {
 		t.Fatalf("claim event = %+v", event)
+	}
+	// The creator can check that the claimed encryption key belongs to the
+	// claimed signing key.
+	if !devicetrust.VerifyKeyClaim("link:"+event.LinkID, event.Ed25519PublicKey, event.X25519PublicKey, event.KeyClaim) {
+		t.Fatalf("claim event relays no valid key claim: %+v", event)
 	}
 	transcript := netproto.LinkClaimTranscript(linkID, phone.public, phone.x25519)
 	if netproto.LinkSAS(secret, transcript) != netproto.LinkSAS(secret, netproto.LinkClaimTranscript(event.LinkID, event.Ed25519PublicKey, event.X25519PublicKey)) {
@@ -366,9 +482,9 @@ func TestDeviceLinkCodeClaimAndDenial(t *testing.T) {
 	phoneConn := dialRetry(t, env.addr)
 	defer func() { _ = phoneConn.Close() }()
 	typed := strings.ToLower(strings.ReplaceAll(created.Code, "-", " "))
-	claimed := deviceCall(t, phoneConn, netproto.DeviceRequest{
+	claimed := deviceCall(t, phoneConn, signedClaim(netproto.DeviceRequest{
 		Action: netproto.DeviceActionLinkClaim, Code: typed, Ed25519PublicKey: phone.public, X25519PublicKey: phone.x25519,
-	})
+	}, phone.private))
 	if claimed.State != netproto.LinkStateClaimed || claimed.LinkID != created.LinkID {
 		t.Fatalf("code claim = %+v", claimed)
 	}
@@ -412,12 +528,12 @@ func TestDeviceLinkRejectsWrongProofsAndCodes(t *testing.T) {
 	// Wrong codes are limited per IP.
 	phone := newLinkTestKeys(t)
 	for i := 0; i < 5; i++ {
-		out := deviceCall(t, conn, netproto.DeviceRequest{Action: netproto.DeviceActionLinkClaim, Code: "ZZZZ-ZZZZ", Ed25519PublicKey: phone.public, X25519PublicKey: phone.x25519})
+		out := deviceCall(t, conn, signedClaim(netproto.DeviceRequest{Action: netproto.DeviceActionLinkClaim, Code: "ZZZZ-ZZZZ", Ed25519PublicKey: phone.public, X25519PublicKey: phone.x25519}, phone.private))
 		if out.State != netproto.LinkStateExpired {
 			t.Fatalf("wrong code %d = %+v", i, out)
 		}
 	}
-	e := deviceCallError(t, conn, netproto.DeviceRequest{Action: netproto.DeviceActionLinkClaim, Code: "ZZZZ-ZZZZ", Ed25519PublicKey: phone.public, X25519PublicKey: phone.x25519})
+	e := deviceCallError(t, conn, signedClaim(netproto.DeviceRequest{Action: netproto.DeviceActionLinkClaim, Code: "ZZZZ-ZZZZ", Ed25519PublicKey: phone.public, X25519PublicKey: phone.x25519}, phone.private))
 	if !strings.Contains(e.Message, "too many wrong codes") {
 		t.Fatalf("code limiter error = %+v", e)
 	}
@@ -727,7 +843,7 @@ func TestSelfRootedWebGuestRegistersDevice(t *testing.T) {
 	devices := &fakeDevices{}
 	s := &TCPServer{cfg: &config.Config{}, logger: zap.NewNop(), deps: &Deps{Devices: devices}}
 	web := func(uid string, userID int64) *Client {
-		c := &Client{UniqueID: uid, UserID: userID, authed: true, authSigningKey: pub}
+		c := &Client{UniqueID: uid, UserID: userID, authed: true, authSigningKey: pub, authKeyProven: true}
 		c.webTransport.Store(true)
 		return c
 	}
@@ -740,4 +856,24 @@ func TestSelfRootedWebGuestRegistersDevice(t *testing.T) {
 			t.Fatalf("%s self-registered from the browser: %v", name, err)
 		}
 	}
+}
+
+// sendProvenPasswordAuth sends a password login that proves msg.PublicKey:
+// a password-less Authenticate first fetches a challenge on this connection,
+// which the login then signs (Authenticate.PublicKeyProof).
+func sendProvenPasswordAuth(t *testing.T, conn net.Conn, msg netproto.Authenticate, private string) {
+	t.Helper()
+	probe := msg
+	probe.Password, probe.PublicKey = "", ""
+	send(t, conn, netproto.MsgAuthenticate, probe)
+	var challenge netproto.AuthChallenge
+	if err := netproto.Decode(readOfType(t, conn, netproto.MsgAuthChallenge), &challenge); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := auth.SignLoginChallenge(private, loginBindingOf(conn), challenge.Challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.PublicKeyProof = proof
+	send(t, conn, netproto.MsgAuthenticate, msg)
 }

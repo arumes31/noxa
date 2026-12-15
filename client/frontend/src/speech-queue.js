@@ -31,6 +31,8 @@ export const SPEECH_EVENTS = {
     user_join: { priority: 1, category: "channel", effect: "user_join", matrix: "join_leave", cooldown: 1000 },
     user_leave: { priority: 1, category: "channel", effect: "user_leave", matrix: "join_leave", cooldown: 1000 },
     user_disconnected: { priority: 1, category: "channel", effect: "user_leave", matrix: "join_leave", cooldown: 1000 },
+    user_connection_lost: { priority: 1, category: "channel", effect: "user_leave", matrix: "join_leave", cooldown: 1000 },
+    user_reconnected: { priority: 1, category: "channel", effect: "user_join", matrix: "join_leave", cooldown: 1000 },
     user_moved: { priority: 1, category: "channel", effect: "user_move_out", matrix: "join_leave", cooldown: 1000 },
     poke: { priority: 2, category: "notification", effect: "poke", matrix: "poke", cooldown: 5000 },
     buddy_online: { priority: 1, category: "notification", effect: "buddy_online", matrix: "buddy_online", cooldown: 5000 },
@@ -43,7 +45,17 @@ export const SPEECH_EVENTS = {
 // settings switch and are absent from languages without a recording.
 export const CLOSING_SPEECH_CLIPS = Object.freeze(["client_closing",
     ...Array.from({ length: 19 }, (_, index) => `client_closing_v${String(index + 1).padStart(2, "0")}`)]);
+// Announcements about another user that can start with that user's spoken
+// name: "<name clip>" + "<event>_named" ("Joshi" + "ist dem Channel beigetreten.").
+export const NAMED_SPEECH_EVENTS = Object.freeze([
+    "user_join", "user_leave", "user_disconnected", "user_connection_lost", "user_reconnected",
+    "user_moved", "user_moved_out", "user_kicked", "user_kicked_channel", "buddy_online",
+]);
+// How long a named announcement waits for a name clip still being fetched
+// (a stored clip is one round trip) before it plays the generic phrase.
+export const NAME_WAIT_MS = 1200;
 export const SPEECH_VARIANTS = {
+    ...Object.fromEntries(NAMED_SPEECH_EVENTS.map(event => [event + "_named", event])),
     ...Object.fromEntries(CLOSING_SPEECH_CLIPS.slice(1).map(clip => [clip, "client_closing"])),
     ...Object.fromEntries(VARIED_SPEECH_EVENTS.flatMap(event => Array.from({ length: speechVariantCount(event) - 1 }, (_, index) =>
         [`${event}_v${String(index + 1).padStart(2, "0")}`, event]))),
@@ -63,8 +75,8 @@ export function speechEventEnabled(settings, event, effect = SPEECH_EVENTS[event
 }
 
 export class SpeechQueue {
-    constructor({ engine, assets, getState, isDND, systemLanguage = () => "en", now = () => Date.now(), schedule = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id) }) {
-        Object.assign(this, { engine, assets, getState, isDND, systemLanguage, now, schedule, cancel });
+    constructor({ engine, assets, getState, isDND, systemLanguage = () => "en", nameClip = () => "", now = () => Date.now(), schedule = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id) }) {
+        Object.assign(this, { engine, assets, getState, isDND, systemLanguage, nameClip, now, schedule, cancel });
         this.pending = []; this.current = null; this.timer = null; this.last = new Map();
         this.reconnecting = new Set();
         this.connectionState = new Map();
@@ -91,7 +103,8 @@ export class SpeechQueue {
         return (this.current && !this.current.preview) || this.pending.some(item => !item.preview);
     }
 
-    enqueue(event, { settings, preview = false, delay = 150, effect, onEnded, eventKey } = {}) {
+    // speaker {client_id, nickname}: the other user an announcement is about.
+    enqueue(event, { settings, preview = false, delay = 150, effect, onEnded, eventKey, speaker } = {}) {
         if (!Object.hasOwn(SPEECH_EVENTS, event)) return false;
         if (preview && this.hasLiveSpeech()) return false;
         if (!preview) this.stopPreview();
@@ -128,6 +141,24 @@ export class SpeechQueue {
         const language = speechLanguage(selected, this.systemLanguage());
         if (!this.allowed(event, selected, preview, item.effect) || !soundVolume(selected?.speech_volume ?? 100)
             || !this.assets[language]?.[event]) return false;
+        // nameClip answers with a ready clip, "" (none coming: generic now) or
+        // a promise of one; the item then waits up to NAME_WAIT_MS in the queue.
+        if (speaker?.client_id && !preview && selected?.speech_names !== false && NAMED_SPEECH_EVENTS.includes(event)
+            && this.assets[language]?.[event + "_named"]) {
+            const phrase = "speech_" + language + "_" + event + "_named";
+            const name = this.nameClip({ language, speaker, phrase });
+            if (typeof name === "string") {
+                if (name) Object.assign(item, { name, phrase, language });
+            } else if (name) {
+                Object.assign(item, { phrase, language, nameDeadline: now + NAME_WAIT_MS });
+                Promise.resolve(name).catch(() => "").then(id => {
+                    if (!item.nameDeadline) return; // already played generic
+                    item.nameDeadline = 0;
+                    if (id) item.name = id;
+                    this.pump();
+                });
+            }
+        }
         if (coolingDown || (!preview && this.current?.scope === scope && this.current?.priority > def.priority)) return false;
         if (!preview) {
             this.last.set(key, now);
@@ -138,7 +169,10 @@ export class SpeechQueue {
             }
         }
         // Terminal/high-priority messages replace obsolete connection/admin speech.
-        this.pending = this.pending.filter(entry => entry.scope !== scope || entry.priority > def.priority);
+        // An item waiting for its name would be playing without the wait, so an
+        // equal-priority newcomer queues behind it instead of replacing it.
+        this.pending = this.pending.filter(entry => entry.scope !== scope || entry.priority > def.priority
+            || (entry.nameDeadline > now && entry.priority === def.priority));
         const replacesCurrentState = def.family && SPEECH_EVENTS[this.current?.event]?.family === def.family;
         if (this.current && (preview || (this.current.scope === scope && (def.priority > this.current.priority || replacesCurrentState)))) this.stopCurrent();
         this.pending.push(item);
@@ -156,8 +190,12 @@ export class SpeechQueue {
             const settings = item.settings || this.getState()?.settings;
             if (item.expires < now || (!item.preview && item.scope !== this.scope()) || !this.allowed(item.event, settings, item.preview, item.effect)) { this.pending.shift(); item.onEnded?.(); continue; }
             if (item.ready > now) { this.timer = this.schedule(() => this.pump(), item.ready - now); return; }
+            if (item.nameDeadline > now) { this.timer = this.schedule(() => this.pump(), item.nameDeadline - now); return; }
+            item.nameDeadline = 0;
             this.pending.shift();
             const language = speechLanguage(settings, this.systemLanguage());
+            // Names may have been turned off since this item was queued.
+            if (item.name && item.language === language && settings.speech_names !== false && this.playNamed(item, settings)) return;
             const clip = this.assets[language]?.[item.clipEvent];
             if (!clip) { item.onEnded?.(); continue; } // No other-language or generated fallback.
             const id = "speech_" + language + "_" + item.clipEvent;
@@ -169,6 +207,20 @@ export class SpeechQueue {
             this.current = null;
             item.onEnded?.();
         }
+    }
+
+    // Name and phrase play back to back as one announcement.
+    playNamed(item, settings) {
+        const options = { preview: false, settings, scope: item.scope, volume: settings.speech_volume ?? 100 };
+        const finish = part => { if (this.current === part) { this.current = null; item.onEnded?.(); this.pump(); } };
+        const name = this.current = { ...item, id: item.name };
+        const played = this.engine.play(item.name, { ...options, onEnded: () => {
+            if (this.current !== name) return;
+            const phrase = this.current = { ...item, id: item.phrase };
+            if (!this.engine.play(item.phrase, { ...options, onEnded: () => finish(phrase) })) finish(phrase);
+        } });
+        if (!played) this.current = null;
+        return played;
     }
 
     stopCurrent() {

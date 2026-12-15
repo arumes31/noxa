@@ -23,6 +23,7 @@ async function boot(page, scenario = {}) {
                 return s.transitionPending === true;
             }
             if (method === "StartedAfterUpdate") return s.afterUpdate === true;
+            if (method === "UpdateRestored") return s.restoredRun === true;
             if (method === "GetSettings") {
                 if (s.settingsThrows) throw new Error("settings bridge unavailable");
                 if (s.settingsPending) await new Promise(resolve => { window.__finishSettings = resolve; });
@@ -559,6 +560,17 @@ test("disabling installation during startup check prevents download", async ({ p
     await expect(page.locator(".update-dlg")).toHaveCount(0);
 });
 
+test("the version restored after a failed update offers it again without installing automatically", async ({ page }) => {
+    await boot(page, { autoInstall: true, restoredRun: true });
+    await expect(page.getByRole("button", { name: "Update now", exact: true })).toBeVisible();
+    await page.evaluate(() => window.__noxa.startupUpdateFinished());
+    await expect(page.locator(".upd-countdown")).toBeHidden();
+    await page.evaluate(() => window.__noxa.reconnectAutoCheck("server-a"));
+    expect(await page.evaluate(() => window.__calls.DownloadAndApply || 0)).toBe(0);
+    await page.getByRole("button", { name: "Update now", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.__calls.DownloadAndApply)).toBe(1);
+});
+
 test("concurrent startup and reconnect cannot duplicate automatic installation", async ({ page }) => {
     await boot(page, { autoInstall: true, checkPending: true });
     await page.waitForFunction(() => typeof window.__finishCheck === "function");
@@ -580,8 +592,14 @@ test("violet core uses real byte counts and waits for verified completion plus t
     await page.clock.pauseAt(new Date("2026-10-15T00:00:01Z"));
     await page.locator(".upd-update").click();
     await page.evaluate(() => {
+        for (const cb of window.__events.update_progress || []) cb(10, { downloaded_bytes: 209715, total_bytes: 2097152, bytes_per_second: 262144, patch: true });
+    });
+    await expect(page.locator(".upd-status")).toHaveText("Downloading update (small patch, 2.00 MiB)");
+    // A failed patch falls back to the full client, which arrives without the flag.
+    await page.evaluate(() => {
         for (const cb of window.__events.update_progress || []) cb(25, { downloaded_bytes: 524288, total_bytes: 1048576, bytes_per_second: 262144 });
     });
+    await expect(page.locator(".upd-status")).toHaveText("Downloading update (1.00 MiB)");
     await expect(page.locator(".upd-pct")).toHaveText("50%");
     await expect(page.locator(".upd-bytes")).toHaveText("512.00 KiB / 1.00 MiB");
     await expect(page.locator(".upd-blocks")).toHaveText("40 / 80 blocks");
@@ -767,9 +785,9 @@ test("handoff failure keeps the current client running", async ({ page }) => {
     expect(await page.evaluate(() => window.__calls.ApplyAndRestart || 0)).toBe(0);
 });
 
-for (const scenario of [{ connected: true }, { connected: false }, { connected: true, muted: true }, { connected: true, speechOff: true }]) {
-    test(`update speech only for an unmuted connected client ${JSON.stringify(scenario)}`, async ({ page }) => {
-        await boot(page, { disconnected: !scenario.connected });
+for (const scenario of [{ connected: true }, { connected: false }, { connected: true, muted: true }, { connected: true, speechOff: true }, { connected: true, fast: true }]) {
+    test(`update speech only for an unmuted connected client still updating after the delay ${JSON.stringify(scenario)}`, async ({ page }) => {
+        await boot(page, { disconnected: !scenario.connected, restartPending: !scenario.fast });
         await page.evaluate(async scenario => {
             const state = window.__noxa.state;
             state.activeTabID = "update-test";
@@ -788,19 +806,20 @@ for (const scenario of [{ connected: true }, { connected: false }, { connected: 
         }, scenario);
         await page.getByRole("button", { name: "Update now", exact: true }).click();
         await page.getByRole("button", { name: "Restart now", exact: true }).click();
-        const speaks = scenario.connected && !scenario.muted && !scenario.speechOff;
-        if (speaks) {
-            await expect.poll(() => page.evaluate(() => window.__updateSpeech)).toEqual(["speech_en_client_updating"]);
-            expect(await page.evaluate(() => window.__calls.ApplyAndRestart || 0)).toBe(0);
-            await page.evaluate(() => window.__finishUpdateSpeech());
-        }
+        const speaks = scenario.connected && !scenario.muted && !scenario.speechOff && !scenario.fast;
+        // The restart starts at once; the speech waits about 3 s for it.
         await expect.poll(() => page.evaluate(() => window.__calls.ApplyAndRestart)).toBe(1);
+        if (speaks) {
+            await expect.poll(() => page.evaluate(() => window.__updateSpeech), { timeout: 10000 }).toEqual(["speech_en_client_updating"]);
+            await page.evaluate(() => window.__finishUpdateSpeech());
+        } else await page.waitForTimeout(3500); // a finished (fast) update cancelled it
+        await page.evaluate(() => window.__finishRestart?.());
         expect(await page.evaluate(() => window.__updateSpeech.length)).toBe(speaks ? 1 : 0);
     });
 }
 
 test("an audio preload timeout cannot delay restart or play after it", async ({ page }) => {
-    await boot(page);
+    await boot(page, { restartPending: true });
     await page.evaluate(async () => {
         window.__noxa.state.activeTabID = "update-test";
         const { soundEngine } = await import("/src/sounds.js");
@@ -813,9 +832,12 @@ test("an audio preload timeout cannot delay restart or play after it", async ({ 
     await page.getByRole("button", { name: "Update now", exact: true }).click();
     await page.clock.install();
     await page.getByRole("button", { name: "Restart now", exact: true }).click();
+    // The restart runs at once; the speech starts only after its delay.
+    await expect.poll(() => page.evaluate(() => window.__calls.ApplyAndRestart)).toBe(1);
+    await page.clock.runFor(3000);
     await page.waitForFunction(() => !!window.__finishUpdatePreload);
     await page.clock.runFor(7500);
-    await expect.poll(() => page.evaluate(() => window.__calls.ApplyAndRestart)).toBe(1);
+    await page.evaluate(() => window.__finishRestart());
     await page.evaluate(() => window.__finishUpdatePreload());
     await page.clock.runFor(1000);
     expect(await page.evaluate(() => window.__lateUpdateSpeech)).toBe(0);

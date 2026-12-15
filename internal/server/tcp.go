@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -52,6 +53,7 @@ const (
 
 // Client represents a single connected control-channel client.
 type Client struct {
+	pow      powState // anti-raid proof of work for this connection; guarded by mu
 	ID       string
 	Conn     net.Conn
 	Username string // nickname, once authenticated
@@ -60,6 +62,8 @@ type Client struct {
 
 	// talkDecision caches the last uncontended Speak evaluation (canTalk).
 	talkDecision atomic.Pointer[talkDecision]
+	// videoDecision is the same cache for canPublishVideo.
+	videoDecision atomic.Pointer[talkDecision]
 
 	mu                   sync.RWMutex
 	lastOwnChannelMove   *broadcast.OwnChannelMove // recipient-only cause, protected by mu
@@ -118,10 +122,26 @@ type Client struct {
 	// Retained only after successful guest proof, for explicit role enrollment.
 	verifiedGuestKey string
 	authSigningKey   string                                      // bound to the successful authentication attempt
+	authKeyProven    bool                                        // the login signed for authSigningKey
 	deviceID         string                                      // linked device of this session, if registered
 	deviceIndex      *deviceSessionIndex                         // set by register; keeps the device -> sessions index current
 	webTransport     atomic.Bool                                 // connected through the mobile web app
+	webOrigin        string                                      // its handshake Origin; set before the session starts
 	closeCause       atomic.Pointer[netproto.ControlCloseReason] // first server-side close cause
+	resyncPending    atomic.Bool                                 // a resync snapshot is queued (role_delivery.go)
+	readClose        atomic.Pointer[netproto.ControlCloseReason] // why the read loop ended
+	saidGoodbye      atomic.Bool                                 // client sent MsgGoodbye before closing
+	updating         atomic.Bool                                 // that goodbye said the client restarts into an update
+	replaced         atomic.Bool                                 // the same device reconnected on a newer session
+	resumeTakeover   atomic.Bool                                 // a resume of this session is closing it
+	gone             chan struct{}                               // closed once the connection's cleanup finished
+	resumeOffer      string                                      // presented resume token, protected by mu
+	announcesResume  bool                                        // client presents resume tokens, protected by mu
+	handover         *handoverStandby                            // update handover login state, protected by mu
+	announcesGoodbye bool                                        // client sends MsgGoodbye before a deliberate close, protected by mu
+	announcesFastHB  bool                                        // client pings every netproto.FastHeartbeatInterval, protected by mu
+	fastHeartbeat    atomic.Bool                                 // armed by its first ping after login: silence means lost in seconds
+	readWaitSince    atomic.Int64                                // monoEpoch offset (ns) the read loop last got bytes; 0 while it dispatches
 	inputAt          time.Time                                   // last input a desktop reported (activity)
 	webHidden        bool                                        // the web app reported it is in the background
 	passkey          *passkeyCeremony
@@ -334,6 +354,15 @@ func (c *Client) takeChallenge(uniqueID string) ([]byte, string, bool) {
 
 // TCPServer accepts and serves control-channel connections.
 type TCPServer struct {
+	// presence reports dropped connections and reconnects to observers.
+	presence presenceTracker
+	// resume holds the resume tokens and parked sessions (session_resume.go).
+	resume resumeStore
+	// handoverReserved holds the client IDs whose slot is reserved for a
+	// handover commit until it publishes (protected by mu).
+	handoverReserved map[string]int
+	// connecting marks members whose voice is still connecting (voice_connecting.go).
+	connecting voiceConnecting
 	// noxa-olm-v1 admission (frame 202), ON by default and advertised as
 	// netproto.CapabilityOlmAdmission whenever the Olm directory is available.
 	olmAdmissionEnabled bool
@@ -345,14 +374,19 @@ type TCPServer struct {
 	mediaSeats            mediaSeats // encrypted voice seats (media_seats.go)
 	olmDoorbell           olmDoorbells
 	keyLookupRate         *chatRateLimiter
+	speechSynthRate       *chatRateLimiter // new name clips per account (speech_names.go)
 	previewOnce           sync.Once
 	previewService        *linkpreview.Service
+	previewInFlight       sync.Map // unique ID -> struct{}: one preview fetch per user
 	spoolDelivery         [64]sync.Mutex
+	spoolAwaitMu          sync.Mutex
+	spoolAwait            map[int64]spoolWait // spooled row id -> session whose receipt it awaits
 	privateCallsMu        sync.Mutex
 	privateCalls          map[string]netproto.CallSession
 	privateCallByClient   map[string]string
 	privateCallDirty      map[string]bool
-	recordingNotices      sync.Map // channel ID -> *recordingNotice; protected by roleRecordingMu
+	privateCallHidden     map[string]map[string]bool // call ID -> sessions that get no events of it
+	recordingNotices      sync.Map                   // channel ID -> *recordingNotice; protected by roleRecordingMu
 	recordingNoticeWG     sync.WaitGroup
 	recordingNoticeStop   chan struct{}
 	roleRecordingOwners   sync.Map   // channel ID -> initiating registered user ID
@@ -380,6 +414,7 @@ type TCPServer struct {
 	lifecycleMu      sync.Mutex
 	lifecycleState   tcpLifecycleState
 	listener         net.Listener
+	quic             *quicListener // nil unless quic_enabled
 	acceptedConns    map[net.Conn]struct{}
 	links            *deviceLinks
 	push             *pushState
@@ -439,6 +474,9 @@ type TCPServer struct {
 
 	loginLimiter           *auth.LoginFailureLimiter
 	channelPasswordLimiter *auth.LoginFailureLimiter
+	// verifiedSecrets lets a known-correct server or channel password skip
+	// the KDF (verified_secrets.go).
+	verifiedSecrets verifiedSecrets
 
 	mu      sync.RWMutex
 	clients map[string]*Client
@@ -451,6 +489,7 @@ type TCPServer struct {
 	stopOnce   sync.Once
 	stopCh     chan struct{}
 	shutdownAt atomic.Int64 // unix nanos of an announced shutdown, 0 if none
+	shield     ingressShield
 }
 
 type tcpLifecycleState uint8
@@ -493,6 +532,7 @@ func New(cfg *config.Config, logger *zap.Logger, deps *Deps) *TCPServer {
 		mediaE2EE:           true,
 		olmBudget:           newOlmBudgets(),
 		keyLookupRate:       newChatRateLimiter(keyLookups, olmBudgetWindow),
+		speechSynthRate:     newChatRateLimiter(speechSynthesisBurst, speechSynthesisWindow),
 		cfg:                 cfg,
 		logger:              logger,
 		deps:                deps,
@@ -539,6 +579,9 @@ func New(cfg *config.Config, logger *zap.Logger, deps *Deps) *TCPServer {
 	if deps != nil && deps.Voice != nil {
 		deps.Voice.SetHandlers(s.canTalk, s.onSpeakingChanged)
 		deps.Voice.SetVideoHandlers(s.canPublishVideo)
+		if states, ok := deps.Voice.(interface{ SetPeerStateHandler(func(string, bool)) }); ok {
+			states.SetPeerStateHandler(s.onPeerState)
+		}
 		if deps.Authority != nil {
 			deps.Voice.SetMediaGuard(s.guardRoleMedia)
 			deps.Voice.SetPublisherGuard(func(webrtc.PublisherAccess) bool { return false })
@@ -552,8 +595,9 @@ func New(cfg *config.Config, logger *zap.Logger, deps *Deps) *TCPServer {
 				// renegotiation (e.g. a screen share starting) would drop all
 				// voice to and from it. Membership/moderation changes still
 				// serialize against it, and roleMetadataMu stays exclusive.
-				return s.withRoleChannelLease(context.Background(), client, authorization.Connect, true, true, func(ctx context.Context, _ int64) error {
-					s.refreshRolePublishers(ctx.Value(roleLeaseKey{}).(roleLease).evaluator)
+				// The publisher snapshot is refreshed by the policy, membership
+				// and visibility changes themselves; PrepareSubscriber applies it.
+				return s.withRoleChannelLease(context.Background(), client, authorization.Connect, true, true, func(context.Context, int64) error {
 					return send()
 				})
 			})
@@ -567,7 +611,26 @@ func New(cfg *config.Config, logger *zap.Logger, deps *Deps) *TCPServer {
 			return s.writeMessage(client, netproto.MsgWebRTCOffer, netproto.WebRTCOffer{SDP: offerSDP})
 		})
 	}
+	if deps != nil && deps.Broadcast != nil {
+		deps.Broadcast.SetOverflowHandler(s.closeOverflowedClient)
+		// Only the role writer turns the resync marker into a snapshot.
+		if deps.Authority != nil {
+			deps.Broadcast.SetResyncHandler(s.requestResync, snapshotRecovers)
+		}
+	}
 	return s
+}
+
+// closeOverflowedClient disconnects a client whose broadcast queue overflowed
+// and whose writer then stopped draining it: it is stuck, and a reconnect
+// resends a fresh snapshot and history. A client that catches up is resynced
+// in place instead (requestResync).
+func (s *TCPServer) closeOverflowedClient(clientID string) {
+	if client, ok := s.clientByID(clientID); ok {
+		s.logger.Warn("closing a client that fell behind its broadcast queue", zap.String("client_id", clientID))
+		client.markCloseCause(netproto.ControlCloseWriteTimeout)
+		_ = client.Conn.Close()
+	}
 }
 
 // Start binds the TCP listener and serves connections until ctx is cancelled
@@ -638,6 +701,18 @@ func (s *TCPServer) Start(ctx context.Context) error {
 	if s.cfg.TLSEnabled {
 		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, CurvePreferences: tlscert.CurvePreferences()})
 	}
+	var quicLn *quicListener
+	if s.cfg.QUICEnabled && s.cfg.TLSEnabled && s.quicPortShared() { // QUIC has no plaintext mode
+		s.logger.Warn("QUIC control listener skipped: another UDP listener uses its port", zap.String("addr", s.quicAddr()))
+	} else if s.cfg.QUICEnabled && s.cfg.TLSEnabled {
+		quicLn, err = s.listenQUIC(startCtx, ctx, cert)
+		if err != nil {
+			// QUIC is on by default, so a taken UDP port must not stop a server
+			// that worked before the upgrade. Clients fall back to TCP.
+			s.logger.Warn("QUIC control listener unavailable, serving TCP only", zap.String("addr", s.quicAddr()), zap.Error(err))
+			quicLn = nil
+		}
+	}
 
 	// Start and Shutdown only serialize the state transition itself. Listener
 	// and TLS preparation stay outside the mutex, so a stalled startup cannot
@@ -647,10 +722,13 @@ func (s *TCPServer) Start(ctx context.Context) error {
 	if s.lifecycleState != tcpLifecycleStarting || s.startup != startup {
 		s.lifecycleMu.Unlock()
 		_ = ln.Close()
+		_ = quicLn.stopAccepting()
+		_ = quicLn.close()
 		return nil
 	}
 	acceptDone := make(chan struct{})
 	s.listener = ln
+	s.quic = quicLn
 	s.acceptDone = acceptDone
 	s.lifecycleState = tcpLifecycleRunning
 	s.startup = nil
@@ -665,6 +743,11 @@ func (s *TCPServer) Start(ctx context.Context) error {
 	} else {
 		s.logger.Info("TCP control listener started (plaintext!)", zap.String("addr", s.cfg.TCPAddr))
 	}
+	if quicLn != nil {
+		s.logger.Info("QUIC control listener started", zap.String("addr", quicLn.socket.LocalAddr().String()))
+		go quicLn.accept(ctx)
+	}
+	go s.pruneAvatarsDaily(ctx)
 
 	// Close the listener when the context is cancelled so Accept unblocks.
 	go func() {
@@ -709,6 +792,7 @@ func (s *TCPServer) Start(ctx context.Context) error {
 		s.acceptedConns[conn] = struct{}{}
 		s.connWG.Add(1)
 		s.lifecycleMu.Unlock()
+		s.noteIngressArrival(ip, time.Now())
 		s.logger.Debug("TCP connection accepted", zap.String("remote", conn.RemoteAddr().String()))
 		s.metricsSink().IncTCPConnections()
 		go s.serveConn(ctx, conn)
@@ -763,6 +847,10 @@ func (s *TCPServer) Shutdown(ctx context.Context) error {
 	}
 	s.stopOnce.Do(s.beginShutdown)
 
+	// Shield transition audits are written asynchronously; let them finish
+	// before the caller closes the audit store.
+	defer s.drainShieldAudits(ctx)
+
 	select {
 	case <-s.shutdownDone:
 		return s.shutdownResult()
@@ -783,6 +871,7 @@ func (s *TCPServer) beginShutdown() {
 	startup := s.startup
 	s.startup = nil
 	listener := s.listener
+	quicLn := s.quic
 	acceptDone := s.acceptDone
 	connections := make([]net.Conn, 0, len(s.acceptedConns))
 	for conn := range s.acceptedConns {
@@ -802,6 +891,7 @@ func (s *TCPServer) beginShutdown() {
 	go func() {
 		var shutdownErr error
 		shutdownErr = joinTCPShutdownError(shutdownErr, closeTCPListener(listener))
+		shutdownErr = joinTCPShutdownError(shutdownErr, quicLn.stopAccepting())
 		// Give authenticated clients a fixed semantic reason before EOF. Raw
 		// unauthenticated sockets still close immediately. Writes run in parallel
 		// and each has a short deadline, independent of the number of clients.
@@ -832,6 +922,7 @@ func (s *TCPServer) beginShutdown() {
 			<-acceptDone
 		}
 		s.connWG.Wait()
+		shutdownErr = joinTCPShutdownError(shutdownErr, quicLn.close())
 		// No handler can start another capture after this point. Drain lifecycle
 		// audits before returning and allowing the database to close.
 		if s.deps != nil && s.deps.Recorder != nil {
@@ -965,14 +1056,22 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn) {
 	authCtx, cancelAuth := context.WithDeadline(ctx, authDeadline)
 	defer cancelAuth()
 	passkeyWindowGranted := false
+	powWindowGranted := false
+	standbyWindowGranted := false
 
 	_, web := conn.(webTransportConn)
 	client := &Client{
 		ID:         newClientID(),
 		Conn:       conn,
 		lastActive: time.Now(),
+		gone:       make(chan struct{}),
 	}
 	client.webTransport.Store(web)
+	if origin, ok := conn.(webOriginConn); ok {
+		client.webOrigin = origin.WebOrigin()
+	}
+	client.noteReadWait()
+	reader := activityReader{conn: conn, client: client}
 	var closeReason netproto.ControlCloseReason
 	defer func() {
 		reason := closeReason
@@ -992,14 +1091,17 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn) {
 	}()
 	s.register(client)
 	defer func() {
+		// A resume of this session waits for its cleanup before reusing the ID.
+		defer close(client.gone)
+		client.readClose.Store(&closeReason)
 		if s.deps != nil && s.deps.Authority != nil {
 			// Keep the session discoverable until serialized cleanup marks it
 			// revoked; account bans must also find connections already closing.
 			s.onDisconnect(client)
-			s.unregister(client.ID)
+			s.unregisterClient(client)
 			return
 		}
-		s.unregister(client.ID)
+		s.unregisterClient(client)
 		s.onDisconnect(client)
 	}()
 
@@ -1009,7 +1111,7 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn) {
 	)
 
 	// Server-initiated keepalive: Ping every 15s; matching Pongs feed the
-	// smoothed RTT reported in Client Info.
+	// smoothed RTT reported in Client Info. It also closes silent clients.
 	pingStop := make(chan struct{})
 	pingDone := make(chan struct{})
 	defer func() {
@@ -1039,7 +1141,10 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn) {
 		if !client.isAuthed() {
 			limit = preauthFrameLimit
 		}
-		frame, err := netproto.ReadFrameLimit(conn, limit)
+		// The body buffer is pooled and released once dispatch returns:
+		// handlers decode payloads synchronously (encoding/json copies) and
+		// keep no reference to the frame (#3).
+		frame, err := netproto.ReadFrameLimitPooled(reader, limit)
 		if err != nil {
 			closeReason = netproto.ControlReadCloseReason(err)
 			if closeReason == netproto.ControlCloseReadTimeout && !authDeadline.IsZero() {
@@ -1059,19 +1164,38 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn) {
 
 		client.noteReceived(len(frame.Payload))
 		if !authDeadline.IsZero() && !time.Now().Before(authDeadline) {
+			frame.Release()
 			closeReason = netproto.ControlCloseAuthTimeout
 			return
 		}
 
+		// An accepted commit gets its own bounded completion window; the
+		// standby deadline only cuts off when a commit may start.
+		if !authDeadline.IsZero() && netproto.MessageType(frame.Type) == netproto.MsgHandoverCommit && client.inHandoverStandby() {
+			cancelAuth()
+			authDeadline = time.Now().Add(handoverCommitWindow)
+			authCtx, cancelAuth = context.WithDeadline(ctx, authDeadline)
+			defer cancelAuth()
+			if err := conn.SetDeadline(authDeadline); err != nil {
+				frame.Release()
+				return
+			}
+		}
 		requestCtx := ctx
 		if !authDeadline.IsZero() {
 			requestCtx = authCtx
 		}
-		if err := s.dispatch(requestCtx, client, frame); err != nil {
+		// A slow handler stops this loop from reading; that is not silence.
+		client.readWaitSince.Store(0)
+		err = s.dispatch(requestCtx, client, frame)
+		client.noteReadWait()
+		msgType := frame.Type
+		frame.Release()
+		if err != nil {
 			closeReason = dispatchCloseReason(err)
 			s.logger.Warn("dispatch error",
 				zap.String("client_id", client.ID),
-				zap.String("msg_type", netproto.MessageType(frame.Type).String()),
+				zap.String("msg_type", netproto.MessageType(msgType).String()),
 				zap.Error(err),
 			)
 			return
@@ -1089,6 +1213,41 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn) {
 				authCtx, cancelAuth = context.WithDeadline(ctx, authDeadline)
 				defer cancelAuth()
 				passkeyWindowGranted = true
+				if err := conn.SetDeadline(authDeadline); err != nil {
+					return
+				}
+			}
+		}
+		// (#7) Solving an anti-raid challenge takes time on slow devices: the
+		// first challenge on a connection extends the pre-auth deadline once,
+		// to its expiry; later challenges cannot renew it.
+		if !authDeadline.IsZero() && !powWindowGranted && !client.isAuthed() {
+			if deadline := client.powLoginDeadline(); deadline.After(authDeadline) {
+				if authCtx.Err() != nil {
+					return
+				}
+				cancelAuth()
+				authDeadline = deadline
+				authCtx, cancelAuth = context.WithDeadline(ctx, authDeadline)
+				defer cancelAuth()
+				powWindowGranted = true
+				if err := conn.SetDeadline(authDeadline); err != nil {
+					return
+				}
+			}
+		}
+		// An update handover standby stays unauthenticated (and in its
+		// pre-auth admission slot) until it commits or its window ends.
+		if !authDeadline.IsZero() && !standbyWindowGranted && !client.isAuthed() {
+			if deadline := client.handoverDeadline(); !deadline.IsZero() {
+				if authCtx.Err() != nil {
+					return
+				}
+				cancelAuth()
+				authDeadline = deadline
+				authCtx, cancelAuth = context.WithDeadline(ctx, authDeadline)
+				defer cancelAuth()
+				standbyWindowGranted = true
 				if err := conn.SetDeadline(authDeadline); err != nil {
 					return
 				}
@@ -1114,6 +1273,10 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn) {
 func (s *TCPServer) dispatch(ctx context.Context, client *Client, f *netproto.Frame) error {
 	mt := netproto.MessageType(f.Type)
 	ctx = context.WithValue(ctx, requestOriginContextKey{}, mt)
+	// A handover standby may only commit (or keep its connection alive).
+	if client.inHandoverStandby() && mt != netproto.MsgHandoverCommit && mt != netproto.MsgPing && mt != netproto.MsgPong {
+		return errHandoverUnavailable
+	}
 	if !client.isAuthed() && (mt == netproto.MsgAuthenticate || mt == netproto.MsgAuthSignature || mt == netproto.MsgDeviceRequest) {
 		client.mu.Lock()
 		client.authRequests++
@@ -1124,8 +1287,14 @@ func (s *TCPServer) dispatch(ctx context.Context, client *Client, f *netproto.Fr
 		}
 	}
 
+	if !client.isAuthed() {
+		if handled, err := s.preauthGate(client, f, mt, time.Now()); handled {
+			return err
+		}
+	}
+
 	if !client.isAuthed() && mt != netproto.MsgAuthenticate && mt != netproto.MsgAuthSignature && mt != netproto.MsgPing &&
-		mt != netproto.MsgDeviceRequest {
+		mt != netproto.MsgDeviceRequest && mt != netproto.MsgHandoverCommit && mt != netproto.MsgPong {
 		return s.sendErrorFor(client, mt, errCodeNotAuthenticated, "not authenticated")
 	}
 	if client.isAuthed() && !client.requestBudget.allow(mt, time.Now()) {
@@ -1135,6 +1304,8 @@ func (s *TCPServer) dispatch(ctx context.Context, client *Client, f *netproto.Fr
 		return s.sendErrorFor(client, mt, errCodePermissionDenied, "accept the server rules before continuing")
 	}
 	switch mt {
+	case netproto.MsgSpokenNameGet:
+		return s.handleSpokenNameGet(ctx, client, f)
 	case netproto.MsgLinkPreviewRequest:
 		return s.handleLinkPreview(ctx, client, f)
 	case netproto.MsgRelayRequest:
@@ -1291,6 +1462,8 @@ func (s *TCPServer) dispatch(ctx context.Context, client *Client, f *netproto.Fr
 		return s.handleServerConfigSet(ctx, client, f)
 	case netproto.MsgMediaLimitsSet:
 		return s.handleMediaLimitsSet(ctx, client, f)
+	case netproto.MsgIngressShield:
+		return s.handleIngressShield(ctx, client, f)
 	case netproto.MsgPreKeyPublish:
 		return s.handlePreKeyPublish(ctx, client, f)
 	case netproto.MsgPreKeyQuery:
@@ -1320,6 +1493,12 @@ func (s *TCPServer) dispatch(ctx context.Context, client *Client, f *netproto.Fr
 	case netproto.MsgPong:
 		client.notePong()
 		return nil
+	case netproto.MsgHandoverCommit:
+		return s.handleHandoverCommit(ctx, client)
+	case netproto.MsgGoodbye:
+		client.updating.Store(goodbyeIsUpdate(f.Payload))
+		client.saidGoodbye.Store(true)
+		return nil
 	default:
 		s.logger.Warn("unknown message type",
 			zap.String("client_id", client.ID),
@@ -1327,6 +1506,14 @@ func (s *TCPServer) dispatch(ctx context.Context, client *Client, f *netproto.Fr
 		)
 		return s.sendErrorFor(client, mt, errCodeUnknown, fmt.Sprintf("unknown message type %d", f.Type))
 	}
+}
+
+// goodbyeIsUpdate reports whether a MsgGoodbye payload says the client quits
+// to install an update. The reason is optional: an empty or unreadable
+// payload is a plain goodbye.
+func goodbyeIsUpdate(payload []byte) bool {
+	var goodbye netproto.Goodbye
+	return json.Unmarshal(payload, &goodbye) == nil && goodbye.Reason == netproto.GoodbyeReasonUpdate
 }
 
 // requestOriginContextKey keeps the immutable origin local to one dispatch
@@ -1346,6 +1533,7 @@ var allowedWhileRulesPending = map[netproto.MessageType]bool{
 	netproto.MsgServerRulesAccept: true,
 	netproto.MsgPing:              true,
 	netproto.MsgPong:              true,
+	netproto.MsgGoodbye:           true,
 }
 
 // servePingLoop contains the per-connection child goroutine so a panic there
@@ -1363,11 +1551,70 @@ func (s *TCPServer) servePingLoop(client *Client, stop <-chan struct{}, done cha
 	s.pingLoop(client, stop)
 }
 
-// pingLoop sends a server-initiated Ping every 15s until stopped; matching
-// Pongs feed the client's smoothed RTT.
+// Server ping cadence (faster for a fast-heartbeat client, so its short read
+// timeout never fires while a slow handler holds back the pong), how often a
+// fast-heartbeat client's silence is checked, and the tick gap that means this
+// process itself was paused.
+const (
+	serverPingInterval     = 15 * time.Second
+	fastServerPingInterval = 3 * time.Second
+	fastHeartbeatCheck     = time.Second
+	fastHeartbeatStall     = 2 * time.Second
+	pingWriteTimeout       = roleWriteCeiling
+)
+
+// monoEpoch anchors readWaitSince on the monotonic clock, so a wall-clock
+// step cannot make every fast-heartbeat client look silent.
+var monoEpoch = time.Now()
+
+// noteReadWait records that the read loop received bytes or is waiting again.
+func (c *Client) noteReadWait() {
+	c.readWaitSince.Store(int64(time.Since(monoEpoch)) + 1) // never 0, which means dispatching
+}
+
+// activityReader stamps readWaitSince whenever a read returns data. Over TLS
+// that is once per decrypted record (up to 16 KiB), so a large frame arriving
+// over a slow link still counts as activity record by record.
+type activityReader struct {
+	conn   net.Conn
+	client *Client
+}
+
+func (r activityReader) Read(p []byte) (int, error) {
+	n, err := r.conn.Read(p)
+	if n > 0 {
+		r.client.noteReadWait()
+	}
+	return n, err
+}
+
+// fastHeartbeatLost reports a fast-heartbeat client whose read loop has been
+// waiting without data for longer than netproto.FastHeartbeatTimeout.
+func (c *Client) fastHeartbeatLost(now time.Time) (time.Duration, bool) {
+	// Armed is read first: arming happens while dispatching (readWaitSince 0),
+	// so an older wait can never be judged under the fast rule.
+	if !c.fastHeartbeat.Load() {
+		return 0, false
+	}
+	since := c.readWaitSince.Load()
+	if since == 0 || c.inHandoverStandby() {
+		return 0, false
+	}
+	idle := now.Sub(monoEpoch) - time.Duration(since)
+	return idle, idle > netproto.FastHeartbeatTimeout
+}
+
+// pingLoop sends a server-initiated Ping every 15s (3s on the fast heartbeat)
+// until stopped; matching Pongs feed the client's smoothed RTT. A client on
+// the fast heartbeat is closed as soon as it falls silent (fastHeartbeatLost);
+// others only after client_timeout_seconds without a frame. Ping writes are
+// bounded by pingWriteTimeout, so a stalled write pauses the checks briefly at
+// most, and a write that times out closes the connection itself.
 func (s *TCPServer) pingLoop(client *Client, stop <-chan struct{}) {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(fastHeartbeatCheck)
 	defer ticker.Stop()
+	lastPing := time.Now()
+	lastTick := lastPing
 	for {
 		select {
 		case <-stop:
@@ -1375,11 +1622,36 @@ func (s *TCPServer) pingLoop(client *Client, stop <-chan struct{}) {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
+			// The tick's own timestamp hides delivery delay, so measure the
+			// pause from the processing time. A paused process (GC, VM) froze
+			// every read loop too: skip one round of both checks so the
+			// buffered bytes are read before anyone is judged.
+			now := time.Now()
+			stalled := now.Sub(lastTick) > fastHeartbeatStall
+			lastTick = now
 			s.configMu.RLock()
 			timeout := s.cfg.ClientTimeoutSeconds
 			s.configMu.RUnlock()
+			if idle, lost := client.fastHeartbeatLost(now); lost && timeout > 0 && !stalled {
+				client.markCloseCause(netproto.ControlCloseServerInactivity)
+				s.logger.Info("control connection closed",
+					zap.String("reason", string(netproto.ControlCloseServerInactivity)),
+					zap.Int64("idle_ms", idle.Milliseconds()),
+					zap.Bool("fast_heartbeat", true),
+				)
+				_ = client.Conn.Close()
+				return
+			}
+			interval := serverPingInterval
+			if client.fastHeartbeat.Load() {
+				interval = fastServerPingInterval
+			}
+			if now.Sub(lastPing) < interval {
+				continue
+			}
+			lastPing = now
 			last := client.lastActivity()
-			if idle := time.Since(last); timeout > 0 && !last.IsZero() && idle > time.Duration(timeout)*time.Second {
+			if idle := time.Since(last); !stalled && timeout > 0 && !last.IsZero() && idle > time.Duration(timeout)*time.Second {
 				client.markCloseCause(netproto.ControlCloseServerInactivity)
 				s.logger.Info("control connection closed",
 					zap.String("reason", string(netproto.ControlCloseServerInactivity)),
@@ -1390,9 +1662,11 @@ func (s *TCPServer) pingLoop(client *Client, stop <-chan struct{}) {
 				return
 			}
 			client.notePingSent()
-			if err := s.writeMessage(client, netproto.MsgPing, netproto.Ping{}); err != nil {
-				return
-			}
+			ctx, cancel := context.WithTimeout(context.Background(), pingWriteTimeout)
+			// A failed write closed the connection (or only skipped this ping
+			// behind a busy writer); handleConn stops the loop either way.
+			_ = s.writeMessageInContext(ctx, client, netproto.MsgPing, netproto.Ping{})
+			cancel()
 		}
 	}
 }
@@ -1402,10 +1676,15 @@ func (s *TCPServer) pingLoop(client *Client, stop <-chan struct{}) {
 // departure to the remaining clients, and trigger the temp-channel cleanup
 // check for the channel it left.
 func (s *TCPServer) onDisconnect(client *Client) {
+	if clientID, pending := client.dropHandover(); pending {
+		s.resume.endHandover(clientID, client)
+	}
 	if s.deps != nil && s.deps.Relay != nil {
 		s.deps.Relay.Remove(client.ID)
 	}
 	if !client.needsDisconnectCleanup() || s.deps == nil {
+		// Already removed (a kick or ban cleans up itself): never resumable.
+		s.resume.revoke(client)
 		return
 	}
 	if s.deps.Authority != nil && s.deps.FileTransfer != nil {
@@ -1417,6 +1696,11 @@ func (s *TCPServer) onDisconnect(client *Client) {
 	var channelID int64
 	var wasInvisible bool
 	var alreadyCleaned bool
+	// Revoked before this cleanup (kick, ban, removal, device revocation):
+	// such a session never keeps its place for a resume.
+	revoked := client.sessionRevoked()
+	departure := client.departureReason()
+	kept := false
 	func() {
 		if s.deps.Authority != nil {
 			s.roleMetadataMu.Lock()
@@ -1430,7 +1714,7 @@ func (s *TCPServer) onDisconnect(client *Client) {
 		}
 		if s.deps.Authority != nil {
 			client.revokeSession()
-			s.unregister(client.ID)
+			s.unregisterClient(client)
 		}
 		if s.deps.State != nil {
 			var removed *state.Client
@@ -1442,6 +1726,28 @@ func (s *TCPServer) onDisconnect(client *Client) {
 			if removed != nil {
 				channelID = removed.ChannelID
 				wasInvisible = s.deps.State.PresenceHidden(removed)
+				// Recorded before the user_left broadcast so its snapshots carry the reason.
+				if key, _ := client.presenceSessionKey(); key != "" {
+					now := time.Now()
+					departure = client.departureReason()
+					if reason := s.parkSession(client, removed, departure, revoked, now); reason != "" {
+						departure, kept = reason, true
+					} else if departure == netproto.DepartureUpdating {
+						departure = "" // not kept: an ordinary leave, no "updating" place
+					}
+					s.presence.noteDeparture(client.ID, key, departure, channelID, wasInvisible, now)
+					// A session taken over by its own resume needs no kept place.
+					if (departure == netproto.DepartureUpdating || departure == netproto.DepartureReconnecting) && !client.resumeTakeover.Load() {
+						ghost := updatingGhost(removed)
+						// A desktop (fast heartbeat armed) dropped without a goodbye (shutdown,
+						// crash, silence) is announced at once; the 2 min grace only keeps its
+						// place for a resume. Phones drop on every screen lock: they stay quiet.
+						ghost.LostAloud = departure == netproto.DepartureReconnecting && client.fastHeartbeat.Load()
+						s.presence.noteUpdating(key, ghost, departure, wasInvisible, now)
+						id, uniqueID, nickname := client.ID, client.UniqueID, client.nickname()
+						time.AfterFunc(presenceUpdateWindow, func() { s.expireUpdatingDeparture(key, id, uniqueID, nickname, now) })
+					}
+				}
 			}
 		}
 		// Remove voice metadata in the same membership critical section. Key
@@ -1458,25 +1764,36 @@ func (s *TCPServer) onDisconnect(client *Client) {
 	// that raced the cleanup (no Authority locks) never outlives the session.
 	s.mediaSeats.release(client.ID)
 	if alreadyCleaned {
+		s.resume.revoke(client)
 		return
 	}
+	if !kept {
+		s.resume.revoke(client)
+	}
+	s.forgetVoiceConnecting(client.ID)
 	s.disconnectPrivateCall(client.ID)
 
 	if s.deps.Broadcast != nil {
 		s.deps.Broadcast.Unregister(client.ID)
-		if wasInvisible {
+		// A session taken over by its resume continues at once under the same
+		// client ID, so its departure stays silent.
+		switch {
+		case client.resumeTakeover.Load():
+		case wasInvisible:
 			// Invisible users were never visible to non-admins; their leave
 			// is admin-only too (381).
 			s.broadcastToAdmins(eventUserLeft, userEvent{
 				ClientID: client.ID,
 				UniqueID: client.UniqueID,
 				Nickname: client.nickname(),
-			})
-		} else {
+				Reason:   departure,
+			}, client.UniqueID)
+		default:
 			s.broadcastEvent(eventUserLeft, userEvent{
 				ClientID: client.ID,
 				UniqueID: client.UniqueID,
 				Nickname: client.nickname(),
+				Reason:   departure,
 			})
 		}
 	}
@@ -1510,6 +1827,9 @@ func (c *Client) markCloseCause(reason netproto.ControlCloseReason) {
 func controlTransport(conn net.Conn) string {
 	if _, web := conn.(webTransportConn); web {
 		return "ws"
+	}
+	if _, ok := conn.(*quicConn); ok {
+		return "quic"
 	}
 	return "tcp"
 }
@@ -1549,6 +1869,15 @@ func (s *TCPServer) writeFrameInContext(ctx context.Context, client *Client, fra
 		defer cancel()
 	}
 	if err := client.wmu.LockContext(lockCtx); err != nil {
+		// Another write to this client was stuck for the whole write ceiling:
+		// it fell behind, and the frame dropped here would leave it with a
+		// stale view. Close it so it resyncs. A caller's own shorter deadline
+		// or cancellation only skips this write; a slow but healthy link may
+		// legitimately hold the writer for up to the ceiling.
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && client.Conn != nil {
+			client.markCloseCause(netproto.ControlCloseWriteTimeout)
+			_ = client.Conn.Close()
+		}
 		return err
 	}
 	defer client.wmu.Unlock()
@@ -1582,10 +1911,15 @@ func (s *TCPServer) writeFrameLocked(ctx context.Context, client *Client, frame 
 		defer func() { _ = client.Conn.SetWriteDeadline(time.Time{}) }()
 	}
 	if err := netproto.WriteFrame(client.Conn, frame); err != nil {
+		reason := netproto.ControlWriteCloseReason(err)
 		s.logger.Warn("write error",
-			zap.String("reason", string(netproto.ControlWriteCloseReason(err))),
+			zap.String("reason", string(reason)),
 			zap.String("msg_type", netproto.MessageType(frame.Type).String()),
 		)
+		// A timed-out write may have sent part of the frame, so the stream is
+		// unusable; closing it also stops later writes from stalling again.
+		client.markCloseCause(reason)
+		_ = client.Conn.Close()
 		return err
 	}
 	client.noteSent(len(frame.Payload))
@@ -1599,6 +1933,12 @@ func (s *TCPServer) writeFrameLocked(ctx context.Context, client *Client, frame 
 func (s *TCPServer) sendErrorFor(client *Client, origin netproto.MessageType, code uint16, message string) error {
 	errMsg := netproto.Error{Code: code, Message: message, OriginType: uint16(origin)}
 	return s.writeMessage(client, netproto.MsgError, errMsg)
+}
+
+// sendMetadataErrorFor is sendErrorFor while holding roleMetadataMu, which
+// every other delivery waits for: it shares their short write ceiling.
+func (s *TCPServer) sendMetadataErrorFor(client *Client, origin netproto.MessageType, code uint16, message string) error {
+	return s.writeMetadataReply(client, netproto.MsgError, netproto.Error{Code: code, Message: message, OriginType: uint16(origin)})
 }
 
 // sendGlobalError is for asynchronous server-originated failures, which have
@@ -1623,7 +1963,23 @@ func (s *TCPServer) unregister(id string) {
 	s.mu.Unlock()
 	if c != nil {
 		c.detachDeviceIndex()
+		s.forgetSpoolWaits(c)
 	}
+}
+
+// unregisterClient removes c only while it still owns its ID: a resumed
+// session may already have taken the ID over.
+func (s *TCPServer) unregisterClient(c *Client) {
+	s.mu.Lock()
+	owned := s.clients[c.ID] == c
+	if owned {
+		delete(s.clients, c.ID)
+	}
+	s.mu.Unlock()
+	if owned {
+		c.detachDeviceIndex()
+	}
+	s.forgetSpoolWaits(c)
 }
 
 // clientCount returns the number of registered connections (217).
@@ -1652,6 +2008,21 @@ func (s *TCPServer) clientByUniqueID(uniqueID string) (*Client, bool) {
 		}
 	}
 	return nil, false
+}
+
+// sessionIDsByUniqueID returns the client IDs of every registered session for
+// the given unique ID. A principal may hold several sessions (linked devices),
+// so a visibility check must consider all of them, not just the first match.
+func (s *TCPServer) sessionIDsByUniqueID(uniqueID string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var ids []string
+	for _, c := range s.clients {
+		if c.uniqueID() == uniqueID {
+			ids = append(ids, c.ID)
+		}
+	}
+	return ids
 }
 
 // newClientID returns a short random hex identifier suitable for logging and

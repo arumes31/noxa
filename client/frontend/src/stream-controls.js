@@ -2,15 +2,18 @@ import { captureMediaScope, mediaScopeIsCurrent } from "./media-controls.js";
 import { streamRequest, stopPublications, publicationSnapshot, reconcilePublications, reconcilePublicationUploads, isCurrentPublication } from "./stream-publication.js";
 import { t } from "./i18n.js";
 import { updateShareViewers } from "./share-status.js";
-import { streamRecovery } from "./stream-recovery.js";
+import { streamAutoRetry, streamRecovery } from "./stream-recovery.js";
 import { receiverVideoCodecs } from "./video-codecs.js";
 import { receiverHEVCSupport, hevcReadmissionDelay } from "./video-hevc.js";
 import { createReceiverRegistry } from "./remote-receivers.js";
 import { channelMedia } from "./channel-media.js";
+import { createResumeWatches } from "../../../shared/stream-resume.js";
 
 const V = () => window.__noxa;
 let session = null;
 const key = stream => `${stream.publisher_id}|${stream.slot}`;
+// Watches to restore after a session resume (stream_watch_resume).
+const resumeWatches = createResumeWatches();
 const current = s => session === s && V().state.pc === s.pc && mediaScopeIsCurrent(s.scope);
 
 export function streamSessionIsCurrent(pc) { return !!session && session.pc === pc && current(session); }
@@ -142,6 +145,7 @@ async function toggleWatch(s, entry, retry = false) {
     const focusButton = retry ? entry.retryButton : entry.watchButton;
     const restoreFocus = document.activeElement === focusButton;
     const active = retry || !entry.watching;
+    if (!retry) entry.autoRetries = 0; // a user-started watch gets a full automatic retry budget
     const retainedHEVC = retry && entry.watching ? entry.hevcRetry : null;
     entry.pending = true;
     entry.error = "";
@@ -331,7 +335,7 @@ function createEntry(s, stream) {
     entry.retryButton = document.createElement("button");
     entry.retryButton.className = "stream-retry";
     entry.retryButton.type = "button";
-    entry.retryButton.onclick = () => { void toggleWatch(s, entry, true); };
+    entry.retryButton.onclick = () => { entry.autoRetries = 0; void toggleWatch(s, entry, true); };
     entry.liveControls.onclick = event => event.stopPropagation();
     entry.liveControls.oncontextmenu = event => event.stopPropagation();
     card.querySelector(".stream-watch").onclick = () => { void toggleWatch(s, entry); };
@@ -361,6 +365,11 @@ async function poll(s) {
         reconcilePublications(publications, result.streams);
         if (!s.pollAgain) reconcilePublicationUploads(publications, result.streams);
         updateShareViewers(result.streams);
+        const watchers = [...new Set(result.streams.flatMap(stream => stream.viewers || []))].sort().join(",");
+        if (window.__noxa.state.streamWatchers !== watchers) {
+            window.__noxa.state.streamWatchers = watchers;
+            window.dispatchEvent(new Event("noxa-stream-watchers"));
+        }
         if (s.watchSession && s.watchSession !== result.session) {
             for (const entry of s.streams.values()) { cancelStoppedDismiss(entry); entry.watching = false; applyWatch(s, entry); entry.card.remove(); }
             s.streams.clear();
@@ -392,6 +401,8 @@ async function poll(s) {
             entry.quality_mode = stream.quality_mode;
             const revision = BigInt(stream.watch_revision);
             if (revision > entry.revision) entry.revision = revision;
+            // A watch held before a session resume restarts through the normal request.
+            if (!entry.watching && !entry.pending && resumeWatches.take(id)) void toggleWatch(s, entry);
             entry.pollError = "";
             refreshWatchHEVC(s, entry);
             // Encrypted channel media: the server holds no previews (they would be
@@ -408,6 +419,7 @@ async function poll(s) {
                 }
             }
             renderEntry(s, entry);
+            if (streamAutoRetry(entry, streamRecovery(entry, s.tracks.get(id)?.track))) void toggleWatch(s, entry, true);
         }
         s.container.hidden = ![...s.streams.values()].some(entry => !entry.card.hidden);
     } catch (error) {
@@ -424,6 +436,11 @@ async function poll(s) {
             s.pollAgain = false;
         }
     }
+}
+
+/** Remembers a watch a resumed session asks to restore and looks for it now. */
+export function noteResumeWatch(data) {
+    if (resumeWatches.note(data?.publisher_id, data?.slot) && session && current(session)) void poll(session);
 }
 
 export function refreshStreamUploads(data) {

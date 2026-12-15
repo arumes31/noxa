@@ -133,21 +133,6 @@ else
 	echo 'test-container-entrypoints: root skips generic backup entrypoint cases; run scripts/test-backup-image.sh for gosu coverage' >&2
 fi
 
-redis_config="$tmpdir/redis.conf"
-cat > "$tmpdir/capture-redis" <<'EOF'
-#!/bin/sh
-printf '%s\n' "$@" > "$REDIS_ARGV_FILE"
-EOF
-chmod +x "$tmpdir/capture-redis"
-REDIS_PASSWORD='redis-secret' REDIS_RUNTIME_DIR="$tmpdir/redis-runtime" REDIS_CONFIG_FILE="$redis_config" \
-	REDIS_ENTRYPOINT="$tmpdir/capture-redis" REDIS_ARGV_FILE="$tmpdir/redis.argv" \
-	NOXA_SECRET_ENV_LIB="$repo_root/scripts/secret-env.sh" "$repo_root/scripts/redis-entrypoint.sh" redis-server --save ''
-assert_mode "$redis_config" 600
-! grep -q 'redis-secret' "$redis_config" || fail 'Redis config retained plaintext password'
-grep -q '^user default on #[0-9a-f][0-9a-f]* ~\* &\* +@all$' "$redis_config" || fail 'Redis config lacks ACL hash'
-! grep -q 'redis-secret' "$tmpdir/redis.argv" || fail 'Redis secret appeared in argv'
-[ "$(grep -cx 'redis-server' "$tmpdir/redis.argv")" -eq 1 ] || fail 'Redis command duplicated redis-server'
-
 turn_config_dir="$tmpdir/turn"
 cat > "$tmpdir/capture-turn" <<'EOF'
 #!/bin/sh
@@ -204,7 +189,10 @@ while [ ! -f "$tmpdir/backup-ready" ] && [ "$attempt" -lt 50 ]; do
 done
 [ -f "$tmpdir/backup-ready" ] || fail 'scheduler did not start blocking backup child'
 kill -TERM "$scheduler_pid"
-wait "$scheduler_pid" || fail 'scheduler did not exit cleanly on TERM'
+# A stopped backup wrote nothing, so the scheduler must not report success.
+scheduler_status=0
+wait "$scheduler_pid" || scheduler_status=$?
+[ "$scheduler_status" -eq 143 ] || fail "scheduler stopped mid-backup exited $scheduler_status, want 143"
 scheduler_pid=
 [ -f "$tmpdir/backup-term" ] || fail 'scheduler did not forward TERM through backup wrapper to pg_dump'
 

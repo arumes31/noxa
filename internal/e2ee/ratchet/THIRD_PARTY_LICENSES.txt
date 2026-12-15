@@ -14669,7 +14669,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-vodozemac 0.11.1
+vodozemac 0.11.2
 License: Apache-2.0
 Source: registry+https://github.com/rust-lang/crates.io-index
 

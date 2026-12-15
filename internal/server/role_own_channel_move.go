@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"time"
@@ -41,22 +43,40 @@ func (c *Client) recordSnapshot(snapshot *broadcast.TreeSnapshot) {
 	}
 }
 
-// snapshotUnchanged reports whether snapshot matches the last one written.
-func (c *Client) snapshotUnchanged(snapshot *broadcast.TreeSnapshot) bool {
-	digest, ok := snapshotDigest(snapshot)
-	if !ok {
-		return false
+var zeroGeneratedAt = []byte(`"generated_at":"0001-01-01T00:00:00Z"`)
+
+// snapshotFrame encodes a snapshot once and returns its snapshotDigest: the
+// digest covers the encoding with a zero GeneratedAt, into which the real time
+// is then placed. The bytes equal a plain encoding because the zero field
+// occurs exactly once; any other snapshot is encoded and hashed separately.
+func snapshotFrame(snapshot *broadcast.TreeSnapshot) (*netproto.Frame, [32]byte, bool, error) {
+	if snapshot != nil {
+		content := *snapshot
+		content.GeneratedAt = time.Time{}
+		raw, err := json.Marshal(&content)
+		stamp, stampErr := json.Marshal(snapshot.GeneratedAt)
+		if err == nil && stampErr == nil && bytes.Count(raw, zeroGeneratedAt) == 1 {
+			payload := bytes.Replace(raw, zeroGeneratedAt, append([]byte(`"generated_at":`), stamp...), 1)
+			return &netproto.Frame{Type: uint16(netproto.MsgSnapshot), Payload: payload}, sha256.Sum256(raw), true, nil
+		}
 	}
+	digest, ok := snapshotDigest(snapshot)
+	frame, err := netproto.Encode(netproto.MsgSnapshot, snapshot)
+	return frame, digest, ok, err
+}
+
+// snapshotUnchanged reports whether the digest is that of the last snapshot
+// written.
+func (c *Client) snapshotUnchanged(digest [32]byte, ok bool) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return digest == c.lastSnapshotDigest
+	return ok && digest == c.lastSnapshotDigest
 }
 
 // stageSnapshot holds a snapshot digest until its frame is written; the
 // delivery path commits it only after a successful write (it runs under
 // roleMetadataMu, so stage and commit cannot interleave across deliveries).
-func (c *Client) stageSnapshot(snapshot *broadcast.TreeSnapshot) {
-	digest, ok := snapshotDigest(snapshot)
+func (c *Client) stageSnapshot(digest [32]byte, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.snapshotStagedDigest, c.snapshotStaged = digest, ok
@@ -70,22 +90,26 @@ func (c *Client) commitStagedSnapshot() {
 	}
 }
 
-// roleSnapshotFullFrame always encodes a snapshot and stages its digest.
+// roleSnapshotFullFrame always encodes a snapshot and stages its digest. It
+// deliberately does NOT reuse snapshotUnchanged (unlike roleSnapshotFrame): a
+// queued structural event may be the one that carries a moved recipient's
+// own-move cause, and async commit timing makes suppressing an "unchanged"
+// snapshot here racy and lossy (TestRoleSnapshotRetainsOwnMoveCauseAcrossQueuedStructuralEvents).
 func (s *TCPServer) roleSnapshotFullFrame(client *Client, e *authorization.RoleEvaluator) (*netproto.Frame, error) {
-	snapshot := s.roleSnapshotWithOwnMove(client, e)
-	client.stageSnapshot(snapshot)
-	return netproto.Encode(netproto.MsgSnapshot, snapshot)
+	frame, digest, ok, err := snapshotFrame(s.roleSnapshotWithOwnMove(client, e))
+	client.stageSnapshot(digest, ok)
+	return frame, err
 }
 
 // roleSnapshotFrame encodes an event-driven snapshot for the recipient, or
 // returns nil when its authorized projection did not change.
 func (s *TCPServer) roleSnapshotFrame(client *Client, e *authorization.RoleEvaluator) (*netproto.Frame, error) {
-	snapshot := s.roleSnapshotWithOwnMove(client, e)
-	if client.snapshotUnchanged(snapshot) {
+	frame, digest, ok, err := snapshotFrame(s.roleSnapshotWithOwnMove(client, e))
+	if client.snapshotUnchanged(digest, ok) {
 		return nil, nil
 	}
-	client.stageSnapshot(snapshot)
-	return netproto.Encode(netproto.MsgSnapshot, snapshot)
+	client.stageSnapshot(digest, ok)
+	return frame, err
 }
 
 func (c *Client) rememberOwnChannelMove(from, to int64, forced bool) {
@@ -100,7 +124,7 @@ func (c *Client) rememberOwnChannelMove(from, to int64, forced bool) {
 func roleSnapshotEvent(kind string) bool {
 	switch kind {
 	case eventUserJoined, eventUserLeft, eventUserMoved, eventMediaDeviceChanged, eventChannelCreated, eventChannelDeleted,
-		eventChannelUpdated, eventStatusChanged, eventNicknameChanged, eventMemberVoiceChanged, eventAudioStateChanged, eventVoiceQueueChanged, eventKicked:
+		eventChannelUpdated, eventStatusChanged, eventNicknameChanged, eventMemberVoiceChanged, eventAudioStateChanged, eventVoiceQueueChanged, eventKicked, roleResyncDelivery:
 		return true
 	default:
 		return false
@@ -111,8 +135,14 @@ func roleSnapshotEvent(kind string) bool {
 // the cause on the session: an earlier queued event may observe the new channel
 // before its move event is delivered. Only the moved recipient gets this hint.
 func (s *TCPServer) roleSnapshotWithOwnMove(client *Client, e *authorization.RoleEvaluator) *broadcast.TreeSnapshot {
-	snapshot := buildRoleSnapshot(s.deps.State, e, client.userID(), client.uniqueID())
+	snapshot, _ := s.roleSnapshot(context.Background(), e, client.userID(), client.uniqueID())
 	s.decorateOwnChannelMove(snapshot, client, e)
+	userID := client.userID()
+	s.decorateConnecting(snapshot)
+	key, _ := client.presenceSessionKey()
+	s.presence.decorate(snapshot, func(channelID int64) bool {
+		return channelID <= 0 || e.Evaluate(userID, channelID, authorization.ViewChannel).Allowed
+	}, key, time.Now())
 	return snapshot
 }
 

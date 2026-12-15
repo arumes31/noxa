@@ -20,12 +20,12 @@ func (s *TCPServer) roleClientInfo(ctx context.Context, client *Client, targetID
 		defer s.roleMetadataMu.Unlock()
 		resp, err := s.buildRoleClientInfo(e, client.userID(), client.uniqueID(), client.ID, targetID)
 		if errors.Is(err, authorization.ErrRoleForbidden) {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "client not found")
+			return s.sendMetadataErrorFor(client, requestOrigin(ctx), errCodeNotFound, "client not found")
 		}
 		if err != nil {
 			return err
 		}
-		return s.writeMessage(client, netproto.MsgClientInfoResponse, resp)
+		return s.writeMetadataReply(client, netproto.MsgClientInfoResponse, resp)
 	})
 }
 
@@ -64,6 +64,7 @@ func (s *TCPServer) buildRoleClientInfo(e *authorization.RoleEvaluator, actorID 
 			}
 		}
 		resp.BytesIn, resp.BytesOut = st.bytesIn, st.bytesOut
+		resp.Transport = controlTransport(target.Conn)
 	}
 	if self || e.Evaluate(actorID, 0, authorization.ViewRemoteAddresses).Allowed {
 		if host, port, err := net.SplitHostPort(target.Conn.RemoteAddr().String()); err == nil {
@@ -86,7 +87,7 @@ func (s *TCPServer) roleServerInfo(ctx context.Context, client *Client) error {
 		if err != nil {
 			return err
 		}
-		return s.writeMessage(client, netproto.MsgServerInfoResponse, resp)
+		return s.writeMetadataReply(client, netproto.MsgServerInfoResponse, resp)
 	})
 }
 
@@ -111,7 +112,7 @@ func (s *TCPServer) buildRoleServerInfo(ctx context.Context, e *authorization.Ro
 				resp.EchoPrivate = true
 			}
 		}
-		snapshot, err := buildRoleSnapshotContext(ctx, s.deps.State, e, actorID, actorUID)
+		snapshot, err := s.roleSnapshot(ctx, e, actorID, actorUID)
 		if err != nil {
 			return netproto.ServerInfoResponse{}, err
 		}

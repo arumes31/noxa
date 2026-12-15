@@ -213,6 +213,7 @@ type Settings struct {
 	SpeechAdmin              bool            `json:"speech_admin"`
 	SpeechRemoval            bool            `json:"speech_removal"`
 	SpeechPermissions        bool            `json:"speech_permissions"`
+	SpeechNames              bool            `json:"speech_names"` // name clips from the server (default on)
 	SpeechEvents             map[string]bool `json:"speech_events,omitempty"`
 	EventSounds              map[string]bool `json:"event_sounds"`         // event name -> enabled
 	WhisperReplyHotkey       string          `json:"whisper_reply_hotkey"` // default "Ctrl+R"
@@ -256,6 +257,7 @@ type Settings struct {
 
 	// Security (wave 4a).
 	AllowPlaintext bool              `json:"allow_plaintext"`         // allow plaintext control connections (dev servers)
+	DisableQUIC    bool              `json:"disable_quic,omitempty"`  // connect over TCP only
 	E2EEVerified   map[string]string `json:"e2ee_verified,omitempty"` // uniqueID -> verified safety number
 
 	// Chat display (wave 5b).
@@ -327,7 +329,7 @@ func DefaultSettings() Settings {
 		NoiseSuppression:      true,
 		Volume:                100,
 		HotkeyPTT:             "",
-		HotkeyMute:            "Ctrl+M",
+		HotkeyMute:            "", // unbound: a reset must never bind mute to a Ctrl chord
 		HotkeyZen:             "Ctrl+Shift+Z",
 		Theme:                 "midnight",
 		UIFont:                "outfit",
@@ -360,6 +362,7 @@ func DefaultSettings() Settings {
 		SpeechAdmin:       true,
 		SpeechRemoval:     true,
 		SpeechPermissions: true,
+		SpeechNames:       true,
 		// (385) one entry per notification-matrix event plus the connection,
 		// channel, and voice-action cues. Legacy join/leave entries stay in the
 		// file so version-7 migration can preserve earlier choices.
@@ -465,15 +468,55 @@ func loadSettingsAt(path string) Settings {
 	}
 	defer func() { _ = root.Close() }()
 	data, err := root.ReadFile(name)
+	// The previous client may still be replacing the file while an update
+	// hands over; defaults taken now would overwrite the user's settings
+	// (hotkeys included) at the next save.
+	for try := 0; err != nil && !errors.Is(err, os.ErrNotExist) && try < 10; try++ {
+		time.Sleep(100 * time.Millisecond)
+		data, err = root.ReadFile(name)
+	}
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("settings: file unreadable, using defaults: %v", err)
+		}
 		return s
 	}
 	// Merge onto defaults so new fields added in later versions get their
 	// default values.
-	if err := json.Unmarshal(data, &s); err != nil {
-		return DefaultSettings()
+	var fields map[string]json.RawMessage
+	for {
+		err := json.Unmarshal(data, &s)
+		if err == nil {
+			break
+		}
+		// A setting of an unexpected type keeps its default as a whole (a
+		// half-decoded map would lose defaults); every other setting is
+		// still loaded and must not be thrown away with it.
+		var typeErr *json.UnmarshalTypeError
+		key, _, _ := strings.Cut(typeErrField(err, &typeErr), ".")
+		if fields == nil && typeErr != nil {
+			_ = json.Unmarshal(data, &fields)
+		}
+		if _, known := fields[key]; !known {
+			log.Printf("settings: file invalid, using defaults: %v", err)
+			return DefaultSettings()
+		}
+		log.Printf("settings: ignoring %q, unexpected type", key)
+		delete(fields, key)
+		if data, err = json.Marshal(fields); err != nil {
+			return DefaultSettings()
+		}
+		s = DefaultSettings()
 	}
 	return normalizeSettings(migrateSettings(s))
+}
+
+// typeErrField returns the path of the mistyped field, or "" for other errors.
+func typeErrField(err error, typeErr **json.UnmarshalTypeError) string {
+	if errors.As(err, typeErr) {
+		return (*typeErr).Field
+	}
+	return ""
 }
 
 // migrateSettings repairs a file written by an older client. A field the older

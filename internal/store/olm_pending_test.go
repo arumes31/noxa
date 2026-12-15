@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lib/pq"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
@@ -154,6 +155,49 @@ func TestOlmAbandonedDeliveriesSweep(t *testing.T) {
 	var size int
 	if err := s.db.QueryRowContext(ctx, `SELECT octet_length(copy) FROM olm_deliveries WHERE device_id=$1`, b.Device).Scan(&size); err != nil || size != 0 {
 		t.Fatal(size, err)
+	}
+}
+
+// Group copies delivery never hands out again are closed: the account is no
+// member of the conversation, or joined after the copy's epoch. A current
+// member's copy and direct copies stay pending.
+func TestOlmAbandonedGroupDeliveriesSweep(t *testing.T) {
+	s, a, b, m, parts := admissionFixture(t)
+	r, err := sendFixture(t, s, a, m, parts)
+	if err != nil || r.State != "accepted" {
+		t.Fatal(r, err)
+	}
+	ctx := t.Context()
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO users(unique_id,nickname) VALUES($1,$1) ON CONFLICT DO NOTHING`, b.Principal); err != nil {
+		t.Fatal(err)
+	}
+	const member, left, joinedLater = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003"
+	m.Scope, m.Peer, m.Revision, m.Epoch = "group", "", 1, 2
+	// Bob's joined_epoch per conversation (0: not a member); each copy is from epoch 2.
+	for group, joined := range map[string]int64{member: 2, left: 0, joinedLater: 3} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO private_conversations(id,name,owner_uid) VALUES($1,'group',$2)`, group, a.Principal); err != nil {
+			t.Fatal(err)
+		}
+		if joined > 0 {
+			if _, err := s.db.ExecContext(ctx, `INSERT INTO private_conversation_members(conversation_id,unique_id,pending,joined_epoch) VALUES($1,$2,FALSE,$3)`, group, b.Principal, joined); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.Conversation = group
+		raw, _ := json.Marshal(m)
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO olm_messages(id,server,sender,device_id,account_epoch,logical_id,manifest) VALUES($1,$2,$3,$4,1,$1,$5)`, group, a.Server, a.Principal, a.Device, raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO olm_deliveries(id,message_id,principal,device_id,account_epoch,copy,digest) SELECT $1,$1,principal,device_id,account_epoch,copy,digest FROM olm_deliveries WHERE message_id=$2`, group, r.MessageID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := s.ExpireAbandonedOlmDeliveries(ctx); err != nil || n != 2 {
+		t.Fatalf("sweep closed %d copies, want the 2 unreadable group copies: %v", n, err)
+	}
+	var open int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM olm_deliveries WHERE state='pending' AND message_id=ANY($1)`, pq.Array([]string{member, r.MessageID})).Scan(&open); err != nil || open != 2 {
+		t.Fatalf("the member's group copy and the direct copy must stay pending, got %d: %v", open, err)
 	}
 }
 

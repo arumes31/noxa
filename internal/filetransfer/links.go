@@ -21,10 +21,11 @@ import (
 const LinkTTL = 15 * time.Minute
 
 const (
-	maxActiveLinks     = 4096
-	linkTokenBytes     = 16
-	linkTokenHexLength = linkTokenBytes * 2
-	linkTokenAttempts  = 4
+	maxActiveLinks       = 4096
+	maxLinksPerPrincipal = 64
+	linkTokenBytes       = 16
+	linkTokenHexLength   = linkTokenBytes * 2
+	linkTokenAttempts    = 4
 )
 
 // ErrTooManyLinks prevents an unbounded in-memory link registry.
@@ -67,6 +68,9 @@ type LinkRegistry struct {
 	newToken    func() (string, error)
 	revoked     map[string]struct{}
 	active      map[*os.File]string
+	// serving counts running downloads per token. Expiry only stops new
+	// requests: it must not cut off a download that began in time.
+	serving map[string]int
 	// beforeServeOpen is a deterministic concurrency hook used by tests. It
 	// runs while mu is held immediately before a link file is opened.
 	beforeServeOpen func()
@@ -83,6 +87,7 @@ func NewLinkRegistry(rootDir string) *LinkRegistry {
 		newToken:    func() (string, error) { return randomHex(linkTokenBytes) },
 		revoked:     map[string]struct{}{},
 		active:      map[*os.File]string{},
+		serving:     map[string]int{},
 	}
 }
 
@@ -121,6 +126,18 @@ func (r *LinkRegistry) create(path, name string, principal *Principal, scope int
 	r.pruneExpiredLocked(now)
 	if len(r.links) >= r.maxLinks {
 		return "", time.Time{}, ErrTooManyLinks
+	}
+	// One account must not fill the shared registry for everyone else.
+	if key, ok := principalKeyOf(principal); ok {
+		n := 0
+		for _, l := range r.links {
+			if k, ok := principalKeyOf(l.principal); ok && k == key {
+				n++
+			}
+		}
+		if n >= maxLinksPerPrincipal {
+			return "", time.Time{}, ErrTooManyLinks
+		}
 	}
 	for range linkTokenAttempts {
 		token, err := r.newToken()
@@ -195,9 +212,10 @@ func (r *LinkRegistry) take(token string) (link, bool) {
 func (r *LinkRegistry) openActive(token string) (link, *os.File, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pruneExpiredLocked(r.now())
+	now := r.now()
+	r.pruneExpiredLocked(now)
 	l, ok := r.links[token]
-	if !ok {
+	if !ok || !now.Before(l.expires) {
 		return link{}, nil, false
 	}
 	channel := linkChannel(l.path)
@@ -225,12 +243,13 @@ func (r *LinkRegistry) openActive(token string) (link, *os.File, bool) {
 	}
 	r.active[f] = channel
 	r.activeLinks[f] = l
+	r.serving[token]++
 	return l, f, true
 }
 
 func (r *LinkRegistry) pruneExpiredLocked(now time.Time) {
 	for t, l := range r.links {
-		if !now.Before(l.expires) {
+		if !now.Before(l.expires) && r.serving[t] == 0 {
 			delete(r.links, t)
 		}
 	}
@@ -261,6 +280,9 @@ func (r *LinkRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.mu.Lock()
 		delete(r.active, f)
 		delete(r.activeLinks, f)
+		if r.serving[token]--; r.serving[token] <= 0 {
+			delete(r.serving, token)
+		}
 		r.mu.Unlock()
 		_ = f.Close()
 	}()
@@ -282,13 +304,20 @@ func (r *LinkRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Disposition", disposition)
 	// The health HTTP server has finite write deadlines for small operational
 	// responses. A valid download may legitimately outlive that deadline, so
-	// clear it only after authenticating and opening this GET request.
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	// replace it only after authenticating and opening this GET request, with
+	// one sized for a slow reader: 5 minutes plus 64 KiB/s of the file.
+	deadline := time.Now().Add(linkWriteGrace + time.Duration(info.Size()/linkMinReadRate)*time.Second)
+	if err := http.NewResponseController(w).SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		http.Error(w, "download unavailable", http.StatusInternalServerError)
 		return
 	}
 	http.ServeContent(w, req, l.name, info.ModTime(), f)
 }
+
+const (
+	linkWriteGrace  = 5 * time.Minute
+	linkMinReadRate = 64 << 10 // bytes per second a download reader must sustain
+)
 
 func linkTokenFromPath(path string) (string, bool) {
 	const prefix = "/dl/"

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,12 +32,21 @@ type Config struct {
 	// ClientMinVersion gates native client admission. 0.0.0 accepts any version;
 	// exactly 9.9.9 uses the running server version as the minimum.
 	ClientMinVersion string `mapstructure:"client_min_version"`
-	LogLevel         string `mapstructure:"log_level"`
-	DevMode          bool   `mapstructure:"dev_mode"`
-	TCPAddr          string `mapstructure:"tcp_addr"`
-	UDPAddr          string `mapstructure:"udp_addr"`
-	GRPCAddr         string `mapstructure:"grpc_addr"`
-	HealthAddr       string `mapstructure:"health_addr"`
+	// ClientRecommendedVersion is announced to clients, which update in the
+	// background when below it. Empty uses the running server version; "none"
+	// disables it.
+	ClientRecommendedVersion string `mapstructure:"client_recommended_version"`
+	LogLevel                 string `mapstructure:"log_level"`
+	DevMode                  bool   `mapstructure:"dev_mode"`
+	TCPAddr                  string `mapstructure:"tcp_addr"`
+	// QUICEnabled serves the control protocol over QUIC as well, with the
+	// control certificate. QUICAddr is its UDP address; empty uses tcp_addr.
+	// Desktop clients try QUIC on the control port number they dial over TCP.
+	QUICEnabled bool   `mapstructure:"quic_enabled"`
+	QUICAddr    string `mapstructure:"quic_addr"`
+	UDPAddr     string `mapstructure:"udp_addr"`
+	GRPCAddr    string `mapstructure:"grpc_addr"`
+	HealthAddr  string `mapstructure:"health_addr"`
 	// HealthTLSEnabled serves the health listener (probes, /events, /hooks and
 	// /dl links) over TLS with the control certificate. Requires tls_enabled.
 	HealthTLSEnabled bool `mapstructure:"health_tls_enabled"`
@@ -45,10 +55,7 @@ type Config struct {
 	DownloadPublicOrigin string `mapstructure:"download_public_origin"`
 	// Only these immediate proxy peers may assert X-Forwarded-Proto: https.
 	HealthTrustedProxies []string `mapstructure:"health_trusted_proxies"`
-	// HealthAllowPlaintextCredentials is a legacy development option.
-	// Production rejects it; use health TLS or explicit HTTPS proxy trust.
-	HealthAllowPlaintextCredentials bool   `mapstructure:"health_allow_plaintext_credentials"`
-	QueryAddr                       string `mapstructure:"query_addr"`
+	QueryAddr            string   `mapstructure:"query_addr"`
 	// QueryAllowRemote is an explicit acknowledgement that the plaintext
 	// ServerQuery listener may bind beyond loopback. Prefer QuerySSH instead.
 	QueryAllowRemote bool `mapstructure:"query_allow_remote"`
@@ -74,23 +81,27 @@ type Config struct {
 	// It also applies to owners and Administrators; zero means unlimited.
 	FileUserQuotaMB int64 `mapstructure:"file_user_quota_mb"`
 	FileMaxSizeMB   int64 `mapstructure:"file_max_size_mb"`
+	// SpeechNames voices session names in desktop announcements, generated
+	// once per name under <file_root>/speech-names (needs the image's engine).
+	SpeechNames bool `mapstructure:"speech_names"`
 	// Quiet hours lift file_max_kbps between these local hours (276), so
 	// backups and big uploads run at full speed when nobody is listening.
 	// Both are 0-23; equal values disable the window. A start after the end
 	// wraps past midnight (22 -> 6).
-	FileQuietHoursStart int           `mapstructure:"file_quiet_hours_start"`
-	FileQuietHoursEnd   int           `mapstructure:"file_quiet_hours_end"`
-	DatabaseURL         string        `mapstructure:"database_url"`
-	PIIKeyFile          string        `mapstructure:"pii_key_file"`
-	RedisAddr           string        `mapstructure:"redis_addr"`
-	RedisPassword       string        `mapstructure:"redis_password"`
-	RedisEnabled        bool          `mapstructure:"redis_enabled"`
-	RedisDialTimeout    time.Duration `mapstructure:"redis_dial_timeout"`
-	RedisReadTimeout    time.Duration `mapstructure:"redis_read_timeout"`
-	RedisWriteTimeout   time.Duration `mapstructure:"redis_write_timeout"`
-	RedisTLSEnabled     bool          `mapstructure:"redis_tls_enabled"`
-	RedisTLSServerName  string        `mapstructure:"redis_tls_server_name"`
-	RedisTLSCAFile      string        `mapstructure:"redis_tls_ca_file"`
+	FileQuietHoursStart int `mapstructure:"file_quiet_hours_start"`
+	FileQuietHoursEnd   int `mapstructure:"file_quiet_hours_end"`
+	// The orphan sweep (61) removes stale upload partials and blobs no files
+	// row references. file_orphan_cleanup false turns it off entirely;
+	// file_orphan_dry_run only logs what it would remove; file_orphan_grace is
+	// the minimum age of an unreferenced blob (at least 1h, default 24h);
+	// file_orphan_delete_missing_rows also removes rows whose blob is gone
+	// (off by default: an unmounted volume would look the same).
+	FileOrphanCleanup           bool          `mapstructure:"file_orphan_cleanup"`
+	FileOrphanDryRun            bool          `mapstructure:"file_orphan_dry_run"`
+	FileOrphanGrace             time.Duration `mapstructure:"file_orphan_grace"`
+	FileOrphanDeleteMissingRows bool          `mapstructure:"file_orphan_delete_missing_rows"`
+	DatabaseURL                 string        `mapstructure:"database_url"`
+	PIIKeyFile                  string        `mapstructure:"pii_key_file"`
 	// MetricsAllowRemote exposes /metrics beyond loopback on HealthAddr.
 	// Liveness and readiness remain reachable wherever HealthAddr is bound.
 	MetricsAllowRemote bool `mapstructure:"metrics_allow_remote"`
@@ -105,6 +116,23 @@ type Config struct {
 	// the remaining seconds, and the server keeps serving until it elapses.
 	// A second signal skips the rest. Zero (default) shuts down immediately.
 	ShutdownGracePeriod time.Duration `mapstructure:"shutdown_grace_period"`
+
+	// IngressShield controls the anti-raid proof-of-work shield (#7): "off"
+	// (default), "auto" (raised by a connection surge) or "on" (always).
+	// While raised, a login must first solve a SHA-256 proof-of-work
+	// challenge bound to its connection; the pre-auth caps still apply.
+	IngressShield string `mapstructure:"ingress_shield"`
+	// IngressShieldArrivals and IngressShieldDistinctIPs define a surge for
+	// "auto": at least this many new control connections within one second,
+	// from at least this many distinct source addresses.
+	IngressShieldArrivals    int `mapstructure:"ingress_shield_arrivals_per_second"`
+	IngressShieldDistinctIPs int `mapstructure:"ingress_shield_distinct_ips"`
+	// IngressShieldDifficulty is the number of leading zero bits required
+	// (expected work 2^difficulty hashes).
+	IngressShieldDifficulty int `mapstructure:"ingress_shield_difficulty"`
+	// IngressShieldHold keeps an automatically raised shield up this long
+	// after the last surge second.
+	IngressShieldHold time.Duration `mapstructure:"ingress_shield_hold"`
 	// AuditPartitionRetentionMonths (301) lets noxa-migrate drop whole
 	// monthly audit_log partitions that ended more than this many months
 	// ago. 0 keeps every partition; otherwise at least 6, so it never cuts
@@ -148,6 +176,10 @@ type Config struct {
 	// key is read only so that a stale config produces a warning.
 	RemovedChatAllowPlaintext bool `mapstructure:"chat_allow_plaintext"`
 
+	// obsoleteKeys names leftover redis_* keys and NOXA_REDIS_* variables.
+	// Redis was removed; they are ignored and only produce one warning.
+	obsoleteKeys []string
+
 	// Chat encryption at rest (91). ChatMasterKeyFile holds the key-encryption
 	// key that wraps every stored scope generation; it lives OUTSIDE the
 	// database and must be backed up with it — losing it destroys all channel
@@ -156,11 +188,9 @@ type Config struct {
 	// plaintext rows: "encrypt" (default, sealed in place) or "purge".
 	// ChatKeyRotateMinSecs coalesces channel key rotations so a flapping
 	// client cannot mint one persisted generation per reconnect.
-	// ChatSearchMaxMessages caps the client-side search scan (110).
-	ChatMasterKeyFile     string `mapstructure:"chat_master_key_file"`
-	ChatLegacyHistory     string `mapstructure:"chat_legacy_history"`
-	ChatKeyRotateMinSecs  int    `mapstructure:"chat_key_rotate_min_seconds"`
-	ChatSearchMaxMessages int    `mapstructure:"chat_search_max_messages"`
+	ChatMasterKeyFile    string `mapstructure:"chat_master_key_file"`
+	ChatLegacyHistory    string `mapstructure:"chat_legacy_history"`
+	ChatKeyRotateMinSecs int    `mapstructure:"chat_key_rotate_min_seconds"`
 
 	// FileTLSEnabled wraps the file-transfer data port in TLS 1.3 with the SAME
 	// certificate as the control channel. false is a dev-only escape hatch.
@@ -232,8 +262,11 @@ type RecordingConfig struct {
 	VideoArgs []string `mapstructure:"video_args"`
 	// AudioArgs are the ffmpeg audio output options.
 	AudioArgs []string `mapstructure:"audio_args"`
-	// MaxConcurrent bounds starting plus active ffmpeg subprocesses.
+	// MaxConcurrent bounds starting plus active ffmpeg subprocesses, one per
+	// recorded source, server-wide.
 	MaxConcurrent int `mapstructure:"max_concurrent"`
+	// MaxSeconds caps one recording's duration (ffmpeg -t). 0 = unlimited.
+	MaxSeconds int `mapstructure:"max_seconds"`
 	// WindowsACLReady acknowledges that Dir was provisioned with a restricted,
 	// inheritable NTFS DACL; chmod alone cannot enforce it on Windows.
 	WindowsACLReady bool `mapstructure:"windows_acl_ready"`
@@ -294,18 +327,20 @@ func newConfigViper() *viper.Viper {
 	// Defaults -----------------------------------------------------------------
 	v.SetDefault("server_name", "noXa")
 	v.SetDefault("client_min_version", "0.0.0")
+	v.SetDefault("client_recommended_version", "")
 	v.SetDefault("server_password", "")
 	v.SetDefault("allow_anonymous", false)
 	v.SetDefault("log_level", "info")
 	v.SetDefault("dev_mode", false)
 	v.SetDefault("tcp_addr", DefaultTCPAddr)
+	v.SetDefault("quic_enabled", true)
+	v.SetDefault("quic_addr", "")
 	v.SetDefault("udp_addr", DefaultUDPAddr)
 	v.SetDefault("grpc_addr", DefaultGRPCAddr)
 	v.SetDefault("health_addr", DefaultHealthAddr)
 	v.SetDefault("health_tls_enabled", false)
 	v.SetDefault("download_public_origin", "")
 	v.SetDefault("health_trusted_proxies", []string{})
-	v.SetDefault("health_allow_plaintext_credentials", false)
 	v.SetDefault("query_addr", DefaultQueryAddr)
 	v.SetDefault("query_allow_remote", false)
 	v.SetDefault("query_allowed_cidrs", []string{})
@@ -314,6 +349,7 @@ func newConfigViper() *viper.Viper {
 	v.SetDefault("query_ssh_host_key", "./data/keys/query_ssh_host.key")
 	v.SetDefault("file_addr", DefaultFileAddr)
 	v.SetDefault("file_root", "./data/files")
+	v.SetDefault("speech_names", true)
 	v.SetDefault("file_max_kbps", 0)
 	v.SetDefault("file_max_connections", 128)
 	v.SetDefault("file_channel_quota_mb", 0)
@@ -321,20 +357,20 @@ func newConfigViper() *viper.Viper {
 	v.SetDefault("file_max_size_mb", 100)
 	v.SetDefault("file_quiet_hours_start", 0)
 	v.SetDefault("file_quiet_hours_end", 0)
+	v.SetDefault("file_orphan_cleanup", true)
+	v.SetDefault("file_orphan_dry_run", false)
+	v.SetDefault("file_orphan_grace", 24*time.Hour)
+	v.SetDefault("file_orphan_delete_missing_rows", false)
 	v.SetDefault("database_url", "postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable")
-	v.SetDefault("redis_addr", "localhost:6379")
-	v.SetDefault("redis_password", "")
-	v.SetDefault("redis_enabled", true)
-	v.SetDefault("redis_dial_timeout", 5*time.Second)
-	v.SetDefault("redis_read_timeout", 3*time.Second)
-	v.SetDefault("redis_write_timeout", 3*time.Second)
-	v.SetDefault("redis_tls_enabled", false)
-	v.SetDefault("redis_tls_server_name", "")
-	v.SetDefault("redis_tls_ca_file", "")
 	v.SetDefault("metrics_allow_remote", false)
 	v.SetDefault("pprof_enabled", false)
 	v.SetDefault("shutdown_timeout", 30*time.Second)
 	v.SetDefault("shutdown_grace_period", time.Duration(0))
+	v.SetDefault("ingress_shield", IngressShieldOff)
+	v.SetDefault("ingress_shield_arrivals_per_second", 30)
+	v.SetDefault("ingress_shield_distinct_ips", 10)
+	v.SetDefault("ingress_shield_difficulty", 18)
+	v.SetDefault("ingress_shield_hold", 5*time.Minute)
 	v.SetDefault("audit_partition_retention_months", 0)
 	v.SetDefault("max_clients", 1024)
 	v.SetDefault("echo_channel_enabled", true)
@@ -352,7 +388,6 @@ func newConfigViper() *viper.Viper {
 	v.SetDefault("pii_key_file", "./data/keys/pii.key")
 	v.SetDefault("chat_legacy_history", "encrypt")
 	v.SetDefault("chat_key_rotate_min_seconds", 60)
-	v.SetDefault("chat_search_max_messages", 2000)
 	v.SetDefault("file_tls_enabled", true)
 	v.SetDefault("server_info_motd", false)
 	v.SetDefault("chat_max_length", 4096)
@@ -410,7 +445,8 @@ func newConfigViper() *viper.Viper {
 	v.SetDefault("recording.format", "webm")
 	v.SetDefault("recording.video_args", []string{"-c:v", "copy"})
 	v.SetDefault("recording.audio_args", []string{"-c:a", "copy"})
-	v.SetDefault("recording.max_concurrent", 4)
+	v.SetDefault("recording.max_concurrent", 16)
+	v.SetDefault("recording.max_seconds", 14400)
 	v.SetDefault("recording.windows_acl_ready", false)
 
 	setWebDefaults(v)
@@ -448,7 +484,18 @@ func Load() (*Config, error) {
 		v.Set("client_min_version", minimum)
 	}
 
-	return decodeConfig(v)
+	cfg, err := decodeConfig(v)
+	if err != nil {
+		return nil, err
+	}
+	// Names only: the values may hold a password.
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); strings.HasPrefix(name, "NOXA_REDIS_") {
+			cfg.obsoleteKeys = append(cfg.obsoleteKeys, name)
+		}
+	}
+	slices.Sort(cfg.obsoleteKeys)
+	return cfg, nil
 }
 
 // decodeConfig converts a populated Viper instance into a validated runtime
@@ -458,6 +505,13 @@ func decodeConfig(v *viper.Viper) (*Config, error) {
 	if err := v.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
 	}
+	// Unmarshal is not strict, so removed keys decode without error.
+	for _, key := range v.AllKeys() {
+		if strings.HasPrefix(key, "redis_") {
+			cfg.obsoleteKeys = append(cfg.obsoleteKeys, key)
+		}
+	}
+	slices.Sort(cfg.obsoleteKeys)
 
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
 	cfg.ChatLegacyHistory = strings.ToLower(strings.TrimSpace(cfg.ChatLegacyHistory))
@@ -498,6 +552,9 @@ func (c *Config) Validate() error {
 	if _, err := version.NewClientMinimum(c.ClientMinVersion, version.Short()); err != nil {
 		errs = append(errs, err)
 	}
+	if _, err := version.ClientRecommended(c.ClientRecommendedVersion, version.Short()); err != nil {
+		errs = append(errs, err)
+	}
 	if strings.TrimSpace(c.ServerName) == "" {
 		errs = append(errs, errors.New("server_name must not be empty"))
 	}
@@ -507,10 +564,7 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("log_level %q must be debug, info, warn, or error", c.LogLevel))
 	}
 
-	addresses := []struct {
-		name  string
-		value string
-	}{
+	addresses := []struct{ name, value string }{
 		{name: "tcp_addr", value: c.TCPAddr},
 		{name: "udp_addr", value: c.UDPAddr},
 		{name: "grpc_addr", value: c.GRPCAddr},
@@ -518,6 +572,9 @@ func (c *Config) Validate() error {
 		{name: "query_addr", value: c.QueryAddr},
 		{name: "query_ssh_addr", value: c.QuerySSHAddr},
 		{name: "file_addr", value: c.FileAddr},
+	}
+	if c.QUICAddr != "" {
+		addresses = append(addresses, struct{ name, value string }{"quic_addr", c.QUICAddr})
 	}
 	for _, address := range addresses {
 		if err := validateAddress(address.name, address.value); err != nil {
@@ -541,33 +598,6 @@ func (c *Config) Validate() error {
 			errs = append(errs, err)
 		}
 	}
-	if c.RedisEnabled {
-		if err := validateAddress("redis_addr", c.RedisAddr); err != nil {
-			errs = append(errs, err)
-		}
-		for _, timeout := range []struct {
-			name  string
-			value time.Duration
-		}{
-			{name: "redis_dial_timeout", value: c.RedisDialTimeout},
-			{name: "redis_read_timeout", value: c.RedisReadTimeout},
-			{name: "redis_write_timeout", value: c.RedisWriteTimeout},
-		} {
-			if timeout.value <= 0 {
-				errs = append(errs, fmt.Errorf("%s %s must be positive when redis_enabled=true", timeout.name, timeout.value))
-			}
-		}
-	}
-	if !c.RedisTLSEnabled && (strings.TrimSpace(c.RedisTLSServerName) != "" || strings.TrimSpace(c.RedisTLSCAFile) != "") {
-		errs = append(errs, errors.New("redis_tls_server_name and redis_tls_ca_file require redis_tls_enabled=true"))
-	}
-	if c.RedisEnabled && c.RedisTLSEnabled && strings.TrimSpace(c.RedisTLSServerName) == "" {
-		host, _, err := net.SplitHostPort(c.RedisAddr)
-		if err == nil && host == "" {
-			errs = append(errs, errors.New("redis_tls_server_name must be set when redis_tls_enabled=true and redis_addr has no host"))
-		}
-	}
-
 	if c.MaxClients <= 0 || c.MaxClients > 100_000 {
 		errs = append(errs, fmt.Errorf("max_clients %d must be between 1 and 100000", c.MaxClients))
 	}
@@ -576,6 +606,24 @@ func (c *Config) Validate() error {
 	}
 	if n := c.AuditPartitionRetentionMonths; n != 0 && (n < MinAuditPartitionRetentionMonths || n > 1200) {
 		errs = append(errs, fmt.Errorf("audit_partition_retention_months %d must be 0 (keep everything) or between %d and 1200", n, MinAuditPartitionRetentionMonths))
+	}
+	switch c.IngressShield {
+	case "", IngressShieldOff, IngressShieldAuto, IngressShieldOn:
+	default:
+		errs = append(errs, fmt.Errorf("ingress_shield %q must be off, auto or on", c.IngressShield))
+	}
+	shield := c.IngressShieldSettings()
+	if shield.Arrivals < 2 || shield.Arrivals > 100000 {
+		errs = append(errs, fmt.Errorf("ingress_shield_arrivals_per_second %d must be between 2 and 100000", shield.Arrivals))
+	}
+	if shield.DistinctIPs < 1 || shield.DistinctIPs > shield.Arrivals {
+		errs = append(errs, fmt.Errorf("ingress_shield_distinct_ips %d must be between 1 and ingress_shield_arrivals_per_second", shield.DistinctIPs))
+	}
+	if shield.Difficulty < MinIngressShieldDifficulty || shield.Difficulty > MaxIngressShieldDifficulty {
+		errs = append(errs, fmt.Errorf("ingress_shield_difficulty %d must be between %d and %d", shield.Difficulty, MinIngressShieldDifficulty, MaxIngressShieldDifficulty))
+	}
+	if shield.Hold < time.Minute || shield.Hold > time.Hour {
+		errs = append(errs, fmt.Errorf("ingress_shield_hold %s must be between 1m and 1h", shield.Hold))
 	}
 	if c.ShutdownGracePeriod < 0 || c.ShutdownGracePeriod > MaxShutdownGracePeriod {
 		errs = append(errs, fmt.Errorf("shutdown_grace_period %s must be between 0 and %s", c.ShutdownGracePeriod, MaxShutdownGracePeriod))
@@ -607,6 +655,9 @@ func (c *Config) Validate() error {
 	}
 	if c.FileMaxSizeMB < 0 || c.FileMaxSizeMB > (1<<63-1)/(1024*1024) {
 		errs = append(errs, fmt.Errorf("file_max_size_mb %d must fit a nonnegative byte limit", c.FileMaxSizeMB))
+	}
+	if c.FileOrphanGrace < MinFileOrphanGrace {
+		errs = append(errs, fmt.Errorf("file_orphan_grace %s must be at least %s", c.FileOrphanGrace, MinFileOrphanGrace))
 	}
 	if c.FileQuietHoursStart < 0 || c.FileQuietHoursStart > 23 {
 		errs = append(errs, fmt.Errorf("file_quiet_hours_start %d must be between 0 and 23", c.FileQuietHoursStart))
@@ -650,9 +701,6 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("health_tls_enabled requires tls_enabled=true"))
 	}
 	if !c.DevMode {
-		if c.HealthAllowPlaintextCredentials {
-			errs = append(errs, errors.New("health_allow_plaintext_credentials is not allowed in production; configure native HTTPS or a trusted HTTPS proxy"))
-		}
 		if !c.TLSEnabled {
 			errs = append(errs, errors.New("tls_enabled must be true when dev_mode=false"))
 		}
@@ -662,11 +710,6 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(c.ServerPassword) == "" && !c.AllowAnonymous {
 			errs = append(errs, errors.New(
 				"server_password must be set when dev_mode=false; set allow_anonymous=true to run an open server deliberately",
-			))
-		}
-		if c.RedisEnabled && !isLoopbackAddress(c.RedisAddr) && strings.TrimSpace(c.RedisPassword) == "" {
-			errs = append(errs, errors.New(
-				"redis_password must be set when dev_mode=false and redis_addr is not loopback; disable redis_enabled if Redis is not deployed",
 			))
 		}
 	}
@@ -684,9 +727,6 @@ func (c *Config) Validate() error {
 	}
 	if c.ChatKeyRotateMinSecs < 0 || c.ChatKeyRotateMinSecs > maxChatKeyRotateMinSecs {
 		errs = append(errs, fmt.Errorf("chat_key_rotate_min_seconds %d must be between 0 and %d", c.ChatKeyRotateMinSecs, maxChatKeyRotateMinSecs))
-	}
-	if c.ChatSearchMaxMessages <= 0 {
-		errs = append(errs, fmt.Errorf("chat_search_max_messages %d must be positive", c.ChatSearchMaxMessages))
 	}
 	if c.ChatMaxLength <= 0 {
 		errs = append(errs, fmt.Errorf("chat_max_length %d must be positive", c.ChatMaxLength))
@@ -806,6 +846,9 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("recording.format %q must be webm or mp4", c.Recording.Format))
 	}
+	if c.Recording.MaxSeconds < 0 {
+		errs = append(errs, fmt.Errorf("recording.max_seconds %d must not be negative", c.Recording.MaxSeconds))
+	}
 	if c.Recording.Enabled {
 		if strings.TrimSpace(c.Recording.Dir) == "" {
 			errs = append(errs, errors.New("recording.dir must not be empty when recording is enabled"))
@@ -854,13 +897,16 @@ func (c *Config) Warnings() []string {
 		warnings = append(warnings, "server_password is empty in production (allow_anonymous=true); any client, including anonymous guests, may join and receive TURN credentials")
 	}
 	if !c.TLSEnabled {
-		warnings = append(warnings, "tls_enabled=false exposes the control protocol in plaintext")
+		warnings = append(warnings, "tls_enabled=false exposes the control protocol in plaintext and leaves desktops unable to sign in with an identity key")
 	}
 	if !c.FileTLSEnabled || !c.TLSEnabled {
 		warnings = append(warnings, "file transfers are plaintext because file TLS is not fully enabled")
 	}
 	if c.RemovedChatAllowPlaintext {
 		warnings = append(warnings, "chat_allow_plaintext was removed and is ignored: plaintext chat is always refused")
+	}
+	if len(c.obsoleteKeys) > 0 {
+		warnings = append(warnings, "Redis was removed; these obsolete settings are ignored and can be deleted: "+strings.Join(c.obsoleteKeys, ", "))
 	}
 	if c.TURN.Secret != "" && len(c.TURN.URIs) == 0 {
 		warnings = append(warnings, "turn.secret is configured but turn.uris is empty; TURN is disabled")
@@ -872,14 +918,8 @@ func (c *Config) Warnings() []string {
 	if c.TURN.Secret != "" && len(c.TURN.Secret) < 16 {
 		warnings = append(warnings, "turn.secret is shorter than 16 bytes; use a high-entropy coturn static-auth-secret")
 	}
-	if c.RedisEnabled && !isLoopbackAddress(c.RedisAddr) && strings.TrimSpace(c.RedisPassword) == "" {
-		warnings = append(warnings, "redis is enabled on a non-loopback address without redis_password; require Redis ACL/password authentication")
-	}
 	if !isLoopbackAddress(c.HealthAddr) && !c.HealthTLSEnabled {
 		warnings = append(warnings, "health_addr is reachable beyond loopback over plaintext HTTP; /dl links, /events credentials and /hooks secrets are exposed, set health_tls_enabled=true or place it behind HTTPS")
-	}
-	if c.HealthAllowPlaintextCredentials && !c.HealthTLSEnabled {
-		warnings = append(warnings, "health_allow_plaintext_credentials accepts integration passwords and webhook secrets over plaintext HTTP")
 	}
 	return warnings
 }
@@ -1004,21 +1044,6 @@ func (c *Config) RedactedDatabaseURL() string {
 	return redactURL(c.DatabaseURL)
 }
 
-// RedactedRedisAddr returns a log-safe Redis endpoint. Plain host:port values
-// are unchanged, while URI credentials and sensitive query values are removed.
-func (c *Config) RedactedRedisAddr() string {
-	if c == nil {
-		return ""
-	}
-	if !strings.Contains(c.RedisAddr, "://") {
-		if strings.Contains(c.RedisAddr, "@") {
-			return "<redacted>"
-		}
-		return c.RedisAddr
-	}
-	return redactURL(c.RedisAddr)
-}
-
 func redactURL(raw string) string {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
@@ -1050,12 +1075,12 @@ func sensitiveQueryKey(key string) bool {
 // suitable for logging at startup.
 func (c *Config) Summary() string {
 	const format = "name=%q dev=%t level=%s tcp=%q udp=%q grpc=%q health=%q " +
-		"query=%q db=%q redis=%q redis_enabled=%t redis_tls=%t shutdown_timeout=%s max_clients=%d av1=%t ice_servers=%d"
+		"query=%q db=%q shutdown_timeout=%s max_clients=%d av1=%t ice_servers=%d"
 	return fmt.Sprintf(
 		format,
 		c.ServerName, c.DevMode, c.LogLevel, c.TCPAddr, c.UDPAddr, c.GRPCAddr,
-		c.HealthAddr, c.QueryAddr, c.RedactedDatabaseURL(), c.RedactedRedisAddr(),
-		c.RedisEnabled, c.RedisTLSEnabled, c.ShutdownTimeout, c.MaxClients, c.WebRTC.EnableAV1, len(c.WebRTC.ICEServers),
+		c.HealthAddr, c.QueryAddr, c.RedactedDatabaseURL(),
+		c.ShutdownTimeout, c.MaxClients, c.WebRTC.EnableAV1, len(c.WebRTC.ICEServers),
 	)
 }
 
@@ -1084,6 +1109,55 @@ func ParseQueryAllowedCIDRs(raw []string) ([]netip.Prefix, error) {
 // MinAuditPartitionRetentionMonths keeps partition retention from removing
 // audit rows the server's own 180-day row retention would still keep.
 const MinAuditPartitionRetentionMonths = 6
+
+// MinFileOrphanGrace keeps the orphan sweep from racing uploads in progress.
+const MinFileOrphanGrace = time.Hour
+
+// Ingress shield modes (#7).
+const (
+	IngressShieldOff  = "off"
+	IngressShieldAuto = "auto"
+	IngressShieldOn   = "on"
+)
+
+// Proof-of-work difficulty bounds in leading zero bits: 16 bits is ~65k
+// hashes (milliseconds), 24 bits ~16.7M (a few seconds on a phone).
+const (
+	MinIngressShieldDifficulty = 12
+	MaxIngressShieldDifficulty = 24
+)
+
+// IngressShieldSettings is the effective shield configuration; unset (zero)
+// fields take the documented defaults so programmatic configs stay valid.
+type IngressShieldSettings struct {
+	Mode        string
+	Arrivals    int
+	DistinctIPs int
+	Difficulty  int
+	Hold        time.Duration
+}
+
+// IngressShieldSettings returns the shield settings with defaults applied.
+func (c *Config) IngressShieldSettings() IngressShieldSettings {
+	s := IngressShieldSettings{Mode: c.IngressShield, Arrivals: c.IngressShieldArrivals, DistinctIPs: c.IngressShieldDistinctIPs,
+		Difficulty: c.IngressShieldDifficulty, Hold: c.IngressShieldHold}
+	if s.Mode == "" {
+		s.Mode = IngressShieldOff
+	}
+	if s.Arrivals == 0 {
+		s.Arrivals = 30
+	}
+	if s.DistinctIPs == 0 {
+		s.DistinctIPs = min(10, s.Arrivals)
+	}
+	if s.Difficulty == 0 {
+		s.Difficulty = 18
+	}
+	if s.Hold == 0 {
+		s.Hold = 5 * time.Minute
+	}
+	return s
+}
 
 // MaxShutdownGracePeriod bounds the pre-shutdown announcement window.
 const MaxShutdownGracePeriod = 10 * time.Minute

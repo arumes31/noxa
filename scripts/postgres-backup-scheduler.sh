@@ -3,6 +3,7 @@ set -eu
 
 backup_command=${BACKUP_COMMAND:-/usr/local/bin/postgres-backup.sh}
 child_pid=
+child_kind=
 
 cleanup_private_key() {
 	case "${PGSSLKEY:-}" in
@@ -11,23 +12,27 @@ cleanup_private_key() {
 }
 
 stop() {
+	status=0
 	if [ -n "$child_pid" ]; then
+		# Stopping while idle is clean; stopping a running backup is a failure.
+		[ "$child_kind" = backup ] && status=143
 		kill -TERM "$child_pid" 2>/dev/null || true
 		wait "$child_pid" 2>/dev/null || true
 	fi
 	cleanup_private_key
-	exit 0
+	exit "$status"
 }
 trap stop INT TERM
 
 run_backup() {
 	"$backup_command" &
-	child_pid=$!
+	# One command, so a trap never sees the new PID with the old kind.
+	child_pid=$! child_kind='backup'
 	if ! wait "$child_pid"; then
-		child_pid=
+		child_pid='' child_kind=''
 		return 1
 	fi
-	child_pid=
+	child_pid='' child_kind=''
 }
 
 if [ "${BACKUP_RUN_ONCE:-0}" = 1 ]; then
@@ -60,7 +65,7 @@ next_delay() {
 while :; do
 	delay=$(next_delay)
 	sleep "$delay" &
-	child_pid=$!
+	child_pid=$! child_kind='sleep'
 	if ! wait "$child_pid"; then
 		exit 1
 	fi

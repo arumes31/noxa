@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { getEventListeners } from "node:events";
-import { hardwareProbeFrame } from "../src/hardware-probe-frame.js";
+import { hardwareProbeFrame } from "../../../shared/hardware-probe-frame.js";
 
 globalThis.self = globalThis;
 globalThis.onmessage = null;
@@ -18,7 +18,7 @@ globalThis.onmessage = event => {
     if (["encode", "decode"].includes(event.data?.kind)) libraryTrackIDs.add(event.data.data.trackId);
     return library(event);
 };
-const { installMediaE2EEWorker, INITIAL_KEYFRAME_HOLD_MS, MAX_INITIAL_KEYFRAME_BYTES } = await import("../src/media-e2ee-core.js");
+const { installMediaE2EEWorker, INITIAL_KEYFRAME_HOLD_MS, MAX_INITIAL_KEYFRAME_BYTES } = await import("../../../shared/media-e2ee-core.js");
 const installed = installMediaE2EEWorker(globalThis, { reply: message => replies.push(message) });
 
 let seq = 0;
@@ -227,6 +227,12 @@ test("invalid operations are refused and an endpoint attaches once", async () =>
     const id = ++seq;
     globalThis.onmessage({ data: { op: "attach", seq: id, id: ep.id, operation: "decode", kind: "audio", readable: new ReadableStream(), writable: new WritableStream() } });
     assert.match(replies.find(r => r.seq === id).value, /already attached/);
+});
+
+test("a posted attach without seq reports attach-failed like the script transform", async () => {
+    const ep = endpoint("decode");
+    globalThis.onmessage({ data: { op: "attach", id: ep.id, operation: "decode", kind: "audio", readable: new ReadableStream(), writable: new WritableStream() } });
+    assert.match(replies.find(r => r.event === "attach-failed" && r.id === ep.id)?.error || "", /already attached/);
 });
 
 // Review 2a-B P1-2: equal (kid, epoch) across publications must never keep

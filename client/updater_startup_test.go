@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -93,6 +94,19 @@ func TestUpdateChildEnvironmentReplacesInheritedHandshake(t *testing.T) {
 	env := updateChildEnvironment([]string{"PATH=example", updateReadyAddressEnv + "=stale", updateReadyNonceEnv + "=stale"}, "127.0.0.1:"+strconv.Itoa(1234), "new")
 	if len(env) != 3 || env[0] != "PATH=example" || env[1] != updateReadyAddressEnv+"=127.0.0.1:1234" || env[2] != updateReadyNonceEnv+"=new" {
 		t.Fatalf("stale handshake was inherited: %v", env)
+	}
+}
+
+func TestUpdateRestoredMarkerReachesOnlyTheRestoredChild(t *testing.T) {
+	restored := restoredChildEnvironment([]string{"PATH=example"}, "127.0.0.1:1234", "new")
+	if len(restored) != 4 || restored[3] != updateRestoredEnv+"=1" {
+		t.Fatalf("restored child is not marked: %v", restored)
+	}
+	// A later update started from the restored app must not pass the marker on.
+	for _, item := range updateChildEnvironment(restored, "127.0.0.1:1234", "next") {
+		if strings.HasPrefix(item, updateRestoredEnv+"=") {
+			t.Fatalf("restored marker was inherited: %v", item)
+		}
 	}
 }
 

@@ -20,7 +20,7 @@ func TestBotIdentitySurvivesEveryAccountLookup(t *testing.T) {
 		t.Fatalf("new account bot flag: %+v, %v", u, err)
 	}
 	key := "test-public-key-" + uid
-	if _, err := db.DB().ExecContext(t.Context(), "UPDATE users SET is_bot = TRUE, public_key = $2 WHERE unique_id = $1", uid, key); err != nil {
+	if _, err := db.DB().ExecContext(t.Context(), "UPDATE users SET is_bot = TRUE, public_key = $2, public_key_proven = TRUE WHERE unique_id = $1", uid, key); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -28,7 +28,7 @@ func TestBotIdentitySurvivesEveryAccountLookup(t *testing.T) {
 		lookup func() (*User, error)
 	}{
 		{"unique_id", func() (*User, error) { return svc.LookupUser(t.Context(), uid) }},
-		{"nickname", func() (*User, error) { return svc.AuthenticateNickname(t.Context(), nick, "bot-password") }},
+		{"nickname", func() (*User, error) { return svc.AuthenticateIdentifier(t.Context(), nick, "bot-password") }},
 		{"identifier", func() (*User, error) { return svc.AuthenticateIdentifier(t.Context(), uid, "bot-password") }},
 		{"public_key", func() (*User, error) { return svc.LookupUserByPublicKey(t.Context(), key) }},
 	} {

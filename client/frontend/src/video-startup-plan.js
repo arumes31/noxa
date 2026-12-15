@@ -1,5 +1,5 @@
 import { screenBitrateHeadroom } from "./media-limits.js";
-import { samplePeerStats } from "./peer-stats.js";
+import { samplePeerStats } from "../../../shared/peer-stats.js";
 import { rtcStatsEpochNow } from "./rtc-stats-clock.js";
 
 // A one-time initial estimate, never a bitrate floor. The caller owns the peer's
