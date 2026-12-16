@@ -361,6 +361,23 @@ func (s *TCPServer) claimResume(ctx context.Context, client *Client, uniqueID st
 	return entry
 }
 
+// announceLostTakeover tells observers that a session left when the resume
+// that silently took it over was refused afterwards. Its close was silent
+// and armed no expiry (the resume was to continue it at once), so without
+// this the member would stay listed until the next full snapshot. A retry
+// within the grace window still resumes and is announced as a join.
+func (s *TCPServer) announceLostTakeover(entry *resumeEntry) {
+	if entry == nil || entry.parked == nil || entry.owner == nil || !entry.owner.resumeTakeover.Load() {
+		return
+	}
+	event := userEvent{ClientID: entry.clientID, UniqueID: entry.uniqueID, Nickname: entry.owner.nickname()}
+	if entry.parked.status == "invisible" {
+		s.broadcastToAdmins(eventUserLeft, event, entry.uniqueID)
+		return
+	}
+	s.broadcastEvent(eventUserLeft, event)
+}
+
 // adoptClientID gives a resuming session its old client ID before it is
 // published. It fails when that ID is still registered.
 func (s *TCPServer) adoptClientID(client *Client, id string) bool {

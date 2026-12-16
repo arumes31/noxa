@@ -1778,7 +1778,9 @@ func (s *TCPServer) onDisconnect(client *Client) {
 		// A session taken over by its resume continues at once under the same
 		// client ID, so its departure stays silent.
 		switch {
-		case client.resumeTakeover.Load():
+		// Only while the session was actually parked for that resume: a
+		// takeover that gave up must not leave a member nobody saw leave.
+		case kept && client.resumeTakeover.Load():
 		case wasInvisible:
 			// Invisible users were never visible to non-admins; their leave
 			// is admin-only too (381).
