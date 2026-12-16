@@ -10,10 +10,12 @@ import (
 const pruneBatch = 500
 
 // PruneExpiredData removes expired rows from each retained data set in
-// batches of pruneBatch, each in its own short transaction, until the set is
-// drained or ctx ends. Pending deliveries are deliberately excluded. One data
-// set failing does not stop the others; a historical backlog drains over the
-// following runs without a large transaction or work on the message path.
+// batches of pruneBatch, each in its own short transaction, taking turns
+// between the sets until all are drained or ctx ends. Pending deliveries are
+// deliberately excluded. One data set failing does not stop the others, and
+// a backlog in one cannot starve the rest; what is left when the time budget
+// ends drains over the following runs. Running out of time after progress
+// is not an error.
 func (s *Store) PruneExpiredData(ctx context.Context, now time.Time) error {
 	audit := now.UTC().Add(-180 * 24 * time.Hour)
 	sets := []struct {
@@ -34,15 +36,27 @@ func (s *Store) PruneExpiredData(ctx context.Context, now time.Time) error {
 			SELECT count(*) FROM gone`, audit.Truncate(24 * time.Hour)},
 	}
 	var failed error
-	for _, set := range sets {
-		for {
+	done := make([]bool, len(sets))
+	progress := false
+	for remaining := len(sets); remaining > 0; {
+		for i, set := range sets {
+			if done[i] {
+				continue
+			}
 			removed, err := s.pruneBatch(ctx, set.sql, set.cutoff)
 			if err != nil {
+				if ctx.Err() != nil {
+					if progress {
+						return failed
+					}
+					return errors.Join(failed, ctx.Err())
+				}
 				failed = errors.Join(failed, fmt.Errorf("pruning %s: %w", set.name, err))
-				break
 			}
-			if removed < pruneBatch {
-				break
+			progress = progress || removed > 0
+			if err != nil || removed < pruneBatch {
+				done[i] = true
+				remaining--
 			}
 		}
 	}
