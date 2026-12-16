@@ -54,6 +54,9 @@ type Server struct {
 	listen          func(network, address string) (net.Listener, error)
 	delivery        roleDeliveryTracker
 	roleStreamSlots chan struct{}
+	// Streams per integration account, so one bot cannot take every slot.
+	roleStreamMu      sync.Mutex
+	roleStreamsByUser map[string]int
 
 	shutdownOnce sync.Once
 	forceOnce    sync.Once

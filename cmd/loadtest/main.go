@@ -520,7 +520,7 @@ func simulateClient(ctx context.Context, opts options, st *stats, index int) {
 
 	// Request channel membership; receiver evidence verifies media delivery.
 	if opts.channel != 0 {
-		if err := writeMsg(conn, netproto.MsgJoinChannel, netproto.JoinChannel{ChannelID: opts.channel}); err != nil {
+		if err := writeMsg(conn, netproto.MsgJoinChannel, netproto.JoinChannel{ChannelID: opts.channel, AckRequested: chat != nil}); err != nil {
 			st.sessionFail.Add(1)
 			return
 		}

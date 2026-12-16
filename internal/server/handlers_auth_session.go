@@ -217,6 +217,7 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 			// Refused before publication (full, banned, ...): a retry within
 			// the grace window may still resume; every check runs again then.
 			s.resume.reinstate(resumed)
+			s.announceLostTakeover(resumed)
 		}
 		if rejection == "" {
 			rejection = "internal error"

@@ -57,6 +57,9 @@ type resumeParked struct {
 	statusMessage   string
 	watching        []resumeWatch // publishers this session watched
 	watchers        []resumeWatch // sessions watching this one
+	// silent: parked by a resume takeover, so no departure was announced and
+	// no expiry armed. Cleared once the departure is announced after all.
+	silent bool
 }
 
 type resumeEntry struct {
@@ -361,6 +364,32 @@ func (s *TCPServer) claimResume(ctx context.Context, client *Client, uniqueID st
 	return entry
 }
 
+// announceLostTakeover tells observers that a session left when the resume
+// that silently took it over was refused afterwards. Its close was silent
+// and armed no expiry (the resume was to continue it at once), so without
+// this the member would stay listed until the next full snapshot. A retry
+// within the grace window still resumes and is announced as a join.
+func (s *TCPServer) announceLostTakeover(entry *resumeEntry) {
+	if entry == nil || entry.parked == nil || entry.owner == nil {
+		return
+	}
+	// Once only, and never for a session that dropped by itself: that one
+	// was announced at its departure and expires through its kept place.
+	s.resume.mu.Lock()
+	silent := entry.parked.silent
+	entry.parked.silent = false
+	s.resume.mu.Unlock()
+	if !silent {
+		return
+	}
+	event := userEvent{ClientID: entry.clientID, UniqueID: entry.uniqueID, Nickname: entry.owner.nickname()}
+	if entry.parked.status == "invisible" {
+		s.broadcastToAdmins(eventUserLeft, event, entry.uniqueID)
+		return
+	}
+	s.broadcastEvent(eventUserLeft, event)
+}
+
 // adoptClientID gives a resuming session its old client ID before it is
 // published. It fails when that ID is still registered.
 func (s *TCPServer) adoptClientID(client *Client, id string) bool {
@@ -407,6 +436,7 @@ func (s *TCPServer) parkSession(client *Client, removed *state.Client, reason st
 	}
 	parked := &resumeParked{
 		clientID:       client.ID,
+		silent:         client.resumeTakeover.Load(),
 		uniqueID:       removed.UniqueID,
 		channelID:      removed.ChannelID,
 		selfMuted:      removed.SelfMuted,

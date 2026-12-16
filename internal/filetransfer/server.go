@@ -1179,6 +1179,20 @@ func sanitizeName(name string) (string, error) {
 	return name, nil
 }
 
+const maxCreatableNameBytes = 216
+
+// isVersionName reports a name in the version-rotation namespace (name.v1 to
+// name.vN). Re-uploading "name" renames and finally deletes those files, so a
+// user file must never be created there.
+func isVersionName(name string) bool {
+	for version := 1; version <= maxFileVersions; version++ {
+		if strings.HasSuffix(name, ".v"+strconv.Itoa(version)) {
+			return true
+		}
+	}
+	return false
+}
+
 // creatableName is sanitizeName for a name a file is created or renamed to.
 // It also refuses the upload-partial namespace: a stored file named like a
 // partial could be hard-linked (dedup) to another member's blob and then be
@@ -1189,8 +1203,13 @@ func creatableName(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if isResumablePartialName(name) || isLegacyPartialName(name) {
+	if isResumablePartialName(name) || isLegacyPartialName(name) || isVersionName(name) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidName, name)
+	}
+	// Temporary upload names append up to 39 bytes; the result must still fit
+	// a 255-byte file name on disk.
+	if len(name) > maxCreatableNameBytes {
+		return "", fmt.Errorf("%w: name longer than %d bytes", ErrInvalidName, maxCreatableNameBytes)
 	}
 	return name, nil
 }

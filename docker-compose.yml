@@ -452,6 +452,13 @@ services:
       - "${TURN_EXTERNAL_IP:+--external-ip=$TURN_EXTERNAL_IP}"
       - "--min-port=12342"
       - "--max-port=12366"
+      # coturn's default is no quota: one account (its credential outlives a
+      # ban until it expires) could otherwise hold every relay port. Counted
+      # per client. A sharer in a 16-member group call needs 30: one voice and
+      # one screen-share allocation per peer. So this only protects once the
+      # relay range above is widened beyond that; with the default 25 ports
+      # the range is the limit.
+      - "--user-quota=64"
       - "--no-multicast-peers"
       - "--no-tcp-relay"
       - "--denied-peer-ip=0.0.0.0-0.255.255.255"

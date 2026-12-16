@@ -313,9 +313,19 @@ func (s *SSHServer) serve(ctx context.Context, nConn net.Conn, cfg *ssh.ServerCo
 		zap.String("unique_id", sshConn.User()),
 		zap.String("remote", auth.HostOnly(nConn.RemoteAddr().String())))
 
+	// A login that opens no shell must not hold its slot forever: the idle
+	// deadline starts at login and restarts with every channel. An interactive
+	// shell re-arms it per command (runSession).
+	armIdle := func() {
+		if s.base.IdleTimeout > 0 {
+			_ = nConn.SetReadDeadline(time.Now().Add(s.base.IdleTimeout))
+		}
+	}
+	armIdle()
 	var roleWrites sync.Mutex
 	perConn := new(atomic.Int64)
 	for newChan := range chans {
+		armIdle()
 		if newChan.ChannelType() != "session" {
 			_ = newChan.Reject(ssh.UnknownChannelType, "only session channels are supported")
 			continue
@@ -356,6 +366,27 @@ func (s *SSHServer) reserveChannel(perConn *atomic.Int64) bool {
 func (s *SSHServer) releaseChannel(perConn *atomic.Int64) {
 	perConn.Add(-1)
 	s.channels.Add(-1)
+}
+
+// drainRequests discards a channel's remaining requests until the peer closes
+// the channel; the returned channel closes then.
+func drainRequests(reqs <-chan *ssh.Request) <-chan struct{} {
+	drained := make(chan struct{})
+	go func() {
+		ssh.DiscardRequests(reqs)
+		close(drained)
+	}()
+	return drained
+}
+
+// closeUnlessDrained drops the connection of a peer that does not confirm a
+// finished channel's close, so its drainer cannot pile up per channel.
+func closeUnlessDrained(drained <-chan struct{}, conn net.Conn) {
+	select {
+	case <-drained:
+	case <-time.After(channelSetupTimeout):
+		_ = conn.Close()
+	}
 }
 
 // serveChannel runs the command loop for one SSH session channel. It supports
@@ -399,17 +430,23 @@ func (s *SSHServer) serveChannel(ctx context.Context, sshConn *ssh.ServerConn, n
 				return
 			}
 			_ = req.Reply(true, nil)
+			// Later requests (window resizes) must still be drained, or the
+			// SSH mux blocks on its 16-request buffer and the session hangs.
+			drained := drainRequests(reqs)
 			_, _ = io.WriteString(ch, banner+"\n"+bannerHint+"\n")
 			s.base.runSession(ctx, sess)
 			s.exit(ch)
+			go closeUnlessDrained(drained, nConn)
 			return
 		case "exec":
 			if !started() {
 				return
 			}
 			_ = req.Reply(true, nil)
+			drained := drainRequests(reqs)
 			s.base.execute(ctx, sess, execCommand(req.Payload))
 			s.exit(ch)
+			go closeUnlessDrained(drained, nConn)
 			return
 		case "env":
 			if s.base.roleBackend() == nil {

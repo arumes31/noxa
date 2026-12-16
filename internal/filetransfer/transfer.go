@@ -547,10 +547,7 @@ func (s *Server) sendDownload(ctx context.Context, conn net.Conn, tr *transfer, 
 		n, readErr := f.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
-			if err := s.withTransferAccess(ctx, tr, func(context.Context) error {
-				if tr.Principal != nil {
-					_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				}
+			if err := s.writeAuthorized(ctx, tr, conn, func() error {
 				return netproto.WriteFrame(conn, &netproto.Frame{Type: frameChunk, Payload: chunk})
 			}); err != nil {
 				return fmt.Errorf("writing chunk: %w", err)
@@ -568,10 +565,7 @@ func (s *Server) sendDownload(ctx context.Context, conn net.Conn, tr *transfer, 
 		}
 	}
 
-	if err := s.withTransferAccess(ctx, tr, func(context.Context) error {
-		if tr.Principal != nil {
-			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		}
+	if err := s.writeAuthorized(ctx, tr, conn, func() error {
 		return writeJSON(conn, frameDigest, digestMsg{SHA256: hex.EncodeToString(h.Sum(nil))})
 	}); err != nil {
 		return fmt.Errorf("writing digest: %w", err)
