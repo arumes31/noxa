@@ -347,3 +347,79 @@ func TestPasswordFailuresShareAccountBudgetExceptRawQuery(t *testing.T) {
 		t.Fatal("SSH failure did not spend the shared account budget")
 	}
 }
+
+// startSSHWithBase is startSSHQuery for a caller-tuned base server.
+func startSSHWithBase(t *testing.T, base *Server) string {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	srv := NewSSH(addr, filepath.Join(t.TempDir(), "host.key"), base)
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Start(context.Background()) }()
+	t.Cleanup(func() { _ = srv.Close(); <-errCh })
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", addr); err == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return addr
+}
+
+// A login that never opens a session channel is closed by the idle timeout
+// instead of holding one of the shared query slots forever.
+func TestSSHClosesIdleLoginWithoutChannel(t *testing.T) {
+	base := New("", nil, &roleQueryBackend{})
+	base.IdleTimeout = 150 * time.Millisecond
+	client := dialTestSSH(t, startSSHWithBase(t, base))
+	done := make(chan struct{})
+	go func() { _ = client.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle SSH login without a channel was not closed")
+	}
+}
+
+// Channel requests sent during a shell (window resizes) are drained: more
+// than the SSH library's 16-request buffer must not stall the session.
+func TestSSHShellSurvivesManyChannelRequests(t *testing.T) {
+	client := dialTestSSH(t, startSSHWithBase(t, New("", nil, &roleQueryBackend{})))
+	sess, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeServerQueryTestResource(t, sess)
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		if err := sess.WindowChange(24+i, 80); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := io.WriteString(stdin, "quit\n"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _, _ = io.Copy(io.Discard, stdout); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shell stalled after many channel requests")
+	}
+}

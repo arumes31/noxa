@@ -313,9 +313,19 @@ func (s *SSHServer) serve(ctx context.Context, nConn net.Conn, cfg *ssh.ServerCo
 		zap.String("unique_id", sshConn.User()),
 		zap.String("remote", auth.HostOnly(nConn.RemoteAddr().String())))
 
+	// A login that opens no shell must not hold its slot forever: the idle
+	// deadline starts at login and restarts with every channel. An interactive
+	// shell re-arms it per command (runSession).
+	armIdle := func() {
+		if s.base.IdleTimeout > 0 {
+			_ = nConn.SetReadDeadline(time.Now().Add(s.base.IdleTimeout))
+		}
+	}
+	armIdle()
 	var roleWrites sync.Mutex
 	perConn := new(atomic.Int64)
 	for newChan := range chans {
+		armIdle()
 		if newChan.ChannelType() != "session" {
 			_ = newChan.Reject(ssh.UnknownChannelType, "only session channels are supported")
 			continue
@@ -399,6 +409,9 @@ func (s *SSHServer) serveChannel(ctx context.Context, sshConn *ssh.ServerConn, n
 				return
 			}
 			_ = req.Reply(true, nil)
+			// Later requests (window resizes) must still be drained, or the
+			// SSH mux blocks on its 16-request buffer and the session hangs.
+			go ssh.DiscardRequests(reqs)
 			_, _ = io.WriteString(ch, banner+"\n"+bannerHint+"\n")
 			s.base.runSession(ctx, sess)
 			s.exit(ch)
@@ -408,6 +421,7 @@ func (s *SSHServer) serveChannel(ctx context.Context, sshConn *ssh.ServerConn, n
 				return
 			}
 			_ = req.Reply(true, nil)
+			go ssh.DiscardRequests(reqs)
 			s.base.execute(ctx, sess, execCommand(req.Payload))
 			s.exit(ch)
 			return
