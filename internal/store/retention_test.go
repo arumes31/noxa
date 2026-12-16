@@ -35,12 +35,7 @@ func TestRetentionBoundariesBatchesAndPendingDelivery(t *testing.T) {
 			t.Fatalf("%s count=%d want=%d err=%v", table, n, want, err)
 		}
 	}
-	if err := s.PruneExpiredData(ctx, now); err != nil {
-		t.Fatal(err)
-	}
-	count("offline_messages", 4)
-	count("audit_log", 3)
-	count("audit_log_daily", 3)
+	// 501 expired rows per set: one run loops past the 500-row batch.
 	if err := s.PruneExpiredData(ctx, now); err != nil {
 		t.Fatal(err)
 	}

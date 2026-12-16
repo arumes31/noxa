@@ -287,7 +287,12 @@ func (s *Store) PutOlmPart(ctx context.Context, a OlmSource, id string, index in
 		return e
 	}
 	defer func() { _ = tx.Rollback() }()
-	if e = admissionBudget(ctx, tx); e != nil {
+	// No global admission lock here: a part checks no global budget (the
+	// manifest fixed its size at Begin), and the attempt row lock taken by
+	// loadAttempt already serializes it with expiry and finalize, in the same
+	// attempt-then-source order they use. One sender's large part must not
+	// stall every other user's send. Lock waits stay bounded and retryable.
+	if _, e = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '100ms'`); e != nil {
 		return e
 	}
 	m, r, e := loadAttempt(ctx, tx, a, id)

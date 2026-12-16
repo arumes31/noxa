@@ -140,3 +140,35 @@ func TestPinChatMessageEnforcesChannelCap(t *testing.T) {
 		}
 	}
 }
+
+// Deleting a pinned message frees its pin slot, for single and bulk deletes.
+func TestDeletingAMessageRemovesItsPin(t *testing.T) {
+	s := testMigratedStore(t)
+	if err := s.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	var ids []int64
+	for range 2 {
+		id, _, err := s.StoreChatMessage(ctx, 0, "author", "author", sealTest(t, testScopeKey(11), "pin me"), 1, 0, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.PinChatMessage(ctx, 0, id, "mod"); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := s.DeleteChatMessage(ctx, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteChatMessage(ctx, ids[0]); err == nil {
+		t.Fatal("deleting twice reported success")
+	}
+	if _, err := s.BulkDeleteChatMessages(ctx, 0, ids[1:], nil); err != nil {
+		t.Fatal(err)
+	}
+	if pins, err := s.ChatPins(ctx, 0); err != nil || len(pins) != 0 {
+		t.Fatalf("pins after delete = %d, %v", len(pins), err)
+	}
+}
