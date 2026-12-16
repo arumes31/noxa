@@ -287,7 +287,16 @@ func (s *Store) PutOlmPart(ctx context.Context, a OlmSource, id string, index in
 		return e
 	}
 	defer func() { _ = tx.Rollback() }()
-	if e = admissionBudget(ctx, tx); e != nil {
+	// No global admission lock here: a part checks no global budget (the
+	// manifest fixed its size at Begin), and the attempt row lock taken by
+	// loadAttempt, held through the insert, serializes it with expiry,
+	// finalize and retirement, which all re-read state under that lock. One
+	// sender's large part must not stall every other user's send. Without
+	// the global lock a Begin sweeping this account's expired attempts can
+	// wait on this row in the opposite order: the lock timeout turns that
+	// into a retryable error ("unavailable", no receipt) instead of a wait.
+	// It is 1s, not 100ms: a wait here now holds up only this attempt.
+	if _, e = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '1s'`); e != nil {
 		return e
 	}
 	m, r, e := loadAttempt(ctx, tx, a, id)

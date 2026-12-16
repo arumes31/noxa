@@ -210,16 +210,21 @@ func (s *Store) EditChatMessage(ctx context.Context, id int64, bodyEnc string, k
 }
 
 // DeleteChatMessage tombstones a message: ciphertext and generation cleared,
-// deleted_at stamped.
+// deleted_at stamped. Its pin goes in the same statement: a tombstone must
+// not keep one of the channel's pin slots.
 func (s *Store) DeleteChatMessage(ctx context.Context, id int64) error {
-	const q = `UPDATE chat_messages SET body = '', body_enc = '', key_id = 0, deleted_at = NOW()
-	          WHERE id = $1 AND deleted_at IS NULL`
-	res, err := s.db.ExecContext(ctx, q, id)
+	const q = `WITH gone AS (
+	            UPDATE chat_messages SET body = '', body_enc = '', key_id = 0, deleted_at = NOW()
+	            WHERE id = $1 AND deleted_at IS NULL RETURNING id),
+	          unpinned AS (DELETE FROM pinned_messages WHERE message_id IN (SELECT id FROM gone))
+	          SELECT id FROM gone`
+	var gone int64
+	err := s.db.QueryRowContext(ctx, q, id).Scan(&gone)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("chat message not found or already deleted")
+	}
 	if err != nil {
 		return fmt.Errorf("deleting chat message: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("chat message not found or already deleted")
 	}
 	return nil
 }
@@ -692,6 +697,9 @@ func (s *Store) BulkDeleteChatMessages(ctx context.Context, channelID int64, ids
 		SET body = '', body_enc = '', key_id = 0, deleted_at = NOW()
 		WHERE id = ANY($1)`, pq.Array(live)); err != nil {
 		return nil, fmt.Errorf("bulk deleting chat messages: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pinned_messages WHERE message_id = ANY($1)`, pq.Array(live)); err != nil {
+		return nil, fmt.Errorf("unpinning deleted chat messages: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("bulk deleting chat messages: %w", err)
