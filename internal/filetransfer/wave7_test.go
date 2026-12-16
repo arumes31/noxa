@@ -328,19 +328,21 @@ func TestFailedPublishRestoresThePreviousFile(t *testing.T) {
 	}
 }
 
-// An upload that replaces no current file rotates nothing: files that happen
-// to be named like its versions keep their names and the oldest is not dropped.
-func TestUploadWithoutCurrentFileKeepsVersionNamedFiles(t *testing.T) {
-	fs := newFakeFileStore()
-	addr, s := startServer(t, fs)
-	for _, name := range []string{"spec.v1", "spec.v2", "spec.v3"} {
-		uploadOne(t, addr, s, "", name, []byte(name))
+// New names in the version namespace are refused, so rotation can never rename
+// or delete an unrelated user file. Over-long names fail before any transfer.
+func TestCreatableNameRefusesVersionAndOverlongNames(t *testing.T) {
+	for _, name := range []string{"spec.v1", "spec.v3", strings.Repeat("a", maxCreatableNameBytes+1)} {
+		if _, err := creatableName(name); !errors.Is(err, ErrInvalidName) {
+			t.Fatalf("creatableName(%q) = %v, want ErrInvalidName", name, err)
+		}
+		// Files stored before this rule can still be read and deleted.
+		if _, err := sanitizeName(name); err != nil {
+			t.Fatalf("sanitizeName(%q) = %v", name, err)
+		}
 	}
-	uploadOne(t, addr, s, "", "spec", []byte("new"))
-	for _, name := range []string{"spec.v1", "spec.v2", "spec.v3"} {
-		raw, err := os.ReadFile(filepath.Join(s.cfg.RootDir, "7", name))
-		if _, rowErr := fs.GetFile(context.Background(), 7, "", name); rowErr != nil || err != nil || string(raw) != name {
-			t.Fatalf("%s changed: row %v, blob %q %v", name, rowErr, raw, err)
+	for _, name := range []string{"spec", "spec.v4", "spec.v1.txt", strings.Repeat("a", maxCreatableNameBytes)} {
+		if _, err := creatableName(name); err != nil {
+			t.Fatalf("creatableName(%q) = %v", name, err)
 		}
 	}
 }

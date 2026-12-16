@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"time"
 
 	"noxa/internal/store"
 )
@@ -117,6 +118,23 @@ func (s *Server) withTransferAccess(ctx context.Context, tr *transfer, effect fu
 		}
 		return effect(ctx)
 	})
+}
+
+// writeAuthorized checks download access, then writes outside the policy
+// lease: a peer that stops reading must not hold the lease (and so every
+// kick and role change) for the write deadline. A revocation that lands in
+// between closes conn, so at most the one in-flight frame still goes out.
+func (s *Server) writeAuthorized(ctx context.Context, tr *transfer, conn net.Conn, write func() error) error {
+	if err := s.withTransferAccess(ctx, tr, func(context.Context) error { return nil }); err != nil {
+		return err
+	}
+	if tr.revoked.Load() {
+		return ErrAccessRevoked
+	}
+	if tr.Principal != nil {
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	}
+	return write()
 }
 
 // beginTransfer keeps token consumption and active registration within the same
