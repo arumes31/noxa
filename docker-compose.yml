@@ -454,8 +454,10 @@ services:
       - "--max-port=12366"
       # coturn's default is no quota: one account (its credential outlives a
       # ban until it expires) could otherwise hold every relay port. Counted
-      # per noXa account; a group call uses one allocation per peer.
-      - "--user-quota=8"
+      # per noXa account. A 16-member group call needs up to 30 (one per peer
+      # and TURN URI), so this only protects once the relay range above is
+      # widened beyond that; with the default 25 ports the range is the limit.
+      - "--user-quota=32"
       - "--no-multicast-peers"
       - "--no-tcp-relay"
       - "--denied-peer-ip=0.0.0.0-0.255.255.255"

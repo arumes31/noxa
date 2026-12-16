@@ -326,6 +326,11 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 			if uid == client.UniqueID {
 				continue
 			}
+			// Out of time: refuse the call rather than ring only the
+			// members looked up so far.
+			if err := lookups.Err(); err != nil {
+				return call, err
+			}
 			account, known := accounts[uid]
 			if !known && request.ConversationID != "" {
 				account, known = s.calleeAccountID(lookups, uid)
@@ -337,7 +342,7 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 			for _, session := range unseen {
 				hidden[session.ID] = true
 			}
-			phones := lookups.Err() == nil && s.pushReachable(lookups, uid)
+			phones := s.pushReachable(lookups, uid)
 			switch {
 			case len(sessions) == 1 && !phones:
 				// The only way to answer: bind now, as before linked devices.
@@ -350,6 +355,9 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 			case len(sessions) > 0 || phones:
 				call.Participants = append(call.Participants, netproto.CallParticipant{UniqueID: uid, State: "ringing"})
 			}
+		}
+		if err := lookups.Err(); err != nil {
+			return call, err
 		}
 		if len(call.Participants) < 2 {
 			return call, netproto.ErrCallDenied
