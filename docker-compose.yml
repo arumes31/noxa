@@ -452,6 +452,10 @@ services:
       - "${TURN_EXTERNAL_IP:+--external-ip=$TURN_EXTERNAL_IP}"
       - "--min-port=12342"
       - "--max-port=12366"
+      # coturn's default is no quota: one account (its credential outlives a
+      # ban until it expires) could otherwise hold every relay port. Counted
+      # per noXa account; a group call uses one allocation per peer.
+      - "--user-quota=8"
       - "--no-multicast-peers"
       - "--no-tcp-relay"
       - "--denied-peer-ip=0.0.0.0-0.255.255.255"

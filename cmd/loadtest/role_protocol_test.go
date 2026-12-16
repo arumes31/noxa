@@ -246,3 +246,26 @@ func TestLoadSetupReadersRetainGlobalKeyRotations(t *testing.T) {
 		})
 	}
 }
+
+// The home lobby is an alias of "no channel": the server acknowledges the
+// join but lists no member there. The acknowledgement alone is success.
+func TestAwaitRoleJoinAcceptsAcknowledgedHomeLobby(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer func() { _ = conn.Close(); _ = peer.Close() }()
+		chat, err := newLoadChat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- writeMsg(peer, netproto.MsgChannelJoined, netproto.ChannelJoined{ClientID: "self", ChannelID: 1})
+		}()
+		if err := awaitRoleJoin(conn, chat, "self", 1); err != nil {
+			t.Fatalf("acknowledged home join failed: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}

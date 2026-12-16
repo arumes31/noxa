@@ -46,6 +46,10 @@ func (s *Server) roleStreamAuth(service any, stream grpc.ServerStream, info *grp
 	if !methodAllowedByScope(p, info.FullMethod) {
 		return errOutsideScopes
 	}
+	if !s.reserveRoleStream(p.UniqueID()) {
+		return status.Error(codes.ResourceExhausted, "role event subscription limit reached for this account")
+	}
+	defer s.releaseRoleStream(p.UniqueID())
 	select {
 	case s.roleStreamSlots <- struct{}{}:
 		defer func() { <-s.roleStreamSlots }()
@@ -60,6 +64,30 @@ func (s *Server) roleStreamAuth(service any, stream grpc.ServerStream, info *grp
 		return status.Error(codes.DeadlineExceeded, "stream lifetime expired; reconnect")
 	}
 	return err
+}
+
+// maxRoleStreamsPerAccount leaves the 64 shared slots usable by other bots.
+const maxRoleStreamsPerAccount = 8
+
+func (s *Server) reserveRoleStream(account string) bool {
+	s.roleStreamMu.Lock()
+	defer s.roleStreamMu.Unlock()
+	if s.roleStreamsByUser[account] >= maxRoleStreamsPerAccount {
+		return false
+	}
+	if s.roleStreamsByUser == nil {
+		s.roleStreamsByUser = map[string]int{}
+	}
+	s.roleStreamsByUser[account]++
+	return true
+}
+
+func (s *Server) releaseRoleStream(account string) {
+	s.roleStreamMu.Lock()
+	defer s.roleStreamMu.Unlock()
+	if s.roleStreamsByUser[account]--; s.roleStreamsByUser[account] <= 0 {
+		delete(s.roleStreamsByUser, account)
+	}
 }
 
 var roleStructuralBusTypes = []string{"user_joined", "user_left", "user_moved", "channel_created", "channel_deleted", "channel_updated", "status_changed", "member_voice_changed", "kicked"}

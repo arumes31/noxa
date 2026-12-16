@@ -159,14 +159,27 @@ func awaitRoleJoin(conn net.Conn, chat *loadChat, clientID string, channelID int
 		return err
 	}
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	acknowledged := false
 	for {
 		frame, err := netproto.ReadFrame(conn)
 		if err != nil {
+			var timeout net.Error
+			if acknowledged && errors.As(err, &timeout) && timeout.Timeout() {
+				// The server committed the join but lists no member there:
+				// the home lobby is an alias of "no channel".
+				return nil
+			}
 			return err
 		}
 		switch netproto.MessageType(frame.Type) {
 		case netproto.MsgError:
 			return errors.New("channel join rejected")
+		case netproto.MsgChannelJoined:
+			acknowledged = true
+			// Keys and the member snapshot of a real channel follow at once.
+			if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				return err
+			}
 		case netproto.MsgPing:
 			if err := writeMsg(conn, netproto.MsgPong, netproto.Pong{}); err != nil {
 				return err
