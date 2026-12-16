@@ -294,8 +294,9 @@ func (s *Store) PutOlmPart(ctx context.Context, a OlmSource, id string, index in
 	// sender's large part must not stall every other user's send. Without
 	// the global lock a Begin sweeping this account's expired attempts can
 	// wait on this row in the opposite order: the lock timeout turns that
-	// into a retryable error instead of a wait.
-	if _, e = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '100ms'`); e != nil {
+	// into a retryable error ("unavailable", no receipt) instead of a wait.
+	// It is 1s, not 100ms: a wait here now holds up only this attempt.
+	if _, e = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '1s'`); e != nil {
 		return e
 	}
 	m, r, e := loadAttempt(ctx, tx, a, id)
