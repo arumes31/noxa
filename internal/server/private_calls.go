@@ -273,12 +273,12 @@ func (s *TCPServer) calleeAccountID(ctx context.Context, uid string) (int64, boo
 }
 
 // pushReachable reports whether a callee has phones that push can ring.
-func (s *TCPServer) pushReachable(uid string) bool {
+func (s *TCPServer) pushReachable(ctx context.Context, uid string) bool {
 	pushes, ok := s.pushStore()
 	if !ok {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	subs, err := pushes.PushSubscriptions(ctx, uid)
 	return err == nil && len(subs) > 0
@@ -315,6 +315,10 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 	}
 	hidden := map[string]bool{}
 	build := func(uids []string) (netproto.CallSession, error) {
+		// Member lookups run under the call locks, which logins and joins
+		// also need: all of them together get two seconds, not two each.
+		lookups, cancelLookups := context.WithTimeout(ctx, 2*time.Second)
+		defer cancelLookups()
 		now := time.Now().Unix()
 		call := netproto.CallSession{ID: uuid.NewString(), ConversationID: request.ConversationID, Caller: client.UniqueID, CreatedAt: now, RingUntil: now + 30, Revision: 1, KeyBinding: true, Participants: []netproto.CallParticipant{{UniqueID: client.UniqueID, ClientID: client.ID, State: "accepted", PublicKey: callerKey, DeviceID: client.currentDeviceID()}}}
 		e := ctx.Value(roleLeaseKey{}).(roleLease).evaluator
@@ -324,7 +328,7 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 			}
 			account, known := accounts[uid]
 			if !known && request.ConversationID != "" {
-				account, known = s.calleeAccountID(ctx, uid)
+				account, known = s.calleeAccountID(lookups, uid)
 			}
 			if !known || !e.Evaluate(account, 0, authorization.Connect).Allowed {
 				continue
@@ -333,7 +337,7 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 			for _, session := range unseen {
 				hidden[session.ID] = true
 			}
-			phones := s.pushReachable(uid)
+			phones := lookups.Err() == nil && s.pushReachable(lookups, uid)
 			switch {
 			case len(sessions) == 1 && !phones:
 				// The only way to answer: bind now, as before linked devices.
