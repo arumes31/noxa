@@ -368,6 +368,27 @@ func (s *SSHServer) releaseChannel(perConn *atomic.Int64) {
 	s.channels.Add(-1)
 }
 
+// drainRequests discards a channel's remaining requests until the peer closes
+// the channel; the returned channel closes then.
+func drainRequests(reqs <-chan *ssh.Request) <-chan struct{} {
+	drained := make(chan struct{})
+	go func() {
+		ssh.DiscardRequests(reqs)
+		close(drained)
+	}()
+	return drained
+}
+
+// closeUnlessDrained drops the connection of a peer that does not confirm a
+// finished channel's close, so its drainer cannot pile up per channel.
+func closeUnlessDrained(drained <-chan struct{}, conn net.Conn) {
+	select {
+	case <-drained:
+	case <-time.After(channelSetupTimeout):
+		_ = conn.Close()
+	}
+}
+
 // serveChannel runs the command loop for one SSH session channel. It supports
 // an interactive shell and a one-shot exec ("ssh host clientlist").
 func (s *SSHServer) serveChannel(ctx context.Context, sshConn *ssh.ServerConn, nConn net.Conn, ch ssh.Channel, reqs <-chan *ssh.Request, principal auth.IntegrationPrincipal, roleWrites *sync.Mutex) {
@@ -411,19 +432,21 @@ func (s *SSHServer) serveChannel(ctx context.Context, sshConn *ssh.ServerConn, n
 			_ = req.Reply(true, nil)
 			// Later requests (window resizes) must still be drained, or the
 			// SSH mux blocks on its 16-request buffer and the session hangs.
-			go ssh.DiscardRequests(reqs)
+			drained := drainRequests(reqs)
 			_, _ = io.WriteString(ch, banner+"\n"+bannerHint+"\n")
 			s.base.runSession(ctx, sess)
 			s.exit(ch)
+			go closeUnlessDrained(drained, nConn)
 			return
 		case "exec":
 			if !started() {
 				return
 			}
 			_ = req.Reply(true, nil)
-			go ssh.DiscardRequests(reqs)
+			drained := drainRequests(reqs)
 			s.base.execute(ctx, sess, execCommand(req.Payload))
 			s.exit(ch)
+			go closeUnlessDrained(drained, nConn)
 			return
 		case "env":
 			if s.base.roleBackend() == nil {
