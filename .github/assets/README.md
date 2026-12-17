@@ -4,17 +4,28 @@ Light and dark banners, feature cards and flow diagrams are self-contained SVGs.
 
 The repository social-preview PNG lives at `.github/social-preview.png`. As it is a separate 1280 × 640 image, changing a banner does not update the social preview automatically.
 
-Regenerate the original GIF with `node website/scripts/record-demo.mjs`, then encode the compact preview from the repository root:
+## Demo preview
+
+To re-record the original GIF on a fresh checkout, use Node.js and npm, a
+running Docker Engine, and Playwright's Chromium (including its system
+dependencies). The recorder resolves Playwright and Vite from
+`client/frontend` and uses Docker to convert its recording to GIF.
+
+From the repository root:
 
 ```bash
-ffmpeg -ignore_loop 1 -i assets/readme/demo.gif -an \
-  -vf "setpts=0.43*PTS,fps=10,scale=800:-2:flags=lanczos" \
-  -c:v libwebp_anim -compression_level 6 -quality 62 -loop 0 .github/assets/demo.webp
+npm --prefix client/frontend ci
+(cd client/frontend && npx playwright install chromium)
+node website/scripts/record-demo.mjs
 ```
 
-The preview is a shorter encoding of the captured client, not a second theme recording.
+On Linux, use `npx playwright install --with-deps chromium` from
+`client/frontend` if Chromium's system libraries are not already installed.
 
-The demo is a compact encoding of the actual recorded client, not a second theme recording. Regenerate the original GIF with `node website/scripts/record-demo.mjs`, then run this from the repository root:
+The preview is a shorter encoding of the actual recording, not a second theme
+recording. To rebuild it from the committed GIF without recording the client
+again, run the following from the repository root with FFmpeg (including the
+`libwebp_anim` encoder) on your PATH:
 
 ```bash
 ffmpeg -ignore_loop 1 -i assets/readme/demo.gif -an \
@@ -22,4 +33,5 @@ ffmpeg -ignore_loop 1 -i assets/readme/demo.gif -an \
   -c:v libwebp_anim -compression_level 6 -quality 44 -loop 0 .github/assets/demo.webp
 ```
 
-Check the output size is below 1 MB and keep the original recording linked for slower playback.
+Check the output size is below 1 MB and keep the original recording linked
+for slower playback.

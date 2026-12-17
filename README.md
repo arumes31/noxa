@@ -108,8 +108,8 @@ on first use. Details and upgrade notes: [Security and encryption](docs/guide/se
 To try the client without operating a server, use the [public test instance](#try-it).
 To self-host, first read the [server setup guide](docs/guide/server-setup.md)
 and [database-role requirements](docs/guide/operations.md#runtime-database-privilege-separation).
-The setup below uses the published server image while building the matching
-one-time operator tools locally.
+The server and the one-time operator tools below both run from the published
+server image configured by `NOXA_IMAGE`; no local build is needed.
 
 ## Set up a server
 
