@@ -3,6 +3,7 @@ package webrtc
 import (
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -13,6 +14,10 @@ import (
 )
 
 func TestMediaEgressGuardsActualPacedAndRetransmittedPackets(t *testing.T) {
+	synctest.Test(t, testMediaEgressGuardsActualPacedAndRetransmittedPackets)
+}
+
+func testMediaEgressGuardsActualPacedAndRetransmittedPackets(t *testing.T) {
 	registry := &mediaEgressRegistry{}
 	stream := &mediaEgressStream{active: true, registry: registry}
 	registry.streams = map[string]*mediaEgressStream{"test": stream}
@@ -83,6 +88,9 @@ func TestMediaEgressGuardsActualPacedAndRetransmittedPackets(t *testing.T) {
 	request()
 	assertWrite(22)
 	revoked.Store(true)
+	// Let Pion's resend interval elapse in virtual time so the repeat
+	// exercises our terminal guard rather than upstream duplicate suppression.
+	time.Sleep(10 * time.Millisecond)
 	request()
 	select {
 	case <-checked:
