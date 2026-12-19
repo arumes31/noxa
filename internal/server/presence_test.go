@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"noxa/internal/authorization"
+	"noxa/internal/broadcast"
 	"noxa/internal/netproto"
 )
 
@@ -129,7 +130,12 @@ func TestSetStatus(t *testing.T) {
 
 	send(t, aliceConn, netproto.MsgSetStatus, netproto.SetStatus{Status: "away", Message: "brb", AckRequested: true})
 	readOfType(t, aliceConn, netproto.MsgStatusSaved)
-	readOfType(t, bobConn, netproto.MsgSnapshot)
+	// A queued membership snapshot can precede this status update. Wait for
+	// the observed state so the next update cannot coalesce away the change.
+	awaitSnapshot(t, bobConn, "Alice away", func(snapshot *broadcast.TreeSnapshot) bool {
+		member := snapshotMember(snapshot, aliceID)
+		return member != nil && member.Status == "away" && member.StatusMessage == "brb"
+	}, nil)
 
 	sc, ok := env.state.GetClient(aliceID)
 	if !ok || sc.Status != "away" || sc.StatusMessage != "brb" {
@@ -139,7 +145,10 @@ func TestSetStatus(t *testing.T) {
 	// "online" clears the status.
 	send(t, aliceConn, netproto.MsgSetStatus, netproto.SetStatus{Status: "online", AckRequested: true})
 	readOfType(t, aliceConn, netproto.MsgStatusSaved)
-	readOfType(t, bobConn, netproto.MsgSnapshot)
+	awaitSnapshot(t, bobConn, "Alice online again", func(snapshot *broadcast.TreeSnapshot) bool {
+		member := snapshotMember(snapshot, aliceID)
+		return member != nil && member.Status == "" && member.StatusMessage == ""
+	}, nil)
 	sc, _ = env.state.GetClient(aliceID)
 	if sc.Status != "" {
 		t.Fatalf("status after clearing = %q", sc.Status)

@@ -224,8 +224,17 @@ func TestNACKBurstCoalescesQueuedRTXWithoutSuppressingLaterRepair(t *testing.T) 
 			request()
 		}
 		synctest.Wait()
-		if got := p.diagnosticSnapshot(time.Now()); got.QueuedPackets != 2 || got.CoalescedRepairs != 31 {
-			t.Fatalf("real NACK responder flooded queued RTX: %+v", got)
+		// Pion suppresses an immediate burst before it reaches the pacer.
+		if got := p.diagnosticSnapshot(time.Now()); got.QueuedPackets != 2 || got.CoalescedRepairs != 0 {
+			t.Fatalf("immediate NACK burst changed the bounded RTX queue: %+v", got)
+		}
+		// Once the upstream resend interval elapses, the pacer itself
+		// coalesces a new request for the repair it still has queued.
+		time.Sleep(10 * time.Millisecond)
+		request()
+		synctest.Wait()
+		if got := p.diagnosticSnapshot(time.Now()); got.QueuedPackets != 2 || got.CoalescedRepairs != 1 {
+			t.Fatalf("later NACK did not coalesce the still-queued RTX: %+v", got)
 		}
 		p.SetTargetBitrate(1_000_000)
 		time.Sleep(10 * time.Millisecond)
