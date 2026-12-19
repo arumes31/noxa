@@ -7,11 +7,15 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
+	"net/url"
 	"sync"
 	"testing"
 	"time"
+
+	"go.uber.org/zap/zapcore"
 
 	"noxa/internal/auth"
 	"noxa/internal/config"
@@ -532,4 +536,32 @@ func TestMentionPushAfterRestartUsesStoredSubscriptions(t *testing.T) {
 	}
 	p.env.srv.pushMentions(t.Context(), sender, 0, "ping @robinson")
 	p.sender.none(t, 200*time.Millisecond)
+}
+
+func TestPushFailureLogFields(t *testing.T) {
+	transport := &url.Error{Op: "Post", URL: "https://example.invalid/synthetic-capability", Err: errors.New("synthetic transport failure")}
+	for _, tc := range []struct {
+		err    error
+		kind   string
+		status int
+	}{
+		{transport, "transport", 0},
+		{context.DeadlineExceeded, "timeout", 0},
+		{&webpush.StatusError{Status: 429}, "provider_status", 429},
+	} {
+		o := zapcore.NewMapObjectEncoder()
+		for _, field := range pushFailureLogFields(tc.err) {
+			field.AddTo(o)
+		}
+		if o.Fields["error_kind"] != tc.kind {
+			t.Fatalf("wrong failure class: %v", o.Fields)
+		}
+		if tc.status == 0 {
+			if len(o.Fields) != 1 {
+				t.Fatalf("unexpected failure metadata: %v", o.Fields)
+			}
+		} else if len(o.Fields) != 2 || o.Fields["http_status"] != int64(tc.status) {
+			t.Fatalf("unexpected HTTP metadata: %v", o.Fields)
+		}
+	}
 }
