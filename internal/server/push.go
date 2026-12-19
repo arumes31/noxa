@@ -375,16 +375,16 @@ func (s *TCPServer) deliverPush(ctx context.Context, sub store.PushSubscription,
 	case errors.Is(err, webpush.ErrGone):
 		s.metricsSink().IncPushDelivery("gone")
 		if err := pushes.DeletePushEndpoint(recordCtx, sub.Endpoint); err != nil {
-			s.logger.Warn("dropping expired push subscription failed", zap.Error(err))
+			s.logger.Warn("dropping expired push subscription failed", zap.String("error_kind", "store"))
 		}
 		return
 	case errors.Is(err, context.Canceled), errors.Is(err, errPushNotSent):
 		return // shutdown, a superseded notice or no slot: not a delivery failure
 	case err != nil:
 		s.metricsSink().IncPushDelivery("failed")
-		s.logger.Info("push delivery failed", zap.String("device_id", sub.DeviceID), zap.Error(err))
+		s.logger.Info("push delivery failed", append(pushFailureLogFields(err), zap.String("device_id", sub.DeviceID))...)
 		if recordErr := pushes.RecordPushResult(recordCtx, sub.Endpoint, false, pushMaxFailures); recordErr != nil {
-			s.logger.Warn("recording push failure failed", zap.Error(recordErr), zap.NamedError("delivery_error", err))
+			s.logger.Warn("recording push failure failed", zap.String("error_kind", "store"))
 		}
 		return
 	}
@@ -743,4 +743,18 @@ func pushRetryable(err error) bool {
 	}
 	var network net.Error
 	return errors.As(err, &network)
+}
+
+// Transport and store errors can embed the entire push endpoint. Keep only
+// fixed classifications and numeric HTTP statuses in application logs.
+func pushFailureLogFields(err error) []zap.Field {
+	var status *webpush.StatusError
+	switch {
+	case errors.As(err, &status) && status != nil:
+		return []zap.Field{zap.String("error_kind", "provider_status"), zap.Int("http_status", status.Status)}
+	case errors.Is(err, context.DeadlineExceeded):
+		return []zap.Field{zap.String("error_kind", "timeout")}
+	default:
+		return []zap.Field{zap.String("error_kind", "transport")}
+	}
 }
