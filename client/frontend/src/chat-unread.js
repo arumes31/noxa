@@ -43,12 +43,17 @@ export function createUnreadTabEffects(root) {
     });
     // A tab can change width in place without any restart event, for example
     // when its counter grows from 9 to 10. Drop just that tab's cached geometry
-    // so the next frame re-measures it.
+    // so it gets re-measured instead of painting at stale dimensions.
     const sizes = new ResizeObserver(entries => {
+        let invalidated = false;
         for (const entry of entries) {
             const target = targets.get(entry.target);
-            if (target) target.metrics = null;
+            if (target) { target.metrics = null; invalidated = true; }
         }
+        // A running loop re-measures on its next frame. Reduced motion paints a
+        // single static frame and stops, so without this the resized tab would
+        // keep its stale geometry until something else restarted the loop.
+        if (invalidated && !request) restart();
     });
 
     function paint(now) {
