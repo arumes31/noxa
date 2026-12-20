@@ -1,4 +1,5 @@
 import "./chat-unread.css";
+import { ANIMATION_FRAME_MS, ANIMATION_FRAME_SLACK_MS, cancelPacedFrame, requestPacedFrame } from "./animation-clock.js";
 import { unreadLabel } from "./client-usability-model.js";
 
 export function appendUnreadBadge(tab, count, arrivedAt, mention = false, mentions = 0, replies = 0) {
@@ -31,7 +32,7 @@ export function appendUnreadBadge(tab, count, arrivedAt, mention = false, mentio
 export function createUnreadTabEffects(root) {
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const targets = new Map();
-    let request = 0, lastPaint = 0;
+    let request = 0, lastPaint = 0, accent = "";
     const reduced = () => motion.matches || document.documentElement.dataset.reduceMotion === "1";
     const observer = new IntersectionObserver(entries => {
         for (const entry of entries) {
@@ -47,23 +48,33 @@ export function createUnreadTabEffects(root) {
         const visible = [...targets].filter(([tab, target]) => tab.isConnected && target.visible);
         if (!visible.length) return;
         const staticFrame = reduced();
-        if (staticFrame || now - lastPaint >= 1000 / 30) {
+        // The paced clock already spends the frame budget; the slack keeps timer
+        // jitter from dropping an otherwise valid frame.
+        if (staticFrame || now - lastPaint >= ANIMATION_FRAME_MS - ANIMATION_FRAME_SLACK_MS) {
             lastPaint = now;
-            const accent = getComputedStyle(root).getPropertyValue("--accent").trim();
+            // Reading --accent and the tab geometry forces a style/layout pass, so
+            // both are measured once per restart instead of once per frame.
+            if (!accent) accent = getComputedStyle(root).getPropertyValue("--accent").trim();
             for (const [tab, target] of visible) {
+                target.metrics ??= measurePlasma(tab, target.canvas);
+                if (!target.metrics) continue;
                 const elapsed = target.elapsed + now - target.started;
                 const fast = target.arrival && elapsed < 2400;
                 const phase = staticFrame ? 0.29 : fast ? elapsed / 1200 : (elapsed - (target.arrival ? 2400 : 0)) / 4200;
-                drawPlasma(tab, target.canvas, target.context, phase, accent, fast);
+                drawPlasma(target.metrics, target.canvas, target.context, phase, accent, fast);
             }
         }
-        if (!staticFrame) request = requestAnimationFrame(paint);
+        if (!staticFrame) request = requestPacedFrame(paint);
     }
 
     function restart() {
-        cancelAnimationFrame(request);
+        cancelPacedFrame(request);
         request = 0;
         lastPaint = 0;
+        // Resize, theme and reduced-motion changes are exactly the events that
+        // invalidate the cached geometry and accent.
+        accent = "";
+        for (const target of targets.values()) target.metrics = null;
         if (!document.hidden && targets.size) paint(performance.now());
     }
 
@@ -81,7 +92,7 @@ export function createUnreadTabEffects(root) {
                 const context = canvas?.getContext("2d");
                 if (!context) continue;
                 targets.set(tab, {
-                    canvas, context, visible: false, started: performance.now(),
+                    canvas, context, visible: false, metrics: null, started: performance.now(),
                     arrival: tab.classList.contains("unread-arrival"),
                     elapsed: -parseFloat(tab.style.getPropertyValue("--pm-unread-elapsed")) || 0,
                 });
@@ -90,7 +101,7 @@ export function createUnreadTabEffects(root) {
             restart();
         },
         dispose() {
-            cancelAnimationFrame(request);
+            cancelPacedFrame(request);
             observer.disconnect();
             preferences.disconnect();
             targets.clear();
@@ -101,22 +112,33 @@ export function createUnreadTabEffects(root) {
     };
 }
 
-function drawPlasma(tab, canvas, context, time, accent, arriving) {
-    // CSS canvas dimensions exclude the tab border. Measure both rectangles in
-    // the same space instead of mixing offsetWidth with a fixed translation.
+// CSS canvas dimensions exclude the tab border. Measure both rectangles in
+// the same space instead of mixing offsetWidth with a fixed translation.
+// Layout reads live here so the paint loop never triggers a synchronous reflow.
+function measurePlasma(tab, canvas) {
     const bounds = canvas.getBoundingClientRect(), tabBounds = tab.getBoundingClientRect();
     const style = getComputedStyle(canvas);
     const width = parseFloat(style.width), height = parseFloat(style.height);
-    if (!width || !height || !bounds.width || !bounds.height) return;
+    if (!width || !height || !bounds.width || !bounds.height) return null;
     const scaleX = bounds.width / width, scaleY = bounds.height / height;
     const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    const pixelsX = Math.round(bounds.width * ratio), pixelsY = Math.round(bounds.height * ratio);
+    const w = tabBounds.width / scaleX, h = tabBounds.height / scaleY, r = Math.min(7, h / 2);
+    return {
+        width, height,
+        pixelsX: Math.round(bounds.width * ratio), pixelsY: Math.round(bounds.height * ratio),
+        translateX: (tabBounds.left - bounds.left) / scaleX,
+        translateY: (tabBounds.top - bounds.top) / scaleY,
+        w, h, r, perimeter: 2 * (w + h - 4 * r) + Math.PI * 2 * r,
+    };
+}
+
+function drawPlasma(metrics, canvas, context, time, accent, arriving) {
+    const { width, height, pixelsX, pixelsY, w, h, r, perimeter } = metrics;
     if (canvas.width !== pixelsX || canvas.height !== pixelsY) { canvas.width = pixelsX; canvas.height = pixelsY; }
     context.setTransform(pixelsX / width, 0, 0, pixelsY / height, 0, 0);
     context.clearRect(0, 0, width, height);
-    context.translate((tabBounds.left - bounds.left) / scaleX, (tabBounds.top - bounds.top) / scaleY);
-    const w = tabBounds.width / scaleX, h = tabBounds.height / scaleY, r = Math.min(7, h / 2);
-    const tau = Math.PI * 2, perimeter = 2 * (w + h - 4 * r) + tau * r;
+    context.translate(metrics.translateX, metrics.translateY);
+    const tau = Math.PI * 2;
     const pulse = Math.exp(-(((time % 1 - 0.29) / 0.17) ** 2));
     const point = fraction => {
         let distance = fraction % 1 * perimeter;
