@@ -41,6 +41,15 @@ export function createUnreadTabEffects(root) {
         }
         restart();
     });
+    // A tab can change width in place without any restart event, for example
+    // when its counter grows from 9 to 10. Drop just that tab's cached geometry
+    // so the next frame re-measures it.
+    const sizes = new ResizeObserver(entries => {
+        for (const entry of entries) {
+            const target = targets.get(entry.target);
+            if (target) target.metrics = null;
+        }
+    });
 
     function paint(now) {
         request = 0;
@@ -86,6 +95,7 @@ export function createUnreadTabEffects(root) {
     return {
         refresh() {
             observer.disconnect();
+            sizes.disconnect();
             targets.clear();
             for (const tab of root.querySelectorAll(".pm-tab.has-unread")) {
                 const canvas = tab.querySelector(".pm-unread-plasma");
@@ -97,12 +107,14 @@ export function createUnreadTabEffects(root) {
                     elapsed: -parseFloat(tab.style.getPropertyValue("--pm-unread-elapsed")) || 0,
                 });
                 observer.observe(tab);
+                sizes.observe(tab);
             }
             restart();
         },
         dispose() {
             cancelPacedFrame(request);
             observer.disconnect();
+            sizes.disconnect();
             preferences.disconnect();
             targets.clear();
             document.removeEventListener("visibilitychange", restart);

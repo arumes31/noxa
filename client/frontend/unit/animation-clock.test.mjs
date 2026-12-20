@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 globalThis.requestAnimationFrame = callback => { callback(performance.now()); return 1; };
 globalThis.cancelAnimationFrame = () => {};
 
-const { ANIMATION_FPS, ANIMATION_FRAME_MS, cancelPacedFrame, requestPacedFrame } =
+const { ANIMATION_FPS, ANIMATION_FRAME_MS, ANIMATION_FRAME_SLACK_MS, cancelPacedFrame, requestPacedFrame } =
     await import("../src/animation-clock.js");
 
 test("decorative motion is capped at 30 fps, not the display refresh rate", () => {
@@ -17,9 +17,12 @@ test("decorative motion is capped at 30 fps, not the display refresh rate", () =
 test("a paced frame waits out the budget instead of firing at vsync", async () => {
     const started = performance.now();
     const fired = await new Promise(resolve => requestPacedFrame(() => resolve(performance.now())));
-    // A vsync-driven callback on a 240 Hz display would arrive within ~4 ms.
-    assert.ok(fired - started >= ANIMATION_FRAME_MS - 2,
-        `fired after ${(fired - started).toFixed(1)} ms, expected at least ${ANIMATION_FRAME_MS} ms`);
+    // The timer wakes a slack early so the real frame lands on the vsync that
+    // completes the budget; waiting the full budget would miss it at 60 Hz and
+    // halve the rate. A vsync-driven callback at 240 Hz would arrive in ~4 ms.
+    const expected = ANIMATION_FRAME_MS - ANIMATION_FRAME_SLACK_MS;
+    assert.ok(fired - started >= expected - 2,
+        `fired after ${(fired - started).toFixed(1)} ms, expected at least ${expected} ms`);
 });
 
 test("handles are truthy so callers can use 0 as the idle sentinel", () => {
@@ -40,7 +43,12 @@ test("cancelling before the budget elapses stops the callback", async () => {
 });
 
 test("cancelling an unknown or already finished handle is a no-op", async () => {
-    await new Promise(resolve => requestPacedFrame(handle => { cancelPacedFrame(handle); resolve(); }));
+    // The callback receives the frame timestamp, so the handle has to come from
+    // the return value for this to exercise a genuinely completed entry.
+    let handle = 0;
+    await new Promise(resolve => { handle = requestPacedFrame(() => resolve()); });
+    assert.ok(handle > 0);
+    assert.doesNotThrow(() => cancelPacedFrame(handle));
     assert.doesNotThrow(() => cancelPacedFrame(0));
     assert.doesNotThrow(() => cancelPacedFrame(9999));
 });

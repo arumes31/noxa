@@ -15,6 +15,13 @@ export const ANIMATION_FRAME_SLACK_MS = 4;
 const pending = new Map();
 let nextHandle = 0;
 
+// The timer must wake slightly before the budget expires. A timer never fires
+// early, so waiting the full 33.33 ms on a 60 Hz display lands just after a
+// vsync and the following requestAnimationFrame has to wait another 16.67 ms,
+// yielding 20 fps rather than 30. Waking a little early lets the frame land on
+// the vsync that completes the budget.
+const PACED_TIMER_MS = ANIMATION_FRAME_MS - ANIMATION_FRAME_SLACK_MS;
+
 // Drop-in replacement for requestAnimationFrame. The timer spends the frame
 // budget first and only then asks for a real frame, so painting stays aligned
 // to vsync (no tearing) while the wake-up rate stays at ANIMATION_FPS.
@@ -28,7 +35,7 @@ export function requestPacedFrame(callback) {
             pending.delete(handle);
             callback(now);
         });
-    }, ANIMATION_FRAME_MS);
+    }, PACED_TIMER_MS);
     return handle;
 }
 
