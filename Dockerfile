@@ -130,7 +130,8 @@ FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25d
 # The FFmpeg floor (security release 8.1.4) also keeps a cached layer from
 # shipping an older build.
 RUN apk add --no-cache --upgrade ca-certificates tzdata wget 'ffmpeg>=8.1.4-r0' \
-    'libcrypto3>=3.5.8-r0' 'libssl3>=3.5.8-r0'
+    'libcrypto3>=3.5.8-r0' 'libssl3>=3.5.8-r0' \
+    'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13'
 
 # Create a non-root user/group with a fixed UID for predictable permissions.
 # uid 10001 avoids clashes with common alpine system users.
