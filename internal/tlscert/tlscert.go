@@ -95,10 +95,21 @@ func readPrivateKeyFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("TLS private key %q is not a regular file", path)
+	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("TLS private key %q permissions %o are too permissive; remove group and other access", path, info.Mode().Perm())
 	}
-	return io.ReadAll(f)
+	const maxPrivateKeyBytes = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(f, maxPrivateKeyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxPrivateKeyBytes {
+		return nil, fmt.Errorf("TLS private key %q exceeds %d bytes", path, maxPrivateKeyBytes)
+	}
+	return data, nil
 }
 
 // Leaf returns the parsed leaf certificate. It performs no I/O and is useful
@@ -184,10 +195,16 @@ func generate(hosts []string) (tls.Certificate, error) {
 	}
 
 	dnsNames := []string{"localhost"}
-	seen := map[string]bool{"localhost": true}
+	ips := []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
+	seen := map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}
 	for _, h := range hosts {
-		if h != "" && !seen[h] {
-			seen[h] = true
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		if ip := net.ParseIP(h); ip != nil {
+			ips = append(ips, ip)
+		} else {
 			dnsNames = append(dnsNames, h)
 		}
 	}
@@ -200,7 +217,7 @@ func generate(hosts []string) (tls.Certificate, error) {
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     dnsNames,
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		IPAddresses:  ips,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -246,6 +263,15 @@ func writePEM(cert tls.Certificate, certFile, keyFile string) error {
 	if err := os.Rename(certTemp, certFile); err != nil {
 		_ = os.Remove(keyFile)
 		return fmt.Errorf("writing certificate: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		for _, dir := range []string{filepath.Dir(keyFile), filepath.Dir(certFile)} {
+			// #nosec G304 -- dir is derived from the configured TLS output path.
+			if d, err := os.Open(dir); err == nil {
+				_ = d.Sync()
+				_ = d.Close()
+			}
+		}
 	}
 	return nil
 }

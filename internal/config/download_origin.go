@@ -48,15 +48,24 @@ func ValidateHTTPSOrigin(value string) (string, error) {
 	return "https://" + strings.ToLower(u.Host), nil
 }
 
+func parseProxyCIDRs(raws []string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, raw := range raws {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil || p.Bits() == 0 || p.Addr().Is4In6() || p != p.Masked() {
+			return nil, errors.New("trusted proxy list must contain canonical, specific IPv4/IPv6 CIDRs (not /0 or mapped IPv6)")
+		}
+		prefixes = append(prefixes, p)
+	}
+	return prefixes, nil
+}
+
 // HealthProxyNetworks returns validated immediate proxy networks. Invalid
 // entries are ignored defensively; Config.Validate rejects them at startup.
 func (c *Config) HealthProxyNetworks() []netip.Prefix {
-	var prefixes []netip.Prefix
-	for _, raw := range c.HealthTrustedProxies {
-		p, err := netip.ParsePrefix(raw)
-		if err == nil && p.Bits() > 0 && !p.Addr().Is4In6() && p == p.Masked() {
-			prefixes = append(prefixes, p)
-		}
+	prefixes, err := parseProxyCIDRs(c.HealthTrustedProxies)
+	if err != nil {
+		return nil
 	}
 	return prefixes
 }

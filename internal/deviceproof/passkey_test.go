@@ -119,6 +119,21 @@ func TestPasskeyProofRequiresPinnedChainAndBoundVerifiedAssertion(t *testing.T) 
 		{"revoked issuer", func(f *fixture) {
 			f.revoked = func(d netproto.DMDevice) bool { return d.DeviceID == "phone" }
 		}, false},
+		{"revoked root by callback", func(f *fixture) {
+			f.revoked = func(d netproto.DMDevice) bool { return d.DeviceID == "master" }
+		}, false},
+		{"root listed as revoked", func(f *fixture) { f.proof.Certificate.Chain[0].RevokedAt = 1 }, false},
+		{"single-label rpid", func(f *fixture) {
+			f.proof.Certificate.RPID = "test"
+			f.proof.Certificate.Signature, _ = auth.SignChallenge(f.issuerPrivate, f.proof.Certificate.Transcript())
+		}, false},
+		{"low-order target x25519", func(f *fixture) {
+			// Canonical order-1 point is all zeros; also check a known low-order point.
+			low := make([]byte, 32)
+			low[0] = 1
+			f.deviceX = base64.StdEncoding.EncodeToString(low)
+			f.assertion(t, false, 5)
+		}, false},
 		{"issuer listed as revoked", func(f *fixture) { f.proof.Certificate.Chain[1].RevokedAt = 1 }, false},
 		{"revocation of an unrelated device", func(f *fixture) {
 			f.revoked = func(d netproto.DMDevice) bool { return d.DeviceID == "tablet" }
