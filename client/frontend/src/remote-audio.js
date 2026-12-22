@@ -48,6 +48,7 @@ export function createRemoteAudio({ state, toast, sysMsg, voiceEpoch }) {
     watchAudioOutput(() => remoteChain.ctx && state.settings?.playback_device_id, () => toast(t("audio.outputDisconnected"), "warn"));
 
     function resumeRemoteAudio() {
+        if (!remoteTracks.size && !shareAudio.size) return;
         for (const { playback } of [...remoteTracks.values(), ...shareAudio.values()]) {
             if (playback.paused) void playback.play().catch(() => {});
         }

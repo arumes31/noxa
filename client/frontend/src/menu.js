@@ -1,7 +1,7 @@
 // menu.js — TS3-style menu bar with dropdown menus.
 import { openExternalURL } from "./external-url.js";
 import { isActivationKey, wrappedIndex } from "./a11y.js";
-import { closeDialog, mountDialog } from "./modal.js";
+import { closeDialog, mountDialog, promptDialog } from "./modal.js";
 import { copyToClipboard } from "./clipboard.js";
 import { openDisplayNameDialog } from "./display-name-ui.js";
 import { openDeviceLinkDialog } from "./device-link-ui.js";
@@ -309,7 +309,6 @@ function manageBookmarks() {
                 head.textContent = folder || t("menu.ungrouped");
                 list.appendChild(head);
             }
-            const idx = currentSettings().bookmarks.indexOf(b);
             const row = document.createElement("div");
             row.className = "bm-row";
             row.innerHTML = `
@@ -324,29 +323,31 @@ function manageBookmarks() {
             row.querySelector(".bm-addr").textContent = b.addr + (b.auto_connect ? " ⚡" : "");
             const dot = row.querySelector(".bm-dot");
             dot.style.background = b.color || "var(--text-faint)";
-            dot.onclick = () => {
-                const c = prompt(t("menu.colorPrompt"), b.color || "");
+            dot.onclick = async () => {
+                const c = await promptDialog({ title: t("menu.bookmarkColor"), message: t("menu.colorPrompt"), value: b.color || "" });
                 if (c === null) return;
-                b.color = c.trim();
-                persist().then(render);
+                const next = currentSettings().bookmarks.map((entry) => entry === b ? { ...entry, color: c.trim() } : entry);
+                if (await persist(next) !== false) render();
             };
             const s = currentSettings();
-            row.querySelector(".bm-up").onclick = () => {
-                if (idx > 0) {
-                    [s.bookmarks[idx - 1], s.bookmarks[idx]] = [s.bookmarks[idx], s.bookmarks[idx - 1]];
-                    persist().then(render);
-                }
+            const reorderInFolder = async (delta) => {
+                const group = bms.filter((entry) => (entry.folder || "") === folder);
+                const pos = group.indexOf(b);
+                const target = pos + delta;
+                if (pos < 0 || target < 0 || target >= group.length) return;
+                const swapWith = group[target];
+                const reordered = group.slice();
+                [reordered[pos], reordered[target]] = [swapWith, b];
+                const byItem = new Map(reordered.map((item, i) => [item, i]));
+                const next = (s.bookmarks || []).map((entry) => byItem.has(entry) ? { ...entry, order: byItem.get(entry) } : entry);
+                if (await persist(next) !== false) render();
             };
-            row.querySelector(".bm-down").onclick = () => {
-                if (idx < s.bookmarks.length - 1) {
-                    [s.bookmarks[idx + 1], s.bookmarks[idx]] = [s.bookmarks[idx], s.bookmarks[idx + 1]];
-                    persist().then(render);
-                }
-            };
+            row.querySelector(".bm-up").onclick = () => void reorderInFolder(-1);
+            row.querySelector(".bm-down").onclick = () => void reorderInFolder(1);
             row.querySelector(".bm-edit").onclick = () => editBookmark(b, persist, render);
             row.querySelector(".bm-del").onclick = () => {
-                s.bookmarks.splice(idx, 1);
-                persist().then(render);
+                const next = (s.bookmarks || []).filter((entry) => entry !== b);
+                void persist(next).then((ok) => { if (ok !== false) render(); });
             };
             list.appendChild(row);
         });

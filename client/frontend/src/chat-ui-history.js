@@ -28,12 +28,13 @@ async function ensureHistory(key) {
 async function loadPage(key, beforeID) {
     const scope = captureScope(readChatServerScope);
     const st = getStore(key);
+    const epoch = st.epoch || 0;
     const before = new Map(st.msgs.map(message => [message, {
         version: message.version, deleted: message.deleted, reactionRevision: message.reactionRevision,
     }]));
     const chID = Number(key.slice(3));
     const resp = await app().ChatHistoryForTab(scope.tabID, chID, beforeID, PAGE);
-    if (!chatServerIsCurrent(scope) || store.get(key) !== st) return 0;
+    if (!chatServerIsCurrent(scope) || store.get(key) !== st || (st.epoch || 0) !== epoch) return 0;
     const page = (resp.messages || []).map((x) => attribute(normalize(x, chID))).reverse(); // newest-first → oldest-first
     if (beforeID === 0) {
         // Only changes received during this request outrank its snapshot.
@@ -194,6 +195,7 @@ async function maybeLoadOlder() {
     const key = activeKey();
     const st = getStore(key);
     if (st.loading || st.end || !st.loaded || !st.msgs.length) return;
+    const epoch = st.epoch || 0;
     st.loading = true;
     const log = $("chat-log");
     const spinner = document.createElement("div");
@@ -204,8 +206,8 @@ async function maybeLoadOlder() {
     try {
         await loadPage(key, st.msgs[0].id);
     } catch { /* keep what we have */ }
-    st.loading = false;
-    if (!chatServerIsCurrent(scope) || activeKey() !== key || store.get(key) !== st) return;
+    if ((st.epoch || 0) === epoch) st.loading = false;
+    if (!chatServerIsCurrent(scope) || activeKey() !== key || store.get(key) !== st || (st.epoch || 0) !== epoch) return;
     // Anchor the viewport: content was prepended, so the old scrollHeight
     // as "distance from the new bottom" lands back on the same message.
     renderView(prevH);

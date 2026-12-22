@@ -30,6 +30,7 @@ function pickFile() {
         input.type = "file";
         input.accept = "image/png,image/jpeg,image/gif,image/webp";
         input.onchange = () => resolve(input.files[0] || null);
+        input.oncancel = () => resolve(null);
         input.click();
     });
 }
