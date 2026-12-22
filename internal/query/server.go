@@ -73,13 +73,13 @@ type Server struct {
 	stopCh   chan struct{}
 	wg       sync.WaitGroup
 
-	mu             sync.Mutex
-	closed         bool
-	conns          map[net.Conn]struct{}
-	connsBySource  map[string]int
-	loginLimiter   *auth.LoginFailureLimiter
-	loginNow     func() time.Time
-	metrics      metrics.Sink
+	mu            sync.Mutex
+	closed        bool
+	conns         map[net.Conn]struct{}
+	connsBySource map[string]int
+	loginLimiter  *auth.LoginFailureLimiter
+	loginNow      func() time.Time
+	metrics       metrics.Sink
 }
 
 // New constructs a Server listening on addr. limits left at zero get

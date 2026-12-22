@@ -106,22 +106,22 @@ type Sender struct {
 	rtp   *webrtc.RTPSender
 	ssrc  uint32
 
-	mu          sync.Mutex
-	payloader   codecs.H264Payloader
-	seq         uint16
-	start       time.Time
-	lastTS      uint32
-	sentAny     bool
-	sps, pps    []byte
-	seqHeader   []byte
+	mu              sync.Mutex
+	payloader       codecs.H264Payloader
+	seq             uint16
+	start           time.Time
+	lastTS          uint32
+	sentAny         bool
+	sps, pps        []byte
+	seqHeader       []byte
 	keyGap          bool // no decodable reference yet (start, missing key): resume on a keyframe
 	lastKeyframeReq time.Time
 	stats           Stats
-	estimator   cc.BandwidthEstimator
-	statsGetter stats.Getter
-	rtxSSRC     uint32
-	estimatorCh chan cc.BandwidthEstimator
-	closed      bool
+	estimator       cc.BandwidthEstimator
+	statsGetter     stats.Getter
+	rtxSSRC         uint32
+	estimatorCh     chan cc.BandwidthEstimator
+	closed          bool
 	// Local candidates wait for the answer: pion gathers on
 	// SetLocalDescription, and a candidate that overtakes the offer reaches
 	// the server before the native peer exists and is dropped (ErrNoPeer).
@@ -378,7 +378,7 @@ func (s *Sender) WriteFrame(au []byte, keyframe bool, seqHeader []byte, captured
 		return ErrDropped
 	}
 	ts := uint32(int64(captured.Sub(s.start).Seconds() * clockRate)) // #nosec G115 -- RTP timestamps wrap
-	if s.sentAny && (ts == s.lastTS || ts-s.lastTS >= 1<<31) {        // not newer (serial number arithmetic)
+	if s.sentAny && (ts == s.lastTS || ts-s.lastTS >= 1<<31) {       // not newer (serial number arithmetic)
 		ts = s.lastTS + 1 // The IV and replay window need strictly increasing timestamps.
 	}
 	encrypted, err := s.cfg.Keys.EncryptH264(canonical, s.ssrc, ts)
