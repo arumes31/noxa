@@ -57,7 +57,7 @@ func (a *App) Notify(title, text string) string {
 		return "native notification identifier unavailable"
 	}
 	// GUID identity also works while the Wails window is hidden in the tray.
-	data := silentNotificationData(findMainWindow(), title, text)
+	data := silentNotificationData(findOpacityWindow(), title, text)
 	data.GUID = guid
 	data.Flags |= 0x20                                                  // NIF_GUID; use the same identity for add and delete
 	ok, _, _ := shellNotifyIcon.Call(0, uintptr(unsafe.Pointer(&data))) // NIM_ADD

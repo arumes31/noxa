@@ -173,6 +173,7 @@ func (a *App) relayTabEventFrom(tabID string, owner *connManager, name string, p
 			ts.recordTransfer(progress)
 		}
 	case "snapshot":
+		clear(ts.journal)
 		ts.journal = ts.journal[:0]
 		ts.journal = append(ts.journal, journalEntry{name, text})
 	case "subscriptions", "server_rules", "event":

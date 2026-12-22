@@ -145,7 +145,10 @@ func (a *App) dmIdentity() (*identity, error) {
 	if m := a.cmLoad(); m != nil {
 		return m.identity()
 	}
-	return loadOrCreateIdentity()
+	a.identityMu.Lock()
+	defer a.identityMu.Unlock()
+	id, _, err := a.activeIdentityLocked()
+	return id, err
 }
 
 // dmHistoryStore retains one identity across an entire local operation,

@@ -34,6 +34,7 @@ type signedRevocationPin struct {
 
 type signedRevocationRecord struct {
 	Version int                   `json:"version"`
+	Owner   string                `json:"owner,omitempty"`
 	Pins    []signedRevocationPin `json:"pins"`
 }
 
@@ -94,9 +95,22 @@ func readSignedRevocations(path string) (signedRevocationRecord, error) {
 // and the newly added ones. An unreadable record is an error: callers must
 // not treat it as "nothing revoked".
 func (m *connManager) pinSignedRevocations(uid string, verified []devicetrust.VerifiedRevocation) (all, added []signedRevocationPin, err error) {
+	id, idErr := m.identity()
+	if idErr != nil {
+		return nil, nil, nil
+	}
+	root, rootErr := auth.LoadPublicKey(id.PublicKey)
+	if rootErr != nil {
+		return nil, nil, nil
+	}
 	path, err := m.signedRevocationsPath(uid)
 	if err != nil {
 		return nil, nil, nil // no namespace yet: nothing can have been pinned
+	}
+	contactPinMoveMu.Lock()
+	defer contactPinMoveMu.Unlock()
+	if identityDeleted(id.PublicKey) {
+		return nil, nil, errIdentityDeleted
 	}
 	signedRevocationsMu.Lock()
 	defer signedRevocationsMu.Unlock()
@@ -119,6 +133,7 @@ func (m *connManager) pinSignedRevocations(uid string, verified []devicetrust.Ve
 	}
 	if len(added) > 0 {
 		r.Version = 1
+		r.Owner = dmPinOwnerTag(root)
 		raw, err := json.Marshal(r)
 		if err != nil {
 			return nil, nil, err
