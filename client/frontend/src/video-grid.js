@@ -61,6 +61,7 @@ export function createVideoGrid({ applySendCaps, syncCameraButton, syncShareButt
     let statsTimer = null;
     let compositeTimer = null;
     let compositeVideo = null;
+    let compositeCompositor = null;
     let qualityCapability = null;
     let incomingBudget = null;
 
@@ -306,6 +307,7 @@ export function createVideoGrid({ applySendCaps, syncCameraButton, syncShareButt
         // the next session starts from the server's default layer, so a stale
         // lastSentQuality would suppress the first push of this session.
         lastSentQuality = "";
+        stopGridOverlay();
         layoutGrid();
     }
 
@@ -680,6 +682,7 @@ export function createVideoGrid({ applySendCaps, syncCameraButton, syncShareButt
         stopGridOverlay();
         try {
             const compositor = new GridCompositor();
+            compositeCompositor = compositor;
             const canvas = document.createElement("canvas");
             canvas.width = 1280;
             canvas.height = 720;
@@ -702,7 +705,7 @@ export function createVideoGrid({ applySendCaps, syncCameraButton, syncShareButt
                 } finally { drawing = false; }
             };
             await draw();
-            compositeTimer = setInterval(draw, 1000 / 15);
+            compositeTimer = setInterval(() => { void draw().catch(() => {}); }, 1000 / 15);
             compositeVideo = output;
             output.onleavepictureinpicture = stopGridOverlay;
             await output.requestPictureInPicture();
@@ -716,10 +719,15 @@ export function createVideoGrid({ applySendCaps, syncCameraButton, syncShareButt
         if (compositeTimer) clearInterval(compositeTimer);
         compositeTimer = null;
         if (compositeVideo) {
+            if (document.pictureInPictureElement === compositeVideo) {
+                void document.exitPictureInPicture().catch(() => {});
+            }
             compositeVideo.srcObject?.getTracks().forEach((track) => track.stop());
             compositeVideo.remove();
         }
         compositeVideo = null;
+        compositeCompositor?.dispose?.();
+        compositeCompositor = null;
         document.querySelector(".grid-composite-canvas")?.remove();
     }
 

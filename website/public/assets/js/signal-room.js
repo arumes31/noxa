@@ -31,6 +31,7 @@
   let resolution, pointer, ink;
   const paint = () => {
     if (!gl || lost || !visible || document.hidden || reduced.matches || !desktop.matches || navigator.connection?.saveData) return;
+    if (!canvas.width || !canvas.height) return;
     gl.uniform2f(resolution, canvas.width, canvas.height);
     gl.uniform2f(pointer, x, y);
     gl.drawArrays(gl.TRIANGLES, 0, 3);

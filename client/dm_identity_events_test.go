@@ -35,12 +35,22 @@ func TestDMIdentityChangesPublishRevision(t *testing.T) {
 	if len(revisions) != 1 || revisions[0] != switched.IdentityRevision || switched.IdentityRevision == owner.IdentityRevision {
 		t.Fatalf("switch revision: %v / %+v", revisions, switched)
 	}
-	regeneratedUID := a.RegenerateIdentity()
+	var target IdentityEntry
+	for _, entry := range a.ListIdentities() {
+		if entry.UniqueID == switched.IdentityUID {
+			target = entry
+			break
+		}
+	}
+	if err := a.ResetIdentity(target.ID, target.UniqueID); err != nil {
+		t.Fatal(err)
+	}
 	regenerated, err := a.DMHistoryContextForTab("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if regeneratedUID != regenerated.IdentityUID || len(revisions) != 2 || revisions[1] != regenerated.IdentityRevision || regenerated.IdentityRevision == switched.IdentityRevision {
+	regeneratedUID := regenerated.IdentityUID
+	if regeneratedUID == switched.IdentityUID || len(revisions) != 2 || revisions[1] != regenerated.IdentityRevision || regenerated.IdentityRevision == switched.IdentityRevision {
 		t.Fatalf("regeneration revision: %v / %+v", revisions, regenerated)
 	}
 	if _, err := a.DMHistoryLoadForContext(switched, "peer"); err == nil {
@@ -79,7 +89,18 @@ func TestSelectedIdentityChangePreservesExistingTabIdentity(t *testing.T) {
 	if err != nil || nextUID != a.IdentityUID() {
 		t.Fatalf("new tab ignored selected identity: %q / %v", nextUID, err)
 	}
-	regeneratedUID := a.RegenerateIdentity()
+	var target IdentityEntry
+	activeUID := a.IdentityUID()
+	for _, entry := range a.ListIdentities() {
+		if entry.UniqueID == activeUID {
+			target = entry
+			break
+		}
+	}
+	if err := a.ResetIdentity(target.ID, target.UniqueID); err != nil {
+		t.Fatal(err)
+	}
+	regeneratedUID := a.IdentityUID()
 	if got, err := cm.identity(); err != nil || got != original {
 		t.Fatalf("regeneration replaced established tab identity: %p / %v", got, err)
 	}

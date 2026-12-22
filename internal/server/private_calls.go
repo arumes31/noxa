@@ -38,6 +38,9 @@ func (s *TCPServer) handlePrivateCall(ctx context.Context, client *Client, frame
 		if !client.isAuthed() || client.userID() <= 0 || client.rulesBlocked() {
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "sign in and accept the rules before calling")
 		}
+		if s.deps == nil {
+			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "private calls unavailable")
+		}
 		backend, ok := s.deps.Chat.(privateCallStore)
 		if !ok {
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "private calls unavailable")
@@ -70,10 +73,11 @@ func (s *TCPServer) handlePrivateCall(ctx context.Context, client *Client, frame
 				return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "call history unavailable")
 			}
 			stored := slices.Clone(history)
+			repaired := make([]bool, len(history))
 			s.privateCallsMu.Lock()
 			for i := range history {
 				if live, found := s.privateCalls[history[i].ID]; found {
-					history[i] = live
+					history[i] = projectCall(live, client)
 				} else if history[i].EndedAt == 0 {
 					history[i].Revision++
 					history[i].EndedAt = time.Now().Unix()
@@ -85,13 +89,14 @@ func (s *TCPServer) handlePrivateCall(ctx context.Context, client *Client, frame
 							history[i].Participants[j].State = "left"
 						}
 					}
+					repaired[i] = true
 				}
 			}
 			s.privateCallsMu.Unlock()
 			// SavePrivateCall only applies a higher revision, so a repair racing
 			// a call that ended meanwhile cannot overwrite the real end.
 			for i := range history {
-				if history[i].Revision > stored[i].Revision {
+				if repaired[i] && history[i].Revision > stored[i].Revision {
 					if err := backend.SavePrivateCall(ctx, history[i]); err != nil {
 						return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "call history recovery unavailable")
 					}
@@ -349,6 +354,9 @@ func (s *TCPServer) startPrivateCall(ctx context.Context, client *Client, reques
 				target := sessions[0]
 				key, published := s.senderDMKey(target)
 				if !published {
+					if request.ConversationID != "" {
+						continue
+					}
 					return call, errCallKeyUnavailable
 				}
 				call.Participants = append(call.Participants, netproto.CallParticipant{UniqueID: uid, ClientID: target.ID, State: "ringing", PublicKey: key, DeviceID: target.currentDeviceID()})
@@ -473,47 +481,75 @@ func (s *TCPServer) pushCallChangesLocked(previous, call netproto.CallSession) {
 }
 
 func (s *TCPServer) expirePrivateCall(id string) {
+	if s.stopping() {
+		return
+	}
 	s.privateCallsMu.Lock()
-	defer s.privateCallsMu.Unlock()
 	call, found := s.privateCalls[id]
 	if !found {
+		s.privateCallsMu.Unlock()
 		return
 	}
 	next, changed := call.Expire(time.Now().Unix())
 	if !changed {
+		s.privateCallsMu.Unlock()
 		return
 	}
-	s.saveCallCleanup(next)
 	s.publishPrivateCallLocked(next)
+	s.privateCallsMu.Unlock()
+	s.saveCallCleanup(next)
 }
 
-func (s *TCPServer) saveCallCleanup(call netproto.CallSession) {
-	if backend, ok := s.deps.Chat.(privateCallStore); ok {
+func (s *TCPServer) saveCallCleanup(calls ...netproto.CallSession) {
+	if s.deps == nil {
+		return
+	}
+	backend, ok := s.deps.Chat.(privateCallStore)
+	if !ok {
+		return
+	}
+	for _, call := range calls {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := backend.SavePrivateCall(ctx, call); err != nil {
+		err := backend.SavePrivateCall(ctx, call)
+		cancel()
+		if err != nil {
 			s.logger.Warn("private call cleanup persistence failed", zap.Error(err))
+			if s.stopping() {
+				continue
+			}
+			s.privateCallsMu.Lock()
 			if s.privateCallDirty == nil {
 				s.privateCallDirty = map[string]bool{}
 			}
 			if !s.privateCallDirty[call.ID] {
 				s.privateCallDirty[call.ID] = true
+				callID := call.ID
 				time.AfterFunc(10*time.Second, func() {
+					if s.stopping() {
+						return
+					}
 					s.privateCallsMu.Lock()
-					defer s.privateCallsMu.Unlock()
-					delete(s.privateCallDirty, call.ID)
-					if current, found := s.privateCalls[call.ID]; found {
+					delete(s.privateCallDirty, callID)
+					current, found := s.privateCalls[callID]
+					s.privateCallsMu.Unlock()
+					if found {
 						s.saveCallCleanup(current)
 					}
 				})
 			}
-		} else {
-			delete(s.privateCallDirty, call.ID)
+			s.privateCallsMu.Unlock()
+			continue
 		}
+		s.privateCallsMu.Lock()
+		delete(s.privateCallDirty, call.ID)
+		s.privateCallsMu.Unlock()
 	}
 }
 
 func (s *TCPServer) retirePrivateCall(id string) {
+	if s.stopping() {
+		return
+	}
 	s.privateCallsMu.Lock()
 	defer s.privateCallsMu.Unlock()
 	if s.privateCallDirty[id] {
@@ -525,34 +561,37 @@ func (s *TCPServer) retirePrivateCall(id string) {
 }
 
 func (s *TCPServer) disconnectPrivateCall(clientID string) {
+	var toSave *netproto.CallSession
 	s.privateCallsMu.Lock()
-	defer s.privateCallsMu.Unlock()
 	id := s.privateCallByClient[clientID]
 	call, found := s.privateCalls[id]
-	if !found {
-		return
+	if found {
+		for _, participant := range call.Participants {
+			if participant.ClientID != clientID {
+				continue
+			}
+			action := "leave"
+			if participant.State == "ringing" {
+				action = "decline"
+			}
+			if next, err := call.Change(participant.UniqueID, action, time.Now().Unix()); err == nil {
+				s.publishPrivateCallLocked(next)
+				toSave = &next
+			}
+			break
+		}
 	}
-	for _, participant := range call.Participants {
-		if participant.ClientID != clientID {
-			continue
-		}
-		action := "leave"
-		if participant.State == "ringing" {
-			action = "decline"
-		}
-		if next, err := call.Change(participant.UniqueID, action, time.Now().Unix()); err == nil {
-			s.saveCallCleanup(next)
-			s.publishPrivateCallLocked(next)
-		}
-		return
+	s.privateCallsMu.Unlock()
+	if toSave != nil {
+		s.saveCallCleanup(*toSave)
 	}
 }
 
 // Membership changes revoke the corresponding private media membership too.
 // Call peers close their authenticated peer connection when this state changes.
 func (s *TCPServer) removeConversationCaller(groupID, uid string) {
+	var toSave []netproto.CallSession
 	s.privateCallsMu.Lock()
-	defer s.privateCallsMu.Unlock()
 	for _, call := range s.privateCalls {
 		if call.ConversationID != groupID || call.EndedAt != 0 {
 			continue
@@ -566,8 +605,12 @@ func (s *TCPServer) removeConversationCaller(groupID, uid string) {
 			action = "decline"
 		}
 		if next, err := call.Change(uid, action, time.Now().Unix()); err == nil {
-			s.saveCallCleanup(next)
 			s.publishPrivateCallLocked(next)
+			toSave = append(toSave, next)
 		}
+	}
+	s.privateCallsMu.Unlock()
+	if len(toSave) > 0 {
+		s.saveCallCleanup(toSave...)
 	}
 }

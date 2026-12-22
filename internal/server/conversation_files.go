@@ -13,7 +13,6 @@ import (
 
 	"noxa/internal/authorization"
 	"noxa/internal/filetransfer"
-	"noxa/internal/netproto"
 	"noxa/internal/store"
 )
 
@@ -126,26 +125,8 @@ func (c *conversationFileAccess) forget(uid, group string) {
 // conversationMember reports whether uid is an accepted member of group,
 // reading the authoritative store (never a client claim).
 func (s *TCPServer) conversationMember(ctx context.Context, uid, group string) bool {
-	if uid == "" || s.deps == nil {
-		return false
-	}
-	backend, ok := s.deps.Chat.(conversationStore)
-	if !ok {
-		return false
-	}
-	member := false
-	err := backend.WithConversations(ctx, uid, netproto.ConversationRequest{Action: "get", ID: group}, func(result netproto.ConversationResult) error {
-		for _, c := range result.Conversations {
-			if c.ID != group {
-				continue
-			}
-			if m, found := c.Member(uid); found && !m.Pending {
-				member = true
-			}
-		}
-		return nil
-	})
-	return err == nil && member
+	_, member := s.conversationAudience(ctx, uid, group)
+	return member
 }
 
 // authorizeConversationFile checks a transfer into or out of a reserved group

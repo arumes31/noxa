@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"time"
 )
 
 var ErrAuthorizationUnavailable = errors.New("authorization unavailable")
@@ -221,7 +222,11 @@ func (a *Authority) changeLifecyclePolicy(ctx context.Context, expectedRevision 
 	if expectedRevision != a.policy.Revision {
 		return RolePolicy{}, ErrRoleConflict
 	}
-	committed, err := commit(ctx)
+	// Once preflight passes, detach commit and publish from caller disconnect
+	// so a client closing its socket cannot leave a.evaluator nil server-wide.
+	mutationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	committed, err := commit(mutationCtx)
 	if err != nil {
 		if errors.Is(err, ErrLifecycleUnchanged) && committed.Revision == 0 {
 			return RolePolicy{}, err
@@ -243,7 +248,7 @@ func (a *Authority) changeLifecyclePolicy(ctx context.Context, expectedRevision 
 		return RolePolicy{}, ErrAuthorizationUnavailable
 	}
 	a.revision = committed.Revision
-	if err := a.publish(ctx, committed); err != nil {
+	if err := a.publish(mutationCtx, committed); err != nil {
 		return cloneRolePolicy(committed), errors.Join(ErrEnforcementPending, err)
 	}
 	return cloneRolePolicy(a.policy), nil

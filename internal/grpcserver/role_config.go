@@ -18,6 +18,9 @@ func (c *controlService) SetServerConfig(ctx context.Context, req *noxav1.SetSer
 	if !authenticated || !supported {
 		return nil, status.Error(codes.FailedPrecondition, "role integration required")
 	}
+	if req.GetMaxClients() < 0 || req.GetClientTimeoutSeconds() < 0 || req.GetOpusBitrate() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid server configuration limits")
+	}
 	request := netproto.ServerConfig{MaxClients: int(req.GetMaxClients()), ClientTimeoutSeconds: int(req.GetClientTimeoutSeconds()), OpusBitrate: int(req.GetOpusBitrate()), OpusFEC: req.GetOpusFec(), OpusDTX: req.GetOpusDtx(), OpusStereo: req.GetOpusStereo()}
 	if !request.ValidLimits() {
 		return nil, status.Error(codes.InvalidArgument, "invalid server configuration limits")

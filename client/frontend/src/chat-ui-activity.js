@@ -10,7 +10,7 @@ import { t } from "./i18n.js";
 import { V, $, app, PAGE, store, unread, pmTabs, flashMsg, setView, openChannelTab } from "./chat-ui.js";
 import { getStore, activeKey, activeChannelID, readChatServerScope, chatServerIsCurrent, subscribed, normalize, attribute, persistSettings } from "./chat-ui-helpers.js";
 import { encryptionBadgeElement, renderBody } from "./chat-ui-render.js";
-import { renderSharedRichText } from "./chat-ui-attachments.js";
+import { renderSharedRichText, bindSharedLinks } from "./chat-ui-attachments.js";
 import { readDMHistoryScope, dmHistoryScopeIsCurrent, dmOwnerIsCurrent, getDMOwner, callDMHistory, knownPeerName, peerName, openPM, renderTabs, dmMsg } from "./chat-ui-views.js";
 
 export function unreadFor(chID) {
@@ -90,6 +90,7 @@ function showMessageReferenceContext(name, messages, target, continueConversatio
     const box = document.createElement("section"); box.className = "dlg message-tools-dialog";
     const heading = document.createElement("h2"); heading.textContent = name;
     const list = document.createElement("div"); list.className = "message-tools-list";
+    bindSharedLinks(list);
     for (const message of messages) {
         const row = document.createElement("article"); row.className = "message-tool-result"; row.dataset.messageId = String(message.id);
         const author = document.createElement("strong"); author.textContent = message.from || "?";

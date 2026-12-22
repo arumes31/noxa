@@ -1262,7 +1262,13 @@ async function sha256(bytes) {
 // The key only selects a local obligation; the core authenticates the message.
 export function initialOneTimeKey(body) {
     if (typeof body !== "string" || body.length > 8192) throw fail("invalid");
-    const bytes = Uint8Array.from(atob(body + "=".repeat((4 - (body.length % 4)) % 4)), ch => ch.charCodeAt(0));
+    let raw;
+    try {
+        raw = atob(body + "=".repeat((4 - (body.length % 4)) % 4));
+    } catch {
+        throw fail("invalid");
+    }
+    const bytes = Uint8Array.from(raw, ch => ch.charCodeAt(0));
     if (bytes.length < 35 || bytes[0] !== 3 || bytes[1] !== 0x0a || bytes[2] !== 32) throw fail("invalid");
     return b64(bytes.subarray(3, 35)).replace(/=+$/, "");
 }

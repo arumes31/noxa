@@ -90,3 +90,15 @@ func TestTWCCIgnoresStatusesBeyondReportedCount(t *testing.T) {
 		require.Len(t, acks, 2, "padding/in-flight packets must not count as lost")
 	}
 }
+
+func TestTWCCRejectsExcessivePacketStatusCount(t *testing.T) {
+	adapter := NewFeedbackAdapter()
+	acks, err := adapter.OnTransportCCFeedback(time.Now(), &rtcp.TransportLayerCC{
+		PacketStatusCount: 20000,
+		PacketChunks: []rtcp.PacketStatusChunk{
+			&rtcp.RunLengthChunk{RunLength: 20000, PacketStatusSymbol: rtcp.TypeTCCPacketNotReceived},
+		},
+	})
+	require.ErrorIs(t, err, errInvalidFeedback)
+	require.Empty(t, acks)
+}

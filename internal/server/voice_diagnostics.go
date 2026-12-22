@@ -196,7 +196,9 @@ func (s *TCPServer) VoiceDiagnosticsHandler() http.Handler {
 			s.mu.RLock()
 			clients = make([]*Client, 0, len(s.clients))
 			for _, client := range s.clients {
-				clients = append(clients, client)
+				if client.isAuthed() {
+					clients = append(clients, client)
+				}
 			}
 			s.mu.RUnlock()
 			sort.Slice(clients, func(i, j int) bool { return clients[i].ID < clients[j].ID })

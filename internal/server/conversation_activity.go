@@ -223,12 +223,14 @@ func (s *TCPServer) relayConversationTyping(ctx context.Context, client *Client,
 // the number of messages, not by the mark_read rate).
 func (s *TCPServer) shareConversationRead(ctx context.Context, backend conversationStore, client *Client, id string, messageID int64) (bool, error) {
 	s.roleMetadataMu.Lock()
-	defer s.roleMetadataMu.Unlock()
 	uid := client.uniqueID()
-	if s.deps.State == nil {
-		return false, nil
+	hidden := s.deps.State == nil
+	if !hidden {
+		member, ok := s.deps.State.GetClient(client.ID)
+		hidden = !ok || s.deps.State.PresenceHidden(member)
 	}
-	if member, ok := s.deps.State.GetClient(client.ID); !ok || s.deps.State.PresenceHidden(member) {
+	s.roleMetadataMu.Unlock()
+	if hidden {
 		return false, nil
 	}
 	receipts, ok := backend.(conversationReceiptStore)

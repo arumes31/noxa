@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"noxa/internal/auth"
 	"noxa/internal/authorization"
 	"noxa/internal/netproto"
 	"noxa/internal/store"
@@ -62,6 +63,12 @@ func (s *TCPServer) handleWebhook(ctx context.Context, client *Client, frame *ne
 		if s.cfg != nil {
 			result.HealthPort, _ = portFromAddress(s.cfg.HealthAddr)
 		}
+		switch r.Action {
+		case "create":
+			s.auditInChannels(ctx, client.UniqueID, "webhook_create", strconv.FormatInt(result.ID, 10), r.Name, r.ChannelID)
+		case "revoke":
+			s.auditInChannels(ctx, client.UniqueID, "webhook_revoke", strconv.FormatInt(result.ID, 10), "", r.ChannelID)
+		}
 		return s.writeCommittedReply(client, netproto.MsgWebhookResult, result)
 	})
 }
@@ -71,6 +78,7 @@ func (s *TCPServer) handleWebhook(ctx context.Context, client *Client, frame *ne
 // front of the existing HTTP listener for remote integrations.
 func (s *TCPServer) IncomingWebhookHandler() http.Handler {
 	active := make(chan struct{}, 16)
+	authLimiter := newChatRateLimiter(10, 3*time.Second)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -99,6 +107,16 @@ func (s *TCPServer) IncomingWebhookHandler() http.Handler {
 		decoder.DisallowUnknownFields()
 		if decoder.Decode(&payload) != nil || decoder.Decode(new(any)) != io.EOF || strings.TrimSpace(payload.Content) == "" || len(payload.Content) > 12000 || !utf8.ValidString(payload.Content) {
 			fail(400)
+			return
+		}
+		remoteHost, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if remoteHost == "" {
+			remoteHost = r.RemoteAddr
+		}
+		sourceKey := "webhook-src:" + auth.SourceAddressKey(remoteHost)
+		if !authLimiter.allow(sourceKey, time.Now()) {
+			w.Header().Set("Retry-After", "3")
+			fail(429)
 			return
 		}
 		if s.deps == nil || s.deps.Auth == nil || s.deps.State == nil || s.chatKeys == nil {
@@ -134,8 +152,6 @@ func (s *TCPServer) IncomingWebhookHandler() http.Handler {
 		var rate store.WebhookIdentity
 		var slowWait time.Duration
 		err = s.withRolePolicy(ctx, func(ctx context.Context) error {
-			s.roleMetadataMu.Lock()
-			defer s.roleMetadataMu.Unlock()
 			evaluator := ctx.Value(roleLeaseKey{}).(roleLease).evaluator
 			var finish func(stored bool)
 			hook, id, body, key, err := backend.DeliverWebhook(ctx, id, hash[:], func(hook store.WebhookIdentity) (string, uint32, error) {

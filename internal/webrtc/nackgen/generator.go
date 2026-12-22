@@ -25,6 +25,14 @@ import (
 
 var errInvalidSize = errors.New("nackgen: size must be a power of two between 64 and 32768")
 
+// maxNackPairs bounds one TransportLayerNack RTCP packet to fit within MTU.
+const maxNackPairs = 250
+
+type nackRing struct {
+	counts []uint8
+	seqs   []uint16
+}
+
 // Option configures a Generator.
 type Option func(*Generator) error
 
@@ -56,7 +64,7 @@ func (f *Factory) NewInterceptor(string) (interceptor.Interceptor, error) {
 		size:          512,
 		interval:      100 * time.Millisecond,
 		receiveLogs:   map[uint32]*receiveLog{},
-		nackCountLogs: map[uint32]map[uint16]uint16{},
+		nackCountLogs: map[uint32]*nackRing{},
 		close:         make(chan struct{}),
 		log:           logging.NewDefaultLoggerFactory().NewLogger("nack_generator"),
 	}
@@ -97,7 +105,7 @@ type Generator struct {
 
 	receiveLogsMu sync.Mutex
 	receiveLogs   map[uint32]*receiveLog
-	nackCountLogs map[uint32]map[uint16]uint16
+	nackCountLogs map[uint32]*nackRing
 }
 
 // BindRTCPWriter starts the NACK loop once per PeerConnection.
@@ -202,30 +210,48 @@ func (g *Generator) collect(senderSSRC uint32, missingBuf, filteredBuf []uint16)
 		}
 		requested := missing
 		if g.maxNacksPerPacket > 0 {
-			// Rebuild the retry counters from the current missing set: entries
-			// for packets that arrived or left the window drop out without a
-			// per-entry search of the missing list.
-			previous := g.nackCountLogs[ssrc]
-			counts := make(map[uint16]uint16, len(missing))
+			// Reuse a fixed ring indexed by seq&(size-1); checking seqs[idx]
+			// discards entries that wrapped without allocating a map per tick.
+			ring := g.nackCountLogs[ssrc]
+			if ring == nil {
+				ring = &nackRing{
+					counts: make([]uint8, g.size),
+					seqs:   make([]uint16, g.size),
+				}
+				g.nackCountLogs[ssrc] = ring
+			}
+			mask := g.size - 1
 			count := 0
 			for _, seq := range missing {
-				n := previous[seq]
+				idx := seq & mask
+				n := uint16(0)
+				if ring.seqs[idx] == seq {
+					n = uint16(ring.counts[idx])
+				} else {
+					ring.seqs[idx] = seq
+					ring.counts[idx] = 0
+				}
 				if n < g.maxNacksPerPacket {
 					filteredBuf[count] = seq
 					count++
 				}
-				counts[seq] = n + 1
+				if n < 255 {
+					ring.counts[idx] = uint8(n + 1)
+				}
 			}
-			g.nackCountLogs[ssrc] = counts
 			if count == 0 {
 				continue
 			}
 			requested = filteredBuf[:count]
 		}
+		pairs := rtcp.NackPairsFromSequenceNumbers(requested)
+		if len(pairs) > maxNackPairs {
+			pairs = pairs[:maxNackPairs]
+		}
 		toSend = append(toSend, &rtcp.TransportLayerNack{
 			SenderSSRC: senderSSRC,
 			MediaSSRC:  ssrc,
-			Nacks:      rtcp.NackPairsFromSequenceNumbers(requested),
+			Nacks:      pairs,
 		})
 	}
 	return toSend

@@ -18,6 +18,18 @@ func (s *TCPServer) reconcileRoleMedia(ctx context.Context, _ *authorization.Rol
 	}
 	s.roleMetadataMu.Lock()
 	defer s.roleMetadataMu.Unlock()
+	for _, member := range s.deps.State.ListClients() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		client, ok := s.clientByID(member.ClientID)
+		if !ok {
+			continue
+		}
+		if member.Status == "invisible" && !after.Evaluate(client.userID(), 0, authorization.Administrator).Allowed {
+			s.deps.State.SetStatus(client.ID, "", member.StatusMessage)
+		}
+	}
 	s.refreshRolePublishers(after)
 	for _, member := range s.deps.State.ListClients() {
 		if err := ctx.Err(); err != nil {
@@ -28,6 +40,7 @@ func (s *TCPServer) reconcileRoleMedia(ctx context.Context, _ *authorization.Rol
 			continue
 		}
 		if !after.Evaluate(client.userID(), member.ChannelID, authorization.Connect).Allowed {
+			s.forgetVoiceConnecting(client.ID)
 			if s.deps.Channels != nil {
 				if _, err := s.deps.Channels.LeaveClient(client.ID); err != nil && !errors.Is(err, state.ErrNotInChannel) && !errors.Is(err, state.ErrClientNotFound) {
 					return err

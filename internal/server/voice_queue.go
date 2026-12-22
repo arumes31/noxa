@@ -43,18 +43,18 @@ func (s *TCPServer) handleVoiceQueue(ctx context.Context, client *Client, frame 
 		}
 		// The metadata barrier serializes queue and membership changes. Check
 		// every member whose state will change before applying any effect.
-		members := s.deps.State.ListClients()
+		members := s.deps.State.ChannelMembers(request.ChannelID)
 		var firstID string
 		var firstOrder uint64
 		if request.Action == "next" {
 			for _, member := range members {
-				if member.ChannelID == request.ChannelID && member.HandRaisedOrder > 0 && (firstOrder == 0 || member.HandRaisedOrder < firstOrder) {
+				if member.HandRaisedOrder > 0 && (firstOrder == 0 || member.HandRaisedOrder < firstOrder) {
 					firstID, firstOrder = member.ClientID, member.HandRaisedOrder
 				}
 			}
 		}
 		for _, member := range members {
-			if member.ChannelID != request.ChannelID || member.ClientID == client.ID {
+			if member.ClientID == client.ID {
 				continue
 			}
 			affected := request.Action == "lower" && member.ClientID == target
@@ -70,8 +70,14 @@ func (s *TCPServer) handleVoiceQueue(ctx context.Context, client *Client, frame 
 		}
 		// A repeated raise or lower (or an empty clear) changes nothing; it
 		// must not cost every connected client a fresh snapshot.
-		if !sameVoiceQueue(members, s.deps.State.ListClients(), request.ChannelID) {
-			s.broadcastEvent(eventVoiceQueueChanged, struct{}{})
+		afterMembers := s.deps.State.ChannelMembers(request.ChannelID)
+		if !sameVoiceQueue(members, afterMembers, request.ChannelID) {
+			actor, actorOK := s.deps.State.GetClient(client.ID)
+			if actorOK && s.deps.State.PresenceHidden(actor) && request.Action != "clear" {
+				s.broadcastToAdmins(ctx, eventVoiceQueueChanged, struct{}{}, client.uniqueID())
+			} else {
+				s.broadcastEvent(eventVoiceQueueChanged, struct{}{})
+			}
 		}
 		if moderating {
 			s.auditInChannels(ctx, client.uniqueID(), "voice_queue_moderated", target, "action="+request.Action, request.ChannelID)

@@ -101,8 +101,9 @@ test("a new hotkey profile starts empty and saves overrides under the native fie
         Object.assign(window.__noxa.state.settings, { hotkey_ptt: "F9", hotkey_mute: "Ctrl+M" });
         window.__noxa.openSettings("hotkeys");
     });
-    page.once("dialog", dialog => dialog.accept("Studio"));
     await page.getByRole("button", { name: "Save as new profile…", exact: true }).click();
+    await page.locator(".dlg-overlay .dlg-input").last().fill("Studio");
+    await page.locator(".dlg-overlay .dlg-ok").last().click();
     await page.locator("#settings-content select").selectOption("Studio");
     await page.locator(".hotkey-capture").nth(1).click();
     await page.keyboard.press("Control+F8");

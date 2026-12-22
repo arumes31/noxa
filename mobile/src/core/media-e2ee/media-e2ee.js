@@ -70,7 +70,7 @@ export class MediaE2EE {
             if (data?.event === "attach-failed") { this.onError(new Error(`Encrypted media transform failed: ${data.error}`)); return; }
             if (data?.event === "hardware-check") { void this.hardwarePollers.get(data.id)?.(); return; }
             if (data?.event === "hardware-ready") { const sender = this.bySenderId.get(data.id); if (sender) this.onKeyframeNeeded(sender, data.pid); return; }
-            if (data?.event === "first-frame") { this.#authenticate(data.id, data.gen); return; }
+            if (data?.event === "first-frame") { this.#authenticate(data.id, data.gen, true); return; }
             const pending = this.pending.get(data?.seq);
             if (!pending) return;
             this.pending.delete(data.seq); clearTimeout(pending.timer);
@@ -258,10 +258,10 @@ export class MediaE2EE {
         scheduled = timer; this.hardwareTimers.add(timer);
     }
 
-    #authenticate(id, gen) {
+    #authenticate(id, gen, fromWorker = false) {
         const receiver = this.byId.get(id);
         const entry = receiver && this.endpoints.get(receiver);
-        if (!entry || entry.authenticated || (entry.gen && gen !== entry.gen)) return;
+        if (!entry || entry.authenticated || (fromWorker && entry.binding) || (entry.gen && gen !== entry.gen)) return;
         entry.authenticated = true;
         // Keyframe after the first authenticated video frame: the script API
         // asks from the worker (sendKeyFrameRequest); the encoded-streams API
@@ -422,6 +422,7 @@ export class MediaE2EE {
         this.hardwareTimers.clear();
         this.hardwarePollers.clear();
         this.bySenderId.clear();
+        this.byId.clear();
         try { this.worker.terminate(); } catch { /* already gone */ }
         for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("Encrypted media session ended")); }
         this.pending.clear();

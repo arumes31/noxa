@@ -81,18 +81,26 @@ func (s *TCPServer) roleWhisperSet(ctx context.Context, client *Client, msg netp
 		}
 		clientIDs := make([]string, 0, len(msg.UniqueIDs))
 		for _, uid := range msg.UniqueIDs {
-			target, ok := s.clientByUniqueID(uid)
+			var picked *Client
+			for _, sid := range s.sessionIDsByUniqueID(uid) {
+				target, ok := s.clientByID(sid)
+				if !ok || target.rulesBlocked() || !s.rolePokeTargetVisible(e, client, target.ID) {
+					continue
+				}
+				destination, _, present := s.deps.State.ClientChannelState(target.ID)
+				if !present || destination <= 0 || !s.roleAllowed(ctx, client, destination, authorization.Whisper) ||
+					!s.roleAllowed(ctx, target, destination, authorization.Connect) || !s.roleAllowed(ctx, target, source, authorization.ViewChannel) {
+					continue
+				}
+				picked = target
+				break
+			}
 			// An invisible member answers exactly like an offline one unless
 			// the sender may see connection information.
-			if !ok || target.rulesBlocked() || !s.rolePokeTargetVisible(e, client, target.ID) {
+			if picked == nil {
 				return authorization.ErrRoleForbidden
 			}
-			destination, _, present := s.deps.State.ClientChannelState(target.ID)
-			if !present || destination <= 0 || !s.roleAllowed(ctx, client, destination, authorization.Whisper) ||
-				!s.roleAllowed(ctx, target, destination, authorization.Connect) || !s.roleAllowed(ctx, target, source, authorization.ViewChannel) {
-				return authorization.ErrRoleForbidden
-			}
-			clientIDs = append(clientIDs, target.ID)
+			clientIDs = append(clientIDs, picked.ID)
 		}
 		for _, destination := range msg.ChannelIDs {
 			if destination <= 0 || !s.roleAllowed(ctx, client, destination, authorization.Whisper) {
@@ -138,7 +146,7 @@ func (s *TCPServer) rolePositionUpdate(ctx context.Context, client *Client, msg 
 	if msg.ChannelID <= 0 || !msg.ValidPosition() {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "invalid position")
 	}
-	return s.roleChannelControl(ctx, client, authorization.Connect, true, func(_ context.Context, channelID int64) error {
+	return s.roleChannelRead(ctx, client, authorization.Connect, true, func(_ context.Context, channelID int64) error {
 		if msg.ChannelID != channelID {
 			return nil
 		}

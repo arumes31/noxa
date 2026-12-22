@@ -384,7 +384,7 @@ func (s *TCPServer) announceLostTakeover(entry *resumeEntry) {
 	}
 	event := userEvent{ClientID: entry.clientID, UniqueID: entry.uniqueID, Nickname: entry.owner.nickname()}
 	if entry.parked.status == "invisible" {
-		s.broadcastToAdmins(eventUserLeft, event, entry.uniqueID)
+		s.broadcastToAdmins(context.Background(), eventUserLeft, event, entry.uniqueID)
 		return
 	}
 	s.broadcastEvent(eventUserLeft, event)

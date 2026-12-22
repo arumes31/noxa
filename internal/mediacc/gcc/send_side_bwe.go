@@ -253,7 +253,9 @@ func (e *SendSideBWE) WriteRTCP(pkts []rtcp.Packet, _ interceptor.Attributes) er
 			}
 			pendingTime := feedbackSentTime.Sub(ack.Arrival)
 			rtt := now.Sub(ack.Departure) - pendingTime
-			feedbackMinRTT = time.Duration(min(int(rtt), int(feedbackMinRTT)))
+			if rtt > 0 && rtt < feedbackMinRTT {
+				feedbackMinRTT = rtt
+			}
 		}
 		if feedbackMinRTT < math.MaxInt {
 			e.delayController.updateRTT(feedbackMinRTT)
@@ -314,6 +316,9 @@ func (e *SendSideBWE) isClosed() bool {
 func (e *SendSideBWE) Close() error {
 	e.closeLock.Lock()
 	defer e.closeLock.Unlock()
+	if e.isClosed() {
+		return nil
+	}
 	e.lock.Lock()
 	if e.videoProbe != nil {
 		e.videoProbe.timer.Stop()
