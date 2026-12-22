@@ -24,7 +24,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lib/pq"
 	"go.uber.org/zap"
 
 	"noxa/internal/auth"
@@ -131,27 +130,9 @@ func run(
 	if err := lease.Check(ctx); err != nil {
 		return fmt.Errorf("checking offline role process lease before registration: %w", err)
 	}
-	uniqueID, err := authSvc.RegisterUser(ctx, nickname, password)
+	uniqueID, err := authSvc.RegisterUserWithFlags(ctx, nickname, password, bot, integration, scopes)
 	if err != nil {
 		return err
-	}
-
-	if bot {
-		if _, err := dbStore.DB().ExecContext(ctx, `UPDATE users SET is_bot = TRUE WHERE unique_id = $1`, uniqueID); err != nil {
-			return fmt.Errorf("marking bot identity: %w", err)
-		}
-	}
-
-	if integration {
-		// Enablement and the scope ceiling are one statement: an account can
-		// never become an integration without the ceiling it was given.
-		var ceiling any // NULL: no ceiling
-		if scopes != nil {
-			ceiling = pq.StringArray(scopes)
-		}
-		if _, err := dbStore.DB().ExecContext(ctx, `UPDATE users SET integration_enabled = TRUE, integration_scopes = $2 WHERE unique_id = $1`, uniqueID, ceiling); err != nil {
-			return fmt.Errorf("enabling integration identity: %w", err)
-		}
 	}
 	if err := lease.Check(ctx); err != nil {
 		return fmt.Errorf("checking offline role process lease after registration: %w", err)

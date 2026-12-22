@@ -51,10 +51,9 @@ func run(ctx context.Context, timeout time.Duration) (runErr error) {
 		return fmt.Errorf("initializing logger: %w", err)
 	}
 	defer func() {
-		if err := logger.Sync(); err != nil {
+		if err := logger.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
 			// Sync commonly returns EINVAL for console streams even though all
-			// bytes were written. Surface it without turning a successful schema
-			// migration into a failed command.
+			// bytes were written. Surface other failures without failing the migration.
 			fmt.Fprintf(os.Stderr, "noxa-migrate: syncing logger: %v\n", err)
 		}
 	}()
