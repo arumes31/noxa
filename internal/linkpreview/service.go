@@ -100,19 +100,25 @@ type cacheEntry struct {
 	result  netproto.LinkPreviewResult
 	expires time.Time
 }
+type previewCall struct {
+	done   chan struct{}
+	result netproto.LinkPreviewResult
+	err    error
+}
 type Service struct {
-	mu     sync.Mutex
-	cache  map[netproto.LinkPreviewRequest]cacheEntry
-	slots  chan struct{}
-	hosts  map[string]struct{} // sites with a fetch in flight; mu guards it
-	client *http.Client
+	mu       sync.Mutex
+	cache    map[netproto.LinkPreviewRequest]cacheEntry
+	inflight map[netproto.LinkPreviewRequest]*previewCall
+	slots    chan struct{}
+	hosts    map[string]struct{} // sites with a fetch in flight; mu guards it
+	client   *http.Client
 }
 
 // previewTimeout bounds one preview, thumbnail included.
 const previewTimeout = 6 * time.Second
 
 func New() *Service {
-	return &Service{cache: make(map[netproto.LinkPreviewRequest]cacheEntry), slots: make(chan struct{}, 8), hosts: make(map[string]struct{}), client: newHTTPClient()}
+	return &Service{cache: make(map[netproto.LinkPreviewRequest]cacheEntry), inflight: make(map[netproto.LinkPreviewRequest]*previewCall), slots: make(chan struct{}, 8), hosts: make(map[string]struct{}), client: newHTTPClient()}
 }
 
 // siteKey names the site a web or image preview fetches, so one slow site
@@ -189,14 +195,39 @@ func (s *Service) Preview(ctx context.Context, r netproto.LinkPreviewRequest) (n
 		return empty, errUnavailable
 	}
 	s.mu.Lock()
-	cached, ok := s.cache[r]
-	s.mu.Unlock()
-	if ok && time.Now().Before(cached.expires) {
+	if cached, ok := s.cache[r]; ok && time.Now().Before(cached.expires) {
+		s.mu.Unlock()
 		return cached.result, nil
+	}
+	if call, waiting := s.inflight[r]; waiting {
+		s.mu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return empty, errUnavailable
+			}
+			return call.result, nil
+		case <-ctx.Done():
+			return empty, errUnavailable
+		}
+	}
+	call := &previewCall{done: make(chan struct{})}
+	if s.inflight == nil {
+		s.inflight = make(map[netproto.LinkPreviewRequest]*previewCall)
+	}
+	s.inflight[r] = call
+	s.mu.Unlock()
+	finish := func(res netproto.LinkPreviewResult, err error) (netproto.LinkPreviewResult, error) {
+		call.result, call.err = res, err
+		s.mu.Lock()
+		delete(s.inflight, r)
+		s.mu.Unlock()
+		close(call.done)
+		return res, err
 	}
 	if site := siteKey(r); site != "" {
 		if !s.admitSite(site) {
-			return empty, errUnavailable
+			return finish(empty, errUnavailable)
 		}
 		hold := &siteHold{s: s, sites: []string{site}}
 		defer hold.release()
@@ -206,13 +237,13 @@ func (s *Service) Preview(ctx context.Context, r netproto.LinkPreviewRequest) (n
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
 	default:
-		return empty, errUnavailable
+		return finish(empty, errUnavailable)
 	}
-	ctx, cancel := context.WithTimeout(ctx, previewTimeout)
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), previewTimeout)
 	defer cancel()
-	result, err := s.fetch(ctx, r)
+	result, err := s.fetch(fetchCtx, r)
 	if err != nil {
-		return empty, errUnavailable
+		return finish(empty, errUnavailable)
 	}
 	s.mu.Lock()
 	if len(s.cache) >= 64 {
@@ -223,7 +254,7 @@ func (s *Service) Preview(ctx context.Context, r netproto.LinkPreviewRequest) (n
 	}
 	s.cache[r] = cacheEntry{result: result, expires: time.Now().Add(time.Minute)}
 	s.mu.Unlock()
-	return result, nil
+	return finish(result, nil)
 }
 func (s *Service) fetch(ctx context.Context, r netproto.LinkPreviewRequest) (netproto.LinkPreviewResult, error) {
 	var result netproto.LinkPreviewResult

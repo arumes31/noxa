@@ -71,39 +71,48 @@ func proxyDialAddr(u *url.URL) string {
 	return strings.ToLower(net.JoinHostPort(u.Hostname(), port))
 }
 
+type proxyRoundTripper struct {
+	proxy   func(*http.Request) (*url.URL, error)
+	direct  *http.Transport
+	proxied *http.Transport
+}
+
+func (rt *proxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	p, err := rt.proxy(req)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return rt.direct.RoundTrip(req)
+	}
+	if !proxyTargetAllowed(req.URL.Hostname()) {
+		return nil, errDestinationNotPublic
+	}
+	clone := rt.proxied.Clone()
+	clone.Proxy = http.ProxyURL(p)
+	return clone.RoundTrip(req)
+}
+
 func newDeliveryClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
-	direct := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	guarded := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: publicOnlyControl}
-	// Only connections to an operator-configured egress proxy skip the
-	// address check; every other dial (including NO_PROXY destinations when
-	// a proxy is configured) stays public-only.
-	var proxies sync.Map
-	return &http.Client{
-		Timeout:       15 * time.Second,
-		CheckRedirect: noRedirects,
-		Transport: &http.Transport{
-			Proxy: func(req *http.Request) (*url.URL, error) {
-				p, err := proxy(req)
-				if err != nil || p == nil {
-					return p, err
-				}
-				if !proxyTargetAllowed(req.URL.Hostname()) {
-					return nil, errDestinationNotPublic
-				}
-				proxies.Store(proxyDialAddr(p), struct{}{})
-				return p, nil
-			},
-			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-				if _, ok := proxies.Load(strings.ToLower(address)); ok {
-					return direct.DialContext(ctx, network, address)
-				}
-				return guarded.DialContext(ctx, network, address)
-			},
+	directDial := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	guardedDial := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: publicOnlyControl}
+	base := func(dial func(context.Context, string, string) (net.Conn, error)) *http.Transport {
+		return &http.Transport{
+			DialContext:           dial,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          32,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 10 * time.Second,
+		}
+	}
+	return &http.Client{
+		Timeout:       15 * time.Second,
+		CheckRedirect: noRedirects,
+		Transport: &proxyRoundTripper{
+			proxy:   proxy,
+			direct:  base(guardedDial.DialContext),
+			proxied: base(directDial.DialContext),
 		},
 	}
 }

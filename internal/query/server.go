@@ -73,9 +73,11 @@ type Server struct {
 	stopCh   chan struct{}
 	wg       sync.WaitGroup
 
-	mu           sync.Mutex
-	conns        map[net.Conn]struct{}
-	loginLimiter *auth.LoginFailureLimiter
+	mu             sync.Mutex
+	closed         bool
+	conns          map[net.Conn]struct{}
+	connsBySource  map[string]int
+	loginLimiter   *auth.LoginFailureLimiter
 	loginNow     func() time.Time
 	metrics      metrics.Sink
 }
@@ -158,7 +160,14 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("query listen on %s: %w", s.Addr, err)
 	}
+	s.mu.Lock()
 	s.listener = ln
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
+	s.mu.Unlock()
 	s.logger.Info("ServerQuery listener started", zap.String("addr", s.Addr))
 
 	go func() {
@@ -186,17 +195,23 @@ func (s *Server) Start(ctx context.Context) error {
 			_ = conn.Close()
 			continue
 		}
-		if !s.registerConn(conn) {
+		source, admitted, closed := s.registerConn(conn)
+		if closed {
+			_ = conn.Close()
+			return nil
+		}
+		if !admitted {
 			s.logger.Warn("query connection refused: too many connections",
 				zap.String("remote", conn.RemoteAddr().String()))
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			_, _ = io.WriteString(conn, errorLine(errTooManyConnections, "too many connections"))
 			_ = conn.Close()
 			continue
 		}
 
-		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+			defer s.unregisterConn(conn, source)
 			s.serve(ctx, conn)
 		}()
 	}
@@ -207,15 +222,21 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) Close() error {
 	var err error
 	s.stopOnce.Do(func() {
-		close(s.stopCh)
-		if s.listener != nil {
-			err = s.listener.Close()
-		}
 		s.mu.Lock()
+		s.closed = true
+		close(s.stopCh)
+		ln := s.listener
+		conns := make([]net.Conn, 0, len(s.conns))
 		for conn := range s.conns {
-			_ = conn.Close()
+			conns = append(conns, conn)
 		}
 		s.mu.Unlock()
+		if ln != nil {
+			err = ln.Close()
+		}
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
 	})
 	s.wg.Wait()
 	return err
@@ -240,22 +261,43 @@ func (s *Server) sourceAllowed(conn net.Conn) bool {
 	return false
 }
 
-// registerConn adds conn to the active set if below the cap.
-func (s *Server) registerConn(conn net.Conn) bool {
+// maxQueryConnsPerSource keeps one source from holding every ServerQuery slot.
+const maxQueryConnsPerSource = 4
+
+// registerConn adds conn to the active set if below the global and per-source
+// caps and Close has not started, incrementing wg atomically under s.mu.
+func (s *Server) registerConn(conn net.Conn) (source string, admitted, closed bool) {
+	source = auth.SourceAddressKey(auth.HostOnly(conn.RemoteAddr().String()))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.conns) >= s.MaxConns {
-		return false
+	if s.closed {
+		return "", false, true
+	}
+	perSource := min(maxQueryConnsPerSource, s.MaxConns)
+	if len(s.conns) >= s.MaxConns || (perSource > 0 && s.connsBySource[source] >= perSource) {
+		return "", false, false
+	}
+	if s.connsBySource == nil {
+		s.connsBySource = make(map[string]int)
 	}
 	s.conns[conn] = struct{}{}
-	return true
+	s.connsBySource[source]++
+	s.wg.Add(1)
+	return source, true, false
 }
 
 // unregisterConn removes conn from the active set.
-func (s *Server) unregisterConn(conn net.Conn) {
+func (s *Server) unregisterConn(conn net.Conn, source string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.conns, conn)
+	if _, ok := s.conns[conn]; ok {
+		delete(s.conns, conn)
+		if s.connsBySource[source] <= 1 {
+			delete(s.connsBySource, source)
+		} else {
+			s.connsBySource[source]--
+		}
+	}
 }
 
 // serve handles one query connection for its lifetime.
@@ -265,7 +307,6 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 			s.logger.Debug("closing query connection", zap.Error(err))
 		}
 	}()
-	defer s.unregisterConn(conn)
 
 	s.logger.Debug("query connection accepted", zap.String("remote", conn.RemoteAddr().String()))
 
@@ -289,11 +330,29 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 	})
 }
 
+const preAuthTimeout = 30 * time.Second
+
 // runSession is the transport-agnostic command loop shared by the raw TCP
 // port and the SSH transport (224).
 func (s *Server) runSession(ctx context.Context, sess *session) {
+	authDeadline := time.Time{}
+	if !sess.authed {
+		authDeadline = time.Now().Add(preAuthTimeout)
+	}
 	for {
-		sess.armIdleTimeout(s.IdleTimeout)
+		if !sess.authed && !authDeadline.IsZero() {
+			remaining := time.Until(authDeadline)
+			if remaining <= 0 {
+				return
+			}
+			timeout := remaining
+			if s.IdleTimeout > 0 && s.IdleTimeout < timeout {
+				timeout = s.IdleTimeout
+			}
+			sess.armIdleTimeout(timeout)
+		} else {
+			sess.armIdleTimeout(s.IdleTimeout)
+		}
 
 		line, err := readQueryLine(sess.r, s.MaxLineLength)
 		if err != nil {

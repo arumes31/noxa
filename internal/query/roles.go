@@ -38,12 +38,12 @@ func (s *Server) roleBackend() RoleIntegrationBackend {
 	return b
 }
 
-func (s *Server) roleLogin(ctx context.Context, sess *session, b RoleIntegrationBackend, identifier, password string, attempt *auth.LoginAttempt, successScopes ...string) bool {
+func (s *Server) roleLogin(ctx context.Context, sess *session, b RoleIntegrationBackend, transport, identifier, password string, attempt *auth.LoginAttempt, successScopes ...string) bool {
 	sess.authed, sess.username, sess.principal = false, "", auth.IntegrationPrincipal{}
 	p, err := b.AuthenticateIntegration(ctx, identifier, password, sess.remoteIP)
 	if errors.Is(err, auth.ErrIntegrationDenied) {
 		attempt.Fail()
-		s.RecordAuthFailure("query", "invalid_credentials")
+		s.RecordAuthFailure(transport, "invalid_credentials")
 		return s.write(sess, errorLine(errLoginFailed, "invalid loginname or password"))
 	}
 	if err != nil {
@@ -74,12 +74,13 @@ func (s *Server) executeRoleRead(ctx context.Context, sess *session, b RoleInteg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if sess.roleWriteMu != nil {
-		sess.roleWriteMu.Lock()
-		defer sess.roleWriteMu.Unlock()
-	}
 	writing := false
-	err := b.WithIntegrationSnapshot(ctx, sess.principal, func(ctx context.Context, snapshot *broadcast.TreeSnapshot) error {
+	err := func() error {
+		if sess.roleWriteMu != nil {
+			sess.roleWriteMu.Lock()
+			defer sess.roleWriteMu.Unlock()
+		}
+		return b.WithIntegrationSnapshot(ctx, sess.principal, func(ctx context.Context, snapshot *broadcast.TreeSnapshot) error {
 		var out strings.Builder
 		check := func() error {
 			if err := ctx.Err(); err != nil {
@@ -149,7 +150,8 @@ func (s *Server) executeRoleRead(ctx context.Context, sess *session, b RoleInteg
 		}
 		writing = true
 		return writeIntegrationResponse(ctx, sess, out.String())
-	})
+		})
+	}()
 	if err == nil {
 		return true
 	}
