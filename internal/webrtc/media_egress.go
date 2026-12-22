@@ -110,8 +110,8 @@ func (s *pubSlot) enqueueMedia(pkt *rtp.Packet, ticket mediaTicket) (bool, error
 // mediaEgressRegistry associates Pion sender bindings with router outputs.
 // Ticket IDs are process-local and never reused, including after ReplaceTrack.
 type mediaEgressRegistry struct {
-	mu      sync.Mutex
-	next    uint64
+	mu      sync.RWMutex
+	next    atomic.Uint64
 	streams map[string]*mediaEgressStream
 }
 
@@ -178,13 +178,15 @@ func (s *mediaEgressStream) videoDrain(extra int) (drain time.Duration, ok bool)
 }
 
 func (r *mediaEgressRegistry) ticketID() uint64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.next == ^uint64(0) {
-		return 0
+	for {
+		cur := r.next.Load()
+		if cur == ^uint64(0) {
+			return 0
+		}
+		if r.next.CompareAndSwap(cur, cur+1) {
+			return cur + 1
+		}
 	}
-	r.next++
-	return r.next
 }
 
 func (s *mediaEgressStream) prepare(pkt *rtp.Packet, ticket mediaTicket) (rtp.Packet, bool) {

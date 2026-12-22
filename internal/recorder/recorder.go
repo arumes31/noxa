@@ -592,13 +592,18 @@ func (r *Recorder) start(ctx context.Context, channelID int64, router TapRouter,
 			return nil, errors.New("recording directory changed during channel session")
 		}
 	}
-	audioPort, err := freeUDPPort()
-	if err != nil {
-		return nil, fmt.Errorf("allocating audio port: %w", err)
+	audioPort, videoPort := 0, 0
+	if kind != "video" {
+		audioPort, err = freeUDPPortAvoiding(0)
+		if err != nil {
+			return nil, fmt.Errorf("allocating audio port: %w", err)
+		}
 	}
-	videoPort, err := freeUDPPort()
-	if err != nil {
-		return nil, fmt.Errorf("allocating video port: %w", err)
+	if kind != "audio" {
+		videoPort, err = freeUDPPortAvoiding(audioPort)
+		if err != nil {
+			return nil, fmt.Errorf("allocating video port: %w", err)
+		}
 	}
 
 	startedAt := r.now().UTC()
@@ -714,25 +719,41 @@ func (r *Recorder) start(ctx context.Context, channelID int64, router TapRouter,
 		return nil, abort(fmt.Errorf("recording root changed while starting ffmpeg: %w", err), true, nil)
 	}
 
-	audioTap, err := NewTap(audioPort)
-	if err != nil {
-		return nil, abort(fmt.Errorf("audio tap: %w", err), true, nil)
+	var audioTap *Tap
+	if kind != "video" {
+		audioTap, err = NewTap(audioPort)
+		if err != nil {
+			return nil, abort(fmt.Errorf("audio tap: %w", err), true, nil)
+		}
 	}
-	videoTap, err := NewBufferedTap(videoPort, videoRingBytes)
-	if err != nil {
-		_ = audioTap.Close()
-		return nil, abort(fmt.Errorf("video tap: %w", err), true, nil)
+	var videoTap *BufferedTap
+	if kind != "audio" {
+		videoTap, err = NewBufferedTap(videoPort, videoRingBytes)
+		if err != nil {
+			if audioTap != nil {
+				_ = audioTap.Close()
+			}
+			return nil, abort(fmt.Errorf("video tap: %w", err), true, nil)
+		}
 	}
 	if err := startState.ctx.Err(); err != nil {
-		_ = audioTap.Close()
-		_ = videoTap.Abort()
+		if audioTap != nil {
+			_ = audioTap.Close()
+		}
+		if videoTap != nil {
+			_ = videoTap.Abort()
+		}
 		return nil, abort(r.startCancellationError(
 			fmt.Errorf("recording request canceled during startup: %w", err)), true, nil)
 	}
 	select {
 	case <-processResult.done:
-		_ = audioTap.Close()
-		_ = videoTap.Abort()
+		if audioTap != nil {
+			_ = audioTap.Close()
+		}
+		if videoTap != nil {
+			_ = videoTap.Abort()
+		}
 		cleanupErr := abort(nil, false, nil)
 		waitErr := processResult.err
 		if waitErr == nil {
@@ -1560,14 +1581,25 @@ func tapID(channelID int64, generation uint64) string {
 	return fmt.Sprintf("recorder:%d:%d", channelID, generation)
 }
 
-// freeUDPPort finds an available loopback UDP port. There is an inherent
-// race between releasing the port and ffmpeg binding it; acceptable for the
-// loopback recording path.
-func freeUDPPort() (int, error) {
-	l, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	if err != nil {
-		return 0, err
+// freeUDPPortAvoiding finds an available loopback UDP port below 65535
+// whose (port, port+1) RTP/RTCP pair does not overlap (avoid, avoid+1).
+func freeUDPPortAvoiding(avoid int) (int, error) {
+	var held []*net.UDPConn
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+	for range 32 {
+		l, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			return 0, err
+		}
+		port := l.LocalAddr().(*net.UDPAddr).Port
+		if port < 65535 && (avoid == 0 || (port != avoid && port != avoid+1 && port+1 != avoid)) {
+			return port, l.Close()
+		}
+		held = append(held, l)
 	}
-	port := l.LocalAddr().(*net.UDPAddr).Port
-	return port, l.Close()
+	return 0, errors.New("could not find non-overlapping UDP port pair")
 }
