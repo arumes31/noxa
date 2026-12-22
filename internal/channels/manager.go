@@ -211,7 +211,7 @@ func (m *ChannelManager) LoadIntoState(ctx context.Context) (int, error) {
 	var temporaryIDs []int64
 	for _, ch := range persisted {
 		m.state.AddChannel(ch)
-		if ChannelType(ch.ChannelType) == ChannelTypeTemporary {
+		if ch.ChannelType == int(ChannelTypeTemporary) {
 			temporaryIDs = append(temporaryIDs, ch.ChannelID)
 		}
 	}

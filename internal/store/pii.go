@@ -107,6 +107,7 @@ func LoadOrCreatePIICipher(path string) (*PIICipher, error) {
 		return nil, fmt.Errorf("creating PII key: %w", err)
 	}
 	if runtime.GOOS != "windows" {
+		// #nosec G304 -- dirPath is filepath.Dir of the configured PII key file path.
 		dir, err := os.Open(dirPath)
 		if err != nil {
 			return nil, fmt.Errorf("opening PII key directory for sync: %w", err)
