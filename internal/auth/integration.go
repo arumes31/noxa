@@ -115,5 +115,9 @@ func sameBanIP(stored, peer string) bool {
 	if aErr != nil || bErr != nil {
 		return stored == peer
 	}
-	return a.Unmap().WithZone("") == b.Unmap().WithZone("")
+	au, bu := a.Unmap(), b.Unmap()
+	if au.Zone() != "" && bu.Zone() != "" && au.Zone() != bu.Zone() {
+		return false
+	}
+	return au.WithZone("") == bu.WithZone("")
 }

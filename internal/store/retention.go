@@ -30,6 +30,10 @@ func (s *Store) PruneExpiredData(ctx context.Context, now time.Time) error {
 		// Audit events expire through an owner-rights function with a fixed
 		// 180-day floor; the serving role cannot delete or rewrite them directly.
 		{"audit log", `SELECT public.noxa_prune_audit_log($1, $2)`, audit},
+		{"daily audit summary", `WITH gone AS (DELETE FROM audit_log_daily WHERE (day, action, target) IN (
+			SELECT day, action, target FROM audit_log_daily WHERE day < $1
+			ORDER BY day, action, target LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING 1)
+			SELECT count(*) FROM gone`, audit.Truncate(24 * time.Hour)},
 	}
 	var failed error
 	done := make([]bool, len(sets))
