@@ -396,7 +396,13 @@ const (
 type spoolWait struct {
 	client      *Client
 	from, msgID string
+	at          time.Time
 }
+
+const (
+	spoolAwaitTTL      = 24 * time.Hour
+	spoolAwaitMaxStale = 10000
+)
 
 // sessionPendingSpool is implemented by spools that can select, in the
 // database, only the offline messages a given session can open.
@@ -500,14 +506,18 @@ func (s *TCPServer) ackSpooled(ctx context.Context, client *Client, fromUniqueID
 
 // forgetSpoolWaits releases a closed session from the receipts it still
 // awaited. The entry stays as the record that the row was already written
-// once, so the next session's replay marks it delivered; the map is bounded by
-// the pending rows of the mailbox quota.
+// once, so the next session's replay marks it delivered; detached entries past
+// spoolAwaitTTL are pruned to keep memory bounded.
 func (s *TCPServer) forgetSpoolWaits(client *Client) {
+	now := time.Now()
 	s.spoolAwaitMu.Lock()
 	for id, w := range s.spoolAwait {
 		if w.client == client {
 			w.client = nil
+			w.at = now
 			s.spoolAwait[id] = w
+		} else if w.client == nil && !w.at.IsZero() && now.Sub(w.at) > spoolAwaitTTL {
+			delete(s.spoolAwait, id)
 		}
 	}
 	s.spoolAwaitMu.Unlock()
@@ -520,6 +530,7 @@ func (s *TCPServer) awaitSpoolReceipt(client *Client, m store.SpooledMessage, us
 	if m.ClientMsgID == "" || m.DMAction != "" || m.FromUserID == userID {
 		return false, false
 	}
+	now := time.Now()
 	s.spoolAwaitMu.Lock()
 	defer s.spoolAwaitMu.Unlock()
 	if prev, tried := s.spoolAwait[m.ID]; tried {
@@ -531,8 +542,14 @@ func (s *TCPServer) awaitSpoolReceipt(client *Client, m store.SpooledMessage, us
 	}
 	if s.spoolAwait == nil {
 		s.spoolAwait = map[int64]spoolWait{}
+	} else if len(s.spoolAwait) >= spoolAwaitMaxStale {
+		for id, w := range s.spoolAwait {
+			if w.client == nil && !w.at.IsZero() && now.Sub(w.at) > spoolAwaitTTL {
+				delete(s.spoolAwait, id)
+			}
+		}
 	}
-	s.spoolAwait[m.ID] = spoolWait{client: client, from: m.FromUniqueID, msgID: m.ClientMsgID}
+	s.spoolAwait[m.ID] = spoolWait{client: client, from: m.FromUniqueID, msgID: m.ClientMsgID, at: now}
 	return true, false
 }
 

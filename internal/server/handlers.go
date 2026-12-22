@@ -156,7 +156,7 @@ func (s *TCPServer) broadcastEvent(eventType string, payload any) {
 // may see it (381): ViewConnectionInfo, or the member's own other sessions.
 // Others must not even get the (unchanged) snapshot it would cause, whose
 // arrival times the hidden member's presence.
-func (s *TCPServer) broadcastToAdmins(eventType string, payload userEvent, uniqueID string) {
+func (s *TCPServer) broadcastToAdmins(ctx context.Context, eventType string, payload any, uniqueID string) {
 	if s.deps == nil || s.deps.Broadcast == nil {
 		return
 	}
@@ -169,20 +169,37 @@ func (s *TCPServer) broadcastToAdmins(eventType string, payload userEvent, uniqu
 	if err != nil {
 		return
 	}
+	if ctx != nil {
+		if lease, ok := ctx.Value(roleLeaseKey{}).(roleLease); ok && lease.evaluator != nil {
+			s.deliverToAdmins(s.authedClients(), raw, uniqueID, lease.evaluator)
+			return
+		}
+	}
+	clients := s.authedClients()
+	_ = s.deps.Authority.WithPolicy(context.Background(), func(e *authorization.RoleEvaluator) error {
+		s.deliverToAdmins(clients, raw, uniqueID, e)
+		return nil
+	})
+}
+
+func (s *TCPServer) authedClients() []*Client {
 	s.mu.RLock()
 	clients := make([]*Client, 0, len(s.clients))
 	for _, c := range s.clients {
-		clients = append(clients, c)
+		if c.isAuthed() {
+			clients = append(clients, c)
+		}
 	}
 	s.mu.RUnlock()
-	_ = s.deps.Authority.WithPolicy(context.Background(), func(e *authorization.RoleEvaluator) error {
-		for _, c := range clients {
-			if c.uniqueID() == uniqueID || e.Evaluate(c.userID(), 0, authorization.ViewConnectionInfo).Allowed {
-				_ = s.deps.Broadcast.BroadcastToClient(c.ID, raw)
-			}
+	return clients
+}
+
+func (s *TCPServer) deliverToAdmins(clients []*Client, raw []byte, uniqueID string, e *authorization.RoleEvaluator) {
+	for _, c := range clients {
+		if c.uniqueID() == uniqueID || e.Evaluate(c.userID(), 0, authorization.ViewConnectionInfo).Allowed {
+			_ = s.deps.Broadcast.BroadcastToClient(c.ID, raw)
 		}
-		return nil
-	})
+	}
 }
 
 // eventEnvelope wraps payload in the {"type": ..., "data": ...} envelope used

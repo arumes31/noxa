@@ -49,10 +49,8 @@ func (s *TCPServer) handleConversation(ctx context.Context, client *Client, fram
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "sign in and accept the rules to use private groups")
 		}
 		request.DeviceID = client.currentDeviceID()
-		if request.Action == "send" {
-			if err := s.checkConversationDevices(ctx, client, request); err != nil {
-				return err
-			}
+		if s.deps == nil {
+			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "private groups unavailable")
 		}
 		backend, ok := s.deps.Chat.(conversationStore)
 		if !ok {
@@ -67,6 +65,11 @@ func (s *TCPServer) handleConversation(ctx context.Context, client *Client, fram
 					Code: errCodeMalformed, Message: "group rate limit exceeded",
 					OriginType: uint16(requestOrigin(ctx)), RetryAfterMS: retry.Milliseconds() + 1,
 				})
+			}
+		}
+		if request.Action == "send" {
+			if err := s.checkConversationDevices(ctx, client, request); err != nil {
+				return err
 			}
 		}
 		calls := s.conversationCallSnapshot()

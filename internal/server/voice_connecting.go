@@ -4,6 +4,8 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
@@ -34,7 +36,7 @@ func (s *TCPServer) markVoiceConnecting(clientID string, announce bool) {
 	s.connecting.since[clientID] = now
 	s.connecting.mu.Unlock()
 	if announce {
-		s.announceConnectingFlip()
+		s.announceConnectingFlipFor(clientID)
 	}
 	time.AfterFunc(voiceConnectGrace, func() { s.clearVoiceConnecting(clientID, now) })
 }
@@ -50,7 +52,7 @@ func (s *TCPServer) clearVoiceConnecting(clientID string, since time.Time) {
 	}
 	delete(s.connecting.since, clientID)
 	s.connecting.mu.Unlock()
-	s.announceConnectingFlip()
+	s.announceConnectingFlipFor(clientID)
 }
 
 // forgetVoiceConnecting drops the mark silently (leave, disconnect): the
@@ -83,11 +85,23 @@ func (s *TCPServer) onPeerState(clientID string, connected bool) {
 	}
 }
 
-// announceConnectingFlip refreshes every recipient's filtered snapshot once.
-func (s *TCPServer) announceConnectingFlip() {
-	if s.deps != nil && s.deps.Broadcast != nil {
-		s.deps.Broadcast.BroadcastEvent(roleResyncDelivery, []byte("{}"))
+// announceConnectingFlipFor refreshes snapshots scoped to admins when the
+// toggling member is presence-hidden, avoiding timing leaks to non-admins.
+func (s *TCPServer) announceConnectingFlipFor(clientID string) {
+	if s.deps == nil || s.deps.Broadcast == nil {
+		return
 	}
+	if s.deps.State != nil {
+		member, ok := s.deps.State.GetClient(clientID)
+		if !ok {
+			return
+		}
+		if s.deps.State.PresenceHidden(member) {
+			s.broadcastToAdmins(context.Background(), roleResyncDelivery, json.RawMessage("{}"), member.UniqueID)
+			return
+		}
+	}
+	s.deps.Broadcast.BroadcastEvent(roleResyncDelivery, []byte("{}"))
 }
 
 // decorateConnecting marks channel members still connecting their voice.
