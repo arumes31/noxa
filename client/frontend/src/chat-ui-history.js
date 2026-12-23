@@ -146,7 +146,8 @@ function returnToPresent(key = activeKey()) {
     return true;
 }
 
-async function jumpToMessage(id, unavailableKey = "chat.messageUnavailable") {
+// wanted lets a caller withdraw the jump (a newer destination) while it loads.
+async function jumpToMessage(id, unavailableKey = "chat.messageUnavailable", wanted = () => true) {
     // An empty key reports failure to the caller only (it has a fallback).
     const unavailable = () => { if (unavailableKey) V().toast(t(unavailableKey), "info", "alert"); return false; };
     if (flashMsg(id)) return true;
@@ -159,7 +160,7 @@ async function jumpToMessage(id, unavailableKey = "chat.messageUnavailable") {
     if (!st.loaded || st.loading || st.end || !oldestID() || id >= oldestID()) return unavailable();
     const scope = captureScope(readChatServerScope);
     const epoch = st.epoch || 0;
-    const stillHere = () => chatServerIsCurrent(scope) && activeKey() === key && store.get(key) === st && (st.epoch || 0) === epoch;
+    const stillHere = () => wanted() && chatServerIsCurrent(scope) && activeKey() === key && store.get(key) === st && (st.epoch || 0) === epoch;
     st.loading = true;
     V().toast(t("chat.jumpLoading"), "info", "alert", { announce: false, record: false });
     let windowed = false;

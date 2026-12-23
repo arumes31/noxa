@@ -92,7 +92,7 @@ export async function jumpMessageReference(reference, options = {}) {
         if (flashMsg(targetID)) return;
         await ensureHistory(activeKey());
         if (!chatServerIsCurrent(scope) || !destinationCurrent()) return;
-        if (onScreen() && await jumpToMessage(targetID, "")) return;
+        if (onScreen() && await jumpToMessage(targetID, "", destinationCurrent)) return;
         if (!chatServerIsCurrent(scope) || !destinationCurrent()) return;
     }
     const messages = [...page.messages].reverse().map(message => attribute(normalize(message, channelID)));
