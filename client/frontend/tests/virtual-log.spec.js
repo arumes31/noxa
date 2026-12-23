@@ -199,6 +199,29 @@ test("a jump far back opens a window around the message and pages back to the pr
     expect(new Set(ids).size).toBe(ids.length);
 });
 
+test("a notification for a message outside the loaded range opens it in the log, not in a dialog", async ({ page }) => {
+    await setupHistory(page, { latest: [1, 200], firstPage: 50, around: [50, 149], after: 200 });
+    await openChannel(page);
+    await expect(page.locator('#chat-log .msg[data-msg-id="200"]')).toBeVisible();
+    await page.evaluate(() => {
+        // The notification's destination is checked against the tab and its identity.
+        window.__noxa.state.myUniqueID = "me";
+        const app = window.go.main.App;
+        window.go.main.App = new Proxy(app, { get(target, key) {
+            if (key === "ListTabs") return async () => [{ id: "server-a", connected: true }];
+            if (key === "SessionInfoForTab") return async () => ({ connected: true, client_id: "member-a" });
+            if (key === "DMHistoryContextForTab") return async () => ({ tab_id: "server-a", identity_uid: "me" });
+            return target[key];
+        } });
+        window.__noxaPolish.recordNotification("mention", "Old mention", { reference: { kind: "channel", channel_id: 1, message_id: 100 } });
+        window.__noxaPolish.openNotifCenter();
+    });
+    await page.locator(".nc-row").filter({ hasText: "Old mention" }).click();
+    await expect(page.locator('#chat-log .msg[data-msg-id="100"]')).toHaveClass(/flash/);
+    await expect(page.locator(".message-tools-dialog")).toHaveCount(0);
+    expect(await page.evaluate(() => window.__virtual.calls.filter(call => call[0] === "around"))).toEqual([["around", 100, 100]]);
+});
+
 async function jumpViaPin(page, id) {
     await page.evaluate(id => { window.__virtual.pins = { pins: [{ message_id: id, message: { body: `history ${id}`, from_nickname: "Bene" } }] }; }, id);
     await page.locator("#chat-pins-btn").evaluate(button => button.click());
