@@ -182,6 +182,6 @@ Task 1c-i adds `retire_prekey`, invoking vodozemac 0.11.2 low-level
 `remove_one_time_key` on a candidate account. Only authoritative unused-key closure
 permits committing that candidate. Public expiry alone never does. `delete` joins
 `message` and `edit` as an authenticated binding purpose. Canonical WASM is
-466477 bytes, SHA-256 `d9251dcf5b5781a00811b5d05ff5e813cac78c475965ddafa0dc10225cd64bdb`.
+465323 bytes, SHA-256 `2c0589bb3b989d81bdce75dd28a57134691fe7aea0a23ff3cae4fe2a0865678b`.
 The [admission harness](../admission/README.md) additionally exercises real durable
 Go/browser stores against PostgreSQL; physical mobile hardware is not tested.
