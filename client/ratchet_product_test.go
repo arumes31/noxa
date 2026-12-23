@@ -508,8 +508,17 @@ func TestRatchetProductBridge(t *testing.T) {
 	b.pwa("nalice-phone", `return true;`)
 	// 1. Direct send through SendChatForTab; typed archive; receive projection.
 	step("1 direct send")
-	if e := A.app.SendChatForTab(A.tab, "direct", "nbob", "hello nbob"); e != "" {
-		t.Fatalf("send: %s", e)
+	// A page being up does not mean its device has published yet. A send to
+	// an unpublished device sends nothing and is safe to repeat, so the first
+	// send waits out that start-up window instead of failing on it.
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		e := A.app.SendChatForTab(A.tab, "direct", "nbob", "hello nbob")
+		if e == "" {
+			break
+		}
+		if !strings.Contains(e, "device_unpublished") || time.Now().After(deadline) {
+			t.Fatalf("send: %s", e)
+		}
 	}
 	own, n := A.entryByBody("nbob", "hello nbob")
 	if n != 1 || own.Protocol != ratchetProtocol || !own.Self || own.Status != "accepted" || own.Key != ratchetSemanticKey("nalice", own.ClientMsgID) {
