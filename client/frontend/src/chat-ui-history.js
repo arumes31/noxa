@@ -8,21 +8,27 @@ import { ensurePins } from "./chat-ui-render.js";
 // History scrollback (103)
 // ---------------------------------------------------------------------------
 
-async function ensureHistory(key) {
+// A caller that needs the first page (a jump) can await a load in flight.
+function ensureHistory(key) {
     const st = getStore(key);
-    if (st.loaded || st.loading || !key.startsWith("ch:")) return;
+    if (st.loaded || !key.startsWith("ch:")) return Promise.resolve();
+    if (st.loading) return st.firstLoad || Promise.resolve();
     st.loading = true;
     ensurePins(key); // (109) pin state for the 📌 toggle, alongside the first page
-    try {
-        await loadPage(key, 0);
-        st.loaded = true;
-    } catch {
-        // History unavailable (old server / no permission) — live chat works.
-        st.loaded = true;
-        st.end = true;
-    } finally {
-        st.loading = false;
-    }
+    st.firstLoad = (async () => {
+        try {
+            await loadPage(key, 0);
+            st.loaded = true;
+        } catch {
+            // History unavailable (old server / no permission) — live chat works.
+            st.loaded = true;
+            st.end = true;
+        } finally {
+            st.loading = false;
+            st.firstLoad = null;
+        }
+    })();
+    return st.firstLoad;
 }
 
 async function loadPage(key, beforeID) {
@@ -141,7 +147,8 @@ function returnToPresent(key = activeKey()) {
 }
 
 async function jumpToMessage(id, unavailableKey = "chat.messageUnavailable") {
-    const unavailable = () => { V().toast(t(unavailableKey), "info", "alert"); return false; };
+    // An empty key reports failure to the caller only (it has a fallback).
+    const unavailable = () => { if (unavailableKey) V().toast(t(unavailableKey), "info", "alert"); return false; };
     if (flashMsg(id)) return true;
     if (view.kind === "dm" || !(id > 0)) return unavailable();
     const key = activeKey();

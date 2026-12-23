@@ -138,10 +138,17 @@ test("mark as read only touches the account on screen and sends no receipt", asy
     let req = await issueDM();
     assert.equal(await handleActivation({ token: req.token, action: "read", conversation: req.conversation }), "read");
     req = await issueDM();
+    // Pressed while another tab is on screen: kept until this tab is rebuilt.
     window.__noxa.state.activeTabID = "tab-b";
-    assert.equal(await handleActivation({ token: req.token, action: "read", conversation: req.conversation }), "unavailable");
+    assert.equal(await handleActivation({ token: req.token, action: "read", conversation: req.conversation }), "read");
+    await mod.applyDeferredReads("tab-b");
+    assert.deepEqual(seen, ["peer"], "another tab's rebuild does not apply it");
     window.__noxa.state.activeTabID = "tab-a";
-    assert.deepEqual(seen, ["peer"]);
+    await mod.applyDeferredReads("tab-a");
+    assert.deepEqual(seen, ["peer", "peer"]);
+    await mod.applyDeferredReads("tab-a");
+    assert.deepEqual(seen, ["peer", "peer"], "applied once");
+    seen.length = 1;
     window.__noxaGroups = { markPrivateGroupRead: async id => { seen.push("group:" + id); return true; } };
     calls.length = 0;
     await showNativeNotification("dm", "Group: new", { reference: { kind: "group", group_id: "g1", message_id: 4 } });

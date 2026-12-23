@@ -193,17 +193,47 @@ async function deliverReply(destination, reply) {
     return await window.__noxaChat?.quickReplyToActive?.(key, reply) || false;
 }
 
+// Reads for tabs that are not on screen, applied after their next rebuild.
+// One entry per conversation; the bounds only stop a runaway.
+const deferredReads = new Map();
+const MAX_DEFERRED_TABS = 32, MAX_DEFERRED_PER_TAB = 64;
+
+function deferRead(destination) {
+    if (!deferredReads.has(destination.tabID) && deferredReads.size >= MAX_DEFERRED_TABS) return false;
+    const pending = deferredReads.get(destination.tabID) || new Map();
+    const key = chatKey(destination.reference);
+    if (!pending.has(key) && pending.size >= MAX_DEFERRED_PER_TAB) return false;
+    const earlier = pending.get(key)?.reference.message_id || 0;
+    if (!(earlier > (destination.reference.message_id || 0))) pending.set(key, destination);
+    deferredReads.set(destination.tabID, pending);
+    return true;
+}
+
+/** Applies the reads kept for a tab once its view has been rebuilt. */
+export async function applyDeferredReads(tabID) {
+    const pending = deferredReads.get(String(tabID || ""));
+    if (!pending) return;
+    deferredReads.delete(String(tabID || ""));
+    for (const destination of pending.values()) {
+        // The identity may resolve a moment after the rebuild; another
+        // identity on this tab never receives the read.
+        if (!await waitFor(() => onCurrentAccount(destination))) return;
+        window.__noxaChat?.markConversationSeen?.(destination.reference);
+    }
+}
+
 async function markRead(destination) {
     const reference = destination.reference;
     if (onCurrentAccount(destination)) {
         if (reference.kind === "group") return await window.__noxaGroups?.markPrivateGroupRead?.(reference.group_id) || false;
         return window.__noxaChat?.markConversationSeen?.(reference) || false;
     }
-    // Another server tab: only a private group's server-side read marker can
-    // be advanced without that tab's stores, and only for the same identity.
-    // Direct-message and channel unread state live in that tab's view and are
-    // rebuilt when it is shown.
-    if (reference.kind !== "group" || !(reference.message_id > 0)) return false;
+    // Another server tab: a private group's server-side read marker can be
+    // advanced without that tab's stores, for the same identity. Direct
+    // message and channel unread state live in that tab's view and are
+    // rebuilt when it is shown, so that read waits for the rebuild.
+    if (reference.kind !== "group") return chatKey(reference) ? deferRead(destination) : false;
+    if (!(reference.message_id > 0)) return false;
     try {
         const owner = await App().DMHistoryContextForTab(destination.tabID);
         if (owner?.tab_id !== destination.tabID || owner.identity_uid !== destination.identityUID) return false;
