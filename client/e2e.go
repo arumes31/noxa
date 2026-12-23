@@ -199,7 +199,7 @@ func (m *connManager) e2eeDiagnostics(peerUniqueID string) (E2EEDiagnostics, err
 	// mobile app and other desktops read that. The peer's signing key
 	// comes from its pinned record, which also certifies the key above.
 	scheme, shown := safetyQRSchemePairwise, digest[:]
-	if record, err := e2ee.ParseKeyRecord(m.pubKeys.recordFor(peerUniqueID, peer), peerUniqueID); err == nil {
+	if record, err := e2ee.ParseKeyRecord(m.pubKeys.recordFor(peerUniqueID, peer), peerUniqueID); err == nil && record.PublicKey() == peer {
 		if private, err := auth.LoadPrivateKey(id.PrivateKey); err == nil {
 			if public, ok := private.Public().(ed25519.PublicKey); ok {
 				scheme, shown = safetyQRSchemeAccount, safetyAccountDigest(d.OwnUniqueID, public, peerUniqueID, record.SigningKey)

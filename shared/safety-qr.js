@@ -9,7 +9,7 @@
 // X25519 identity keys, the same digest the twelve digit groups come from);
 // "f" pairs the short account fingerprints the mobile app shows; "k" pairs
 // both accounts' full signing keys. Every app shows "k" and so reads every
-// other app's code. "o" and "f" are what apps before "k" show: the desktop
+// other current app's code (an app without "k" rejects it as unknown). "o" and "f" are what apps before "k" show: the desktop
 // still reads "o" and the mobile app "f". A code is only ever compared with
 // a digest of its own scheme.
 

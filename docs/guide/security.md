@@ -293,7 +293,9 @@ other. Apps before this change show their own scheme, and each app still reads
 its own old one: the desktop reads `o` (the pairwise safety number over both
 X25519 identity keys) and the phone reads `f` (both short account
 fingerprints). An old code from the other app is reported as coming from an
-older app. A code is only ever compared with a digest of its own scheme. The
+older app. An app from before this change cannot read a `k` code at all and
+reports it as not being a safety code until it is updated. A code is only ever
+compared with a digest of its own scheme. The
 displayed values still differ: the desktop shows the safety number and the
 phone the two fingerprints, so comparing aloud only works between contacts
 using the same app. A verification saved earlier stays as it is.
