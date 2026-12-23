@@ -148,6 +148,16 @@ test("mark as read only touches the account on screen and sends no receipt", asy
     assert.deepEqual(seen, ["peer", "peer"]);
     await mod.applyDeferredReads("tab-a");
     assert.deepEqual(seen, ["peer", "peer"], "applied once");
+    // A newer message in that conversation, or closing the tab, cancels it.
+    for (const cancel of [() => issueDM(), async () => mod.forgetDeferredReads("tab-a")]) {
+        req = await issueDM();
+        window.__noxa.state.activeTabID = "tab-b";
+        assert.equal(await handleActivation({ token: req.token, action: "read", conversation: req.conversation }), "read");
+        window.__noxa.state.activeTabID = "tab-a";
+        await cancel();
+        await mod.applyDeferredReads("tab-a");
+        assert.deepEqual(seen, ["peer", "peer"]);
+    }
     seen.length = 1;
     window.__noxaGroups = { markPrivateGroupRead: async id => { seen.push("group:" + id); return true; } };
     calls.length = 0;

@@ -85,6 +85,9 @@ const viewedWhilePending = new Set();
 export async function showNativeNotification(event, text, ctx = {}) {
     // Capture first: the active tab may change while availability is checked.
     const destination = captureNotificationDestination(event, ctx, V().state);
+    // A newer message is unread again: an earlier "Mark as read" kept for
+    // this conversation must not clear it later.
+    if (destination) deferredReads.get(destination.tabID)?.delete(chatKey(destination.reference));
     const settings = V().state.settings || {};
     const previews = settings.native_notification_previews !== false;
     if (settings.windows_notifications === false || !await nativeAvailable()) {
@@ -209,6 +212,11 @@ function deferRead(destination) {
     return true;
 }
 
+/** Drops the reads kept for a closed tab; tab IDs are never used again. */
+export function forgetDeferredReads(tabID) {
+    deferredReads.delete(String(tabID || ""));
+}
+
 /** Applies the reads kept for a tab once its view has been rebuilt. */
 export async function applyDeferredReads(tabID) {
     const pending = deferredReads.get(String(tabID || ""));
@@ -217,8 +225,7 @@ export async function applyDeferredReads(tabID) {
     for (const destination of pending.values()) {
         // The identity may resolve a moment after the rebuild; another
         // identity on this tab never receives the read.
-        if (!await waitFor(() => onCurrentAccount(destination))) return;
-        window.__noxaChat?.markConversationSeen?.(destination.reference);
+        if (await waitFor(() => onCurrentAccount(destination))) window.__noxaChat?.markConversationSeen?.(destination.reference);
     }
 }
 

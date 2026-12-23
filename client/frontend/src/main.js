@@ -42,7 +42,7 @@ import "./voice-diagnostics.css";
 import "./polls.css";
 import "./conversations.css";
 import { conversationChanged, conversationRead, conversationTyping, markPrivateGroupRead, quickReplyToPrivateGroup, viewedConversationID } from "./conversations.js";
-import { initNativeToasts, applyDeferredReads } from "./native-toast.js";
+import { initNativeToasts, applyDeferredReads, forgetDeferredReads } from "./native-toast.js";
 import { initDirectMessages } from "./dm-view.js";
 import "./private-calls.css";
 import "./call-connection.css";
@@ -553,6 +553,7 @@ window.addEventListener("noxa-language-changed", () => {
 window.runtime.EventsOn("tab_disconnected", startTabReconnect);
 window.runtime.EventsOn("tab_closed", tabID => {
     tabID = String(tabID);
+    forgetDeferredReads(tabID);
     tabReconnects.cancel(tabID);
     connectionOverlay.forget(tabID);
     reconnectNotices.delete(tabID);

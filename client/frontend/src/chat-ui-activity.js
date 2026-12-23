@@ -7,7 +7,7 @@ import { encryptionBadge } from "./message-encryption.js";
 import { closeDialog, isCurrentServerDialog, mountServerDialog } from "./modal.js";
 import { captureScope } from "./scoped-actions.js";
 import { t } from "./i18n.js";
-import { V, $, app, PAGE, store, unread, pmTabs, flashMsg, setView, openChannelTab } from "./chat-ui.js";
+import { V, $, app, PAGE, view, store, unread, pmTabs, flashMsg, setView, openChannelTab } from "./chat-ui.js";
 import { getStore, activeKey, activeChannelID, readChatServerScope, chatServerIsCurrent, subscribed, normalize, attribute, persistSettings } from "./chat-ui-helpers.js";
 import { encryptionBadgeElement, renderBody } from "./chat-ui-render.js";
 import { ensureHistory, jumpToMessage } from "./chat-ui-history.js";
@@ -81,7 +81,9 @@ export async function jumpMessageReference(reference, options = {}) {
     if (!(page.messages || []).some(message => message.id === targetID && !message.deleted && message.enc_verified)) {
         V().toast(t("messages.notFound"), "warn", "alert", { bypassDND: !!options.continueConversation }); return;
     }
-    const onScreen = () => !isPrivateGroupActive() && $("chat-log").getClientRects().length && channelID === (activeChannelID() || 0);
+    // No channel on screen (a DM, the join view) is not the global chat.
+    const onScreen = () => !isPrivateGroupActive() && $("chat-log").getClientRects().length
+        && (channelID ? channelID === activeChannelID() : view.kind === "global");
     // A private group on screen stays: its reader did not ask to leave it.
     if (options.continueConversation && !onScreen() && !isPrivateGroupActive() && (!channelID || subscribed(channelID))) {
         if (channelID) await openChannelTab(channelID); else setView({ kind: "global" });
