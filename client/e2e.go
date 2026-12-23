@@ -17,6 +17,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -55,14 +56,17 @@ type E2EEDiagnostics struct {
 	// SafetyDigest is the full SHA-256 the safety number comes from, as hex;
 	// SafetyQR shows it with both unique IDs as a PNG data URL (205) and
 	// OwnUniqueID is the account a scanned code must be addressed to.
-	SafetyDigest     string `json:"safety_digest,omitempty"`
-	SafetyQR         string `json:"safety_qr,omitempty"`
-	OwnUniqueID      string `json:"own_unique_id,omitempty"`
-	PeerKeyAvailable bool   `json:"peer_key_available"`
-	CachedPeers      int    `json:"cached_peers"`
-	ScopeKeys        int    `json:"scope_keys"`
-	RefusedKeys      int    `json:"refused_keys"`
-	PendingKeyPulls  int    `json:"pending_key_pulls"`
+	SafetyDigest string `json:"safety_digest,omitempty"`
+	SafetyQR     string `json:"safety_qr,omitempty"`
+	// SafetyAccountDigest is the digest of the "k" scheme the QR shows: both
+	// accounts' full signing keys, as every app pairs them.
+	SafetyAccountDigest string `json:"safety_account_digest,omitempty"`
+	OwnUniqueID         string `json:"own_unique_id,omitempty"`
+	PeerKeyAvailable    bool   `json:"peer_key_available"`
+	CachedPeers         int    `json:"cached_peers"`
+	ScopeKeys           int    `json:"scope_keys"`
+	RefusedKeys         int    `json:"refused_keys"`
+	PendingKeyPulls     int    `json:"pending_key_pulls"`
 }
 
 // Placeholders for text the client cannot show. The three states are
@@ -191,7 +195,19 @@ func (m *connManager) e2eeDiagnostics(peerUniqueID string) (E2EEDiagnostics, err
 	m.mu.Unlock()
 	// The QR is a convenience next to the digits: without it the numbers
 	// can still be compared by reading them aloud.
-	if payload, err := safetyQRPayload(d.OwnUniqueID, peerUniqueID, digest[:]); err == nil {
+	// The code pairs both accounts' signing keys when both are known: the
+	// mobile app and other desktops read that. The peer's signing key
+	// comes from its pinned record, which also certifies the key above.
+	scheme, shown := safetyQRSchemePairwise, digest[:]
+	if record, err := e2ee.ParseKeyRecord(m.pubKeys.recordFor(peerUniqueID, peer), peerUniqueID); err == nil {
+		if private, err := auth.LoadPrivateKey(id.PrivateKey); err == nil {
+			if public, ok := private.Public().(ed25519.PublicKey); ok {
+				scheme, shown = safetyQRSchemeAccount, safetyAccountDigest(d.OwnUniqueID, public, peerUniqueID, record.SigningKey)
+				d.SafetyAccountDigest = hex.EncodeToString(shown)
+			}
+		}
+	}
+	if payload, err := safetyQRPayload(scheme, d.OwnUniqueID, peerUniqueID, shown); err == nil {
 		if image, err := safetyQRImage(payload); err == nil {
 			d.SafetyQR = image
 		}

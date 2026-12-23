@@ -287,10 +287,15 @@ available, otherwise the bundled jsQR); the camera opens only from the button,
 without audio, and stops when the scanner closes. Comparing the numbers aloud
 stays available, also when the camera is unavailable or denied.
 
-The desktop code carries the pairwise safety number (both X25519 identity keys);
-the phone's code carries both account fingerprints it shows. The two check
-different keys, so neither the codes nor the displayed values can be compared
-across apps: a desktop and a phone report each other's code as coming from the
-other app, and comparing aloud only works between contacts using the same app.
+Every app shows the same kind of code: scheme `k`, a SHA-256 digest over both
+accounts' full signing keys. A desktop and a phone can therefore scan each
+other. Apps before this change show their own scheme, and each app still reads
+its own old one: the desktop reads `o` (the pairwise safety number over both
+X25519 identity keys) and the phone reads `f` (both short account
+fingerprints). An old code from the other app is reported as coming from an
+older app. A code is only ever compared with a digest of its own scheme. The
+displayed values still differ: the desktop shows the safety number and the
+phone the two fingerprints, so comparing aloud only works between contacts
+using the same app. A verification saved earlier stays as it is.
 Bundled libraries: jsQR 1.4.0 (Apache-2.0) and, on the phone, qrcode-generator
 1.4.4 (MIT); their notices ship in `frontend-licenses.txt`.
