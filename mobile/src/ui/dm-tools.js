@@ -8,7 +8,7 @@ import { t } from "../i18n.js";
 import { clock, h, sheet, toast } from "./dom.js";
 import { icon } from "./icons.js";
 import { panel } from "./conversation-tools.js";
-import { SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest } from "../../../shared/safety-qr.js";
+import { SafetyScan, SafetyScheme, accountPairDigest, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest } from "../../../shared/safety-qr.js";
 import { qrSvg } from "./qr-image.js";
 import { scanQR } from "./qr-scanner.js";
 
@@ -44,19 +44,24 @@ export async function showSafetyNumber(peer, name, onChange) {
     // (205) Both phones show a code for the pair; scanning the contact's code
     // compares both fingerprints at once. Only a match verifies.
     const me = session.uniqueID;
-    const digest = trusted && contact.fingerprint && own.fingerprint
+    // The code pairs both accounts' full signing keys, which the desktop
+    // reads too. legacy is the digest phones before that scheme show.
+    const digest = trusted && contact.signingKey && own.signingKey
+        ? await accountPairDigest({ uniqueID: me, signingKey: own.signingKey }, { uniqueID: peer, signingKey: contact.signingKey }).catch(() => "")
+        : "";
+    const legacy = digest && contact.fingerprint && own.fingerprint
         ? await fingerprintPairDigest({ uniqueID: me, fingerprint: own.fingerprint }, { uniqueID: peer, fingerprint: contact.fingerprint }).catch(() => "")
         : "";
     let code = null;
     if (digest) {
         try {
-            code = qrSvg(buildSafetyPayload({ scheme: SafetyScheme.fingerprint, me, peer, digest }), t("safety.qrAlt", { name }));
+            code = qrSvg(buildSafetyPayload({ scheme: SafetyScheme.account, me, peer, digest }), t("safety.qrAlt", { name }));
         } catch { code = null; }
     }
     const result = h("p", { class: "safety-scan-result", role: "status", hidden: true });
     const scan = code ? h("button", { type: "button", class: "btn btn-block" }, t("safety.scan")) : null;
     if (scan) scan.onclick = async () => {
-        const pair = { scheme: SafetyScheme.fingerprint, me, peer, digest };
+        const pair = { scheme: SafetyScheme.account, me, peer, digest };
         const messages = {
             [SafetyScan.invalid]: t("safety.scanInvalid"),
             [SafetyScan.wrongPair]: t("safety.scanWrongPair", { name }),
@@ -65,7 +70,11 @@ export async function showSafetyNumber(peer, name, onChange) {
         const verdict = await scanQR({
             labels: { title: t("safety.scanTitle", { name }), hint: t("safety.scanHint", { name }), cancel: t("link.cancel"), unavailable: t("safety.scanUnavailable") },
             accept: text => {
-                const outcome = checkSafetyScan(text, pair);
+                let outcome = checkSafetyScan(text, pair);
+                if (outcome === SafetyScan.otherScheme && legacy) {
+                    const older = checkSafetyScan(text, { ...pair, scheme: SafetyScheme.fingerprint, digest: legacy });
+                    if (older !== SafetyScan.otherScheme) outcome = older;
+                }
                 return outcome === SafetyScan.match || outcome === SafetyScan.mismatch ? { done: true, value: outcome } : { message: messages[outcome] };
             },
         });
