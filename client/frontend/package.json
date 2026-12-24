@@ -29,7 +29,7 @@
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource-variable/outfit": "^5.3.1",
     "@fontsource-variable/sora": "^5.3.1",
-    "@mediapipe/tasks-vision": "1.4.0",
+    "@mediapipe/tasks-vision": "1.2.0",
     "highlight.js": "11.13.0",
     "jsqr": "1.4.0",
     "livekit-client": "2.23.0",
