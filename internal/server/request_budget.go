@@ -14,7 +14,7 @@ type requestBucket struct {
 }
 type sessionRequestBudget struct {
 	mu      sync.Mutex
-	buckets [10]requestBucket
+	buckets [12]requestBucket
 }
 
 func (b *sessionRequestBudget) allow(mt netproto.MessageType, now time.Time) bool {
@@ -52,6 +52,12 @@ func (b *sessionRequestBudget) allow(mt netproto.MessageType, now time.Time) boo
 	case netproto.MsgSetStatus, netproto.MsgDisplayNameSet:
 		// Each change rebuilds a snapshot for every recipient.
 		class, burst, rate = 5, 5, 0.5
+	case netproto.MsgAvatarSet, netproto.MsgEmojiUpload, netproto.MsgChannelIconSet:
+		// Asset mutations decode images and broadcast change events to all clients.
+		class, burst, rate = 10, 4, 0.2
+	case netproto.MsgVideoStreamControl:
+		// Bound viewer watch/keyframe/preview churn.
+		class, burst, rate = 11, 30, 10
 	}
 	return b.take(class, burst, rate, now)
 }

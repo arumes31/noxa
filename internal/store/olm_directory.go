@@ -265,18 +265,26 @@ func (s *Store) ClaimOlmKey(ctx context.Context, principal, id, target, targetID
 // cleared once the key is closed or received; rows of devices deleted or
 // revoked a day ago (outside the claim budget window) are no longer read.
 func (s *Store) ExpireOlmDirectory(ctx context.Context) (int64, error) {
-	r, e := s.db.ExecContext(ctx, `DELETE FROM olm_directory_publications WHERE (device_id,generation) IN (SELECT device_id,generation FROM olm_directory_publications WHERE expires_at<now()-interval '24 hours' ORDER BY expires_at LIMIT 256)`)
+	r1, e := s.db.ExecContext(ctx, `DELETE FROM olm_directory_publications WHERE (device_id,generation) IN (SELECT device_id,generation FROM olm_directory_publications WHERE expires_at<now()-interval '24 hours' ORDER BY expires_at LIMIT 256)`)
 	if e != nil {
 		return 0, e
 	}
-	if _, e = s.db.ExecContext(ctx, `UPDATE olm_directory_keys SET bundle=''::bytea WHERE ctid IN (SELECT ctid FROM olm_directory_keys WHERE lifecycle IN ('closed','received') AND octet_length(bundle)>0 LIMIT 256 FOR UPDATE SKIP LOCKED)`); e != nil {
+	r2, e := s.db.ExecContext(ctx, `UPDATE olm_directory_keys SET bundle=''::bytea WHERE ctid IN (SELECT ctid FROM olm_directory_keys WHERE lifecycle IN ('closed','received') AND octet_length(bundle)>0 LIMIT 256 FOR UPDATE SKIP LOCKED)`)
+	if e != nil {
 		return 0, e
 	}
-	if _, e = s.db.ExecContext(ctx, `DELETE FROM olm_directory_keys WHERE ctid IN (SELECT k.ctid FROM olm_directory_keys k LEFT JOIN user_devices d USING(device_id)
- WHERE (d.device_id IS NULL OR d.revoked_at < now()-interval '24 hours') AND (k.claimed_at IS NULL OR k.claimed_at < now()-interval '24 hours') LIMIT 256 FOR UPDATE OF k SKIP LOCKED)`); e != nil {
+	r3, e := s.db.ExecContext(ctx, `DELETE FROM olm_directory_keys WHERE ctid IN (SELECT k.ctid FROM olm_directory_keys k LEFT JOIN user_devices d USING(device_id)
+ WHERE (d.device_id IS NULL OR d.revoked_at < now()-interval '24 hours') AND (k.claimed_at IS NULL OR k.claimed_at < now()-interval '24 hours') LIMIT 256 FOR UPDATE OF k SKIP LOCKED)`)
+	if e != nil {
 		return 0, e
 	}
-	return r.RowsAffected()
+	n1, err := r1.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	n2, _ := r2.RowsAffected()
+	n3, _ := r3.RowsAffected()
+	return n1 + n2 + n3, nil
 }
 
 // OwnOlmBundle returns the requesting device's own latest signed publication

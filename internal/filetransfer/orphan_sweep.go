@@ -90,6 +90,10 @@ func (s *Server) SetOrphanPolicy(policy OrphanPolicy) {
 // PruneOrphanedFiles is the retention task. It returns quickly when no pass
 // is due, and otherwise processes channels until ctx ends.
 func (s *Server) PruneOrphanedFiles(ctx context.Context, now time.Time) error {
+	if !s.sweepMu.TryLock() {
+		return nil
+	}
+	defer s.sweepMu.Unlock()
 	s.mu.Lock()
 	policy := s.orphanPolicy
 	if policy.Grace < MinOrphanGrace {

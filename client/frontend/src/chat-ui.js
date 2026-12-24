@@ -75,7 +75,7 @@ export { activeConversationKey, quickReplyToActive, markConversationSeen, active
 import { MENTION_ALL_FORMS, canMentionAll, mentionsMe } from "./chat-ui-mentions.js";
 import { encryptionBadgeElement, renderMsg, renderBody, closeReactStrip, scrollToQuote } from "./chat-ui-render.js";
 export { encryptionBadgeElement, CHAT_ENCRYPTION_HELP } from "./chat-ui-render.js";
-import { startDisappearing, onDMExpired, tickDisappearing, openDMDisappearing, sendOperations, operationIDFor, sendChatOperation } from "./chat-ui-dm.js";
+import { startDisappearing, onDMExpired, tickDisappearing, openDMDisappearing, sendOperations, operationIDFor, sendChatOperation, resetDMState } from "./chat-ui-dm.js";
 export { onDMExpired, onDMChanged, onRatchetMessage, onRatchetTrust, onRatchetStoreFull, deviceRevokedText, onDeviceRevoked, quarantineText, quarantinePlaceholder, linkPreviewForTest, directStoreForTest, onRatchetQuarantine } from "./chat-ui-dm.js";
 import { ATTACH_MAX_BYTES, expandedTextPreviews, textPreviewCache } from "./chat-ui-attachments.js";
 export { renderSharedRichText, bindSharedLinks } from "./chat-ui-attachments.js";
@@ -1882,6 +1882,7 @@ export function resetView(options = {}) {
     pinnedIDs.clear();
     pendingPinChanges.clear();
     threadCache.clear();
+    resetDMState();
     closeThreadPanel();
     closePinsPanel();
     typers.clear();

@@ -20,7 +20,8 @@ func (s *TCPServer) handleDisplayNameSet(ctx context.Context, client *Client, f 
 	if s.deps == nil || s.deps.State == nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "state backend unavailable")
 	}
-	return s.rolePolicyRead(ctx, client, func(ctx context.Context) error {
+	var touchedName string
+	err = s.rolePolicyRead(ctx, client, func(ctx context.Context) error {
 		s.roleMetadataMu.Lock()
 		defer s.roleMetadataMu.Unlock()
 		// Nicknames are not a guardRoleMedia input: keep the packet fence open.
@@ -29,7 +30,8 @@ func (s *TCPServer) handleDisplayNameSet(ctx context.Context, client *Client, f 
 		if client.isWebTransport() {
 			name = s.dedupeNickname(name, true, client.ID)
 		}
-		if current, ok := s.deps.State.GetClient(client.ID); ok && current.Nickname == name {
+		current, currentOK := s.deps.State.GetClient(client.ID)
+		if currentOK && current.Nickname == name {
 			// Nothing anyone can see changes: no snapshot per recipient.
 			return s.writeMetadataReply(client, netproto.MsgDisplayNameSaved, netproto.DisplayNameSaved{ClientID: client.ID, Nickname: name})
 		}
@@ -43,11 +45,18 @@ func (s *TCPServer) handleDisplayNameSet(ctx context.Context, client *Client, f 
 		}
 		client.mu.Lock()
 		client.Username = name
-		s.deps.SpeechNames.Touch(name)
 		client.mu.Unlock()
-		e := ctx.Value(roleLeaseKey{}).(roleLease).evaluator
-		s.refreshRolePublishers(e)
-		s.broadcastEvent(eventNicknameChanged, netproto.DisplayNameSaved{ClientID: client.ID, Nickname: name})
-		return s.writeMetadataReply(client, netproto.MsgDisplayNameSaved, netproto.DisplayNameSaved{ClientID: client.ID, Nickname: name})
+		touchedName = name
+		ev := netproto.DisplayNameSaved{ClientID: client.ID, Nickname: name}
+		if currentOK && s.deps.State.PresenceHidden(current) {
+			s.broadcastToAdmins(ctx, eventNicknameChanged, ev, client.uniqueID())
+		} else {
+			s.broadcastEvent(eventNicknameChanged, ev)
+		}
+		return s.writeMetadataReply(client, netproto.MsgDisplayNameSaved, ev)
 	})
+	if touchedName != "" {
+		s.deps.SpeechNames.Touch(touchedName)
+	}
+	return err
 }

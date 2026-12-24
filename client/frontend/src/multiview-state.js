@@ -10,7 +10,7 @@ export const AUDIO_FOLLOW = "follow";
 // per-publisher screen-share gain; voice chains are never touched.
 export const DUCK_LEVEL = 0.15;
 export const HOTKEY_TILES = 5;
-export const SPLIT_DEFAULT = 0.62;
+export const SPLIT_DEFAULT = 0.76;
 export const SPLIT_MIN = 0.25;
 export const SPLIT_MAX = 0.85;
 

@@ -169,26 +169,34 @@ func createRing(path string) (*KEKRing, error) {
 		return nil, fmt.Errorf("generating chat master key: %w", err)
 	}
 	line := "1:" + base64.StdEncoding.EncodeToString(key[:]) + "\n"
-	// O_EXCL so a concurrent starter cannot lose its key to ours.
-	// #nosec G304 -- path is the same administrator-selected key location.
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("creating chat master key %s: %w", path, err)
-	}
-	if _, err := f.WriteString(line); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("writing chat master key %s: %w", path, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("syncing chat master key %s: %w", path, err)
-	}
-	if err := f.Close(); err != nil {
-		return nil, fmt.Errorf("writing chat master key %s: %w", path, err)
-	}
 	dirPath := filepath.Dir(path)
 	if dirPath == "" {
 		dirPath = "."
+	}
+	// Stage and hard-link so a partial write never leaves a corrupt file at path.
+	tmp, err := os.CreateTemp(dirPath, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating chat master key %s: %w", path, err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("creating chat master key %s: %w", path, err)
+	}
+	if _, err := tmp.WriteString(line); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("writing chat master key %s: %w", path, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("syncing chat master key %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, fmt.Errorf("writing chat master key %s: %w", path, err)
+	}
+	if err := os.Link(tmpPath, path); err != nil {
+		return nil, fmt.Errorf("creating chat master key %s: %w", path, err)
 	}
 	// #nosec G304 -- dirPath is derived solely from the configured key path.
 	if d, err := os.Open(dirPath); err == nil {

@@ -798,10 +798,6 @@ export function RecordRecent(arg1, arg2) {
   return window['go']['main']['App']['RecordRecent'](arg1, arg2);
 }
 
-export function RegenerateIdentity() {
-  return window['go']['main']['App']['RegenerateIdentity']();
-}
-
 export function RemoveRoleBanForTab(arg1, arg2) {
   return window['go']['main']['App']['RemoveRoleBanForTab'](arg1, arg2);
 }

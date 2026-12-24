@@ -67,8 +67,9 @@ func (s *Store) PutHistoryChunk(ctx context.Context, principal string, c History
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('device-history:' || $1, 0))`, c.DeviceID); err != nil {
 		return fmt.Errorf("storing history chunk: %w", err)
 	}
+	// Lock the active device row to serialize with RevokeDevice/SignOutDevice.
 	var active bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM user_devices WHERE device_id=$1 AND principal=$2 AND revoked_at IS NULL)`,
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM user_devices WHERE device_id=$1 AND principal=$2 AND revoked_at IS NULL FOR SHARE)`,
 		c.DeviceID, principal).Scan(&active); err != nil {
 		return fmt.Errorf("storing history chunk: %w", err)
 	}
@@ -126,12 +127,23 @@ func (s *Store) AckHistoryChunks(ctx context.Context, principal, deviceID string
 	return nil
 }
 
-// ExpireHistoryChunks deletes chunks older than before.
+// ExpireHistoryChunks deletes chunks older than before in bounded batches.
 func (s *Store) ExpireHistoryChunks(ctx context.Context, before time.Time) (int64, error) {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM device_history_chunks WHERE created_at < $1`, before)
-	if err != nil {
-		return 0, fmt.Errorf("expiring history chunks: %w", err)
+	var total int64
+	for range 20 {
+		result, err := s.db.ExecContext(ctx, `WITH gone AS (
+			SELECT device_id, seq FROM device_history_chunks WHERE created_at < $1
+			ORDER BY created_at, device_id, seq LIMIT 500 FOR UPDATE SKIP LOCKED
+		) DELETE FROM device_history_chunks c USING gone g
+		WHERE c.device_id = g.device_id AND c.seq = g.seq`, before)
+		if err != nil {
+			return total, fmt.Errorf("expiring history chunks: %w", err)
+		}
+		n, _ := result.RowsAffected()
+		total += n
+		if n < 500 {
+			break
+		}
 	}
-	n, _ := result.RowsAffected()
-	return n, nil
+	return total, nil
 }

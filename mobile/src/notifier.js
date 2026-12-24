@@ -64,9 +64,19 @@ class Notifier {
         app.addEventListener("voice", () => this.#voice());
         app.addEventListener("groups", () => this.#groups());
         app.addEventListener("push", () => this.syncFilters());
-        app.addEventListener("signedout", () => { this.away?.stop(); this.sounds.stopAll(); this.activity.clear(); });
+        const resetAccount = () => {
+            this.away?.stop();
+            this.sounds.stopAll();
+            this.sounds.stopLoop("ring");
+            this.activity.clear();
+            this.#whispers.clear();
+            this.#invites = null;
+            this.#ringing = null;
+            this.#voiceChannel = 0;
+        };
+        app.addEventListener("signedout", resetAccount);
         // Another account was linked or restored: the old account's log goes.
-        app.addEventListener("account-replaced", () => this.activity.clear());
+        app.addEventListener("account-replaced", resetAccount);
         settings.onChange(({ changed }) => {
             if (changed.some(name => FILTER_SETTINGS.includes(name))) this.#scheduleFilters();
             if (changed.includes("autoAwayMinutes")) this.away?.activity();

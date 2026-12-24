@@ -185,21 +185,30 @@ func Freeze(m *Manifest, copies []Copy) ([][]byte, error) {
 	}
 	var parts [][]byte
 	batch := []Copy{}
+	batchBytes := 2 // "[]"
 	for _, c := range copies {
 		if len(c.Envelope) > envelopeLimit(m) {
 			return nil, ErrInvalid
 		}
-		next := append(append([]Copy{}, batch...), c)
-		b, e := json.Marshal(next)
+		cb, e := json.Marshal(c)
 		if e != nil {
 			return nil, ErrInvalid
 		}
-		if len(b) > MaxPartBytes {
-			b, _ = json.Marshal(batch)
+		nextBytes := batchBytes + len(cb)
+		if len(batch) > 0 {
+			nextBytes++ // ","
+		}
+		if len(batch) > 0 && nextBytes > MaxPartBytes {
+			b, e := json.Marshal(batch)
+			if e != nil {
+				return nil, ErrInvalid
+			}
 			parts = append(parts, b)
 			batch = []Copy{c}
+			batchBytes = 2 + len(cb)
 		} else {
-			batch = next
+			batch = append(batch, c)
+			batchBytes = nextBytes
 		}
 	}
 	b, e := json.Marshal(batch)

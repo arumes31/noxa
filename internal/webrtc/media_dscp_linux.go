@@ -58,10 +58,13 @@ func writeVoiceMarked(d *voiceDSCP, conn net.PacketConn, b []byte, addr net.Addr
 		return 0, false, nil
 	}
 	n, _, err := udp.WriteMsgUDP(b, voiceTOSControl, dst)
-	var timeout net.Error
-	if err != nil && (!errors.As(err, &timeout) || !timeout.Timeout()) {
-		d.disabled.Store(true)
-		return 0, false, nil
+	if err != nil {
+		if errors.Is(err, syscall.ENOPROTOOPT) || errors.Is(err, syscall.EOPNOTSUPP) ||
+			errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EAFNOSUPPORT) ||
+			errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+			d.disabled.Store(true)
+			return 0, false, nil
+		}
 	}
 	return n, true, err
 }

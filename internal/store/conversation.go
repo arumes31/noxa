@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/lib/pq"
 	"noxa/internal/netproto"
 )
 
@@ -255,6 +256,98 @@ func (s *Store) WithConversations(ctx context.Context, uid string, request netpr
 		}
 	}
 	result := netproto.ConversationResult{Action: request.Action, Conversations: []netproto.Conversation{}, Messages: []netproto.ConversationMessage{}}
+	if request.Action == "list" && len(ids) > 0 {
+		// Batch metadata, membership, read cursors, and unread counts while still
+		// acquiring FOR SHARE locks in canonical ID order until deliver returns.
+		convMap := make(map[string]*netproto.Conversation, len(ids))
+		ordered := make([]netproto.Conversation, 0, len(ids))
+		rows, err := tx.QueryContext(ctx, `SELECT id::text,name,owner_uid,revision,epoch FROM private_conversations WHERE id=ANY($1::uuid[]) ORDER BY id FOR SHARE`, pq.Array(ids))
+		if err != nil {
+			return err
+		}
+		lockedIDs := make([]string, 0, len(ids))
+		for rows.Next() {
+			c := netproto.Conversation{Members: []netproto.ConversationMember{}}
+			if err := rows.Scan(&c.ID, &c.Name, &c.Owner, &c.Revision, &c.Epoch); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ordered = append(ordered, c)
+			lockedIDs = append(lockedIDs, c.ID)
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return err
+		}
+		for i := range ordered {
+			convMap[ordered[i].ID] = &ordered[i]
+		}
+		if len(lockedIDs) > 0 {
+			mRows, err := tx.QueryContext(ctx, `SELECT conversation_id::text,unique_id,pending,joined_epoch,seen_message_id,read_message_id FROM private_conversation_members WHERE conversation_id=ANY($1::uuid[]) ORDER BY conversation_id,unique_id`, pq.Array(lockedIDs))
+			if err != nil {
+				return err
+			}
+			for mRows.Next() {
+				var cid string
+				var member netproto.ConversationMember
+				var readID int64
+				if err := mRows.Scan(&cid, &member.UniqueID, &member.Pending, &member.JoinedEpoch, &member.SeenMessageID, &readID); err != nil {
+					_ = mRows.Close()
+					return err
+				}
+				c := convMap[cid]
+				c.Members = append(c.Members, member)
+				if member.UniqueID == uid {
+					c.ReadMessageID = readID
+				}
+			}
+			err = mRows.Err()
+			_ = mRows.Close()
+			if err != nil {
+				return err
+			}
+			sRows, err := tx.QueryContext(ctx, `SELECT m.conversation_id::text,COALESCE(max(m.id),0),count(*) FILTER (WHERE m.id > pm.read_message_id AND m.from_uid <> $2)
+				FROM private_conversation_members pm
+				JOIN private_conversation_messages m ON m.conversation_id=pm.conversation_id AND m.epoch >= pm.joined_epoch
+				JOIN private_conversation_envelopes e ON e.message_id=m.id AND e.recipient_uid=$2
+				WHERE pm.conversation_id=ANY($1::uuid[]) AND pm.unique_id=$2 AND NOT pm.pending
+				GROUP BY m.conversation_id`, pq.Array(lockedIDs), uid)
+			if err != nil {
+				return err
+			}
+			for sRows.Next() {
+				var cid string
+				var latestID, unread int64
+				if err := sRows.Scan(&cid, &latestID, &unread); err != nil {
+					_ = sRows.Close()
+					return err
+				}
+				c := convMap[cid]
+				c.LatestMessageID = latestID
+				c.UnreadCount = int(unread)
+			}
+			err = sRows.Err()
+			_ = sRows.Close()
+			if err != nil {
+				return err
+			}
+			for _, c := range ordered {
+				member, found := c.Member(uid)
+				if !found {
+					continue
+				}
+				if member.Pending {
+					for i := range c.Members {
+						c.Members[i].SeenMessageID = 0
+					}
+					c.ReadMessageID = 0
+				}
+				result.Conversations = append(result.Conversations, c)
+			}
+		}
+		ids = nil
+	}
 	for _, id := range ids {
 		c, err := lockConversation(ctx, tx, id, false)
 		if request.Action == "list" && errors.Is(err, sql.ErrNoRows) {

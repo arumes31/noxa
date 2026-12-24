@@ -204,45 +204,18 @@ func (m *ChannelManager) LoadIntoState(ctx context.Context) (int, error) {
 	m.treeMu.Lock()
 	defer m.treeMu.Unlock()
 
-	const q = `SELECT id, COALESCE(parent_id, 0), name, COALESCE(topic, ''),
-	          order_index, channel_type, COALESCE(max_clients, 0), created_at,
-	          COALESCE(password_hash, ''),
-	          opus_bitrate, opus_fec, opus_dtx, opus_stereo, slow_mode_seconds,
-	          COALESCE(description, ''), text_only, system_kind
-	          FROM channels ORDER BY id`
-	rows, err := m.store.DB().QueryContext(ctx, q)
+	persisted, err := m.loadChannelStates(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("querying channels: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	count := 0
 	var temporaryIDs []int64
-	for rows.Next() {
-		var ch state.Channel
-		var channelType int16
-		if err := rows.Scan(&ch.ChannelID, &ch.ParentID, &ch.Name, &ch.Topic,
-			&ch.OrderIndex, &channelType, &ch.MaxClients, &ch.CreatedAt,
-			&ch.PasswordHash,
-			&ch.OpusBitrate, &ch.OpusFEC, &ch.OpusDTX, &ch.OpusStereo, &ch.SlowModeSeconds,
-			&ch.Description, &ch.TextOnly, &ch.SystemKind); err != nil {
-			return count, fmt.Errorf("scanning channel row: %w", err)
-		}
-		parsedType, err := ParseChannelType(int(channelType))
-		if err != nil {
-			return count, fmt.Errorf("channel %d has invalid stored type %d: %w", ch.ChannelID, channelType, err)
-		}
-		ch.ChannelType = int(parsedType)
-		m.state.AddChannel(&ch)
-		count++
-
-		if parsedType == ChannelTypeTemporary {
+	for _, ch := range persisted {
+		m.state.AddChannel(ch)
+		if ch.ChannelType == int(ChannelTypeTemporary) {
 			temporaryIDs = append(temporaryIDs, ch.ChannelID)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return count, fmt.Errorf("iterating channel rows: %w", err)
-	}
+	count := len(persisted)
 	// The full tree must be present before deciding whether a temporary channel
 	// is an empty leaf. Starting timers while rows stream could schedule a
 	// parent before its persisted descendants are loaded.

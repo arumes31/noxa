@@ -1,7 +1,7 @@
 package durable
 
 import (
-	"bytes"
+	"crypto/subtle"
 	"errors"
 	bolt "go.etcd.io/bbolt"
 	berrors "go.etcd.io/bbolt/errors"
@@ -80,7 +80,9 @@ func OpenShared(dir string, ns Namespace, p Protection) (*Handle, error) {
 			return ErrCorrupt
 		}
 		defer clear(candidate)
-		if !bytes.Equal(candidate, entry.store.CoreKey()) {
+		coreKey := entry.store.CoreKey()
+		defer clear(coreKey)
+		if subtle.ConstantTimeCompare(candidate, coreKey) != 1 {
 			return ErrCorrupt
 		}
 		return nil

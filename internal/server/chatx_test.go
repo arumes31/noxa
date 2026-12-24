@@ -77,6 +77,24 @@ func TestOversizedChatIdentifiersAreRejected(t *testing.T) {
 	expectChatError(t, bob, "chat identifier too long")
 }
 
+func TestMentionsNicknameRespectsLeadingTokenBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		body, name string
+		want       bool
+	}{
+		{"email@channel", "channel", false},
+		{"foo@here", "here", false},
+		{"bar@everyone", "everyone", false},
+		{"@channel", "channel", true},
+		{"hi @here!", "here", true},
+		{"ping (@everyone)", "everyone", true},
+	} {
+		if got := mentionsNickname(tc.body, tc.name); got != tc.want {
+			t.Errorf("mentionsNickname(%q, %q) = %v, want %v", tc.body, tc.name, got, tc.want)
+		}
+	}
+}
+
 // chatPair sets up two authed, key-published clients in channel 1 and
 // returns them, bob's unsealed scope key, its generation, and bob's X25519
 // public key (needed with the private key from testX25519 to unseal further keys).

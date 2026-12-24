@@ -127,12 +127,8 @@ func (w WebConfig) validate() []error {
 	if !fileTLS && !w.ACME && len(w.TrustedProxies) == 0 {
 		errs = append(errs, errors.New("web requires cert_file/key_file, acme, or trusted_proxies for a TLS-terminating proxy"))
 	}
-	for _, raw := range w.TrustedProxies {
-		prefix, err := netip.ParsePrefix(raw)
-		if err != nil || prefix.Bits() == 0 || prefix.Addr().Is4In6() || prefix != prefix.Masked() {
-			errs = append(errs, errors.New("web.trusted_proxies must contain canonical, specific IPv4/IPv6 CIDRs (not /0 or mapped IPv6)"))
-			break
-		}
+	if _, err := parseProxyCIDRs(w.TrustedProxies); err != nil {
+		errs = append(errs, errors.New("web.trusted_proxies must contain canonical, specific IPv4/IPv6 CIDRs (not /0 or mapped IPv6)"))
 	}
 	if w.WSConnectionsPerIP < 1 {
 		errs = append(errs, errors.New("web.ws_connections_per_ip must be positive"))
@@ -194,12 +190,9 @@ func (w WebConfig) Origins() []string {
 // ProxyNetworks returns validated immediate proxy networks for the web
 // listener. Invalid entries are ignored; Validate rejects them at startup.
 func (w WebConfig) ProxyNetworks() []netip.Prefix {
-	var prefixes []netip.Prefix
-	for _, raw := range w.TrustedProxies {
-		p, err := netip.ParsePrefix(raw)
-		if err == nil && p.Bits() > 0 && !p.Addr().Is4In6() && p == p.Masked() {
-			prefixes = append(prefixes, p)
-		}
+	prefixes, err := parseProxyCIDRs(w.TrustedProxies)
+	if err != nil {
+		return nil
 	}
 	return prefixes
 }

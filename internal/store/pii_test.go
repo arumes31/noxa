@@ -89,3 +89,35 @@ func TestLoadOrCreatePIICipherCreatesRestrictedDurableKey(t *testing.T) {
 		t.Fatalf("reloading key: %v", err)
 	}
 }
+
+func TestLoadOrCreatePIICipherConcurrentFirstStartAgrees(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys", "pii.key")
+	const workers = 8
+	errs := make(chan error, workers)
+	ciphers := make(chan *PIICipher, workers)
+	for range workers {
+		go func() {
+			c, err := LoadOrCreatePIICipher(path)
+			errs <- err
+			ciphers <- c
+		}()
+	}
+	var first *PIICipher
+	for range workers {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent LoadOrCreatePIICipher: %v", err)
+		}
+		c := <-ciphers
+		if first == nil {
+			first = c
+		} else {
+			blob, err := first.seal("ok", []byte("aad"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := c.open(blob, []byte("aad")); err != nil || got != "ok" {
+				t.Fatalf("concurrent callers derived different keys: %q %v", got, err)
+			}
+		}
+	}
+}
