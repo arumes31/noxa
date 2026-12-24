@@ -80,7 +80,9 @@ try {
             tabID:String(i),current:()=>true,restart:()=>negotiate(i),onFailure:()=>record("renewal-failure",{peer:i}),
         }));
         await new Promise(r=>setTimeout(r,14000));
-        measuring=false;clearInterval(sendTimer);clearInterval(samplers);stops.forEach(stop=>stop());await new Promise(r=>setTimeout(r,100));
+        measuring=false;clearInterval(sendTimer);clearInterval(samplers);stops.forEach(stop=>stop());
+        // Reliable data still buffered on a slow (TLS) relay arrives late, not lost.
+        await until(()=>received===sent,5000).catch(()=>{});
         const result={trace,maxDataGap,maxAudioGap,maxVideoGap:Math.max(...frameGaps),received,sent,endpoints:endpoints.map(e=>e.size),generations:generations.map(g=>g.size),audioCounts,connected:pcs.every(p=>p.connectionState==="connected")};
         pcs.forEach(p=>p.close());return result;
     }, process.env.NOXA_TEST_RELAY_TOKEN);
