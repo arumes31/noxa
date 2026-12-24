@@ -67,6 +67,7 @@ func TestVideoViewerDelivery(t *testing.T) {
 	run := func(name string, scenario func(e *chaosEnv)) {
 		t.Run(name, func(t *testing.T) {
 			env := newChaosEnv(t)
+			env.startPLI = true
 			defer env.teardown()
 			scenario(env)
 		})

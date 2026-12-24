@@ -659,8 +659,11 @@ export function createStreamStage({ gridEl, tiles, onFocusChange }) {
         const mode = state.mode();
         const changed = force || nextKind !== kind || root.dataset.layout !== mode || root.dataset.order !== order.join(",") || root.dataset.focus !== String(state.focus);
         kind = nextKind;
-        // The last stream ended: do not leave an empty stage in fullscreen.
-        if (kind === "none" && document.fullscreenElement === root) void document.exitFullscreen().catch(() => {});
+        // The last stream ended: do not leave an empty stage in fullscreen. The
+        // wait lets a rebuilt session bring its streams back first.
+        if (kind === "none" && document.fullscreenElement === root) setTimeout(() => {
+            if (kind === "none" && document.fullscreenElement === root) void document.exitFullscreen().catch(() => {});
+        }, 5000);
         root.dataset.stage = kind;
         root.dataset.layout = mode;
         root.dataset.order = order.join(",");

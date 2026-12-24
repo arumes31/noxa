@@ -281,6 +281,7 @@ func (c *chaosTrackLocal) write(mime string, packets []*rtp.Packet) bool {
 
 type chaosEnv struct {
 	t        *testing.T
+	startPLI bool // viewers ask for a keyframe when media arrives without one
 	engine   *Engine
 	router   *Router
 	voice    *Voice
@@ -889,7 +890,7 @@ func (v *chaosViewer) read(remote *pion.TrackRemote) {
 		}
 		// Emulate a decoder: an unrepaired hole older than one second asks for
 		// a keyframe, at most once per second per viewer, like Chromium.
-		pli := stats.firstKeyAt.IsZero() && now.Sub(stats.firstAt) > 200*time.Millisecond // media but never a keyframe
+		pli := v.env.startPLI && stats.firstKeyAt.IsZero() && now.Sub(stats.firstAt) > 200*time.Millisecond // media but never a keyframe
 		for seq, at := range stats.missing {
 			if now.Sub(at) > time.Second {
 				delete(stats.missing, seq)

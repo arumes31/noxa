@@ -181,6 +181,10 @@ func (r *Router) flushWatchStartup(subscriber string, peer *PeerConnectionWrappe
 			continue
 		}
 		if !watch.active || watch.session != r.watchSessions[subscriber] || watch.publication != r.publications[publicationKey{key.publisher, key.slot}] || r.clientChan[subscriber] <= 0 || r.clientChan[subscriber] != r.clientChan[key.publisher] || !r.publisherAllowedLocked(subscriber, key.publisher) {
+			if !watch.active { // a revoked watch never starts; do not leave the subscriber flagged
+				watch.startupPending = false
+				r.watches[key] = watch
+			}
 			continue
 		}
 
