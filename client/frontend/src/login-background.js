@@ -1,3 +1,4 @@
+import { ANIMATION_FRAME_MS, ANIMATION_FRAME_SLACK_MS, cancelPacedFrame, requestPacedFrame } from "./animation-clock.js";
 import { t } from "./i18n.js";
 
 // Decorative, synthetic motion only; no microphone or audio processing.
@@ -44,23 +45,23 @@ export function initLoginBackground() {
         request = null;
         if (!visible() || paused || forcedColors.matches) return;
         // 30 painted frames per second is enough for this slow ambient motion.
-        if (lastFrame === null || now - lastFrame >= 1000 / 30) {
+        if (lastFrame === null || now - lastFrame >= ANIMATION_FRAME_MS - ANIMATION_FRAME_SLACK_MS) {
             if (lastFrame !== null) time += Math.min((now - lastFrame) / 1000, .1) * .7;
             lastFrame = now;
             drawAuroraRain(context, width, height, time);
         }
-        request = requestAnimationFrame(frame);
+        request = requestPacedFrame(frame);
     }
 
     function sync() {
-        if (request !== null) cancelAnimationFrame(request);
+        if (request !== null) cancelPacedFrame(request);
         request = null;
         lastFrame = null;
         toggle.dataset.paused = String(paused);
         toggle.querySelector("span").textContent = t(paused ? "login.playMotion" : "login.pauseMotion");
         toggle.setAttribute("aria-label", t(paused ? "login.playAnimation" : "login.pauseAnimation"));
         resize();
-        if (visible() && !paused && !forcedColors.matches) request = requestAnimationFrame(frame);
+        if (visible() && !paused && !forcedColors.matches) request = requestPacedFrame(frame);
     }
 
     toggle.addEventListener("click", () => { paused = !paused; sync(); });

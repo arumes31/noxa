@@ -9,6 +9,7 @@
 //              1-5 focus hotkeys and focus-following screen-audio ducking.
 // The gaming overlay and native :fullscreen tiles are not touched.
 import "./arctic-stage.css";
+import "./stream-theater.css";
 import { t } from "./i18n.js";
 import { setSafeImage } from "./safe-media.js";
 import { mountContextMenu, closeContextMenu } from "./context-menu.js";
@@ -39,6 +40,7 @@ const ICONS = {
     swap: '<path d="M7 7h13l-3-3M17 17H4l3 3"/>',
     chat: '<path d="M4 5h16v11H9l-5 4z"/>',
     users: '<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M16 4.2a4 4 0 0 1 0 7.6M22 21a7 7 0 0 0-4.5-6.5"/>',
+    close: '<path d="M6 6l12 12M18 6L6 18"/>',
     collapse: '<path d="M9 6l6 6-6 6"/>',
     expand: '<path d="M15 6l-6 6 6 6"/>',
 };
@@ -168,6 +170,8 @@ export function createStreamStage({ gridEl, tiles, onFocusChange }) {
                 <button type="button" class="stage-tool stage-info-pip">${svg("pip")}</button>
                 <button type="button" class="stage-tool stage-info-theater">${svg("theater")}</button>
                 <button type="button" class="stage-tool stage-info-fullscreen">${svg("fullscreen")}</button>
+                <button type="button" class="stage-btn stage-info-quality" aria-haspopup="menu"></button>
+                <button type="button" class="stage-tool stage-info-stop">${svg("close")}</button>
             </span>`;
         strip.onclick = event => event.stopPropagation();
         strip.oncontextmenu = event => event.stopPropagation();
@@ -179,6 +183,9 @@ export function createStreamStage({ gridEl, tiles, onFocusChange }) {
         // PiP and fullscreen reuse the tile's own controls and their paths.
         strip.querySelector(".stage-info-pip").onclick = () => singleTile()?.el.querySelector(".vtile-pip")?.click();
         strip.querySelector(".stage-info-fullscreen").onclick = () => singleTile()?.el.querySelector(".vtile-fullscreen")?.click();
+        // Quality and stop are the tile's own controls too; the strip only shows them.
+        strip.querySelector(".stage-info-quality").onclick = () => singleTile()?.el.querySelector(".vtile-quality-button")?.click();
+        strip.querySelector(".stage-info-stop").onclick = () => singleTile()?.el.querySelector(".stream-live-controls .stream-watch")?.click();
         strip.querySelector(".stage-info-theater").onclick = () => { state.setTheater(!state.theater()); render(true); };
         return strip;
     }
@@ -536,7 +543,18 @@ export function createStreamStage({ gridEl, tiles, onFocusChange }) {
 
     function renderInfo(tile) {
         if (!tile) { info.remove(); return; }
-        if (info.parentElement !== tile.el) tile.el.append(info);
+        // The strip lives on the stage, not the tile, so it spans the full width over a letterboxed video.
+        if (info.parentElement !== root) root.append(info);
+        const tileQuality = tile.el.querySelector(".vtile-quality-button");
+        const quality = info.querySelector(".stage-info-quality");
+        quality.hidden = !tileQuality || tileQuality.hidden;
+        quality.textContent = tileQuality?.textContent || "";
+        quality.setAttribute("aria-label", tileQuality?.getAttribute("aria-label") || "");
+        const tileStop = tile.el.querySelector(".stream-live-controls .stream-watch");
+        const stop = info.querySelector(".stage-info-stop");
+        stop.hidden = !tileStop;
+        stop.disabled = !!tileStop?.disabled;
+        setLabel(stop, tileStop?.getAttribute("aria-label") || t("streams.stop"));
         paintAvatar(info.querySelector(".stage-info-avatar"), tile.clientID);
         info.querySelector(".stage-info-name").textContent = displayName(tile.clientID);
         info.querySelector(".stage-live").textContent = t("stage.live");

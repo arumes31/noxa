@@ -60,8 +60,9 @@ type SSHServer struct {
 	stopCh   chan struct{}
 	wg       sync.WaitGroup
 
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	mu     sync.Mutex
+	closed bool
+	conns  map[net.Conn]struct{}
 	// handshaking holds connections that have not authenticated yet, keyed
 	// to their source; pendingBySource counts them per source. They never
 	// take a ServerQuery slot, so idle handshakes cannot lock the local
@@ -153,8 +154,11 @@ func (s *SSHServer) Start(ctx context.Context) error {
 			_ = conn.Close()
 			continue
 		}
-		s.track(conn, true)
-		s.wg.Add(1)
+		if !s.trackAndAdd(conn) {
+			s.endHandshake(conn)
+			_ = conn.Close()
+			return nil
+		}
 		go func() {
 			defer s.wg.Done()
 			defer s.endHandshake(conn)
@@ -197,6 +201,18 @@ func (s *SSHServer) endHandshake(conn net.Conn) {
 	}
 }
 
+// trackAndAdd atomically registers conn and increments wg unless Close began.
+func (s *SSHServer) trackAndAdd(conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[conn] = struct{}{}
+	s.wg.Add(1)
+	return true
+}
+
 // track adds or removes an accepted connection.
 func (s *SSHServer) track(conn net.Conn, add bool) {
 	s.mu.Lock()
@@ -215,6 +231,7 @@ func (s *SSHServer) Close() error {
 	var err error
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
+		s.closed = true
 		close(s.stopCh)
 		if s.listener != nil {
 			err = s.listener.Close()
@@ -301,12 +318,13 @@ func (s *SSHServer) serve(ctx context.Context, nConn net.Conn, cfg *ssh.ServerCo
 		}
 	}()
 	// Only an authenticated session takes one of the shared ServerQuery slots.
-	if !s.base.registerConn(nConn) {
+	source, admitted, _ := s.base.registerConn(nConn)
+	if !admitted {
 		s.logger.Warn("query ssh connection refused: too many connections",
 			zap.String("remote", nConn.RemoteAddr().String()))
 		return
 	}
-	defer s.base.unregisterConn(nConn)
+	defer s.base.unregisterConn(nConn, source)
 	go ssh.DiscardRequests(globalReqs)
 
 	s.logger.Info("query ssh client logged in",
@@ -433,7 +451,10 @@ func (s *SSHServer) serveChannel(ctx context.Context, sshConn *ssh.ServerConn, n
 			// Later requests (window resizes) must still be drained, or the
 			// SSH mux blocks on its 16-request buffer and the session hangs.
 			drained := drainRequests(reqs)
-			_, _ = io.WriteString(ch, banner+"\n"+bannerHint+"\n")
+			if !s.base.write(sess, banner+"\n"+bannerHint+"\n") {
+				go closeUnlessDrained(drained, nConn)
+				return
+			}
 			s.base.runSession(ctx, sess)
 			s.exit(ch)
 			go closeUnlessDrained(drained, nConn)

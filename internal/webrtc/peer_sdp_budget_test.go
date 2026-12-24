@@ -167,8 +167,10 @@ func TestRemoteICECandidateBudgetRestartsOnlyWithPion(t *testing.T) {
 	if _, err := v.HandleOffer("member", offer.SDP, nil); err != nil {
 		t.Fatalf("ICE restart offer: %v", err)
 	}
-	if got := accepted(10); got != maxRemoteICECandidates {
-		t.Fatalf("ICE restart: %d candidates accepted, want a new budget", got)
+	// The client offers whatever it has gathered so far; the new budget is
+	// charged for those, so the trickled allowance is what remains.
+	if got, want := accepted(10), maxRemoteICECandidates-len(descriptionCandidates(offer.SDP)); got != want {
+		t.Fatalf("ICE restart: %d candidates accepted, want a new budget of %d", got, want)
 	}
 	if got := accepted(11); got != 0 {
 		t.Fatalf("the new budget admitted %d candidates too many", got)

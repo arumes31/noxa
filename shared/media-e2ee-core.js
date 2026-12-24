@@ -421,6 +421,7 @@ export function installMediaE2EEWorker(scope, { reply } = {}) {
             // A key slot is only ever taken over by a NEWER epoch.
             for (const [old, entry] of state.epochs) if (entry.kid === kid && old > epoch) throw new Error("a newer media epoch holds this key slot");
             for (const [old, entry] of [...state.epochs]) if (entry.kid === kid) await retireEpoch(pid, old);
+            if (state.epochs.size >= MAX_LIVE_EPOCHS && epoch < Math.min(...state.epochs.keys())) throw new Error("stale media epoch");
             while (state.epochs.size >= MAX_LIVE_EPOCHS) await retireEpoch(pid, Math.min(...state.epochs.keys()));
             state.epochs.set(epoch, { kid, key: material, fp, at: performance.now() });
             const waiting = [];

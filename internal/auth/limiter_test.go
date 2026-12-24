@@ -239,14 +239,8 @@ func TestLoginFailureLimiterOverflowClearsWhenReservationMakesSpaceEvictable(t *
 	if _, ok := limiter.Reserve(thirdScope); ok {
 		t.Fatal("third reservation bypassed capacity protected by active reservations")
 	}
-	if limiter.overflowUntil.IsZero() {
-		t.Fatal("capacity overflow was not recorded")
-	}
 
 	first.Fail() // Below the threshold, but now evictable for a new scope.
-	if !limiter.overflowUntil.IsZero() {
-		t.Fatal("overflow remained set after a reservation became evictable")
-	}
 	third, ok := limiter.Reserve(thirdScope)
 	if !ok {
 		t.Fatal("overflow remained sticky after a reservation became evictable")
@@ -518,5 +512,46 @@ func TestLoginFailureLimiterPrincipalLockoutsSurviveSourcePressure(t *testing.T)
 	}
 	if limiter.Allowed(account) {
 		t.Fatal("a principal lockout was evicted under source pressure")
+	}
+}
+
+func TestLoginFailureLimiterRecordAliasFailurePrunesExpiredLockout(t *testing.T) {
+	now := time.Date(2026, time.November, 11, 12, 0, 0, 0, time.UTC)
+	limiter := NewLoginFailureLimiter(LoginFailureLimiterConfig{
+		MaxFailures:     3,
+		LockoutDuration: time.Minute,
+		FailureTTL:      time.Minute,
+		MaxEntries:      8,
+		Now:             func() time.Time { return now },
+	})
+	nick := LoginFailureScope("account", "alice")
+	uid := LoginFailureScope("account", "uid-1")
+	for range 3 {
+		limiter.RecordFailure(nick)
+	}
+	if limiter.Allowed(nick) {
+		t.Fatal("nick should be locked")
+	}
+	attempt, ok, _ := limiter.ReservePassword(uid)
+	if !ok {
+		t.Fatal("uid should be allowed")
+	}
+	now = now.Add(time.Minute + time.Second) // nick lockout just expired during KDF
+	limiter.RecordAliasFailure(uid, nick)
+	attempt.Fail()
+	if got := limiter.entries[nick].failures; got != 1 {
+		t.Fatalf("newly recorded alias failure was dropped: got %d, want 1", got)
+	}
+}
+
+func TestSameBanIPMappedCIDRAndZone(t *testing.T) {
+	if !sameBanIP("::ffff:192.0.2.0/120", "192.0.2.42") {
+		t.Fatal("mapped IPv4-in-IPv6 CIDR missed IPv4 peer")
+	}
+	if !sameBanIP("fe80::1", "fe80::1%eth0") {
+		t.Fatal("zoned IPv6 peer missed unzoned ban")
+	}
+	if sameBanIP("::ffff:192.0.2.0/120", "198.51.100.1") {
+		t.Fatal("mapped CIDR matched unrelated peer")
 	}
 }

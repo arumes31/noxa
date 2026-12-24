@@ -55,6 +55,9 @@ func (s assetStorage) storeAvatar(uniqueID, extension string, data []byte) (chan
 		return false, err
 	}
 	_, err = writeAvatarAtRoot(root, uniqueID, base, extension, data)
+	if err == nil {
+		avatarChunks.delete(s.rootDir + "\x00" + uniqueID)
+	}
 	return err == nil, err
 }
 
@@ -174,6 +177,12 @@ func (c *avatarChunkCache) get(key string, now time.Time) (avatarChunkEntry, boo
 		ok = false
 	}
 	return e, ok
+}
+
+func (c *avatarChunkCache) delete(key string) {
+	c.mu.Lock()
+	delete(c.entries, key)
+	c.mu.Unlock()
 }
 
 func (c *avatarChunkCache) put(key string, e avatarChunkEntry) {

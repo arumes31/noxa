@@ -74,7 +74,8 @@ func New(logger *zap.Logger) *Manager {
 // ---------------------------------------------------------------------------
 
 // AddClient registers a client. If a client with the same ClientID already
-// exists it is replaced.
+// exists, its previous membership, speaking state, and subscriptions are
+// cleared before replacing it.
 func (m *Manager) AddClient(c *Client) {
 	if c == nil {
 		return
@@ -82,6 +83,21 @@ func (m *Manager) AddClient(c *Client) {
 	stored := cloneClient(c)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if prev, ok := m.clients[stored.ClientID]; ok {
+		if prev.ChannelID != 0 {
+			if members, ok := m.membership[prev.ChannelID]; ok {
+				delete(members, stored.ClientID)
+				if len(members) == 0 {
+					delete(m.membership, prev.ChannelID)
+				}
+				if ch, ok := m.channels[prev.ChannelID]; ok && ch.ClientCount > 0 {
+					ch.ClientCount--
+				}
+			}
+		}
+		delete(m.speaking, stored.ClientID)
+		m.dropSubsLocked(stored.ClientID)
+	}
 	m.clients[stored.ClientID] = stored
 	m.logger.Debug("state: client added", zap.String("client_id", stored.ClientID))
 }

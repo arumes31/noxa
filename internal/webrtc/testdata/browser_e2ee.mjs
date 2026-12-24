@@ -50,7 +50,7 @@ const BRIDGE = "/bridge", ID = ${JSON.stringify(id)};
 ${transformAPI === "streams" ? "delete window.RTCRtpScriptTransform;" : ""}
 ${transformAPI === "none" ? "delete window.RTCRtpScriptTransform; delete RTCRtpSender.prototype.createEncodedStreams; delete RTCRtpReceiver.prototype.createEncodedStreams;" : ""}
 window.peerGeneration = 0;
-window.post = async (path, body) => { if (["/offer", "/candidate", "/close", "/leave"].includes(path)) body = { PeerGeneration: window.peerGeneration, ...body }; const r = await fetch(BRIDGE + path, { method: "POST", body: JSON.stringify(body) }); if (!r.ok) throw new Error(path + ": " + await r.text()); return r.json(); };
+window.post = async (path, body) => { if (path === "/answer") window.answersPosted = (window.answersPosted || 0) + 1; if (["/offer", "/candidate", "/close", "/leave"].includes(path)) body = { PeerGeneration: window.peerGeneration, ...body }; const r = await fetch(BRIDGE + path, { method: "POST", body: JSON.stringify(body) }); if (path === "/answer") window.answersSettled = (window.answersSettled || 0) + 1; if (!r.ok) throw new Error(path + ": " + await r.text()); return r.json(); };
 window.offers = 0;
 const FORCE_CODEC = ${JSON.stringify(process.env.NOXA_E2EE_TEST_CODEC || "")};
 // Attach audit (structural close of the attach window): when a local
@@ -103,7 +103,7 @@ window.metrics = async (pc, binding, stats) => {
     senders[st.endpoint.pid] = { frames: st.endpoint.frames, dropped: st.endpoint.dropped, encodings: tr.sender.getParameters().encodings.length, sources: [...(await tr.sender.getStats()).values()].filter(r=>r.type === "outbound-rtp" && r.kind === "video" && r.active !== false).map(r=>r.ssrc) };
   }
   let sent = 0; const pairs = []; const cands = {}; const all = await pc.getStats(); all.forEach(s => { if (s.type === "outbound-rtp") sent += s.bytesSent || 0; if (s.type === "local-candidate" || s.type === "remote-candidate") cands[s.id] = s.type[0] + ":" + s.candidateType + ":" + s.address + ":" + s.port + ":" + s.protocol; }); all.forEach(s => { if (s.type === "candidate-pair") pairs.push(s.state + " " + cands[s.localCandidateId] + " -> " + cands[s.remoteCandidateId]); }); all.forEach(s => { if (s.type === "transport") pairs.push("transport dtls=" + s.dtlsState + " ice=" + s.iceState); });
-  return { receivers: out, senders, bindings: Object.fromEntries(window.bindings), conn: pc.connectionState, ice: pc.iceConnectionState, sent, pairs,
+  return { receivers: out, senders, bindings: Object.fromEntries(window.bindings), conn: pc.connectionState, ice: pc.iceConnectionState, sent, pairs, answersSettled: window.answersSettled || 0, answersPosted: window.answersPosted || 0,
     transceivers: pc.getTransceivers().map(t => ({ mid: t.mid, dir: t.currentDirection, kind: t.receiver.track.kind })) };
 };
 async function eventLoop(handle) { for (;;) { try { const events = await (await fetch(BRIDGE + "/events?id=" + ID)).json(); for (const e of events) await handle(e); } catch (e) { console.log("events " + e); await new Promise(r => setTimeout(r, 200)); } } }
@@ -453,9 +453,12 @@ try {
 
     // 4. C leaves. Wait until B has answered the removal offer before a
     // new publisher joins: an in-flight removal cannot supply a reusable MID.
+    // The server reuses the MID only once it applied B's answer, which B
+    // posts after its own description already shows the receiver inactive.
+    const answeredBeforeLeave = (await report("B")).answersSettled;
     await call("C", "leave");
     await api("/leave", { ID: "C" });
-    await poll("C's receiver is available for reuse", async () => ({ ok: (await report("B")).transceivers.some(t => t.mid === cMicMid && t.dir === "inactive") }));
+    await poll("C's receiver is available for reuse", async () => { const r = await report("B"); return { ok: r.answersSettled > answeredBeforeLeave && r.answersSettled === r.answersPosted && r.transceivers.some(t => t.mid === cMicMid && t.dir === "inactive") }; });
 
     // 5. Same MID, new publisher: PWA D (script) takes C's released receiver.
     // Exercise this before A reconnects, which can legitimately consume the

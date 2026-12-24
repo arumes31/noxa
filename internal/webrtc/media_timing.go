@@ -103,14 +103,18 @@ func ntpAdd(ntp uint64, d time.Duration) uint64 {
 }
 
 // rtpTicks converts a signed duration into RTP clock ticks, rounding to the
-// nearest tick so NTP<->RTP conversions round-trip exactly.
+// nearest tick so NTP<->RTP conversions round-trip exactly. Whole seconds and
+// the remainder are scaled separately so 90 kHz durations past ~28 hours do
+// not overflow int64.
 func rtpTicks(d time.Duration, clockRate uint32) int64 {
-	scaled := int64(d) * int64(clockRate)
+	sec := int64(d / time.Second)
+	rem := int64(d % time.Second)
+	scaled := rem * int64(clockRate)
 	half := int64(time.Second) / 2
 	if scaled < 0 {
-		return (scaled - half) / int64(time.Second)
+		return sec*int64(clockRate) + (scaled-half)/int64(time.Second)
 	}
-	return (scaled + half) / int64(time.Second)
+	return sec*int64(clockRate) + (scaled+half)/int64(time.Second)
 }
 
 // rtpDuration converts signed RTP ticks into a duration.
@@ -578,8 +582,8 @@ func (r *mediaEgressRegistry) stream(id string) *mediaEgressStream {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return r.streams[id]
 }
 
@@ -588,12 +592,12 @@ func (r *mediaEgressRegistry) roundTrip(ssrc uint32) (time.Duration, bool) {
 	if r == nil {
 		return 0, false
 	}
-	r.mu.Lock()
+	r.mu.RLock()
 	streams := make([]*mediaEgressStream, 0, len(r.streams))
 	for _, s := range r.streams {
 		streams = append(streams, s)
 	}
-	r.mu.Unlock()
+	r.mu.RUnlock()
 	for _, s := range streams {
 		if s.outputSSRC.Load() != ssrc {
 			continue

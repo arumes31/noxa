@@ -85,12 +85,12 @@ test("one watched stream is a framed stage with measured stats over a resizable 
     await expect(page.locator(".stage-chat-head")).toContainText("4 in voice");
 
     const splitter = page.getByRole("separator", { name: "Resize stream and chat" });
-    await expect(splitter).toHaveAttribute("aria-valuenow", "62");
+    await expect(splitter).toHaveAttribute("aria-valuenow", "76");
     await splitter.focus();
     await page.keyboard.press("ArrowUp");
     await page.keyboard.press("ArrowUp");
-    await expect(splitter).toHaveAttribute("aria-valuenow", "54");
-    expect(await page.evaluate(() => localStorage.getItem("noxa.stage.split"))).toBe("0.54");
+    await expect(splitter).toHaveAttribute("aria-valuenow", "68");
+    expect(await page.evaluate(() => localStorage.getItem("noxa.stage.split"))).toBe("0.68");
     const box = await splitter.boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
@@ -98,7 +98,7 @@ test("one watched stream is a framed stage with measured stats over a resizable 
     await page.mouse.up();
     expect(Number(await splitter.getAttribute("aria-valuenow"))).toBe(50);
     await splitter.dblclick();
-    await expect(splitter).toHaveAttribute("aria-valuenow", "62");
+    await expect(splitter).toHaveAttribute("aria-valuenow", "76");
     expect(await page.evaluate(() => localStorage.getItem("noxa.stage.split"))).toBeNull();
 
     await strip.getByRole("button", { name: "Theater mode" }).click();
@@ -107,6 +107,18 @@ test("one watched stream is a framed stage with measured stats over a resizable 
     await page.getByRole("button", { name: "Leave theater mode" }).click();
     await expect(page.locator("#chat-pane")).toHaveClass(/stage-split/);
     expect(await page.evaluate(() => window.__stage.gains.at(-1) ?? {})).toEqual({});
+
+    // The strip floats over the top edge of the stage and carries quality and stop.
+    const [stripBox, stageBox] = [await strip.boundingBox(), await stage.boundingBox()];
+    expect(Math.abs(stripBox.y - stageBox.y)).toBeLessThan(2);
+    expect(Math.abs(stripBox.width - stageBox.width)).toBeLessThan(2);
+    await expect(page.locator(".vtile .vtile-quality-button")).toBeHidden();
+    await strip.locator(".stage-info-quality").click();
+    await page.getByRole("menu").getByText("High", { exact: true }).click();
+    await expect(strip.locator(".stage-info-quality")).toHaveText("High", { timeout: 12000 });
+    await strip.getByRole("button", { name: "Stop watching", exact: true }).press("Enter");
+    await expect(stage).toHaveAttribute("data-stage", "none");
+    await expect(page.locator('[data-publisher="alice"] .stream-watch')).toBeFocused();
 });
 
 test("+ Add watches through the normal watch path and opens multiview", async ({ page }) => {

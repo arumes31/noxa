@@ -1,8 +1,10 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 
 	"noxa/internal/authorization"
@@ -37,10 +39,17 @@ func (s *Store) RoleMembers(ctx context.Context, actorID int64, query authorizat
 	if p.Revision != query.ExpectedRevision {
 		return authorization.MemberPage{}, authorization.ErrRoleConflict
 	}
-	pattern := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(strings.TrimSpace(query.Search)) + "%"
-	rows, err := tx.QueryContext(ctx, `SELECT id,unique_id,COALESCE(identity_display_name,nickname,'') FROM users
-		WHERE id>$1 AND (nickname ILIKE $2 OR identity_display_name ILIKE $2 OR unique_id ILIKE $2)
-		ORDER BY id LIMIT 101`, query.AfterID, pattern)
+	search := strings.TrimSpace(query.Search)
+	pattern := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(search) + "%"
+	var rows *sql.Rows
+	if search == "" {
+		rows, err = tx.QueryContext(ctx, `SELECT id,unique_id,COALESCE(identity_display_name,nickname,'') FROM users
+			WHERE id>$1 ORDER BY id LIMIT 101`, query.AfterID)
+	} else {
+		rows, err = tx.QueryContext(ctx, `SELECT id,unique_id,COALESCE(identity_display_name,nickname,'') FROM users
+			WHERE id>$1 AND (nickname ILIKE $2 OR identity_display_name ILIKE $2 OR unique_id ILIKE $2)
+			ORDER BY id LIMIT 101`, query.AfterID, pattern)
+	}
 	if err != nil {
 		return authorization.MemberPage{}, err
 	}
@@ -53,11 +62,10 @@ func (s *Store) RoleMembers(ctx context.Context, actorID int64, query authorizat
 		}
 		member.Manageable = e.CanManageMember(actorID, member.UserID)
 		member.RoleIDs = []int64{}
-		for _, m := range p.Members {
-			if m.UserID == member.UserID {
-				member.RoleIDs = m.RoleIDs
-				break
-			}
+		if idx, found := slices.BinarySearchFunc(p.Members, member.UserID, func(m authorization.RoleMember, id int64) int {
+			return cmp.Compare(m.UserID, id)
+		}); found {
+			member.RoleIDs = p.Members[idx].RoleIDs
 		}
 		page.Entries = append(page.Entries, member)
 	}

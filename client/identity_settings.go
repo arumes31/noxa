@@ -73,9 +73,13 @@ func (a *App) ResetIdentity(id, expectedUID string) error {
 	if err != nil {
 		return err
 	}
+	eraseErr := a.deleteIdentityWithStores(loaded, "")
+	if eraseErr != nil && !errors.Is(eraseErr, errRatchetErasedLater) {
+		return eraseErr
+	}
 	if err := saveIdentityAt(path, replacement); err != nil {
 		return err
 	}
 	a.invalidateIdentityContexts()
-	return nil
+	return eraseErr
 }

@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
+	"fmt"
+
+	"github.com/lib/pq"
 )
 
 // RetireOlmReceipt must be sent only after the exact terminal receipt commits in
@@ -40,23 +42,43 @@ func (s *Store) RetireOlmReceipt(ctx context.Context, a OlmSource, id, digest st
 	if e = tx.QueryRowContext(ctx, `SELECT retired_through FROM olm_attempt_fences WHERE server=$1 AND device_id=$2 AND account_epoch=$3 FOR UPDATE`, a.Server, a.Device, a.AccountEpoch).Scan(&through); e != nil {
 		return 0, e
 	}
-	for n := 0; n < 200; n++ {
+	candidates := make([]string, 0, 200)
+	for n := int64(1); n <= 200; n++ {
+		candidates = append(candidates, fmt.Sprintf("%d", through+n))
+	}
+	rows, e := tx.QueryContext(ctx, `SELECT attempt_id,receipt_ack,state FROM olm_attempts WHERE server=$1 AND device_id=$2 AND account_epoch=$3 AND attempt_id=ANY($4)`, a.Server, a.Device, a.AccountEpoch, pq.Array(candidates))
+	if e != nil {
+		return 0, e
+	}
+	ready := make(map[string]bool, len(candidates))
+	for rows.Next() {
+		var aid, state string
 		var ack bool
-		var state string
-		e = tx.QueryRowContext(ctx, `SELECT receipt_ack,state FROM olm_attempts WHERE server=$1 AND device_id=$2 AND account_epoch=$3 AND attempt_id=($4::bigint)::text`, a.Server, a.Device, a.AccountEpoch, through+1).Scan(&ack, &state)
-		if errors.Is(e, sql.ErrNoRows) {
-			break
-		}
-		if e != nil {
+		if e = rows.Scan(&aid, &ack, &state); e != nil {
+			_ = rows.Close()
 			return 0, e
 		}
-		if !ack || state == "staging" {
+		if ack && state != "staging" {
+			ready[aid] = true
+		}
+	}
+	e = rows.Err()
+	_ = rows.Close()
+	if e != nil {
+		return 0, e
+	}
+	retired := make([]string, 0, len(ready))
+	for _, aid := range candidates {
+		if !ready[aid] {
 			break
 		}
+		retired = append(retired, aid)
 		through++
 	}
-	if _, e = tx.ExecContext(ctx, `DELETE FROM olm_attempts WHERE server=$1 AND device_id=$2 AND account_epoch=$3 AND attempt_id::bigint<=$4 AND receipt_ack=TRUE`, a.Server, a.Device, a.AccountEpoch, through); e != nil {
-		return 0, e
+	if len(retired) > 0 {
+		if _, e = tx.ExecContext(ctx, `DELETE FROM olm_attempts WHERE server=$1 AND device_id=$2 AND account_epoch=$3 AND attempt_id=ANY($4) AND receipt_ack=TRUE`, a.Server, a.Device, a.AccountEpoch, pq.Array(retired)); e != nil {
+			return 0, e
+		}
 	}
 	if _, e = tx.ExecContext(ctx, `UPDATE olm_attempt_fences SET retired_through=$4 WHERE server=$1 AND device_id=$2 AND account_epoch=$3`, a.Server, a.Device, a.AccountEpoch, through); e != nil {
 		return 0, e

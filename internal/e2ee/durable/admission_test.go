@@ -119,6 +119,21 @@ func TestSharedStoreReferences(t *testing.T) {
 	}
 }
 
+func TestForgetRetiredControlsBoundsAndForgetReceivedCAS(t *testing.T) {
+	s := openTest(t, t.TempDir())
+	defer func() { _ = s.Close() }()
+	snap := readTest(t, s)
+	if _, _, err := s.ForgetRetiredControls(snap.Fence, "", 0); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("limit 0: err=%v, want ErrInvalid", err)
+	}
+	if _, _, err := s.ForgetRetiredControls(snap.Fence, "", -1); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("limit -1: err=%v, want ErrInvalid", err)
+	}
+	if err := s.ForgetReceived(snap, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty id: err=%v, want ErrInvalid", err)
+	}
+}
+
 // One Olm session per device pair serves direct AND group attempts; legacy
 // per-conversation contexts are invalid and never mixed into it.
 func TestDevicePairSessionAcrossConversations(t *testing.T) {

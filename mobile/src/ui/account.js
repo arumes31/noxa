@@ -284,6 +284,14 @@ function offersChanged() {
     app.dispatchEvent(new CustomEvent("account"));
 }
 
+function clearDeviceOffers() {
+    if (!deviceOffers.size) return;
+    deviceOffers.clear();
+    offersChanged();
+}
+app.addEventListener("signedout", clearDeviceOffers);
+app.addEventListener("account-replaced", clearDeviceOffers);
+
 export function dismissOffer(deviceID) {
     if (deviceOffers.delete(deviceID)) offersChanged();
 }

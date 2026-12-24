@@ -79,6 +79,13 @@ ARGV_FILE="$argv_file" POSTGRES_PASSWORD='not-in-argv' POSTGRES_HOST=db \
 	NOXA_SECRET_ENV_LIB="$repo_root/scripts/secret-env.sh" \
 	"$repo_root/scripts/noxa-entrypoint.sh" "$tmpdir/capture-argv" serve
 ! grep -q 'not-in-argv' "$argv_file" || fail 'noxa secret appeared in argv'
+url_capture=$(POSTGRES_PASSWORD='p@ss/w:ord?x#y' POSTGRES_DB='noxa?sslmode=disable' POSTGRES_HOST=db \
+	NOXA_SECRET_ENV_LIB="$repo_root/scripts/secret-env.sh" \
+	"$repo_root/scripts/noxa-entrypoint.sh" sh -c 'printf "%s" "$NOXA_DATABASE_URL"')
+case "$url_capture" in
+	*'postgres://%6e%6f%78%61:%70%40%73%73%2f%77%3a%6f%72%64%3f%78%23%79@db:5432/%6e%6f%78%61%3f%73%73%6c%6d%6f%64%65%3d%64%69%73%61%62%6c%65?sslmode=disable') ;;
+	*) fail "unexpected escaped NOXA_DATABASE_URL: $url_capture" ;;
+esac
 if POSTGRES_HOST=db NOXA_SECRET_ENV_LIB="$repo_root/scripts/secret-env.sh" \
 	"$repo_root/scripts/noxa-entrypoint.sh" /bin/true; then
 	fail 'accepted missing PostgreSQL password while generating a URL'

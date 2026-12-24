@@ -598,7 +598,9 @@ export function createChannelTree({ P, $, syncTrayVoice, state, toast, fetchAvat
     }
 
     function initials(name) {
-        const parts = name.trim().split(/\s+/);
+        const trimmed = String(name || "").trim();
+        if (!trimmed) return "?";
+        const parts = trimmed.split(/\s+/);
         return (parts[0][0] + (parts.length > 1 ? parts[1][0] : "")).toUpperCase();
     }
 

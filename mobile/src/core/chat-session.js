@@ -643,6 +643,7 @@ export class ChatSession extends EventTarget {
     // --- Server lookups ----------------------------------------------------------
 
     #previews = new Map();
+    #previewQueue = Promise.resolve();
 
     /** A link preview from the server (provider "web", "youtube", "x", "twitch", ...). */
     linkPreview(provider, resource, conversation) {
@@ -650,8 +651,10 @@ export class ChatSession extends EventTarget {
         if (!this.capabilities.has("server_link_previews_v1")) return Promise.reject(new Error("link previews are not available on this server"));
         const key = `${provider}\u0000${resource}`;
         if (!this.#previews.has(key)) {
-            const pending = this.conn.request(Msg.LinkPreviewRequest, { provider, resource }, Msg.LinkPreviewResult, { timeout: 15000 })
-                .catch(error => { this.#previews.delete(key); throw error; });
+            const pending = this.#previewQueue.then(() =>
+                this.conn.request(Msg.LinkPreviewRequest, { provider, resource }, Msg.LinkPreviewResult, { timeout: 15000 })
+            ).catch(error => { this.#previews.delete(key); throw error; });
+            this.#previewQueue = pending.catch(() => {});
             this.#previews.set(key, pending);
         }
         return this.#previews.get(key);

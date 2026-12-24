@@ -514,6 +514,7 @@ func decodeConfig(v *viper.Viper) (*Config, error) {
 	slices.Sort(cfg.obsoleteKeys)
 
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
+	cfg.IngressShield = strings.ToLower(strings.TrimSpace(cfg.IngressShield))
 	cfg.ChatLegacyHistory = strings.ToLower(strings.TrimSpace(cfg.ChatLegacyHistory))
 	cfg.Recording.Format = strings.ToLower(strings.TrimSpace(cfg.Recording.Format))
 
@@ -539,8 +540,10 @@ const maxTURNCredentialsTTL = 30 * 24 * time.Hour
 // far from overflow); a leave rotation coalesced for longer than an hour would
 // let a departed member keep reading new channel messages.
 const (
-	maxClientTimeoutSeconds = 86_400
-	maxChatKeyRotateMinSecs = 3_600
+	maxClientTimeoutSeconds       = 86_400
+	maxChatKeyRotateMinSecs       = 3_600
+	maxChannelTempLifetimeSeconds = 365 * 86_400
+	maxChatRateWindowSeconds      = 86_400
 )
 
 func (c *Config) Validate() error {
@@ -603,6 +606,9 @@ func (c *Config) Validate() error {
 	}
 	if c.ClientTimeoutSeconds <= 0 || c.ClientTimeoutSeconds > maxClientTimeoutSeconds {
 		errs = append(errs, fmt.Errorf("client_timeout_seconds %d must be between 1 and %d", c.ClientTimeoutSeconds, maxClientTimeoutSeconds))
+	}
+	if c.ChannelTempLifetimeSeconds > maxChannelTempLifetimeSeconds {
+		errs = append(errs, fmt.Errorf("channel_temp_lifetime_seconds %d must not exceed %d", c.ChannelTempLifetimeSeconds, maxChannelTempLifetimeSeconds))
 	}
 	if n := c.AuditPartitionRetentionMonths; n != 0 && (n < MinAuditPartitionRetentionMonths || n > 1200) {
 		errs = append(errs, fmt.Errorf("audit_partition_retention_months %d must be 0 (keep everything) or between %d and 1200", n, MinAuditPartitionRetentionMonths))
@@ -691,11 +697,8 @@ func (c *Config) Validate() error {
 			errs = append(errs, errors.New("download_public_origin without native health TLS requires health_trusted_proxies for the HTTPS proxy"))
 		}
 	}
-	for _, raw := range c.HealthTrustedProxies {
-		prefix, err := netip.ParsePrefix(raw)
-		if err != nil || prefix.Bits() == 0 || prefix.Addr().Is4In6() || prefix != prefix.Masked() {
-			errs = append(errs, errors.New("health_trusted_proxies must contain canonical, specific IPv4/IPv6 CIDRs (not /0 or mapped IPv6)"))
-		}
+	if _, err := parseProxyCIDRs(c.HealthTrustedProxies); err != nil {
+		errs = append(errs, errors.New("health_trusted_proxies must contain canonical, specific IPv4/IPv6 CIDRs (not /0 or mapped IPv6)"))
 	}
 	if c.HealthTLSEnabled && !c.TLSEnabled {
 		errs = append(errs, errors.New("health_tls_enabled requires tls_enabled=true"))
@@ -734,8 +737,8 @@ func (c *Config) Validate() error {
 	if c.ChatRateMsgs <= 0 {
 		errs = append(errs, fmt.Errorf("chat_rate_msgs %d must be positive", c.ChatRateMsgs))
 	}
-	if c.ChatRateWindowSeconds <= 0 {
-		errs = append(errs, fmt.Errorf("chat_rate_window_seconds %d must be positive", c.ChatRateWindowSeconds))
+	if c.ChatRateWindowSeconds <= 0 || c.ChatRateWindowSeconds > maxChatRateWindowSeconds {
+		errs = append(errs, fmt.Errorf("chat_rate_window_seconds %d must be between 1 and %d", c.ChatRateWindowSeconds, maxChatRateWindowSeconds))
 	}
 
 	if c.DBMaxOpenConns <= 0 {
@@ -778,14 +781,14 @@ func (c *Config) Validate() error {
 		if !c.TLSEnabled || c.TURN.Secret != "" || len(c.TURN.URIs) == 0 || c.TURN.Realm == "" {
 			errs = append(errs, errors.New("managed TURN requires TLS control, realm and URIs, and excludes REST secrets"))
 		}
-		if ip := net.ParseIP(c.TURN.PublicIP); ip == nil || ip.To4() == nil || ip.IsUnspecified() {
+		if ip, err := netip.ParseAddr(c.TURN.PublicIP); err != nil || !ip.Is4() || ip.IsUnspecified() {
 			errs = append(errs, errors.New("managed TURN requires a valid IPv4 public_ip"))
 		}
 		if err := validateAddress("turn.listen_addr", c.TURN.ListenAddr); err != nil {
 			errs = append(errs, err)
 		}
 		if host, _, err := net.SplitHostPort(c.TURN.ListenAddr); err == nil && host != "" {
-			if ip := net.ParseIP(host); ip == nil || ip.To4() == nil {
+			if ip, err := netip.ParseAddr(host); err != nil || !ip.Is4() {
 				errs = append(errs, errors.New("managed TURN listen_addr must bind a literal IPv4 address"))
 			}
 		}
@@ -831,7 +834,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	for _, address := range c.WebRTC.ExternalIPs {
-		if ip := net.ParseIP(address); ip == nil || ip.To4() == nil {
+		if ip, err := netip.ParseAddr(address); err != nil || !ip.Is4() || ip.IsUnspecified() {
 			errs = append(errs, fmt.Errorf("webrtc.external_ips contains invalid IPv4 address %q", address))
 		}
 	}

@@ -72,9 +72,16 @@ func (s *TCPServer) removeRoleSession(ctx context.Context, target *Client, event
 		s.deps.Relay.Revoke(target.ID)
 	}
 	s.unregisterClient(target)
+	s.forgetVoiceConnecting(target.ID)
 	s.disconnectPrivateCall(target.ID)
 	if s.deps.FileTransfer != nil {
 		s.deps.FileTransfer.RevokeTransfers(func(p filetransfer.Principal, _ int64, _ string) bool { return p.SessionID != target.ID })
+	}
+	hidden := false
+	if s.deps.State != nil {
+		if member, ok := s.deps.State.GetClient(target.ID); ok {
+			hidden = s.deps.State.PresenceHidden(member)
+		}
 	}
 	var removalErr error
 	if s.deps.Channels != nil {
@@ -99,7 +106,11 @@ func (s *TCPServer) removeRoleSession(ctx context.Context, target *Client, event
 	}
 	s.sendTerminalEventInContext(ctx, target, eventKicked, event)
 	_ = target.Conn.Close()
-	s.broadcastEvent(eventKicked, event)
+	if hidden {
+		s.broadcastToAdmins(ctx, eventKicked, event, target.uniqueID())
+	} else {
+		s.broadcastEvent(eventKicked, event)
+	}
 	if removalErr == nil && event.ChannelID > 0 {
 		s.rotateScopeKey(ctx, event.ChannelID)
 	}

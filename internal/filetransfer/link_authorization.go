@@ -64,13 +64,20 @@ type linkResponseWriter struct {
 	err      error
 }
 
+func (w *linkResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *linkResponseWriter) write(effect func() error) error {
-	return w.registry.withLinkAccess(w.ctx, w.token, w.link, func(context.Context) error {
-		if err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			return err
-		}
-		return effect()
-	})
+	// Validate authorization under the policy lease without holding deliveryMu
+	// or the authority read lock across a potentially slow socket write.
+	if err := w.registry.withLinkAccess(w.ctx, w.token, w.link, func(context.Context) error { return nil }); err != nil {
+		return err
+	}
+	if err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return effect()
 }
 
 func (w *linkResponseWriter) WriteHeader(status int) {

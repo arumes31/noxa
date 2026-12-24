@@ -1,6 +1,6 @@
 import { escapeHTML as escapeTranslation } from "./markdown.js";
 // roles-access-ui.js — roles-v1 access and moderation surfaces.
-import { closeDialog, isCurrentServerDialog, mountServerDialog, registerDialogLifecycle } from "./modal.js";
+import { closeDialog, confirmDialog, isCurrentServerDialog, mountServerDialog, registerDialogLifecycle } from "./modal.js";
 import { memberRoles, hoistedRoles, roleColor } from "./role-presentation.js";
 import { t } from "./i18n.js";
 import { filterBans } from "./ban-filter.js";
@@ -164,7 +164,8 @@ async function openChatFilters() {
     q(".cf-reload").onclick = load;
     q(".cf-save").onclick = async () => {
         if (busy || needsReload || !lastFilters || !isCurrentServerDialog(overlay)) return;
-        if (lastFilters.from_config && !confirm(t("desktop.saving.will.override.config.yaml.with.database.settings.proceed"))) return;
+        if (lastFilters.from_config && !await confirmDialog({ title: t("desktop.saving.will.override.config.yaml.with.database.settings.proceed"), message: t("desktop.saving.will.override.config.yaml.with.database.settings.proceed"), serverScoped: true })) return;
+        if (!isCurrentServerDialog(overlay)) return;
         busy = true;
         q(".cf-status").textContent = t("common.saving");
         controls();

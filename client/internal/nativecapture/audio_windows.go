@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -56,13 +57,31 @@ const (
 // signal: a late completion of a timed-out activation can never wake the
 // next one. A handler stays registered (alive for the GC) until Windows has
 // called it.
+type loopbackActivationParams struct {
+	ActivationType int32 // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+	TargetPID      uint32
+	Mode           int32
+}
+
+type propVariantBlob struct {
+	vt       uint16
+	_        [3]uint16
+	cbSize   uint32
+	_        uint32
+	blobData unsafe.Pointer
+}
+
 type comObject struct {
-	vtbl *[4]uintptr
-	done chan struct{}
+	vtbl     *[4]uintptr
+	done     chan struct{}
+	doneOnce sync.Once
+	refs     atomic.Int32
+	params   loopbackActivationParams
+	prop     propVariantBlob
 }
 
 var (
-	activateVtbl     = [4]uintptr{windows.NewCallback(handlerQI), windows.NewCallback(handlerRef), windows.NewCallback(handlerRef), windows.NewCallback(handlerCompleted)}
+	activateVtbl     = [4]uintptr{windows.NewCallback(handlerQI), windows.NewCallback(handlerAddRef), windows.NewCallback(handlerRelease), windows.NewCallback(handlerCompleted)}
 	activateHandlers sync.Map // uintptr(handler) -> *comObject
 )
 
@@ -70,17 +89,40 @@ func handlerQI(this, riid, out uintptr) uintptr {
 	iid := *(*windows.GUID)(unsafe.Pointer(riid)) //nolint:govet // #nosec G103 -- REFIID from COM
 	if iid == iidIUnknown || iid == iidIAgileObject || iid == iidActivateHandler {
 		*(*uintptr)(unsafe.Pointer(out)) = this //nolint:govet // #nosec G103 -- COM out pointer
+		handlerAddRef(this)
 		return 0
 	}
 	*(*uintptr)(unsafe.Pointer(out)) = 0 //nolint:govet // #nosec G103 -- COM out pointer
 	return 0x80004002                    // E_NOINTERFACE
 }
 
-func handlerRef(uintptr) uintptr { return 1 } // lifetime is the registry's, not COM's
+func handlerAddRef(this uintptr) uintptr {
+	if h, ok := activateHandlers.Load(this); ok {
+		return uintptr(h.(*comObject).refs.Add(1))
+	}
+	return 0
+}
+
+func handlerRelease(this uintptr) uintptr {
+	h, ok := activateHandlers.Load(this)
+	if !ok {
+		return 0
+	}
+	n := h.(*comObject).refs.Add(-1)
+	if n <= 0 {
+		activateHandlers.Delete(this)
+		return 0
+	}
+	return uintptr(n)
+}
 
 func handlerCompleted(this, _ uintptr) uintptr {
-	if h, ok := activateHandlers.LoadAndDelete(this); ok {
-		close(h.(*comObject).done)
+	if h, ok := activateHandlers.Load(this); ok {
+		obj := h.(*comObject)
+		obj.doneOnce.Do(func() {
+			close(obj.done)
+			handlerRelease(this)
+		})
 	}
 	return 0
 }
@@ -96,38 +138,40 @@ func activateProcessLoopback(pid uint32, mode int32) (uintptr, error) {
 	if !processLoopbackSupported() {
 		return 0, ErrAudioUnsupported
 	}
-	handler := &comObject{vtbl: &activateVtbl, done: make(chan struct{})}
+	handler := &comObject{
+		vtbl:   &activateVtbl,
+		done:   make(chan struct{}),
+		params: loopbackActivationParams{ActivationType: 1, TargetPID: pid, Mode: mode},
+	}
+	// Keep params and prop on the heap-owned handler so Windows cannot read
+	// freed stack memory if activation completes after the 5s timeout.
+	handler.prop = propVariantBlob{
+		vt:       65,
+		cbSize:   uint32(unsafe.Sizeof(handler.params)),
+		blobData: unsafe.Pointer(&handler.params), // #nosec G103
+	}
+	// Two initial refs: one for this caller, one for handlerCompleted.
+	handler.refs.Store(2)
 	key := uintptr(unsafe.Pointer(handler)) // #nosec G103 -- the registry keeps handler alive
 	activateHandlers.Store(key, handler)
-	params := struct {
-		ActivationType int32 // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
-		TargetPID      uint32
-		Mode           int32
-	}{1, pid, mode}
-	prop := struct { // PROPVARIANT with VT_BLOB
-		vt       uint16
-		_        [3]uint16
-		cbSize   uint32
-		_        uint32
-		blobData unsafe.Pointer // a tracked pointer: params may not move before Windows reads it
-	}{vt: 65, cbSize: uint32(unsafe.Sizeof(params)), blobData: unsafe.Pointer(&params)} // #nosec G103
 	path, _ := windows.UTF16PtrFromString(`VAD\Process_Loopback`)
 	var op uintptr
-	// #nosec G103 -- arguments live until the completion below.
+	// #nosec G103 -- arguments live in handler until refs reach 0.
 	r, _, _ := procActivateAudioInterfaceAsync.Call(uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&iidIAudioClient)),
-		uintptr(unsafe.Pointer(&prop)), key, uintptr(unsafe.Pointer(&op)))
-	runtime.KeepAlive(&params)
+		uintptr(unsafe.Pointer(&handler.prop)), key, uintptr(unsafe.Pointer(&op)))
 	if hresult(r).failed() {
 		activateHandlers.Delete(key) // no callback follows a failed call
 		return 0, hresult(r).err("ActivateAudioInterfaceAsync")
 	}
-	defer release(op)
+	defer func() {
+		release(op)
+		handlerRelease(key)
+	}()
 	select {
 	case <-handler.done:
 	case <-time.After(5 * time.Second):
 		return 0, errors.New("process loopback activation timed out")
 	}
-	runtime.KeepAlive(&prop)
 	var result hresult
 	var client uintptr
 	// IActivateAudioInterfaceAsyncOperation::GetActivateResult
@@ -234,7 +278,7 @@ func (s *AudioSession) run(pid uint32, loopback int32, enc *opusEncoder, out fun
 	defer runtime.UnlockOSThread()
 	defer close(s.done)
 	defer enc.close()
-	initThread()
+	defer initThread()()
 	emit := func(pcm []int16, at time.Time) {
 		packet, err := enc.encode(pcm)
 		if err != nil {
@@ -344,7 +388,13 @@ func (s *AudioSession) capture(pid uint32, loopback int32, emit func([]int16, ti
 			}
 			var pcm []int16
 			if flags&audclntSilent != 0 || data == 0 {
-				silence = append(silence[:0], make([]int16, int(frames)*AudioChannels)...)
+				n := int(frames) * AudioChannels
+				if cap(silence) < n {
+					silence = make([]int16, n)
+				} else {
+					silence = silence[:n]
+					clear(silence)
+				}
 				pcm = silence
 			} else {
 				pcm = unsafe.Slice((*int16)(unsafe.Pointer(data)), int(frames)*AudioChannels) //nolint:govet // #nosec G103 -- WASAPI buffer valid until ReleaseBuffer

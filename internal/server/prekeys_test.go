@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"net"
 	"sync"
@@ -90,6 +92,60 @@ func TestPreKeyQueryRateLimitPreventsAdditionalConsumption(t *testing.T) {
 	}
 	if got := keys.consumeCount(); got != 1 {
 		t.Fatalf("rate-limited query consumed a prekey: count = %d, want 1", got)
+	}
+}
+
+func TestPreKeyPublishRejectsMismatchedSessionKeyAndRateLimits(t *testing.T) {
+	keys := newFakePreKeys()
+	env := startTestEnvDeps(t, nil, nil, func(deps *Deps) { deps.PreKeys = keys })
+	defer env.stop()
+	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(otherPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	frame := mustEncodePreKeyFrame(t, netproto.MsgPreKeyPublish, validPreKeyPublish(t))
+
+	serverConn, peerConn := net.Pipe()
+	defer func() { _ = serverConn.Close(); _ = peerConn.Close() }()
+	client := &Client{ID: "key-bound", Conn: serverConn, UniqueID: "user-uid", UserID: 1, authSigningKey: otherPEM}
+	done := make(chan error, 1)
+	go func() { done <- env.srv.publishSessionPreKeys(context.Background(), client, frame) }()
+	resp := readFrame(t, peerConn)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var got netproto.Error
+	if err := netproto.Decode(resp, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Code != errCodePermissionDenied {
+		t.Fatalf("mismatched signing key error = %+v, want permission denied", got)
+	}
+	if keys.publishCount() != 0 {
+		t.Fatalf("mismatched signing key published %d bundles", keys.publishCount())
+	}
+
+	env.srv.chatRate = newChatRateLimiter(1, time.Hour)
+	client.authSigningKey = ""
+	if err := env.srv.publishSessionPreKeys(context.Background(), client, frame); err != nil {
+		t.Fatal(err)
+	}
+	done = make(chan error, 1)
+	go func() { done <- env.srv.publishSessionPreKeys(context.Background(), client, frame) }()
+	resp = readFrame(t, peerConn)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := netproto.Decode(resp, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Code != errCodeMalformed || keys.publishCount() != 1 {
+		t.Fatalf("rate-limited publish got=%+v count=%d", got, keys.publishCount())
 	}
 }
 

@@ -306,11 +306,25 @@ export function onRatchetMessage(d) {
                 reference: { kind: "dm", peer_id: peer, client_message_id: m.clientMsgID, local_seq: 0 } });
     }
     const live = key === activeKey() && !isPrivateGroupActive();
-    if (live) appendLive(m);
-    if (live && m.ttl > 0 && !m.self) void startDisappearing(peer);
-    else if (incoming) {
+    if (live) {
+        appendLive(m);
+        if (m.ttl > 0 && !m.self) void startDisappearing(peer);
+    } else if (incoming) {
         tab.unread++;
         if (!V().state.replayingTabID) tab.unreadAt = Date.now();
+    }
+    if (incoming) {
+        window.__noxaOverlayChat?.({
+            direct: true,
+            from: m.from || "someone",
+            from_unique_id: m.fromUID || d.sender || "",
+            text: m.text || "",
+            enc: !!m.enc,
+            enc_verified: !!m.encVerified,
+            enc_mode: m.encMode || "",
+            deleted: !!m.deleted,
+            offline: !!m.offline,
+        });
     }
     renderTabs();
     return true;
@@ -426,6 +440,14 @@ function applyPendingDMChanges(peer, m) {
     pendingDMChanges.delete(key);
     if (waiting.at + DM_CHANGE_WAIT_MS < Date.now()) return;
     for (const d of waiting.changes) applyDMChange(m, d);
+}
+
+export function resetDMState() {
+    dmTimers.clear();
+    startingTimers.clear();
+    pendingDMChanges.clear();
+    ratchetTrustNoticeAt.clear();
+    ratchetStoreFullTabs.clear();
 }
 
 export { dmTimers, refreshDMTimer, startDisappearing, tickDisappearing, openDMDisappearing, renderDMActions, confirmOwnDelete, sendOperations, operationIDFor, sendChatOperation, applyQuarantinePlaceholders, applyPendingDMChanges };

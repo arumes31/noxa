@@ -37,9 +37,18 @@ func (s *TCPServer) MaintainDeviceExpiry(ctx context.Context) {
 			if ledger, ok := db.(interface {
 				ExpireOlmAttempts(context.Context) (int, error)
 			}); ok {
-				if _, err := ledger.ExpireOlmAttempts(ctx); err != nil {
-					s.logger.Warn("Olm attempt sweep failed", zap.Error(err))
+				sweepCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				for batch := 0; batch < 100; batch++ {
+					expired, err := ledger.ExpireOlmAttempts(sweepCtx)
+					if err != nil {
+						s.logger.Warn("Olm attempt sweep failed", zap.Error(err))
+						break
+					}
+					if expired < 200 {
+						break
+					}
 				}
+				cancel()
 			}
 			if retention, ok := db.(interface {
 				ExpireReceivedOlm(context.Context) (int64, error)
@@ -62,13 +71,31 @@ func (s *TCPServer) MaintainDeviceExpiry(ctx context.Context) {
 			if controls, ok := db.(interface {
 				ExpirePendingOlmControls(context.Context) (int64, error)
 			}); ok {
-				if _, err := controls.ExpirePendingOlmControls(ctx); err != nil {
-					s.logger.Warn("Olm pending control sweep failed", zap.Error(err))
+				sweepCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				for batch := 0; batch < 100; batch++ {
+					cleared, err := controls.ExpirePendingOlmControls(sweepCtx)
+					if err != nil {
+						s.logger.Warn("Olm pending control sweep failed", zap.Error(err))
+						break
+					}
+					if cleared < 200 {
+						break
+					}
+				}
+				cancel()
+			}
+			sweepCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			for batch := 0; batch < 100; batch++ {
+				removed, err := db.ExpireOlmDirectory(sweepCtx)
+				if err != nil {
+					s.logger.Warn("Olm directory sweep failed", zap.Error(err))
+					break
+				}
+				if removed == 0 {
+					break
 				}
 			}
-			if _, err := db.ExpireOlmDirectory(ctx); err != nil {
-				s.logger.Warn("Olm directory sweep failed", zap.Error(err))
-			}
+			cancel()
 			s.maintainOlmPending(ctx, db)
 		}
 		select {
