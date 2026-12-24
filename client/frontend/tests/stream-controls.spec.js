@@ -946,4 +946,9 @@ test("a rebuilt session of the same channel watches the same streams again, a st
     await expect.poll(watches).toEqual(["alice", "bob", "alice"]);
     await page.waitForTimeout(500);
     expect(await watches()).toEqual(["alice", "bob", "alice"]);
+    // A share restarted during the rebuild is a new publication: it needs a click.
+    await page.evaluate(() => { window.__streams.streams[0].generation = "7"; window.__streams.session = "12"; window.__streams.start(); });
+    await expect(page.locator('[data-publisher="alice"]').getByRole("button", { name: "Watch", exact: true })).toBeVisible();
+    await page.waitForTimeout(500);
+    expect(await watches()).toEqual(["alice", "bob", "alice"]);
 });

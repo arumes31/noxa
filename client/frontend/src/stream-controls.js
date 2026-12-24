@@ -16,7 +16,9 @@ const key = stream => `${stream.publisher_id}|${stream.slot}`;
 const resumeWatches = createResumeWatches();
 // Watches of the last stopped session. An automatic voice rebuild (ICE failure,
 // audio recovery) starts a new session for the same member and channel within
-// seconds; it takes them up again instead of leaving the viewer without video.
+// seconds; its first listing takes up the same publications (same generation)
+// again instead of leaving the viewer without video. Rejoining the same
+// channel by hand within that time resumes them too.
 let stoppedWatches = null;
 const REBUILD_RESUME_MS = 30_000;
 const current = s => session === s && V().state.pc === s.pc && mediaScopeIsCurrent(s.scope);
@@ -383,7 +385,7 @@ async function poll(s) {
         }
         if (s.watchSession && s.watchSession !== result.session) {
             // The server rebuilt this viewer's peer: watch the same streams again below.
-            for (const entry of s.streams.values()) if (entry.watching || entry.pending) resumeWatches.note(entry.publisher_id, entry.slot);
+            s.rebuilt = new Map([...s.streams].filter(([, entry]) => entry.watching || entry.pending).map(([id, entry]) => [id, entry.generation]));
             for (const entry of s.streams.values()) { cancelStoppedDismiss(entry); entry.watching = false; applyWatch(s, entry); entry.card.remove(); }
             s.streams.clear();
         }
@@ -415,7 +417,7 @@ async function poll(s) {
             const revision = BigInt(stream.watch_revision);
             if (revision > entry.revision) entry.revision = revision;
             // A watch held before a session resume restarts through the normal request.
-            if (!entry.watching && !entry.pending && resumeWatches.take(id)) void toggleWatch(s, entry);
+            if (!entry.watching && !entry.pending && (resumeWatches.take(id) || s.rebuilt?.get(id) === entry.generation)) void toggleWatch(s, entry);
             entry.pollError = "";
             refreshWatchHEVC(s, entry);
             // Encrypted channel media: the server holds no previews (they would be
@@ -444,7 +446,8 @@ async function poll(s) {
         s.polling = false;
         if (current(s)) {
             refreshMemberStreams(s);
-            window.dispatchEvent(new Event("noxa-stream-catalog"));
+            s.rebuilt = null; // only the first listing resumes; a later share needs a click
+        window.dispatchEvent(new Event("noxa-stream-catalog"));
             s.timer = setTimeout(() => { void poll(s); }, s.pollAgain ? 0 : 3000);
             s.pollAgain = false;
         }
@@ -497,7 +500,7 @@ export function startStreamSession(pc, addVideo, removeVideo) {
     const stopped = stoppedWatches;
     stoppedWatches = null;
     if (stopped && Date.now() - stopped.at < REBUILD_RESUME_MS && ["tabID", "clientID", "channelID"].every(k => stopped.scope[k] === s.scope[k])) {
-        for (const [publisherID, slot] of stopped.ids) resumeWatches.note(publisherID, slot);
+        s.rebuilt = stopped.ids;
     }
     void poll(s);
 }
@@ -507,8 +510,8 @@ export function stopStreamSession() {
     session = null;
     if (s) {
         clearTimeout(s.timer);
-        const ids = [...s.streams.values()].filter(entry => entry.watching || entry.pending).map(entry => [entry.publisher_id, entry.slot]);
-        stoppedWatches = ids.length ? { scope: s.scope, ids, at: Date.now() } : null;
+        const ids = new Map([...s.streams].filter(([, entry]) => entry.watching || entry.pending).map(([id, entry]) => [id, entry.generation]));
+        stoppedWatches = ids.size ? { scope: s.scope, ids, at: Date.now() } : null;
         for (const entry of s.streams.values()) { cancelStoppedDismiss(entry); entry.watching = false; applyWatch(s, entry); }
         const gridEl = document.getElementById("video-grid");
         s.media.before(gridEl?.closest?.(".stream-stage") || gridEl || s.grid);
