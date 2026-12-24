@@ -14,6 +14,11 @@ let session = null;
 const key = stream => `${stream.publisher_id}|${stream.slot}`;
 // Watches to restore after a session resume (stream_watch_resume).
 const resumeWatches = createResumeWatches();
+// Watches of the last stopped session. An automatic voice rebuild (ICE failure,
+// audio recovery) starts a new session for the same member and channel within
+// seconds; it takes them up again instead of leaving the viewer without video.
+let stoppedWatches = null;
+const REBUILD_RESUME_MS = 30_000;
 const current = s => session === s && V().state.pc === s.pc && mediaScopeIsCurrent(s.scope);
 
 export function streamSessionIsCurrent(pc) { return !!session && session.pc === pc && current(session); }
@@ -377,6 +382,8 @@ async function poll(s) {
             window.dispatchEvent(new Event("noxa-stream-watchers"));
         }
         if (s.watchSession && s.watchSession !== result.session) {
+            // The server rebuilt this viewer's peer: watch the same streams again below.
+            for (const entry of s.streams.values()) if (entry.watching || entry.pending) resumeWatches.note(entry.publisher_id, entry.slot);
             for (const entry of s.streams.values()) { cancelStoppedDismiss(entry); entry.watching = false; applyWatch(s, entry); entry.card.remove(); }
             s.streams.clear();
         }
@@ -487,6 +494,11 @@ export function startStreamSession(pc, addVideo, removeVideo) {
     media.append(container, grid);
     const s = { pc, scope: captureMediaScope(), addVideo, removeVideo, container, media, grid, streams: new Map(), tracks: createReceiverRegistry(), audio: createReceiverRegistry() };
     session = s;
+    const stopped = stoppedWatches;
+    stoppedWatches = null;
+    if (stopped && Date.now() - stopped.at < REBUILD_RESUME_MS && ["tabID", "clientID", "channelID"].every(k => stopped.scope[k] === s.scope[k])) {
+        for (const [publisherID, slot] of stopped.ids) resumeWatches.note(publisherID, slot);
+    }
     void poll(s);
 }
 
@@ -495,6 +507,8 @@ export function stopStreamSession() {
     session = null;
     if (s) {
         clearTimeout(s.timer);
+        const ids = [...s.streams.values()].filter(entry => entry.watching || entry.pending).map(entry => [entry.publisher_id, entry.slot]);
+        stoppedWatches = ids.length ? { scope: s.scope, ids, at: Date.now() } : null;
         for (const entry of s.streams.values()) { cancelStoppedDismiss(entry); entry.watching = false; applyWatch(s, entry); }
         const gridEl = document.getElementById("video-grid");
         s.media.before(gridEl?.closest?.(".stream-stage") || gridEl || s.grid);

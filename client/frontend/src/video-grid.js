@@ -266,6 +266,7 @@ export function createVideoGrid({ applySendCaps, syncCameraButton, syncShareButt
         if (!t) return;
         t.untrack?.();
         t.untrack = null;
+        if (t.menu) closeContextMenu(t.menu);
         t.presentation?.dispose();
         t.recording?.dispose();
         t.video.srcObject = null;
@@ -623,6 +624,7 @@ export function createVideoGrid({ applySendCaps, syncCameraButton, syncShareButt
         if (!mediaScopeIsCurrent(scope) || tiles.get(t.key) !== t) return;
         const qMenuEl = document.createElement("div");
         qMenuEl.className = "ctx-menu";
+        t.menu = qMenuEl; // closed with the tile when its stream ends
         const cur = independent ? t.qualityPreference : qualityPref;
         const sourceQuality = streamUsesSourceQuality(t.clientID, t.slot);
         const sa = V().shareAudioCtl?.get(t.clientID) || null;

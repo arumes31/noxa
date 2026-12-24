@@ -415,6 +415,9 @@ type chaosPublisher struct {
 	track         *chaosTrackLocal
 	generation    atomic.Uint32
 	keyframe      atomic.Bool
+	onDemand      atomic.Bool  // idle capture: frames only follow a keyframe request
+	dropPLIs      atomic.Int32 // keyframe requests lost on the way to the encoder
+	burst         int
 	plis          atomic.Int64
 	keyframes     atomic.Int64
 	mu            sync.Mutex
@@ -552,6 +555,10 @@ func (e *chaosEnv) startPublisher(generation uint32) *chaosPublisher {
 				switch packet.(type) {
 				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 					p.plis.Add(1)
+					if p.dropPLIs.Load() > 0 {
+						p.dropPLIs.Add(-1)
+						continue
+					}
 					p.mu.Lock()
 					p.plisAt = append(p.plisAt, time.Now())
 					p.mu.Unlock()
@@ -694,9 +701,15 @@ func (p *chaosPublisher) encode() {
 		mime := p.mime
 		generation := p.generation.Load()
 		p.mu.Unlock()
+		if p.onDemand.Load() && !p.keyframe.Load() && p.burst == 0 {
+			continue
+		}
 		keyframe := p.keyframe.Swap(false)
 		if keyframe {
 			p.keyframes.Add(1)
+			p.burst = chaosFPS / 2
+		} else if p.burst > 0 {
+			p.burst--
 		}
 		packets := chaosFrame(mime, keyframe, generation, frame, &sequence, frame*(90000/chaosFPS))
 		if p.track.write(mime, packets) {
@@ -876,7 +889,7 @@ func (v *chaosViewer) read(remote *pion.TrackRemote) {
 		}
 		// Emulate a decoder: an unrepaired hole older than one second asks for
 		// a keyframe, at most once per second per viewer, like Chromium.
-		pli := false
+		pli := stats.firstKeyAt.IsZero() && now.Sub(stats.firstAt) > 200*time.Millisecond // media but never a keyframe
 		for seq, at := range stats.missing {
 			if now.Sub(at) > time.Second {
 				delete(stats.missing, seq)
