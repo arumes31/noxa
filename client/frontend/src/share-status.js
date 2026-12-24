@@ -97,6 +97,7 @@ function render(s) {
     s.root.setAttribute("aria-label", t("share.status"));
     s.root.querySelector(".sharing-source").textContent = t("share.source", { source });
     s.root.querySelector(".sharing-source").title = source;
+    s.root.querySelector(".sharing-source").dataset.live = t("stage.live");
     s.root.querySelector(".sharing-preview summary").textContent = t("share.preview");
     s.root.querySelector("video").setAttribute("aria-label", t("share.preview"));
     const busy = !!window.__noxa.state.shareStarting || !!window.__noxa.state.shareStopping;

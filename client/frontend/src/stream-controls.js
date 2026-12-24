@@ -143,7 +143,8 @@ async function toggleWatch(s, entry, retry = false) {
         return;
     }
     const focusButton = retry ? entry.retryButton : entry.watchButton;
-    const restoreFocus = document.activeElement === focusButton;
+    // The single stage forwards its strip buttons here, so focus on the strip counts as focus on the control.
+    const restoreFocus = document.activeElement === focusButton || !!document.activeElement?.closest?.(".stage-info");
     const active = retry || !entry.watching;
     if (!retry) entry.autoRetries = 0; // a user-started watch gets a full automatic retry budget
     const retainedHEVC = retry && entry.watching ? entry.hevcRetry : null;
@@ -191,6 +192,8 @@ async function toggleWatch(s, entry, retry = false) {
             refreshMemberStreams(s);
             if (restoreFocus && (document.activeElement === document.body || document.activeElement === focusButton)) {
                 entry.watchButton.focus({ preventScroll: true });
+                // The single stage shows stop in its strip and hides the tile's own button.
+                if (document.activeElement !== entry.watchButton) document.querySelector("#stream-stage .stage-info-stop")?.focus({ preventScroll: true });
             }
         }
     }
@@ -266,6 +269,9 @@ function renderEntry(s, entry) {
     card.querySelector(".stream-name").textContent = person?.nickname || entry.publisher_id;
     card.querySelector(".stream-kind").textContent = t(entry.slot === "screen" ? "streams.screen" : "streams.camera");
     card.setAttribute("aria-label", `${person?.nickname || entry.publisher_id} · ${card.querySelector(".stream-kind").textContent}`);
+    const heading = card.querySelector(".stream-heading");
+    if (entry.available === false) delete heading.dataset.live;
+    else heading.dataset.live = t("stage.live");
     const button = entry.watchButton;
     const inVideo = entry.watching && !!entry.tile?.isConnected;
     if (inVideo && button.parentElement !== entry.liveControls) entry.liveControls.append(button, entry.audioControls);

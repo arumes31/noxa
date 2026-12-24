@@ -646,7 +646,7 @@ export function createVideoGrid({ applySendCaps, syncCameraButton, syncShareButt
             a.onclick = () => {
                 if (independent) t.qualityPreference = a.dataset.q;
                 else qualityPref = a.dataset.q;
-                renderStreamDiagnostics(t);
+                renderStreamDiagnostics(t); stage.render();
                 void pushQuality();
                 closeContextMenu(qMenuEl, true);
             };
