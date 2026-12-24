@@ -356,13 +356,22 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 		if parked != nil {
 			// The same client ID simply continues: observers' snapshots lose
 			// the kept place's badge, with no join or reconnect cue.
-			s.broadcastEvent(eventUserJoined, userEvent{
+			joinEv := userEvent{
 				ClientID: client.ID,
 				UniqueID: id.uniqueID,
 				Nickname: id.nickname,
 				OnMobile: client.isWebTransport(),
 				Resumed:  true,
-			})
+			}
+			if s.deps.State != nil {
+				if member, ok := s.deps.State.GetClient(client.ID); ok && s.deps.State.PresenceHidden(member) {
+					s.broadcastToAdmins(ctx, eventUserJoined, joinEv, id.uniqueID)
+				} else {
+					s.broadcastEvent(eventUserJoined, joinEv)
+				}
+			} else {
+				s.broadcastEvent(eventUserJoined, joinEv)
+			}
 			// The client also gets the restored channel's key with its current
 			// encryption key (it publishes it again too; a duplicate is harmless).
 			if member, ok := s.deps.State.GetClient(client.ID); ok && member.ChannelID > 0 {
@@ -378,14 +387,23 @@ func (s *TCPServer) finishAuth(ctx context.Context, client *Client, id authIdent
 		overlapping := s.markReplacedSessions(client, now)
 		returned := s.presence.noteReturn(client.ID, key, now)
 		reconnected := !returned && s.presence.noteJoin(client.ID, key, overlapping, now)
-		s.broadcastEvent(eventUserJoined, userEvent{
+		joinEv := userEvent{
 			ClientID:    client.ID,
 			UniqueID:    id.uniqueID,
 			Nickname:    id.nickname,
 			OnMobile:    client.isWebTransport(),
 			Reconnected: reconnected,
 			Returned:    returned,
-		})
+		}
+		if s.deps.State != nil {
+			if member, ok := s.deps.State.GetClient(client.ID); ok && s.deps.State.PresenceHidden(member) {
+				s.broadcastToAdmins(ctx, eventUserJoined, joinEv, id.uniqueID)
+			} else {
+				s.broadcastEvent(eventUserJoined, joinEv)
+			}
+		} else {
+			s.broadcastEvent(eventUserJoined, joinEv)
+		}
 		return nil
 	})
 }

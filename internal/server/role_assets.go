@@ -24,9 +24,14 @@ func (s *TCPServer) roleAvatarGet(ctx context.Context, client *Client, msg netpr
 			if s.deps.State == nil {
 				return false, true
 			}
-			member, ok := s.deps.State.GetClientByUniqueID(msg.UniqueID)
-			return ok && e.Evaluate(client.userID(), member.ChannelID, authorization.ViewChannel).Allowed &&
-				(!s.deps.State.PresenceHidden(member) || e.Evaluate(client.userID(), 0, authorization.ViewConnectionInfo).Allowed), false
+			for _, sid := range s.sessionIDsByUniqueID(msg.UniqueID) {
+				member, ok := s.deps.State.GetClient(sid)
+				if ok && e.Evaluate(client.userID(), member.ChannelID, authorization.ViewChannel).Allowed &&
+					(!s.deps.State.PresenceHidden(member) || e.Evaluate(client.userID(), 0, authorization.ViewConnectionInfo).Allowed) {
+					return true, false
+				}
+			}
+			return false, false
 		}()
 		if unavailable {
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "state backend unavailable")

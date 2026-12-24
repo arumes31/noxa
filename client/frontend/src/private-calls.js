@@ -615,10 +615,16 @@ function ensurePeer(owner, uid) {
 // screen sub-connection.
 function receiveAudio(owner, peer, track, share) {
     peer.audioSources ||= new Map();
-    if (peer.audioSources.has(track.id)) return;
+    if (peer.audioSources.has(track)) return;
     watchPeerRemoteAudio(owner, peer, track);
     const remote = createRemoteAudioSource(owner.context, track);
-    peer.audioSources.set(track.id, remote);
+    peer.audioSources.set(track, remote);
+    track.addEventListener("ended", () => {
+        if (peer.audioSources?.get(track) !== remote) return;
+        peer.audioSources.delete(track);
+        remote.src.disconnect();
+        if (remote.playback) { remote.playback.pause(); remote.playback.srcObject = null; }
+    }, { once: true });
     if (!peer.gain) {
         peer.gain = owner.context.createGain();
         peer.destination = owner.context.createMediaStreamDestination();

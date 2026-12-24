@@ -43,18 +43,20 @@ type relaySession struct {
 	validUntil time.Time
 	generation uint64
 	current    string
+	allocs     int
 	in, out    *rate.Limiter
 }
 
 // Manager lives with the control authority; restarting fails closed. Its lock
 // serializes issuance, allocation registration and revocation. Packet I/O
-// authorizes under this same barrier, never with remote policy reads.
+// authorizes under this same barrier (shared read lock), never with remote policy reads.
 type Manager struct {
-	mu               sync.Mutex
+	mu               sync.RWMutex
 	endpoints        map[netip.AddrPort]*relaySocket
 	localEndpoints   map[netip.AddrPort]*relaySocket
 	realm            string
 	sessions         map[string]*relaySession
+	accountAllocs    map[string]int
 	grants           map[string]*grant
 	now              func() time.Time
 	maxAllocations   int
@@ -64,7 +66,7 @@ type Manager struct {
 }
 
 func NewManager(realm string, maxAllocations, bytesPerSecond int) *Manager {
-	return &Manager{localEndpoints: make(map[netip.AddrPort]*relaySocket), endpoints: make(map[netip.AddrPort]*relaySocket), realm: realm, sessions: make(map[string]*relaySession), grants: make(map[string]*grant), now: time.Now, maxAllocations: maxAllocations, bytesPerSecond: bytesPerSecond}
+	return &Manager{localEndpoints: make(map[netip.AddrPort]*relaySocket), endpoints: make(map[netip.AddrPort]*relaySocket), realm: realm, sessions: make(map[string]*relaySession), accountAllocs: make(map[string]int), grants: make(map[string]*grant), now: time.Now, maxAllocations: maxAllocations, bytesPerSecond: bytesPerSecond}
 }
 func (m *Manager) Register(session, account string) {
 	m.mu.Lock()
@@ -78,60 +80,73 @@ func (m *Manager) Register(session, account string) {
 // Authorize is called only under the authoritative policy lease. A blocked
 // session cannot regain access through renewal or delayed reconciliation.
 func (m *Manager) Authorize(session string, allowed bool) {
+	var toClose []net.PacketConn
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	s := m.sessions[session]
-	if s == nil {
-		return
+	if s := m.sessions[session]; s != nil {
+		if allowed && !s.blocked {
+			s.validUntil = m.now().Add(AuthorizationLease)
+		} else {
+			s.validUntil = time.Time{}
+			toClose = m.closeSessionLocked(session)
+		}
 	}
-	if allowed && !s.blocked {
-		s.validUntil = m.now().Add(AuthorizationLease)
-		return
-	}
-	s.validUntil = time.Time{}
-	m.closeSessionLocked(session)
+	m.mu.Unlock()
+	closePacketConns(toClose)
 }
 func (m *Manager) Issue(session string) (Lease, error) {
+	var toClose []net.PacketConn
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	now := m.now()
 	s := m.sessions[session]
 	if m.closed || s == nil || s.blocked || !now.Before(s.validUntil) {
+		m.mu.Unlock()
 		return Lease{}, ErrDenied
 	}
 	if old := m.grants[s.current]; old != nil && now.UnixMilli() < old.lease.RefreshAt {
-		return old.lease, nil
+		lease := old.lease
+		m.mu.Unlock()
+		return lease, nil
 	}
 	// Remove expired generations before minting; never more than two live ones.
 	count := 0
 	for id, g := range m.grants {
 		if g.session == session {
 			if !now.Before(g.expires) {
-				m.closeGrantLocked(id, g)
+				toClose = append(toClose, m.closeGrantLocked(id, g)...)
 			} else {
 				count++
 			}
 		}
 	}
 	if count >= 2 {
+		m.mu.Unlock()
+		closePacketConns(toClose)
 		return Lease{}, ErrDenied
 	}
 	username, err := randomCredential()
 	if err != nil {
+		m.mu.Unlock()
+		closePacketConns(toClose)
 		return Lease{}, err
 	}
 	password, err := randomCredential()
 	if err != nil {
+		m.mu.Unlock()
+		closePacketConns(toClose)
 		return Lease{}, err
 	}
 	var jitter [1]byte
 	if _, err = rand.Read(jitter[:]); err != nil {
+		m.mu.Unlock()
+		closePacketConns(toClose)
 		return Lease{}, err
 	}
 	s.generation++
 	lease := Lease{Username: username, Password: password, Generation: s.generation, IssuedAt: now.UnixMilli(), ExpiresAt: now.Add(CredentialLifetime).UnixMilli(), RefreshAt: now.Add(50*time.Minute + time.Duration(jitter[0])*time.Second).UnixMilli()}
 	m.grants[username] = &grant{lease: lease, key: pion.GenerateAuthKey(username, m.realm, password), session: session, expires: now.Add(CredentialLifetime), sockets: make(map[*relaySocket]struct{})}
 	s.current = username
+	m.mu.Unlock()
+	closePacketConns(toClose)
 	return lease, nil
 }
 func randomCredential() (string, error) {
@@ -150,8 +165,8 @@ func (m *Manager) validLocked(g *grant) bool {
 	return s != nil && !s.blocked && now.Before(s.validUntil) && now.Before(g.expires)
 }
 func (m *Manager) Authenticate(a *pion.RequestAttributes) (string, []byte, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	g := m.grants[a.Username]
 	if a.Realm != m.realm || !m.validLocked(g) {
 		return "", nil, false
@@ -162,55 +177,74 @@ func (m *Manager) Authenticate(a *pion.RequestAttributes) (string, []byte, bool)
 }
 func (m *Manager) Revoke(session string) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	changed := false
 	if s := m.sessions[session]; s != nil {
 		changed = !s.blocked
 		s.blocked = true
 		s.validUntil = time.Time{}
 	}
-	m.closeSessionLocked(session)
+	toClose := m.closeSessionLocked(session)
+	m.mu.Unlock()
+	closePacketConns(toClose)
 	return changed
 }
 func (m *Manager) Remove(session string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.closeSessionLocked(session)
+	toClose := m.closeSessionLocked(session)
 	delete(m.sessions, session)
+	m.mu.Unlock()
+	closePacketConns(toClose)
 }
-func (m *Manager) closeSessionLocked(session string) {
+func (m *Manager) closeSessionLocked(session string) []net.PacketConn {
+	var toClose []net.PacketConn
 	for id, g := range m.grants {
 		if g.session == session {
-			m.closeGrantLocked(id, g)
+			toClose = append(toClose, m.closeGrantLocked(id, g)...)
 		}
 	}
+	return toClose
 }
-func (m *Manager) closeGrantLocked(id string, g *grant) {
+func (m *Manager) closeGrantLocked(id string, g *grant) []net.PacketConn {
 	delete(m.grants, id)
+	var toClose []net.PacketConn
 	for socket := range g.sockets {
-		socket.closeLocked()
+		if conn := socket.detachLocked(); conn != nil {
+			toClose = append(toClose, conn)
+		}
+	}
+	return toClose
+}
+
+func closePacketConns(conns []net.PacketConn) {
+	for _, conn := range conns {
+		_ = conn.Close()
 	}
 }
 
 // Sweep closes sockets even when neither side sends traffic. Packet wrappers
 // check exact deadlines independently, including while the sweeper is delayed.
 func (m *Manager) Sweep() {
+	var toClose []net.PacketConn
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for id, g := range m.grants {
 		if !m.validLocked(g) {
-			m.closeGrantLocked(id, g)
+			toClose = append(toClose, m.closeGrantLocked(id, g)...)
 		}
 	}
+	m.mu.Unlock()
+	closePacketConns(toClose)
 }
 func (m *Manager) Close() {
+	var toClose []net.PacketConn
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.closed = true
 	for id, g := range m.grants {
-		m.closeGrantLocked(id, g)
+		toClose = append(toClose, m.closeGrantLocked(id, g)...)
 	}
 	clear(m.sessions)
+	clear(m.accountAllocs)
+	m.mu.Unlock()
+	closePacketConns(toClose)
 }
 
 // Generator restricts relay sockets to an explicit UDP range and destinations.
@@ -231,49 +265,93 @@ func (g *Generator) Validate() error {
 func (g *Generator) AllocatePacketConn(c pion.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
 	m := g.Manager
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	grant := m.grants[c.UserID]
-	if !m.validLocked(grant) || c.Realm != m.realm || (c.RequestedPort != 0 && (c.RequestedPort < int(g.Base.MinPort) || c.RequestedPort > int(g.Base.MaxPort))) {
+	gr := m.grants[c.UserID]
+	if !m.validLocked(gr) || c.Realm != m.realm || (c.RequestedPort != 0 && (c.RequestedPort < int(g.Base.MinPort) || c.RequestedPort > int(g.Base.MaxPort))) {
+		m.mu.Unlock()
 		return nil, nil, ErrDenied
 	}
-	count, accountCount := 0, 0
-	for _, item := range m.grants {
-		if owner := m.sessions[item.session]; owner != nil && owner.account == m.sessions[grant.session].account {
-			accountCount += len(item.sockets)
-		}
-		if item.session == grant.session {
-			count += len(item.sockets)
-		}
-	}
-	if count >= 16 || accountCount >= 64 || m.totalAllocations >= m.maxAllocations {
+	sess := m.sessions[gr.session]
+	if sess.allocs >= 16 || m.accountAllocs[sess.account] >= 64 || m.totalAllocations >= m.maxAllocations {
+		m.mu.Unlock()
 		return nil, nil, ErrDenied
 	}
+	account := sess.account
+	sess.allocs++
+	m.accountAllocs[account]++
+	m.totalAllocations++
+	m.mu.Unlock()
+
+	releaseReservation := func() {
+		m.mu.Lock()
+		if cur := m.sessions[gr.session]; cur == sess && cur.allocs > 0 {
+			cur.allocs--
+		}
+		if n := m.accountAllocs[account]; n <= 1 {
+			delete(m.accountAllocs, account)
+		} else {
+			m.accountAllocs[account] = n - 1
+		}
+		if m.totalAllocations > 0 {
+			m.totalAllocations--
+		}
+		m.mu.Unlock()
+	}
+
 	conn, addr, err := g.Base.AllocatePacketConn(c)
 	if err != nil {
+		releaseReservation()
 		return nil, nil, err
 	}
-	session := m.sessions[grant.session]
-	socket := &relaySocket{PacketConn: traffic.WrapPacketConn(conn, g.Traffic), manager: m, grant: grant, allowed: g.AllowedPeer, in: session.in, out: session.out}
-	endpoint := addr.(*net.UDPAddr).AddrPort()
-	socket.endpoint = netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port())
-	m.endpoints[socket.endpoint] = socket
-	local := conn.LocalAddr().(*net.UDPAddr).AddrPort()
 	// Pion's port-range generator replaces the IP in LocalAddr with its
 	// advertised address. Derive the bound IP from the validated bind setting.
 	localIP, parseErr := netip.ParseAddr(g.Base.Address)
 	if parseErr != nil {
+		releaseReservation()
 		_ = conn.Close()
-		delete(m.endpoints, socket.endpoint)
 		return nil, nil, ErrDenied
 	}
 	localIP = localIP.Unmap()
 	if localIP.IsUnspecified() {
 		localIP = netip.MustParseAddr("127.0.0.1")
 	}
-	socket.localEndpoint = netip.AddrPortFrom(localIP, local.Port())
+	endpoint := addr.(*net.UDPAddr).AddrPort()
+	local := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	socket := &relaySocket{
+		PacketConn:    traffic.WrapPacketConn(conn, g.Traffic),
+		manager:       m,
+		grant:         gr,
+		sessionID:     gr.session,
+		account:       account,
+		allowed:       g.AllowedPeer,
+		in:            sess.in,
+		out:           sess.out,
+		probeIn:       rate.NewLimiter(rate.Limit(64*1024), 64*1024),
+		contacted:     make(map[netip.Addr]struct{}),
+		endpoint:      netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port()),
+		localEndpoint: netip.AddrPortFrom(localIP, local.Port()),
+	}
+
+	m.mu.Lock()
+	if m.grants[c.UserID] != gr || !m.validLocked(gr) || m.sessions[gr.session] != sess {
+		if cur := m.sessions[gr.session]; cur == sess && cur.allocs > 0 {
+			cur.allocs--
+		}
+		if n := m.accountAllocs[account]; n <= 1 {
+			delete(m.accountAllocs, account)
+		} else {
+			m.accountAllocs[account] = n - 1
+		}
+		if m.totalAllocations > 0 {
+			m.totalAllocations--
+		}
+		m.mu.Unlock()
+		_ = conn.Close()
+		return nil, nil, ErrDenied
+	}
+	m.endpoints[socket.endpoint] = socket
 	m.localEndpoints[socket.localEndpoint] = socket
-	grant.sockets[socket] = struct{}{}
-	m.totalAllocations++
+	gr.sockets[socket] = struct{}{}
+	m.mu.Unlock()
 	return socket, addr, nil
 }
 func (*Generator) AllocateListener(pion.AllocateListenerConfig) (net.Listener, net.Addr, error) {
@@ -285,19 +363,23 @@ type relaySocket struct {
 	localEndpoint netip.AddrPort
 	endpoint      netip.AddrPort
 	net.PacketConn
-	manager *Manager
-	grant   *grant
-	allowed func(net.Addr) bool
-	closed  bool
-	in, out *rate.Limiter
+	manager     *Manager
+	grant       *grant
+	sessionID   string
+	account     string
+	allowed     func(net.Addr) bool
+	closed      bool
+	in, out     *rate.Limiter
+	probeIn     *rate.Limiter
+	contactedMu sync.RWMutex
+	contacted   map[netip.Addr]struct{}
 }
 
-func (s *relaySocket) closeLocked() {
+func (s *relaySocket) detachLocked() net.PacketConn {
 	if s.closed {
-		return
+		return nil
 	}
 	s.closed = true
-	_ = s.PacketConn.Close()
 	delete(s.grant.sockets, s)
 	if s.manager.endpoints[s.endpoint] == s {
 		delete(s.manager.endpoints, s.endpoint)
@@ -305,12 +387,26 @@ func (s *relaySocket) closeLocked() {
 	if s.manager.localEndpoints[s.localEndpoint] == s {
 		delete(s.manager.localEndpoints, s.localEndpoint)
 	}
-	s.manager.totalAllocations--
+	if cur := s.manager.sessions[s.sessionID]; cur != nil && cur.allocs > 0 {
+		cur.allocs--
+	}
+	if n := s.manager.accountAllocs[s.account]; n <= 1 {
+		delete(s.manager.accountAllocs, s.account)
+	} else {
+		s.manager.accountAllocs[s.account] = n - 1
+	}
+	if s.manager.totalAllocations > 0 {
+		s.manager.totalAllocations--
+	}
+	return s.PacketConn
 }
 func (s *relaySocket) Close() error {
 	s.manager.mu.Lock()
-	defer s.manager.mu.Unlock()
-	s.closeLocked()
+	conn := s.detachLocked()
+	s.manager.mu.Unlock()
+	if conn != nil {
+		return conn.Close()
+	}
 	return nil
 }
 func (s *relaySocket) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -319,7 +415,7 @@ func (s *relaySocket) ReadFrom(p []byte) (int, net.Addr, error) {
 		if err != nil {
 			return n, addr, err
 		}
-		s.manager.mu.Lock()
+		s.manager.mu.RLock()
 		valid := !s.closed && s.manager.validLocked(s.grant)
 		// Same-process relays bypass public NAT hairpinning. Restore the advertised
 		// source endpoint before Pion evaluates TURN permissions/channel bindings.
@@ -330,20 +426,44 @@ func (s *relaySocket) ReadFrom(p []byte) (int, net.Addr, error) {
 				addr = net.UDPAddrFromAddrPort(source.endpoint)
 			}
 		}
-		allowed := valid && s.allowedLocked(addr) && s.in.AllowN(s.manager.now(), n)
-		s.manager.mu.Unlock()
+		peerAllowed := valid && s.allowedLocked(addr)
+		now := s.manager.now()
+		s.manager.mu.RUnlock()
 		if !valid {
 			return 0, nil, net.ErrClosed
 		}
-		if allowed {
+		if !peerAllowed {
+			continue
+		}
+		// Uncontacted public peers share a small probe budget so off-path
+		// floods cannot starve the session's active inbound allowance.
+		limiter := s.probeIn
+		if udp, ok := addr.(*net.UDPAddr); ok {
+			ip := udp.AddrPort().Addr().Unmap()
+			s.contactedMu.RLock()
+			_, seen := s.contacted[ip]
+			s.contactedMu.RUnlock()
+			if seen {
+				limiter = s.in
+			}
+		}
+		if limiter.AllowN(now, n) {
 			return n, addr, nil
 		}
 	}
 }
 func (s *relaySocket) WriteTo(p []byte, addr net.Addr) (int, error) {
-	addr, err := s.routeWrite(len(p), addr)
+	routed, err := s.routeWrite(len(p), addr)
 	if err != nil {
 		return 0, err
+	}
+	if udp, ok := addr.(*net.UDPAddr); ok {
+		ip := udp.AddrPort().Addr().Unmap()
+		s.contactedMu.Lock()
+		if len(s.contacted) < 1024 {
+			s.contacted[ip] = struct{}{}
+		}
+		s.contactedMu.Unlock()
 	}
 	// The write runs outside the registry lock: one full socket buffer must
 	// not stall every relay. A revocation racing it closes this socket, so at
@@ -351,14 +471,14 @@ func (s *relaySocket) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if err := s.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
 		return 0, err
 	}
-	return s.PacketConn.WriteTo(p, addr)
+	return s.PacketConn.WriteTo(p, routed)
 }
 
 // routeWrite authorizes an outbound packet under the revocation barrier and
 // returns its destination.
 func (s *relaySocket) routeWrite(n int, addr net.Addr) (net.Addr, error) {
-	s.manager.mu.Lock()
-	defer s.manager.mu.Unlock()
+	s.manager.mu.RLock()
+	defer s.manager.mu.RUnlock()
 	if s.closed || !s.manager.validLocked(s.grant) {
 		return nil, net.ErrClosed
 	}

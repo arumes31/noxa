@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -229,14 +230,20 @@ func (s *Server) partialOffset(channelID int64, path, uploader string, size, upl
 	// it must fit into what its quota has left.
 	// shortcut: the registry is per process, so partials left by a previous
 	// run count only once resumed; scan the channel directory if that matters.
-	if channelFree >= 0 && channelBytes+size > channelFree {
+	if channelFree >= 0 && (size > channelFree || channelBytes > channelFree-size) {
 		return 0, false
 	}
 	// Partials are not charged to the quota. To keep users from parking
 	// more half-uploaded bytes than their quota, an upload that would take
 	// the pending partials past it is issued single-shot instead.
-	if uploaderQuotaMB > 0 && otherBytes+size > uploaderQuotaMB<<20 {
-		return 0, false
+	if uploaderQuotaMB > 0 {
+		limit := int64(math.MaxInt64)
+		if uploaderQuotaMB <= math.MaxInt64>>20 {
+			limit = uploaderQuotaMB << 20
+		}
+		if size > limit || otherBytes > limit-size {
+			return 0, false
+		}
 	}
 	if _, ok := s.partials[path]; !ok {
 		s.partials[path] = &partialUpload{path: path, channelID: channelID, uploader: uploader, size: size}

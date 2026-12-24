@@ -22,7 +22,7 @@ import { MATRIX_EVENTS, defaultMatrixRow } from "./notifications.js";
 import { renderVoiceHints } from "./workspace-ui.js";
 import { associateControlLabel, wrappedIndex } from "./a11y.js";
 import { createMediaDeviceInventory } from "./media-devices.js";
-import { closeDialog, mountDialog } from "./modal.js";
+import { closeDialog, mountDialog, promptDialog } from "./modal.js";
 import { captureCamera, prepareCameraBackground, applyCameraPreview } from "./camera-capture.js";
 import "./settings-ui.css";
 import "./arctic-settings.css";
@@ -1132,12 +1132,12 @@ function pageHotkeys() {
     sel.onchange = () => { curProfile = sel.value; renderRows(); };
     const saveAs = document.createElement("button");
     saveAs.textContent = t("settings.save.as.new.profile");
-    saveAs.onclick = () => {
-        const name = prompt(t("settings.profile.name.assign.it.to.a.bookmark.in.the.bookmark.manager"));
-        if (!name) return;
+    saveAs.onclick = async () => {
+        const name = await promptDialog({ title: t("settings.save.as.new.profile"), message: t("settings.profile.name.assign.it.to.a.bookmark.in.the.bookmark.manager") });
+        if (!name || !name.trim()) return;
         s.hotkey_profiles = s.hotkey_profiles || {};
         // A profile holds overrides only; unset actions follow the default keys.
-        s.hotkey_profiles[name] = s.hotkey_profiles[name] || {};
+        s.hotkey_profiles[name.trim()] = s.hotkey_profiles[name.trim()] || {};
         renderPage("hotkeys");
     };
     head.appendChild(sel);
@@ -1830,7 +1830,7 @@ export function openSettings(target = "general", options = {}) {
         saving = true;
         const snapshot = structuredClone(draft);
         const protectionMode = value => value === "off" ? "off" : "auto";
-        protectionPending ||= protectionMode(snapshot.identity_key_protection) !== protectionMode(V().state.settings.identity_key_protection)
+        protectionPending ||= protectionMode(snapshot.identity_key_protection) !== protectionMode(V().state.settings?.identity_key_protection)
             || overlay.querySelector(".settings-nav-item.active")?.dataset.page === "privacy";
         const applyingProtection = protectionPending;
         let persisted = false;

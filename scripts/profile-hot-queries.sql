@@ -30,27 +30,30 @@ WHERE channel_id = :channel_id
 ORDER BY id DESC
 LIMIT 50;
 
-\echo 'permission memberships for a user/channel'
+\echo 'role channel access overrides for a channel'
 EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS)
-SELECT channel_group_id
-FROM channel_group_members
-WHERE user_id = :user_id AND channel_id = :channel_id
-ORDER BY channel_group_id;
+SELECT role_id, capability, effect
+FROM auth_channel_access
+WHERE channel_id = :channel_id
+ORDER BY role_id, capability;
 
-\echo 'channel-client permission tier'
+\echo 'role memberships for a user'
 EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS)
-SELECT p.permission_key, p.value, p.grant_value, p.skip_flag, p.negate_flag
-FROM channel_client_permissions ccp
-JOIN permissions p ON p.id = ccp.permission_id
-WHERE ccp.user_id = :user_id AND ccp.channel_id = :channel_id;
+SELECT role_id
+FROM auth_member_roles
+WHERE user_id = :user_id
+ORDER BY role_id;
 
-\echo 'inherited channel permission walk'
+\echo 'pending Olm delivery budget scan'
 EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS)
-WITH RECURSIVE chain(id, parent_id, inherit, depth) AS (
-  SELECT id, parent_id, inherit_permissions, 0 FROM channels WHERE id = :channel_id
-  UNION ALL
-  SELECT c.id, c.parent_id, c.inherit_permissions, chain.depth + 1
-  FROM channels c JOIN chain ON c.id = chain.parent_id
-  WHERE chain.inherit AND chain.depth < 64
-)
-SELECT id FROM chain ORDER BY depth;
+SELECT COALESCE(sum(copy_bytes), 0)
+FROM olm_deliveries
+WHERE state = 'pending';
+
+\echo 'private conversation history page'
+EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS)
+SELECT m.id, m.epoch, m.from_uid
+FROM private_conversation_messages m
+WHERE m.id < :cursor_id
+ORDER BY m.id DESC
+LIMIT 25;

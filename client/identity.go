@@ -992,24 +992,31 @@ func (a *App) ImproveIdentityLevel(id string, target, maxSeconds int) IdentityLe
 		a.identityLevelMu.Unlock()
 	}()
 	a.identityMu.Lock()
-	defer a.identityMu.Unlock()
 	path, err := identityPathFor(id)
 	if err != nil {
+		a.identityMu.Unlock()
 		return IdentityLevelResult{Error: err.Error()}
 	}
 	loaded, err := loadIdentityAtStrict(path)
+	a.identityMu.Unlock()
 	if err != nil {
 		return IdentityLevelResult{Error: err.Error()}
 	}
 	counter, level := improveSecurityLevel(ctx, loaded, target)
-	if level > loaded.SecurityLevel {
-		loaded.Counter, loaded.SecurityLevel = counter, level
-		if err := saveIdentityAt(path, loaded); err != nil {
+	a.identityMu.Lock()
+	defer a.identityMu.Unlock()
+	current, err := loadIdentityAtStrict(path)
+	if err != nil {
+		return IdentityLevelResult{Error: err.Error()}
+	}
+	if current.PublicKey == loaded.PublicKey && level > current.SecurityLevel {
+		current.Counter, current.SecurityLevel = counter, level
+		if err := saveIdentityAt(path, current); err != nil {
 			return IdentityLevelResult{Error: err.Error()}
 		}
 		a.invalidateIdentityContexts()
 	}
-	return IdentityLevelResult{Level: loaded.SecurityLevel, Counter: loaded.Counter, Cancelled: errors.Is(ctx.Err(), context.Canceled)}
+	return IdentityLevelResult{Level: current.SecurityLevel, Counter: current.Counter, Cancelled: errors.Is(ctx.Err(), context.Canceled)}
 }
 
 // IdentityBackupPending reports whether the ACTIVE identity has never been

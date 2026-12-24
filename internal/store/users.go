@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"github.com/lib/pq"
 )
 
 // RegisterUserWithDefaultRole creates one account and, when roles-v1 is active,
@@ -12,7 +14,13 @@ import (
 // authorization row is locked against concurrent default-role changes. The
 // serving admission path refreshes Authority before a newly registered account
 // can use this assignment; registration itself does not advance policy revision.
-func (s *Store) RegisterUserWithDefaultRole(ctx context.Context, uniqueID, nickname, passwordHash, publicKey string) (_ int64, retErr error) {
+func (s *Store) RegisterUserWithDefaultRole(ctx context.Context, uniqueID, nickname, passwordHash, publicKey string) (int64, error) {
+	return s.RegisterUserWithFlags(ctx, uniqueID, nickname, passwordHash, publicKey, false, false, nil)
+}
+
+// RegisterUserWithFlags creates an account, assigns the default role, and sets
+// optional bot/integration flags and scope ceiling atomically in one transaction.
+func (s *Store) RegisterUserWithFlags(ctx context.Context, uniqueID, nickname, passwordHash, publicKey string, isBot, integration bool, scopes []string) (_ int64, retErr error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("beginning user registration: %w", err)
@@ -28,11 +36,15 @@ func (s *Store) RegisterUserWithDefaultRole(ctx context.Context, uniqueID, nickn
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, fmt.Errorf("reading registration role policy: %w", err)
 	}
+	var ceiling any
+	if integration && scopes != nil {
+		ceiling = pq.StringArray(scopes)
+	}
 	var userID int64
 	// The registration key only derives the account ID; its private half is
 	// discarded, so it is unproven: the first client key may replace it.
-	err = tx.QueryRowContext(ctx, `INSERT INTO users(unique_id,nickname,password_hash,public_key,public_key_proven,created_at)
-		VALUES($1,$2,$3,$4,FALSE,NOW()) RETURNING id`, uniqueID, nickname, passwordHash, publicKey).Scan(&userID)
+	err = tx.QueryRowContext(ctx, `INSERT INTO users(unique_id,nickname,password_hash,public_key,public_key_proven,is_bot,integration_enabled,integration_scopes,created_at)
+		VALUES($1,$2,$3,$4,FALSE,$5,$6,$7,NOW()) RETURNING id`, uniqueID, nickname, passwordHash, publicKey, isBot, integration, ceiling).Scan(&userID)
 	if err != nil {
 		return 0, err
 	}

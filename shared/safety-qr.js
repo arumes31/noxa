@@ -7,11 +7,14 @@
 //
 // Schemes: "o" is the desktop's pairwise safety number (SHA-256 over both
 // X25519 identity keys, the same digest the twelve digit groups come from);
-// "f" pairs the account fingerprints the mobile app shows. The two verify
-// different keys, so a code of the other scheme is reported, never compared.
+// "f" pairs the short account fingerprints the mobile app shows; "k" pairs
+// both accounts' full signing keys. Every app shows "k" and so reads every
+// other current app's code (an app without "k" rejects it as unknown). "o" and "f" are what apps before "k" show: the desktop
+// still reads "o" and the mobile app "f". A code is only ever compared with
+// a digest of its own scheme.
 
 export const SAFETY_QR_PREFIX = "noxa-sn:v1";
-export const SafetyScheme = Object.freeze({ pairwise: "o", fingerprint: "f" });
+export const SafetyScheme = Object.freeze({ pairwise: "o", fingerprint: "f", account: "k" });
 export const SafetyScan = Object.freeze({
     match: "match", mismatch: "mismatch", wrongPair: "wrongPair", otherScheme: "otherScheme", invalid: "invalid",
 });
@@ -74,4 +77,19 @@ export async function fingerprintPairDigest(a, b, subtle = globalThis.crypto?.su
     const data = new TextEncoder().encode(`noxa-safety-fp:v1|${entries.join("|")}`);
     const hash = new Uint8Array(await subtle.digest("SHA-256", data));
     return Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Digest for the account scheme: both accounts with the SHA-256 of their full
+ * Ed25519 signing key, in a fixed order. client/safety_qr.go computes the same.
+ */
+export async function accountPairDigest(a, b, subtle = globalThis.crypto?.subtle) {
+    const hexOf = buffer => Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, "0")).join("");
+    const entries = [];
+    for (const { uniqueID, signingKey } of [a, b]) {
+        if (!(signingKey instanceof Uint8Array) || signingKey.length !== 32) throw new TypeError("signing key unavailable");
+        entries.push(`${uniqueID}=${hexOf(await subtle.digest("SHA-256", signingKey))}`);
+    }
+    const data = new TextEncoder().encode(`noxa-safety-key:v1|${entries.sort().join("|")}`);
+    return hexOf(await subtle.digest("SHA-256", data));
 }

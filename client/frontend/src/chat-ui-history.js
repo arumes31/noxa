@@ -8,32 +8,39 @@ import { ensurePins } from "./chat-ui-render.js";
 // History scrollback (103)
 // ---------------------------------------------------------------------------
 
-async function ensureHistory(key) {
+// A caller that needs the first page (a jump) can await a load in flight.
+function ensureHistory(key) {
     const st = getStore(key);
-    if (st.loaded || st.loading || !key.startsWith("ch:")) return;
+    if (st.loaded || !key.startsWith("ch:")) return Promise.resolve();
+    if (st.loading) return st.firstLoad || Promise.resolve();
     st.loading = true;
     ensurePins(key); // (109) pin state for the 📌 toggle, alongside the first page
-    try {
-        await loadPage(key, 0);
-        st.loaded = true;
-    } catch {
-        // History unavailable (old server / no permission) — live chat works.
-        st.loaded = true;
-        st.end = true;
-    } finally {
-        st.loading = false;
-    }
+    st.firstLoad = (async () => {
+        try {
+            await loadPage(key, 0);
+            st.loaded = true;
+        } catch {
+            // History unavailable (old server / no permission) — live chat works.
+            st.loaded = true;
+            st.end = true;
+        } finally {
+            st.loading = false;
+            st.firstLoad = null;
+        }
+    })();
+    return st.firstLoad;
 }
 
 async function loadPage(key, beforeID) {
     const scope = captureScope(readChatServerScope);
     const st = getStore(key);
+    const epoch = st.epoch || 0;
     const before = new Map(st.msgs.map(message => [message, {
         version: message.version, deleted: message.deleted, reactionRevision: message.reactionRevision,
     }]));
     const chID = Number(key.slice(3));
     const resp = await app().ChatHistoryForTab(scope.tabID, chID, beforeID, PAGE);
-    if (!chatServerIsCurrent(scope) || store.get(key) !== st) return 0;
+    if (!chatServerIsCurrent(scope) || store.get(key) !== st || (st.epoch || 0) !== epoch) return 0;
     const page = (resp.messages || []).map((x) => attribute(normalize(x, chID))).reverse(); // newest-first → oldest-first
     if (beforeID === 0) {
         // Only changes received during this request outrank its snapshot.
@@ -139,8 +146,10 @@ function returnToPresent(key = activeKey()) {
     return true;
 }
 
-async function jumpToMessage(id, unavailableKey = "chat.messageUnavailable") {
-    const unavailable = () => { V().toast(t(unavailableKey), "info", "alert"); return false; };
+// wanted lets a caller withdraw the jump (a newer destination) while it loads.
+async function jumpToMessage(id, unavailableKey = "chat.messageUnavailable", wanted = () => true) {
+    // An empty key reports failure to the caller only (it has a fallback).
+    const unavailable = () => { if (unavailableKey) V().toast(t(unavailableKey), "info", "alert"); return false; };
     if (flashMsg(id)) return true;
     if (view.kind === "dm" || !(id > 0)) return unavailable();
     const key = activeKey();
@@ -151,7 +160,7 @@ async function jumpToMessage(id, unavailableKey = "chat.messageUnavailable") {
     if (!st.loaded || st.loading || st.end || !oldestID() || id >= oldestID()) return unavailable();
     const scope = captureScope(readChatServerScope);
     const epoch = st.epoch || 0;
-    const stillHere = () => chatServerIsCurrent(scope) && activeKey() === key && store.get(key) === st && (st.epoch || 0) === epoch;
+    const stillHere = () => wanted() && chatServerIsCurrent(scope) && activeKey() === key && store.get(key) === st && (st.epoch || 0) === epoch;
     st.loading = true;
     V().toast(t("chat.jumpLoading"), "info", "alert", { announce: false, record: false });
     let windowed = false;
@@ -194,6 +203,7 @@ async function maybeLoadOlder() {
     const key = activeKey();
     const st = getStore(key);
     if (st.loading || st.end || !st.loaded || !st.msgs.length) return;
+    const epoch = st.epoch || 0;
     st.loading = true;
     const log = $("chat-log");
     const spinner = document.createElement("div");
@@ -204,8 +214,8 @@ async function maybeLoadOlder() {
     try {
         await loadPage(key, st.msgs[0].id);
     } catch { /* keep what we have */ }
-    st.loading = false;
-    if (!chatServerIsCurrent(scope) || activeKey() !== key || store.get(key) !== st) return;
+    if ((st.epoch || 0) === epoch) st.loading = false;
+    if (!chatServerIsCurrent(scope) || activeKey() !== key || store.get(key) !== st || (st.epoch || 0) !== epoch) return;
     // Anchor the viewport: content was prepended, so the old scrollHeight
     // as "distance from the new bottom" lands back on the same message.
     renderView(prevH);

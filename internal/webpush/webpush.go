@@ -89,7 +89,7 @@ type Subscription struct {
 // Validate checks the endpoint and key shapes before storing a subscription.
 func (s Subscription) Validate() error {
 	u, err := url.Parse(s.Endpoint)
-	if err != nil || u.Scheme != "https" || u.Host == "" || len(s.Endpoint) > 1024 {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || len(s.Endpoint) > 1024 {
 		return errors.New("webpush: endpoint must be an https URL")
 	}
 	if _, err := ecdh.P256().NewPublicKey(s.P256dh); err != nil {
@@ -280,6 +280,11 @@ func (s *Sender) PublicKey() string { return s.VAPID.PublicKey() }
 // Send encrypts and posts one message. It returns ErrGone when the push
 // service reports the subscription as expired (404 or 410).
 func (s *Sender) Send(ctx context.Context, sub Subscription, msg Message) error {
+	if s.Client == nil {
+		if err := sub.Validate(); err != nil {
+			return err
+		}
+	}
 	body, err := Encrypt(sub, msg.Payload)
 	if err != nil {
 		return err

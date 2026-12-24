@@ -135,6 +135,10 @@ var responseWriteTimeout = 10 * time.Second
 
 // write sends lines to the client. It returns false when the write fails.
 func (s *Server) write(sess *session, text string) bool {
+	if sess.roleWriteMu != nil {
+		sess.roleWriteMu.Lock()
+		defer sess.roleWriteMu.Unlock()
+	}
 	if sess.setWriteDeadline == nil || sess.closeTransport == nil {
 		_, err := io.WriteString(sess.w, text)
 		return err == nil
@@ -179,7 +183,7 @@ func (s *Server) cmdLogin(ctx context.Context, sess *session, cmd command) bool 
 		return s.write(sess, errorLine(errLoginFailed, "too many failed logins, try again later"))
 	}
 	defer attempt.Cancel()
-	return s.roleLogin(ctx, sess, roleBackend, uniqueID, password, attempt, scopes[1:]...)
+	return s.roleLogin(ctx, sess, roleBackend, transport, uniqueID, password, attempt, scopes[1:]...)
 }
 
 // LoginAllowed reports whether the shared ServerQuery brute-force limiter

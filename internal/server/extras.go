@@ -35,6 +35,9 @@ const (
 // enforces the size cap, and sniffs the content type, returning the raw
 // bytes and the file extension for the detected type.
 func decodeImage(dataBase64 string) ([]byte, string, error) {
+	if len(dataBase64) > base64.StdEncoding.EncodedLen(maxImageBytes) {
+		return nil, "", errors.New("image too large (max 256 KiB)")
+	}
 	raw, err := base64.StdEncoding.DecodeString(dataBase64)
 	if err != nil {
 		return nil, "", errors.New("invalid base64 data")
@@ -106,6 +109,9 @@ func (s *TCPServer) handleAvatarGet(ctx context.Context, client *Client, f *netp
 func (s *TCPServer) readAvatar(ctx context.Context, client *Client, msg netproto.AvatarGet) error {
 	// Visibility was checked by roleAvatarGet for this piece too; later pieces
 	// of a chunked download reuse the copy its first piece read and validated.
+	if s.cfg == nil {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "avatar storage unavailable")
+	}
 	key, now := s.cfg.FileRoot+"\x00"+msg.UniqueID, time.Now()
 	cached, hit := avatarChunkEntry{}, false
 	if msg.Chunked && msg.Offset > 0 {
@@ -172,7 +178,12 @@ func (s *TCPServer) setChannelIcon(ctx context.Context, client *Client, msg netp
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "channel not found")
 	}
 
-	raw, ext, err := decodeImage(msg.DataBase64)
+	var raw []byte
+	var ext string
+	var err error
+	if msg.CopyFromChannelID == 0 {
+		raw, ext, err = decodeImage(msg.DataBase64)
+	}
 	if msg.CopyFromChannelID != 0 && msg.DataBase64 == "" {
 		// (271) icon library: reuse another channel's stored icon.
 		if err := s.withRoleAccess(ctx, client, msg.CopyFromChannelID, authorization.ViewChannel, func(context.Context) error { return nil }); err != nil {

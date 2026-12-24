@@ -57,7 +57,11 @@ func chatScanWith(m *connManager, channelID int64, maxMessages int, progress, re
 			scanned++
 			visit(m)
 		}
-		before = resp.Messages[len(resp.Messages)-1].ID // pages are newest-first
+		nextBefore := resp.Messages[len(resp.Messages)-1].ID // pages are newest-first
+		if before != 0 && nextBefore >= before {
+			return scanned, false, nil // prevent infinite loop on non-decreasing server cursor
+		}
+		before = nextBefore
 		if len(resp.Messages) < pageSize {
 			return scanned, true, nil
 		}

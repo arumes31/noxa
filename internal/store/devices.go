@@ -174,6 +174,10 @@ func (s *Store) AddDevice(ctx context.Context, d NewDevice, limit int) (Device, 
 			}
 			claimants = append(claimants, p)
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return Device{}, fmt.Errorf("adding device: %w", err)
+		}
 		if err := rows.Close(); err != nil {
 			return Device{}, fmt.Errorf("adding device: %w", err)
 		}

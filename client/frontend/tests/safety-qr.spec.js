@@ -19,8 +19,8 @@ const code = (from, to, digest = DIGEST, scheme = "o") => `noxa-sn:v1:${scheme}:
 
 // camera: "detector" (fake BarcodeDetector reading window.__codes),
 // "pixels" (no BarcodeDetector: a canvas stream jsQR must decode) or "denied".
-async function open(page, camera) {
-    await page.addInitScript(({ png, digest, camera }) => {
+async function open(page, camera, accountDigest = "") {
+    await page.addInitScript(({ png, digest, camera, accountDigest }) => {
         window.__saved = [];
         window.__tracksStopped = 0;
         window.__codes = [];
@@ -40,7 +40,7 @@ async function open(page, camera) {
             if (method === "E2EEDiagnosticsForTab" || method === "E2EEDiagnostics") {
                 return { active: true, cipher: "Olm", peer_unique_id: "bob", peer_key_available: true,
                     safety_number: "11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 11111 22222",
-                    safety_digest: digest, own_unique_id: "me", safety_qr: png };
+                    safety_digest: digest, safety_account_digest: accountDigest, own_unique_id: "me", safety_qr: png };
             }
             return "";
         }; } }) } };
@@ -75,7 +75,7 @@ async function open(page, camera) {
         } else {
             delete window.BarcodeDetector;
         }
-    }, { png: PNG, digest: DIGEST, camera });
+    }, { png: PNG, digest: DIGEST, camera, accountDigest });
     await page.goto("/"); await page.waitForFunction(() => !!window.__noxaChat);
     await page.evaluate(() => {
         const v = window.__noxa; v.showWorkspace(false);
@@ -101,13 +101,33 @@ test("scanning the contact's matching code verifies them; other codes keep scann
     await page.evaluate(code => window.__codes.push(code), code("carol", "me"));
     await expect(scanner.getByRole("status")).toHaveText(/different conversation/);
     await page.evaluate(code => window.__codes.push(code), code("bob", "me", DIGEST, "f"));
-    await expect(scanner.getByRole("status")).toHaveText(/mobile app/);
+    await expect(scanner.getByRole("status")).toHaveText(/older mobile app/);
     expect(await page.evaluate(() => window.__saved.length)).toBe(0);
     await page.evaluate(code => window.__codes.push(code), code("bob", "me"));
     await expect(scanner).toHaveCount(0);
     await expect(dialog).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => window.__saved.at(-1)?.e2ee_verified?.bob)).toBe("11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 11111 22222");
     expect(await page.evaluate(() => window.__tracksStopped)).toBeGreaterThan(0);
+});
+
+test("an account-scheme code is compared with the account digest, never with the safety number", async ({ page }) => {
+    const FP = "7e".repeat(32);
+    const dialog = await open(page, "detector", FP);
+    await dialog.getByRole("button", { name: "Scan their code" }).click();
+    const scanner = page.getByRole("dialog", { name: "Scan your contact's safety code" });
+    await expect(scanner).toBeVisible();
+    // An older phone's fingerprint code is not compared at all.
+    await page.evaluate(code => window.__codes.push(code), code("bob", "me", FP, "f"));
+    await expect(scanner.getByRole("status")).toHaveText(/older mobile app/);
+    // The safety-number digest in an account code is a mismatch, not a match.
+    await page.evaluate(code => window.__codes.push(code), code("bob", "me", DIGEST, "k"));
+    await expect(scanner).toHaveCount(0);
+    await expect(dialog.locator(".safety-scan-result")).toHaveText(/do not match/);
+    expect(await page.evaluate(() => window.__saved.length)).toBe(0);
+    await dialog.getByRole("button", { name: "Scan their code" }).click();
+    await page.evaluate(code => window.__codes.push(code), code("bob", "me", FP, "k"));
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(() => page.evaluate(() => window.__saved.at(-1)?.e2ee_verified?.bob)).toBe("11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 11111 22222");
 });
 
 test("a mismatching code decoded from camera pixels warns and never verifies", async ({ page }) => {

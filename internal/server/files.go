@@ -121,6 +121,21 @@ func (s *TCPServer) fileManageAllowed(ctx context.Context, client *Client, chann
 	if s.roleAllowed(ctx, client, channelID, authorization.ManageFiles) {
 		return nil
 	}
+	if getter, ok := s.deps.FileTransfer.(interface {
+		GetFile(context.Context, int64, string, string) (*store.FileRecord, error)
+	}); ok {
+		rec, err := getter.GetFile(ctx, channelID, folder, name)
+		if err != nil {
+			return fmt.Errorf("checking file owner failed")
+		}
+		if rec == nil {
+			return fmt.Errorf("file not found")
+		}
+		if rec.Uploader == client.UniqueID {
+			return nil
+		}
+		return authorization.ErrRoleForbidden
+	}
 	files, err := s.deps.FileTransfer.ListFiles(ctx, channelID, folder)
 	if err != nil {
 		return fmt.Errorf("checking file owner failed")

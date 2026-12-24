@@ -93,7 +93,7 @@ func (f *FeedbackAdapter) OnSent(ts time.Time, header *rtp.Header, size int, att
 func (f *FeedbackAdapter) unpackRunLengthChunk(
 	start uint16, refTime time.Time, chunk *rtcp.RunLengthChunk, deltas []*rtcp.RecvDelta,
 ) (consumedDeltas int, nextRef time.Time, acks []Acknowledgment, err error) {
-	result := make([]Acknowledgment, 0, chunk.RunLength)
+	result := make([]Acknowledgment, 0, min(int(chunk.RunLength), f.history.size))
 	deltaIndex := 0
 
 	end := start + chunk.RunLength
@@ -163,6 +163,9 @@ func (f *FeedbackAdapter) OnTransportCCFeedback(
 	refTime := time.Time{}.Add(time.Duration(feedback.ReferenceTime) * 64 * time.Millisecond)
 	recvDeltas := feedback.RecvDeltas
 	remaining := int(feedback.PacketStatusCount)
+	if remaining > 16384 {
+		return nil, errInvalidFeedback
+	}
 
 	for _, chunk := range feedback.PacketChunks {
 		if remaining == 0 {

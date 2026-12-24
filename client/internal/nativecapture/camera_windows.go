@@ -101,7 +101,7 @@ func Cameras() []Camera {
 	var out []Camera
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	initThread()
+	defer initThread()()
 	_ = enumCameras(func(activate uintptr) {
 		out = append(out, Camera{ID: activateString(activate, &mfDevSourceSymlink), Name: activateString(activate, &mfDevSourceFriendly)})
 	})
@@ -109,13 +109,15 @@ func Cameras() []Camera {
 }
 
 type mfCamera struct {
-	mu   sync.Mutex
-	pix  []byte
-	w, h int
-	seq  uint64
-	err  error
-	done chan struct{}
-	once sync.Once
+	mu           sync.Mutex
+	pix          []byte
+	w, h         int
+	seq          uint64
+	err          error
+	source       uintptr
+	shutdownDone bool
+	done         chan struct{}
+	once         sync.Once
 }
 
 func startMFCamera(id string) *mfCamera {
@@ -140,7 +142,17 @@ func (c *mfCamera) latest(seq uint64) ([]byte, int, int, uint64, error) {
 // open or ReadSample must not hold up the pipeline thread; the reader
 // releases the device when its call returns.
 func (c *mfCamera) close() {
-	c.once.Do(func() { close(c.done) })
+	c.once.Do(func() {
+		c.mu.Lock()
+		src := c.source
+		already := c.shutdownDone
+		if src != 0 && !already {
+			c.shutdownDone = true
+			vcall(src, 12) // IMFMediaSource::Shutdown unblocks ReadSample
+		}
+		close(c.done)
+		c.mu.Unlock()
+	})
 }
 
 func (c *mfCamera) fail(err error) {
@@ -150,19 +162,39 @@ func (c *mfCamera) fail(err error) {
 }
 
 func (c *mfCamera) run(id string) {
-	runtime.LockOSThread() // Never unlocked: the MTA thread exits with this goroutine.
-	initThread()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer initThread()()
 	reader, source, err := openReader(id)
 	if err != nil {
 		c.fail(err)
 		<-c.done
 		return
 	}
+	c.mu.Lock()
+	c.source = source
+	closed := false
+	select {
+	case <-c.done:
+		closed = true
+	default:
+	}
+	c.mu.Unlock()
 	defer func() {
 		release(reader)
-		vcall(source, 12) // IMFMediaSource::Shutdown
+		c.mu.Lock()
+		c.source = 0
+		needShutdown := !c.shutdownDone
+		c.shutdownDone = true
+		c.mu.Unlock()
+		if needShutdown {
+			vcall(source, 12) // IMFMediaSource::Shutdown
+		}
 		release(source)
 	}()
+	if closed {
+		return
+	}
 	w, h, stride, err := readerFormat(reader)
 	if err != nil {
 		c.fail(err)

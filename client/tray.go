@@ -74,6 +74,11 @@ func (t *tray) onReady() {
 		}
 		systray.SetTitle(p.title)
 		systray.SetTooltip(p.tooltip)
+		if !t.status.connected {
+			t.miMute.SetTitle("Mute microphone")
+			t.miDeafen.SetTitle("Mute audio")
+			return
+		}
 		if t.status.muted {
 			t.miMute.SetTitle("Unmute microphone")
 		} else {

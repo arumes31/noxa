@@ -128,10 +128,6 @@ func (s *TCPServer) sendSubscriptionState(ctx context.Context, client *Client) e
 	})
 }
 
-func (s *TCPServer) sendRoleSubscriptionState(client *Client, e *authorization.RoleEvaluator) error {
-	return s.sendRoleSubscriptionStateInContext(context.Background(), client, e)
-}
-
 func (s *TCPServer) sendRoleSubscriptionStateInContext(ctx context.Context, client *Client, e *authorization.RoleEvaluator) error {
 	ids := slices.DeleteFunc(s.subscriptionSet(client), func(id int64) bool {
 		return !e.Evaluate(client.userID(), id, authorization.ViewChannel).Allowed
