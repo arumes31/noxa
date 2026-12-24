@@ -221,6 +221,32 @@ jobs:
           npm audit --json > "$RUNNER_TEMP/audit.json" || true
           node "$GITHUB_WORKSPACE/scripts/npm-audit-gate.mjs" < "$RUNNER_TEMP/audit.json"
 
+  rust-advisories:
+    name: Rust advisories (ratchet core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install osv-scanner v2.8.1
+        run: go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.8.1
+
+      # Fails on any known advisory for a crate in the shared encryption
+      # core. Fix by updating the crate and rebuilding the core
+      # (scripts/build-ratchet-core.mjs).
+      - name: Scan the ratchet core lockfile
+        run: osv-scanner scan source --lockfile=internal/e2ee/ratchet/rust/Cargo.lock
+
   actionlint:
     name: GitHub Actions lint
     runs-on: ubuntu-latest

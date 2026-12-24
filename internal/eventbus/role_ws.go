@@ -154,6 +154,8 @@ func serveRoleStream(ctx context.Context, bus *Bus, conn *websocket.Conn, raw ne
 	if err := refresh(); err != nil {
 		return
 	}
+	// Bus events drive live updates; this ticker also reconciles changes that
+	// do not emit a bus event (e.g. policy updates).
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {

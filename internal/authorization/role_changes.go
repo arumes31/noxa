@@ -132,6 +132,37 @@ func ApplyRoleChange(p RolePolicy, actorID int64, change RoleChange) (RolePolicy
 				next.Roles[i].Permissions = slices.Clone(change.Role.Permissions)
 			}
 		}
+		if added := addedCapabilities(old.Permissions, change.Role.Permissions); !owner && len(added) > 0 {
+			candidate, err := NewRoleEvaluator(next)
+			if err != nil {
+				return RolePolicy{}, fmt.Errorf("%w: %v", ErrRoleInvalid, err)
+			}
+			changed := map[int64]bool{old.ID: true}
+			seenSets := make(map[string]bool)
+			checkTarget := func(userID int64, roleIDs []int64) error {
+				sorted := slices.Clone(roleIDs)
+				slices.Sort(sorted)
+				key := fmt.Sprint(sorted)
+				if seenSets[key] {
+					return nil
+				}
+				seenSets[key] = true
+				return authorizeMemberChannelGains(e, candidate, actorID, userID, changed)
+			}
+			if old.ID == p.EveryoneID {
+				if err := checkTarget(0, nil); err != nil {
+					return RolePolicy{}, err
+				}
+			}
+			for _, m := range p.Members {
+				if old.ID != p.EveryoneID && !slices.Contains(m.RoleIDs, old.ID) {
+					continue
+				}
+				if err := checkTarget(m.UserID, m.RoleIDs); err != nil {
+					return RolePolicy{}, err
+				}
+			}
+		}
 	case RoleDelete:
 		if e.roles[change.RoleID].DeletionProtected {
 			return RolePolicy{}, ErrRoleForbidden
@@ -436,18 +467,38 @@ func authorizeMemberChannelGains(before, after *RoleEvaluator, actorID, targetID
 		return nil
 	}
 	var channelCapabilities []Capability
+	channelCapSet := map[Capability]bool{}
 	for _, info := range Capabilities() {
 		if info.Channel {
 			channelCapabilities = append(channelCapabilities, info.Key)
+			channelCapSet[info.Key] = true
+		}
+	}
+	// A role carrying server-wide channel permissions (or added via RoleUpdate)
+	// can grant access in channels without any override naming that role.
+	checkAllChannels := false
+	for roleID := range changed {
+		if roleID == before.policy.EveryoneID || slices.Contains(after.members[targetID], roleID) {
+			for _, capKey := range after.roles[roleID].Permissions {
+				if channelCapSet[capKey] || capKey == Administrator {
+					checkAllChannels = true
+					break
+				}
+			}
+		}
+		if checkAllChannels {
+			break
 		}
 	}
 	for id := range after.channels {
-		affected := false
-		// A deleted role's overrides exist only before the change.
-		for _, override := range append(slices.Clone(before.effectiveOverrides(id)), after.effectiveOverrides(id)...) {
-			if changed[override.RoleID] {
-				affected = true
-				break
+		affected := checkAllChannels
+		if !affected {
+			// A deleted role's overrides exist only before the change.
+			for _, override := range append(slices.Clone(before.effectiveOverrides(id)), after.effectiveOverrides(id)...) {
+				if changed[override.RoleID] {
+					affected = true
+					break
+				}
 			}
 		}
 		if !affected {

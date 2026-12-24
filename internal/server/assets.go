@@ -450,52 +450,56 @@ func (s assetStorage) readImage(dir, base string) ([]byte, assetImage, error) {
 }
 
 func readImageAtRoot(root *os.Root, dir, base string) ([]byte, assetImage, error) {
-	image, err := findAssetImage(root, dir, base)
-	if err != nil {
-		return nil, assetImage{}, err
-	}
-	raw, err := readRegularAsset(root, filepath.Join(dir, image.fileName), maxImageBytes)
-	if err != nil {
-		return nil, assetImage{}, err
-	}
-	if err := validateImageForDirectory(raw, image.extension, dir); err != nil {
-		return nil, assetImage{}, fmt.Errorf("validating asset %q: %w", image.fileName, err)
-	}
-	return raw, image, nil
+	return readValidImageVariant(root, dir, base)
 }
 
 // readAvatar reads the hashed name or lazily migrates a safe legacy raw-ID
-// name. The write lock makes migration linearizable with a concurrent set.
+// name. The read lock serves the common hashed-only case; the write lock makes
+// legacy cleanup or migration linearizable with a concurrent set.
 func (s assetStorage) readAvatar(uniqueID string) ([]byte, assetImage, error) {
 	return s.readAvatarWithHook(uniqueID, nil)
 }
 
 func (s assetStorage) readAvatarWithHook(uniqueID string, afterLegacyRead func()) ([]byte, assetImage, error) {
 	base := avatarAssetBase(uniqueID)
+	hasLegacyName := uniqueID != base && validateAssetComponent("legacy avatar name", uniqueID) == nil
 	bases := []string{base}
-	if uniqueID != base && validateAssetComponent("legacy avatar name", uniqueID) == nil {
+	if hasLegacyName {
 		bases = append(bases, uniqueID)
 	}
+	// Fast path: hashed avatar present with no legacy raw-ID file to remove.
+	unlockRead := s.lockAssets("avatars", false, bases...)
+	root, err := s.openRoot()
+	if err != nil {
+		unlockRead()
+		return nil, assetImage{}, err
+	}
+	raw, image, err := readValidImageVariant(root, "avatars", base)
+	if err == nil {
+		legacy, legacyErr := safeLegacyAvatarVariants(root, uniqueID, base)
+		if legacyErr == nil && len(legacy) == 0 {
+			_ = root.Close()
+			unlockRead()
+			return raw, image, nil
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) || !hasLegacyName {
+		_ = root.Close()
+		unlockRead()
+		return nil, assetImage{}, err
+	}
+	_ = root.Close()
+	unlockRead()
+
 	unlock := s.lockAssets("avatars", true, bases...)
 	defer unlock()
 
-	root, err := s.openRoot()
+	root, err = s.openRoot()
 	if err != nil {
 		return nil, assetImage{}, err
 	}
 	defer func() { _ = root.Close() }()
-	hashed, err := validImageVariants(root, "avatars", base)
-	if err != nil {
-		return nil, assetImage{}, err
-	}
-	if len(hashed) > 0 {
-		raw, err := readRegularAsset(root, filepath.Join("avatars", hashed[0].fileName), maxImageBytes)
-		if err != nil {
-			return nil, assetImage{}, err
-		}
-		if err := validateImageForDirectory(raw, hashed[0].extension, "avatars"); err != nil {
-			return nil, assetImage{}, fmt.Errorf("validating avatar %q: %w", hashed[0].fileName, err)
-		}
+	raw, image, err = readValidImageVariant(root, "avatars", base)
+	if err == nil {
 		legacy, err := safeLegacyAvatarVariants(root, uniqueID, base)
 		if err != nil {
 			return nil, assetImage{}, err
@@ -503,33 +507,26 @@ func (s assetStorage) readAvatarWithHook(uniqueID string, afterLegacyRead func()
 		if err := removeKnownVariants(root, "avatars", legacy); err != nil {
 			return nil, assetImage{}, err
 		}
-		return raw, hashed[0], nil
+		return raw, image, nil
 	}
-	if validateAssetComponent("legacy avatar name", uniqueID) != nil || uniqueID == base {
-		return nil, assetImage{}, fs.ErrNotExist
-	}
-	legacy, err := validImageVariants(root, "avatars", uniqueID)
-	if err != nil {
+	if !errors.Is(err, fs.ErrNotExist) {
 		return nil, assetImage{}, err
 	}
-	if len(legacy) == 0 {
+	if !hasLegacyName {
 		return nil, assetImage{}, fs.ErrNotExist
 	}
 	legacyFiles, err := existingImageVariants(root, "avatars", uniqueID)
 	if err != nil {
 		return nil, assetImage{}, err
 	}
-	raw, err := readRegularAsset(root, filepath.Join("avatars", legacy[0].fileName), maxImageBytes)
+	raw, legacyImg, err := readValidImageVariant(root, "avatars", uniqueID)
 	if err != nil {
 		return nil, assetImage{}, err
-	}
-	if err := validateImageForDirectory(raw, legacy[0].extension, "avatars"); err != nil {
-		return nil, assetImage{}, fmt.Errorf("validating legacy avatar %q: %w", legacy[0].fileName, err)
 	}
 	if afterLegacyRead != nil {
 		afterLegacyRead()
 	}
-	fileName, err := writeImageAtRoot(root, "avatars", base, legacy[0].extension, raw)
+	fileName, err := writeImageAtRoot(root, "avatars", base, legacyImg.extension, raw)
 	if err != nil {
 		return nil, assetImage{}, fmt.Errorf("migrating legacy avatar: %w", err)
 	}
@@ -537,7 +534,7 @@ func (s assetStorage) readAvatarWithHook(uniqueID string, afterLegacyRead func()
 		return nil, assetImage{}, fmt.Errorf("removing legacy avatar: %w", err)
 	}
 	return raw, assetImage{
-		base: base, fileName: fileName, contentType: legacy[0].contentType, extension: legacy[0].extension,
+		base: base, fileName: fileName, contentType: legacyImg.contentType, extension: legacyImg.extension,
 	}, nil
 }
 
@@ -870,6 +867,24 @@ func DiscoverChannelIconIDs(rootDir string) ([]int64, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out, nil
+}
+
+func readValidImageVariant(root *os.Root, dir, base string) ([]byte, assetImage, error) {
+	variants, err := existingImageVariants(root, dir, base)
+	if err != nil {
+		return nil, assetImage{}, err
+	}
+	for _, candidate := range variants {
+		raw, err := readRegularAsset(root, filepath.Join(dir, candidate.fileName), maxImageBytes)
+		if err != nil {
+			continue
+		}
+		if err := validateImageForDirectory(raw, candidate.extension, dir); err != nil {
+			continue
+		}
+		return raw, candidate, nil
+	}
+	return nil, assetImage{}, fs.ErrNotExist
 }
 
 func findAssetImage(root *os.Root, dir, base string) (assetImage, error) {

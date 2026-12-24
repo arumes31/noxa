@@ -37,7 +37,9 @@ export function callUndockButton(panel) {
     const refresh = () => { button.textContent = t(panels.has(panel) ? 'call.dock' : 'call.undock'); button.setAttribute('aria-pressed', String(panels.has(panel))); };
     refresh();
     if (!triggers.has(panel)) triggers.set(panel, new Set());
-    triggers.get(panel).add(button);
+    const panelTriggers = triggers.get(panel);
+    for (const control of panelTriggers) if (!control?.isConnected) panelTriggers.delete(control);
+    panelTriggers.add(button);
     if (!window.documentPictureInPicture) { button.disabled = true; button.title = t('call.undockUnavailable'); }
     button.onclick = async () => {
         if (panels.has(panel)) { panels.get(panel).dock(true); refresh(); return; }

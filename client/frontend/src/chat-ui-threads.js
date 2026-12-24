@@ -3,6 +3,7 @@ import { t } from "./i18n.js";
 import { $, setReply, flashMsg } from "./chat-ui.js";
 import { getStore, activeKey } from "./chat-ui-helpers.js";
 import { renderMsg } from "./chat-ui-render.js";
+import { bindSharedLinks } from "./chat-ui-attachments.js";
 
 let threadPanel = null; // open thread panel element (108)
 let threadRootID = 0; // root message id the thread panel is showing (108)
@@ -58,6 +59,7 @@ function openThread(rootID) {
     threadRootID = Number(rootID) || 0;
     threadPanel = document.createElement("div");
     threadPanel.className = "chat-pop thread-panel";
+    bindSharedLinks(threadPanel);
     $("chat-wrap").appendChild(threadPanel);
     renderThreadPanel();
 }

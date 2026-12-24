@@ -1,4 +1,5 @@
 import "./speaking-avatar.css";
+import { ANIMATION_FRAME_MS, ANIMATION_FRAME_SLACK_MS, cancelPacedFrame, requestPacedFrame } from "./animation-clock.js";
 
 const SIZE = 58;
 
@@ -18,7 +19,7 @@ export function createSpeakingAvatars(root) {
     const source = document.createElement("canvas");
     const context = source.getContext("2d");
     const targets = new Map();
-    let request = 0, lastPaint = 0;
+    let request = 0, lastPaint = 0, accent = "";
     const reducedMotion = () => motion.matches || document.documentElement.dataset.reduceMotion === "1";
     const observer = new IntersectionObserver(entries => {
         for (const entry of entries) {
@@ -33,12 +34,16 @@ export function createSpeakingAvatars(root) {
         if (!root.isConnected || document.hidden || !context) return;
         const visible = [...targets].filter(([canvas, target]) => canvas.isConnected && target.visible);
         if (!visible.length) return;
-        if (reducedMotion() || now - lastPaint >= 1000 / 30) {
+        // The paced clock already spends the frame budget; the slack keeps timer
+        // jitter from dropping an otherwise valid frame.
+        if (reducedMotion() || now - lastPaint >= ANIMATION_FRAME_MS - ANIMATION_FRAME_SLACK_MS) {
             lastPaint = now;
             const ratio = Math.min(window.devicePixelRatio || 1, 2);
             const pixels = Math.round(SIZE * ratio);
             if (source.width !== pixels) source.width = source.height = pixels;
-            const accent = getComputedStyle(root).getPropertyValue("--accent").trim() || "#4ad8ed";
+            // Reading --accent forces a style pass, so it is cached until a theme
+            // or motion preference change restarts the loop.
+            if (!accent) accent = getComputedStyle(root).getPropertyValue("--accent").trim() || "#4ad8ed";
             drawPlasma(context, reducedMotion() ? 0.9 : now / 1000 * 1.3, pixels / SIZE, accent);
             for (const [canvas, target] of visible) {
                 if (canvas.width !== pixels) canvas.width = canvas.height = pixels;
@@ -46,13 +51,14 @@ export function createSpeakingAvatars(root) {
                 target.context.drawImage(source, 0, 0);
             }
         }
-        if (!reducedMotion()) request = requestAnimationFrame(paint);
+        if (!reducedMotion()) request = requestPacedFrame(paint);
     }
 
     function restart() {
-        cancelAnimationFrame(request);
+        cancelPacedFrame(request);
         request = 0;
         lastPaint = 0;
+        accent = "";
         if (!document.hidden && targets.size) paint(performance.now());
     }
 
@@ -73,7 +79,7 @@ export function createSpeakingAvatars(root) {
             restart();
         },
         dispose() {
-            cancelAnimationFrame(request);
+            cancelPacedFrame(request);
             observer.disconnect();
             targets.clear();
             document.removeEventListener("visibilitychange", restart);

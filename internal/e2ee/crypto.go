@@ -79,8 +79,8 @@ func NewPreKeyBundle(identityDH KeyPair, signingPrivate ed25519.PrivateKey, sign
 // VerifyPreKeyBundle validates the binding between a device signing identity
 // and its medium-lived X25519 signed prekey without initiating a session.
 func VerifyPreKeyBundle(bundle PreKeyBundle) bool {
-	return len(bundle.IdentityDH) == 32 && len(bundle.SignedPreKey) == 32 &&
-		len(bundle.SigningPublic) == ed25519.PublicKeySize && len(bundle.Signature) == ed25519.SignatureSize &&
+	return validX25519Key(bundle.IdentityDH) && validX25519Key(bundle.SignedPreKey) &&
+		validEd25519Key(bundle.SigningPublic) && len(bundle.Signature) == ed25519.SignatureSize &&
 		ed25519.Verify(bundle.SigningPublic, preKeySignedBytes(bundle.SignedPreKeyID, bundle.SignedPreKey), bundle.Signature)
 }
 

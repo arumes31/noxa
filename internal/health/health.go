@@ -18,6 +18,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"noxa/internal/tlscert"
 	"noxa/internal/version"
 )
 
@@ -116,8 +117,9 @@ func (s *Server) HandleLocalGET(pattern string, h http.Handler) {
 // control certificate so clients can reuse the fingerprint they pinned.
 func (s *Server) SetTLSCertificate(cert tls.Certificate) {
 	s.srv.TLSConfig = &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: tlscert.CurvePreferences(),
 	}
 }
 

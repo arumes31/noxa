@@ -196,3 +196,42 @@ func TestChannelAccessChecksDependentGains(t *testing.T) {
 		t.Fatalf("creating an open child channel while holding every gained capability: %v", err)
 	}
 }
+
+func TestRoleUpdateAndMemberRolesSetCheckServerWideChannelGains(t *testing.T) {
+	// Channel 103 denies ViewChannel to @everyone and allows it only to Helper (20).
+	// Mod (30) holds ManageRoles + ReadHistory server-wide but has no ViewChannel in 103.
+	p := roleFixture()
+	p.Roles[0].Permissions = []Capability{ViewChannel}
+	p.Roles[1].Permissions = nil // Helper (20) has no server-wide ReadHistory yet
+	p.Roles[2].Permissions = append(slices.Clone(p.Roles[2].Permissions), ReadHistory)
+	p.Members = []RoleMember{{UserID: 2, RoleIDs: []int64{30}}, {UserID: 5, RoleIDs: []int64{20}}}
+	p.Channels = append(p.Channels, ChannelPolicy{ChannelID: 103, Overrides: []RoleOverride{
+		{RoleID: 10, Capability: ViewChannel, Effect: Deny},
+		{RoleID: 20, Capability: ViewChannel, Effect: Allow},
+	}})
+	updated := p.Roles[1]
+	updated.Permissions = []Capability{ReadHistory}
+	if _, err := ApplyRoleChange(p, 2, RoleChange{Kind: RoleUpdate, Role: updated, ExpectedRevision: p.Revision}); !errors.Is(err, ErrRoleForbidden) {
+		t.Fatalf("RoleUpdate granted ReadHistory inside hidden channel: err = %v, want ErrRoleForbidden", err)
+	}
+
+	// MemberRolesSet: Reader (25) carries server-wide ReadHistory and NO channel override on 103.
+	p2 := roleFixture()
+	for i := range p2.Roles {
+		if p2.Roles[i].Position >= 2 {
+			p2.Roles[i].Position++
+		}
+	}
+	p2.Roles = append(p2.Roles, Role{ID: 25, Name: "Reader", Position: 2, Permissions: []Capability{ReadHistory}})
+	p2.Roles[2].Permissions = append(slices.Clone(p2.Roles[2].Permissions), ReadHistory)
+	p2.Roles[0].Permissions = []Capability{ViewChannel}
+	p2.Roles[1].Permissions = nil
+	p2.Members = []RoleMember{{UserID: 2, RoleIDs: []int64{30}}, {UserID: 5, RoleIDs: []int64{20}}}
+	p2.Channels = append(p2.Channels, ChannelPolicy{ChannelID: 103, Overrides: []RoleOverride{
+		{RoleID: 10, Capability: ViewChannel, Effect: Deny},
+		{RoleID: 20, Capability: ViewChannel, Effect: Allow},
+	}})
+	if _, err := ApplyRoleChange(p2, 2, RoleChange{Kind: MemberRolesSet, UserID: 5, RoleIDs: []int64{20, 25}, ExpectedRevision: p2.Revision}); !errors.Is(err, ErrRoleForbidden) {
+		t.Fatalf("MemberRolesSet granted ReadHistory inside hidden channel via override-less role: err = %v, want ErrRoleForbidden", err)
+	}
+}

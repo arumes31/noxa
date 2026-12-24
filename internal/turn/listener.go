@@ -6,6 +6,7 @@ import (
 
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/pion/logging"
@@ -65,7 +66,11 @@ func Listen(ctx context.Context, cfg config.TURNConfig, m *Manager, counter *tra
 	if host == "" {
 		host = "0.0.0.0"
 	}
-	generator := &Generator{Traffic: counter, Manager: m, Base: &pion.RelayAddressGeneratorPortRange{RelayAddress: net.ParseIP(cfg.PublicIP), Address: host, MinPort: cfg.RelayMinPort, MaxPort: cfg.RelayMaxPort}, AllowedPeer: DestinationPolicy(cfg.AllowedPeers, cfg.AllowPublicPeers, netip.MustParseAddr(cfg.PublicIP))}
+	publicIP, err := netip.ParseAddr(cfg.PublicIP)
+	if err != nil {
+		return nil, err
+	}
+	generator := &Generator{Traffic: counter, Manager: m, Base: &pion.RelayAddressGeneratorPortRange{RelayAddress: publicIP.AsSlice(), Address: host, MinPort: cfg.RelayMinPort, MaxPort: cfg.RelayMaxPort}, AllowedPeer: DestinationPolicy(cfg.AllowedPeers, cfg.AllowPublicPeers, publicIP)}
 	if err := generator.Validate(); err != nil {
 		return nil, err
 	}
@@ -126,13 +131,17 @@ func Listen(ctx context.Context, cfg config.TURNConfig, m *Manager, counter *tra
 			}
 		}
 	}()
+	var closeOnce sync.Once
+	var closeErr error
 	return func() error {
-		close(done)
-		m.Close()
-		err := relay.Close()
-		if proxyRelay != nil {
-			err = errors.Join(err, proxyRelay.Close())
-		}
-		return err
+		closeOnce.Do(func() {
+			close(done)
+			m.Close()
+			closeErr = relay.Close()
+			if proxyRelay != nil {
+				closeErr = errors.Join(closeErr, proxyRelay.Close())
+			}
+		})
+		return closeErr
 	}, nil
 }

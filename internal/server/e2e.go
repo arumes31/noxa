@@ -317,6 +317,23 @@ func (s *TCPServer) rotateScopeKey(ctx context.Context, channelID int64) {
 // Redistribution happens strictly AFTER rotate returns: deliverScopeKey ->
 // sealFor -> at re-enters the scope entry's mutex.
 func (s *TCPServer) doRotateScopeKey(ctx context.Context, channelID int64) {
+	if s.stopping() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if s.stopCh != nil {
+		stop := make(chan struct{})
+		defer func() { cancel(); <-stop }()
+		go func() {
+			defer close(stop)
+			select {
+			case <-s.stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
 	if err := s.withRolePolicy(ctx, func(ctx context.Context) error {
 		s.rotateAndDeliverScopeKey(ctx, channelID)
 		return nil
@@ -331,35 +348,38 @@ func (s *TCPServer) rotateAndDeliverScopeKey(ctx context.Context, channelID int6
 		s.logger.Warn("chat key rotation failed", zap.Int64("channel_id", channelID), zap.Error(err))
 		return
 	}
+	seen := make(map[string]bool)
+	var recipients []*Client
 	for _, member := range s.deps.State.ChannelMembers(channelID) {
-		if ctx.Err() != nil {
-			return
+		if seen[member.ClientID] {
+			continue
 		}
 		if client, ok := s.clientByID(member.ClientID); ok {
-			if err := s.deliverScopeKey(ctx, client, channelID); err != nil {
-				s.logger.Warn("delivering rotated key to member failed",
-					zap.String("client_id", member.ClientID),
-					zap.Int64("channel_id", channelID),
-					zap.Error(err),
-				)
-			}
+			seen[member.ClientID] = true
+			recipients = append(recipients, client)
 		}
 	}
 	// (312) subscribers read this scope under the same generation, so leaving
 	// them out of the redistribution would strand every one of them on the
 	// retired key and turn their tab into a wall of ⚠ placeholders.
 	for _, client := range s.channelSubscribers(ctx, channelID) {
-		if ctx.Err() != nil {
-			return
+		if seen[client.ID] {
+			continue
 		}
-		if err := s.deliverScopeKey(ctx, client, channelID); err != nil {
-			s.logger.Warn("delivering rotated key to subscriber failed",
+		seen[client.ID] = true
+		recipients = append(recipients, client)
+	}
+	runReconcileFanout(ctx, recipients, func(ctx context.Context, client *Client) {
+		writeCtx, cancel := context.WithTimeout(ctx, roleWriteCeiling)
+		defer cancel()
+		if err := s.deliverScopeKey(writeCtx, client, channelID); err != nil {
+			s.logger.Warn("delivering rotated key failed",
 				zap.String("client_id", client.ID),
 				zap.Int64("channel_id", channelID),
 				zap.Error(err),
 			)
 		}
-	}
+	})
 	s.logger.Debug("chat key rotated", zap.Int64("channel_id", channelID))
 }
 

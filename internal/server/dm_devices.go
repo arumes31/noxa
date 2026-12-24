@@ -371,9 +371,10 @@ func (s *TCPServer) handleHistory(ctx context.Context, client *Client, r netprot
 			return s.deviceFailure(ctx, client, err)
 		}
 		if r.History.Seq == r.History.Total-1 {
+			event := netproto.DeviceEvent{Event: netproto.DeviceEventHistoryReady, HistoryTotal: r.History.Total}
 			for _, session := range s.sessionsOf(principal) {
 				if session.currentDeviceID() == r.DeviceID {
-					_ = s.writeMessage(session, netproto.MsgDeviceEvent, netproto.DeviceEvent{Event: netproto.DeviceEventHistoryReady, HistoryTotal: r.History.Total})
+					s.sendDeviceEventAsync(session, event, "history ready delivery failed")
 				}
 			}
 		}

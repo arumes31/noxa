@@ -106,21 +106,22 @@ type Sender struct {
 	rtp   *webrtc.RTPSender
 	ssrc  uint32
 
-	mu          sync.Mutex
-	payloader   codecs.H264Payloader
-	seq         uint16
-	start       time.Time
-	lastTS      uint32
-	sentAny     bool
-	sps, pps    []byte
-	seqHeader   []byte
-	keyGap      bool // no decodable reference yet (start, missing key): resume on a keyframe
-	stats       Stats
-	estimator   cc.BandwidthEstimator
-	statsGetter stats.Getter
-	rtxSSRC     uint32
-	estimatorCh chan cc.BandwidthEstimator
-	closed      bool
+	mu              sync.Mutex
+	payloader       codecs.H264Payloader
+	seq             uint16
+	start           time.Time
+	lastTS          uint32
+	sentAny         bool
+	sps, pps        []byte
+	seqHeader       []byte
+	keyGap          bool // no decodable reference yet (start, missing key): resume on a keyframe
+	lastKeyframeReq time.Time
+	stats           Stats
+	estimator       cc.BandwidthEstimator
+	statsGetter     stats.Getter
+	rtxSSRC         uint32
+	estimatorCh     chan cc.BandwidthEstimator
+	closed          bool
 	// Local candidates wait for the answer: pion gathers on
 	// SetLocalDescription, and a candidate that overtakes the offer reaches
 	// the server before the native peer exists and is dropped (ErrNoPeer).
@@ -342,8 +343,8 @@ var ErrDropped = errors.New("native frame dropped")
 // WriteFrame canonicalizes, encrypts and sends one encoder access unit.
 func (s *Sender) WriteFrame(au []byte, keyframe bool, seqHeader []byte, captured time.Time) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return errors.New("native sender closed")
 	}
 	if len(seqHeader) > 0 && !bytes.Equal(seqHeader, s.seqHeader) {
@@ -361,6 +362,7 @@ func (s *Sender) WriteFrame(au []byte, keyframe bool, seqHeader []byte, captured
 	canonical, key, err := framecrypt.CanonicalH264(au, s.sps, s.pps)
 	if err != nil {
 		s.stats.FramesDropped++
+		s.mu.Unlock()
 		return err
 	}
 	if key {
@@ -371,34 +373,51 @@ func (s *Sender) WriteFrame(au []byte, keyframe bool, seqHeader []byte, captured
 	}
 	if s.keyGap && !key {
 		s.stats.FramesDropped++
-		s.requestKeyframe()
+		s.requestKeyframeLocked()
+		s.mu.Unlock()
 		return ErrDropped
 	}
-	ts := uint32(captured.Sub(s.start).Seconds() * clockRate)
-	if s.sentAny && (ts == s.lastTS || ts-s.lastTS >= 1<<31) { // not newer (serial number arithmetic)
+	ts := uint32(int64(captured.Sub(s.start).Seconds() * clockRate)) // #nosec G115 -- RTP timestamps wrap
+	if s.sentAny && (ts == s.lastTS || ts-s.lastTS >= 1<<31) {       // not newer (serial number arithmetic)
 		ts = s.lastTS + 1 // The IV and replay window need strictly increasing timestamps.
 	}
 	encrypted, err := s.cfg.Keys.EncryptH264(canonical, s.ssrc, ts)
 	if err != nil {
 		s.stats.FramesDropped++
 		s.keyGap = true
+		s.mu.Unlock()
 		return errors.Join(ErrDropped, err)
 	}
 	s.keyGap = false
 	payloads := s.payloader.Payload(mtu, encrypted)
+	packets := make([]*rtp.Packet, len(payloads))
 	for i, payload := range payloads {
 		s.seq++
-		packet := &rtp.Packet{Header: rtp.Header{Version: 2, Marker: i == len(payloads)-1, SequenceNumber: s.seq, Timestamp: ts, SSRC: s.ssrc}, Payload: payload}
-		if err := s.track.WriteRTP(packet); err != nil {
-			return err
-		}
-		s.stats.VideoPackets++
+		packets[i] = &rtp.Packet{Header: rtp.Header{Version: 2, Marker: i == len(payloads)-1, SequenceNumber: s.seq, Timestamp: ts, SSRC: s.ssrc}, Payload: payload}
 	}
 	s.lastTS, s.sentAny = ts, true
+	track := s.track
+	s.mu.Unlock()
+
+	var sent uint64
+	for _, packet := range packets {
+		if err := track.WriteRTP(packet); err != nil {
+			if sent > 0 {
+				s.mu.Lock()
+				s.stats.VideoPackets += sent
+				s.mu.Unlock()
+			}
+			return err
+		}
+		sent++
+	}
+	s.mu.Lock()
+	s.stats.VideoPackets += sent
 	s.stats.FramesSent++
 	if key {
 		s.stats.KeyframesSent++
 	}
+	s.mu.Unlock()
 	return nil
 }
 
@@ -407,32 +426,46 @@ func (s *Sender) WriteFrame(au []byte, keyframe bool, seqHeader []byte, captured
 // "self|screenaudio" key is dropped (ErrDropped), never sent in the clear.
 func (s *Sender) WriteAudio(packet []byte, captured time.Time) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return errors.New("native sender closed")
 	}
 	if s.audioTrack == nil {
+		s.mu.Unlock()
 		return errors.New("native sender has no audio track")
 	}
 	ts := nextAudioTimestamp(s.audioSentAny, s.audioLastTS, uint32(int64(captured.Sub(s.start).Seconds()*audioRate))) // #nosec G115 -- RTP timestamps wrap
 	encrypted, err := s.cfg.AudioKeys.EncryptOpus(packet, s.audioSSRC, ts)
 	if err != nil {
 		s.stats.AudioFramesDropped++
+		s.mu.Unlock()
 		return errors.Join(ErrDropped, err)
 	}
 	s.audioSeq++
-	if err := s.audioTrack.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, Marker: !s.audioSentAny, SequenceNumber: s.audioSeq, Timestamp: ts, SSRC: s.audioSSRC}, Payload: encrypted}); err != nil {
+	rtpPkt := &rtp.Packet{Header: rtp.Header{Version: 2, Marker: !s.audioSentAny, SequenceNumber: s.audioSeq, Timestamp: ts, SSRC: s.audioSSRC}, Payload: encrypted}
+	s.audioLastTS, s.audioSentAny = ts, true
+	track := s.audioTrack
+	s.mu.Unlock()
+
+	if err := track.WriteRTP(rtpPkt); err != nil {
 		return err
 	}
-	s.audioLastTS, s.audioSentAny = ts, true
+	s.mu.Lock()
 	s.stats.AudioFramesSent++ // one RTP packet per Opus frame
+	s.mu.Unlock()
 	return nil
 }
 
-func (s *Sender) requestKeyframe() {
-	if s.cfg.OnKeyframeRequest != nil {
-		go s.cfg.OnKeyframeRequest()
+func (s *Sender) requestKeyframeLocked() {
+	if s.cfg.OnKeyframeRequest == nil {
+		return
 	}
+	now := time.Now()
+	if now.Sub(s.lastKeyframeReq) < 500*time.Millisecond {
+		return
+	}
+	s.lastKeyframeReq = now
+	go s.cfg.OnKeyframeRequest()
 }
 
 // Stats returns counters and the latest transport snapshot.

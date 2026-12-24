@@ -19,6 +19,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"noxa/internal/auth"
 	"noxa/internal/config"
 	"noxa/internal/metrics"
 	"noxa/internal/netproto"
@@ -203,7 +204,7 @@ func (s *UDPServer) readLoop() {
 
 		// Per-source-IP rate limiting: over-budget packets are dropped and
 		// counted before they cost any further processing.
-		if s.rateLimiter != nil && !s.rateLimiter.allow(remote.IP.String(), time.Now()) {
+		if s.rateLimiter != nil && !s.rateLimiter.allow(auth.SourceAddressKey(remote.IP.String()), time.Now()) {
 			s.bufPool.Put(bufp)
 			s.packetsRateLimited.Add(1)
 			s.metric().IncUDPPacketsDropped()

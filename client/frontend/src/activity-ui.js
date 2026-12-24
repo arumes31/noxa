@@ -121,13 +121,13 @@ export function initActivityWorkspace(notifications) {
             }
         });
     }
-    const notifyRow = n => {
+    const notifyRow = (n, messages = activityMessages()) => {
         const row = button("", () => { close(); void notifications.open(n); }, "activity-notification");
         row.disabled = !n.destination;
         row.dataset.activityKey = `notification:${n.at}:${n.kind}`;
         row.classList.toggle("unread", !n.read);
         const reference = n.destination?.reference;
-        const entry = activityMessages().find(e => reference && e.reference.kind === reference.kind && (reference.kind === "channel"
+        const entry = messages.find(e => reference && e.reference.kind === reference.kind && (reference.kind === "channel"
             ? e.reference.channel_id === reference.channel_id && e.reference.message_id === reference.message_id
             : e.reference.peer_id === reference.peer_id && !!reference.client_message_id && e.reference.client_message_id === reference.client_message_id));
         const uid = n.uid || entry?.message.fromUID || reference?.peer_id;
@@ -159,11 +159,12 @@ export function initActivityWorkspace(notifications) {
         snooze.append(snoozeToggle); stopSnooze = mountSnoozeControls(snooze);
         sidebar.append(heading, snooze);
         const entries = notifications.entries();
+        const messages = entries.length ? activityMessages() : [];
         for (const group of ["today", "yesterday", "earlier"]) {
             const values = entries.filter(n => day(n.at) === group);
             if (!values.length) continue;
             sidebar.append(el("h4", "activity-day", t(`activity.${group}`)));
-            for (const n of values) sidebar.append(notifyRow(n));
+            for (const n of values) sidebar.append(notifyRow(n, messages));
         }
         if (!entries.length) sidebar.append(el("p", "activity-empty", t("activity.empty")));
         sidebar.scrollTop = scroll;

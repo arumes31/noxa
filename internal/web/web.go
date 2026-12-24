@@ -182,7 +182,10 @@ func bodyReadDeadline(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upgrade := r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 		if !upgrade || (r.URL.Path != "/ws" && r.URL.Path != "/ft") {
-			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(requestReadTimeout))
+			deadline := time.Now().Add(requestReadTimeout)
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(deadline)
+			_ = rc.SetWriteDeadline(deadline)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -470,6 +473,8 @@ func newAdmission(perIP, perMinute int) *admission {
 	return &admission{perIP: perIP, perMinute: perMinute, entries: make(map[netip.Addr]*admissionEntry)}
 }
 
+const maxAdmissionEntries = 16384
+
 func (a *admission) admit(ip netip.Addr, now time.Time) (func(), bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -477,6 +482,25 @@ func (a *admission) admit(ip netip.Addr, now time.Time) (func(), bool) {
 	key := admissionKey(ip)
 	entry := a.entries[key]
 	if entry == nil {
+		if len(a.entries) >= maxAdmissionEntries {
+			// Force an immediate idle sweep before evicting oldest idle entry.
+			a.lastSweep = time.Time{}
+			a.sweep(now)
+			if len(a.entries) >= maxAdmissionEntries {
+				var oldestKey netip.Addr
+				var oldestAt time.Time
+				found := false
+				for k, e := range a.entries {
+					if e.open == 0 && (!found || e.seen.Before(oldestAt)) {
+						oldestKey, oldestAt, found = k, e.seen, true
+					}
+				}
+				if !found {
+					return nil, false
+				}
+				delete(a.entries, oldestKey)
+			}
+		}
 		entry = &admissionEntry{limiter: rate.NewLimiter(rate.Limit(float64(a.perMinute)/60), a.perMinute)}
 		a.entries[key] = entry
 	}

@@ -403,7 +403,6 @@ export function RecoverSecureMessagingForTab(arg1:string):Promise<string>;
 
 export function RecordRecent(arg1:string,arg2:string):Promise<void>;
 
-export function RegenerateIdentity():Promise<string>;
 
 export function RemoveRoleBanForTab(arg1:string,arg2:number):Promise<netproto.RoleBanRemoved>;
 

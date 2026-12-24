@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ const (
 	// A name that failed to synthesize is not tried again for this long.
 	failureRetry = time.Hour
 	maxFailures  = 1024
+	maxInflight  = 16
 )
 
 // Languages lists the recorded announcement languages.
@@ -84,7 +86,7 @@ type Service struct {
 	synth    Synthesizer
 	logger   *zap.Logger
 	slots    chan struct{} // concurrent syntheses
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	inflight map[string]struct{}
 	failed   map[string]time.Time // key -> failure time, bounded by maxFailures
 	disabled atomic.Bool
@@ -155,16 +157,27 @@ func (s *Service) Clip(language, nickname string, allowSynthesis func() bool) (k
 	if !s.Enabled() {
 		return "", nil, ErrUnavailable
 	}
+	if !slices.Contains(Languages, language) {
+		return "", nil, ErrUnavailable
+	}
 	name := Normalize(nickname)
 	if name == "" {
 		return "", nil, ErrUnspeakable
 	}
 	text, key := s.spoken(language, name)
 	path := s.path(language, key)
+	// Under RLock: concurrent reads proceed in parallel while Prune (Lock)
+	// cannot delete the clip between ReadFile and Chtimes.
+	s.mu.RLock()
+	if data, err := os.ReadFile(path); err == nil { // #nosec G304 -- path is the clip dir plus a SHA-256 name
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
+		s.mu.RUnlock()
+		return key, data, nil
+	}
+	s.mu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Under s.mu: Prune cannot delete the clip between this read and its touch,
-	// and a synthesis that just finished is seen before a new one is charged.
 	if data, err := os.ReadFile(path); err == nil { // #nosec G304 -- path is the clip dir plus a SHA-256 name
 		now := time.Now()
 		_ = os.Chtimes(path, now, now)
@@ -175,6 +188,9 @@ func (s *Service) Clip(language, nickname string, allowSynthesis func() bool) (k
 	}
 	if at, failed := s.failed[key]; failed && time.Since(at) < failureRetry {
 		return key, nil, ErrUnavailable
+	}
+	if len(s.inflight) >= maxInflight {
+		return "", nil, ErrRateLimited
 	}
 	if allowSynthesis != nil && !allowSynthesis() {
 		return "", nil, ErrRateLimited
@@ -273,9 +289,9 @@ func (s *Service) Touch(nickname string) {
 	now := time.Now()
 	for _, language := range Languages {
 		_, key := s.spoken(language, name)
-		s.mu.Lock()
+		s.mu.RLock()
 		_ = os.Chtimes(s.path(language, key), now, now)
-		s.mu.Unlock()
+		s.mu.RUnlock()
 	}
 }
 

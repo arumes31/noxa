@@ -343,9 +343,6 @@ func run() (retErr error) {
 	}
 	defer func() { syncLogger(logger) }()
 
-	// (223) tee log lines into the in-memory ring buffer for `logview`.
-	logger = logger.WithOptions(logging.Tee())
-
 	logger.Info("noxa server starting",
 		zap.String("version", version.String()),
 		zap.String("server_name", cfg.ServerName),
@@ -378,6 +375,9 @@ func run() (retErr error) {
 			retErr = errors.Join(retErr, fmt.Errorf("closing store: %w", err))
 		}
 	}()
+	// Cancel background goroutines before dbStore/lease close on late startup
+	// errors or unexpected service exits (LIFO defer runs before dbStore.Close).
+	defer cancelRun()
 
 	migrationCtx, cancelMigration := context.WithTimeout(ctx, 5*time.Minute)
 	err = dbStore.CheckSchema(migrationCtx)
@@ -816,7 +816,7 @@ func run() (retErr error) {
 	healthServer.HandleLocalGET("/debug/streams", tcpServer.StreamOperatorDiagnosticsHandler())
 	healthServer.HandleLocalGET("/debug/stream-route", tcpServer.StreamRouteDiagnosticsHandler())
 	healthServer.Handle("/debug/stream-timing", tcpServer.StreamTimingDiagnosticsHandler())
-	go tcpServer.LogStreamStatus(signalCtx, 10*time.Second)
+	go tcpServer.LogStreamStatus(ctx, 10*time.Second)
 	// Remove orphaned file data before serving. Role-mode channel timers remain
 	// disabled until the Authority is attached and its initial Reload completes.
 	// No listener is accepting file work yet.
@@ -961,6 +961,7 @@ func run() (retErr error) {
 	case exit := <-serviceExits:
 		runErr = unexpectedServiceExit(exit)
 	}
+	cancelRun()
 	beforeStop.Store(nil)
 	servingReady.Store(false)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)

@@ -1,6 +1,7 @@
 // audio.js — voice UX helpers: mic level meter, loopback mic test, VAD
 // calibration, PTT release delay, the channel capture profile, remote-chain
 // limiter/per-user normalizer, and the per-user volume/mute registry.
+import { cancelPacedFrame, requestPacedFrame } from "./animation-clock.js";
 import { labelButton } from "./icons.js";
 import { t } from "./i18n.js";
 import { updateLocalSettings } from "./settings-store.js";
@@ -144,15 +145,33 @@ export function startMicMeter(stream) {
         meterAnalyser = { ctx, an, src, track };
         void ctx.resume().catch(() => {});
         const buf = new Uint8Array(an.frequencyBinCount);
+        // Writing width relayouts the meter, aria-valuenow rebuilds its
+        // accessibility node and className forces a style recalc. Repeating any
+        // of them with an unchanged value is pure cost, so each is written only
+        // when it actually changes, at the shared decorative frame rate.
+        let lastWidth = -1, lastTone = "", lastValue = -1;
         const tick = () => {
             an.getByteTimeDomainData(buf);
             let sum = 0;
             for (const v of buf) sum += Math.abs(v - 128);
             const level = Math.min(1, (sum / buf.length / 128) * 5);
-            fill.style.width = level * 100 + "%";
-            el.setAttribute("aria-valuenow", String(Math.round(level * 100)));
-            fill.className = "mic-fill " + (level > 0.7 ? "hot" : level > 0.35 ? "warm" : "cool");
-            meterRaf = requestAnimationFrame(tick);
+            // Half a percent is below the meter's visible resolution.
+            const width = Math.round(level * 200) / 2;
+            if (width !== lastWidth) {
+                lastWidth = width;
+                fill.style.width = width + "%";
+            }
+            const value = Math.round(level * 100);
+            if (value !== lastValue) {
+                lastValue = value;
+                el.setAttribute("aria-valuenow", String(value));
+            }
+            const tone = level > 0.7 ? "hot" : level > 0.35 ? "warm" : "cool";
+            if (tone !== lastTone) {
+                lastTone = tone;
+                fill.className = "mic-fill " + tone;
+            }
+            meterRaf = requestPacedFrame(tick);
         };
         tick();
     } catch {
@@ -162,7 +181,7 @@ export function startMicMeter(stream) {
 
 export function stopMicMeter() {
     if (meterRaf) {
-        cancelAnimationFrame(meterRaf);
+        cancelPacedFrame(meterRaf);
         meterRaf = null;
     }
     if (meterAnalyser) {

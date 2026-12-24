@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"runtime"
@@ -162,12 +163,18 @@ const (
 // same history, outbox and settings files. It retries until the previous
 // process has released the lock; a handover child waits until the handover is
 // settled, so a forwarded launch never raises it while still hidden.
-func (a *App) adoptSingleInstance() {
+func (a *App) adoptSingleInstance(ctx context.Context) {
 	if !singleInstanceAdopt || runtime.GOOS != "windows" {
 		return
 	}
 	for !singleInstanceAdoptReady(incomingHandover) || !tryAdoptSingleInstance(singleInstanceID, a.secondInstanceLaunch) {
-		time.Sleep(singleInstanceAdoptRetry)
+		timer := time.NewTimer(singleInstanceAdoptRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 	log.Print("single instance: lock adopted after update start")
 }

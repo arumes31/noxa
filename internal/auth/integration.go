@@ -104,6 +104,9 @@ func sameBanIP(stored, peer string) bool {
 		return false
 	}
 	if prefix, err := netip.ParsePrefix(stored); err == nil {
+		if prefix.Addr().Is4In6() {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
 		addr, err := netip.ParseAddr(peer)
 		return err == nil && prefix.Contains(addr.Unmap().WithZone(""))
 	}
@@ -112,5 +115,9 @@ func sameBanIP(stored, peer string) bool {
 	if aErr != nil || bErr != nil {
 		return stored == peer
 	}
-	return a.Unmap() == b.Unmap()
+	au, bu := a.Unmap(), b.Unmap()
+	if au.Zone() != "" && bu.Zone() != "" && au.Zone() != bu.Zone() {
+		return false
+	}
+	return au.WithZone("") == bu.WithZone("")
 }

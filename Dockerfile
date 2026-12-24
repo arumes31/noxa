@@ -87,7 +87,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # Speech engine stage: the sherpa-onnx TTS CLI and the Supertonic 3 int8 model
 # for spoken names (internal/speechnames), pinned in tools/voices/ST13.json.
 # -----------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS speech
+FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS speech
 ARG TARGETARCH
 RUN apk add --no-cache curl jq bzip2
 COPY tools/voices/ST13.json /tmp/ST13.json
@@ -120,7 +120,7 @@ RUN set -eu; triplet=$(uname -m)-linux-gnu; mkdir -p /out/lib; \
 # -----------------------------------------------------------------------------
 # Runtime stage
 # -----------------------------------------------------------------------------
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 
 # ca-certificates: required for outbound TLS (e.g. HTTPS clients, webhooks).
 # tzdata:         required for proper timezone handling in logs/scheduling.

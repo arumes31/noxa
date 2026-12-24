@@ -1,5 +1,6 @@
 import { timerLabel } from "./dm-disappearing.js";
 import { renderMarkdown } from "./markdown.js";
+import { bindSharedLinks } from "./chat-ui-attachments.js";
 import { closeDialog, confirmDialog, isCurrentServerDialog, mountServerDialog } from "./modal.js";
 import { t } from "./i18n.js";
 import { renderWorkspace } from "./workspace-ui.js";
@@ -105,6 +106,7 @@ function openDescription() {
     body.className = "chan-desc-body";
     if (ch && ch.Description) {
         body.innerHTML = renderMarkdown(ch.Description); // escaped inside (112/113)
+        bindSharedLinks(body);
     } else {
         body.classList.add("set-hint");
         body.textContent = t("chat.noDescription");

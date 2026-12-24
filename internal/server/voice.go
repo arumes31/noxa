@@ -202,7 +202,7 @@ func (s *TCPServer) handleWebRTCAnswer(ctx context.Context, client *Client, f *n
 		// The server never sends offers to the native media peer.
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "webrtc_answer for an unknown peer")
 	}
-	return s.roleChannelControl(ctx, client, authorization.Connect, true, func(ctx context.Context, _ int64) error {
+	return s.roleChannelRead(ctx, client, authorization.Connect, true, func(ctx context.Context, _ int64) error {
 		return s.applyWebRTCAnswer(ctx, client, msg)
 	})
 }
@@ -230,7 +230,7 @@ func (s *TCPServer) handleICECandidate(ctx context.Context, client *Client, f *n
 	case msg.Peer != "":
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "ice_candidate for an unknown peer")
 	}
-	return s.roleChannelControl(ctx, client, authorization.Connect, true, func(context.Context, int64) error {
+	return s.roleChannelRead(ctx, client, authorization.Connect, true, func(context.Context, int64) error {
 		return s.applyICECandidate(client, peerID, msg)
 	})
 }
@@ -308,7 +308,7 @@ func (s *TCPServer) handleVideoQuality(ctx context.Context, client *Client, f *n
 	if s.deps == nil || s.deps.Voice == nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "voice backend unavailable")
 	}
-	return s.roleChannelControl(ctx, client, authorization.Connect, true, func(ctx context.Context, _ int64) error {
+	return s.roleChannelRead(ctx, client, authorization.Connect, true, func(ctx context.Context, _ int64) error {
 		return s.applyVideoQuality(ctx, client, msg)
 	})
 }

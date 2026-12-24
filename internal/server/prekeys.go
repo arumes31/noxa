@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"time"
 
+	"noxa/internal/auth"
 	"noxa/internal/e2ee"
 	"noxa/internal/netproto"
 	"noxa/internal/store"
@@ -36,6 +38,15 @@ func (s *TCPServer) publishSessionPreKeys(ctx context.Context, client *Client, f
 	}
 	if msg.SignedPreKeyID == 0 || !e2ee.VerifyPreKeyBundle(bundle) || len(msg.OneTimePreKeys) > maxPublishedOneTimePreKeys {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "invalid signed prekey bundle")
+	}
+	if authKey := client.sessionKey(); authKey != "" {
+		boundPub, err := auth.LoadPublicKey(authKey)
+		if err != nil || !bytes.Equal(boundPub, msg.SigningPublic) {
+			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "prekey signing key does not match authenticated identity")
+		}
+	}
+	if s.chatRate != nil && !s.chatRate.allow(client.UniqueID+":prekey-publish", time.Now()) {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "prekey publish rate limit exceeded")
 	}
 	seen := make(map[uint32]bool, len(msg.OneTimePreKeys))
 	oneTime := make([]store.PreKey, 0, len(msg.OneTimePreKeys))

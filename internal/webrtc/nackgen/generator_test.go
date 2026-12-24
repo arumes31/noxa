@@ -64,8 +64,10 @@ func TestCollectRequestsMissingAndHonoursRetryLimit(t *testing.T) {
 	if got := requested(t, g.collect(7, missing, filtered)); !slices.Equal(got, []uint16{17}) {
 		t.Fatalf("after recovery requested %v", got)
 	}
-	if counts := g.nackCountLogs[1]; len(counts) != 1 || counts[17] != 1 {
-		t.Fatalf("stale retry counters retained: %v", counts)
+	ring := g.nackCountLogs[1]
+	idx := uint16(17) & (g.size - 1)
+	if ring == nil || ring.seqs[idx] != 17 || ring.counts[idx] != 1 {
+		t.Fatalf("unexpected retry ring state for seq 17: %+v", ring)
 	}
 }
 
@@ -92,13 +94,20 @@ func TestCollectFullWindowIsLinear(t *testing.T) {
 	log.add(16383)
 	missing, filtered := make([]uint16, g.size), make([]uint16, g.size)
 	start := time.Now()
-	for range 30 {
-		g.collect(7, missing, filtered)
+	var first []rtcp.Packet
+	for i := range 30 {
+		pkts := g.collect(7, missing, filtered)
+		if i == 0 {
+			first = pkts
+		}
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("30 full-window ticks took %v", elapsed)
 	}
-	if len(g.nackCountLogs[1]) != 16382 {
-		t.Fatalf("retry counters = %d", len(g.nackCountLogs[1]))
+	if len(first) != 1 || len(first[0].(*rtcp.TransportLayerNack).Nacks) > maxNackPairs {
+		t.Fatalf("full-window NACK exceeded cap %d: %+v", maxNackPairs, first)
+	}
+	if ring := g.nackCountLogs[1]; ring == nil || len(ring.counts) != int(g.size) {
+		t.Fatalf("unexpected ring allocation: %+v", ring)
 	}
 }

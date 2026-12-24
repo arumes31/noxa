@@ -46,4 +46,20 @@ func TestSignedDMIdentityBinding(t *testing.T) {
 	if _, err := SignKeyRecord("account-alias", [32]byte{}, signing); err == nil {
 		t.Fatal("low-order key accepted")
 	}
+	// Forged signature with the Ed25519 identity point (order 1).
+	small := make([]byte, 32)
+	small[0] = 1
+	sig := make([]byte, 64)
+	sig[0] = 1
+	forged := KeyRecord{UniqueID: "account-alias", SigningKey: small, EncryptionKey: pub[:], Signature: sig}
+	raw, _ := json.Marshal(forged)
+	if _, err := DecodeKeyRecord(keyRecordPrefix + base64.StdEncoding.EncodeToString(raw)); err == nil {
+		t.Fatal("small-order Ed25519 key record accepted")
+	}
+	if VerifyPreKeyBundle(PreKeyBundle{IdentityDH: pub[:], SigningPublic: small, SignedPreKey: pub[:], Signature: sig}) {
+		t.Fatal("small-order Ed25519 prekey bundle accepted")
+	}
+	if VerifyPreKeyBundle(PreKeyBundle{IdentityDH: make([]byte, 32), SigningPublic: small, SignedPreKey: pub[:], Signature: sig}) {
+		t.Fatal("low-order X25519 prekey bundle accepted")
+	}
 }
