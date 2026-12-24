@@ -191,6 +191,8 @@ async function toggleWatch(s, entry, retry = false) {
             refreshMemberStreams(s);
             if (restoreFocus && (document.activeElement === document.body || document.activeElement === focusButton)) {
                 entry.watchButton.focus({ preventScroll: true });
+                // The single stage shows stop in its strip and hides the tile's own button.
+                if (document.activeElement !== entry.watchButton) document.querySelector("#stream-stage .stage-info-stop")?.focus({ preventScroll: true });
             }
         }
     }
@@ -266,6 +268,9 @@ function renderEntry(s, entry) {
     card.querySelector(".stream-name").textContent = person?.nickname || entry.publisher_id;
     card.querySelector(".stream-kind").textContent = t(entry.slot === "screen" ? "streams.screen" : "streams.camera");
     card.setAttribute("aria-label", `${person?.nickname || entry.publisher_id} · ${card.querySelector(".stream-kind").textContent}`);
+    const heading = card.querySelector(".stream-heading");
+    if (entry.available === false) delete heading.dataset.live;
+    else heading.dataset.live = t("stage.live");
     const button = entry.watchButton;
     const inVideo = entry.watching && !!entry.tile?.isConnected;
     if (inVideo && button.parentElement !== entry.liveControls) entry.liveControls.append(button, entry.audioControls);
