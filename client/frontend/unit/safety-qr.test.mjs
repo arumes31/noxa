@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-    SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest, parseSafetyPayload,
+    SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, accountPairDigest, fingerprintPairDigest, parseSafetyPayload,
 } from "../../../shared/safety-qr.js";
 import { DESKTOP_PACKAGES, frontendNotices } from "../../../tools/frontend-notices.mjs";
 
@@ -95,4 +95,18 @@ test("a working native detector is used without loading jsQR", async () => {
     } };
     const decode = await createQRDecoder({ win, loadJsQR: async () => { throw new Error("must not load"); } });
     assert.equal(await decode({}, {}), "native");
+});
+
+test("the account digest pairs full signing keys and matches the desktop's Go code", async () => {
+    const a = new Uint8Array(32).map((_, i) => i + 1), b = new Uint8Array(32).map((_, i) => 255 - i);
+    const alice = { uniqueID: "alice+/=", signingKey: a }, bobKey = { uniqueID: "Bob_-", signingKey: b };
+    // client/safety_qr_test.go pins the same vector.
+    const want = "e200abab4ea245b1e2afa3bdc19ebcddc989198272cf2106175570f259e85684";
+    assert.equal(await accountPairDigest(alice, bobKey), want);
+    assert.equal(await accountPairDigest(bobKey, alice), want);
+    const other = b.slice(); other[31] ^= 1;
+    assert.notEqual(await accountPairDigest(alice, { ...bobKey, signingKey: other }), want, "every key bit counts");
+    await assert.rejects(accountPairDigest(alice, { ...bobKey, signingKey: b.slice(0, 16) }), TypeError);
+    await assert.rejects(accountPairDigest(alice, { ...bobKey, signingKey: null }), TypeError);
+    assert.equal(parseSafetyPayload(`noxa-sn:v1:k:a:b:${want}`)?.scheme, SafetyScheme.account);
 });

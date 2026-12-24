@@ -68,6 +68,16 @@ func (s *Store) SavePushSubscription(ctx context.Context, p PushSubscription) er
 			return fmt.Errorf("encrypting push auth secret: %w", err)
 		}
 	}
+	// Lock the active device row to serialize with RevokeDevice/SignOutDevice.
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM user_devices
+		WHERE device_id=$1 AND principal=$2 AND kind='web' AND revoked_at IS NULL FOR SHARE)`,
+		p.DeviceID, p.Principal).Scan(&active); err != nil {
+		return fmt.Errorf("saving push subscription: %w", err)
+	}
+	if !active {
+		return ErrDeviceNotFound
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM push_subscriptions WHERE endpoint=$1 AND device_id<>$2`, p.Endpoint, p.DeviceID); err != nil {
 		return fmt.Errorf("saving push subscription: %w", err)
 	}

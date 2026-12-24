@@ -110,16 +110,13 @@ func (c *ChannelRecorder) PruneExpiredRecordings(ctx context.Context, now time.T
 		if err != nil {
 			continue
 		}
-		// Start reservations and cleanup-owned captures remain in sessions until
-		// all child processes and collaborators are reaped. Hold that same lock
-		// through removal so a new session cannot appear during this check.
 		c.mu.Lock()
-		if c.sessions[channelID] != nil || c.closed {
-			c.mu.Unlock()
+		busy := c.sessions[channelID] != nil || c.closed
+		c.mu.Unlock()
+		if busy {
 			continue
 		}
 		complete, err := c.pruneCapture(ctx, scan, name, channelID, cutoff, &budget)
-		c.mu.Unlock()
 		if err != nil {
 			result = errors.Join(result, fmt.Errorf("recording retention: %w", err))
 		}
@@ -199,7 +196,13 @@ func (c *ChannelRecorder) pruneCapture(ctx context.Context, scan *recordingPrune
 			return true, nil
 		}
 	}
-	// Also defend against a corrupt manifest naming a currently owned process.
+	// Re-check active sessions under c.mu -> c.processes.mu right before
+	// unlinking so disk manifest reads above never stall Start/Stop.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessions[channelID] != nil || c.closed {
+		return true, nil
+	}
 	c.processes.mu.Lock()
 	defer c.processes.mu.Unlock()
 	if len(c.processes.starting) != 0 {

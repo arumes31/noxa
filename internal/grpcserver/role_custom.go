@@ -18,6 +18,9 @@ func (c *controlService) ListCustomMetadata(ctx context.Context, req *noxav1.Lis
 	if !authenticated || !supported {
 		return nil, status.Error(codes.FailedPrecondition, "role integration required")
 	}
+	if req.GetLimit() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid custom metadata page")
+	}
 	request := netproto.CustomMetadataQuery{UniqueID: req.GetUniqueId(), AfterKey: req.GetAfterKey(), Limit: int(req.GetLimit())}
 	if !request.Valid() {
 		return nil, status.Error(codes.InvalidArgument, "invalid custom metadata page")

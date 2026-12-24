@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,6 +56,8 @@ type Recorder struct {
 	persistedAt  int64
 	done         chan struct{}
 	stop         chan struct{}
+	startOnce    sync.Once
+	running      atomic.Bool
 	stopOnce     sync.Once
 }
 
@@ -186,34 +189,39 @@ func (r *Recorder) Flush(ctx context.Context) error {
 	return nil
 }
 func (r *Recorder) Start() {
-	go func() {
-		defer close(r.done)
-		observe := time.NewTicker(time.Minute)
-		defer observe.Stop()
-		checkpoint := time.NewTicker(CheckpointInterval)
-		defer checkpoint.Stop()
-		for {
-			select {
-			case <-observe.C:
-				r.mu.Lock()
-				r.observeLocked(r.now())
-				r.mu.Unlock()
-			case <-checkpoint.C:
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = r.Flush(ctx)
-				cancel()
-			case <-r.stop:
-				return
+	r.startOnce.Do(func() {
+		r.running.Store(true)
+		go func() {
+			defer close(r.done)
+			observe := time.NewTicker(time.Minute)
+			defer observe.Stop()
+			checkpoint := time.NewTicker(CheckpointInterval)
+			defer checkpoint.Stop()
+			for {
+				select {
+				case <-observe.C:
+					r.mu.Lock()
+					r.observeLocked(r.now())
+					r.mu.Unlock()
+				case <-checkpoint.C:
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = r.Flush(ctx)
+					cancel()
+				case <-r.stop:
+					return
+				}
 			}
-		}
-	}()
+		}()
+	})
 }
 func (r *Recorder) Close(ctx context.Context) error {
 	r.stopOnce.Do(func() { close(r.stop) })
-	select {
-	case <-r.done:
-	case <-ctx.Done():
-		return ctx.Err()
+	if r.running.Load() {
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return r.Flush(ctx)
 }

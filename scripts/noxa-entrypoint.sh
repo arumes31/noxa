@@ -22,7 +22,7 @@ if [ -z "$NOXA_DATABASE_URL" ] && [ -n "${POSTGRES_HOST:-}" ]; then
 	postgres_user=${POSTGRES_USER:-noxa}
 	postgres_database=${POSTGRES_DB:-noxa}
 	postgres_sslmode=${POSTGRES_SSLMODE:-disable}
-	NOXA_DATABASE_URL="postgres://$(url_escape "$postgres_user"):$(url_escape "$POSTGRES_PASSWORD")@${postgres_host}:${postgres_port}/${postgres_database}?sslmode=${postgres_sslmode}"
+	NOXA_DATABASE_URL="postgres://$(url_escape "$postgres_user"):$(url_escape "$POSTGRES_PASSWORD")@${postgres_host}:${postgres_port}/$(url_escape "$postgres_database")?sslmode=${postgres_sslmode}"
 	export NOXA_DATABASE_URL
 fi
 

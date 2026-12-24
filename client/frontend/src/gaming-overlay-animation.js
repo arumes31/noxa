@@ -1,3 +1,4 @@
+import { cancelPacedFrame, requestPacedFrame } from './animation-clock.js';
 import { OVERLAY_MOTION_SPEED, OVERLAY_COMB_AMPLITUDE, OVERLAY_CONTOUR_GAP, overlayCombActivity, overlayGlyphContour, overlaySpeakerPhase } from './gaming-overlay-animation-core.js';
 
 // Breathing light halo + glyph-hugging comb. This is decorative activity, never
@@ -75,22 +76,22 @@ export function lightHaloPreview(sample) {
         if (!sample.isConnected) { observer.disconnect(); return; }
         if (started === null) started = now;
         rows.forEach(row => paint(row, animate ? (now - started) / 1000 : 0));
-        if (animate) frame = requestAnimationFrame(tick);
+        if (animate) frame = requestPacedFrame(tick);
     };
     const observer = new ResizeObserver(() => {
         if (!sample.isConnected) { observer.disconnect(); return; }
         rows.forEach(measure);
-        if (!frame) frame = requestAnimationFrame(tick);
+        if (!frame) frame = requestPacedFrame(tick);
     });
     document.fonts?.ready.then(() => {
         if (!sample.isConnected) return;
         rows.forEach(measure);
-        if (!frame) frame = requestAnimationFrame(tick);
+        if (!frame) frame = requestPacedFrame(tick);
     });
     return motion => {
         animate = motion;
-        cancelAnimationFrame(frame); frame = 0;
+        cancelPacedFrame(frame); frame = 0;
         rows.forEach(row => { observer.observe(row.person); measure(row); });
-        frame = requestAnimationFrame(tick);
+        frame = requestPacedFrame(tick);
     };
 }

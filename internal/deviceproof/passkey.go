@@ -9,12 +9,56 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"net/url"
 	"strings"
 
+	"golang.org/x/crypto/curve25519"
 	"noxa/internal/auth"
 	"noxa/internal/netproto"
 )
+
+func validRPID(rpid string) bool {
+	if rpid == "" || len(rpid) > 253 || rpid != strings.ToLower(rpid) || !strings.Contains(rpid, ".") {
+		return false
+	}
+	if _, err := netip.ParseAddr(rpid); err == nil {
+		return false
+	}
+	for _, label := range strings.Split(rpid, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validX25519Public(encoded string) bool {
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(raw) != 32 || base64.StdEncoding.EncodeToString(raw) != encoded {
+		return false
+	}
+	if raw[31]&128 != 0 {
+		return false
+	}
+	p := [32]byte{0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}
+	for i := 31; i >= 0; i-- {
+		if raw[i] < p[i] {
+			break
+		}
+		if raw[i] > p[i] || i == 0 {
+			return false
+		}
+	}
+	_, err = curve25519.X25519(make([]byte, 32), raw)
+	return err == nil
+}
 
 var ErrProof = errors.New("unverified passkey device authorization")
 
@@ -35,7 +79,10 @@ func CertificateIssuer(c netproto.PasskeyCertificate, principal string, pinned e
 	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
 		return nil, ErrProof
 	}
-	host := origin.Hostname()
+	if !validRPID(c.RPID) {
+		return nil, ErrProof
+	}
+	host := strings.ToLower(origin.Hostname())
 	if host != c.RPID && !strings.HasSuffix(host, "."+c.RPID) {
 		return nil, ErrProof
 	}
@@ -55,6 +102,9 @@ func CertificateIssuer(c netproto.PasskeyCertificate, principal string, pinned e
 		byID[d.DeviceID] = d
 		if d.FirstDevice {
 			roots++
+			if d.RevokedAt != 0 || (revoked != nil && revoked(d)) {
+				return nil, ErrProof
+			}
 			key, err := auth.LoadPublicKey(d.Ed25519Public)
 			if err != nil || !bytes.Equal(key, pinned) {
 				return nil, ErrProof
@@ -100,7 +150,8 @@ func Verify(principal string, pinned ed25519.PublicKey, edPublic, xPublic string
 		return ErrProof
 	}
 	c := proof.Certificate
-	if rpHost == "" || (rpHost != c.RPID && !strings.HasSuffix(rpHost, "."+c.RPID)) {
+	rpHost = strings.ToLower(rpHost)
+	if !validRPID(c.RPID) || rpHost == "" || (rpHost != c.RPID && !strings.HasSuffix(rpHost, "."+c.RPID)) {
 		return ErrProof
 	}
 	if _, err := CertificateIssuer(c, principal, pinned, revoked); err != nil {
@@ -109,8 +160,7 @@ func Verify(principal string, pinned ed25519.PublicKey, edPublic, xPublic string
 	if _, err := auth.LoadPublicKey(edPublic); err != nil {
 		return ErrProof
 	}
-	x, err := base64.StdEncoding.DecodeString(xPublic)
-	if err != nil || len(x) != 32 || bytes.Equal(x, make([]byte, 32)) {
+	if !validX25519Public(xPublic) {
 		return ErrProof
 	}
 	var assertion struct {

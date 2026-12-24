@@ -373,15 +373,17 @@ func (b *Broadcaster) watchOverflow(queue *clientQueue, clientID string, sent ui
 		switch {
 		case gone:
 			return
-		case !full && !lossy:
-			if resync != nil {
+		case !full:
+			if !lossy && resync != nil {
 				resync(clientID)
+			} else if overflow != nil {
+				overflow(clientID)
 			}
 			return
-		case (!full || !progressed || rounds >= overflowRounds) && overflow != nil:
-			overflow(clientID)
-			return
-		case !full:
+		case !progressed || rounds >= overflowRounds:
+			if overflow != nil {
+				overflow(clientID)
+			}
 			return
 		}
 	}

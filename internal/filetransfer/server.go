@@ -296,6 +296,7 @@ type Server struct {
 	// partials tracks resumable upload partials by relative path (39).
 	partials map[string]*partialUpload
 	// sweep is the orphan sweep's progress across retention ticks (61).
+	sweepMu      sync.Mutex
 	sweep        orphanSweepState
 	orphanPolicy OrphanPolicy
 }
@@ -527,6 +528,19 @@ func (s *Server) DeleteFile(ctx context.Context, channelID int64, folder, name s
 	return nil
 }
 
+// GetFile returns one file record inside channelID/folder.
+func (s *Server) GetFile(ctx context.Context, channelID int64, folder, name string) (*store.FileRecord, error) {
+	name, err := sanitizeName(name)
+	if err != nil {
+		return nil, err
+	}
+	folder, err = sanitizeFolder(folder)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.GetFile(ctx, channelID, folder, name)
+}
+
 // DeleteFolder removes every file of one folder (records and blobs) together
 // with the folder's on-disk directory. It is the reclamation path for storage
 // whose owner disappeared, such as a deleted private group's attachment
@@ -547,7 +561,25 @@ func (s *Server) DeleteFolder(ctx context.Context, channelID int64, folder strin
 			delete(s.transfers, digest)
 		}
 	}
+	var toClose []net.Conn
+	for _, active := range s.activeTransfers {
+		if active.channelID == channelID && active.authorization != nil && active.authorization.Folder == folder && active.conn != nil {
+			toClose = append(toClose, active.conn)
+		}
+	}
+	folderPrefix := filepath.Join(strconv.FormatInt(channelID, 10), filepath.FromSlash(folder)) + string(filepath.Separator)
+	for path, partial := range s.partials {
+		if partial.channelID == channelID && strings.HasPrefix(path, folderPrefix) {
+			if partial.active != nil && partial.active.conn != nil {
+				toClose = append(toClose, partial.active.conn)
+			}
+			delete(s.partials, path)
+		}
+	}
 	s.mu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
 	s.fileOpsMu.Lock()
 	defer s.fileOpsMu.Unlock()
 	files, err := s.store.ListFiles(ctx, channelID, folder)
@@ -668,22 +700,16 @@ var ErrNameAliasesExistingFile = errors.New("name conflicts with an existing fil
 // folder spelling. allowed, when non-nil, is the caller's own source object
 // (a case-only rename of itself).
 func blobAlias(root *os.Root, path string, allowed os.FileInfo) (bool, error) {
-	info, err := root.Lstat(path)
-	switch {
-	case err == nil:
-		if allowed != nil && os.SameFile(info, allowed) {
-			return false, nil
-		}
-	case errors.Is(err, os.ErrNotExist):
-	default:
-		return false, fmt.Errorf("checking destination blob: %w", err)
-	}
+	// Check parent segments before SameFile so a case-aliased folder cannot
+	// bypass exact-spelling verification.
 	parent := "."
 	for _, part := range strings.Split(filepath.Clean(path), string(filepath.Separator)) {
 		next := filepath.Join(parent, part)
-		if _, err := root.Lstat(next); errors.Is(err, os.ErrNotExist) {
+		info, err := root.Lstat(next)
+		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
-		} else if err != nil {
+		}
+		if err != nil {
 			return false, fmt.Errorf("checking destination blob: %w", err)
 		}
 		listed, err := dirListsExactly(root, parent, part)
@@ -691,6 +717,9 @@ func blobAlias(root *os.Root, path string, allowed os.FileInfo) (bool, error) {
 			return false, err
 		}
 		if !listed {
+			if next == filepath.Clean(path) && allowed != nil && os.SameFile(info, allowed) {
+				return false, nil
+			}
 			return true, nil
 		}
 		parent = next

@@ -34,9 +34,29 @@ export class Connection extends EventTarget {
             const socket = new WebSocketImpl(url);
             socket.binaryType = "arraybuffer";
             this.#socket = socket;
-            socket.onopen = () => resolve();
-            socket.onerror = () => reject(new Error("could not reach the server"));
-            socket.onclose = () => this.#shutdown(new Error("connection closed"));
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                this.#shutdown(new Error("connection timed out"));
+                socket.close();
+                reject(new Error("connection timed out"));
+            }, 15000);
+            socket.onopen = () => {
+                clearTimeout(timer);
+                if (settled) { socket.close(); return; }
+                settled = true;
+                resolve();
+            };
+            socket.onerror = () => {
+                clearTimeout(timer);
+                if (!settled) { settled = true; reject(new Error("could not reach the server")); }
+            };
+            socket.onclose = () => {
+                clearTimeout(timer);
+                this.#shutdown(new Error("connection closed"));
+                if (!settled) { settled = true; reject(new Error("connection closed")); }
+            };
             socket.onmessage = event => this.#receive(event.data);
         });
     }

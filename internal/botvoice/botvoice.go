@@ -245,9 +245,11 @@ func Stream(ctx context.Context, src PacketSource, w RTPWriter, sequence uint16,
 		if err != nil {
 			return err
 		}
-		due := start.Add(time.Duration(elapsed) * time.Second / SampleRate)
+		// Split seconds and remainder so elapsed past ~53.4h does not overflow int64.
+		offset := time.Duration(elapsed/SampleRate)*time.Second + time.Duration(elapsed%SampleRate)*time.Second/SampleRate
+		due := start.Add(offset)
 		if lag := -time.Until(due); lag > maxPacingLag {
-			start = time.Now().Add(-time.Duration(elapsed) * time.Second / SampleRate)
+			start = time.Now().Add(-offset)
 			due = time.Now()
 		}
 		if wait := time.Until(due); wait > 0 {

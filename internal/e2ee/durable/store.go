@@ -265,7 +265,10 @@ func Open(dir string, ns Namespace, protection Protection, timeout time.Duration
 }
 func (s *Store) Close() error {
 	e := s.db.Close()
+	s.keyMu.Lock()
 	clear(s.key)
+	s.key = nil
+	s.keyMu.Unlock()
 	if s.dirLock != nil {
 		s.dirLock()
 		s.dirLock = nil
@@ -277,6 +280,9 @@ func (s *Store) Close() error {
 func (s *Store) CoreKey() []byte {
 	s.keyMu.RLock()
 	defer s.keyMu.RUnlock()
+	if s.key == nil {
+		return nil
+	}
 	return append([]byte(nil), s.key...)
 }
 func (s *Store) get(tx *bolt.Tx, r Ref) (Record, error) {

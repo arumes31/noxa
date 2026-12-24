@@ -57,7 +57,7 @@ type PowChallenge struct {
 func PowDigest(prefix []byte, nonce uint64) [32]byte {
 	var input [len(powLabel) + PowPrefixBytes + 8]byte
 	n := copy(input[:], powLabel)
-	n += copy(input[n:], prefix)
+	n += copy(input[n:len(powLabel)+PowPrefixBytes], prefix)
 	binary.BigEndian.PutUint64(input[n:], nonce)
 	return sha256.Sum256(input[:n+8])
 }

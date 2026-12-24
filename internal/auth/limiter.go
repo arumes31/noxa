@@ -54,7 +54,8 @@ type LoginFailureLimiter struct {
 	now              func() time.Time
 	entries          map[string]loginFailureEntry
 	inFlight         int
-	overflowUntil    time.Time
+	inFlightEntries  int
+	lastPrune        time.Time
 }
 
 type loginFailureEntry struct {
@@ -178,7 +179,7 @@ func (l *LoginFailureLimiter) reserve(kdf bool, scopes []string) (*LoginAttempt,
 	defer l.mu.Unlock()
 
 	now := l.now()
-	l.pruneExpiredLocked(now)
+	l.maybePruneExpiredLocked(now)
 	protectedScopes := loginScopeSet(scopes)
 	if !l.scopesAvailableLocked(scopes, protectedScopes, now) {
 		return nil, false, false
@@ -197,7 +198,10 @@ func (l *LoginFailureLimiter) reserve(kdf bool, scopes []string) (*LoginAttempt,
 	}
 	for _, scope := range scopes {
 		entry := l.entries[scope]
-		entry.inFlight = true
+		if !entry.inFlight {
+			entry.inFlight = true
+			l.inFlightEntries++
+		}
 		l.entries[scope] = entry
 	}
 	if kdf {
@@ -257,6 +261,7 @@ func (a *LoginAttempt) finish(result loginAttemptResult, successScopes []string)
 			}
 			finished = true
 			entry.inFlight = false
+			l.inFlightEntries--
 
 			switch result {
 			case loginAttemptSuccess:
@@ -287,7 +292,6 @@ func (a *LoginAttempt) finish(result loginAttemptResult, successScopes []string)
 			if a.kdf {
 				l.inFlight--
 			}
-			l.clearOverflowWhenEvictableLocked(now)
 		}
 	})
 }
@@ -325,7 +329,6 @@ func (l *LoginFailureLimiter) RecordFailure(scopes ...string) {
 	for _, scope := range scopes {
 		l.recordFailureLocked(scope, now)
 	}
-	l.clearOverflowWhenEvictableLocked(now)
 }
 
 // RecordAliasFailure mirrors a failed verification reserved under scope onto
@@ -345,12 +348,12 @@ func (l *LoginFailureLimiter) RecordAliasFailure(scope string, aliases ...string
 		return
 	}
 	now := l.now()
+	l.pruneExpiredLocked(now)
 	for _, alias := range uniqueLoginScopes(aliases) {
 		if alias != scope {
 			l.countFailureLocked(alias, now)
 		}
 	}
-	l.clearOverflowWhenEvictableLocked(now)
 }
 
 func (l *LoginFailureLimiter) recordFailureLocked(scope string, now time.Time) {
@@ -402,7 +405,6 @@ func (l *LoginFailureLimiter) Clear(scopes ...string) {
 		}
 		delete(l.entries, scope)
 	}
-	l.clearOverflowWhenEvictableLocked(l.now())
 }
 
 func (l *LoginFailureLimiter) scopesAvailableLocked(scopes []string, protectedScopes map[string]struct{}, now time.Time) bool {
@@ -420,26 +422,28 @@ func (l *LoginFailureLimiter) scopesAvailableLocked(scopes []string, protectedSc
 	if newScopes == 0 {
 		return true
 	}
-	available := l.maxEntries - len(l.entries)
-	for scope, entry := range l.entries {
-		if _, protected := protectedScopes[scope]; protected {
-			continue
-		}
-		if !entry.inFlight {
-			available++
+	protectedEvictable := 0
+	for scope := range protectedScopes {
+		if entry, ok := l.entries[scope]; ok && !entry.inFlight {
+			protectedEvictable++
 		}
 	}
-	if available >= newScopes {
-		l.overflowUntil = time.Time{}
-		return true
+	evictable := len(l.entries) - l.inFlightEntries - protectedEvictable
+	if evictable < 0 {
+		evictable = 0
 	}
-	// All bounded slots hold KDF work in flight. Fail closed for
-	// new scopes until a slot naturally becomes available.
-	l.overflowUntil = now.Add(l.lockoutDuration)
-	return false
+	return (l.maxEntries-len(l.entries))+evictable >= newScopes
+}
+
+func (l *LoginFailureLimiter) maybePruneExpiredLocked(now time.Time) {
+	if len(l.entries) < l.maxEntries && !l.lastPrune.IsZero() && !now.Before(l.lastPrune) && now.Sub(l.lastPrune) < time.Second {
+		return
+	}
+	l.pruneExpiredLocked(now)
 }
 
 func (l *LoginFailureLimiter) pruneExpiredLocked(now time.Time) {
+	l.lastPrune = now
 	for scope, entry := range l.entries {
 		if entry.inFlight || entry.lockedUntil.After(now) {
 			continue
@@ -450,23 +454,6 @@ func (l *LoginFailureLimiter) pruneExpiredLocked(now time.Time) {
 		if lockoutExpired || failureExpired {
 			delete(l.entries, scope)
 		}
-	}
-	l.clearOverflowWhenEvictableLocked(now)
-}
-
-func (l *LoginFailureLimiter) evictableCapacityLocked() int {
-	available := l.maxEntries - len(l.entries)
-	for _, entry := range l.entries {
-		if !entry.inFlight {
-			available++
-		}
-	}
-	return available
-}
-
-func (l *LoginFailureLimiter) clearOverflowWhenEvictableLocked(now time.Time) {
-	if l.evictableCapacityLocked() > 0 || !l.overflowUntil.After(now) {
-		l.overflowUntil = time.Time{}
 	}
 }
 
@@ -496,7 +483,6 @@ func (l *LoginFailureLimiter) makeRoomLocked(now time.Time, needed int, protecte
 			}
 		}
 		if oldestScope == "" {
-			l.overflowUntil = now.Add(l.lockoutDuration)
 			return false
 		}
 		delete(l.entries, oldestScope)

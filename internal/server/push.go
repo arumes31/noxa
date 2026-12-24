@@ -99,7 +99,7 @@ type pushPayload struct {
 	At    int64  `json:"at"`
 }
 
-type pushKey struct{ device, tag string }
+type pushKey struct{ principal, device, tag string }
 
 type pendingPush struct {
 	timer  *time.Timer
@@ -193,13 +193,30 @@ func (s *TCPServer) foregroundWebDevices(principal string) map[string]bool {
 // pushNotify notifies the account's web devices in the background. Calls
 // push at once; other events wait while a desktop is in use, unless the
 // device chose "Always notify this phone".
+func (s *TCPServer) pushContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(parent, pushSendDeadline)
+	if s.stopCh == nil {
+		return ctx, cancel
+	}
+	stop := make(chan struct{})
+	go func() {
+		defer close(stop)
+		select {
+		case <-s.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() { cancel(); <-stop }
+}
+
 func (s *TCPServer) pushNotify(principal string, n pushNotice) {
 	pushes, ok := s.pushStore()
 	if !ok || principal == "" || strings.HasPrefix(principal, "guest:") {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), pushSendDeadline)
+		ctx, cancel := s.pushContext(context.Background())
 		defer cancel()
 		subs, err := pushes.PushSubscriptions(ctx, principal)
 		if err != nil {
@@ -213,6 +230,9 @@ func (s *TCPServer) pushNotify(principal string, n pushNotice) {
 		delay := n.Kind != pushKindCall && s.desktopActive(principal, time.Now())
 		now := time.Now()
 		for _, sub := range subs {
+			if ctx.Err() != nil {
+				return
+			}
 			if foreground[sub.DeviceID] || pushFiltered(sub.Filters, n, now) {
 				continue
 			}
@@ -286,7 +306,7 @@ func inQuietHours(f netproto.PushFilters, now time.Time) bool {
 // schedulePush delays a push; a later event of the same conversation
 // replaces the notice but keeps the original deadline.
 func (s *TCPServer) schedulePush(sub store.PushSubscription, n pushNotice) {
-	key := pushKey{sub.DeviceID, n.Tag}
+	key := pushKey{sub.Principal, sub.DeviceID, n.Tag}
 	s.push.mu.Lock()
 	defer s.push.mu.Unlock()
 	if p := s.push.pending[key]; p != nil {
@@ -303,7 +323,7 @@ func (s *TCPServer) schedulePush(sub store.PushSubscription, n pushNotice) {
 		delete(s.push.pending, key)
 		sub, n := p.sub, p.notice
 		s.push.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), pushSendDeadline)
+		ctx, cancel := s.pushContext(context.Background())
 		defer cancel()
 		s.deliverPush(ctx, sub, n)
 	})
@@ -313,7 +333,7 @@ func (s *TCPServer) schedulePush(sub store.PushSubscription, n pushNotice) {
 // deliverPushWithin gives one subscription its own send budget, so retries
 // for a slow device cannot use up the time of the devices after it.
 func (s *TCPServer) deliverPushWithin(sub store.PushSubscription, n pushNotice) {
-	ctx, cancel := context.WithTimeout(context.Background(), pushSendDeadline)
+	ctx, cancel := s.pushContext(context.Background())
 	defer cancel()
 	s.deliverPush(ctx, sub, n)
 }
@@ -390,7 +410,7 @@ func (s *TCPServer) deliverPush(ctx context.Context, sub store.PushSubscription,
 	}
 	s.metricsSink().IncPushDelivery("ok")
 	_ = pushes.RecordPushResult(recordCtx, sub.Endpoint, true, pushMaxFailures)
-	key := pushKey{sub.DeviceID, n.Tag}
+	key := pushKey{sub.Principal, sub.DeviceID, n.Tag}
 	now := time.Now()
 	s.push.mu.Lock()
 	defer s.push.mu.Unlock()
@@ -418,14 +438,14 @@ func (s *TCPServer) pushClear(principal, tag, skipDevice string) {
 	}
 	s.push.mu.Lock()
 	for key, p := range s.push.pending {
-		if key.tag == tag && p.sub.Principal == principal {
+		if key.principal == principal && key.tag == tag {
 			p.timer.Stop()
 			delete(s.push.pending, key)
 		}
 	}
 	shown := false
 	for key := range s.push.shown {
-		if key.tag == tag && key.device != skipDevice {
+		if key.principal == principal && key.tag == tag && key.device != skipDevice {
 			shown = true
 			break
 		}
@@ -435,14 +455,17 @@ func (s *TCPServer) pushClear(principal, tag, skipDevice string) {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), pushSendDeadline)
+		ctx, cancel := s.pushContext(context.Background())
 		defer cancel()
 		subs, err := pushes.PushSubscriptions(ctx, principal)
 		if err != nil {
 			return
 		}
 		for _, sub := range subs {
-			key := pushKey{sub.DeviceID, tag}
+			if ctx.Err() != nil {
+				return
+			}
+			key := pushKey{principal, sub.DeviceID, tag}
 			s.push.mu.Lock()
 			_, wasShown := s.push.shown[key]
 			s.push.mu.Unlock()
@@ -476,9 +499,7 @@ func (s *TCPServer) syncRead(client *Client, m netproto.ReadMarker) {
 		if c.ID == client.ID {
 			continue
 		}
-		if err := s.writeMessage(c, netproto.MsgDeviceEvent, event); err != nil {
-			s.logger.Debug("read sync delivery failed", zap.String("client_id", c.ID), zap.Error(err))
-		}
+		s.sendDeviceEventAsync(c, event, "read sync delivery failed")
 	}
 }
 
@@ -599,7 +620,7 @@ func (s *TCPServer) pushMentions(ctx context.Context, client *Client, channelID 
 		}
 	}
 	lower := strings.ToLower(body)
-	if strings.Contains(lower, "@") {
+	if mentionRe.MatchString(body) {
 		accounts, err := pushes.PushAccounts(ctx)
 		if err != nil {
 			s.logger.Warn("loading push accounts failed", zap.Error(err))

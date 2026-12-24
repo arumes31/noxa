@@ -828,32 +828,37 @@ func (n *nativeShare) peerLost(lost *nativesender.Sender) {
 		return
 	}
 	n.sender = nil
-	n.reconnects++
-	attempt := n.reconnects
 	n.mu.Unlock()
 	go func() {
 		_ = lost.Close()
-		if attempt > nativeReconnectLimit {
-			n.fail("peer")
-			return
-		}
-		select {
-		case <-n.stop:
-			return
-		case <-time.After(time.Duration(attempt) * time.Second):
-		}
-		if err := n.openSender(); err != nil {
-			if errors.Is(err, errNativeShareStopped) {
+		for {
+			n.mu.Lock()
+			if !n.running {
+				n.mu.Unlock()
 				return
 			}
-			log.Printf("native share re-offer: %v", err)
-			n.mu.Lock()
-			n.sender = lost // let the next failure count another attempt
+			n.reconnects++
+			attempt := n.reconnects
 			n.mu.Unlock()
-			n.peerLost(lost)
+			if attempt > nativeReconnectLimit {
+				n.fail("peer")
+				return
+			}
+			select {
+			case <-n.stop:
+				return
+			case <-time.After(time.Duration(attempt) * time.Second):
+			}
+			if err := n.openSender(); err != nil {
+				if errors.Is(err, errNativeShareStopped) {
+					return
+				}
+				log.Printf("native share re-offer: %v", err)
+				continue
+			}
+			n.requestKeyframe()
 			return
 		}
-		n.requestKeyframe()
 	}()
 }
 
@@ -1134,7 +1139,7 @@ func nativeDiagnosticsRow(prev, cur nativeSample, cs nativecapture.Stats, ss nat
 	if prev.at.IsZero() || elapsed <= 0 || elapsed > nativeDiagnosticsLimit || cur.encoded < prev.encoded || cur.bytes < prev.bytes {
 		return row
 	}
-	ms := float64(elapsed.Milliseconds())
+	ms := elapsed.Seconds() * 1000
 	rate := func(a, b uint64) *float64 { return f(min(float64(a-b)*1000/ms, 240)) }
 	row.SampleMS = f(ms)
 	row.CaptureFPS, row.EncodedFPS, row.SentFPS = rate(cur.captured, prev.captured), rate(cur.encoded, prev.encoded), rate(cur.sent, prev.sent)

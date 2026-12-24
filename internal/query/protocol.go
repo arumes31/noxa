@@ -9,9 +9,6 @@ import (
 	"unicode/utf8"
 )
 
-// ErrTokenNotFound is returned when a token key does not exist.
-var ErrTokenNotFound = fmt.Errorf("token not found")
-
 // Error IDs (TS3-flavored).
 const (
 	errOK                      = 0

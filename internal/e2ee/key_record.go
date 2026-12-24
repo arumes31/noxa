@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"golang.org/x/crypto/curve25519"
 	"strings"
 	"unicode/utf8"
+
+	"filippo.io/edwards25519"
+	"golang.org/x/crypto/curve25519"
 )
 
 const keyRecordPrefix = "noxa-dm-key-v1:"
@@ -66,16 +68,30 @@ func DecodeKeyRecord(encoded string) (KeyRecord, error) {
 		return KeyRecord{}, ErrKeyRecord
 	}
 	canonical, _ := json.Marshal(r)
-	if !bytes.Equal(canonical, b) || keyRecordPrefix+base64.StdEncoding.EncodeToString(b) != encoded || r.UniqueID == "" || len(r.UniqueID) > 256 || !utf8.ValidString(r.UniqueID) || strings.ContainsRune(r.UniqueID, 0) || len(r.SigningKey) != 32 || len(r.EncryptionKey) != 32 || len(r.Signature) != 64 || !ed25519.Verify(r.SigningKey, keyRecordPayload(r), r.Signature) {
+	if !bytes.Equal(canonical, b) || keyRecordPrefix+base64.StdEncoding.EncodeToString(b) != encoded || r.UniqueID == "" || len(r.UniqueID) > 256 || !utf8.ValidString(r.UniqueID) || strings.ContainsRune(r.UniqueID, 0) || len(r.SigningKey) != 32 || len(r.EncryptionKey) != 32 || len(r.Signature) != 64 || !validEd25519Key(r.SigningKey) || !ed25519.Verify(r.SigningKey, keyRecordPayload(r), r.Signature) {
 		return KeyRecord{}, ErrKeyRecord
 	}
 	// Reject low-order X25519 keys at the common signature boundary.
-	var key [32]byte
-	copy(key[:], r.EncryptionKey)
-	if _, err := curve25519.X25519(make([]byte, 32), key[:]); err != nil {
+	if !validX25519Key(r.EncryptionKey) {
 		return KeyRecord{}, ErrKeyRecord
 	}
 	return r, nil
+}
+
+func validEd25519Key(raw []byte) bool {
+	if len(raw) != ed25519.PublicKeySize {
+		return false
+	}
+	p, err := new(edwards25519.Point).SetBytes(raw)
+	return err == nil && bytes.Equal(p.Bytes(), raw) && new(edwards25519.Point).MultByCofactor(p).Equal(edwards25519.NewIdentityPoint()) != 1
+}
+
+func validX25519Key(raw []byte) bool {
+	if len(raw) != 32 {
+		return false
+	}
+	_, err := curve25519.X25519(make([]byte, 32), raw)
+	return err == nil
 }
 func (r KeyRecord) PublicKey() (key [32]byte) { copy(key[:], r.EncryptionKey); return }
 func (r KeyRecord) Fingerprint() string {
