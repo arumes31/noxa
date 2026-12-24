@@ -116,8 +116,9 @@ test("one watched stream is a framed stage with measured stats over a resizable 
     await strip.locator(".stage-info-quality").click();
     await page.getByRole("menu").getByText("High", { exact: true }).click();
     await expect(strip.locator(".stage-info-quality")).toHaveText("High", { timeout: 12000 });
-    await strip.getByRole("button", { name: "Stop watching", exact: true }).click();
+    await strip.getByRole("button", { name: "Stop watching", exact: true }).press("Enter");
     await expect(stage).toHaveAttribute("data-stage", "none");
+    await expect(page.locator('[data-publisher="alice"] .stream-watch')).toBeFocused();
 });
 
 test("+ Add watches through the normal watch path and opens multiview", async ({ page }) => {

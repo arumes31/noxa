@@ -143,7 +143,8 @@ async function toggleWatch(s, entry, retry = false) {
         return;
     }
     const focusButton = retry ? entry.retryButton : entry.watchButton;
-    const restoreFocus = document.activeElement === focusButton;
+    // The single stage forwards its strip buttons here, so focus on the strip counts as focus on the control.
+    const restoreFocus = document.activeElement === focusButton || !!document.activeElement?.closest?.(".stage-info");
     const active = retry || !entry.watching;
     if (!retry) entry.autoRetries = 0; // a user-started watch gets a full automatic retry budget
     const retainedHEVC = retry && entry.watching ? entry.hevcRetry : null;
