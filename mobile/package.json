@@ -22,7 +22,7 @@
     "@noble/curves": "2.5.0",
     "@noble/hashes": "2.5.0",
     "jsqr": "1.4.0",
-    "livekit-client": "2.26.3",
+    "livekit-client": "2.23.0",
     "markdown-it": "15.1.0",
     "qrcode-generator": "2.0.4",
     "turndown": "7.2.5",
