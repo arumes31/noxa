@@ -98,6 +98,11 @@
     color: #fff; font-family: var(--stream-font); pointer-events: none;
 }
 #chat-pane .stream-stage[data-stage="single"] > .stage-info > * { pointer-events: auto; }
+/* A narrow stage (theater mode in a small window) wraps the controls onto
+   further rows instead of cutting stop, quality and fullscreen off. */
+#chat-pane .stream-stage[data-stage="single"] > .stage-info { flex-wrap: wrap; row-gap: 6px; }
+#chat-pane .stream-stage[data-stage="single"] > .stage-info .stage-info-actions { flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
+#chat-pane .stream-stage[data-stage="single"] > .stage-info :is(.stage-info-name, .stage-info-stats) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #chat-pane .stream-stage:is(.fs-hud-host, :fullscreen) > .stage-info { display: none; }
 #chat-pane .stream-stage[data-stage="single"]:not(:fullscreen, .fs-hud-host) .vtile:not(:fullscreen) :is(.vtile-quality-button, .stream-live-controls .stream-watch) { display: none !important; }
 #chat-pane .stream-stage .stage-info .stage-tool { width: 34px !important; height: 32px !important; }

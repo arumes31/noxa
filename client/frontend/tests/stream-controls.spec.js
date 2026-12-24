@@ -342,6 +342,7 @@ test("diagnostics ignore replies from replaced streams and deny stale access", a
     await page.evaluate(() => {
         window.__streams.controls.stopStreamSession();
         window.__streams.resolveDiagnostics({ publisher_id: 'alice', slot: 'screen', generation: '1', session: '10' });
+        window.__noxa.state.myChannelID = 2; // another channel: nothing is watched again automatically
         window.__streams.start();
         const track = document.createElement('canvas').captureStream(1).getVideoTracks()[0];
         window.__streams.controls.receiveStreamTrack(track, { client_id: 'alice' }, 'alice|screen');
@@ -549,6 +550,7 @@ test("retry failure stays actionable and late retry cannot attach to a replaceme
     await page.evaluate(() => { window.__streams.delayWatch = true; });
     await card.getByRole("button", { name: "Retry stream", exact: true }).click();
     await page.evaluate(() => {
+        window.__noxa.state.myChannelID = 2;
         window.__streams.session = "11";
         window.__streams.start();
         window.__streams.resolveWatch();
@@ -930,4 +932,23 @@ test("HEVC watch re-admission budget survives revisions and stops after three fa
     await page.waitForTimeout(2200);
     expect(await page.evaluate(() => __streams.calls.filter(row => row.action === "watch").length)).toBe(expected + 1);
     await expect(page.locator('.vtile[data-clid="alice"]')).toBeVisible();
+});
+
+test("a rebuilt session of the same channel watches the same streams again, a stopped watch stays stopped", async ({ page }) => {
+    const watches = () => page.evaluate(() => window.__streams.calls.filter(call => call.action === "watch" && call.active).map(call => call.publisher_id));
+    await page.locator('[data-publisher="alice"] .stream-watch').click();
+    await page.locator('[data-publisher="bob"] .stream-watch').click();
+    await expect.poll(watches).toEqual(["alice", "bob"]);
+    await page.locator('.vtile[data-clid="bob"]').getByRole("button", { name: "Stop watching", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.__streams.calls.some(call => call.action === "watch" && !call.active))).toBe(true);
+    // An automatic voice rebuild: same member, same channel, new peer session.
+    await page.evaluate(() => { window.__streams.session = "11"; window.__streams.start(); });
+    await expect.poll(watches).toEqual(["alice", "bob", "alice"]);
+    await page.waitForTimeout(500);
+    expect(await watches()).toEqual(["alice", "bob", "alice"]);
+    // A share restarted during the rebuild is a new publication: it needs a click.
+    await page.evaluate(() => { window.__streams.streams[0].generation = "7"; window.__streams.session = "12"; window.__streams.start(); });
+    await expect(page.locator('[data-publisher="alice"]').getByRole("button", { name: "Watch", exact: true })).toBeVisible();
+    await page.waitForTimeout(500);
+    expect(await watches()).toEqual(["alice", "bob", "alice"]);
 });

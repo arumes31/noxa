@@ -81,6 +81,14 @@ func (w *PeerConnectionWrapper) runVideoStartup(done chan struct{}) {
 	}
 }
 
+// watchStartupTries bounds the upstream keyframe requests of one watch start.
+// A request, or the keyframe it produces, can be lost, and an idle source
+// (static screen) sends nothing that would retry it: the watch stays pending
+// until its output has started, re-asking after 1, 2, 4 and 8 seconds. The
+// backoff and the bound keep one viewer that cannot start from making the
+// shared encoder produce keyframes for everyone indefinitely.
+const watchStartupTries = 5
+
 func (r *Router) requestWatchStartup(subscriber string) {
 	r.mu.RLock()
 	peer := r.pubPeers[subscriber]
@@ -173,6 +181,10 @@ func (r *Router) flushWatchStartup(subscriber string, peer *PeerConnectionWrappe
 			continue
 		}
 		if !watch.active || watch.session != r.watchSessions[subscriber] || watch.publication != r.publications[publicationKey{key.publisher, key.slot}] || r.clientChan[subscriber] <= 0 || r.clientChan[subscriber] != r.clientChan[key.publisher] || !r.publisherAllowedLocked(subscriber, key.publisher) {
+			if !watch.active { // a revoked watch never starts; do not leave the subscriber flagged
+				watch.startupPending = false
+				r.watches[key] = watch
+			}
 			continue
 		}
 
@@ -237,6 +249,12 @@ func (r *Router) flushWatchStartup(subscriber string, peer *PeerConnectionWrappe
 				continue
 			}
 		}
+		if wait := watch.startupRetry.Sub(now); wait > 0 {
+			if retry == 0 || wait < retry {
+				retry = wait
+			}
+			continue
+		}
 		input.recordKeyframeRequest(keyframeWatchStart, keyframeRequested, &epoch)
 		if delay, ok := r.claimKeyframeRequest(ssrc, now); !ok {
 			input.recordKeyframeRequest(keyframeWatchStart, keyframeCoalesced, &epoch)
@@ -245,7 +263,17 @@ func (r *Router) flushWatchStartup(subscriber string, peer *PeerConnectionWrappe
 			}
 			continue
 		}
-		watch.startupPending = false
+		watch.startupTries++
+		// Direct router outputs report no start; they keep the single request.
+		if peer.egress == nil || watch.startupTries >= watchStartupTries {
+			watch.startupPending = false
+		} else {
+			delay := keyframeRequestWindow << (watch.startupTries - 1)
+			watch.startupRetry, watch.cacheStart = now.Add(delay), time.Time{}
+			if retry == 0 || delay < retry {
+				retry = delay
+			}
+		}
 		r.watches[key] = watch
 		requests = append(requests, request{key.publisher, ssrc, writer, input, epoch})
 	}

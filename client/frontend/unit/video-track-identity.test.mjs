@@ -138,9 +138,11 @@ document.createElement = tag => {
 
 // watched starts a session whose catalog lists pa and pb for slot, then
 // watches the given publishers before any receiver exists.
+// A new generation per run: a restarted session resumes only the same publication.
+let runs = 0;
 async function watched(slot, publishers = ["pa", "pb"]) {
     watchCards.length = 0;
-    catalog.streams = ["pa", "pb"].map((publisher_id, i) => ({ publisher_id, slot, generation: String(i + 1), preview_at: 0, watch_revision: "0" }));
+    catalog.streams = ["pa", "pb"].map((publisher_id, i) => ({ publisher_id, slot, generation: `${++runs}`, preview_at: 0, watch_revision: "0" }));
     const h = harness();
     await settle();
     await Promise.all(watchCards.filter(card => publishers.includes(card.dataset.publisher))

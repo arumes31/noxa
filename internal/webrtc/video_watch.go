@@ -19,6 +19,8 @@ type videoWatch struct {
 	codecs                                uint8
 	hevcLevel                             uint8
 	cacheStart                            time.Time // first startup deferred to the GOP cache
+	startupTries                          uint8     // upstream keyframe requests made for this startup
+	startupRetry                          time.Time // earliest next request while the output has not started
 }
 
 // VideoPublication is a current, explicitly announced camera or screen source.
