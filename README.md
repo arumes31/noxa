@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="assets/readme/hero.svg" width="100%" alt="noXa: self-hosted voice, video, screen sharing and chat on a server you run yourself. Go server, Windows desktop client, installable web app, PostgreSQL." />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
+  <img src=".github/assets/banner-light.svg" width="100%" alt="noXa: Self-hosted voice, video, screen sharing and chat.">
+</picture>
 
 [![Release](https://img.shields.io/github/v/release/arumes31/noxa?style=flat-square&labelColor=black&logo=github)](https://github.com/arumes31/noxa/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/arumes31/noxa/ci.yml?branch=main&style=flat-square&labelColor=black&logo=githubactions&label=CI)](https://github.com/arumes31/noxa/actions/workflows/ci.yml)
@@ -13,15 +16,21 @@
 
 ---
 
-<img src="assets/readme/demo.gif" width="100%" alt="noXa demo: the client updates itself, connects to a server, joins a voice channel where several people talk, chats in the channel, watches a channel screen stream, sends an end-to-end encrypted direct message and accepts a private call with a screen share and camera." />
+<img src=".github/assets/demo.webp" width="100%" alt="noXa demo: the client updates itself, connects to a server, joins a voice channel where several people talk, chats in the channel, watches a channel screen stream, sends an end-to-end encrypted direct message and accepts a private call with a screen share and camera." />
 
 *The real client UI with fictional demo data: self-update, connect, voice channel, channel chat, channel stream, private message, private call with screen share.
 Shared screens show [Big Buck Bunny](https://peach.blender.org/) (c) Blender Foundation, CC BY 3.0.
-Regenerate with `node website/scripts/record-demo.mjs`.*
+[Original full-length GIF](assets/readme/demo.gif). Regenerate with `node website/scripts/record-demo.mjs`; see [README assets](.github/assets/README.md) for the WebP encoding command.*
 
 </div>
 
 ## What noXa is
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/how-it-works-dark.svg">
+  <img src=".github/assets/how-it-works-light.svg" width="100%" alt="Run or join a server; Connect with a client; Talk, share or chat">
+</picture>
+
 
 noXa is a voice, video and chat app that you host yourself: voice channels,
 camera and screen sharing, direct and group conversations, and forums. It has
@@ -64,6 +73,12 @@ determine the available voice, camera and notification tools.
 
 ## What you can do
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/features-dark.svg">
+  <img src=".github/assets/features-light.svg" width="100%" alt="Voice and video, Screen sharing, Channels, Private messages, Windows client, Installable web app">
+</picture>
+
+
 - **Talk:** voice channels with push-to-talk or voice activation, per-person volume, priority speaker, whisper, a raise-hand queue, positional audio.
 - **Share:** camera and screen sharing with selectable resolution and application or system audio, a Studio that mixes several sources, private calls outside channels.
 - **Chat:** direct messages, private groups, channel chat and forums with replies, reactions, polls, pins, voice messages, markdown, file sharing with resumable uploads, search.
@@ -88,12 +103,30 @@ More detail: [Features](docs/guide/features.md) and the other [guides](#document
 Every connection uses TLS 1.3; the desktop client pins the server's certificate
 on first use. Details and upgrade notes: [Security and encryption](docs/guide/security.md).
 
+## Quick start
+
+To try the client without operating a server, use the [public test instance](#try-it).
+To self-host, first read the [server setup guide](docs/guide/server-setup.md)
+and [database-role requirements](docs/guide/operations.md#runtime-database-privilege-separation).
+The server and the one-time operator tools below both run from the published
+server image configured by `NOXA_IMAGE`; no local build is needed.
+
 ## Set up a server
 
 You need a Linux host with Docker Engine and the Compose plugin. The server
 image is published for `linux/amd64` and `linux/arm64` at
 [`ghcr.io/arumes31/noxa`](https://github.com/arumes31/noxa/pkgs/container/noxa).
-The repository provides the Compose file and setup scripts.
+The repository provides the Compose file and setup scripts. The published
+Linux server image supports amd64 and arm64. The browser and Windows client
+are separate from the server container.
+
+| Image reference | Intended use |
+| --- | --- |
+| `ghcr.io/arumes31/noxa:main` | Moving server build; the example below follows it. |
+| A verified `ghcr.io/arumes31/noxa@sha256:…` | Pin a known server build before a planned deployment. |
+
+Back up the database, data volume and keys before an upgrade, and review the
+[operations guide](docs/guide/operations.md) before updating a running server.
 
 ```bash
 git clone https://github.com/arumes31/noxa.git && cd noxa
