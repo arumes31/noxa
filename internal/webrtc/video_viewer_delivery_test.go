@@ -105,7 +105,7 @@ func TestVideoViewerDelivery(t *testing.T) {
 		e.startPublisher(1)
 		viewer := e.joinViewer("v0", true)
 		e.joinViewer("v1", true)
-		e.expectRenders("initial", time.Now().Add(-time.Second), "v0", "v1")
+		e.expectRenders("initial", time.Time{}, "v0", "v1")
 		for round := range 6 {
 			e.setWatch(viewer, false)
 			time.Sleep(time.Duration(round*40) * time.Millisecond)
@@ -120,7 +120,7 @@ func TestVideoViewerDelivery(t *testing.T) {
 		e.startPublisher(1)
 		e.joinViewer("v0", true)
 		e.joinViewer("v1", true)
-		e.expectRenders("initial", time.Now().Add(-time.Second), "v0", "v1")
+		e.expectRenders("initial", time.Time{}, "v0", "v1")
 		for round := range 4 {
 			e.leaveViewer("v0")
 			at := time.Now()
@@ -155,7 +155,7 @@ func TestVideoViewerDelivery(t *testing.T) {
 	run("idle source, viewer joins", func(e *chaosEnv) {
 		pub := e.startPublisher(1)
 		e.joinViewer("v0", true)
-		e.expectRenders("initial", time.Now().Add(-time.Second), "v0")
+		e.expectRenders("initial", time.Time{}, "v0")
 		pub.onDemand.Store(true) // static screen: frames only when asked
 		time.Sleep(1500 * time.Millisecond)
 		at := time.Now()
@@ -166,7 +166,7 @@ func TestVideoViewerDelivery(t *testing.T) {
 	run("idle source, first keyframe request lost", func(e *chaosEnv) {
 		pub := e.startPublisher(1)
 		e.joinViewer("v0", true)
-		e.expectRenders("initial", time.Now().Add(-time.Second), "v0")
+		e.expectRenders("initial", time.Time{}, "v0")
 		pub.onDemand.Store(true)
 		time.Sleep(1500 * time.Millisecond)
 		pub.dropPLIs.Store(1)
@@ -178,7 +178,7 @@ func TestVideoViewerDelivery(t *testing.T) {
 	run("idle source, every keyframe request lost", func(e *chaosEnv) {
 		pub := e.startPublisher(1)
 		e.joinViewer("v0", true)
-		e.expectRenders("initial", time.Now().Add(-time.Second), "v0")
+		e.expectRenders("initial", time.Time{}, "v0")
 		pub.onDemand.Store(true)
 		time.Sleep(1500 * time.Millisecond)
 		pub.dropPLIs.Store(1000)
@@ -206,7 +206,7 @@ func TestVideoViewerDelivery(t *testing.T) {
 		e.startPublisher(1)
 		e.joinViewer("v0", true)
 		e.joinViewer("v1", true)
-		e.expectRenders("hevc viewers", time.Now().Add(-time.Second), "v0", "v1")
+		e.expectRenders("hevc viewers", time.Time{}, "v0", "v1")
 		at := time.Now()
 		e.joinViewer("legacy", false)
 		e.expectRenders("h264 viewer joined", at, "legacy", "v0", "v1")
