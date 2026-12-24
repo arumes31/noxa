@@ -951,4 +951,17 @@ test("a rebuilt session of the same channel watches the same streams again, a st
     await expect(page.locator('[data-publisher="alice"]').getByRole("button", { name: "Watch", exact: true })).toBeVisible();
     await page.waitForTimeout(500);
     expect(await watches()).toEqual(["alice", "bob", "alice"]);
+    // Leaving the channel and coming back is a new visit, not a rebuild.
+    await page.locator('[data-publisher="alice"] .stream-watch').click();
+    await expect.poll(watches).toEqual(["alice", "bob", "alice", "alice"]);
+    await page.evaluate(() => {
+        window.__noxa.state.myChannelID = 0;
+        window.__streams.controls.stopStreamSession();
+        window.__noxa.state.myChannelID = 1;
+        window.__streams.session = "13";
+        window.__streams.start();
+    });
+    await expect(page.locator('[data-publisher="alice"]').getByRole("button", { name: "Watch", exact: true })).toBeVisible();
+    await page.waitForTimeout(500);
+    expect(await watches()).toEqual(["alice", "bob", "alice", "alice"]);
 });

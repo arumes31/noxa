@@ -515,6 +515,8 @@ export function stopStreamSession() {
         const ids = new Map([...s.streams].filter(([, entry]) => (entry.watching || entry.pending) && !entry.stopping).map(([id, entry]) => [id, entry.generation]));
         // Stopped again before its first listing: the watches it was to resume carry over.
         stoppedWatches = ids.size ? { scope: s.scope, ids, at: Date.now() } : s.rebuilt ? { scope: s.scope, ids: s.rebuilt, at: s.rebuiltAt || Date.now() } : null;
+        // The member left the channel: coming back is a new visit, not a rebuild.
+        if (captureMediaScope().channelID !== s.scope.channelID) stoppedWatches = null;
         for (const entry of s.streams.values()) { cancelStoppedDismiss(entry); entry.watching = false; applyWatch(s, entry); }
         const gridEl = document.getElementById("video-grid");
         s.media.before(gridEl?.closest?.(".stream-stage") || gridEl || s.grid);
