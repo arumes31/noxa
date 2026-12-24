@@ -87,7 +87,15 @@ func TestMediaRTXSequencePinnedResponderAndSRTP(t *testing.T) {
 	}))
 	// The first repair of 4000 is 100 cached RSNs behind 4100. It must
 	// decrypt despite never having been sent before, then still allow retries.
+	requested := map[uint16]bool{}
 	for index, osn := range []uint16{4100, 4000, 4000, 4001, 4000} {
+		// Pion paces repeat requests for the same packet. Wait beyond the
+		// resend interval so every repeated OSN still exercises the same
+		// SRTP, sequence rollover and payload assertions below.
+		if requested[osn] {
+			time.Sleep(10 * time.Millisecond)
+		}
+		requested[osn] = true
 		incoming, err = rtcp.Marshal([]rtcp.Packet{&rtcp.TransportLayerNack{SenderSSRC: 999, MediaSSRC: info.SSRC,
 			Nacks: []rtcp.NackPair{{PacketID: osn}}}})
 		if err != nil {
