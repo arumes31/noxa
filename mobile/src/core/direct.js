@@ -285,7 +285,7 @@ export class DirectMessages extends EventTarget {
             // A conversation is written over what is stored now, so a history
             // deletion or a newer message copy of another tab is never undone
             // by this tab's older copy.
-            const merge = stored => afterClear(stored, mergeCopies(snapshot, stored && afterClear(snapshot, stored), synced), this.#live);
+            const merge = stored => afterClear(stored, mergeCopies(snapshot, stored?.messages && afterClear(snapshot, stored), synced), this.#live);
             const written = await updateSealed(store, key, merge, expected).catch(async error => {
                 if (error?.code !== "unreadable") throw error;
                 await putSealedIn(expected, store, key, snapshot);
