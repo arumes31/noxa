@@ -81,6 +81,31 @@ test("a stored conversation is announced, and an announced one is read again", a
     second.dm.close();
 });
 
+test("a tab's older copy never undoes a message another tab changed or added", async () => {
+    const now = Date.now() / 1000, bodies = conversation => (conversation?.messages || []).map(m => m.body);
+    const first = await tab(), second = await tab();
+    await first.project(record({ peer: "hal", sender: "hal", logicalID: "h1", sentAt: now }));
+    await until(async () => (await storedIDs("hal")).length);
+    other.postMessage("hal");
+    await until(() => second.dm.conversations.has("hal"));
+    // The second tab stores an edit; the first then stores a new message with its unedited copy.
+    await second.project(record({ peer: "hal", sender: "hal", logicalID: "h2", purpose: "edit", reference: "h1", body: { text: "edited", sentAt: now + 1 }, sentAt: now + 1 }));
+    second.dm.flush();
+    await until(async () => bodies(await getSealed(Stores.dm, "hal")).join() === "edited");
+    await first.project(record({ peer: "hal", sender: "hal", logicalID: "h3", body: { text: "three", sentAt: now + 2 }, sentAt: now + 2 }));
+    first.dm.flush();
+    await until(async () => (await storedIDs("hal")).includes("h3"));
+    assert.deepEqual(bodies(await getSealed(Stores.dm, "hal")), ["edited", "three"]);
+    assert.deepEqual(bodies(first.dm.conversations.get("hal")), ["edited", "three"], "the writer shows the merged copy");
+    // The second tab, which never read h3, stores another message without dropping it.
+    await second.project(record({ peer: "hal", sender: "hal", logicalID: "h4", body: { text: "four", sentAt: now + 3 }, sentAt: now + 3 }));
+    second.dm.flush();
+    await until(async () => (await storedIDs("hal")).includes("h4"));
+    assert.deepEqual(bodies(await getSealed(Stores.dm, "hal")), ["edited", "three", "four"]);
+    first.dm.close();
+    second.dm.close();
+});
+
 test("an archive replay announces a changed conversation once and an unchanged one not at all", async () => {
     const archive = [record({ peer: "gus", sender: "gus", logicalID: "g1", sentAt: 1000 }), record({ peer: "gus", sender: "gus", logicalID: "g2", sentAt: 1001 }),
         record({ peer: "gus", sender: "gus", logicalID: "g3", purpose: "edit", reference: "g1", body: { text: "edited", sentAt: 1002 }, sentAt: 1002 })];
