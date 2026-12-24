@@ -1,0 +1,104 @@
+/* Stream view "Theater · Soft": edge-to-edge video with the controls floating
+   over the top edge, and soft controls (large corners, raised surfaces,
+   light primary) for everything inside the stream areas: watch card, stage,
+   sharing panel, private call panel and stage menus. Built from the theme
+   variables, so every theme keeps its own colours.
+   shortcut: this sheet restyles on top of arctic-stage.css, streams.css,
+   share-status.css and private-calls.css with !important instead of rewriting
+   them; fold it into those files when one of them is next reworked. */
+
+:root {
+    --stream-font: var(--font-body);
+    --stream-r: 22px;
+    --stream-btn-r: 12px;
+    --stream-menu-r: 18px;
+    --stream-surface: var(--bg-panel);
+    --stream-panel: var(--bg-panel);
+    --stream-line: transparent;
+    --stream-stage-bg: #000;
+    --stream-dock-bg: var(--bg-panel);
+    --stream-chip: color-mix(in srgb, var(--bg-panel) 94%, transparent);
+    --stream-live: #e5484d;
+    --stream-live-fg: #fff;
+    --stream-live-ring: none;
+    --stream-ctl-bg: color-mix(in srgb, var(--bg-hover) 90%, var(--text));
+    --stream-ctl-fg: var(--text);
+    --stream-ctl-border: 1px solid transparent;
+    --stream-pri-bg: var(--text);
+    --stream-pri-fg: var(--bg);
+    --stream-pri-border: 1px solid transparent;
+    --stream-danger-bg: #e5484d;
+    --stream-danger-fg: #fff;
+    --stream-danger-border: 1px solid transparent;
+    --stream-menu-bg: var(--bg-panel);
+    --stream-menu-border: 1px solid transparent;
+    --stream-range: var(--text);
+    --stream-tile-border: 0;
+    --stream-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+}
+#chat-pane .stream-stage:not([data-stage="none"]) :is(.stage-btn,.stage-tool,.vtile-quality-button,.stream-watch),#sharing-status button,.private-call-panel button,.private-call-panel select{background:var(--stream-ctl-bg) !important;color:var(--stream-ctl-fg) !important;border:var(--stream-ctl-border) !important;border-radius:var(--stream-btn-r) !important;box-shadow:none !important;font:600 12.5px var(--stream-font) !important;min-height:32px;backdrop-filter:none !important}
+#chat-pane .stream-stage:not([data-stage="none"]) :is(.stage-btn,.stage-tool,.vtile-quality-button,.stream-watch):hover,#sharing-status button:hover,.private-call-panel button:hover,.private-call-panel select:hover{filter:brightness(1.25)}
+#chat-pane .stream-stage:not([data-stage="none"]) :is(.stage-btn,.stage-tool)[aria-pressed="true"],.private-call-panel .call-control[aria-pressed="true"]{color:var(--accent) !important;border:1px solid var(--accent) !important}
+#chat-pane .stream-stage:not([data-stage="none"]) .stage-primary{background:var(--stream-pri-bg) !important;color:var(--stream-pri-fg) !important;border:var(--stream-pri-border) !important}
+#chat-pane .stream-stage:not([data-stage="none"]) .stage-modes{background:var(--stream-ctl-bg) !important;border:var(--stream-ctl-border) !important;border-radius:var(--stream-btn-r) !important;padding:2px !important}
+#chat-pane .stream-stage:not([data-stage="none"]) .stage-mode{border-radius:var(--stream-btn-r) !important;font-family:var(--stream-font) !important;min-height:28px !important}
+#chat-pane .stream-stage:not([data-stage="none"]) .stage-mode[aria-checked="true"]{background:var(--stream-pri-bg) !important;color:var(--stream-pri-fg) !important;box-shadow:none !important}
+#chat-pane .stream-stage:not([data-stage="none"]) .vtile-diagnostics summary{background:var(--stream-chip) !important;color:var(--text) !important;border-radius:var(--stream-btn-r) !important;padding:3px 10px !important;font:600 11px var(--stream-font) !important;width:max-content}
+#chat-pane .stream-stage:not([data-stage="none"]) .stage-live,#chat-pane .stream-stage:not([data-stage="none"]) .stage-tag,#chat-pane .stream-stage:not([data-stage="none"]) .stage-info-name{font-family:var(--stream-font) !important}
+.private-call-panel select,#sharing-status select{padding:6px 12px !important;width:auto !important;min-width:150px}
+:is(#chat-pane .stream-stage:not([data-stage="none"]),.private-call-panel,#sharing-status) input[type=range]{accent-color:var(--stream-range)}
+:is(#sharing-status,#chat-pane .stream-stage:not([data-stage="none"])) details>summary{font-family:var(--stream-font)}
+#sharing-status details>summary{color:var(--stream-ctl-fg) !important;background:var(--stream-ctl-bg);border:var(--stream-ctl-border);border-radius:var(--stream-btn-r);padding:4px 12px;width:max-content;margin-top:6px;list-style:none;font-weight:600;font-size:12.5px}
+.stage-menu{background:var(--stream-menu-bg) !important;border:var(--stream-menu-border) !important;border-radius:var(--stream-menu-r) !important;padding:6px !important;box-shadow:0 12px 32px rgba(0,0,0,.55) !important;font-family:var(--stream-font) !important}
+.stage-menu :is([role^="menuitem"],button,.ctx-volume){border-radius:calc(var(--stream-menu-r) * .6) !important;font-family:var(--stream-font) !important}
+.stage-menu [aria-checked="true"]{background:var(--stream-ctl-bg) !important}
+#stream-catalog{padding:14px 18px !important;gap:14px !important;justify-content:center}
+#stream-catalog .stream-card{padding:0 !important;overflow:hidden;background:var(--stream-surface) !important;border:1px solid var(--stream-line) !important;border-radius:var(--stream-r) !important;font-family:var(--stream-font)}
+#stream-catalog .stream-thumbnail{height:auto !important;aspect-ratio:16/9;margin:0 !important;border-radius:0 !important;background:#000 !important}
+#stream-catalog .stream-heading{padding:10px 12px 0;align-items:center !important}
+#stream-catalog .stream-heading[data-live]::before,#sharing-status .sharing-source[data-live]::before{content:attr(data-live);background:var(--stream-live);color:var(--stream-live-fg);box-shadow:var(--stream-live-ring);font:800 10px/1.6 var(--stream-font);letter-spacing:.08em;padding:0 6px;border-radius:4px}
+#stream-catalog .stream-status{padding:0 12px 10px;margin:2px 0 0 !important}
+#stream-catalog .stream-watch{background:var(--stream-pri-bg) !important;color:var(--stream-pri-fg) !important;border:var(--stream-pri-border) !important;border-radius:var(--stream-btn-r) !important;font:700 13px var(--stream-font) !important;padding:8px 22px !important;box-shadow:none !important}
+#chat-pane .stream-stage:not([data-stage="none"]){background:var(--stream-stage-bg) !important;position:relative}
+#chat-pane .stream-stage:not([data-stage="none"]) .vtile:not(:fullscreen){border-radius:var(--stream-r) !important;border:var(--stream-tile-border) !important;box-shadow:var(--stream-shadow) !important}
+#chat-pane .stream-stage:not([data-stage="none"]) .stage-live{background:var(--stream-live) !important;color:var(--stream-live-fg) !important;box-shadow:var(--stream-live-ring)}
+#chat-pane .stream-stage:not([data-stage="none"])[data-stage="multi"] .vtile:not(:fullscreen) :is(.stage-tag,.stage-tile-tools){background:var(--stream-chip) !important;border:0 !important;border-radius:var(--stream-btn-r) !important}
+#chat-pane .stream-stage:not([data-stage="none"]) .stage-head{background:var(--stream-dock-bg);border-color:var(--stream-line) !important;font-family:var(--stream-font)}
+#chat-pane .stream-stage:not([data-stage="none"]) .stage-heading{font:700 15px var(--stream-font) !important}
+#chat-pane .stream-stage:not([data-stage="none"]) .stage-foot{display:none !important}
+#sharing-status{margin:10px 18px 0;padding:10px 14px;background:var(--stream-surface) !important;border:1px solid var(--stream-line) !important;border-radius:var(--stream-r) !important;font-family:var(--stream-font)}
+#sharing-status .sharing-heading{background:var(--stream-surface) !important}
+#sharing-status .sharing-source::before{margin-right:8px;padding:1px 6px;vertical-align:1px}
+#sharing-status .sharing-stop,.private-call-panel .call-control.call-end{background:var(--stream-danger-bg) !important;color:var(--stream-danger-fg) !important;border:var(--stream-danger-border) !important;font-weight:700 !important}
+.private-call-panel{border-radius:calc(var(--stream-r) + 2px) !important;border:1px solid var(--stream-line) !important;background:var(--stream-panel) !important;font-family:var(--stream-font)}
+.private-call-panel .call-media-tile{position:relative;border-radius:var(--stream-r) !important;overflow:hidden;border:var(--stream-tile-border) !important;background:#000}
+.private-call-panel .call-media-tile figcaption{position:absolute;left:8px;top:8px;padding:3px 9px;background:var(--stream-chip);color:var(--text);border-radius:var(--stream-btn-r);font:600 12px var(--stream-font)}
+.private-call-panel .private-call-controls{justify-content:center;gap:8px}
+.private-call-panel .call-participant{border-radius:var(--stream-btn-r) !important;border:var(--stream-ctl-border) !important;background:var(--stream-ctl-bg) !important}
+.private-call-panel .call-share-audio{padding:6px 8px;gap:8px}
+.fs-dock,.fs-glass{border-radius:var(--stream-btn-r) !important}
+#chat-pane .stream-stage:not([data-stage="none"]){background:#000 !important}
+#chat-pane .stream-stage[data-stage="single"] #video-grid{padding:0 !important}
+#chat-pane .stream-stage:not([data-stage="none"])[data-stage="single"] #video-grid{grid-template-columns:min(100cqw,calc(100cqh * 16 / 9)) !important}
+#chat-pane .stream-stage:not([data-stage="none"])[data-stage="single"] .vtile:not(:fullscreen){border-radius:0 !important;border:0 !important;box-shadow:none !important}
+#chat-pane .stream-stage:not([data-stage="none"]) .vtile:not(:fullscreen) .vtile-diagnostics{top:52px !important}
+#chat-pane .stream-stage[data-stage="single"] #video-grid.lowbw::before{top:56px}
+#chat-pane .stream-stage:not([data-stage="none"])[data-stage="multi"] .stage-head{background:#000 !important;border-bottom:0 !important}
+#stream-catalog{grid-template-columns:minmax(0,560px) !important}
+#stream-catalog .stream-thumbnail{aspect-ratio:auto !important;height:190px !important}
+.private-call-panel.has-media{width:max(min(360px,calc(100vw - 32px)),min(860px,calc(100vw - 320px),calc((100vh - 420px) * 16 / 9))) !important;max-width:none !important}
+
+/* Single stream: the info strip sits on the stage (stream-stage.js) and
+   floats over the top edge; it carries the quality and stop controls, so the
+   tile's own copies are hidden. */
+#chat-pane .stream-stage[data-stage="single"] > .stage-info {
+    position: absolute; top: 0; left: 0; right: 0; z-index: 6;
+    display: flex; align-items: center; gap: 10px; padding: 10px 14px 30px;
+    background: linear-gradient(rgba(0, 0, 0, .82), transparent);
+    color: #fff; font-family: var(--stream-font); pointer-events: none;
+}
+#chat-pane .stream-stage[data-stage="single"] > .stage-info > * { pointer-events: auto; }
+#chat-pane .stream-stage:is(.fs-hud-host, :fullscreen) > .stage-info { display: none; }
+#chat-pane .stream-stage[data-stage="single"]:not(:fullscreen, .fs-hud-host) .vtile:not(:fullscreen) :is(.vtile-quality-button, .stream-live-controls .stream-watch) { display: none !important; }
+#chat-pane .stream-stage .stage-info .stage-tool { width: 34px !important; height: 32px !important; }
+#chat-pane .stream-stage .stage-info .stage-info-quality { padding: 0 11px; }

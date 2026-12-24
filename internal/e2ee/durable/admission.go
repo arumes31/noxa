@@ -341,6 +341,9 @@ func (s *Store) putControl(tx *bolt.Tx, c control) error {
 // The scan starts behind attempt after ("" for the first call) and next is
 // where the following call continues; next is "" once the scan is complete.
 func (s *Store) ForgetRetiredControls(fence uint64, after string, limit int) (n int, next string, err error) {
+	if limit < 1 || limit > 1000 {
+		return 0, "", ErrInvalid
+	}
 	err = s.db.Update(func(tx *bolt.Tx) error {
 		c, e := s.fence(tx, Snapshot{Namespace: s.ns, Fence: fence})
 		if e != nil {
@@ -406,9 +409,15 @@ func (s *Store) ForgetRetiredControls(fence uint64, after string, limit int) (n 
 // ForgetReceived deletes the record of a received control. The caller has the
 // server's receive_ack for it, so that delivery is never listed again.
 func (s *Store) ForgetReceived(snap Snapshot, id string) error {
+	if !validID(id) {
+		return ErrInvalid
+	}
 	return s.db.Update(func(tx *bolt.Tx) error {
 		c, e := s.fence(tx, snap)
 		if e != nil {
+			return e
+		}
+		if e = s.cas(tx, snap); e != nil {
 			return e
 		}
 		if e = s.drop(tx, &c, Ref{Inbox, id}); e != nil {

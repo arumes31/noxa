@@ -289,7 +289,7 @@ export class MediaKeyEngine {
     #gen = 0; #roster = []; #recipients = []; #recipientKey = "";
     #epoch = 0; #kid = 15; #keys = null; #members = ""; #sentTo = new Map();
     #busy = false; #again = false; #debounce = 0; #renew = 0; #retry = 0; #retryArmed = 0; #busyOrPending = false;
-    #publishers = new Map(); #pending = []; #failed = new Map(); #reason = ""; #pendingRemovals = []; #seq = 0; #removalDebounce = false; #runFailures = 0; #runRetry = 0; #paused = false; #activating = []; #interrupt = null; #activeRecipients = []; #deliveries = new Map(); #statusTimer = 0;
+    #publishers = new Map(); #pending = []; #failed = new Map(); #reason = ""; #pendingRemovals = []; #seq = 0; #removalDebounce = false; #runFailures = 0; #runRetry = 0; #paused = false; #activating = []; #interrupt = null; #activeRecipients = []; #deliveries = new Map(); #statusTimer = 0; #graceTimers = new Set();
     // Devices whose key control failed as revoked (or untrusted after they
     // held keys): no longer recipients, and the next epoch is fresh, never
     // their derived successor.
@@ -330,6 +330,8 @@ export class MediaKeyEngine {
         const pids = [...SLOTS.map(senderPid), ...[...this.#publishers.keys()].flatMap(c => SLOTS.map(s => publicationPid(c, s))), ...SLOTS.map(s => publicationPid(this.self.clientID, s))];
         this.self = null; this.#keys = null; this.#publishers.clear(); this.#pending = []; this.#failed.clear(); this.#sentTo.clear();
         for (const r of this.#pendingRemovals) this.timers.clearTimeout(r.timer);
+        for (const timer of this.#graceTimers) this.timers.clearTimeout(timer);
+        this.#graceTimers.clear();
         this.timers.clearTimeout(this.#runRetry); this.#runRetry = 0; this.#paused = false; this.#activating = [];
         this.#pendingRemovals = []; this.#removalDebounce = false; this.#deliveries.clear(); this.#activeRecipients = []; this.#revoked.clear(); this.#keyed.clear(); this.timers.clearTimeout(this.#statusTimer); this.#statusTimer = 0;
         const waiter = this.#interrupt; this.#interrupt = null; waiter?.resolve();
@@ -838,9 +840,12 @@ export class MediaKeyEngine {
                 // The sender may still be encrypting under the previous epoch
                 // while it waits for other deliveries: keep it until the sender
                 // has certainly switched (a ratchet switch is immediate anyway).
-                this.timers.setTimeout(() => {
+                const timer = this.timers.setTimeout(() => {
+                    this.#graceTimers.delete(timer);
+                    if (gen !== this.#gen) return;
                     for (const slot of SLOTS) this.media.retire(publicationPid(value.client, slot), through).catch(() => {});
                 }, SWITCH_GRACE_MS);
+                this.#graceTimers.add(timer);
             }
             this.counters.applied++;
             this.#status();

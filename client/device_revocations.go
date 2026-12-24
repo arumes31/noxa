@@ -23,6 +23,7 @@ var ownRevocationsMu sync.Mutex
 
 type ownDeviceRevocations struct {
 	Version int      `json:"version"`
+	Owner   string   `json:"owner,omitempty"`
 	Devices []string `json:"devices"`
 	// SigningKeys holds, per revoked device ID, the signing key this desktop
 	// had verified for the device before it was revoked. A device ID is not
@@ -89,9 +90,22 @@ func readOwnRevocations(path string) (ownDeviceRevocations, error) {
 // recordOwnDeviceRevocation durably adds deviceID, and its signing key when
 // one is known, to the local record.
 func (m *connManager) recordOwnDeviceRevocation(deviceID string, signing ed25519.PublicKey) error {
+	id, err := m.identity()
+	if err != nil {
+		return err
+	}
+	root, err := auth.LoadPublicKey(id.PublicKey)
+	if err != nil {
+		return err
+	}
 	path, err := m.ownRevocationsPath()
 	if err != nil {
 		return err
+	}
+	contactPinMoveMu.Lock()
+	defer contactPinMoveMu.Unlock()
+	if identityDeleted(id.PublicKey) {
+		return errIdentityDeleted
 	}
 	ownRevocationsMu.Lock()
 	defer ownRevocationsMu.Unlock()
@@ -103,6 +117,7 @@ func (m *connManager) recordOwnDeviceRevocation(deviceID string, signing ed25519
 		return nil
 	}
 	r.Version = 1
+	r.Owner = dmPinOwnerTag(root)
 	r.Devices = append(r.Devices, deviceID)
 	if len(signing) == ed25519.PublicKeySize {
 		if r.SigningKeys == nil {

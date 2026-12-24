@@ -84,7 +84,7 @@ self.addEventListener("fetch", event => {
             const hit = await cache.match(request);
             if (hit) return hit;
             const response = await fetch(request);
-            if (response.ok) cache.put(request, response.clone());
+            if (response.status === 200) cache.put(request, response.clone());
             return response;
         }));
     }
@@ -312,7 +312,7 @@ self.addEventListener("notificationclick", event => {
     let call = callID(event.notification.data?.tag);
     event.waitUntil((async () => {
         // A stale notification (another account now) only opens the app.
-        if (call && !await currentNotification(event.notification.data)) {
+        if (!await currentNotification(event.notification.data)) {
             if (event.action === "decline") return;
             call = "";
             url = "/app/#/home";

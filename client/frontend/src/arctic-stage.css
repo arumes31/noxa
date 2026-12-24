@@ -240,7 +240,7 @@
 /* ------------------------------------------------- split: stage over chat */
 /* The stage wraps itself when no stream session supplied a .stream-media
    wrapper (stream-stage.js falls back to the stage root); size both alike. */
-#chat-pane.stage-split .stream-media, #chat-pane.stage-split > .stream-stage { flex: 0 0 calc(var(--stage-split, .62) * 100%); min-height: 160px; }
+#chat-pane.stage-split .stream-media, #chat-pane.stage-split > .stream-stage { flex: 0 0 calc(var(--stage-split, .76) * 100%); min-height: 160px; }
 #chat-pane.stage-split .stage-splitter {
     position: relative; display: flex; align-items: center; justify-content: center; gap: 12px;
     flex: none; height: 14px; margin: 0; cursor: row-resize; touch-action: none;

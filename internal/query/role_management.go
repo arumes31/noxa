@@ -166,9 +166,14 @@ func (s *Server) executeIntegrationJSON(ctx context.Context, sess *session, dura
 	if sess.setWriteDeadline == nil || sess.closeTransport == nil {
 		return false
 	}
+	unlocked := false
 	if sess.roleWriteMu != nil {
 		sess.roleWriteMu.Lock()
-		defer sess.roleWriteMu.Unlock()
+		defer func() {
+			if !unlocked {
+				sess.roleWriteMu.Unlock()
+			}
+		}()
 	}
 	ctx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
@@ -197,6 +202,10 @@ func (s *Server) executeIntegrationJSON(ctx context.Context, sess *session, dura
 	}
 	if writing {
 		return false
+	}
+	if sess.roleWriteMu != nil {
+		unlocked = true
+		sess.roleWriteMu.Unlock()
 	}
 	return s.integrationError(sess, err)
 }

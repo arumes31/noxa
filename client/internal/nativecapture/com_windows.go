@@ -66,14 +66,20 @@ func queryInterface(obj uintptr, iid *guid) (uintptr, error) {
 var (
 	combase                    = windows.NewLazySystemDLL("combase.dll")
 	procRoInitialize           = combase.NewProc("RoInitialize")
+	procRoUninitialize         = combase.NewProc("RoUninitialize")
 	procRoGetActivationFactory = combase.NewProc("RoGetActivationFactory")
 	procWindowsCreateString    = combase.NewProc("WindowsCreateString")
 	procWindowsDeleteString    = combase.NewProc("WindowsDeleteString")
 )
 
 // initThread joins the multithreaded apartment on the current (locked) OS thread.
-func initThread() {
-	_, _, _ = procRoInitialize.Call(1) // RO_INIT_MULTITHREADED; S_FALSE/RPC_E_CHANGED_MODE are fine.
+// Call the returned func to balance S_OK / S_FALSE with RoUninitialize.
+func initThread() func() {
+	r, _, _ := procRoInitialize.Call(1) // RO_INIT_MULTITHREADED
+	if r == 0 || r == 1 {               // S_OK or S_FALSE: caller owns one init ref.
+		return func() { _, _, _ = procRoUninitialize.Call() }
+	}
+	return func() {}
 }
 
 func activationFactory(class string, iid *guid) (uintptr, error) {

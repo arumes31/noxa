@@ -90,7 +90,7 @@ func (s *Store) ExpireAbandonedOlmDeliveries(ctx context.Context) (int64, error)
 // OlmPendingUsage returns the bytes of all pending copies and the global limit.
 func (s *Store) OlmPendingUsage(ctx context.Context) (int64, int64, error) {
 	var used int64
-	e := s.db.QueryRowContext(ctx, `SELECT COALESCE(sum(octet_length(copy)),0) FROM olm_deliveries WHERE state='pending'`).Scan(&used)
+	e := s.db.QueryRowContext(ctx, `SELECT COALESCE(sum(copy_bytes),0) FROM olm_deliveries WHERE state='pending'`).Scan(&used)
 	return used, OlmPendingGlobalBytes, e
 }
 

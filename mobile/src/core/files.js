@@ -179,6 +179,13 @@ function openTransferSocket(url) {
         const frames = [];
         const waiters = [];
         let closed = null;
+        let settled = false;
+        const connectTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            socket.close();
+            reject(new Error("file transfer connection timed out"));
+        }, 15000);
         const deliver = () => {
             while (frames.length && waiters.length) waiters.shift().resolve(frames.shift());
             if (closed) while (waiters.length) waiters.shift().reject(closed);
@@ -203,16 +210,48 @@ function openTransferSocket(url) {
             deliver();
         };
         socket.onclose = () => {
+            clearTimeout(connectTimer);
             closed = new Error("file transfer connection closed");
             deliver();
+            if (!settled) {
+                settled = true;
+                reject(closed);
+            }
         };
-        socket.onerror = () => reject(new Error("could not reach the file server"));
-        socket.onopen = () => resolve({
-            send: bytes => socket.send(bytes),
-            buffered: () => socket.bufferedAmount,
-            next: () => new Promise((res, rej) => { waiters.push({ resolve: res, reject: rej }); deliver(); }),
-            close: () => socket.close(),
-        });
+        socket.onerror = () => {
+            clearTimeout(connectTimer);
+            if (!settled) {
+                settled = true;
+                reject(new Error("could not reach the file server"));
+            }
+        };
+        socket.onopen = () => {
+            if (settled) {
+                socket.close();
+                return;
+            }
+            settled = true;
+            clearTimeout(connectTimer);
+            resolve({
+                send: bytes => socket.send(bytes),
+                buffered: () => socket.bufferedAmount,
+                isOpen: () => !closed && socket.readyState === 1,
+                next: (timeout = 30000) => new Promise((res, rej) => {
+                    const timer = setTimeout(() => {
+                        const idx = waiters.indexOf(waiter);
+                        if (idx >= 0) waiters.splice(idx, 1);
+                        rej(new Error("file transfer timed out"));
+                    }, timeout);
+                    const waiter = {
+                        resolve: value => { clearTimeout(timer); res(value); },
+                        reject: err => { clearTimeout(timer); rej(err); },
+                    };
+                    waiters.push(waiter);
+                    deliver();
+                }),
+                close: () => socket.close(),
+            });
+        };
     });
 }
 
@@ -299,7 +338,7 @@ export async function uploadStream(conn, location, name, file, { onProgress, sig
                 queued += Math.min(SEND_CHUNK, slice.length - at);
             }
             // Let the socket drain so progress reflects the network, not memory.
-            while (socket.buffered() > MAX_BUFFERED) {
+            while (socket.isOpen() && socket.buffered() > MAX_BUFFERED) {
                 if (signal?.aborted) throw aborted();
                 report();
                 await new Promise(resolve => setTimeout(resolve, 50));

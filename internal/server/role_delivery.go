@@ -476,14 +476,20 @@ func (s *TCPServer) presenceSignalVisible(viewer *Client, e *authorization.RoleE
 		return false
 	}
 	id := signal.ClientID
-	if id == "" {
-		uid := signal.FromUniqueID
-		if uid == "" {
-			uid = signal.UniqueID
-		}
-		if sender, ok := s.clientByUniqueID(uid); ok {
-			id = sender.ID
+	if id != "" {
+		return s.rolePokeTargetVisible(e, viewer, id)
+	}
+	uid := signal.FromUniqueID
+	if uid == "" {
+		uid = signal.UniqueID
+	}
+	if uid == "" {
+		return false
+	}
+	for _, sid := range s.sessionIDsByUniqueID(uid) {
+		if s.rolePokeTargetVisible(e, viewer, sid) {
+			return true
 		}
 	}
-	return id != "" && s.rolePokeTargetVisible(e, viewer, id)
+	return false
 }

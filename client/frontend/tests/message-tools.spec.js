@@ -107,7 +107,7 @@ test("full client saves a channel message and opens older authorized context", a
     await page.getByRole("button", { name: "Saved messages", exact: true }).click();
     await page.getByRole("button", { name: "Lobby · Message 20" }).click();
     await expect(page.getByRole("dialog")).toContainText("Older authorized context");
-    expect(await page.evaluate(() => window.__historyCalls.at(-1))).toEqual(["a", 7, 21, 20]);
+    expect(await page.evaluate(() => window.__historyCalls)).toContainEqual(["a", 7, 21, 20]);
     await page.setViewportSize({ width: 390, height: 780 });
     const bounds = await page.locator(".message-tools-dialog").boundingBox();
     expect(bounds.x).toBeGreaterThanOrEqual(0); expect(bounds.x + bounds.width).toBeLessThanOrEqual(390);

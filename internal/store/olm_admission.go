@@ -637,7 +637,7 @@ func (s *Store) finalizeOlmAttempt(ctx context.Context, a OlmSource, id string) 
 		perAccount[c.Principal] += int64(len(c.Envelope))
 	}
 	var global int64
-	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(octet_length(copy)),0) FROM olm_deliveries WHERE state='pending'`).Scan(&global); e != nil {
+	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(copy_bytes),0) FROM olm_deliveries WHERE state='pending'`).Scan(&global); e != nil {
 		return empty, nil, e
 	}
 	s.notePendingUsage(global)
@@ -650,7 +650,7 @@ func (s *Store) finalizeOlmAttempt(ctx context.Context, a OlmSource, id string) 
 		// a sender that is never acknowledged or as a recipient that never
 		// reads (a self-send fans out to all of its own devices).
 		var sent int64
-		if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(octet_length(copy)),0) FROM olm_deliveries WHERE sender=$1 AND state='pending' AND NOT control`, a.Principal).Scan(&sent); e != nil {
+		if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(copy_bytes),0) FROM olm_deliveries WHERE sender=$1 AND state='pending' AND NOT control`, a.Principal).Scan(&sent); e != nil {
 			return empty, nil, e
 		}
 		if sent+incoming > OlmPendingSenderBytes {
@@ -663,7 +663,7 @@ func (s *Store) finalizeOlmAttempt(ctx context.Context, a OlmSource, id string) 
 		sort.Strings(principals)
 		for _, p := range principals {
 			var held int64
-			if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(octet_length(copy)),0) FROM olm_deliveries WHERE principal=$1 AND state='pending'`, p).Scan(&held); e != nil {
+			if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(copy_bytes),0) FROM olm_deliveries WHERE principal=$1 AND state='pending'`, p).Scan(&held); e != nil {
 				return empty, nil, e
 			}
 			if held+perAccount[p] > pendingLimit(OlmPendingAccountBytes, false) {
@@ -676,7 +676,7 @@ func (s *Store) finalizeOlmAttempt(ctx context.Context, a OlmSource, id string) 
 		// chat-sized backlog past the chat caps (Task 4 fix review P2-A).
 		// A full rekey of the largest encrypted channel is a few hundred KiB.
 		var sent int64
-		if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(octet_length(copy)),0) FROM olm_deliveries WHERE sender=$1 AND state='pending' AND control`, a.Principal).Scan(&sent); e != nil {
+		if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(copy_bytes),0) FROM olm_deliveries WHERE sender=$1 AND state='pending' AND control`, a.Principal).Scan(&sent); e != nil {
 			return empty, nil, e
 		}
 		if sent+incoming > OlmPendingSenderControlBytes {
@@ -684,7 +684,7 @@ func (s *Store) finalizeOlmAttempt(ctx context.Context, a OlmSource, id string) 
 		}
 		for p, n := range perAccount { // a control has exactly one target
 			var held int64
-			if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(octet_length(copy)),0) FROM olm_deliveries WHERE principal=$1 AND state='pending' AND control`, p).Scan(&held); e != nil {
+			if e = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(copy_bytes),0) FROM olm_deliveries WHERE principal=$1 AND state='pending' AND control`, p).Scan(&held); e != nil {
 				return empty, nil, e
 			}
 			if held+n > OlmPendingAccountControlBytes {
@@ -695,7 +695,7 @@ func (s *Store) finalizeOlmAttempt(ctx context.Context, a OlmSource, id string) 
 	for _, c := range copies {
 		var count int
 		var size int64
-		if e = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(octet_length(copy)),0) FROM olm_deliveries WHERE device_id=$1 AND state='pending'`, c.Device).Scan(&count, &size); e != nil {
+		if e = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(copy_bytes),0) FROM olm_deliveries WHERE device_id=$1 AND state='pending'`, c.Device).Scan(&count, &size); e != nil {
 			return empty, nil, e
 		}
 		copyLimit := OlmPendingDeviceCopies

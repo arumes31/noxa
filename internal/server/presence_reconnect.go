@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"time"
@@ -161,6 +162,13 @@ func (p *presenceTracker) dropKept(key, clientID string) {
 	defer p.mu.Unlock()
 	if kept, ok := p.updating[key]; ok && kept.ghost.ClientID == clientID {
 		delete(p.updating, key)
+	}
+	// Linked devices attach deviceID after restoreResumedSession runs, so the
+	// key passed here may be the signing-key form instead of the deviceID form.
+	for k, kept := range p.updating {
+		if kept.ghost.ClientID == clientID {
+			delete(p.updating, k)
+		}
 	}
 	delete(p.departures, clientID)
 }
@@ -424,7 +432,7 @@ func (s *TCPServer) expireUpdatingDeparture(key, clientID, uniqueID, nickname st
 	if hidden {
 		// An invisible member's leave is admin-only (381), as in onDisconnect.
 		// Role snapshots filter it per recipient; the legacy event names nobody.
-		s.broadcastToAdmins(eventUserLeft, userEvent{ClientID: clientID}, uniqueID)
+		s.broadcastToAdmins(context.Background(), eventUserLeft, userEvent{ClientID: clientID}, uniqueID)
 		return
 	}
 	s.broadcastEvent(eventUserLeft, userEvent{ClientID: clientID, UniqueID: uniqueID, Nickname: nickname})

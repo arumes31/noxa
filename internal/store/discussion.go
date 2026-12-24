@@ -39,7 +39,8 @@ func (s *Store) Discussion(ctx context.Context, r netproto.DiscussionRequest, ui
 	if r.Tags == nil {
 		r.Tags = []string{}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	readOnly := r.Action == "list" || r.Action == "history" || r.Action == "state"
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: readOnly})
 	if err != nil {
 		return out, err
 	}
@@ -58,7 +59,7 @@ func (s *Store) Discussion(ctx context.Context, r netproto.DiscussionRequest, ui
 		out.Forum, out.Tags = r.Forum, r.Tags
 		out.AutoArchiveHours = r.AutoArchiveHours
 	}
-	if out.AutoArchiveHours > 0 {
+	if !readOnly && out.AutoArchiveHours > 0 {
 		_, err = tx.ExecContext(ctx, `UPDATE discussion_threads SET archived=TRUE WHERE channel_id=$1 AND deleted_at IS NULL AND NOT archived AND last_activity_at <= NOW()-($2 * INTERVAL '1 hour')`, r.ChannelID, out.AutoArchiveHours)
 		if err != nil {
 			return out, err
@@ -91,7 +92,11 @@ func (s *Store) Discussion(ctx context.Context, r netproto.DiscussionRequest, ui
 	}
 	if r.ThreadID > 0 {
 		var archived bool
-		err = tx.QueryRowContext(ctx, `SELECT archived FROM discussion_threads WHERE id=$1 AND channel_id=$2 AND deleted_at IS NULL FOR UPDATE`, r.ThreadID, r.ChannelID).Scan(&archived)
+		lockClause := " FOR UPDATE"
+		if readOnly {
+			lockClause = ""
+		}
+		err = tx.QueryRowContext(ctx, `SELECT archived OR ($3 > 0 AND last_activity_at <= NOW()-($3 * INTERVAL '1 hour')) FROM discussion_threads WHERE id=$1 AND channel_id=$2 AND deleted_at IS NULL`+lockClause, r.ThreadID, r.ChannelID, out.AutoArchiveHours).Scan(&archived)
 		if err != nil {
 			return out, err
 		}
@@ -204,12 +209,20 @@ func (s *Store) Discussion(ctx context.Context, r netproto.DiscussionRequest, ui
 	if r.Action == "configure" {
 		r.Tags = []string{}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.channel_id,COALESCE(t.root_message_id,0),t.title,t.tags,t.author,t.archived,m.unique_id IS NOT NULL,COALESCE(m.subscribed,FALSE),COALESCE(m.subscribed,FALSE) AND COALESCE(m.last_read_id,0)<COALESCE((SELECT max(id) FROM discussion_messages WHERE thread_id=t.id AND deleted_at IS NULL),0),(SELECT count(*) FROM discussion_messages WHERE thread_id=t.id AND deleted_at IS NULL),extract(epoch FROM t.updated_at)::bigint,t.pinned,t.resolved FROM discussion_threads t LEFT JOIN discussion_members m ON m.thread_id=t.id AND m.unique_id=$2 WHERE t.channel_id=$1 AND t.deleted_at IS NULL AND ($3::bigint=0 OR t.id=$3) AND ($3::bigint>0 OR (t.archived=$4 AND ($5::bigint=0 OR t.pinned<$7 OR (t.pinned=$7 AND t.id<$5)))) AND ($3::bigint>0 OR t.tags @> $6::text[]) AND (NOT $8 OR COALESCE(m.subscribed,FALSE)) ORDER BY t.pinned DESC,t.id DESC LIMIT 51`, r.ChannelID, uid, r.ThreadID, r.Archived, func() int64 {
+	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.channel_id,COALESCE(t.root_message_id,0),t.title,t.tags,t.author,
+		(t.archived OR ($9 > 0 AND t.last_activity_at <= NOW()-($9 * INTERVAL '1 hour'))),
+		m.unique_id IS NOT NULL,COALESCE(m.subscribed,FALSE),
+		COALESCE(m.subscribed,FALSE) AND COALESCE(m.last_read_id,0)<COALESCE(stats.latest_id,0),
+		COALESCE(stats.msg_count,0),extract(epoch FROM t.updated_at)::bigint,t.pinned,t.resolved
+		FROM discussion_threads t
+		LEFT JOIN discussion_members m ON m.thread_id=t.id AND m.unique_id=$2
+		LEFT JOIN LATERAL (SELECT max(id) AS latest_id, count(*) AS msg_count FROM discussion_messages WHERE thread_id=t.id AND deleted_at IS NULL) stats ON TRUE
+		WHERE t.channel_id=$1 AND t.deleted_at IS NULL AND ($3::bigint=0 OR t.id=$3) AND ($3::bigint>0 OR ((t.archived OR ($9 > 0 AND t.last_activity_at <= NOW()-($9 * INTERVAL '1 hour')))=$4 AND ($5::bigint=0 OR t.pinned<$7 OR (t.pinned=$7 AND t.id<$5)))) AND ($3::bigint>0 OR t.tags @> $6::text[]) AND (NOT $8 OR COALESCE(m.subscribed,FALSE)) ORDER BY t.pinned DESC,t.id DESC LIMIT 51`, r.ChannelID, uid, r.ThreadID, r.Archived, func() int64 {
 		if r.ThreadID > 0 {
 			return 0
 		}
 		return r.BeforeID
-	}(), pq.Array(r.Tags), r.BeforePinned, r.Action == "list" && r.Subscribed)
+	}(), pq.Array(r.Tags), r.BeforePinned, r.Action == "list" && r.Subscribed, out.AutoArchiveHours)
 	if err != nil {
 		return out, err
 	}

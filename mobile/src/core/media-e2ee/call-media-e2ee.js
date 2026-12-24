@@ -110,6 +110,7 @@ export function advertisesScreenSub(description) {
  * reject signal(); the caller closes this sub-connection, never the call.
  */
 export class ScreenSubReceiver {
+    #gen = 0;
     constructor({ e2ee, config, peerClientID, send, onTrack = () => {}, onClose = () => {}, createPeer = c => new RTCPeerConnection(c) }) {
         Object.assign(this, { e2ee, config, peerClientID, send, onTrack, onClose, createPeer });
         this.pc = null;
@@ -130,7 +131,9 @@ export class ScreenSubReceiver {
 
     async #offer(sdp) {
         this.close();
+        const gen = this.#gen;
         const config = await this.config(); // may fetch the current relay lease
+        if (gen !== this.#gen) return;
         const pc = this.e2ee.protectPeer(this.createPeer(this.e2ee.peerConfig(config)));
         Object.assign(this, { pc, remote: [], remoteCount: 0, local: [], localCount: 0, sent: false });
         pc.onicecandidate = event => {
@@ -170,6 +173,7 @@ export class ScreenSubReceiver {
     }
 
     close() {
+        this.#gen++;
         const pc = this.pc;
         if (!pc) return;
         this.pc = null;

@@ -200,23 +200,32 @@ func (s *TCPServer) handleJoinChannel(ctx context.Context, client *Client, f *ne
 	}
 	// A password that already verified for this hash skips the KDF, so a
 	// member who knows it cannot hold the two shared KDF slots by rejoining.
-	if passwordHash != "" && !s.verifiedSecrets.known(passwordHash, msg.Password) {
+	// Still check lockouts so a locked-out caller cannot probe the cache.
+	if passwordHash != "" {
 		source := auth.LoginFailureScope("channel:"+auth.SourceAddressKey(remoteIP(client.Conn)), "")
 		principal := auth.LoginFailureScope("channel", fmt.Sprintf("%s:%d", client.UniqueID, msg.ChannelID))
-		attempt, allowed, busy := s.channelPasswordLimiter.ReservePassword(source, principal)
-		if busy {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, netproto.ReasonServerBusy)
+		if s.verifiedSecrets.known(passwordHash, msg.Password) {
+			attempt, allowed := s.channelPasswordLimiter.ReserveSignature(source, principal)
+			if !allowed {
+				return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "too many channel password attempts, try again later")
+			}
+			attempt.Cancel()
+		} else {
+			attempt, allowed, busy := s.channelPasswordLimiter.ReservePassword(source, principal)
+			if busy {
+				return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, netproto.ReasonServerBusy)
+			}
+			if !allowed {
+				return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "too many channel password attempts, try again later")
+			}
+			// No policy or metadata lock is held during the expensive KDF.
+			if err := auth.VerifyPassword(msg.Password, passwordHash); err != nil {
+				attempt.Fail()
+				return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "invalid channel password")
+			}
+			attempt.Succeed(principal)
+			s.verifiedSecrets.remember(passwordHash, msg.Password)
 		}
-		if !allowed {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "too many channel password attempts, try again later")
-		}
-		// No policy or metadata lock is held during the expensive KDF.
-		if err := auth.VerifyPassword(msg.Password, passwordHash); err != nil {
-			attempt.Fail()
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, "invalid channel password")
-		}
-		attempt.Succeed(principal)
-		s.verifiedSecrets.remember(passwordHash, msg.Password)
 	}
 	return s.roleAction(ctx, client, msg.ChannelID, authorization.Connect, func(ctx context.Context) error {
 		return s.joinChannelAllowed(ctx, client, msg, passwordHash)

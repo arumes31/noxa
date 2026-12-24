@@ -241,6 +241,15 @@ func (s *Store) PinChatMessage(ctx context.Context, channelID, messageID int64, 
 		fmt.Sprintf("pins:%d", channelID)); err != nil {
 		return fmt.Errorf("locking pins: %w", err)
 	}
+	// Lock the live message so concurrent delete cannot leave a pinned tombstone.
+	var live bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM chat_messages WHERE id = $1 AND channel_id = $2 AND deleted_at IS NULL FOR SHARE)`,
+		messageID, channelID).Scan(&live); err != nil {
+		return fmt.Errorf("checking message before pin: %w", err)
+	}
+	if !live {
+		return sql.ErrNoRows
+	}
 	var count int
 	var already bool
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(bool_or(message_id = $2), false)

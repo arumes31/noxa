@@ -234,7 +234,7 @@ func (c *rateController) increase(now time.Time) int {
 		packetsPerFrame := math.Ceil(bitsPerFrame / (1200 * 8))
 		expectedPacketSizeBits := bitsPerFrame / packetsPerFrame
 
-		responseTime := 100*time.Millisecond + c.latestRTT
+		responseTime := max(time.Millisecond, 100*time.Millisecond+c.latestRTT)
 		alpha := 0.5 * math.Min(float64(now.Sub(c.lastUpdate).Milliseconds())/float64(responseTime.Milliseconds()), 1.0)
 		increase := int(math.Max(1000.0, alpha*expectedPacketSizeBits))
 		c.lastUpdate = now

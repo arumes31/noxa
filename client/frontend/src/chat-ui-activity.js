@@ -7,10 +7,11 @@ import { encryptionBadge } from "./message-encryption.js";
 import { closeDialog, isCurrentServerDialog, mountServerDialog } from "./modal.js";
 import { captureScope } from "./scoped-actions.js";
 import { t } from "./i18n.js";
-import { V, $, app, PAGE, store, unread, pmTabs, flashMsg, setView, openChannelTab } from "./chat-ui.js";
+import { V, $, app, PAGE, view, store, unread, pmTabs, flashMsg, setView, openChannelTab } from "./chat-ui.js";
 import { getStore, activeKey, activeChannelID, readChatServerScope, chatServerIsCurrent, subscribed, normalize, attribute, persistSettings } from "./chat-ui-helpers.js";
 import { encryptionBadgeElement, renderBody } from "./chat-ui-render.js";
-import { renderSharedRichText } from "./chat-ui-attachments.js";
+import { ensureHistory, jumpToMessage } from "./chat-ui-history.js";
+import { renderSharedRichText, bindSharedLinks } from "./chat-ui-attachments.js";
 import { readDMHistoryScope, dmHistoryScopeIsCurrent, dmOwnerIsCurrent, getDMOwner, callDMHistory, knownPeerName, peerName, openPM, renderTabs, dmMsg } from "./chat-ui-views.js";
 
 export function unreadFor(chID) {
@@ -48,8 +49,10 @@ export function unreadMessageReferences() {
     return channels.concat([...pmTabs.values()].filter(peer => peer.unread > 0).map(peer => ({ kind: "dm", peer_id: peer.uid, name: peer.nick, count: peer.unread })));
 }
 
-// Historical jumps open an authenticated context window without splicing a
-// disconnected old page into the live store (which would create paging gaps).
+// A channel message is shown in its own log when that log is on screen or can
+// be opened without a new subscription: the window around it (601) keeps the
+// store free of paging gaps. Everything else opens an authenticated context
+// dialog.
 export async function jumpMessageReference(reference, options = {}) {
     const destinationCurrent = () => !options.isCurrent || options.isCurrent();
     if (!destinationCurrent()) return;
@@ -78,7 +81,20 @@ export async function jumpMessageReference(reference, options = {}) {
     if (!(page.messages || []).some(message => message.id === targetID && !message.deleted && message.enc_verified)) {
         V().toast(t("messages.notFound"), "warn", "alert", { bypassDND: !!options.continueConversation }); return;
     }
-    if (!isPrivateGroupActive() && $("chat-log").getClientRects().length && channelID === (activeChannelID() || 0) && flashMsg(targetID)) return;
+    // No channel on screen (a DM, the join view) is not the global chat.
+    const onScreen = () => !isPrivateGroupActive() && $("chat-log").getClientRects().length
+        && (channelID ? channelID === activeChannelID() : view.kind === "global");
+    // A private group on screen stays: its reader did not ask to leave it.
+    if (options.continueConversation && !onScreen() && !isPrivateGroupActive() && (!channelID || subscribed(channelID))) {
+        if (channelID) await openChannelTab(channelID); else setView({ kind: "global" });
+    }
+    if (onScreen()) {
+        if (flashMsg(targetID)) return;
+        await ensureHistory(activeKey());
+        if (!chatServerIsCurrent(scope) || !destinationCurrent()) return;
+        if (onScreen() && await jumpToMessage(targetID, "", destinationCurrent)) return;
+        if (!chatServerIsCurrent(scope) || !destinationCurrent()) return;
+    }
     const messages = [...page.messages].reverse().map(message => attribute(normalize(message, channelID)));
     const name = V().state.channels.find(channel => Number(channel.ChannelID) === channelID)?.Name || (channelID ? `#${channelID}` : "Global");
     showMessageReferenceContext(name, messages, messages.find(message => message.id === targetID), options.continueConversation
@@ -90,6 +106,7 @@ function showMessageReferenceContext(name, messages, target, continueConversatio
     const box = document.createElement("section"); box.className = "dlg message-tools-dialog";
     const heading = document.createElement("h2"); heading.textContent = name;
     const list = document.createElement("div"); list.className = "message-tools-list";
+    bindSharedLinks(list);
     for (const message of messages) {
         const row = document.createElement("article"); row.className = "message-tool-result"; row.dataset.messageId = String(message.id);
         const author = document.createElement("strong"); author.textContent = message.from || "?";

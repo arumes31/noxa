@@ -514,11 +514,13 @@ func (f *timingFixture) renegotiate(subscriber string) {
 
 func outputTrackID(kind timingKind) string { return slotTrackID("pub", kind.slot) }
 
-// assertPublisherMapping checks every SR the viewer received for the source
+// assertPublisherMapping checks every SR the viewer received for the source,
+// from the first publisher-clock one on (see publisherReports),
 // lies on the publisher's own NTP<->RTP line (shifted by the outbound offset)
 // and carries the publisher's clock, not the server's.
 func assertPublisherMapping(t *testing.T, s *timingSource, reports []timingSR, offset uint32) {
 	t.Helper()
+	reports = publisherReports(reports)
 	if len(reports) == 0 {
 		t.Fatal("viewer received no sender reports")
 	}
@@ -536,6 +538,19 @@ func assertPublisherMapping(t *testing.T, s *timingSource, reports []timingSR, o
 	}
 }
 
+// publisherReports drops the SRs sent before the server had a publisher
+// mapping: until the publisher's first SR arrives the server reports against
+// its own clock (serverClockReport), which on a loaded runner can reach the
+// viewer first. Every report after the first publisher-clock one is kept.
+func publisherReports(reports []timingSR) []timingSR {
+	for i, r := range reports {
+		if ntp.ToTime(r.report.NTPTime).Sub(r.at) > timingTestClockOffset/2 {
+			return reports[i:]
+		}
+	}
+	return nil
+}
+
 // Every media kind keeps the publisher's capture-time mapping end to end over
 // real ICE/DTLS/SRTP: publisher -> production engine/router -> receiver.
 func TestSenderReportsPreservePublisherCaptureMapping(t *testing.T) {
@@ -545,7 +560,7 @@ func TestSenderReportsPreservePublisherCaptureMapping(t *testing.T) {
 			viewer := f.addViewer(t, "viewer")
 			id := outputTrackID(kind)
 			timingWait(t, "media at viewer", 10*time.Second, func() bool { return viewer.count(id) > 10 })
-			timingWait(t, "sender reports at viewer", 10*time.Second, func() bool { return len(viewer.srs(id)) >= 2 })
+			timingWait(t, "sender reports at viewer", 10*time.Second, func() bool { return len(publisherReports(viewer.srs(id))) >= 2 })
 			// Audio is untranslated and a first video watch keeps offset zero.
 			assertPublisherMapping(t, f.sources[0], viewer.srs(id), 0)
 

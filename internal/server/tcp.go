@@ -1784,7 +1784,7 @@ func (s *TCPServer) onDisconnect(client *Client) {
 		case wasInvisible:
 			// Invisible users were never visible to non-admins; their leave
 			// is admin-only too (381).
-			s.broadcastToAdmins(eventUserLeft, userEvent{
+			s.broadcastToAdmins(context.Background(), eventUserLeft, userEvent{
 				ClientID: client.ID,
 				UniqueID: client.UniqueID,
 				Nickname: client.nickname(),

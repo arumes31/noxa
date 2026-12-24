@@ -222,7 +222,7 @@ export function securitySettings(settings) {
     for (const [value, key] of [["auto", "security.auto"], ["off", "security.off"]]) { const option = el("option", t(key)); option.value = value; preference.append(option); }
     preference.value = settings.identity_key_protection === "off" ? "off" : "auto";
     const pending = el("p", t("security.storagePending"), "security-timing");
-    const updatePending = () => { pending.hidden = preference.value === (window.__noxa.state.settings.identity_key_protection === "off" ? "off" : "auto"); };
+    const updatePending = () => { pending.hidden = preference.value === (window.__noxa.state.settings?.identity_key_protection === "off" ? "off" : "auto"); };
     preference.onchange = () => { settings.identity_key_protection = preference.value; updatePending(); };
     updatePending(); prefLabel.append(preference);
     const storageWarning = el("p", t("security.storageWarning"), "warn"); storageWarning.hidden = true;

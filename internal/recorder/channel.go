@@ -215,7 +215,9 @@ func (s *channelCapture) stop() {
 		if active != nil {
 			// life.Lock above drained committed writes. Empty inputs have no
 			// output to finalize, even if their worker is still in startup.
-			if active.audioTap.lastSource.Load() == 0 && active.videoTap.tap.lastSource.Load() == 0 {
+			audioEmpty := active.audioTap == nil || active.audioTap.lastSource.Load() == 0
+			videoEmpty := active.videoTap == nil || active.videoTap.tap.lastSource.Load() == 0
+			if audioEmpty && videoEmpty {
 				active.discardEmpty.Store(true)
 			}
 			active.requestStop()
@@ -397,8 +399,18 @@ func (s *channelCapture) run(stopStartupCancellation func() bool) {
 			for source, child := range s.children {
 				select {
 				case <-child.session.done:
-					s.result = errors.Join(errors.New("recording source process exited unexpectedly"), child.session.result())
-					return
+					if err := child.session.result(); err != nil {
+						s.result = errors.Join(errors.New("recording source process exited unexpectedly"), err)
+						return
+					}
+					// Clean exit (e.g. -t MaxSeconds limit reached): finalize the
+					// track and keep recording other sources.
+					s.result = s.finishChild(child)
+					delete(s.children, source)
+					if s.result != nil {
+						return
+					}
+					continue
 				default:
 				}
 				// Audio is silent while muted; a short timeout would start a new
@@ -421,6 +433,18 @@ func (s *channelCapture) run(stopStartupCancellation func() bool) {
 				}
 			}
 		}
+	}
+}
+
+const maxManifestNotes = 64
+
+func (s *channelCapture) appendNote(note string) {
+	if len(s.manifest.Notes) < maxManifestNotes {
+		s.manifest.Notes = append(s.manifest.Notes, note)
+		return
+	}
+	if len(s.manifest.Notes) == maxManifestNotes {
+		s.manifest.Notes = append(s.manifest.Notes, "additional skipped sources omitted")
 	}
 }
 
@@ -504,7 +528,7 @@ func (s *channelCapture) consume(entry capturePacket) error {
 		}
 		s.skipped[source] = captureStream{entry.packet.SSRC, d.SourceEpoch}
 		s.owner.processes.logger.Warn("recording source skipped: unsupported video codec", zap.Int64("channel_id", s.channelID), zap.String("publisher", d.SenderID), zap.String("slot", d.Slot), zap.String("codec", d.Codec))
-		s.manifest.Notes = append(s.manifest.Notes, fmt.Sprintf("%s %s from %dms not recorded: unsupported video codec %q", d.SenderID, d.Slot, entry.at.Sub(s.started).Milliseconds(), d.Codec))
+		s.appendNote(fmt.Sprintf("%s %s from %dms not recorded: unsupported video codec %q", d.SenderID, d.Slot, entry.at.Sub(s.started).Milliseconds(), d.Codec))
 		return s.writeManifest()
 	}
 	if child == nil {
@@ -541,7 +565,7 @@ func (s *channelCapture) consume(entry capturePacket) error {
 			}
 			s.skipped[source] = captureStream{entry.packet.SSRC, d.SourceEpoch}
 			s.owner.processes.logger.Warn("recording source skipped: concurrent recording limit reached", zap.Int64("channel_id", s.channelID), zap.String("publisher", d.SenderID), zap.String("slot", d.Slot))
-			s.manifest.Notes = append(s.manifest.Notes, fmt.Sprintf("%s %s from %dms not recorded: concurrent recording limit reached", d.SenderID, d.Slot, entry.at.Sub(s.started).Milliseconds()))
+			s.appendNote(fmt.Sprintf("%s %s from %dms not recorded: concurrent recording limit reached", d.SenderID, d.Slot, entry.at.Sub(s.started).Milliseconds()))
 			return s.writeManifest()
 		}
 		if err != nil {
