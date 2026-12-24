@@ -107,6 +107,17 @@ test("one watched stream is a framed stage with measured stats over a resizable 
     await page.getByRole("button", { name: "Leave theater mode" }).click();
     await expect(page.locator("#chat-pane")).toHaveClass(/stage-split/);
     expect(await page.evaluate(() => window.__stage.gains.at(-1) ?? {})).toEqual({});
+
+    // The strip floats over the top edge of the stage and carries quality and stop.
+    const [stripBox, stageBox] = [await strip.boundingBox(), await stage.boundingBox()];
+    expect(Math.abs(stripBox.y - stageBox.y)).toBeLessThan(2);
+    expect(Math.abs(stripBox.width - stageBox.width)).toBeLessThan(2);
+    await expect(page.locator(".vtile .vtile-quality-button")).toBeHidden();
+    await strip.locator(".stage-info-quality").click();
+    await page.getByRole("menu").getByText("High", { exact: true }).click();
+    await expect(strip.locator(".stage-info-quality")).toHaveText("High", { timeout: 12000 });
+    await strip.getByRole("button", { name: "Stop watching", exact: true }).click();
+    await expect(stage).toHaveAttribute("data-stage", "none");
 });
 
 test("+ Add watches through the normal watch path and opens multiview", async ({ page }) => {
