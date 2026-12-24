@@ -1385,10 +1385,10 @@ export function initFilesUI() {
         if (env.type === "server_banner_changed") {
             loadServerBanner();
         } else if (env.type === "channel_icon_changed") {
-            const id = (env.data || {}).channel_id;
-            if (!id) return;
+            const id = Number((env.data || {}).channel_id);
+            if (!Number.isSafeInteger(id) || id <= 0) return;
             channelIcons.delete(id);
-            document.querySelectorAll(`#channel-tree .channel[data-chid="${id}"] .ch-icon`)
+            document.querySelectorAll(`#channel-tree .channel[data-chid="${CSS.escape(String(id))}"] .ch-icon`)
                 .forEach((el) => { delete el.dataset.iconFor; });
             decorateChannelIcons();
         }

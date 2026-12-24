@@ -111,4 +111,25 @@ func TestRunActivatesOnlyWithExactConfirmationAndDoesNotExposeSecrets(t *testing
 	if code != 0 || diagnostics.Len() != 0 || !strings.Contains(out.String(), `"state": "active"`) || strings.Contains(out.String(), "secret-") {
 		t.Fatalf("code=%d stdout=%s stderr=%s", code, &out, &diagnostics)
 	}
+
+	var envKeyOut, envKeyDiag bytes.Buffer
+	envKeyActivate := func(_ context.Context, _, _, keyFile, _ string, _ time.Duration) (store.RoleSetupReport, error) {
+		if keyFile != "/custom/chat_master.key" {
+			t.Fatalf("NOXA_CHAT_MASTER_KEY_FILE ignored: got %q", keyFile)
+		}
+		return store.RoleSetupReport{State: "active", Active: true}, nil
+	}
+	envWithFile := func(name string) string {
+		switch name {
+		case "NOXA_CHAT_MASTER_KEY_FILE":
+			return "/custom/chat_master.key"
+		case "NOXA_DATABASE_URL":
+			return "secret-dsn"
+		default:
+			return ""
+		}
+	}
+	if code := run(t.Context(), []string{"-owner-uid", "owner", "-activate", "-confirm", "ACTIVATE-ROLES-V1"}, envWithFile, &envKeyOut, &envKeyDiag, nil, envKeyActivate); code != 0 {
+		t.Fatalf("env key file activation failed: code=%d stderr=%s", code, &envKeyDiag)
+	}
 }

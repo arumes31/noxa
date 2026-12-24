@@ -598,8 +598,9 @@ func TestPrivateCallExpirySaveFailureRetriesBeforeRetiring(t *testing.T) {
 	}
 	// The retry (normally 10 s later) saves the current state.
 	env.srv.privateCallsMu.Lock()
-	env.srv.saveCallCleanup(env.srv.privateCalls[call.ID])
+	callCopy := env.srv.privateCalls[call.ID]
 	env.srv.privateCallsMu.Unlock()
+	env.srv.saveCallCleanup(callCopy)
 	if _, _, dirty := state(); dirty || stored().EndedAt == 0 {
 		t.Fatalf("retry did not save the end: dirty=%t stored=%+v", dirty, stored())
 	}

@@ -22,12 +22,13 @@ type BanRecord struct {
 	ExpiresAt *time.Time // nil = permanent
 }
 
-// ListBans returns all bans, newest first.
+// ListBans returns the most recent 500 bans, newest first.
 func (s *Store) ListBans(ctx context.Context) ([]BanRecord, error) {
 	const q = `SELECT b.id, b.ban_type, b.value, COALESCE(b.reason, ''),
 		          COALESCE(u.unique_id, ''), b.banned_at, b.expires_at
 		FROM bans b LEFT JOIN users u ON u.id = b.banned_by
-		ORDER BY b.id DESC`
+		ORDER BY b.id DESC
+		LIMIT 500`
 	rows, err := s.db.QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("listing bans: %w", err)

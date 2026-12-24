@@ -664,10 +664,20 @@ func (s *TCPServer) publishDeviceChange(action, principal, reason string, info n
 
 func (s *TCPServer) notifyDevices(principal string, event netproto.DeviceEvent) {
 	for _, c := range s.sessionsOf(principal) {
-		if err := s.writeMessage(c, netproto.MsgDeviceEvent, event); err != nil {
-			s.logger.Debug("device event delivery failed", zap.String("client_id", c.ID), zap.Error(err))
-		}
+		s.sendDeviceEventAsync(c, event, "device event delivery failed")
 	}
+}
+
+// sendDeviceEventAsync dispatches cross-device notifications off the caller's
+// goroutine so a slow peer cannot stall the sender or hold locks for writeCeiling.
+func (s *TCPServer) sendDeviceEventAsync(c *Client, event netproto.DeviceEvent, reason string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), roleWriteCeiling)
+		defer cancel()
+		if err := s.writeMessageInContext(ctx, c, netproto.MsgDeviceEvent, event); err != nil {
+			s.logger.Debug(reason, zap.String("client_id", c.ID), zap.Error(err))
+		}
+	}()
 }
 
 func (s *TCPServer) handleLinkCreate(ctx context.Context, client *Client) error {

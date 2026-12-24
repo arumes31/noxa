@@ -41,7 +41,11 @@ func run(ctx context.Context, args []string, env func(string) string, out, diagn
 	timeout := flags.Duration("query-timeout", 10*time.Second, "maximum inspection query duration after connecting")
 	activateRoles := flags.Bool("activate", false, "prepare and activate roles-v1 while the server is stopped")
 	confirmation := flags.String("confirm", "", "required activation phrase")
-	keyFile := flags.String("chat-master-key-file", "./data/keys/chat_master.key", "chat KEK ring used to rotate scope keys")
+	defaultKeyFile := "./data/keys/chat_master.key"
+	if envKeyFile := strings.TrimSpace(env("NOXA_CHAT_MASTER_KEY_FILE")); envKeyFile != "" {
+		defaultKeyFile = envKeyFile
+	}
+	keyFile := flags.String("chat-master-key-file", defaultKeyFile, "chat KEK ring used to rotate scope keys")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			_, err := fmt.Fprintln(out, "Usage: role-setup -owner-uid <unique-id> [-query-timeout 10s]\n"+

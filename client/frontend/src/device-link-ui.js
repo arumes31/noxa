@@ -25,13 +25,27 @@ function button(label, className, onClick) {
 
 // watchHistoryCopy announces the outcome of a background history copy. It
 // outlives the dialog, which may be closed while the copy uploads.
+const historyWatchers = new Map();
+
 function watchHistoryCopy(deviceID) {
+    historyWatchers.get(deviceID)?.();
+    let active = true;
     const stop = window.runtime.EventsOn("device_history", event => {
-        if (!event || event.device_id !== deviceID || event.state === "progress") return;
+        if (!active || !event || event.device_id !== deviceID || event.state === "progress") return;
+        active = false;
+        historyWatchers.delete(deviceID);
         if (typeof stop === "function") stop();
         if (event.state === "done") window.__noxa.toast(t("devices.historyDone", { messages: event.messages }));
         else window.__noxa.toast(t("devices.historyFailed", { error: event.error || "" }), "warn");
     });
+    if (typeof stop === "function") {
+        historyWatchers.set(deviceID, () => {
+            if (!active) return;
+            active = false;
+            historyWatchers.delete(deviceID);
+            stop();
+        });
+    }
 }
 
 export function openDeviceLinkDialog({ quickGuide = false, fromHelp = false } = {}) {

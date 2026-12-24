@@ -38,6 +38,12 @@ func monitorPassiveHotkey(
 
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
+	// Hoist static virtual-key lookup; physical scan codes depend on the active layout.
+	var staticVK uintptr
+	staticOK := false
+	if key&physicalScanKey == 0 {
+		staticVK, staticOK = windowsVirtualKey(key)
+	}
 	down := false
 	for {
 		select {
@@ -47,7 +53,11 @@ func monitorPassiveHotkey(
 			}
 			return nil
 		case <-ticker.C:
-			pressed := windowsChordPressed(mods, key)
+			vk, ok := staticVK, staticOK
+			if key&physicalScanKey != 0 {
+				vk, ok = windowsVirtualKey(key)
+			}
+			pressed := ok && windowsChordPressedVK(mods, vk)
 			if pressed == down {
 				continue
 			}
@@ -63,7 +73,11 @@ func monitorPassiveHotkey(
 
 func windowsChordPressed(mods []hotkey.Modifier, key hotkey.Key) bool {
 	vk, ok := windowsVirtualKey(key)
-	if !ok || !keyPressed(vk) {
+	return ok && windowsChordPressedVK(mods, vk)
+}
+
+func windowsChordPressedVK(mods []hotkey.Modifier, vk uintptr) bool {
+	if !keyPressed(vk) {
 		return false
 	}
 	for _, mod := range mods {

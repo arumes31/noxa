@@ -72,7 +72,7 @@ The signed transcript is UTF-8 concatenated byte-length-prefixed fields
 signature. After the signing public-key field comes decimal key count, then each ordered ID and key.
 `Bundle.Transcript()` and `bundleTranscript()` share fixed UTF-8 fixtures. JSON
 field ordering/escaping is irrelevant. X25519 canonical encodings and low-order
-points are checked with Go `crypto/ecdh` and pinned `@noble/curves` 2.4.0; Ed25519
+points are checked with Go `crypto/ecdh` and pinned `@noble/curves` 2.5.0; Ed25519
 points use `filippo.io/edwards25519` and noble. No custom curve arithmetic or
 alternative session protocol was added. The PWA distributes both noble MIT
 notices in `olm-directory-licenses.txt`, verified in the packaged browser test.

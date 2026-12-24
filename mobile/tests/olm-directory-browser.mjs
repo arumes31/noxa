@@ -19,8 +19,8 @@ test(
             path.join(root, "web/app/olm-directory-licenses.txt"),
             "utf8",
         );
-        assert.match(notices, /@noble\/curves 2\.4\.0/);
-        assert.match(notices, /@noble\/hashes 2\.4\.0/);
+        assert.match(notices, /@noble\/curves 2\.5\.0/);
+        assert.match(notices, /@noble\/hashes 2\.5\.0/);
         assert.equal(
             (notices.match(/Permission is hereby granted/g) || []).length,
             2,

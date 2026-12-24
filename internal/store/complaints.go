@@ -39,7 +39,7 @@ func (s *Store) AddComplaint(ctx context.Context, reporter, target, reason strin
 	// count-and-insert sequence with a transaction-scoped advisory lock. A hash
 	// collision can only make two reporters wait for one another; it cannot
 	// weaken the per-reporter cap.
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, reporter); err != nil {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('complaints:' || $1, 0))`, reporter); err != nil {
 		return fmt.Errorf("locking complaint reporter: %w", err)
 	}
 	var open int

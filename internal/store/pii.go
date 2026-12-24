@@ -58,9 +58,8 @@ func LoadOrCreatePIICipher(path string) (*PIICipher, error) {
 		if len(key) > 0 {
 			return NewPIICipher(key)
 		}
-		// Empty: creation below crashed before writing. No data can be
-		// encrypted under an empty key, so replace it instead of refusing
-		// every later start.
+		// Pre-existing empty file (e.g. crash from an older version): atomic
+		// temp+Link creation below never publishes an empty file.
 		_ = rf.Close()
 		if err := os.Remove(path); err != nil {
 			return nil, fmt.Errorf("removing empty PII key: %w", err)
@@ -70,21 +69,25 @@ func LoadOrCreatePIICipher(path string) (*PIICipher, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("reading PII key: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dirPath := filepath.Dir(path)
+	if err := os.MkdirAll(dirPath, 0o700); err != nil {
 		return nil, fmt.Errorf("creating PII key directory: %w", err)
 	}
 	newKey := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, newKey); err != nil {
 		return nil, fmt.Errorf("generating PII key: %w", err)
 	}
-	// #nosec G304 -- path is the same administrator-selected key location;
-	// O_EXCL prevents replacing an existing key.
-	wf, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// Stage to a temp file and publish with os.Link so concurrent starters
+	// cannot observe a half-written file or split across two keys.
+	wf, err := os.CreateTemp(dirPath, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return LoadOrCreatePIICipher(path)
-		}
 		return nil, fmt.Errorf("creating PII key: %w", err)
+	}
+	tmpPath := wf.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := wf.Chmod(0o600); err != nil {
+		_ = wf.Close()
+		return nil, fmt.Errorf("setting PII key permissions: %w", err)
 	}
 	if _, err := wf.Write(newKey); err != nil {
 		_ = wf.Close()
@@ -97,8 +100,15 @@ func LoadOrCreatePIICipher(path string) (*PIICipher, error) {
 	if err := wf.Close(); err != nil {
 		return nil, fmt.Errorf("closing PII key: %w", err)
 	}
+	if err := os.Link(tmpPath, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return LoadOrCreatePIICipher(path)
+		}
+		return nil, fmt.Errorf("creating PII key: %w", err)
+	}
 	if runtime.GOOS != "windows" {
-		dir, err := os.Open(filepath.Dir(path))
+		// #nosec G304 -- dirPath is filepath.Dir of the configured PII key file path.
+		dir, err := os.Open(dirPath)
 		if err != nil {
 			return nil, fmt.Errorf("opening PII key directory for sync: %w", err)
 		}

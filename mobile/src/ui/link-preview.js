@@ -93,7 +93,6 @@ export function linkPreview(session, url, conversation) {
         if (result) fill(card, url, result);
         else card.remove();
     }, () => {
-        remember(url, null);
         card.remove();
     });
     return card;

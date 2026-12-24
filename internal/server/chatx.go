@@ -429,13 +429,9 @@ func (s *TCPServer) routeScopedChat(ctx context.Context, client *Client, msg net
 	// Decrypt with the generation the sender named (validated by the caller).
 	// The server holds the scope keys so it can moderate; the plaintext lives
 	// only for the length of this function.
-	plain := msg.Text
-	if msg.Enc {
-		p, err := s.chatKeys.open(ctx, channelID, msg.KeyID, msg.Text)
-		if err != nil {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "message decryption failed (stale key?)")
-		}
-		plain = p
+	plain, err := s.chatKeys.open(ctx, channelID, msg.KeyID, msg.Text)
+	if err != nil {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "message decryption failed (stale key?)")
 	}
 
 	// (640) cap UTF-8 bytes, not runes, so wire/storage cost is predictable.
@@ -860,6 +856,13 @@ func mentionsNickname(lowerBody, nickname string) bool {
 		if i < 0 {
 			return false
 		}
+		if i > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(rest[:i])
+			if isMentionTokenRune(prev) {
+				rest = rest[i+len(needle):]
+				continue
+			}
+		}
 		rest = rest[i+len(needle):]
 		next, _ := utf8.DecodeRuneInString(rest)
 		if rest == "" || !isMentionTokenRune(next) {
@@ -911,7 +914,7 @@ func (s *TCPServer) parseMentions(ctx context.Context, client *Client, channelID
 	mentionAll := false
 	if mentionRe.MatchString(body) {
 		lower := strings.ToLower(body)
-		if strings.Contains(lower, "@channel") || strings.Contains(lower, "@here") || strings.Contains(lower, "@everyone") {
+		if mentionsNickname(lower, "channel") || mentionsNickname(lower, "here") || mentionsNickname(lower, "everyone") {
 			mentionAll = s.roleAllowed(ctx, client, channelID, authorization.MentionEveryone)
 		}
 	}
@@ -1134,6 +1137,17 @@ func (s *TCPServer) handleChatEdit(ctx context.Context, client *Client, f *netpr
 	if !msg.Enc {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodePermissionDenied, errPlaintextChat)
 	}
+	if len(msg.NewText) > maxChatBytes {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "message too large")
+	}
+	if s.chatRate != nil {
+		if allowed, retry := s.chatRate.allowWithRetry(client.UniqueID, time.Now(), s.chatActionLimit(ctx, client)); !allowed {
+			return s.writeMessage(client, netproto.MsgError, netproto.Error{
+				Code: errCodeMalformed, Message: "chat rate limit exceeded",
+				OriginType: uint16(requestOrigin(ctx)), RetryAfterMS: retry.Milliseconds() + 1,
+			})
+		}
+	}
 	stored, err := s.deps.Chat.GetChatMessage(ctx, msg.MessageID)
 	if err != nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "message lookup failed")
@@ -1151,22 +1165,18 @@ func (s *TCPServer) chatEditAllowed(ctx context.Context, client *Client, msg net
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "chat key manager unavailable")
 	}
 
-	plain := msg.NewText
-	if msg.Enc {
-		// Mirror handleChatSend: an edit under a rotated generation would
-		// otherwise fail deep in the pipeline with a confusing error.
-		currentID, _, err := s.chatKeys.current(ctx, stored.ChannelID)
-		if err != nil {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "no chat key for this channel yet — rejoin the channel")
-		}
-		if msg.KeyID != currentID {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "stale chat key for channel (key rotated; wait for re-key)")
-		}
-		p, err := s.chatKeys.open(ctx, stored.ChannelID, msg.KeyID, msg.NewText)
-		if err != nil {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "message decryption failed (stale key?)")
-		}
-		plain = p
+	// Mirror handleChatSend: an edit under a rotated generation would
+	// otherwise fail deep in the pipeline with a confusing error.
+	currentID, _, err := s.chatKeys.current(ctx, stored.ChannelID)
+	if err != nil {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "no chat key for this channel yet — rejoin the channel")
+	}
+	if msg.KeyID != currentID {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "stale chat key for channel (key rotated; wait for re-key)")
+	}
+	plain, err := s.chatKeys.open(ctx, stored.ChannelID, msg.KeyID, msg.NewText)
+	if err != nil {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "message decryption failed (stale key?)")
 	}
 	isPoll := false
 	if backend, ok := s.deps.Chat.(pollStore); ok {
@@ -1189,16 +1199,7 @@ func (s *TCPServer) chatEditAllowed(ctx context.Context, client *Client, msg net
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, err.Error())
 	}
 
-	// The plaintext escape hatch never reaches storage or the relay: the
-	// server seals before both, exactly as it does on the send path.
 	bodyEnc, keyID := msg.NewText, msg.KeyID
-	if !msg.Enc {
-		id, ct, err := s.chatKeys.seal(ctx, stored.ChannelID, plain)
-		if err != nil {
-			return s.sendErrorFor(client, requestOrigin(ctx), errCodeUnavailable, "chat key unavailable")
-		}
-		bodyEnc, keyID = ct, id
-	}
 
 	version, err := s.deps.Chat.EditChatMessage(ctx, msg.MessageID, bodyEnc, keyID, msg.ExpectedVersion)
 	if errors.Is(err, store.ErrChatEditConflict) {
@@ -1302,6 +1303,9 @@ func (s *TCPServer) chatPinAllowed(ctx context.Context, client *Client, msg netp
 			return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "message is not in this channel")
 		}
 		if err := s.deps.Chat.PinChatMessage(ctx, msg.ChannelID, msg.MessageID, client.UniqueID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return s.sendErrorFor(client, requestOrigin(ctx), errCodeNotFound, "message not found")
+			}
 			if errors.Is(err, store.ErrPinLimit) {
 				return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, err.Error())
 			}
@@ -1388,6 +1392,14 @@ func (s *TCPServer) handleChatReact(ctx context.Context, client *Client, f *netp
 	}
 	if msg.Emoji == "" || utf8.RuneCountInString(msg.Emoji) > 32 {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "invalid emoji")
+	}
+	if s.chatRate != nil {
+		if allowed, retry := s.chatRate.allowWithRetry(client.UniqueID, time.Now(), s.chatActionLimit(ctx, client)); !allowed {
+			return s.writeMessage(client, netproto.MsgError, netproto.Error{
+				Code: errCodeMalformed, Message: "chat rate limit exceeded",
+				OriginType: uint16(requestOrigin(ctx)), RetryAfterMS: retry.Milliseconds() + 1,
+			})
+		}
 	}
 	stored, err := s.deps.Chat.GetChatMessage(ctx, msg.MessageID)
 	if err != nil {
@@ -1501,6 +1513,10 @@ func (s *TCPServer) relaySessionTyping(ctx context.Context, client *Client, f *n
 		})
 		return nil
 	}
+	data.ChannelID = 0
+	if client.userID() == 0 && client.currentDeviceID() == "" && msg.ToUniqueID != client.uniqueID() && !s.guestSharesScope(ctx, client, msg.ToUniqueID) {
+		return nil
+	}
 	payload, err := eventEnvelope(eventTyping, data)
 	if err != nil {
 		return err
@@ -1520,6 +1536,12 @@ func (s *TCPServer) handleChatDelivered(ctx context.Context, client *Client, f *
 	if err := netproto.Decode(f, &msg); err != nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "malformed chat_delivered: "+err.Error())
 	}
+	if msg.ClientMsgID == "" {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "invalid receipt identifier")
+	}
+	if len(msg.ClientMsgID) > maxClientMsgIDBytes || len(msg.ToUniqueID) > maxUniqueIDBytes {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "receipt identifier too long")
+	}
 	s.ackSpooled(ctx, client, msg.ToUniqueID, msg.ClientMsgID)
 	return s.relayReceipt(ctx, client, msg.ToUniqueID, eventDMDelivered, msg.ClientMsgID)
 }
@@ -1529,6 +1551,12 @@ func (s *TCPServer) handleChatRead(ctx context.Context, client *Client, f *netpr
 	var msg netproto.ChatRead
 	if err := netproto.Decode(f, &msg); err != nil {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "malformed chat_read: "+err.Error())
+	}
+	if msg.ClientMsgID == "" {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "invalid receipt identifier")
+	}
+	if len(msg.ClientMsgID) > maxClientMsgIDBytes || len(msg.ToUniqueID) > maxUniqueIDBytes {
+		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "receipt identifier too long")
 	}
 	if msg.ToUniqueID != "" {
 		s.syncRead(client, netproto.ReadMarker{Scope: netproto.ReadScopeDM, ID: msg.ToUniqueID})
@@ -1552,6 +1580,9 @@ func (s *TCPServer) relaySessionReceipt(ctx context.Context, client *Client, toU
 	}
 	if len(clientMsgID) > maxClientMsgIDBytes || len(toUniqueID) > maxUniqueIDBytes {
 		return s.sendErrorFor(client, requestOrigin(ctx), errCodeMalformed, "receipt identifier too long")
+	}
+	if client.userID() == 0 && client.currentDeviceID() == "" && toUniqueID != client.uniqueID() && !s.guestSharesScope(ctx, client, toUniqueID) {
+		return nil
 	}
 	payload, err := eventEnvelope(eventType, map[string]any{
 		"from_unique_id": client.UniqueID,

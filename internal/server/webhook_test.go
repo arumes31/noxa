@@ -29,3 +29,23 @@ func TestWebhookHTTPRejectsMalformedRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestWebhookHTTPPerSourceRateLimit(t *testing.T) {
+	handler := (&TCPServer{}).IncomingWebhookHandler()
+	var got429 bool
+	for range 15 {
+		req := httptest.NewRequestWithContext(t.Context(), "POST", "/hooks/1", strings.NewReader(`{"content":"test"}`))
+		req.RemoteAddr = "[2001:db8::1]:12345"
+		req.Header.Set("Authorization", "Bearer "+strings.Repeat("a", 43))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code == 429 {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected HTTP 429 after exceeding per-source webhook rate limit")
+	}
+}

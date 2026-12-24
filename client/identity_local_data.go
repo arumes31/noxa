@@ -542,7 +542,16 @@ func ownedDMPins(local []byte) []string {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		if pin, err := readDMPin(path); err == nil && pin.Owner == tag {
+		// Match contact pins and own/signed device revocation records sharing
+		// the same directory and Owner tag schema.
+		raw, err := os.ReadFile(path) // #nosec G304 -- application-owned directory
+		if err != nil {
+			continue
+		}
+		var header struct {
+			Owner string `json:"owner"`
+		}
+		if json.Unmarshal(raw, &header) == nil && header.Owner == tag {
 			out = append(out, path)
 		}
 	}

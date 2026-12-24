@@ -823,15 +823,21 @@ function openChannelNotify(channel) {
         </div>`;
     const q = (s) => overlay.querySelector(s);
     q(".dlg-ok").onclick = async () => {
-        await N.saveChannelOverride(channel.ChannelID, {
-            messages: q(".cn-messages").value === "inherit" ? "" : q(".cn-messages").value,
-            mentions: q(".cn-mentions").value === "inherit" ? "" : q(".cn-mentions").value,
-            joins: q(".cn-joins").value === "inherit" ? "" : q(".cn-joins").value,
-            muted: q(".cn-muted").checked,
-            watch_threshold: parseInt(q(".cn-watch").value, 10) || 0,
-        });
-        overlay.remove();
-        V().toast(t("desktop.channel.notifications.saved"));
+        if (!isCurrentServerDialog(overlay)) return;
+        try {
+            await N.saveChannelOverride(channel.ChannelID, {
+                messages: q(".cn-messages").value === "inherit" ? "" : q(".cn-messages").value,
+                mentions: q(".cn-mentions").value === "inherit" ? "" : q(".cn-mentions").value,
+                joins: q(".cn-joins").value === "inherit" ? "" : q(".cn-joins").value,
+                muted: q(".cn-muted").checked,
+                watch_threshold: parseInt(q(".cn-watch").value, 10) || 0,
+            });
+            if (!isCurrentServerDialog(overlay)) return;
+            overlay.remove();
+            V().toast(t("desktop.channel.notifications.saved"));
+        } catch (err) {
+            V().toast(err?.message || String(err), "warn");
+        }
     };
     q(".dlg-cancel").onclick = () => overlay.remove();
     overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };

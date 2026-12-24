@@ -608,9 +608,9 @@ func (p *mediaPacer) writePacketRetry(packet pacedPacket, retryBusy bool) (bool,
 		p.recordVideoWrite(packet, attempted, n, err, mediaDropUnclassified)
 		return attempted, false
 	}
-	p.egress.mu.Lock()
+	p.egress.mu.RLock()
 	stream := p.egress.streams[packet.stream.bindingID]
-	p.egress.mu.Unlock()
+	p.egress.mu.RUnlock()
 	if stream != nil {
 		n, reason, err := stream.writeResultKind(&packet.header, packet.payload, packet.attrs, write, packet.kind)
 		if !attempted && (reason == mediaDropScopeBusy || reason == mediaDropPolicyBusy) {
@@ -699,9 +699,9 @@ func (i *mediaCCInterceptor) BindLocalStream(info *interceptor.StreamInfo, write
 	i.pacer.mu.Unlock()
 	i.pacer.addRTX(info.SSRC, info.SSRCRetransmission)
 	if registry := i.pacer.egress; registry != nil {
-		registry.mu.Lock()
+		registry.mu.RLock()
 		output := registry.streams[info.ID]
-		registry.mu.Unlock()
+		registry.mu.RUnlock()
 		if output != nil {
 			output.mu.Lock()
 			output.pacer = i.pacer

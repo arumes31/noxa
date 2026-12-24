@@ -5,6 +5,8 @@ export class GridCompositor {
         this.canvas = new OffscreenCanvas(width, height);
         this.gl = this.canvas.getContext("webgl", { alpha: false, antialias: false });
         this.ctx = this.gl ? null : this.canvas.getContext("2d", { alpha: false });
+        this.program = null;
+        this.buffer = null;
         if (this.gl) this.initGL();
     }
 
@@ -25,7 +27,9 @@ export class GridCompositor {
         gl.linkProgram(program);
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
         gl.useProgram(program);
+        this.program = program;
         const buffer = gl.createBuffer();
+        this.buffer = buffer;
         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
             -1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0,
@@ -76,5 +80,18 @@ export class GridCompositor {
         ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
         const width = this.canvas.width / columns, height = this.canvas.height / rows;
         videos.forEach((video, i) => ctx.drawImage(video, (i % columns) * width, Math.floor(i / columns) * height, width, height));
+    }
+
+    dispose() {
+        const gl = this.gl;
+        if (!gl) return;
+        if (this.texture) gl.deleteTexture(this.texture);
+        if (this.buffer) gl.deleteBuffer(this.buffer);
+        if (this.program) gl.deleteProgram(this.program);
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+        this.texture = null;
+        this.buffer = null;
+        this.program = null;
+        this.gl = null;
     }
 }

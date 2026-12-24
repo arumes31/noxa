@@ -38,12 +38,12 @@ func (s *Server) roleBackend() RoleIntegrationBackend {
 	return b
 }
 
-func (s *Server) roleLogin(ctx context.Context, sess *session, b RoleIntegrationBackend, identifier, password string, attempt *auth.LoginAttempt, successScopes ...string) bool {
+func (s *Server) roleLogin(ctx context.Context, sess *session, b RoleIntegrationBackend, transport, identifier, password string, attempt *auth.LoginAttempt, successScopes ...string) bool {
 	sess.authed, sess.username, sess.principal = false, "", auth.IntegrationPrincipal{}
 	p, err := b.AuthenticateIntegration(ctx, identifier, password, sess.remoteIP)
 	if errors.Is(err, auth.ErrIntegrationDenied) {
 		attempt.Fail()
-		s.RecordAuthFailure("query", "invalid_credentials")
+		s.RecordAuthFailure(transport, "invalid_credentials")
 		return s.write(sess, errorLine(errLoginFailed, "invalid loginname or password"))
 	}
 	if err != nil {
@@ -74,82 +74,84 @@ func (s *Server) executeRoleRead(ctx context.Context, sess *session, b RoleInteg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if sess.roleWriteMu != nil {
-		sess.roleWriteMu.Lock()
-		defer sess.roleWriteMu.Unlock()
-	}
 	writing := false
-	err := b.WithIntegrationSnapshot(ctx, sess.principal, func(ctx context.Context, snapshot *broadcast.TreeSnapshot) error {
-		var out strings.Builder
-		check := func() error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if out.Len() > maxIntegrationResponseBytes {
-				return errIntegrationResponseTooLarge
-			}
-			return nil
+	err := func() error {
+		if sess.roleWriteMu != nil {
+			sess.roleWriteMu.Lock()
+			defer sess.roleWriteMu.Unlock()
 		}
-		writeClient := func(c *broadcast.ClientInfo) error {
-			if err := check(); err != nil {
-				return err
-			}
-			fmt.Fprintf(&out, "clid=%s client_unique_identifier=%s client_nickname=%s cid=%d\n",
-				escape(c.ClientID), escape(c.UniqueID), escape(c.Nickname), c.ChannelID)
-			return nil
-		}
-		if cmd.name == "clientlist" {
-			for _, c := range snapshot.UnassignedClients {
-				if err := writeClient(c); err != nil {
+		return b.WithIntegrationSnapshot(ctx, sess.principal, func(ctx context.Context, snapshot *broadcast.TreeSnapshot) error {
+			var out strings.Builder
+			check := func() error {
+				if err := ctx.Err(); err != nil {
 					return err
 				}
+				if out.Len() > maxIntegrationResponseBytes {
+					return errIntegrationResponseTooLarge
+				}
+				return nil
 			}
-		}
-		found := false
-		var visit func([]*broadcast.ChannelNode) error
-		visit = func(nodes []*broadcast.ChannelNode) error {
-			for _, ch := range nodes {
+			writeClient := func(c *broadcast.ClientInfo) error {
 				if err := check(); err != nil {
 					return err
 				}
-				switch cmd.name {
-				case "clientlist":
-					for _, c := range ch.Clients {
-						if err := writeClient(c); err != nil {
-							return err
-						}
+				fmt.Fprintf(&out, "clid=%s client_unique_identifier=%s client_nickname=%s cid=%d\n",
+					escape(c.ClientID), escape(c.UniqueID), escape(c.Nickname), c.ChannelID)
+				return nil
+			}
+			if cmd.name == "clientlist" {
+				for _, c := range snapshot.UnassignedClients {
+					if err := writeClient(c); err != nil {
+						return err
 					}
-				case "channellist":
-					fmt.Fprintf(&out, "cid=%d pid=%d channel_name=%s channel_type=%d total_clients=%d\n",
-						ch.ChannelID, ch.ParentID, escape(ch.Name), ch.ChannelType, ch.ClientCount)
-				case "channelinfo":
-					if ch.ChannelID == channelID {
-						found = true
-						fmt.Fprintf(&out, "cid=%d pid=%d channel_name=%s channel_topic=%s channel_type=%d channel_maxclients=%d total_clients=%d opus_bitrate=%d opus_fec=%d opus_dtx=%d opus_stereo=%d slow_mode_seconds=%d\n",
-							ch.ChannelID, ch.ParentID, escape(ch.Name), escape(ch.Topic), ch.ChannelType, ch.MaxClients, ch.ClientCount,
-							ch.OpusBitrate, boolInt(ch.OpusFEC), boolInt(ch.OpusDTX), boolInt(ch.OpusStereo), ch.SlowModeSeconds)
-					}
-				}
-				if err := visit(ch.Children); err != nil {
-					return err
 				}
 			}
-			return check()
-		}
-		if err := visit(snapshot.RootChannels); err != nil {
-			return err
-		}
-		if cmd.name == "channelinfo" && !found {
-			out.WriteString(errorLine(errInvalidParameter, "channel not found"))
-		} else {
-			out.WriteString(errorLine(errOK, "ok"))
-		}
-		if err := check(); err != nil {
-			return err
-		}
-		writing = true
-		return writeIntegrationResponse(ctx, sess, out.String())
-	})
+			found := false
+			var visit func([]*broadcast.ChannelNode) error
+			visit = func(nodes []*broadcast.ChannelNode) error {
+				for _, ch := range nodes {
+					if err := check(); err != nil {
+						return err
+					}
+					switch cmd.name {
+					case "clientlist":
+						for _, c := range ch.Clients {
+							if err := writeClient(c); err != nil {
+								return err
+							}
+						}
+					case "channellist":
+						fmt.Fprintf(&out, "cid=%d pid=%d channel_name=%s channel_type=%d total_clients=%d\n",
+							ch.ChannelID, ch.ParentID, escape(ch.Name), ch.ChannelType, ch.ClientCount)
+					case "channelinfo":
+						if ch.ChannelID == channelID {
+							found = true
+							fmt.Fprintf(&out, "cid=%d pid=%d channel_name=%s channel_topic=%s channel_type=%d channel_maxclients=%d total_clients=%d opus_bitrate=%d opus_fec=%d opus_dtx=%d opus_stereo=%d slow_mode_seconds=%d\n",
+								ch.ChannelID, ch.ParentID, escape(ch.Name), escape(ch.Topic), ch.ChannelType, ch.MaxClients, ch.ClientCount,
+								ch.OpusBitrate, boolInt(ch.OpusFEC), boolInt(ch.OpusDTX), boolInt(ch.OpusStereo), ch.SlowModeSeconds)
+						}
+					}
+					if err := visit(ch.Children); err != nil {
+						return err
+					}
+				}
+				return check()
+			}
+			if err := visit(snapshot.RootChannels); err != nil {
+				return err
+			}
+			if cmd.name == "channelinfo" && !found {
+				out.WriteString(errorLine(errInvalidParameter, "channel not found"))
+			} else {
+				out.WriteString(errorLine(errOK, "ok"))
+			}
+			if err := check(); err != nil {
+				return err
+			}
+			writing = true
+			return writeIntegrationResponse(ctx, sess, out.String())
+		})
+	}()
 	if err == nil {
 		return true
 	}

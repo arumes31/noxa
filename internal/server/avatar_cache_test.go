@@ -120,3 +120,16 @@ func TestAvatarChunkCacheExpiresAndStaysBounded(t *testing.T) {
 		t.Fatalf("cache grew to %d", len(c.entries))
 	}
 }
+
+func TestStoreAvatarInvalidatesChunkCache(t *testing.T) {
+	storage := assetStorage{rootDir: t.TempDir()}
+	key := storage.rootDir + "\x00uid-inv"
+	avatarChunks.put(key, avatarChunkEntry{raw: []byte("stale"), contentType: "image/png", at: time.Now()})
+	t.Cleanup(func() { avatarChunks.delete(key) })
+	if changed, err := storage.storeAvatar("uid-inv", ".png", tinyPNG); err != nil || !changed {
+		t.Fatalf("storeAvatar: changed=%v err=%v", changed, err)
+	}
+	if _, ok := avatarChunks.get(key, time.Now()); ok {
+		t.Fatal("storeAvatar left stale entry in avatarChunks")
+	}
+}

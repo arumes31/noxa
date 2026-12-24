@@ -380,11 +380,45 @@ func writeChatAttachmentAtomically(dest string, data []byte) (err error) {
 		if errors.Is(err, fs.ErrExist) {
 			return errChatAttachmentDestinationExists
 		}
+		if chatAttachmentLinkUnsupported(err) {
+			return writeChatAttachmentExclusive(dest, data)
+		}
 		return fmt.Errorf("publishing attachment: %w", err)
 	}
 	// The hard link succeeded: the attachment is saved. Removing the temp name
 	// is best-effort via the defer; its failure must not fail the save, or the
 	// user's retry would hit errChatAttachmentDestinationExists on a real file.
+	return nil
+}
+
+// writeChatAttachmentExclusive publishes directly without overwriting on
+// filesystems (exFAT, FAT32, some SMB shares) that do not support hard links.
+func writeChatAttachmentExclusive(dest string, data []byte) error {
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- user-selected destination validated by chatAttachmentDestination
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return errChatAttachmentDestinationExists
+		}
+		return fmt.Errorf("publishing attachment: %w", err)
+	}
+	if n, err := out.Write(data); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dest)
+		return fmt.Errorf("publishing attachment: %w", err)
+	} else if n != len(data) {
+		_ = out.Close()
+		_ = os.Remove(dest)
+		return io.ErrShortWrite
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dest)
+		return fmt.Errorf("publishing attachment: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dest)
+		return fmt.Errorf("publishing attachment: %w", err)
+	}
 	return nil
 }
 

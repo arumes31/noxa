@@ -427,12 +427,17 @@ func (m *chatKeyManager) seal(ctx context.Context, scope int64, plain string) (_
 }
 
 // forgetDeletedScope invalidates retained entry pointers as well as future lookups.
-// Channel IDs are never reused. The global scope is not a deletable channel.
+// Channel IDs are never reused. Never-loaded scopes are not allocated. The global scope is not a deletable channel.
 func (m *chatKeyManager) forgetDeletedScope(scope int64) {
 	if m == nil || scope <= 0 {
 		return
 	}
-	e := m.entry(scope)
+	m.mu.Lock()
+	e, ok := m.scopes[scope]
+	m.mu.Unlock()
+	if !ok {
+		return
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.deleted = true

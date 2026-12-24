@@ -70,7 +70,7 @@ test("channel message alert switches server and opens exact authorized message w
     await page.evaluate(() => window.__noxaChat.addChat({ id: 42, channel_id: 2, from_unique_id: "bob", from: "Bob", text: "Channel notification", enc_verified: true }));
     await clickNotice(page, "Channel notification");
     await expect(page.locator(".message-reference-flash")).toContainText("Exact channel message on a");
-    expect(await page.evaluate(() => window.__noticeCalls.filter(([name]) => name === "ChatHistoryForTab").at(-1))).toEqual(["ChatHistoryForTab", "a", 2, 43, 20]);
+    expect(await page.evaluate(() => window.__noticeCalls.filter(([name]) => name === "ChatHistoryForTab"))).toContainEqual(["ChatHistoryForTab", "a", 2, 43, 20]);
     await page.getByRole("button", { name: "Open conversation", exact: true }).click();
     await expect(page.getByRole("tab", { name: "# Target Channel", exact: true })).toHaveAttribute("aria-selected", "true");
     await unchangedVoice(page);

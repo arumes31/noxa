@@ -3,13 +3,11 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -89,16 +87,13 @@ func escapeLogRecord(text string) string {
 	return b.String()
 }
 
-// OpenLogFolder reveals the config folder in the OS file manager
-// (Windows-only; errors are returned to the UI).
+// OpenLogFolder reveals the config folder in the OS file manager.
 func (a *App) OpenLogFolder() string {
 	dir, err := configDir()
 	if err != nil {
 		return err.Error()
 	}
-	// #nosec G204 -- explorer.exe is fixed and the application-owned config
-	// directory is passed as one argument; no command shell parses it.
-	if err := exec.CommandContext(context.Background(), "explorer.exe", dir).Start(); err != nil {
+	if err := openLocalFolder(dir); err != nil {
 		return err.Error()
 	}
 	return ""
@@ -107,6 +102,9 @@ func (a *App) OpenLogFolder() string {
 // PickDownloadFolder opens a directory picker and returns the chosen path
 // ("" when cancelled). The frontend stores it in settings.
 func (a *App) PickDownloadFolder() string {
+	if a.ctx == nil {
+		return ""
+	}
 	dir, err := wailsRuntime.OpenDirectoryDialog(a.ctx, wailsRuntime.OpenDialogOptions{
 		Title: "Choose download folder",
 	})
@@ -146,31 +144,6 @@ func (a *App) IdentityInfo() identityInfo {
 	}
 	out.UniqueID, _ = id.uniqueID()
 	return out
-}
-
-// RegenerateIdentity replaces the identity with a fresh key pair and returns
-// the new unique ID (or an error). A reconnect is required afterwards.
-func (a *App) RegenerateIdentity() string {
-	a.identityMu.Lock()
-	defer a.identityMu.Unlock()
-	_, path, err := a.resolveActive()
-	if err != nil {
-		return err.Error()
-	}
-	id, err := newIdentity(strings.TrimSuffix(filepath.Base(path), ".json"))
-	if err != nil {
-		return err.Error()
-	}
-	if err := saveIdentityAt(path, id); err != nil {
-		return err.Error()
-	}
-	a.invalidateIdentityContexts()
-	uid, err := id.uniqueID()
-	if err != nil {
-		return err.Error()
-	}
-	log.Printf("identity regenerated: %s", uid)
-	return uid
 }
 
 // ExportIdentity writes a PORTABLE copy of one identity ("" = the active

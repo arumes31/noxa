@@ -258,7 +258,11 @@ async function openE2EEDiagnostics() {
             // Closes with the server's dialogs, e.g. when the connection drops.
             mount: mountServerDialog,
             accept: text => {
-                const result = checkSafetyScan(text, pair);
+                let result = checkSafetyScan(text, pair);
+                // Every current app shows the account scheme; "o" is an older desktop.
+                if (result === SafetyScan.otherScheme && d.safety_account_digest) {
+                    result = checkSafetyScan(text, { ...pair, scheme: SafetyScheme.account, digest: d.safety_account_digest });
+                }
                 return result === SafetyScan.match || result === SafetyScan.mismatch ? { done: true, value: result } : { message: messages[result] };
             },
         });

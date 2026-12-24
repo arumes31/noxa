@@ -33,14 +33,22 @@ type opusLib struct {
 }
 
 var (
-	opusOnce sync.Once
-	opus     *opusLib
-	opusErr  error
+	opusMu sync.Mutex
+	opus   *opusLib
 )
 
 func loadOpus() (*opusLib, error) {
-	opusOnce.Do(func() { opus, opusErr = loadOpusDLL() })
-	return opus, opusErr
+	opusMu.Lock()
+	defer opusMu.Unlock()
+	if opus != nil {
+		return opus, nil
+	}
+	lib, err := loadOpusDLL()
+	if err != nil {
+		return nil, err
+	}
+	opus = lib
+	return lib, nil
 }
 
 func loadOpusDLL() (*opusLib, error) {

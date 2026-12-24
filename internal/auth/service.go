@@ -74,6 +74,12 @@ func (a *AuthService) RecordLastIP(ctx context.Context, userID int64, ip string)
 // table. It returns the unique ID of the newly created user. If a user with the
 // same unique ID or nickname already exists, ErrUserExists is returned.
 func (a *AuthService) RegisterUser(ctx context.Context, nickname, password string) (string, error) {
+	return a.RegisterUserWithFlags(ctx, nickname, password, false, false, nil)
+}
+
+// RegisterUserWithFlags registers an account with optional bot and integration
+// flags (and scope ceiling) in the same database transaction.
+func (a *AuthService) RegisterUserWithFlags(ctx context.Context, nickname, password string, isBot, integration bool, scopes []string) (string, error) {
 	if err := validateRegistrationPassword(password); err != nil {
 		return "", err
 	}
@@ -93,7 +99,7 @@ func (a *AuthService) RegisterUser(ctx context.Context, nickname, password strin
 		return "", fmt.Errorf("hashing password: %w", err)
 	}
 
-	_, err = a.store.RegisterUserWithDefaultRole(ctx, uniqueID, nickname, hash, pubPEM)
+	_, err = a.store.RegisterUserWithFlags(ctx, uniqueID, nickname, hash, pubPEM, isBot, integration, scopes)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return "", ErrUserExists

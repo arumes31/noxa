@@ -7,12 +7,18 @@ import (
 	"testing"
 )
 
-type authorityTestBackend struct{ policy RolePolicy }
+type authorityTestBackend struct {
+	policy RolePolicy
+	commit func(context.Context, int64, RoleChange) (RolePolicy, error)
+}
 
 func (b *authorityTestBackend) RolePolicy(context.Context) (RolePolicy, error) {
 	return cloneRolePolicy(b.policy), nil
 }
-func (b *authorityTestBackend) ChangeRolePolicy(_ context.Context, actor int64, change RoleChange) (RolePolicy, error) {
+func (b *authorityTestBackend) ChangeRolePolicy(ctx context.Context, actor int64, change RoleChange) (RolePolicy, error) {
+	if b.commit != nil {
+		return b.commit(ctx, actor, change)
+	}
 	p, err := ApplyRoleChange(b.policy, actor, change)
 	if err == nil {
 		b.policy = p
@@ -199,5 +205,32 @@ func TestAuthorityFailedReconciliationClosesAccessUntilReload(t *testing.T) {
 	}
 	if err := a.WithAccess(t.Context(), 1, 102, ViewChannel, func(*RoleEvaluator) error { return nil }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAuthorityChangeIgnoresCallerCancelAfterPreflight(t *testing.T) {
+	backend := &authorityTestBackend{policy: roleFixture()}
+	a, err := NewAuthority(t.Context(), backend, func(ctx context.Context, _, _ *RoleEvaluator) error {
+		return ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx, cancel := context.WithCancel(t.Context())
+	backend.commit = func(ctx context.Context, _ int64, change RoleChange) (RolePolicy, error) {
+		cancel() // simulate caller closing TCP/gRPC mid-commit
+		if err := ctx.Err(); err != nil {
+			return RolePolicy{}, err
+		}
+		next := cloneRolePolicy(backend.policy)
+		next.Revision++
+		backend.policy = next
+		return next, nil
+	}
+	if _, err := a.ChangeRolePolicy(reqCtx, 1, RoleChange{Kind: RoleDelete, RoleID: 20, ExpectedRevision: 1}); err != nil {
+		t.Fatalf("caller cancel broke commit/publish: %v", err)
+	}
+	if err := a.WithAccess(t.Context(), 1, 102, ViewChannel, func(*RoleEvaluator) error { return nil }); err != nil {
+		t.Fatalf("authority became unavailable after caller disconnect: %v", err)
 	}
 }

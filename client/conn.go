@@ -1237,7 +1237,21 @@ func (m *connManager) teeFrameIfEnabled(dir string, f *netproto.Frame, on bool) 
 		return
 	}
 	payload := string(f.Payload)
-	if f.Type == uint16(netproto.MsgRelayResponse) || f.Type == uint16(netproto.MsgAuthResponse) {
+	switch netproto.MessageType(f.Type) {
+	case netproto.MsgAuthenticate,
+		netproto.MsgAuthResponse,
+		netproto.MsgAuthSignature,
+		netproto.MsgJoinChannel,
+		netproto.MsgRelayResponse,
+		netproto.MsgDeviceRequest,
+		netproto.MsgDeviceResult,
+		netproto.MsgFileTransferInitResponse,
+		netproto.MsgFileLinkResponse,
+		netproto.MsgWebhookRequest,
+		netproto.MsgWebhookResult,
+		netproto.MsgChannelKey,
+		netproto.MsgChatKeyBundle,
+		netproto.MsgKeyResponse:
 		payload = "[authentication material redacted]"
 	}
 	if len(payload) > 4000 {

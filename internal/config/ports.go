@@ -14,7 +14,7 @@ const (
 	DefaultTURNPort     = 12340
 	DefaultTURNTLSPort  = 12341
 	DefaultTURNRelayMin = 12342
-	DefaultTURNRelayMax = 12366
+	DefaultTURNRelayMax = 12366 // bundled coturn pool; managed TURN defaults to 12597 in config.go
 )
 
 const (
