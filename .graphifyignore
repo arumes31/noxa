@@ -10,4 +10,3 @@ client/frontend/public/camera/vision_bundle.js
 client/frontend/public/camera/vision_wasm_nosimd_internal.js
 
 # Local security scan output
-strix_runs/
