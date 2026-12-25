@@ -408,7 +408,15 @@ func (v *Voice) sendRenegotiation(clientID string, expected *renegState, generat
 		v.renegMu.Unlock()
 		v.logger.Debug("renegotiation not delivered", zap.String("client_id", clientID), zap.Error(err))
 		if retry > 0 {
-			clock.AfterFunc(retry, func() { v.resumePending(clientID) })
+			clock.AfterFunc(retry, func() {
+				// A rebuilt peer has a new state with its own retry budget.
+				v.renegMu.Lock()
+				current := v.reneg[clientID] == st
+				v.renegMu.Unlock()
+				if current {
+					v.resumePending(clientID)
+				}
+			})
 		}
 		return
 	}

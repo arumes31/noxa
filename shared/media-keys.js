@@ -811,6 +811,9 @@ export class MediaKeyEngine {
             state = { principal: control.sender, device: control.senderDevice, epochs: [], members: value.members, n: value.n };
             this.#publishers.set(value.client, state);
         }
+        // A restarted media session on the same device lost my keys and left the
+        // roster unchanged, so nothing else would send them before the renewal.
+        if (state.session && state.session !== value.session) this.#schedule("renewal", DEBOUNCE_MS);
         state.members = value.members; state.n = value.n; state.session = value.session;
         state.announcedEpoch = control.epoch;
         this.#statusSoon();

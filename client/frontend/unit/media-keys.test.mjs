@@ -154,9 +154,9 @@ test("the first epoch activates at once: a joiner is heard as soon as each key l
     e.stop();
 });
 
-function control(epoch, { client = "c1", sender = "u1", device = "d1", channel = 5, kid = 0, fill = 1 } = {}) {
+function control(epoch, { client = "c1", sender = "u1", device = "d1", channel = 5, kid = 0, fill = 1, session = "s1" } = {}) {
     const keys = { mic: new Uint8Array(32).fill(fill), cam: new Uint8Array(32).fill(fill + 1), screen: new Uint8Array(32).fill(fill + 2), screenaudio: new Uint8Array(32).fill(fill + 3) };
-    const body = buildMediaKeyBody({ channelID: channel, epoch, nowSeconds: 1, client, session: "s1", kid, members: "m", count: 2, keys });
+    const body = buildMediaKeyBody({ channelID: channel, epoch, nowSeconds: 1, client, session, kid, members: "m", count: 2, keys });
     return { sender, senderDevice: device, logicalID: "l", ...body, expiresAt: body.expires_at };
 }
 
@@ -182,6 +182,23 @@ test("receivers accept only current-scope controls from the roster device, newes
     e.setRoster([member("c-me", "u-me", "d-me")]);
     await flush();
     assert.ok(media.log.some(([op, pid]) => op === "forget" && pid === "c1|cam"), "a departed publisher loses its keys");
+    e.stop();
+});
+
+test("a listener whose media session restarted on the same device gets fresh keys", async () => {
+    const { e, sent } = engine();
+    const from = { client: "c9", sender: "u9", device: "d9" }; // its own epoch line, apart from the other tests
+    e.setRoster([member("c9", "u9", "d9"), member("c-me", "u-me", "d-me")]);
+    e.start(me);
+    await flush();
+    e.receive(control(100, from));
+    e.receive(control(150, from)); // a renewal of the same session asks for nothing
+    await flush();
+    assert.equal(sent.length, 1);
+    e.receive(control(200, { ...from, session: "s2" }));
+    for (let i = 0; i < 200 && sent.length < 2; i++) await flush();
+    assert.equal(sent.length, 2, "the restarted device is keyed again");
+    assert.ok(sent[1].body.epoch > sent[0].body.epoch + 1, "with a fresh epoch, not a ratchet it could not derive");
     e.stop();
 });
 
