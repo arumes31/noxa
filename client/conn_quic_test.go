@@ -4,10 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -183,5 +187,19 @@ func TestDialTransportFallsBackToTCPWhenUDPClosed(t *testing.T) {
 	// The QUIC handshake alone would wait 5 s; the fallback must not.
 	if limit := quicHeadStart + time.Second; elapsed > limit {
 		t.Fatalf("fallback took %v, want under %v", elapsed, limit)
+	}
+}
+
+func TestReadFailureNamesTypesAndCodesWithoutAddresses(t *testing.T) {
+	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 7), Port: 12333}
+	err := fmt.Errorf("netproto: reading length prefix: %w",
+		&net.OpError{Op: "read", Net: "udp", Source: addr, Addr: addr, Err: os.NewSyscallError("wsarecvfrom", syscall.Errno(10054))})
+	got := readFailure(&net.TCPConn{}, err)
+	if !strings.HasPrefix(got, "transport=tcp ") || !strings.Contains(got, "syscall.Errno(10054)") || strings.Contains(got, "203.0.113.7") {
+		t.Fatalf("readFailure = %q", got)
+	}
+	reset := readFailure(&quicconn.Conn{}, &quic.TransportError{ErrorCode: 0x7, Remote: true})
+	if reset != "transport=quic error=*qerr.TransportError(code=7 remote=true)" {
+		t.Fatalf("readFailure = %q", reset)
 	}
 }

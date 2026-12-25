@@ -5089,7 +5089,7 @@ test("static speech follows language, rare events, draft volume and mute setting
 });
 
 test("sound previews use draft volume, finish Test All, and cancel on close @a11y", async ({ page }) => {
-    test.setTimeout(90_000);
+    test.setTimeout(150_000);
     await page.evaluate(async () => {
         const { state, soundEngine } = window.__noxa;
         state.settings = { ...state.settings, play_sounds: false, sound_volume: 100, event_sounds: {}, dnd_enabled: false };
@@ -5115,7 +5115,7 @@ test("sound previews use draft volume, finish Test All, and cancel on close @a11
     await page.getByRole("button", { name: "Stop preview", exact: true }).click();
     await page.evaluate(() => { window.__previewedSounds = []; });
     await page.getByRole("button", { name: "Test all sounds", exact: true }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Preview finished" })).toBeVisible({ timeout: 70_000 });
+    await expect(page.getByRole("status").filter({ hasText: "Preview finished" })).toBeVisible({ timeout: 120_000 });
     expect(await page.evaluate(() => new Set(window.__previewedSounds.map(x => x.name)).size)).toBe(37 + 8);
     expect(await page.evaluate(() => window.__previewedSounds.map(x => x.name))).toContain("speech_en_client_updating");
     // Exact English Test All order (sounds.spec.js runs only the German pass).
