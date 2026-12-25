@@ -1,0 +1,19 @@
+# The Rust line of noXa. It starts at 0.7.1; the Go line stays on 0.6.x.
+# Crates named `<unit>-rs` next to this file are rust-anything verification
+# crates with their own workspace; they are not members.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.7.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

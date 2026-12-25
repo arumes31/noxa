@@ -1,0 +1,15 @@
+[package]
+name = "noxa-update"
+description = "Signed release manifests for the updater (port of internal/updatemanifest)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek = "3.0.0"
+noxa-gocompat = { path = "../noxa-gocompat" }
+
+[lints]
+workspace = true

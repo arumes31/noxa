@@ -247,6 +247,12 @@ jobs:
       - name: Scan the ratchet core lockfile
         run: osv-scanner scan source --lockfile=internal/e2ee/ratchet/rust/Cargo.lock
 
+      - name: Scan the Rust workspace lockfiles
+        run: |
+          for lock in rust/Cargo.lock rust/*-rs/Cargo.lock; do
+            osv-scanner scan source --lockfile="$lock"
+          done
+
   actionlint:
     name: GitHub Actions lint
     runs-on: ubuntu-latest
