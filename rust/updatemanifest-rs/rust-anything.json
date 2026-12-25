@@ -1,0 +1,110 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "internal/updatemanifest/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "updatemanifest-rs",
+  "exports": [
+    {
+      "name": "Verify",
+      "file": "internal/updatemanifest/manifest.go",
+      "line": 22,
+      "params": [
+        {
+          "name": "manifest",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "signature",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "encodedPublicKeys",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "expectedVersion",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func Verify(manifest, signature []byte, encodedPublicKeys, expectedVersion string) error"
+    },
+    {
+      "name": "DecodeSignature",
+      "file": "internal/updatemanifest/manifest.go",
+      "line": 69,
+      "params": [
+        {
+          "name": "signature",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte, error)",
+      "prototype": "func DecodeSignature(signature []byte) ([]byte, error)"
+    },
+    {
+      "name": "VerifyVersion",
+      "file": "internal/updatemanifest/manifest.go",
+      "line": 83,
+      "params": [
+        {
+          "name": "manifest",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "expectedVersion",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func VerifyVersion(manifest []byte, expectedVersion string) error"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "ParsePublicKeys",
+      "file": "internal/updatemanifest/manifest.go",
+      "line": 48,
+      "reason": "uses `ed25519.PublicKey` from another package"
+    }
+  ]
+}

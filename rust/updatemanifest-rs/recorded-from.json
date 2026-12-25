@@ -1,0 +1,53 @@
+{
+  "unit": "internal/updatemanifest/",
+  "files": 4,
+  "fingerprint": "9d7a6917501ee82d",
+  "file_sha256": {
+    "go.mod": "958a136c47f8250fbecb9cbc8672f6c77f00baa9c3b1e87e9c47580ac2249903",
+    "go.sum": "4e5196ac51b81dcc225bbebd73252d9100cb978d4556325681053b5cbbf06bde",
+    "internal/updatemanifest/manifest.go": "59d5ac26fd1f7442e6e4f5515ff467ed2ba083b1eab5ad9d168ce5251c30040a",
+    "internal/updatemanifest/manifest_test.go": "4b4e206f97976ac24fe39ffd09a91029a55696097b713cff6b242c3d2abf7a03"
+  },
+  "closure": 2,
+  "producer": {
+    "version": "6.4.0",
+    "sha256": "799ebe9f0ad75d5d98154e92eb0f3e9a900fc13e1b6e5966e1eb204c2266fc22",
+    "target": "x86_64-linux"
+  },
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 319,
+  "cases_hash": "777b6798b33b0d54",
+  "generated": 752,
+  "dropped": 0,
+  "inapplicable": 433,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "go",
+    "version": "go version go1.27.5 linux/amd64"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/updatemanifest-rs",
+      "--inputs",
+      "rust/updatemanifest-rs/inputs/inputs.jsonl"
+    ],
+    "cwd": "../.."
+  }
+}

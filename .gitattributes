@@ -14,3 +14,6 @@ scripts/build-ratchet-core.mjs text eol=lf
 mobile/unit/fixtures/history-envelope.txt -text
 *.sha256 text eol=lf
 *.go text eol=lf
+
+# The Rust line and its recordings are byte-checked against the Go original.
+rust/** text eol=lf
