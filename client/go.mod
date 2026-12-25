@@ -14,7 +14,7 @@ require (
 	golang.design/x/hotkey v0.6.6
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sys v0.51.0
-	noxa v0.6.1
+	noxa v0.7.1
 	rsc.io/qr v0.2.0
 )
 
