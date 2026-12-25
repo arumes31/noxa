@@ -15,7 +15,7 @@ const deliveryTimeout = 15 * time.Second
 func (v *chaosViewer) renders(since time.Time) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.keyAt.Before(since) {
+	if v.keyAt.IsZero() || v.keyAt.Before(since) { // no keyframe yet is not a picture
 		return false
 	}
 	for _, stats := range v.all {
