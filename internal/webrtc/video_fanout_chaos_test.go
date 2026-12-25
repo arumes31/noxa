@@ -1420,6 +1420,10 @@ func (e *chaosEnv) ingressReport() {
 	if e.reported.Swap(true) {
 		return
 	}
+	// Per-viewer delivery counters name the gate that dropped a packet.
+	if encoded, err := json.Marshal(e.router.VideoOperatorDiagnostics()); err == nil {
+		e.t.Logf("operator diagnostics: %s", encoded)
+	}
 	e.router.mu.RLock()
 	defer e.router.mu.RUnlock()
 	for key, input := range e.router.videoIngress {

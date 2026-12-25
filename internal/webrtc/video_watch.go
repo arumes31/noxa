@@ -219,10 +219,12 @@ func (r *Router) WatchVideoWithFormats(subscriber, publisher, slot string, gener
 			r.watches = make(map[watchKey]videoWatch)
 		}
 		qualityRID := ""
+		var tries uint8
 		if active && old.active && old.publication == generation && old.session == session {
-			qualityRID = old.qualityRID
+			// A repair of the same watch keeps its spent startup requests.
+			qualityRID, tries = old.qualityRID, old.startupTries
 		}
-		r.watches[key] = videoWatch{publication: generation, revision: revision, epoch: r.watchEpoch, session: session, active: active, startupPending: active, qualityRID: qualityRID, codecs: capabilities, hevcLevel: hevcLevel}
+		r.watches[key] = videoWatch{publication: generation, revision: revision, epoch: r.watchEpoch, session: session, active: active, startupPending: active, startupTries: tries, qualityRID: qualityRID, codecs: capabilities, hevcLevel: hevcLevel}
 	}
 	// A newer active revision is an explicit retry. Notify the publisher again
 	// so paused screen capture can produce a fresh frame; exact retries remain
