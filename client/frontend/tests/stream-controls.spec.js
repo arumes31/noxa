@@ -965,3 +965,58 @@ test("a rebuilt session of the same channel watches the same streams again, a st
     await page.waitForTimeout(500);
     expect(await watches()).toEqual(["alice", "bob", "alice", "alice"]);
 });
+
+const activeWatches = page => page.evaluate(() => window.__streams.calls.filter(call => call.action === "watch" && call.active && !call.refused).map(call => `${call.publisher_id}@${call.session}`));
+
+test("a session rebuilt twice before its first listing still resumes, once", async ({ page }) => {
+    await page.locator('[data-publisher="alice"] .stream-watch').click();
+    await expect.poll(() => activeWatches(page)).toEqual(["alice@10"]);
+    await page.evaluate(() => { window.__streams.session = "11"; window.__streams.start(); window.__streams.start(); });
+    await expect.poll(() => activeWatches(page)).toEqual(["alice@10", "alice@11"]);
+    await page.waitForTimeout(500);
+    expect(await activeWatches(page)).toEqual(["alice@10", "alice@11"]);
+});
+
+test("a stop still in flight is not resumed by a rebuilt session", async ({ page }) => {
+    await page.locator('[data-publisher="alice"] .stream-watch').click();
+    await expect.poll(() => activeWatches(page)).toEqual(["alice@10"]);
+    await page.evaluate(() => { window.__streams.delayWatch = true; });
+    await page.locator('.vtile[data-clid="alice"]').getByRole("button", { name: "Stop watching", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => typeof window.__streams.resolveWatch)).toBe("function");
+    await page.evaluate(() => { window.__streams.delayWatch = false; window.__streams.session = "11"; window.__streams.start(); window.__streams.resolveWatch(); });
+    await expect(page.locator('[data-publisher="alice"]').getByRole("button", { name: "Watch", exact: true })).toBeVisible();
+    await page.waitForTimeout(500);
+    expect(await activeWatches(page)).toEqual(["alice@10"]);
+});
+
+test("a failed first listing keeps the resume for the next one", async ({ page }) => {
+    await page.locator('[data-publisher="alice"] .stream-watch').click();
+    await expect.poll(() => activeWatches(page)).toEqual(["alice@10"]);
+    await page.evaluate(() => {
+        const app = window.go.main.App, request = app.VideoStreamControlForTab;
+        let failed = false;
+        app.VideoStreamControlForTab = async (tab, msg) => {
+            if (msg.action === "list" && !failed) { failed = true; throw new Error("control connection lost"); }
+            return request(tab, msg);
+        };
+        window.__streams.session = "11";
+        window.__streams.start();
+    });
+    await expect.poll(() => activeWatches(page), { timeout: 8000 }).toEqual(["alice@10", "alice@11"]);
+});
+
+test("a resume refused for a replaced peer session is repeated with the new session", async ({ page }) => {
+    await page.locator('[data-publisher="alice"] .stream-watch').click();
+    await expect.poll(() => activeWatches(page)).toEqual(["alice@10"]);
+    await page.evaluate(() => {
+        const app = window.go.main.App, request = app.VideoStreamControlForTab, calls = window.__streams.calls;
+        // The first listing still reports the old peer's session; the server replaces it before the watch arrives.
+        app.VideoStreamControlForTab = async (tab, msg) => {
+            if (msg.action === "watch" && msg.active && msg.session === "10") { calls.push({ tab, ...msg, refused: true }); throw new Error("video watch refused"); }
+            if (msg.action === "list" && calls.some(call => call.refused)) window.__streams.session = "11";
+            return request(tab, msg);
+        };
+        window.__streams.start();
+    });
+    await expect.poll(() => activeWatches(page), { timeout: 8000 }).toEqual(["alice@10", "alice@11"]);
+});

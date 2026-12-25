@@ -482,3 +482,63 @@ func BenchmarkForwardRTP(b *testing.B) {
 		})
 	}
 }
+
+// A track change whose offer cannot be created (here: the guard refuses it) is
+// retried with backoff instead of waiting for the next track change, and a
+// guard that keeps refusing is asked a bounded number of times.
+func TestParkedRenegotiationRetries(t *testing.T) {
+	const (
+		debounce  = 50 * time.Millisecond
+		rateLimit = 400 * time.Millisecond
+	)
+	e, err := New(testLogger(), nil, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = e.Close() }()
+	r := NewRouter(nil)
+	v := NewVoice(e, r, testLogger())
+	clock := newManualRenegClock(time.Unix(0, 0))
+	useManualRenegClock(v, clock, debounce, rateLimit)
+	defer func() { _ = v.ClosePeer("c1") }()
+
+	clientPC := newClientPC(t)
+	rec := &offerRecorder{}
+	v.SetOfferSender(func(_, offerSDP string) error { rec.add(offerSDP); return nil })
+	refuse, asked := 1, 0
+	v.SetOfferGuard(func(_ string, send func() error) error {
+		asked++
+		if asked <= refuse {
+			return errors.New("refused")
+		}
+		return send()
+	})
+	establishVoiceSession(t, v, clientPC, "c1")
+	r.JoinChannel(1, "c1")
+	r.JoinChannel(1, "b")
+	clock.Advance(debounce)
+	if asked != 1 || rec.count() != 0 {
+		t.Fatalf("after the refusal: asked %d, offers %d, want 1 and 0", asked, rec.count())
+	}
+	clock.Advance(rateLimit) // the retry timer
+	clock.Advance(debounce)  // the offer it schedules
+	if rec.count() != 1 {
+		t.Fatalf("offers after the retry = %d, want 1", rec.count())
+	}
+
+	// A guard that never lets the offer through is not asked forever.
+	if err := v.ClosePeer("c1"); err != nil {
+		t.Fatal(err)
+	}
+	clientPC = newClientPC(t)
+	refuse, asked = 1000, 0
+	establishVoiceSession(t, v, clientPC, "c1")
+	r.JoinChannel(1, "c1")
+	r.JoinChannel(1, "d")
+	for range 200 {
+		clock.Advance(rateLimit)
+	}
+	if asked < 2 || asked > 1+renegParkedRetries {
+		t.Fatalf("a refusing guard was asked %d times, want 2..%d", asked, 1+renegParkedRetries)
+	}
+}

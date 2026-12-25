@@ -4,6 +4,7 @@ import (
 	"time"
 
 	pion "github.com/pion/webrtc/v4"
+	"go.uber.org/zap"
 )
 
 // Coalesce readiness notifications outside Pion sender locks. A worker exists
@@ -155,6 +156,7 @@ func (r *Router) flushWatchStartup(subscriber string, peer *PeerConnectionWrappe
 		epoch     time.Time
 	}
 	var requests []request
+	var stuck []watchKey
 	var retry time.Duration
 	select {
 	case <-peer.closed:
@@ -267,6 +269,9 @@ func (r *Router) flushWatchStartup(subscriber string, peer *PeerConnectionWrappe
 		// Direct router outputs report no start; they keep the single request.
 		if peer.egress == nil || watch.startupTries >= watchStartupTries {
 			watch.startupPending = false
+			if peer.egress != nil {
+				stuck = append(stuck, key)
+			}
 		} else {
 			delay := keyframeRequestWindow << (watch.startupTries - 1)
 			watch.startupRetry, watch.cacheStart = now.Add(delay), time.Time{}
@@ -279,6 +284,10 @@ func (r *Router) flushWatchStartup(subscriber string, peer *PeerConnectionWrappe
 	}
 	r.watchMu.Unlock()
 	r.mu.Unlock()
+	for _, key := range stuck {
+		// The one server-side trace of "everyone else sees the stream, I do not".
+		r.logger.Info("video watch has no picture after its last keyframe request", zap.String("subscriber", key.subscriber), zap.String("publisher", key.publisher), zap.String("slot", key.slot), zap.Int("requests", watchStartupTries))
+	}
 	for _, request := range requests {
 		select {
 		case <-peer.closed:

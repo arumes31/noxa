@@ -20,6 +20,8 @@ const resumeWatches = createResumeWatches();
 // again instead of leaving the viewer without video. Rejoining the same
 // channel by hand within that time resumes them too.
 let stoppedWatches = null;
+// Watched, starting, or resumed but refused by a peer session the server had already replaced.
+const held = ([, entry]) => (entry.watching || entry.pending || entry.resumed) && !entry.stopping;
 const REBUILD_RESUME_MS = 30_000;
 const current = s => session === s && V().state.pc === s.pc && mediaScopeIsCurrent(s.scope);
 
@@ -157,6 +159,7 @@ async function toggleWatch(s, entry, retry = false) {
     const retainedHEVC = retry && entry.watching ? entry.hevcRetry : null;
     entry.pending = true;
     entry.stopping = !active; // a stop in flight is not resumed by a rebuilt session
+    entry.resumed = false;
     entry.error = "";
     entry.revision++;
     if (!active) {
@@ -386,7 +389,7 @@ async function poll(s) {
         }
         if (s.watchSession && s.watchSession !== result.session) {
             // The server rebuilt this viewer's peer: watch the same streams again below.
-            s.rebuilt = new Map([...s.streams].filter(([, entry]) => (entry.watching || entry.pending) && !entry.stopping).map(([id, entry]) => [id, entry.generation]));
+            s.rebuilt = new Map([...s.streams].filter(held).map(([id, entry]) => [id, entry.generation]));
             for (const entry of s.streams.values()) { cancelStoppedDismiss(entry); entry.watching = false; applyWatch(s, entry); entry.card.remove(); }
             s.streams.clear();
         }
@@ -418,7 +421,10 @@ async function poll(s) {
             const revision = BigInt(stream.watch_revision);
             if (revision > entry.revision) entry.revision = revision;
             // A watch held before a session resume restarts through the normal request.
-            if (!entry.watching && !entry.pending && (resumeWatches.take(id) || s.rebuilt?.get(id) === entry.generation)) void toggleWatch(s, entry);
+            if (!entry.watching && !entry.pending && (resumeWatches.take(id) || s.rebuilt?.get(id) === entry.generation)) {
+                void toggleWatch(s, entry);
+                entry.resumed = true;
+            }
             entry.pollError = "";
             refreshWatchHEVC(s, entry);
             // Encrypted channel media: the server holds no previews (they would be
@@ -512,7 +518,7 @@ export function stopStreamSession() {
     session = null;
     if (s) {
         clearTimeout(s.timer);
-        const ids = new Map([...s.streams].filter(([, entry]) => (entry.watching || entry.pending) && !entry.stopping).map(([id, entry]) => [id, entry.generation]));
+        const ids = new Map([...s.streams].filter(held).map(([id, entry]) => [id, entry.generation]));
         // Stopped again before its first listing: the watches it was to resume carry over.
         stoppedWatches = ids.size ? { scope: s.scope, ids, at: Date.now() } : s.rebuilt ? { scope: s.scope, ids: s.rebuilt, at: s.rebuiltAt || Date.now() } : null;
         // The member left the channel: coming back is a new visit, not a rebuild.

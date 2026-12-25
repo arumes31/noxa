@@ -163,20 +163,26 @@ guide screenshots open full size and work without JavaScript.
 ## Hosting and validation
 
 The [Website workflow](../.github/workflows/website.yml) validates pull requests,
-builds and smoke-tests the website image, and publishes
-`ghcr.io/arumes31/noxa-website:sha-<full-commit>` after a successful push to main.
+builds and smoke-tests the website image. The main-only publisher builds a
+non-deployment candidate tag with provenance and SBOM, pulls and scans its
+exact digest (Critical findings block publication; High findings are reported),
+then smoke-tests the same digest before publishing the commit lookup tag
+`ghcr.io/arumes31/noxa-website:sha-<full-commit>`.
+Commit and candidate tags are mutable lookup references, not deployment IDs.
+Deploy only the verified `ghcr.io/arumes31/noxa-website@sha256:<digest>` recorded
+in the successful workflow summary and `noxa-website-image.ref` artifact.
 `Dockerfile` serves only the validated public artifact using Caddy on port 8080;
 local sync-conflict copies, tooling and node_modules are excluded from its context.
 Use `compose.yaml` behind the existing HTTPS proxy, setting
-`NOXA_WEBSITE_IMAGE` to a verified digest or commit tag. The example joins the
-existing `npm_default` proxy network and exposes the `noxa-website` network alias.
+`NOXA_WEBSITE_IMAGE` to the verified digest reference (never a tag). The example joins
+the existing `npm_default` proxy network and exposes the `noxa-website` network alias.
 Override `NOXA_WEBSITE_NETWORK` when the proxy uses another network. It does not
 publish a host port. Proxy the site's default route to `http://noxa-website:8080`.
 Keep the `/app/`, `/ws`, API and file-transfer routes directed to the noXa web
 listener, and the exact Windows download route redirected to GitHub Releases.
 The website image is separate from the noXa server image. Updating it does not
-require restarting the voice server or PostgreSQL. Keep the previous image digest
-and proxy configuration for rollback before recreating the website container.
+require restarting the voice server or PostgreSQL. Keep the previous verified image
+digest and proxy configuration for rollback before recreating the website container.
 
 Validate before copying the static files to the host. Keep a copy of the
 previous public directory for rollback; deploy only `public/`, never the

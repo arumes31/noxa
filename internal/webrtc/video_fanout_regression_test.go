@@ -191,3 +191,26 @@ func TestKeyframeThrottleDoesNotTakeRouterLock(t *testing.T) {
 		t.Fatal("keyframe throttle waited for Router.mu")
 	}
 }
+
+// A watch revoked while it was still starting must not leave its viewer flagged
+// as pending: every later binding notification would take the writer gates.
+func TestWatchStartupFlushClearsRevokedWatch(t *testing.T) {
+	e, err := New(testLogger(), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+	r := NewRouter(nil)
+	attachFakePeer(t, e, r, "viewer")
+	r.JoinChannel(1, "viewer")
+	r.mu.RLock()
+	peer := r.pubPeers["viewer"]
+	r.mu.RUnlock()
+	r.watchMu.Lock()
+	r.watches = map[watchKey]videoWatch{{"viewer", "publisher", SlotScreen}: {startupPending: true}}
+	r.watchMu.Unlock()
+	r.flushWatchStartup("viewer", peer)
+	if r.watchStartupPending("viewer") {
+		t.Fatal("a revoked watch kept its startup flag")
+	}
+}

@@ -233,3 +233,17 @@ test("stage labels follow the German language", async ({ page }) => {
     await page.getByRole("radio", { name: "Fokus" }).click();
     await expect(page.locator(".stage-foot")).toContainText("Audio folgt dem Fokus · andere auf 15 % abgesenkt");
 });
+
+test("an emptied stage waits before it leaves fullscreen, so a rebuilt session can bring its stream back", async ({ page }) => {
+    await watch(page, "alice", "bob");
+    await page.locator(".stage-head .stage-fullscreen").click();
+    const fullscreen = () => page.evaluate(() => document.fullscreenElement?.classList.contains("stream-stage") === true);
+    await expect.poll(fullscreen).toBe(true);
+    await page.clock.install();
+    for (const id of ["alice", "bob"]) await page.locator(`.vtile[data-clid="${id}"]`).getByRole("button", { name: "Stop watching" }).click();
+    await expect(page.locator(".vtile")).toHaveCount(0);
+    await page.clock.runFor(4000);
+    expect(await fullscreen()).toBe(true);
+    await page.clock.runFor(1500);
+    await expect.poll(fullscreen).toBe(false);
+});
