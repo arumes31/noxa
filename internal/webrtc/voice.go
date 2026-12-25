@@ -49,6 +49,8 @@ type renegState struct {
 	// unanswered; refused ones (e.g. while parked in the lobby) do not count.
 	ignored     int
 	outstanding string // SDP of the unanswered offer, for redelivery
+	// parked counts consecutive offers that failed before they were created.
+	parked int
 }
 
 type renegTimer interface {
@@ -85,6 +87,8 @@ const (
 	// renegAnswerTimeoutMax caps the watchdog backoff for a client that keeps
 	// ignoring offers (one SDP per interval, never a constant cost).
 	renegAnswerTimeoutMax = 30 * time.Second
+	// renegParkedRetries bounds the retries of an offer that could not be created (2, 4, 8, 16, 32 s).
+	renegParkedRetries = 5
 	// renegMaxRedeliveries bounds redeliveries of one unanswered offer; the
 	// next expiry closes the peer connection instead.
 	renegMaxRedeliveries = 5
@@ -373,6 +377,7 @@ func (v *Voice) sendRenegotiation(clientID string, expected *renegState, generat
 		st.outstanding = offer
 		st.expired = 0
 		st.ignored = 0
+		st.parked = 0
 		v.renegMu.Unlock()
 
 		if sender != nil {
@@ -388,12 +393,23 @@ func (v *Voice) sendRenegotiation(clientID string, expected *renegState, generat
 	}
 	if err != nil && !created {
 		v.renegMu.Lock()
+		var retry time.Duration
 		if v.reneg[clientID] == st {
 			st.unanswered = 0
 			st.pending = true
+			// Nothing else may ask again (no answer or client offer is due), so
+			// the change would wait for the next track change: retry with backoff.
+			if !errors.Is(err, ErrNoPeer) && st.parked < renegParkedRetries {
+				st.parked++
+				_, _, rateLimit := v.renegScheduleConfigLocked()
+				retry = rateLimit << (st.parked - 1)
+			}
 		}
 		v.renegMu.Unlock()
 		v.logger.Debug("renegotiation not delivered", zap.String("client_id", clientID), zap.Error(err))
+		if retry > 0 {
+			clock.AfterFunc(retry, func() { v.resumePending(clientID) })
+		}
 		return
 	}
 	if err != nil {

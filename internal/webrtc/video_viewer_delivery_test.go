@@ -183,10 +183,18 @@ func TestVideoViewerDelivery(t *testing.T) {
 		time.Sleep(1500 * time.Millisecond)
 		pub.dropPLIs.Store(1000)
 		before := pub.plis.Load()
-		e.joinViewer("v1", true)
+		viewer := e.joinViewer("v1", true)
 		time.Sleep(20 * time.Second) // past the last retry (1+2+4+8 s)
 		if asked := pub.plis.Load() - before; asked < 2 || asked > watchStartupTries {
 			e.errorf("a viewer that cannot start asked the publisher %d times, want 2..%d", asked, watchStartupTries)
+		}
+		// The client's automatic repairs of the same watch get one request each, not a new budget.
+		for range 3 {
+			e.setWatch(viewer, true)
+			time.Sleep(4 * time.Second)
+		}
+		if asked := pub.plis.Load() - before; asked > watchStartupTries+3 {
+			e.errorf("three repairs of a stuck watch raised the requests to %d, want at most %d", asked, watchStartupTries+3)
 		}
 	})
 

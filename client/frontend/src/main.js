@@ -248,7 +248,10 @@ const recoverVoice = createVoiceRecovery({ state,
         resync: pc => renegotiate(pc),
         rebuild: async pc => {
             if (state.pc !== pc) return;
-            resetVoiceSession();
+            // Keep the channel's keys: publishers send none to a rebuilt peer
+            // of the same device before their next renewal.
+            endShareForReconnect();
+            resetVoiceSession({ retainMedia: true });
             await ensureVoiceForChannel();
         },
     });
@@ -1401,8 +1404,10 @@ window.runtime.EventsOn("offer", (json) => {
     void answerRemoteOffer(pc, generation, o.sdp).catch(() => {
         if (state.pc !== pc || state.serverGeneration !== generation) return;
         // Exhausted SDP retries require a fresh media transport. Retain audio
-        // preferences; teardown stops camera/screen capture before recovery.
-        resetVoiceSession();
+        // preferences and the channel's keys (see the audio recovery rebuild);
+        // teardown stops camera/screen capture before recovery.
+        endShareForReconnect();
+        resetVoiceSession({ retainMedia: true });
         void ensureVoiceForChannel();
     });
 });
