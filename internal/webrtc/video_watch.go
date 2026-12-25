@@ -222,7 +222,7 @@ func (r *Router) WatchVideoWithFormats(subscriber, publisher, slot string, gener
 		var tries uint8
 		if active && old.active && old.publication == generation && old.session == session {
 			// A repair of the same watch keeps its spent startup requests.
-			qualityRID, tries = old.qualityRID, old.startupTries
+			qualityRID, tries = old.qualityRID, min(old.startupTries, watchStartupTries)
 		}
 		r.watches[key] = videoWatch{publication: generation, revision: revision, epoch: r.watchEpoch, session: session, active: active, startupPending: active, startupTries: tries, qualityRID: qualityRID, codecs: capabilities, hevcLevel: hevcLevel}
 	}

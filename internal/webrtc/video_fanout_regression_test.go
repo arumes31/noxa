@@ -214,3 +214,32 @@ func TestWatchStartupFlushClearsRevokedWatch(t *testing.T) {
 		t.Fatal("a revoked watch kept its startup flag")
 	}
 }
+
+func TestWatchStartupFlushRestoresTheBudgetOfAStartedWatch(t *testing.T) {
+	e, err := New(testLogger(), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+	r := NewRouter(nil)
+	attachFakePeer(t, e, r, "viewer")
+	r.JoinChannel(1, "viewer")
+	key := watchKey{"viewer", "publisher", SlotScreen}
+	started := &pubSlot{}
+	started.videoStartupEpoch.Store(7)
+	r.mu.Lock()
+	peer := r.pubPeers["viewer"]
+	r.clientChan["publisher"] = 1
+	r.pubTracks["viewer"] = map[string]*pubTrack{"publisher": {video: map[string]*pubSlot{SlotScreen: started}}}
+	r.watchMu.Lock()
+	r.watches = map[watchKey]videoWatch{key: {active: true, epoch: 7, session: r.watchSessions["viewer"], startupPending: true, startupTries: watchStartupTries}}
+	r.watchMu.Unlock()
+	r.mu.Unlock()
+	r.flushWatchStartup("viewer", peer)
+	r.watchMu.RLock()
+	watch := r.watches[key]
+	r.watchMu.RUnlock()
+	if watch.startupPending || watch.startupTries != 0 {
+		t.Fatalf("a started watch kept pending=%v tries=%d", watch.startupPending, watch.startupTries)
+	}
+}

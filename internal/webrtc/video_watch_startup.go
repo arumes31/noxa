@@ -193,6 +193,7 @@ func (r *Router) flushWatchStartup(subscriber string, peer *PeerConnectionWrappe
 		tracks := r.pubTracks[subscriber][key.publisher]
 		if tracks != nil && tracks.video[key.slot] != nil && tracks.video[key.slot].videoStartupEpoch.Load() == watch.epoch {
 			watch.startupPending = false
+			watch.startupTries = 0 // a watch with a picture starts its next repair with a full budget
 			r.watches[key] = watch
 			continue
 		}

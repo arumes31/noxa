@@ -420,6 +420,8 @@ async function poll(s) {
             entry.quality_mode = stream.quality_mode;
             const revision = BigInt(stream.watch_revision);
             if (revision > entry.revision) entry.revision = revision;
+            // A resume that failed is not repeated at a later rebuild.
+            if (!entry.pending) entry.resumed = false;
             // A watch held before a session resume restarts through the normal request.
             if (!entry.watching && !entry.pending && (resumeWatches.take(id) || s.rebuilt?.get(id) === entry.generation)) {
                 void toggleWatch(s, entry);
