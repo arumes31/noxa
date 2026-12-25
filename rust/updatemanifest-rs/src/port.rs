@@ -1,5 +1,8 @@
 //! Adapter between the rust-anything bridge and `noxa_update::manifest`.
 //! The port itself lives in `rust/crates/noxa-update`.
+//!
+//! The bridge carries Go strings as JSON, so an expected version or key list
+//! with invalid UTF-8 cannot be recorded. The Rust API takes `&str` there.
 
 #![forbid(unsafe_code)]
 

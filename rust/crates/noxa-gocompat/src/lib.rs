@@ -4,5 +4,6 @@
 //! here because a Go string may hold invalid UTF-8.
 
 pub mod base64;
+mod isprint_table;
 pub mod strconv;
 pub mod strings;

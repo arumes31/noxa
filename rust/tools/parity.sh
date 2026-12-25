@@ -5,22 +5,36 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+# Tables generated from Go must be what the Go release in go.mod produces.
+go run rust/crates/noxa-gocompat/gen/isprint.go > rust/crates/noxa-gocompat/src/isprint_table.rs
+git diff --exit-code -- rust/crates/noxa-gocompat/src/isprint_table.rs
+
 failed=0
 for crate in rust/*-rs; do
   echo "== $crate"
-  rust-anything record "$crate" --inputs "$crate/inputs/inputs.jsonl"
+  # inputs/own.jsonl is hand-picked; inputs/generated.jsonl is a snapshot of
+  # the inputs rust-anything generated that Go accepted. Generating them again
+  # on every run is not reliable: on a loaded machine the recorder loses some.
+  cat "$crate"/inputs/*.jsonl > "$crate/.inputs.jsonl"
+  rust-anything record "$crate" --count 0 --inputs "$crate/.inputs.jsonl"
+  rm "$crate/.inputs.jsonl"
   # The committed recording must be what the current Go code answers.
   git diff --exit-code -- "$crate/cases.jsonl"
   rust-anything build "$crate"
   rust-anything diff "$crate"
-  # gate prints "Gate failed." and still exits 0, so read its verdict.
-  if ! rust-anything gate "$crate" | tee /dev/stderr | grep -q '^Gate passed'; then
-    # Units listed in rust/MAP.md as waiting for a decision may fail the gate.
-    if grep -q "^| \`$(basename "$crate")\` .*gate open" rust/MAP.md; then
-      echo "::warning::$crate: gate is open, see rust/MAP.md"
-    else
-      failed=1
-    fi
+  # The verdict is read from the checks gate prints, not from its exit code.
+  report="$(rust-anything gate "$crate" | tee /dev/stderr)" || true
+  fails="$(grep -E '^FAIL ' <<<"$report" | awk '{print $2}' | sort -u | tr '\n' ' ')"
+  if grep -q '^Gate passed' <<<"$report"; then
+    continue
+  fi
+  # A unit that rust/MAP.md lists as waiting for the size decision may fail
+  # that one check and no other.
+  if [[ "$fails" == "size " ]] && grep -q "^| \`$(basename "$crate")\` .*gate open: size" rust/MAP.md; then
+    echo "::warning::$crate: only the size check fails, see rust/MAP.md"
+  else
+    echo "::error::$crate: gate failed: ${fails:-no check named}"
+    failed=1
   fi
 done
 exit "$failed"

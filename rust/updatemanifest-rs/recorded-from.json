@@ -30,11 +30,11 @@
     "LC_MESSAGES": null,
     "LANG": null
   },
-  "cases": 319,
-  "cases_hash": "777b6798b33b0d54",
-  "generated": 752,
+  "cases": 318,
+  "cases_hash": "af8756c514858c3d",
+  "generated": 318,
   "dropped": 0,
-  "inapplicable": 433,
+  "inapplicable": 0,
   "explored": [],
   "sources": true,
   "runtime": {
@@ -45,8 +45,10 @@
     "args": [
       "record",
       "rust/updatemanifest-rs",
+      "--count",
+      "0",
       "--inputs",
-      "rust/updatemanifest-rs/inputs/inputs.jsonl"
+      "rust/updatemanifest-rs/.inputs.jsonl"
     ],
     "cwd": "../.."
   }

@@ -2,27 +2,28 @@
 
 use std::fmt::Write;
 
-use unicode_general_category::{GeneralCategory as C, get_general_category};
+use crate::isprint_table::PRINT_RANGES;
 
 /// `strconv.IsPrint`: letters, marks, numbers, punctuation, symbols and the
-/// ASCII space.
+/// ASCII space. The table above U+00FF is generated from Go, so it follows
+/// Go's Unicode version.
 pub fn is_print(c: char) -> bool {
     match c as u32 {
         0x20..=0x7e => true,
         0xad => false,
         0xa1..=0xff => true,
         0..=0xff => false,
-        _ => !matches!(
-            get_general_category(c),
-            C::Control
-                | C::Format
-                | C::Surrogate
-                | C::PrivateUse
-                | C::Unassigned
-                | C::SpaceSeparator
-                | C::LineSeparator
-                | C::ParagraphSeparator
-        ),
+        c => PRINT_RANGES
+            .binary_search_by(|&(lo, hi)| {
+                if c < lo {
+                    std::cmp::Ordering::Greater
+                } else if c > hi {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok(),
     }
 }
 
@@ -71,5 +72,7 @@ mod tests {
         );
         assert_eq!(quote(b"\xff\xe2\x82"), r#""\xff\xe2\x82""#);
         assert_eq!(quote("😀\u{e0001}".as_bytes()), "\"😀\\U000e0001\"");
+        // Assigned in Unicode 17, which Go 1.27 knows.
+        assert_eq!(quote("\u{1faea}".as_bytes()), "\"\u{1faea}\"");
     }
 }

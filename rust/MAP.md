@@ -10,7 +10,7 @@ States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`.
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
-| `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 319 | matches; gate open: size decision ADR-004 |
+| `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 318 | matches; gate open: size decision ADR-004 |
 
 ## Units
 

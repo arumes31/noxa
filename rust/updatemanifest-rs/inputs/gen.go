@@ -1,9 +1,9 @@
 //go:build ignore
 
-// gen prints the recorded inputs for the updatemanifest port, one call per
+// gen prints the hand-picked inputs for the updatemanifest port, one call per
 // line. Keys are derived from fixed seeds so the output is reproducible:
 //
-//	go run rust/updatemanifest-rs/inputs/gen.go > rust/updatemanifest-rs/inputs/inputs.jsonl
+//	go run rust/updatemanifest-rs/inputs/gen.go > rust/updatemanifest-rs/inputs/own.jsonl
 package main
 
 import (

@@ -9,6 +9,10 @@ Decided 2026-12-25 by the project owner. No browser engine in the desktop
 client. Calls, codecs, audio processing, text layout and screen-reader
 support are rebuilt in Rust. The toolkit is chosen in the phase 1 spike.
 
+Added 2026-12-25 by the project owner: the window has no Windows title bar.
+Minimize, maximize and close are part of the app's own top bar, as in the
+Go client today.
+
 ## ADR-002: The Rust line starts at 0.7.1; the Go line stays on 0.6.x
 
 Decided 2026-12-25 by the project owner. `rust/Cargo.toml` carries the
@@ -41,12 +45,16 @@ Decided 2026-12-25.
 ## ADR-004 (proposed, not decided): size allowance for `internal/updatemanifest/`
 
 rust-anything's gate fails a port that is more than three times the size of
-the original. This port is 369 lines for 89 lines of Go (4.1x). 27 lines are
-the adapter and about 150 are the port; the rest is `noxa-gocompat`, which
-rebuilds what Go's `encoding/base64`, `strconv.Quote` and
-`strings.TrimSpace` do, because the recorded error texts depend on them and
-no crate reproduces them.
+the original. This port is far over that for 89 lines of Go: about 30 lines
+are the adapter and 150 the port; the rest is `noxa-gocompat`, which rebuilds
+what Go's `encoding/base64`, `strconv.Quote` (with a 745-line table of
+printable characters generated from Go) and `strings.TrimSpace` do. The
+recorded error texts depend on them and no crate reproduces them.
+
+Every unit that uses `noxa-gocompat` will meet the same rule, so the decision
+is really about the helper crate: accept an allowance per unit, or keep the
+helper out of the count another way.
 
 The tool leaves this decision to the project owner. If accepted, it is
-recorded in `rust/obligations-decisions.toml` with `max = 6`. Until then the
+recorded in `rust/obligations-decisions.toml` with a `max` for the unit. Until then the
 unit is listed as "gate open" in `rust/MAP.md`.
