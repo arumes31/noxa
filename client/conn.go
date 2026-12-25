@@ -1411,7 +1411,10 @@ func (m *connManager) readLoop(conn net.Conn) {
 			// Intentional closes (Disconnect/CloseTab) end the loop quietly;
 			// only unexpected drops are reported. An old loop may only detach
 			// the exact transport it was started for.
-			m.terminateConn(conn, true, netproto.ControlReadCloseReason(err))
+			reason := netproto.ControlReadCloseReason(err)
+			if m.terminateConn(conn, true, reason) && reason == netproto.ControlCloseReadError {
+				log.Printf("control read failed %s", readFailure(conn, err))
+			}
 			return
 		}
 		m.clearProbe()

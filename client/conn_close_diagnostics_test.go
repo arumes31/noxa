@@ -52,6 +52,10 @@ func TestConnectionReadCloseDiagnostic(t *testing.T) {
 			cm.conn, cm.connEpoch = conn, 17
 			cm.readLoop(conn)
 			want := "control connection closed reason=" + tc.reason + " epoch=17\n"
+			if tc.reason == "read_error" {
+				// The detail names types only, never the error text.
+				want += "control read failed transport=tcp error=*fmt.wrapError<*errors.errorString\n"
+			}
 			if output.String() != want {
 				t.Fatalf("unexpected diagnostic: %q", output.String())
 			}

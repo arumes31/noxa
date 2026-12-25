@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -164,4 +167,29 @@ func dialPinned(ctx context.Context, addr string, ks *knownServers, canonicalAdd
 		}()
 		return d
 	}
+}
+
+// readFailure names the transport and the error types and codes of a failed
+// control read. The error text is left out: it carries both addresses.
+func readFailure(conn net.Conn, err error) string {
+	transport := "tcp"
+	if _, ok := conn.(*quicconn.Conn); ok {
+		transport = "quic"
+	}
+	var chain []string
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		part := fmt.Sprintf("%T", e)
+		switch v := e.(type) {
+		case syscall.Errno:
+			part += fmt.Sprintf("(%d)", uintptr(v))
+		case *quic.TransportError:
+			part += fmt.Sprintf("(code=%d remote=%t)", uint64(v.ErrorCode), v.Remote)
+		case *quic.ApplicationError:
+			part += fmt.Sprintf("(code=%d remote=%t)", uint64(v.ErrorCode), v.Remote)
+		case *quic.StreamError:
+			part += fmt.Sprintf("(code=%d remote=%t)", uint64(v.ErrorCode), v.Remote)
+		}
+		chain = append(chain, part)
+	}
+	return "transport=" + transport + " error=" + strings.Join(chain, "<")
 }
