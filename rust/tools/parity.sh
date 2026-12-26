@@ -8,6 +8,24 @@ cd "$(dirname "$0")/../.."
 
 # Tables generated from Go must be what the Go release in go.mod produces.
 go run rust/crates/noxa-gocompat-strconv/gen/isprint.go | diff -q - rust/crates/noxa-gocompat-strconv/src/isprint_table.rs
+go run rust/crates/noxa-gocompat-ed25519/gen/vectors.go | diff -q - rust/crates/noxa-gocompat-ed25519/tests/vectors.txt
+
+# The feature `deterministic-for-parity` lets a verification crate give a
+# product crate its random bytes. Product code never turns it on: it may be
+# among the features of a workspace build only through a dev-dependency.
+# Prints the packages that have it in the feature list of `cargo tree`
+# (stdin: lines of "<package> <features>").
+parity_feature_users() {
+  awk '{ for (k = 2; k <= NF; k++) { n = split($k, f, ","); for (i = 1; i <= n; i++) if (f[i] == "deterministic-for-parity") print $1 } }'
+}
+feature_tree="$(cd rust && cargo tree --workspace --locked -e normal,build --prefix none -f '{p} {f}')"
+feature_users="$(parity_feature_users <<<"$feature_tree" | sort -u | paste -sd, -)"
+if [[ -n "$feature_users" ]]; then
+  echo "::error::deterministic-for-parity is on outside tests: $feature_users"
+  exit 1
+fi
+# And the product compiles without it.
+(cd rust && cargo check --workspace --locked)
 
 # The checks `rust-anything gate` 6.4.0 prints for a Go crate, in its order.
 GATE_ORDER=$'fmt\nclippy\ncargo test\nunsafe\nlockfile\nported\nsize\nliterals\nruntime\nspawns\ntests\nerror cases\nside effects\npanics\nbuild\nrecording\ncoverage\napi\nbehavior\ncanary\nheld-out'
@@ -50,6 +68,33 @@ gate_checks() {
     END { flush() }'
 }
 
+# Takes the path of the checkout ($1) out of a gate report (stdin). The
+# gate prints some files with it; what is compared is then the same on
+# every machine. Only where a path begins: the checkout can be /src, and a
+# file is in .../src/ too.
+strip_checkout() {
+  local here
+  here="$(printf '%s/' "$1" | sed 's/[][\\.*^$#]/\\&/g')"
+  sed "s#\\(^\\|[^A-Za-z0-9_./-]\\)$here#\\1#g"
+}
+
+# Prints the unit an ADR must name for crate $1: the Go package itself, or
+# for a crate that checks through an adapter the one package of this module
+# its adapter imports ("noxa/internal/..."), as "internal/<package>/".
+# Prints nothing when there is not exactly one.
+crate_unit() {
+  local unit root
+  unit="$(sed -n 's/^  "unit": "\(.*\)",\{0,1\}$/\1/p' "$1/rust-anything.json")"
+  root="$(sed -n 's/^  "root": "\(.*\)",\{0,1\}$/\1/p' "$1/rust-anything.json")"
+  if [[ "$root" == testdata && -n "$unit" ]]; then
+    unit="$(cat "$1/testdata/$unit"*.go | sed -n 's|^[[:space:]]*\([A-Za-z_.][A-Za-z0-9_]*[[:space:]]\{1,\}\)\{0,1\}"noxa/\(internal/[^"]*\)"$|\2/|p' | sort -u)"
+    [[ "$unit" != *$'\n'* ]] || unit=""
+  elif [[ "$root" != "../.." ]]; then
+    unit=""
+  fi
+  printf '%s' "$unit"
+}
+
 # Tells whether rust/DECISIONS.md has a heading for ADR $1 that names the
 # unit $2 in backticks, as fixed text.
 adr_names_unit() {
@@ -62,6 +107,13 @@ selftest_report=$'note: FAIL  fmt in a note\nFAIL  error cases  no case: add\\ni
 selftest_want=$'FAIL\terror cases\tno case: add\\ninputs; A fails at a.go:1; FAIL  B fails at a.go:2; fix: do something\nFAIL\tside effects\twrites a file\npass\tbehavior\t3/3\nFAIL\terror cases\tagain\n????\t?\terrors       x\n????\t?\t\n????\t?\tsomething else'
 selftest_got="$(gate_checks <<<"$selftest_report")"
 [[ "$selftest_got" == "$selftest_want" ]]
+selftest_got="$(strip_checkout /src <<<$'"x" (/src/rust/a/src/lib.rs:1), "/src/b"\n/src/c in /work/src/rust and /srcx/ and src/ and /src')"
+[[ "$selftest_got" == $'"x" (rust/a/src/lib.rs:1), "b"\nc in /work/src/rust and /srcx/ and src/ and /src' ]]
+selftest_got="$(strip_checkout '/a.b/c*' <<<'at /a.b/c*/x, not /aXb/c/x')"
+[[ "$selftest_got" == 'at x, not /aXb/c/x' ]]
+selftest_got="$(printf 'a-rs\tsize\tx\na-rs\tx\tdeterministic-for-parity\nb v1 (/p) x,deterministic-for-parity\nc v1 deterministic-for-parity-not,y\nd v1 (/p)\n' | parity_feature_users | paste -sd, -)"
+[[ "$selftest_got" == 'a-rs,b' ]]
+[[ "$(crate_unit rust/safecast-rs)" == internal/safecast/ && "$(crate_unit rust/ntp-rs)" == internal/mediacc/ntp/ ]]
 selftest_got="$(open_records <(printf '# x\n\na-rs error cases ADR-012 A fails at a.go:1; \\n x\nba-rs size ADR-013 ADR-014 x'))"
 [[ "$selftest_got" == $'a-rs\terror cases\tADR-012\tA fails at a.go:1; \\n x\nba-rs\tsize\tADR-013\tADR-014 x' ]]
 for bad in 'a-rs size ADR-014' 'a-rs error ADR-014 x' 'a-rs error cases x' 'a size ADR-014 x' 'a-rs  size ADR-014 x' $'a-rs size ADR-014 x\ty' 'a-rs/ size ADR-014 x' 'a-rs tests x ADR-014 x'; do
@@ -87,6 +139,15 @@ for crate in rust/*-rs; do
   if [[ -f "$crate/inputs/gen.go" ]]; then
     go run "$crate/inputs/gen.go" | diff -q - "$crate/inputs/own.jsonl"
   fi
+  # The constants a product crate's test compares with must be what the Go
+  # package defines (ADR-010, ADR-011). One form for every crate:
+  # proof/constants.go prints proof/constants.txt.
+  if [[ -e "$crate/proof/constants.go" || -e "$crate/proof/constants.txt" ]]; then
+    git ls-files --error-unmatch "$crate/proof/constants.go" "$crate/proof/constants.txt" > /dev/null
+  fi
+  if [[ -f "$crate/proof/constants.go" ]]; then
+    go run "$crate/proof/constants.go" | diff -q - "$crate/proof/constants.txt"
+  fi
   git ls-files --error-unmatch "$crate/cases.jsonl" > /dev/null
   # inputs/own.jsonl is hand-picked; inputs/generated.jsonl is a snapshot of
   # the inputs rust-anything generated that Go accepted. Generating them again
@@ -96,8 +157,11 @@ for crate in rust/*-rs; do
   rust-anything record "$crate" --count 0 --inputs "$crate/.inputs.jsonl" || rc=$?
   rm "$crate/.inputs.jsonl"
   [[ $rc -eq 0 ]]
-  # The committed recording must be what the current Go code answers.
-  git diff --exit-code -- "$crate/cases.jsonl"
+  # The committed recording must be what the current Go code answers, and
+  # be made from the current sources: recorded-from.json holds their
+  # fingerprints and the exports, so a change there fails the run too.
+  git ls-files --error-unmatch "$crate/recorded-from.json" > /dev/null
+  git diff --exit-code -- "$crate/cases.jsonl" "$crate/recorded-from.json"
   rust-anything build "$crate"
   rust-anything diff "$crate"
   # Passing needs exit 0, no FAIL line and the words "Gate passed".
@@ -105,7 +169,14 @@ for crate in rust/*-rs; do
   report="$(NO_COLOR=1 rust-anything gate "$crate" 2>&1)" || rc=$?
   printf '%s\n' "$report" >&2
   name="${crate##*/}"
-  checks="$(gate_checks <<<"$report")"
+  checks="$(strip_checkout "$PWD" <<<"$report" | gate_checks)"
+  # On every crate, open or not: these four must have run and passed.
+  compared="$(awk -F'\t' '$1 == "pass" && ($2 == "behavior" || $2 == "recording" || $2 == "coverage" || $2 == "api")' <<<"$checks" | grep -c . || true)"
+  if [[ $compared -ne 4 ]]; then
+    echo "::error::$crate: behavior, recording, coverage and api must each be 'pass'"
+    failed=1
+    continue
+  fi
   open="$(awk -F'\t' -v c="$name" '$1 == c' <<<"$open_all")"
   if [[ -z "$open" ]]; then
     if [[ $rc -eq 0 ]] && ! grep -q '^FAIL ' <<<"$report" && grep -q '^Gate passed' <<<"$report"; then
@@ -123,16 +194,15 @@ for crate in rust/*-rs; do
   problem=""
   ended="$(grep -c '^Gate failed\.$' <<<"$report" || true)"
   answer="$(grep -c '^Not ready\. No difference was found, but a check failed\.$' <<<"$report" || true)"
-  unit="$(sed -n 's/^  "unit": "\(.*\)",\{0,1\}$/\1/p' "$crate/rust-anything.json")"
+  unit="$(crate_unit "$crate")"
   printed="$(cut -f2 <<<"$checks")"
   listed_count="$(grep -c . <<<"$open")"
-  root="$(sed -n 's/^  "root": "\(.*\)",\{0,1\}$/\1/p' "$crate/rust-anything.json")"
   if [[ $rc -ne 1 || $ended -ne 1 || $answer -ne 1 ]] || grep -q '^Gate passed' <<<"$report"; then
     problem="listed in rust/gate-open.txt but its gate did not end with 'Gate failed.' and no difference (exit $rc); remove a stale entry"
   elif [[ "$printed" != "$GATE_ORDER" ]]; then
     problem="the gate did not print each of its checks once and in order: ${printed//$'\n'/, }"
-  elif [[ "$root" != "../.." || -z "$unit" ]]; then
-    problem="rust/gate-open.txt is only for a crate whose unit is the Go package itself (root '$root', unit '$unit')"
+  elif [[ -z "$unit" ]]; then
+    problem="rust/gate-open.txt is only for a crate whose unit is one Go package, itself or through an adapter that imports exactly one noxa/internal/... package"
   fi
   seen=0
   while IFS=$'\t' read -r mark check text; do
@@ -145,7 +215,9 @@ for crate in rust/*-rs; do
     elif [[ "$text" != "$detail" ]]; then
       problem="'$check' fails with '$text', which is not what rust/gate-open.txt allows"
     elif ! adr_names_unit "$adr" "$unit"; then
-      problem="rust/DECISIONS.md has no heading '## $adr: ...' that names \`$unit\`"
+      problem="rust/DECISIONS.md has no heading '## $adr: ...' that names the Go package as \`$unit\`"
+    elif [[ "$check" == literals ]] && ! git ls-files --error-unmatch "$crate/proof/constants.go" "$crate/proof/constants.txt" > /dev/null 2>&1; then
+      problem="'literals' is open without a constants proof ($crate/proof/constants.go and constants.txt)"
     else
       seen=$((seen + 1))
       echo "::warning::$crate: gate open: $check ($adr)"

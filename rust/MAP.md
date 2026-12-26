@@ -42,8 +42,20 @@ may fail, the ADR and everything the gate prints for that check.
 other failing check, on any other text for the open check, on a gate that
 does not print each of its 21 checks once and in order or prints another
 line among them, on a gate that reports a difference, on an ADR whose
-heading does not name the unit in backticks, and on a line whose gate
-passes again. So far: `safecast-rs` (ADR-009).
+heading does not name the Go package in backticks (`internal/<path>/`),
+and on a line whose gate
+passes again. A crate that checks through an adapter is named in its ADR
+by the Go package the adapter wraps. A crate whose open check is
+`literals` must have a constants proof (`proof/constants.go`,
+`proof/constants.txt`). So far: `safecast-rs` (ADR-009),
+`authorization-rs` (ADR-010), `olmdir-rs` (ADR-011).
+
+On every crate, open or not, the script also wants `behavior`, `recording`,
+`coverage` and `api` printed as `pass`, and `recorded-from.json` unchanged
+after recording: it holds the fingerprints of the Go sources and the list
+of exports, so a new export or a changed source fails the run even when
+every answer is the same. It also fails when a product crate turns on the
+feature `deterministic-for-parity` outside a dev-dependency.
 
 ## Known differences from Go
 
@@ -66,7 +78,13 @@ passes again. So far: `safecast-rs` (ADR-009).
   `ToTime32` only return times from 1900 to 2036.
 - `noxa-keyframe`: the gate has no lock of its own: `allow` takes
   `&mut self`. The time is `noxa-gocompat-time`'s `Time`, which holds every
-  `time.Time` without a monotonic clock reading, Go's zero time too.
+  `time.Time` without a monotonic clock reading, Go's zero time too. Go's
+  callers pass `time.Now()`, which carries a monotonic reading, so Go's
+  `Sub` between two such times is not moved by a step of the wall clock.
+  `Time` has no such reading: the Rust caller must pass times that come
+  from a monotonic clock (one wall-clock time taken at start plus the
+  monotonic time elapsed since), or a clock step shortens or lengthens the
+  allowance.
 - `noxa-netguard`: Rust's `IpAddr` has no zone and no invalid value. The
   zone of an address is a second argument of `public_in_zone`; `public` is
   the same without a zone. Go's zero `netip.Addr`, which is not public,
@@ -85,17 +103,102 @@ passes again. So far: `safecast-rs` (ADR-009).
 - `noxa-gocompat-base64`: `decode_std_strict` returns the error alone where
   Go also returns the bytes decoded before it (`"AAAA!"`: 3 bytes and
   `CorruptInputError(4)`). No ported caller reads those bytes.
+- `noxa-framecrypt`: there is no `Encryptor` but the one `new` makes. Go's
+  zero `Encryptor{}` and a nil `*Encryptor` panic on first use, and the Rust
+  type has no `Default`. A nil slice and an empty one are the same slice in
+  Rust; Go treats them alike in this unit, and both are recorded.
+- `noxa-chatcrypto`: there is no ring but a loaded one; Go's zero
+  `KEKRing{}` (the only ring for which `Wrap` fails) cannot be made in Rust.
+  `KekRing::ids` returns the ids in ascending order; in Go the order is
+  not specified (map order, which changes from call to call), and the
+  adapter sorts Go's answer before it is compared. Go's error "chat master
+  key ring is empty" is not reachable, because no ring is loaded without a
+  key. Where an error of the key file quotes the operating system, the
+  wording is Rust's (`No such file or directory (os error 2)`), not Go's
+  (`open <path>: no such file or directory`). Where the operating system
+  gives no random numbers, `wrap` and `load_kek_ring` return Go's errors
+  ("generating wrap nonce: ...", "generating chat master key: ..."); Go
+  1.27 itself never returns them, because its `crypto/rand.Read` ends the
+  program instead. That is also why the adapter's reader yields zeros after
+  the given bytes and no recorded case fails there; a test of the crate
+  does. The key file: a failing close of the staging file is not reported
+  (Rust's standard library does not return it; the file is synced before),
+  and the directory of the key path is cleaned as Go's `filepath.Dir` does
+  on Unix only (on Windows it is the parent as Rust sees it, and a
+  directory is opened as Go opens it; that code compiles for Windows and
+  has not been run there).
+- `noxa-e2ee`: `new_pre_key_bundle` returns an error for a signing key
+  whose public half is not a curve point; Go signs with it and makes a
+  signature that nothing verifies. It takes the key as 64 bytes by type; Go
+  panics on another length. `sign_key_record` has no difference: Go refuses
+  such keys too. `generate_x25519` is not compared with Go, because Go's
+  `crypto/ecdh` ignores the reader it is given; a test checks it against
+  RFC 7748. A text that is not valid UTF-8 (a unique id, a conversation or
+  file name) is a Go string and not a Rust `&str`, and JSON cannot carry it
+  over the bridge: Go hashes or refuses its bytes, Rust cannot be given it.
+  A nil slice and an empty one are the same `Vec` in Rust; where Go answers
+  nil (an empty file chunk, a bundle made from a key pair without a public
+  key) the Rust value is empty. A key record is signed over the JSON text
+  of its unique id, and the port writes that text as Go 1.27.5 does
+  (measured and recorded): U+0008 and U+000C as `\b` and `\f`. Go before
+  1.22 wrote `\u0008` and `\u000c`. A record that a client built with such
+  a Go signed for a unique id with one of these two characters does not
+  verify, in Go 1.22 and later as in the port, and a record written with
+  other escapes than Go's is refused by both (recorded). No other
+  character is affected.
+- `noxa-gocompat-ed25519`: `verify` answers false for a public key that is
+  not 32 bytes, where Go panics. `sign` returns nothing for a private key
+  whose public half is not a curve point, where Go signs and makes a
+  signature that nothing verifies. Everything else is Go's answer, checked
+  against `tests/vectors.txt`, which `gen/vectors.go` prints from Go.
+- The functions that take the random bytes from the caller
+  (`Encryptor::with_random`, `deterministic::wrap` and
+  `deterministic::load_kek_ring` of `noxa-chatcrypto`,
+  `encrypt_file_chunk_with`, `generate_x25519_with`) do not exist in Go.
+  They are compiled only with the feature `deterministic-for-parity`, which
+  the verification crates and the crates' own tests turn on and no product
+  crate may.
+- `noxa-olmdir`:
+  `Bundle::sign` and `Reset::sign` return an error for a signing key whose
+  public half is not a curve point; Go signs with it and makes a signature
+  that nothing verifies. The time is Unix seconds, which is all Go reads of
+  its `time.Time` (the zero time is -62135596800, recorded). A text that is
+  not valid UTF-8 cannot be given to Rust; Go refuses it. `fetch` of
+  `verify_reset_chain` returns a page or an error; Go's can return both
+  (the page is ignored) and can be nil (a panic). A nil page and an empty
+  one are the same in Rust; Go only loops over it.
+- `noxa-authorization`: a list is never nil. Go's `Authority` compares the
+  policy of the storage with `reflect.DeepEqual`, so the same policy with
+  a nil list in place of an empty one, or the other way round, is
+  reconciled once more by `RefreshIfChanged` (measured in Go: one more
+  call of the reconciliation); Rust compares with `==` and does not. A
+  capability, an effect and a kind of change are types that hold any
+  text, as in Go, so that a text the catalog does not know gets Go's
+  error. A name is a `String`: text that is not UTF-8 cannot be passed.
+  The context is the trait `Context` with one method, `check`; a commit
+  and its reconciliation get a context of the crate with Go's 15 seconds.
+  `RoleEvaluator::policy` lends the policy where Go copies it, and
+  `RoleIconImage` is `Option::unwrap_or_default`. There is no nil backend,
+  callback or evaluator and no zero `Authority`; a closed `Authority` is
+  the nearest state. `commit` answers a `CommitError`, which can carry the
+  policy the database holds, where Go returns a policy and an error.
+  Benchmarks are not ported.
 
 ## Verification crates
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 341 | gated |
+| `authorization-rs` | `internal/authorization/` through `rust/authorization-rs/testdata/authorization/` | `noxa-authorization` | 5039 | matches; gate open: literals, ADR-010, with the constants proof in `rust/authorization-rs/constants/`. Kept under 20 MB: the sweeps over actors, channels and capabilities are thinned (`rust/BRIDGE.md`), the Rust unit tests cover the rest. Of the 2169 generated inputs 1958 fail in Go, most on a policy that is not valid: the decisions rest on the 2870 own inputs |
 | `safecast-rs` | `internal/safecast/` | `noxa-safecast` | 342 | matches; gate open: error cases, ADR-009 |
-| `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 521 | gated |
+| `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 523 | gated |
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 550 | gated |
 | `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 149 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
+| `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 358 | gated |
+| `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
+| `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | matches; gate open: literals, ADR-011 |
+| `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1938 | gated; `GenerateX25519` does not cross |
 
 ## Units
 
@@ -104,13 +207,13 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `client/internal/wintoast/` | 26 | C | todo |
 | 0 | `client/third_party/go-webview2/pkg/edge/` | 1295 | - | skip: not needed, no WebView2 (ADR-001) |
 | 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
-| 0 | `internal/authorization/` | 1752 | B | todo |
-| 0 | `internal/chatcrypto/` | 202 | C | todo |
+| 0 | `internal/authorization/` | 1752 | B | matches (`authorization-rs`); gate open: literals, ADR-010 |
+| 0 | `internal/chatcrypto/` | 202 | B | gated (`chatcrypto-rs`, through an adapter; the key file by the tests of `noxa-chatcrypto`) |
 | 0 | `internal/defaultavatars/` | 18 | C | todo |
-| 0 | `internal/e2ee/` | 219 | B | todo |
-| 0 | `internal/e2ee/olmdir/` | 309 | B | todo |
+| 0 | `internal/e2ee/` | 219 | B | gated (`e2ee-rs`, through an adapter; `GenerateX25519` by the tests of `noxa-e2ee`) |
+| 0 | `internal/e2ee/olmdir/` | 309 | B | matches (`olmdir-rs`, through an adapter); gate open: literals, ADR-011 |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
-| 0 | `internal/framecrypt/` | 349 | B | todo |
+| 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
 | 0 | `internal/logging/` | 31 | C | todo |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
@@ -142,7 +245,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 2 | `internal/e2ee/durable/` | 2149 | C | todo |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
-| 2 | `internal/netproto/` | 4277 | B | todo |
+| 2 | `internal/netproto/` | 4277 | C | todo; nothing ported, decided by reading, the pure file groups not tried: constant names and limits (`literals`), `encoding/json` over 264 structs, and it imports units that are not ported (`rust/BRIDGE.md`) |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
 | 3 | `internal/botvoice/` | 214 | - | todo |

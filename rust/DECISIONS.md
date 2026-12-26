@@ -34,7 +34,8 @@ Decided 2026-12-25.
   own workspace and lockfile and never ships.
 - `rust/crates/noxa-gocompat-<package>` holds Go standard library behaviour
   that ports must keep byte for byte, one crate per Go package (`base64`
-  error offsets, `strconv` for `%q`, `strings.TrimSpace`, `time.Time`).
+  error offsets, `strconv` for `%q`, `strings.TrimSpace`, `time.Time`,
+  Ed25519 verification, `path/filepath`, PNG decoding).
 - `internal/e2ee/ratchet/rust` stays where it is until Go is removed. Its
   WebAssembly build is byte-checked in CI and would change inside a
   workspace.
@@ -49,7 +50,8 @@ verification crate depends on by path. So:
   `internal/updatemanifest`).
 - Go standard library behaviour is one crate per Go package:
   `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
-  `noxa-gocompat-time`.
+  `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`,
+  `noxa-gocompat-png`.
 - The tests of product crates are in `tests/`.
 - A unit the bridge cannot carry gets a Go adapter in its verification
   crate's `testdata/` (`rust/BRIDGE.md`).
@@ -211,7 +213,8 @@ recorded failing call for every bridged function that returns an error and
 reads waivers only after that rule, so no waiver lifts it.
 
 Still checked on every run of `rust/tools/parity.sh`: the 342 recorded
-cases match and every other check of the gate passes. The Rust branch
+cases match and every other check of the gate passes, or is one of the three the tool
+skips for Go (`tests`, `side effects`, `held-out`). The Rust branch
 (`u32_to_isize` failing) has a unit test in `noxa-safecast` that is
 compiled only for 32-bit targets; it has not been run. The line for
 `safecast-rs` in `rust/gate-open.txt` lets the script accept this one
@@ -226,3 +229,161 @@ line to that file.
 
 Revisit with a tool version that reads waivers first, or with a 32-bit
 recording run. Then the line is removed and the unit becomes `gated`.
+
+## ADR-010: `internal/authorization/` keeps `literals` open, with a proof of its constants
+
+Decided 2026-12-26 by the project owner ("Open check + constants proof"),
+passed on by the coordinator of the rewrite. This is not a rust-anything
+waiver: no `obligations` command was run, nothing was written into
+`obligations-decisions.toml`, and no `// recorded-literal:` mark was set.
+
+Reason: `authorization-rs` checks the package through an adapter
+(`rust/BRIDGE.md`). The gate's `literals` check reads the unit's own
+files, which is the adapter, and not the package the adapter imports. So
+the constants of `internal/authorization/` count as values the original
+never spells out: 139 of them, of which the gate names five (the first
+five capability keys) and prints no more in any of its outputs.
+
+What stands in for the check is a proof that the constants of the port
+are the constants of the package:
+
+- `rust/authorization-rs/proof/constants.go` reads the Go package and
+  prints every exported constant (found by type-checking the source, not
+  listed by hand), every row of the capability catalog, the starter
+  roles, the text of every exported error value (the list is compared
+  with the source) and every text the source writes into the `Reason` of
+  a decision. Its output is `constants.txt` next to it.
+- `rust/tools/parity.sh` runs it again and fails when the file differs.
+- The test `constants_are_those_of_the_go_package` of `noxa-authorization`
+  builds the same text from the port and compares it whole with that
+  file: a constant Go does not have, one missing in the port and one with
+  another value all fail. In the port the keys, kinds, effects and reasons
+  are declared through macros that also make the list the test reads, so
+  a new one cannot be left out of it. The three limits and the ten errors
+  are listed in the test by hand: one more in Go fails, one more in the
+  port alone does not.
+
+Which flagged values that covers. The gate does not list its 139: the
+report, `gate --json` and `.rust-anything/last-gate.json` hold the same
+five. The list here is our own reading of its rule (a text or a plain
+decimal number in a recorded answer that is a literal in `port.rs` or in
+a crate it depends on, and not in the adapter). It finds 144 texts and 31
+numbers, more than the gate counts, and may still miss a value the gate
+counts in another way. The count follows the recording: it was 185 with
+the 12740 cases recorded before the thinning. Covered by the proof:
+
+- `capabilities.rs`: the 37 keys, the 7 groups and the 73 English and
+  German labels (`const Capability` and `capability` lines), and `37`, the
+  length of the catalog, which is the number of `capability` lines.
+- `roles.rs`: `allow`, `deny` (`const OverrideEffect`) and the eleven
+  other reasons from `not_granted` to `requires` (`reason` lines).
+- `error.rs`: the six texts `role change forbidden`, `authorization
+  revision changed`, `invalid role change`, `authorization unavailable`,
+  `policy gate busy: authorization unavailable` and `channel lifecycle
+  unchanged` (`error` lines).
+- `role_icons.rs`: `1024`, `32` and `128`, the factors of the three limits
+  of a role picture; the test compares the products 8192, 32 and 131072
+  (`const untyped int` lines).
+- `views.rs`: `Member` and `Moderator`, names of starter roles (`starter`
+  lines).
+
+Not covered, each for its reason:
+
+- `home` (`roles.rs`, Go `roles.go:226`), `public` (`channel_changes.rs`,
+  Go `channel_changes.go:58`) and `@everyone` (`role_changes.rs`, Go
+  `role_changes.go:122`): Go writes them inside a function and has no
+  constant for them. Recorded cases with a home channel, a public parent
+  and a renamed `@everyone` role hold them.
+- `100` and `16` (`roles.rs`: the longest name and icon, Go `roles.go:93`
+  and `:96`), `250` (`role_changes.rs`: the most roles, Go
+  `role_changes.go:76`), `64` (`channel_changes.rs`: the deepest chain, Go
+  `channel_changes.go:165`), `101` (`impact.rs`: the most users of a
+  preview, Go `access_impact.go:67`): limits Go writes inside a function.
+  Each has recorded cases at the limit and one past it.
+- `15` (`authority.rs`): the seconds a commit may take, Go
+  `authority.go:227`. No recorded case waits; the number is flagged
+  because small numbers are in the answers.
+- `context canceled` and `context deadline exceeded` (`error.rs`): the
+  texts of Go's `context` package, not of this one. Recorded cases with a
+  context that is over hold them.
+- The empty text (`port.rs`): what a role without a picture gives.
+- 6 numbers in `noxa-gocompat-base64` (26, 52, 62, 63, 18, 12) and 15 in
+  `noxa-gocompat-png` (the code lengths and limits of DEFLATE): parts of
+  the alphabet and of the format in crates that repeat Go's standard
+  library and have their own tests against Go. They are flagged because
+  the answers hold the same small numbers as ids, positions and counts.
+
+Still checked on every run of `rust/tools/parity.sh`: the 5039 recorded
+cases match, every other check of the gate passes, or is one of the three the tool
+skips for Go (`tests`, `side effects`, `held-out`), the constants file is
+what Go prints, and the line for `authorization-rs` in
+`rust/gate-open.txt` accepts this one failing check with exactly the text
+the gate prints for it: the count 139 and the five values it names with
+their lines. Another count, another failing check, a reported difference
+or a gate that passes again is an error. For that line the script names a
+file by its path from the repository (the gate prints the folder of the
+checkout before it) and takes the adapter in `testdata` as the unit this
+heading names. Only the owner adds a line to that file.
+
+Revisit with a tool version whose `literals` check reads the package an
+adapter wraps. Then the line is removed and the unit becomes `gated`.
+
+## ADR-011: `internal/e2ee/olmdir/` stays at matches, with a proof of its constants
+
+Decided 2026-12-26 by the project owner ("Same: open check + constants
+proof", the treatment chosen for `internal/authorization/`), passed on by
+the coordinator of the rewrite. ADR-010 is left for that unit. This is not
+a rust-anything waiver: nothing was written with an `obligations` command
+or into `obligations-decisions.toml`, and no line carries a
+`// recorded-literal:` comment.
+
+Reason: the gate's `literals` check fails for `olmdir-rs`. The unit is
+compared through an adapter (`rust/olmdir-rs/testdata/olmdir/`), and for
+such a crate the check reads only the adapter as "the original", not the
+package it wraps. A text that is a whole value in the recording and a
+literal in the port then counts as a copied answer although
+`internal/e2ee/olmdir` spells it out. The gate names five of six:
+
+| Text | In Go | Why it is in the recording |
+| --- | --- | --- |
+| `noxa-olm-directory-v1` | `const Version` | field `version` of every valid bundle |
+| `noxa-olm-v1` | `const Protocol` | field `protocol` of every valid bundle |
+| `noxa-olm-reset-v1` | `const ResetVersion` | field `version` of every valid reset |
+| `invalid Olm directory bundle` | `ErrInvalid` | `PackageConstants` returns its text |
+| `tls-sha256:` | a literal in `ServerBinding`, `Transcript` | a server that is the prefix alone, as an input |
+| "1 more" | not named by the gate | see below |
+
+The sixth is not printed. The texts that are both a literal of the port
+and a whole value of the recording are these five, the empty string and
+the two reasons of a reset, `lost` and `restored` (a literal in
+`Reset.Transcript`, the field `reason` of every valid reset); the text of
+an error a function returns is not counted (`chatcrypto-rs` passes with
+such texts). So the sixth is one of the reasons, most likely `restored`,
+`lost` being shorter than what the check seems to count. The proof below
+covers both.
+
+In place of the check, the proof: `rust/olmdir-rs/proof/constants.go`
+imports the Go package and prints every exported constant (`Version`,
+`Protocol`, `MaxKeys`, `MaxBytes`, `MaxLifetime`, `DeliveryGrace`,
+`ResetVersion`, `MaxResetChainPages`), the text of `ErrInvalid`, the
+prefix `ServerBinding` puts before a fingerprint, and for eight reasons
+whether a reset that is valid otherwise has a transcript. Its output is
+`rust/olmdir-rs/proof/constants.txt`. `rust/tools/parity.sh` runs the
+program and fails if the file differs, and the test
+`constants_are_what_the_go_package_defines` of `noxa-olmdir` reads the file
+and fails if a Rust constant, the error text, the prefix or the answer for
+a reason differs, or if the file has a line the test does not know.
+
+Still checked on every run of `rust/tools/parity.sh`: the 4,071 recorded
+cases match and every other check of the gate passes, or is one of the three the tool
+skips for Go (`tests`, `side effects`, `held-out`). The line for
+`olmdir-rs` in `rust/gate-open.txt` accepts this one failing check with
+exactly the text the gate prints for it, which names the five texts with
+file and line, and nothing else; a change of those lines of the product
+crate changes the text and needs the line written again. For this the
+script takes an adapter crate in that file: its ADR must name the one Go
+package the adapter imports. Only the owner adds a line.
+
+Revisit with a tool version whose `literals` check reads the package an
+adapter wraps, or when the unit is compared without an adapter. Then the
+line is removed and the unit becomes `gated`; the proof can stay.
