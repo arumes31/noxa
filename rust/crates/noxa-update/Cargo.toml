@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 ed25519-dalek = "3.0.0"
-noxa-gocompat = { path = "../noxa-gocompat" }
+noxa-gocompat-base64 = { path = "../noxa-gocompat-base64" }
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+noxa-gocompat-strings = { path = "../noxa-gocompat-strings" }
 
 [lints]
 workspace = true

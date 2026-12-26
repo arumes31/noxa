@@ -1,0 +1,342 @@
+{"args":[7],"fn":"Int64ToUint32","ok":7,"post":true,"from":{"source":"inputs","line":1,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":2,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":3,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-100],"error":"safecast: value out of range: -100 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":4,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Int64ToUint32","ok":0,"post":true,"from":{"source":"inputs","line":5,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":6,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Int64ToUint32","ok":42,"post":true,"from":{"source":"inputs","line":7,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"Int64ToUint32","ok":2147483647,"post":true,"from":{"source":"inputs","line":8,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Int64ToUint32","ok":1,"post":true,"from":{"source":"inputs","line":9,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Int64ToUint32","ok":255,"post":true,"from":{"source":"inputs","line":10,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Int64ToUint32","ok":2,"post":true,"from":{"source":"inputs","line":11,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[100],"fn":"Int64ToUint32","ok":100,"post":true,"from":{"source":"inputs","line":12,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-7],"error":"safecast: value out of range: -7 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":13,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"fn":"Int64ToUint32","ok":2147483648,"post":true,"from":{"source":"inputs","line":14,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":15,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9007199254740993],"error":"safecast: value out of range: 9007199254740993 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":16,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":17,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[100],"fn":"Int64ToUint16","ok":100,"post":true,"from":{"source":"inputs","line":18,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"error":"safecast: value out of range: 2147483647 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":19,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[7],"fn":"Int64ToUint16","ok":7,"post":true,"from":{"source":"inputs","line":20,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Int64ToUint16","ok":0,"post":true,"from":{"source":"inputs","line":21,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Int64ToUint16","ok":42,"post":true,"from":{"source":"inputs","line":22,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-100],"error":"safecast: value out of range: -100 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":23,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Int64ToUint16","ok":1,"post":true,"from":{"source":"inputs","line":24,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":25,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Int64ToUint16","ok":2,"post":true,"from":{"source":"inputs","line":26,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":27,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":28,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Int64ToUint16","ok":255,"post":true,"from":{"source":"inputs","line":29,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-7],"error":"safecast: value out of range: -7 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":30,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"error":"safecast: value out of range: 2147483648 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":31,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":32,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9007199254740993],"error":"safecast: value out of range: 9007199254740993 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":33,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":34,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"IntToInt32","ok":1,"post":true,"from":{"source":"inputs","line":35,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"IntToInt32","ok":0,"post":true,"from":{"source":"inputs","line":36,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"fn":"IntToInt32","ok":-1,"post":true,"from":{"source":"inputs","line":37,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"fn":"IntToInt32","ok":-2147483648,"post":true,"from":{"source":"inputs","line":38,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"IntToInt32","ok":255,"post":true,"from":{"source":"inputs","line":39,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"IntToInt32","ok":2,"post":true,"from":{"source":"inputs","line":40,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"IntToInt32","ok":42,"post":true,"from":{"source":"inputs","line":41,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[100],"fn":"IntToInt32","ok":100,"post":true,"from":{"source":"inputs","line":42,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[7],"fn":"IntToInt32","ok":7,"post":true,"from":{"source":"inputs","line":43,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-100],"fn":"IntToInt32","ok":-100,"post":true,"from":{"source":"inputs","line":44,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":45,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"IntToInt32","ok":2147483647,"post":true,"from":{"source":"inputs","line":46,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-7],"fn":"IntToInt32","ok":-7,"post":true,"from":{"source":"inputs","line":47,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"error":"safecast: value out of range: 2147483648 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":48,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":49,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9007199254740993],"error":"safecast: value out of range: 9007199254740993 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":50,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":51,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":52,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"IntToUint32","ok":0,"post":true,"from":{"source":"inputs","line":53,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"IntToUint32","ok":1,"post":true,"from":{"source":"inputs","line":54,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[7],"fn":"IntToUint32","ok":7,"post":true,"from":{"source":"inputs","line":55,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"IntToUint32","ok":255,"post":true,"from":{"source":"inputs","line":56,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[100],"fn":"IntToUint32","ok":100,"post":true,"from":{"source":"inputs","line":57,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"IntToUint32","ok":2,"post":true,"from":{"source":"inputs","line":58,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":59,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"IntToUint32","ok":42,"post":true,"from":{"source":"inputs","line":60,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"IntToUint32","ok":2147483647,"post":true,"from":{"source":"inputs","line":61,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-100],"error":"safecast: value out of range: -100 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":62,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":63,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-7],"error":"safecast: value out of range: -7 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":64,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"fn":"IntToUint32","ok":2147483648,"post":true,"from":{"source":"inputs","line":65,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":66,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9007199254740993],"error":"safecast: value out of range: 9007199254740993 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":67,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":68,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"IntToUint8","ok":255,"post":true,"from":{"source":"inputs","line":69,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-100],"error":"safecast: value out of range: -100 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":70,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"error":"safecast: value out of range: 2147483647 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":71,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"IntToUint8","ok":1,"post":true,"from":{"source":"inputs","line":72,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[100],"fn":"IntToUint8","ok":100,"post":true,"from":{"source":"inputs","line":73,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[7],"fn":"IntToUint8","ok":7,"post":true,"from":{"source":"inputs","line":74,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"IntToUint8","ok":2,"post":true,"from":{"source":"inputs","line":75,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"IntToUint8","ok":0,"post":true,"from":{"source":"inputs","line":76,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":77,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"IntToUint8","ok":42,"post":true,"from":{"source":"inputs","line":78,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":79,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":80,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-7],"error":"safecast: value out of range: -7 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":81,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"error":"safecast: value out of range: 2147483648 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":82,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":83,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9007199254740993],"error":"safecast: value out of range: 9007199254740993 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":84,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":85,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[100],"fn":"Uint32ToInt","ok":100,"post":true,"from":{"source":"inputs","line":86,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Uint32ToInt","ok":0,"post":true,"from":{"source":"inputs","line":87,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Uint32ToInt","ok":42,"post":true,"from":{"source":"inputs","line":88,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Uint32ToInt","ok":1,"post":true,"from":{"source":"inputs","line":89,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[7],"fn":"Uint32ToInt","ok":7,"post":true,"from":{"source":"inputs","line":90,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Uint32ToInt","ok":255,"post":true,"from":{"source":"inputs","line":91,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"Uint32ToInt","ok":2147483647,"post":true,"from":{"source":"inputs","line":92,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Uint32ToInt","ok":2,"post":true,"from":{"source":"inputs","line":93,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"fn":"Uint32ToInt","ok":2147483648,"post":true,"from":{"source":"inputs","line":94,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Int64ToUint64","ok":2,"post":true,"from":{"source":"inputs","line":95,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[100],"fn":"Int64ToUint64","ok":100,"post":true,"from":{"source":"inputs","line":96,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"fn":"Int64ToUint64","ok":9223372036854775807,"post":true,"from":{"source":"inputs","line":97,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-100],"error":"safecast: value out of range: -100 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":98,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[7],"fn":"Int64ToUint64","ok":7,"post":true,"from":{"source":"inputs","line":99,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":100,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"Int64ToUint64","ok":2147483647,"post":true,"from":{"source":"inputs","line":101,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Int64ToUint64","ok":1,"post":true,"from":{"source":"inputs","line":102,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":103,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Int64ToUint64","ok":255,"post":true,"from":{"source":"inputs","line":104,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Int64ToUint64","ok":0,"post":true,"from":{"source":"inputs","line":105,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Int64ToUint64","ok":42,"post":true,"from":{"source":"inputs","line":106,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-7],"error":"safecast: value out of range: -7 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":107,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"fn":"Int64ToUint64","ok":2147483648,"post":true,"from":{"source":"inputs","line":108,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":109,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9007199254740993],"fn":"Int64ToUint64","ok":9007199254740993,"post":true,"from":{"source":"inputs","line":110,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":111,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Int32ToUint32","ok":1,"post":true,"from":{"source":"inputs","line":112,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"Int32ToUint32","ok":2147483647,"post":true,"from":{"source":"inputs","line":113,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Int32ToUint32","ok":255,"post":true,"from":{"source":"inputs","line":114,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[7],"fn":"Int32ToUint32","ok":7,"post":true,"from":{"source":"inputs","line":115,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-100],"error":"safecast: value out of range: -100 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":116,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[100],"fn":"Int32ToUint32","ok":100,"post":true,"from":{"source":"inputs","line":117,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":118,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Int32ToUint32","ok":0,"post":true,"from":{"source":"inputs","line":119,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Int32ToUint32","ok":42,"post":true,"from":{"source":"inputs","line":120,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Int32ToUint32","ok":2,"post":true,"from":{"source":"inputs","line":121,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":122,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-7],"error":"safecast: value out of range: -7 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":123,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":124,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775807],"error":"safecast: value out of range: -9223372036854775807 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":125,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":126,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":127,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483647],"error":"safecast: value out of range: -2147483647 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":128,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-65536],"error":"safecast: value out of range: -65536 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":129,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-256],"error":"safecast: value out of range: -256 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":130,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2],"error":"safecast: value out of range: -2 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":131,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":132,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Int64ToUint32","ok":0,"post":true,"from":{"source":"inputs","line":133,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Int64ToUint32","ok":1,"post":true,"from":{"source":"inputs","line":134,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Int64ToUint32","ok":2,"post":true,"from":{"source":"inputs","line":135,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Int64ToUint32","ok":42,"post":true,"from":{"source":"inputs","line":136,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[254],"fn":"Int64ToUint32","ok":254,"post":true,"from":{"source":"inputs","line":137,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Int64ToUint32","ok":255,"post":true,"from":{"source":"inputs","line":138,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[256],"fn":"Int64ToUint32","ok":256,"post":true,"from":{"source":"inputs","line":139,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[257],"fn":"Int64ToUint32","ok":257,"post":true,"from":{"source":"inputs","line":140,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1234],"fn":"Int64ToUint32","ok":1234,"post":true,"from":{"source":"inputs","line":141,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65534],"fn":"Int64ToUint32","ok":65534,"post":true,"from":{"source":"inputs","line":142,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65535],"fn":"Int64ToUint32","ok":65535,"post":true,"from":{"source":"inputs","line":143,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65536],"fn":"Int64ToUint32","ok":65536,"post":true,"from":{"source":"inputs","line":144,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[123456],"fn":"Int64ToUint32","ok":123456,"post":true,"from":{"source":"inputs","line":145,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483646],"fn":"Int64ToUint32","ok":2147483646,"post":true,"from":{"source":"inputs","line":146,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"Int64ToUint32","ok":2147483647,"post":true,"from":{"source":"inputs","line":147,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"fn":"Int64ToUint32","ok":2147483648,"post":true,"from":{"source":"inputs","line":148,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967294],"fn":"Int64ToUint32","ok":4294967294,"post":true,"from":{"source":"inputs","line":149,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967295],"fn":"Int64ToUint32","ok":4294967295,"post":true,"from":{"source":"inputs","line":150,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967296],"error":"safecast: value out of range: 4294967296 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":151,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775806],"error":"safecast: value out of range: 9223372036854775806 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":152,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as uint32","fn":"Int64ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":153,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":154,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775807],"error":"safecast: value out of range: -9223372036854775807 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":155,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":156,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":157,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483647],"error":"safecast: value out of range: -2147483647 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":158,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-65536],"error":"safecast: value out of range: -65536 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":159,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-256],"error":"safecast: value out of range: -256 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":160,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2],"error":"safecast: value out of range: -2 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":161,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":162,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Int64ToUint16","ok":0,"post":true,"from":{"source":"inputs","line":163,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Int64ToUint16","ok":1,"post":true,"from":{"source":"inputs","line":164,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Int64ToUint16","ok":2,"post":true,"from":{"source":"inputs","line":165,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Int64ToUint16","ok":42,"post":true,"from":{"source":"inputs","line":166,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[254],"fn":"Int64ToUint16","ok":254,"post":true,"from":{"source":"inputs","line":167,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Int64ToUint16","ok":255,"post":true,"from":{"source":"inputs","line":168,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[256],"fn":"Int64ToUint16","ok":256,"post":true,"from":{"source":"inputs","line":169,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[257],"fn":"Int64ToUint16","ok":257,"post":true,"from":{"source":"inputs","line":170,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1234],"fn":"Int64ToUint16","ok":1234,"post":true,"from":{"source":"inputs","line":171,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65534],"fn":"Int64ToUint16","ok":65534,"post":true,"from":{"source":"inputs","line":172,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65535],"fn":"Int64ToUint16","ok":65535,"post":true,"from":{"source":"inputs","line":173,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65536],"error":"safecast: value out of range: 65536 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":174,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[123456],"error":"safecast: value out of range: 123456 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":175,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483646],"error":"safecast: value out of range: 2147483646 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":176,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"error":"safecast: value out of range: 2147483647 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":177,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"error":"safecast: value out of range: 2147483648 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":178,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967294],"error":"safecast: value out of range: 4294967294 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":179,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967295],"error":"safecast: value out of range: 4294967295 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":180,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967296],"error":"safecast: value out of range: 4294967296 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":181,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775806],"error":"safecast: value out of range: 9223372036854775806 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":182,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as uint16","fn":"Int64ToUint16","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":183,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":184,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775807],"error":"safecast: value out of range: -9223372036854775807 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":185,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":186,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"fn":"IntToInt32","ok":-2147483648,"post":true,"from":{"source":"inputs","line":187,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483647],"fn":"IntToInt32","ok":-2147483647,"post":true,"from":{"source":"inputs","line":188,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-65536],"fn":"IntToInt32","ok":-65536,"post":true,"from":{"source":"inputs","line":189,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-256],"fn":"IntToInt32","ok":-256,"post":true,"from":{"source":"inputs","line":190,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2],"fn":"IntToInt32","ok":-2,"post":true,"from":{"source":"inputs","line":191,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"fn":"IntToInt32","ok":-1,"post":true,"from":{"source":"inputs","line":192,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"IntToInt32","ok":0,"post":true,"from":{"source":"inputs","line":193,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"IntToInt32","ok":1,"post":true,"from":{"source":"inputs","line":194,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"IntToInt32","ok":2,"post":true,"from":{"source":"inputs","line":195,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"IntToInt32","ok":42,"post":true,"from":{"source":"inputs","line":196,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[254],"fn":"IntToInt32","ok":254,"post":true,"from":{"source":"inputs","line":197,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"IntToInt32","ok":255,"post":true,"from":{"source":"inputs","line":198,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[256],"fn":"IntToInt32","ok":256,"post":true,"from":{"source":"inputs","line":199,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[257],"fn":"IntToInt32","ok":257,"post":true,"from":{"source":"inputs","line":200,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1234],"fn":"IntToInt32","ok":1234,"post":true,"from":{"source":"inputs","line":201,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65534],"fn":"IntToInt32","ok":65534,"post":true,"from":{"source":"inputs","line":202,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65535],"fn":"IntToInt32","ok":65535,"post":true,"from":{"source":"inputs","line":203,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65536],"fn":"IntToInt32","ok":65536,"post":true,"from":{"source":"inputs","line":204,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[123456],"fn":"IntToInt32","ok":123456,"post":true,"from":{"source":"inputs","line":205,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483646],"fn":"IntToInt32","ok":2147483646,"post":true,"from":{"source":"inputs","line":206,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"IntToInt32","ok":2147483647,"post":true,"from":{"source":"inputs","line":207,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"error":"safecast: value out of range: 2147483648 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":208,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967294],"error":"safecast: value out of range: 4294967294 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":209,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967295],"error":"safecast: value out of range: 4294967295 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":210,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967296],"error":"safecast: value out of range: 4294967296 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":211,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775806],"error":"safecast: value out of range: 9223372036854775806 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":212,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as int32","fn":"IntToInt32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":213,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":214,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775807],"error":"safecast: value out of range: -9223372036854775807 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":215,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":216,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":217,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483647],"error":"safecast: value out of range: -2147483647 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":218,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-65536],"error":"safecast: value out of range: -65536 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":219,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-256],"error":"safecast: value out of range: -256 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":220,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2],"error":"safecast: value out of range: -2 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":221,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":222,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"IntToUint32","ok":0,"post":true,"from":{"source":"inputs","line":223,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"IntToUint32","ok":1,"post":true,"from":{"source":"inputs","line":224,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"IntToUint32","ok":2,"post":true,"from":{"source":"inputs","line":225,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"IntToUint32","ok":42,"post":true,"from":{"source":"inputs","line":226,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[254],"fn":"IntToUint32","ok":254,"post":true,"from":{"source":"inputs","line":227,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"IntToUint32","ok":255,"post":true,"from":{"source":"inputs","line":228,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[256],"fn":"IntToUint32","ok":256,"post":true,"from":{"source":"inputs","line":229,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[257],"fn":"IntToUint32","ok":257,"post":true,"from":{"source":"inputs","line":230,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1234],"fn":"IntToUint32","ok":1234,"post":true,"from":{"source":"inputs","line":231,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65534],"fn":"IntToUint32","ok":65534,"post":true,"from":{"source":"inputs","line":232,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65535],"fn":"IntToUint32","ok":65535,"post":true,"from":{"source":"inputs","line":233,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65536],"fn":"IntToUint32","ok":65536,"post":true,"from":{"source":"inputs","line":234,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[123456],"fn":"IntToUint32","ok":123456,"post":true,"from":{"source":"inputs","line":235,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483646],"fn":"IntToUint32","ok":2147483646,"post":true,"from":{"source":"inputs","line":236,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"IntToUint32","ok":2147483647,"post":true,"from":{"source":"inputs","line":237,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"fn":"IntToUint32","ok":2147483648,"post":true,"from":{"source":"inputs","line":238,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967294],"fn":"IntToUint32","ok":4294967294,"post":true,"from":{"source":"inputs","line":239,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967295],"fn":"IntToUint32","ok":4294967295,"post":true,"from":{"source":"inputs","line":240,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967296],"error":"safecast: value out of range: 4294967296 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":241,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775806],"error":"safecast: value out of range: 9223372036854775806 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":242,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as uint32","fn":"IntToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":243,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":244,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775807],"error":"safecast: value out of range: -9223372036854775807 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":245,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":246,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":247,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483647],"error":"safecast: value out of range: -2147483647 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":248,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-65536],"error":"safecast: value out of range: -65536 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":249,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-256],"error":"safecast: value out of range: -256 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":250,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2],"error":"safecast: value out of range: -2 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":251,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":252,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"IntToUint8","ok":0,"post":true,"from":{"source":"inputs","line":253,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"IntToUint8","ok":1,"post":true,"from":{"source":"inputs","line":254,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"IntToUint8","ok":2,"post":true,"from":{"source":"inputs","line":255,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"IntToUint8","ok":42,"post":true,"from":{"source":"inputs","line":256,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[254],"fn":"IntToUint8","ok":254,"post":true,"from":{"source":"inputs","line":257,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"IntToUint8","ok":255,"post":true,"from":{"source":"inputs","line":258,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[256],"error":"safecast: value out of range: 256 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":259,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[257],"error":"safecast: value out of range: 257 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":260,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1234],"error":"safecast: value out of range: 1234 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":261,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65534],"error":"safecast: value out of range: 65534 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":262,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65535],"error":"safecast: value out of range: 65535 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":263,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65536],"error":"safecast: value out of range: 65536 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":264,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[123456],"error":"safecast: value out of range: 123456 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":265,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483646],"error":"safecast: value out of range: 2147483646 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":266,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"error":"safecast: value out of range: 2147483647 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":267,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"error":"safecast: value out of range: 2147483648 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":268,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967294],"error":"safecast: value out of range: 4294967294 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":269,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967295],"error":"safecast: value out of range: 4294967295 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":270,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967296],"error":"safecast: value out of range: 4294967296 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":271,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775806],"error":"safecast: value out of range: 9223372036854775806 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":272,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"error":"safecast: value out of range: 9223372036854775807 cannot be represented as uint8","fn":"IntToUint8","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":273,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775808],"error":"safecast: value out of range: -9223372036854775808 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":274,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-9223372036854775807],"error":"safecast: value out of range: -9223372036854775807 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":275,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483649],"error":"safecast: value out of range: -2147483649 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":276,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":277,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483647],"error":"safecast: value out of range: -2147483647 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":278,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-65536],"error":"safecast: value out of range: -65536 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":279,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-256],"error":"safecast: value out of range: -256 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":280,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2],"error":"safecast: value out of range: -2 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":281,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint64","fn":"Int64ToUint64","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":282,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Int64ToUint64","ok":0,"post":true,"from":{"source":"inputs","line":283,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Int64ToUint64","ok":1,"post":true,"from":{"source":"inputs","line":284,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Int64ToUint64","ok":2,"post":true,"from":{"source":"inputs","line":285,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Int64ToUint64","ok":42,"post":true,"from":{"source":"inputs","line":286,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[254],"fn":"Int64ToUint64","ok":254,"post":true,"from":{"source":"inputs","line":287,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Int64ToUint64","ok":255,"post":true,"from":{"source":"inputs","line":288,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[256],"fn":"Int64ToUint64","ok":256,"post":true,"from":{"source":"inputs","line":289,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[257],"fn":"Int64ToUint64","ok":257,"post":true,"from":{"source":"inputs","line":290,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1234],"fn":"Int64ToUint64","ok":1234,"post":true,"from":{"source":"inputs","line":291,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65534],"fn":"Int64ToUint64","ok":65534,"post":true,"from":{"source":"inputs","line":292,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65535],"fn":"Int64ToUint64","ok":65535,"post":true,"from":{"source":"inputs","line":293,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65536],"fn":"Int64ToUint64","ok":65536,"post":true,"from":{"source":"inputs","line":294,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[123456],"fn":"Int64ToUint64","ok":123456,"post":true,"from":{"source":"inputs","line":295,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483646],"fn":"Int64ToUint64","ok":2147483646,"post":true,"from":{"source":"inputs","line":296,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"Int64ToUint64","ok":2147483647,"post":true,"from":{"source":"inputs","line":297,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"fn":"Int64ToUint64","ok":2147483648,"post":true,"from":{"source":"inputs","line":298,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967294],"fn":"Int64ToUint64","ok":4294967294,"post":true,"from":{"source":"inputs","line":299,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967295],"fn":"Int64ToUint64","ok":4294967295,"post":true,"from":{"source":"inputs","line":300,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967296],"fn":"Int64ToUint64","ok":4294967296,"post":true,"from":{"source":"inputs","line":301,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775806],"fn":"Int64ToUint64","ok":9223372036854775806,"post":true,"from":{"source":"inputs","line":302,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[9223372036854775807],"fn":"Int64ToUint64","ok":9223372036854775807,"post":true,"from":{"source":"inputs","line":303,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483648],"error":"safecast: value out of range: -2147483648 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":304,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2147483647],"error":"safecast: value out of range: -2147483647 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":305,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-65536],"error":"safecast: value out of range: -65536 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":306,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-256],"error":"safecast: value out of range: -256 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":307,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-2],"error":"safecast: value out of range: -2 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":308,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[-1],"error":"safecast: value out of range: -1 cannot be represented as uint32","fn":"Int32ToUint32","post":true,"sentinel":"ErrOutOfRange","from":{"source":"inputs","line":309,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Uint32ToInt","ok":0,"post":true,"from":{"source":"inputs","line":310,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[0],"fn":"Int32ToUint32","ok":0,"post":true,"from":{"source":"inputs","line":311,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Uint32ToInt","ok":1,"post":true,"from":{"source":"inputs","line":312,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1],"fn":"Int32ToUint32","ok":1,"post":true,"from":{"source":"inputs","line":313,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Uint32ToInt","ok":2,"post":true,"from":{"source":"inputs","line":314,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2],"fn":"Int32ToUint32","ok":2,"post":true,"from":{"source":"inputs","line":315,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Uint32ToInt","ok":42,"post":true,"from":{"source":"inputs","line":316,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[42],"fn":"Int32ToUint32","ok":42,"post":true,"from":{"source":"inputs","line":317,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[254],"fn":"Uint32ToInt","ok":254,"post":true,"from":{"source":"inputs","line":318,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[254],"fn":"Int32ToUint32","ok":254,"post":true,"from":{"source":"inputs","line":319,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Uint32ToInt","ok":255,"post":true,"from":{"source":"inputs","line":320,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[255],"fn":"Int32ToUint32","ok":255,"post":true,"from":{"source":"inputs","line":321,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[256],"fn":"Uint32ToInt","ok":256,"post":true,"from":{"source":"inputs","line":322,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[256],"fn":"Int32ToUint32","ok":256,"post":true,"from":{"source":"inputs","line":323,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[257],"fn":"Uint32ToInt","ok":257,"post":true,"from":{"source":"inputs","line":324,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[257],"fn":"Int32ToUint32","ok":257,"post":true,"from":{"source":"inputs","line":325,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1234],"fn":"Uint32ToInt","ok":1234,"post":true,"from":{"source":"inputs","line":326,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[1234],"fn":"Int32ToUint32","ok":1234,"post":true,"from":{"source":"inputs","line":327,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65534],"fn":"Uint32ToInt","ok":65534,"post":true,"from":{"source":"inputs","line":328,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65534],"fn":"Int32ToUint32","ok":65534,"post":true,"from":{"source":"inputs","line":329,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65535],"fn":"Uint32ToInt","ok":65535,"post":true,"from":{"source":"inputs","line":330,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65535],"fn":"Int32ToUint32","ok":65535,"post":true,"from":{"source":"inputs","line":331,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65536],"fn":"Uint32ToInt","ok":65536,"post":true,"from":{"source":"inputs","line":332,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[65536],"fn":"Int32ToUint32","ok":65536,"post":true,"from":{"source":"inputs","line":333,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[123456],"fn":"Uint32ToInt","ok":123456,"post":true,"from":{"source":"inputs","line":334,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[123456],"fn":"Int32ToUint32","ok":123456,"post":true,"from":{"source":"inputs","line":335,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483646],"fn":"Uint32ToInt","ok":2147483646,"post":true,"from":{"source":"inputs","line":336,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483646],"fn":"Int32ToUint32","ok":2147483646,"post":true,"from":{"source":"inputs","line":337,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"Uint32ToInt","ok":2147483647,"post":true,"from":{"source":"inputs","line":338,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483647],"fn":"Int32ToUint32","ok":2147483647,"post":true,"from":{"source":"inputs","line":339,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[2147483648],"fn":"Uint32ToInt","ok":2147483648,"post":true,"from":{"source":"inputs","line":340,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967294],"fn":"Uint32ToInt","ok":4294967294,"post":true,"from":{"source":"inputs","line":341,"file":"rust/safecast-rs/.inputs.jsonl"}}
+{"args":[4294967295],"fn":"Uint32ToInt","ok":4294967295,"post":true,"from":{"source":"inputs","line":342,"file":"rust/safecast-rs/.inputs.jsonl"}}

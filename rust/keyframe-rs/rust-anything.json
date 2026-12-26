@@ -1,0 +1,72 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "testdata",
+  "unit": "keyframe/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "keyframe-rs",
+  "exports": [
+    {
+      "name": "FeedbackGate",
+      "file": "keyframe/adapter.go",
+      "line": 36,
+      "params": [
+        {
+          "name": "steps",
+          "ts_type": "({ NowSec: int; NowNsec: int; Backlog: int })[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]Step"
+        }
+      ],
+      "returns": "{ Initial: int; Steps: ({ Allowed: boolean; Deferred: int })[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Life)",
+      "prototype": "func FeedbackGate(steps []Step) Life"
+    },
+    {
+      "name": "BacklogLimit",
+      "file": "keyframe/adapter.go",
+      "line": 47,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int64)",
+      "prototype": "func BacklogLimit() int64"
+    },
+    {
+      "name": "MinBackloggedInterval",
+      "file": "keyframe/adapter.go",
+      "line": 50,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int64)",
+      "prototype": "func MinBackloggedInterval() int64"
+    },
+    {
+      "name": "MaxBackloggedInterval",
+      "file": "keyframe/adapter.go",
+      "line": 53,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int64)",
+      "prototype": "func MaxBackloggedInterval() int64"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

@@ -1,0 +1,97 @@
+{"fn":"Public","args":[[],"ab"]}
+{"fn":"Public","args":[[],".leading"]}
+{"fn":"Public","args":[[],"a😀b😀c"]}
+{"fn":"Public","args":[[7,0],"日本語のテキストΣΊΣΥΦΟΣ"]}
+{"fn":"Public","args":[[255,7],"./x/**/*.json"]}
+{"fn":"Public","args":[[2],"﻿bom"]}
+{"fn":"Public","args":[[],"ünïcödé"]}
+{"fn":"Public","args":[[2],":trailing."]}
+{"fn":"Public","args":[[0,100],"ünïcödéabc"]}
+{"fn":"Public","args":[[255],"abcstraße"]}
+{"fn":"Public","args":[[2,0,0],"  padded  "]}
+{"fn":"Public","args":[[],"line1\nline2"]}
+{"fn":"Public","args":[[1,7,255],"src/a/b.ts"]}
+{"fn":"Public","args":[[255],"a:b:c:"]}
+{"fn":"Public","args":[[2],"abc"]}
+{"fn":"Public","args":[[100,7],":a"]}
+{"fn":"Public","args":[[],"a😀b😀cé"]}
+{"fn":"Public","args":[[100,100],"HELLO"]}
+{"fn":"Public","args":[[],"trailing."]}
+{"fn":"Public","args":[[],"{name} has {count} items./x/**/*.json"]}
+{"fn":"Public","args":[[],"日本語のテキスト"]}
+{"fn":"Public","args":[[7],"a:b:c😀"]}
+{"fn":"Public","args":[[7,0],"é"]}
+{"fn":"Public","args":[[7,7],"HELLO"]}
+{"fn":"Public","args":[[7],"trailing."]}
+{"fn":"Public","args":[[],"a"]}
+{"fn":"Public","args":[[7,7,255],"😀"]}
+{"fn":"Public","args":[[1,42],"日本語のテキスト"]}
+{"fn":"Public","args":[[42,100,7],"line1\nline2"]}
+{"fn":"Public","args":[[],"😀ΣΊΣΥΦΟΣ"]}
+{"fn":"Public","args":[[],"日本語のテキストünïcödé"]}
+{"fn":"Public","args":[[255],"a.b.c"]}
+{"fn":"Public","args":[[7,100],"tab\tseparated"]}
+{"fn":"Public","args":[[100,100,0],".leading.leading"]}
+{"fn":"Public","args":[[],"ns:key.path"]}
+{"fn":"Public","args":[[],"hello"]}
+{"fn":"Public","args":[[255],".leading"]}
+{"fn":"Public","args":[[255,1],"Hello Worldé"]}
+{"fn":"Public","args":[[],"a😀b😀cHELLO"]}
+{"fn":"Public","args":[[42,2,7],"{name} has {count} items"]}
+{"fn":"Public","args":[[255,100,255],"ΣΊΣΥΦΟΣ"]}
+{"fn":"Public","args":[[],"Hello World"]}
+{"fn":"Public","args":[[1],"a:b:c"]}
+{"fn":"Public","args":[[1],"HELLOstraße"]}
+{"fn":"Public","args":[[],"ΣΊΣΥΦΟΣ"]}
+{"fn":"Public","args":[[],"key_name-1ünïcödé"]}
+{"fn":"Public","args":[[],"key_name-1"]}
+{"fn":"Public","args":[[7,7],"trailing."]}
+{"fn":"Public","args":[[1],"ab"]}
+{"fn":"Public","args":[[],"./x/**/*.json"]}
+{"fn":"Public","args":[[100,100],"./x/**/*.json"]}
+{"fn":"Public","args":[[100,1],".leading"]}
+{"fn":"Public","args":[[],":"]}
+{"fn":"Public","args":[[],"tab\tseparated"]}
+{"fn":"Public","args":[[],"hello.leading"]}
+{"fn":"Public","args":[[255,1],".leading"]}
+{"fn":"Public","args":[[],"😀"]}
+{"fn":"Public","args":[[],"﻿bom😀"]}
+{"fn":"Public","args":[[0],"ΣΊΣΥΦΟΣ"]}
+{"fn":"Public","args":[[42],"😀"]}
+{"fn":"Public","args":[[255,1],"tab\tseparated"]}
+{"fn":"Public","args":[[0],"a..b"]}
+{"fn":"Public","args":[[],"a:b:c  padded  "]}
+{"fn":"Public","args":[[2,7,2],"😀{name} has {count} items"]}
+{"fn":"Public","args":[[],"İstanbul"]}
+{"fn":"Public","args":[[1,100],""]}
+{"fn":"Public","args":[[],"﻿bom"]}
+{"fn":"Public","args":[[100,255],"日本語のテキスト"]}
+{"fn":"Public","args":[[],"HELLO"]}
+{"fn":"Public","args":[[0],"é"]}
+{"fn":"Public","args":[[255],"﻿bom"]}
+{"fn":"Public","args":[[2],".leading"]}
+{"fn":"Public","args":[[],"{name} has {count} items"]}
+{"fn":"Public","args":[[0],"trailing."]}
+{"fn":"Public","args":[[0],"hello"]}
+{"fn":"Public","args":[[7,42],"{name} has {count} items"]}
+{"fn":"Public","args":[[],"a:b:c"]}
+{"fn":"Public","args":[[42],"a..b"]}
+{"fn":"Public","args":[[],"hello worldstraße"]}
+{"fn":"Public","args":[[7,2],"HELLOline1\nline2"]}
+{"fn":"Public","args":[[],"a.b.c"]}
+{"fn":"Public","args":[[],"hello world"]}
+{"fn":"Public","args":[[0,42],"a:b:c"]}
+{"fn":"Public","args":[[42],"src/a/b.ts  padded  "]}
+{"fn":"Public","args":[[],"a..b"]}
+{"fn":"Public","args":[[0],"﻿bom"]}
+{"fn":"Public","args":[[],"ΣΊΣΥΦΟΣemoji 👍🏽 mix"]}
+{"fn":"Public","args":[[2],"trailing.a"]}
+{"fn":"Public","args":[[],"éabc"]}
+{"fn":"Public","args":[[7],"tab\tseparated"]}
+{"fn":"Public","args":[[1,2],"  padded  a"]}
+{"fn":"Public","args":[[0,100],"a..bΣΊΣΥΦΟΣ"]}
+{"fn":"Public","args":[[2],"  padded  hello world"]}
+{"fn":"Public","args":[[42],"tab\tseparated"]}
+{"fn":"Public","args":[[],"abchello"]}
+{"fn":"Public","args":[[],"./x/**/*.json﻿bom"]}
+{"fn":"Public","args":[[],"straße"]}

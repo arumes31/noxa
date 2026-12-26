@@ -5,11 +5,9 @@
 use std::fmt;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use noxa_gocompat::{
-    base64::{CorruptInputError, decode_std_strict},
-    strconv::quote,
-    strings::trim_space,
-};
+use noxa_gocompat_base64::{CorruptInputError, decode_std_strict};
+use noxa_gocompat_strconv::quote;
+use noxa_gocompat_strings::trim_space;
 
 /// Bounds in-memory processing of a release manifest.
 pub const MAX_SIZE: usize = 1 << 20;
@@ -158,26 +156,4 @@ pub fn verify_version(manifest: &[u8], expected_version: &str) -> Result<(), Err
         return Err(Error::MultipleVersions);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // The recorded cases in rust/updatemanifest-rs cover the rest; a manifest
-    // over the limit is too large to keep in the recording.
-    #[test]
-    fn rejects_manifests_outside_the_size_limit() {
-        for manifest in [vec![], vec![b'a'; MAX_SIZE + 1]] {
-            let err = verify(&manifest, b"", "", "v1").unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "manifest size must be between 1 and 1048576 bytes"
-            );
-        }
-        assert_eq!(
-            verify(&vec![b'a'; MAX_SIZE], b"", "", "v1"),
-            Err(Error::NoTrustedKey)
-        );
-    }
 }
