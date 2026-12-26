@@ -131,7 +131,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/tlscert/` | 256 | C | todo |
 | 0 | `internal/traffic/` | 306 | C | todo |
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
-| 0 | `internal/updatepatch/` | 61 | C | todo |
+| 0 | `internal/updatepatch/` | 61 | C | golden (99 lines) |
 | 0 | `internal/version/` | 682 | C | todo |
 | 0 | `internal/webrtc/nackgen/` | 289 | C | todo; an adapter cannot drive it (`rust/BRIDGE.md`) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |

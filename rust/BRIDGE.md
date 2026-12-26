@@ -340,27 +340,53 @@ The requirement: a patch made by Go applies in Rust, and a patch made by
 Rust applies in Go, each giving the new file exactly. The patch bytes need
 not be the same, and they are not: the encoders differ.
 
-Tried with the `zstd` crate 0.13.6 (libzstd 1.6.0) on the files of
-`patch_test.go` (3 MiB of random bytes, a change in the middle, a tail):
-
-| Case | Result |
-| --- | --- |
-| Go patch (395 bytes) in Rust, old file as raw dictionary or as prefix | refused: "Dictionary mismatch" |
-| The same after removing the dictionary id from the frame header | applies, output equal |
-| That, with a wrong old file | refused: checksum |
-| That, with one patch byte changed | refused: "Data corruption detected" |
-| Rust patch (326 bytes, level 19, long-distance matching, prefix) in Go | refused: "match offset (3145728) bigger than current history (1)" |
-| The same after writing dictionary id 1 into the frame header | applies, output equal |
+The port (`noxa-updatepatch`) uses the `zstd` crate 0.13.6 (BSD-3-Clause)
+without its default features. It wraps the C library: `zstd-sys` 2.2.1
+(BSD-3-Clause and BSD-2-Clause) compiles libzstd 1.6.0 with the C compiler
+of the build machine. Pure Rust does not do the job today: `ruzstd` 0.9.1
+(MIT) has an encoder with the levels "uncompressed" and "fastest" only, and
+it takes no dictionary or prefix and has no long-distance matching, so it
+cannot make a patch. Its decoder takes dictionaries in zstd's dictionary
+format; whether it can be given the old file as raw content was not tried.
 
 The Go code gives its raw dictionary the id 1 and writes that id into the
 frame. libzstd gives a raw dictionary the id 0 and refuses a frame that asks
-for another one; the Go decoder uses its dictionary only for a frame that
-asks for id 1. So the Rust port rewrites one field of the frame header in
-both directions: it removes the id before decoding and adds id 1 after
-encoding. The content checksum does not cover the header.
+for another one ("Dictionary mismatch"); the Go decoder uses its dictionary
+only for a frame that asks for id 1 (without it: "match offset (3145728)
+bigger than current history (1)"). So the port rewrites one field of the
+frame header in both directions: it removes the id before decoding and adds
+id 1 after encoding. The content checksum does not cover the header.
 
-Not tried: files near the 512 MiB limit, the output limit of `Apply`, and a
-pure Rust decoder (`ruzstd`).
+`golden.txt` (99 lines) has 10 pairs of files with the patch Go made for
+each, applied at six output limits, the inputs `Create` and `Apply` refuse,
+a wrong old file, a damaged and a cut patch, bytes that are no patch, two
+frames, a skippable frame, and frames `Create` does not make (another
+dictionary id, none, no checksum). `gen.go -verify` applies the 10 patches
+the port made at the same six limits and wants the answer Go gives for its
+own patch: the same file, or an error where its own patch fails too.
+
+Differences that stay:
+
+- Error texts. The texts of the package are the same. Of the texts of Go's
+  zstd package the port repeats five, for what it decides itself as Go's
+  decoder does (four from the frame header, one for a patch that ends early): "window size exceeded", "decompressed size
+  exceeds configured limit", "invalid input: window size was too small",
+  "unknown dictionary" and "unexpected EOF". Everything else Go refuses
+  ("CRC check failed", "match offset ... bigger than current history",
+  "invalid input: magic number mismatch") is refused with libzstd's text
+  after "apply patch: ". The test wants an error of that kind there and
+  does not compare the text.
+- A new file under 1 KiB. Go refuses its own patch at the exact size as the
+  limit (a window is at least 1 KiB and may not be larger than the limit).
+  The port does the same with Go's patches and with its own.
+- The first bytes of the old file. A patch of libzstd does not copy them,
+  so the ported test changes a byte in the middle for "wrong old file"
+  where Go's test changes the first one.
+- Size. For the 3 MiB files of `patch_test.go` Go's patch has 395 bytes and
+  the port's 327 (level 19, long-distance matching).
+
+Not tried: files near the 512 MiB limit (the largest pair is 9 MB), and
+memory use: both sides hold the old file, the new file and the patch.
 
 ### Pure exports of lane C units
 
