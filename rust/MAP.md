@@ -64,6 +64,21 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
   with the fields the unit reads, not pion's types; a chunk of a kind the
   unit does not know is `PacketStatusChunk::Unknown` and a nil delta is
   `None`.
+- `noxa-authorization` (on the branch `rust-laneb-3-blocked-authorization`
+  only): a list is never nil. Go's `Authority` compares the policy of the
+  storage with `reflect.DeepEqual`, so the same policy with a nil list in
+  place of an empty one is reconciled again; Rust compares with `==` and
+  does not. A capability, an effect and a kind of change are types that
+  hold any text, as in Go, so that a text the catalog does not know gets
+  Go's error. A name is a `String`: text that is not UTF-8 cannot be
+  passed. The context is the trait `Context` with one method, `check`; a
+  commit and its reconciliation get a context of the crate with Go's 15
+  seconds. `RoleEvaluator::policy` lends the policy where Go copies it, and
+  `RoleIconImage` is `Option::unwrap_or_default`. There is no nil backend,
+  callback or evaluator and no zero `Authority`; a closed `Authority` is
+  the nearest state. `commit` answers a `CommitError`, which can carry the
+  policy the database holds, where Go returns a policy and an error.
+  Benchmarks are not ported.
 
 ## Verification crates
 
@@ -74,6 +89,7 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
 | `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 385 | gated |
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 548 | gated |
 | `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 146 | gated |
+| `authorization-rs` | `internal/authorization/` through `rust/authorization-rs/testdata/authorization/` | `noxa-authorization` | 10538 | matches; the gate fails `literals` and nothing else, no decision (`rust/BRIDGE.md`). 2169 generated inputs, nearly all without a valid policy: the decisions rest on the 8369 own inputs |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units
