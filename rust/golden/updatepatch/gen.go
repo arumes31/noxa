@@ -64,15 +64,15 @@ func file(spec string, old []byte) []byte {
 			}
 			out = append(out, raw...)
 		case "gen":
-			state, length := uint64(number(1)), number(2)
-			for len(out) < length {
+			state, end := uint64(number(1)), len(out)+number(2)
+			for len(out) < end {
 				state += 0x9E3779B97F4A7C15
 				z := state
 				z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
 				z = (z ^ (z >> 27)) * 0x94D049BB133111EB
 				out = binary.LittleEndian.AppendUint64(out, z^(z>>31))
 			}
-			out = out[:length]
+			out = out[:end]
 		case "zero":
 			out = append(out, make([]byte, number(1))...)
 		case "old":

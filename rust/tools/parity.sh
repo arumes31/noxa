@@ -126,7 +126,7 @@ crate_unit() {
     if [[ "$unit" == *$'\n'* ]]; then
       # Several imports (types of a neighbour package): the unit is the one named like the adapter folder.
       local folder="${1%/}"; folder="$(sed -n 's/^  "unit": "\(.*\)\/",\{0,1\}$/\1/p' "$folder/rust-anything.json")"
-      unit="$(grep -E "(^|/)${folder##*/}/\$" <<<"$unit" || true)"
+      unit="$(awk -v end="/${folder##*/}/" 'substr("/" $0, length($0) + 2 - length(end)) == end' <<<"$unit")"
       [[ -n "$unit" && "$unit" != *$'\n'* ]] || unit=""
     fi
   elif [[ "$root" != "../.." ]]; then

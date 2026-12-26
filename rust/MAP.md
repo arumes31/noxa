@@ -39,9 +39,9 @@ sorted yet.
   Where both sides produce data for the other (patches, encrypted records),
   each side reads what the other wrote. `rust/BRIDGE.md` has the rules.
 
-A unit has one lane, the one its main work needs. A lane C unit whose pure
-exports cross as they are can still get a verification crate for those
-exports; `rust/BRIDGE.md` names them.
+A unit has one lane, the one its main work needs. A lane C unit gets no
+verification crate for its pure exports: its golden check covers them
+(`rust/BRIDGE.md`).
 
 A unit stays at `matches` with a failing gate only by a decision of the
 owner: a line in `rust/gate-open.txt` names the crate, the one check that
@@ -257,8 +257,10 @@ feature `deterministic-for-parity` outside a dev-dependency.
   an id) is a Go string and not a Rust `String`, and JSON cannot carry it
   over the bridge; Go refuses it in `Validate` and writes U+FFFD for its
   bytes elsewhere. Bodies, envelopes, parts and the plaintext of a payload
-  are bytes on both sides, so those cross with any bytes, nil apart from
-  empty. `freeze` takes `&mut Manifest`; Go refuses a nil pointer. `decode`
+  cross with any bytes. Nil stays apart from empty only for the body of
+  `SealPayload` and the envelope of a copy; a nil part, control body or
+  plaintext is the empty one here (Go's plaintext is a string, which has
+  no nil). `freeze` takes `&mut Manifest`; Go refuses a nil pointer. `decode`
   takes its limit as `usize`; Go's is an `int`, and a negative one refuses
   every input (recorded: the bridge gives the port 0 there, which refuses
   the same inputs). `decode` fills the types of this wire (`Manifest`,
@@ -273,8 +275,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   length of a part). The sums `now + MaxControlTTL + ControlClockSkew`
   wrap as Go's do (recorded up to the ends of `int64`). An error is Go's
   text: "invalid Olm admission", or the text of `encoding/json` where
-  `SealPayload` and the last part of `Freeze` return that error; whether
-  it is `ErrInvalid` shows only in the text. `Version`, `MaxPlaintext`,
+  `SealPayload` and the last part of `Freeze` return that error. The port
+  answers `Error::Invalid` where Go's error is `ErrInvalid`; over the
+  bridge only the text crosses. `Version`, `MaxPlaintext`,
   `Binding` and `Envelope` of `internal/e2ee/ratchet` are in this crate
   until that unit is ported. `TestMaxControlEnvelopeFitsCap` is not
   ported: it encrypts with the ratchet. Who has sent an attempt before
@@ -289,7 +292,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
   (measured, and recorded through `SealPayload` and `Freeze`). The names
   of a struct are matched exactly; Go also takes another case, which no
   caller reaches, because the admission wire refuses such a name first
-  (recorded). Floats, maps, interfaces, `omitempty` on decoding, the
+  (recorded). Floats, maps, interfaces, the
   options of a `Decoder` and `Marshal` of a whole value are not there.
   Open: `noxa-olmdir` (serde, the 14 differences above) and `noxa-e2ee`
   (its own `go_json_string`) do not use this crate yet (`rust/BRIDGE.md`,
@@ -341,7 +344,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/traffic/` | 306 | C | todo |
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
 | 0 | `internal/updatepatch/` | 61 | C | golden (99 lines) |
-| 0 | `internal/version/` | 682 | C | part (9345 lines): Current, Detect and NextRelease wait for the build of the binaries |
+| 0 | `internal/version/` | 682 | C | part (9358 lines): Current, Detect and NextRelease wait for the build of the binaries |
 | 0 | `internal/webrtc/nackgen/` | 289 | C | todo; an adapter cannot drive it (`rust/BRIDGE.md`) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
 | 1 | `client/internal/nativecapture/` | 453 | C | todo |

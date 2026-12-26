@@ -237,7 +237,12 @@ fn values_like_go() {
 
     let mut list = vec![String::from("old")];
     list.decode(b"[null, \"a\"]").unwrap();
-    assert_eq!(list, ["", "a"]);
+    assert_eq!(list, ["old", "a"]);
+    list.decode(b"[\"b\"]").unwrap();
+    assert_eq!(list, ["b"]);
+    let mut fresh: Vec<String> = Vec::new();
+    fresh.decode(b"[null, \"a\"]").unwrap();
+    assert_eq!(fresh, ["", "a"]);
     list.decode(b"null").unwrap();
     assert!(list.is_empty());
     assert!(list.decode(b"{}").is_err());
@@ -247,6 +252,10 @@ fn values_like_go() {
     assert_eq!(raw.as_deref(), Some(&b"[1 , 2]"[..]));
     raw.decode(b"null").unwrap();
     assert_eq!(raw.as_deref(), Some(&b"null"[..]));
+    for bad in [&b"[]x"[..], b"01", b"1 2", b"{}}"] {
+        assert!(raw.decode(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        assert_eq!(raw.as_deref(), Some(&b"null"[..]));
+    }
 
     assert_eq!(
         shape(b" { \"a\" : [1, {\"b\":2}] , \"\\u0061\":\"x\" , \"c\":{} } ").unwrap(),

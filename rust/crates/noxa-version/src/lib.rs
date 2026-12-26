@@ -23,15 +23,36 @@ fn normalize(value: &str) -> &str {
     value.strip_prefix('v').unwrap_or(value)
 }
 
-/// Go's `strconv.Atoi` without its error: a number too large is the
-/// largest one, and what is no number is zero.
+/// Go's `strconv.Atoi` without its error. Go reads the digits from the
+/// left and stops at the first overflow with the limit, before it sees a
+/// later character that is no digit; that character first gives zero.
 fn atoi_or_limit(text: &str) -> i64 {
-    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    match text.parse() {
-        Ok(number) => number,
-        Err(_) if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) => 0,
-        Err(_) if text.starts_with('-') => i64::MIN,
-        Err(_) => i64::MAX,
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let limit = if negative { i64::MIN } else { i64::MAX };
+    if digits.is_empty() {
+        return 0;
+    }
+    let mut n: u64 = 0;
+    for b in digits.bytes() {
+        if !b.is_ascii_digit() {
+            return 0;
+        }
+        match n
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(u64::from(b - b'0')))
+        {
+            Some(next) => n = next,
+            None => return limit,
+        }
+    }
+    match (negative, i64::try_from(n)) {
+        (false, Ok(n)) => n,
+        (true, _) if n <= 1 << 63 => 0i64.wrapping_sub_unsigned(n),
+        _ => limit,
     }
 }
 

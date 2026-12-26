@@ -44,6 +44,13 @@ func main() {
 		"0.7.1", "0.7.1-dev", "0.7.1-dev+unknown", "0.7.2", "0.10.0", "1.0.0", "1.2.4", "1.3.0", "2.0.0", "10.0.0",
 		"9223372036854775807.0.0", "9223372036854775808.0.0", "99999999999999999999.0.0", "1.2.3\x00", "none",
 	}
+	// Builds only parsed: an overflow before the first character that is no digit.
+	builds := []string{
+		"1.2.3+18446744073709551616x", "1.2.3+-18446744073709551616x", "1.2.3+18446744073709551615x",
+		"1.2.3+9223372036854775808x", "1.2.3+9223372036854775807x", "1.2.3+-9223372036854775808",
+		"1.2.3+-9223372036854775809", "1.2.3+18446744073709551615", "1.2.3+1844674407370955162x",
+		"1.2.3+184467440737095516150", "1.2.3+-", "1.2.3++", "1.2.3+00000000000000000000000001",
+	}
 	fmt.Printf("declared\t=>\t%s\n", version.DeclaredRelease)
 	for _, v := range versions {
 		base, build := version.Parse(v)
@@ -52,6 +59,10 @@ func main() {
 		fmt.Printf("release\t%s\t=>\t%v\n", h(v), version.IsRelease(v))
 		m := version.Metadata{Version: v, Build: "5", Commit: "abc", BuildDate: "2026-01-01T00:00:00Z", Dirty: true}
 		fmt.Printf("metadata\t%s\t=>\t%s\t%s\n", h(v), h(m.String()), h(m.Short()))
+	}
+	for _, v := range builds {
+		base, build := version.Parse(v)
+		fmt.Printf("parse\t%s\t=>\t%s\t%d\n", h(v), h(base), build)
 	}
 	for _, a := range versions {
 		for _, b := range versions {

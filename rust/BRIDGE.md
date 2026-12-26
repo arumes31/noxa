@@ -607,7 +607,8 @@ The gate names five of its 11 values. The other six were made visible in
 a throwaway copy: a named text is taken from a longer one
 (`"#delivered".split_at(1).1`), so that it is no literal, and the gate
 names the next (a `concat!` does not do it, the gate reads through it).
-Six of the 11 are the texts above. Five have nothing to do with the
+Six of the 11 are texts of the wire: the five the gate names and
+"media-key", the purpose of a binding. Five have nothing to do with the
 unit: the start of an error text of Go's `encoding/json` in
 `noxa-gocompat-json`, and four numbers of the generated `IsPrint` table
 of `noxa-gocompat-strconv` (`0x2b73` and three more, counted as 11123
@@ -1004,8 +1005,10 @@ of the package (the identity of the running binary, from linker flags and
 Go's build information), `Detect` (a source tree with Git) and `NextRelease`
 (the tags of a repository) wait for the build of the Rust binaries.
 
-`golden.txt` (9345 lines) has 85 version texts through `Parse`,
-`IsPrerelease`, `IsRelease` and `Metadata.String` and `Short`, every pair
+`golden.txt` (9358 lines) has 85 version texts through `Parse`,
+`IsPrerelease`, `IsRelease` and `Metadata.String` and `Short`, 13 more
+through `Parse` only (a build number that overflows before or after a
+character that is no digit), every pair
 of them through `Compare` (7225 lines), and 19 configured values with 7
 server versions through `NewClientMinimum` (with `Rejection` for 17 client
 versions where it is valid) and `ClientRecommended`, with both error texts.
@@ -1078,7 +1081,8 @@ So the layout decides what a unit pays for:
   `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`,
   `noxa-gocompat-png`, `noxa-gocompat-json`. A unit depends only on the
   packages it uses.
-- Tests of product crates are in `tests/`, not in `#[cfg(test)]` modules.
+- Tests of product crates are in `tests/`, not in `#[cfg(test)]` modules,
+  except a test of a private helper (the tick schedule of `noxa-retention`).
 
 A unit's count still moves when a crate it uses grows. `updatemanifest`
 uses all three `gocompat` crates, and 740 of its lines are the generated

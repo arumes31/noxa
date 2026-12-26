@@ -628,18 +628,31 @@ impl Decode for bool {
     }
 }
 
-/// A Go slice: `null` makes it nil, which is the empty `Vec` here.
+/// A Go slice: `null` makes it nil, which is the empty `Vec` here. As in
+/// Go, an array decodes into the elements already there and the slice is
+/// cut to its length.
+///
+/// shortcut: Go also reuses elements past the length that are still in
+/// the capacity; a `Vec` drops them. Model capacity if a caller decodes
+/// twice into one slice.
 impl<T: Decode + Default> Decode for Vec<T> {
     fn decode(&mut self, src: &[u8]) -> Result<(), TypeError> {
-        self.clear();
         match shape(src)? {
-            Shape::Null => Ok(()),
-            Shape::Array(elements) => elements.into_iter().try_for_each(|element| {
-                let mut value = T::default();
-                value.decode(element)?;
-                self.push(value);
+            Shape::Null => {
+                self.clear();
                 Ok(())
-            }),
+            }
+            Shape::Array(elements) => {
+                let len = elements.len();
+                for (i, element) in elements.into_iter().enumerate() {
+                    if i == self.len() {
+                        self.push(T::default());
+                    }
+                    self[i].decode(element)?;
+                }
+                self.truncate(len);
+                Ok(())
+            }
             _ => Err(TypeError),
         }
     }
@@ -657,7 +670,12 @@ impl Decode for RawMessage {
         while reader.open() > 0 {
             reader.next()?;
         }
-        *self = Some(src[from..reader.end()].to_vec());
+        let to = reader.end();
+        // Only white space may follow the value, as for Go's Unmarshal.
+        if reader.next()?.is_some() {
+            return Err(TypeError);
+        }
+        *self = Some(src[from..to].to_vec());
         Ok(())
     }
 }

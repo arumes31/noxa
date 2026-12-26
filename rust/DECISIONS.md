@@ -509,7 +509,10 @@ adapter wraps. Then these lines are removed and the units become `gated`.
 
 Decided 2026-12-26 by the project owner, in the answer that also made
 the rule of ADR-013 ("Make it the rule"), passed on by the coordinator of
-the rewrite. This is not a rust-anything waiver: no `obligations` command
+the rewrite. The question first said that all 11 values were constants
+of the package; after the correction (six are, five match by chance,
+see below) the owner kept the decision the same day ("Yes, keep it
+open"). This is not a rust-anything waiver: no `obligations` command
 was run, nothing was written into `obligations-decisions.toml`, and no
 line carries a `// recorded-literal:` comment.
 

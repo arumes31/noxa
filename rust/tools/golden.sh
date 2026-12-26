@@ -63,7 +63,8 @@ row_problem() {
 # The number of lines the test of a unit says it repeated, from its output
 # on stdin.
 repeated() {
-  sed -n "s/^golden $1: \([0-9]*\) lines\$/\1/p"
+  # libtest may print "test golden ... " before it on the same line.
+  sed -n "s/^\(test golden \.\.\. \)\{0,1\}golden $1: \([0-9]*\) lines\$/\2/p"
 }
 
 # Self-test: the map is read as meant, and the count of a test is only
@@ -81,7 +82,8 @@ for state in gated matches 'golden (5 lines)' 'part (5 lines): x' 'golden (5 lin
   [[ -n "$(row_problem no-such-unit "$state")" ]] || fail "self-test: the state '$state' was accepted for a unit without a folder"
 done
 selftest_out=$'running 1 test\ngolden a: 12 lines\ntest x ... ok\n// golden b: 3 lines\ngolden bb: 4 lines\ngolden c: lines\ngolden a: 12 lines repeated'
-[[ "$(repeated a <<<"$selftest_out")" == 12 && -z "$(repeated b <<<"$selftest_out")" && "$(repeated c <<<"$selftest_out")" == "" ]] ||
+[[ "$(repeated a <<<"$selftest_out")" == 12 && -z "$(repeated b <<<"$selftest_out")" && "$(repeated c <<<"$selftest_out")" == "" ]] &&
+  [[ "$(repeated d <<<$'test golden ... golden d: 5 lines\ntest golden ... golden dd: 6 lines\nxtest golden ... golden d: 7 lines')" == 5 ]] ||
   fail "self-test: the count of a test is not read as meant"
 [[ $failed -eq 0 ]] || exit 1
 
@@ -143,7 +145,7 @@ for dir in rust/golden/*/; do
     continue
   fi
 
-  if grep -q 'flag\.String("verify"' "$dir/gen.go"; then
+  if grep -q '"verify"' "$dir/gen.go"; then
     if ! go run "$dir/gen.go" -verify "$work/out"; then
       fail "$name: Go does not take what the port made"
       continue
@@ -152,7 +154,7 @@ for dir in rust/golden/*/; do
   fi
 
   if [[ -f "$dir/copies.txt" ]]; then
-    while read -r original copy; do
+    while read -r original copy || [[ -n "$original" ]]; do
       [[ -n "$original" ]] || continue
       if ! diff -r "$original" "$copy" >"$work/diff" 2>&1; then
         head -n 20 "$work/diff"

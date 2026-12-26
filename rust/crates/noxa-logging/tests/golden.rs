@@ -97,8 +97,7 @@ fn every_line_of_the_golden_file() {
                     .collect();
                 let nanos = nanos.parse().expect("nanos");
                 let got = encode(level(name), nanos, &unhex(caller), &unhex(message), &fields);
-                let (got, want) = (String::from_utf8_lossy(&got).into_owned(), unhex(want));
-                assert_eq!(got, String::from_utf8_lossy(&want), "line {line_number}");
+                assert_eq!(got, unhex(want), "line {line_number}");
             }
             ["sampler", id, dev, name] => {
                 let config = new(dev.parse().expect("dev"), name).expect("config");
