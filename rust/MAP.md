@@ -89,7 +89,7 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
 | `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 385 | gated |
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 548 | gated |
 | `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 146 | gated |
-| `authorization-rs` | `internal/authorization/` through `rust/authorization-rs/testdata/authorization/` | `noxa-authorization` | 10538 | matches; the gate fails `literals` and nothing else, no decision (`rust/BRIDGE.md`). 2169 generated inputs, nearly all without a valid policy: the decisions rest on the 8369 own inputs |
+| `authorization-rs` | `internal/authorization/` through `rust/authorization-rs/testdata/authorization/` | `noxa-authorization` | 12740 | matches; the gate fails `literals` and nothing else, no decision (`rust/BRIDGE.md`). Of the 2169 generated inputs 1958 fail in Go, most on a policy that is not valid: the decisions rest on the 10571 own inputs |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units

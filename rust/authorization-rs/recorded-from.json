@@ -44,9 +44,9 @@
     "LC_MESSAGES": null,
     "LANG": null
   },
-  "cases": 10538,
-  "cases_hash": "9ff4cda669090f6e",
-  "generated": 10538,
+  "cases": 12740,
+  "cases_hash": "413de6a7f02fad8d",
+  "generated": 12740,
   "dropped": 0,
   "inapplicable": 0,
   "explored": [],

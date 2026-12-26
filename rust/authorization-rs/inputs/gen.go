@@ -1314,9 +1314,9 @@ func roleChanges() {
 	}
 	for _, actor := range richActors {
 		for i, change := range changes {
-			// A moderator gets every change, the owner a third, the others a
-			// twelfth each.
-			if actor == 3 || (actor == 1 && i%3 == 0) || i%12 == int(actor+12)%12 || change.Kind == auth.RoleDelete || change.Kind == auth.OwnerTransfer {
+			// The owner, the administrator and a moderator get every change,
+			// the others a twelfth each.
+			if actor == 1 || actor == 4 || actor == 3 || i%12 == int(actor+12)%12 || change.Kind == auth.RoleDelete || change.Kind == auth.OwnerTransfer {
 				applyRole(p, actor, change)
 			}
 		}
@@ -1411,7 +1411,7 @@ func roleChanges() {
 		auth.ChannelPolicy{ChannelID: 99}, auth.ChannelPolicy{}, auth.ChannelPolicy{ChannelID: -1})
 	for _, actor := range []int64{1, 4, 3, 5, 2, 6, 0} {
 		for i, draft := range drafts {
-			if actor == 3 || i%8 == int(actor%8) {
+			if actor == 1 || actor == 4 || actor == 3 || i%8 == int(actor%8) {
 				applyRole(p, actor, auth.RoleChange{Kind: auth.ChannelAccessSet, Channel: draft, ExpectedRevision: p.Revision})
 			}
 		}
