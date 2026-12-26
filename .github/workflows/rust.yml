@@ -58,3 +58,5 @@ jobs:
         run: cargo install rust-anything --version "$RUST_ANYTHING_VERSION" --locked
       - name: Record Go, build Rust, compare and gate
         run: rust/tools/parity.sh
+      - name: Lane C units against the committed answers of Go
+        run: rust/tools/golden.sh

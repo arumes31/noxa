@@ -270,26 +270,69 @@ a fixed sender SSRC.
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
-clocks, randomness) the check has three parts. None of it is built yet.
+clocks, randomness, or a result that is right without being the same bytes).
 
-1. `rust/crates/<crate>/gen/expected.go` (`//go:build ignore`) calls the
-   original with fixed inputs, a fixed clock and fixed seeds, and prints one
-   JSON line per call with the inputs and the result or the error text.
-2. Its output is committed as `rust/crates/<crate>/tests/expected.jsonl`.
-   `rust/tools/parity.sh` runs the program again and compares, as it does
-   for the `isprint` table, so the file cannot drift from the Go code.
-3. A Rust test in `tests/` reads the file and compares every line. The
-   unit's Go tests are ported as Rust tests next to it.
+### How lane C is checked
+
+`rust/tools/golden.sh`, run by the CI job `parity` after `parity.sh`.
+
+1. `rust/golden/<unit>/gen.go` (`//go:build ignore`, run from the repository
+   root) drives the original package through its exports: fixed inputs,
+   temporary folders, in-memory pipes, and a fixed clock and fixed seeds
+   where the exports take them. It prints one line per call with the inputs
+   and the result or the error text, tabs between the fields. The name of
+   the folder is the unit's path without `internal/`, with `-` for `/`.
+2. The output is committed as `rust/golden/<unit>/golden.txt`. `golden.sh`
+   runs the program again and compares, so the file cannot drift from the
+   Go code.
+3. The test `golden` of the product crate (`rust/crates/noxa-<unit>/tests/golden.rs`)
+   reads the file and repeats every line. A line it does not know fails it.
+   It prints `golden <unit>: <n> lines`, and `golden.sh` compares n with the
+   lines of the file and with the `golden (<n> lines)` of `rust/MAP.md`.
+   The unit's Go tests are ported as Rust tests next to it.
+4. Where the result is not the same bytes on both sides, each side reads
+   what the other wrote. The lines of `golden.txt` carry what Go made. The
+   Rust test writes what it made into the folder `NOXA_GOLDEN_OUT`, and
+   `golden.sh` runs `gen.go -verify <folder>`, which reads it back with the
+   original. This runs for a `gen.go` that has the flag.
+5. Where the crate carries copies of files of the Go package,
+   `rust/golden/<unit>/copies.txt` names both folders in one line, and
+   `golden.sh` fails when they do not hold the same files.
+
+`golden.sh` also fails when a lane C row of the map says `golden` and there
+is no folder, when a folder has no such row or no test, and when a lane C
+row has another state than `todo`, `skip` or `golden (<n> lines)`.
+
+What this does not have, compared with the gate of lanes A and B: no canary
+(nothing shows that a wrong port would fail, beyond the table below), no
+generated inputs (only the calls `gen.go` lists), no size rule, and no
+reading of the Rust code. A reviewer reads `gen.go` to see what is covered.
+A Rust test can still pass a line without comparing all of it; the tests
+here panic on a line they do not know and compare every field.
+
+Tried by breaking it on purpose (the script must exit 1):
+
+| Change | Result |
+| --- | --- |
+| A line of `golden.txt` edited, its last line removed, or one more call in `gen.go` | "golden.txt is stale: Go prints something else" |
+| The test stops after 90 of 99 lines | the test fails on its own count |
+| The same, with the count removed from the test | "golden.txt has 99 lines and the test repeated '90'" |
+| A kind of line the test does not know, printed by `gen.go` and committed | the test fails: "not a line this test knows" |
+| `rust/golden/updatepatch/` removed | "rust/MAP.md says 'golden (99 lines)' and there is no rust/golden/updatepatch/" |
+| `tests/golden.rs` removed, or the crate | "no Rust test reads the golden file" |
+| The test does not print its count | "the test repeated 'none'" |
+| One byte of a picture in the crate changed | the test fails (SHA-256) |
+| One byte of a picture in the Go folder changed, or in both alike | "golden.txt is stale" |
+| One more file in the crate's folder | "is not a copy of internal/defaultavatars/portraits" |
+| The map says 98 lines, `todo` with a folder, or `gated` for a lane C unit | fails, each with its own text |
+| `create` does not write the dictionary id; `apply` ignores the output limit; `get` picks the next picture | the test fails |
+| The test writes a patch without its last byte | "Go does not take what the port made" |
 
 Where the Go code needs a database, a socket or a real clock, the program
 uses the fakes the Go tests already use (`rules` has an in-memory settings
 table). What still cannot be driven that way (SQL against PostgreSQL, a
 listening socket) is checked by the end-to-end tests of the later phases
 and is named in the unit's row when it is ported.
-
-Where the result is not the same bytes on both sides, the check is that each
-side reads what the other wrote: the Go program writes samples for the Rust
-tests, and a second mode of it reads samples the Rust tests wrote.
 
 ### `internal/updatepatch/`
 

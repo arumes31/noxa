@@ -4,7 +4,12 @@ Every Go unit rust-anything 6.4.0 found (`analyze . --whole-app`), in import
 order. Update the state in the same pull request that changes it. The
 JavaScript units are added when phase 5 starts.
 
-States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`.
+States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`, and
+for lane C `golden (<n> lines)`: the Rust tests repeat the n lines Go printed
+for the unit. That is weaker than `gated`: no canary shows that the check
+can fail, the inputs are the ones the Go program lists and none are
+generated, and there is no size rule. Whether the lines cover the unit is
+judged by reading the Go program in `rust/golden/<unit>/`.
 
 Lanes say how a unit is checked against Go. They come from running `bridge`
 on every unit of waves 0 to 2 and from the unit's imports, not from reading
@@ -25,11 +30,12 @@ sorted yet.
   The unit's own package is fingerprinted and counted with the adapter.
 - **C, stateful or bound to I/O.** Goroutines, sockets, files, a database,
   clocks, randomness, or a result that is correct without being the same
-  bytes. No bridge. A Go program run against the original prints expected
-  values into a committed file, `rust/tools/parity.sh` prints them again and
-  compares, and Rust tests read the file. The Go tests of the unit are
-  ported as Rust tests. Where both sides produce data for the other
-  (patches, encrypted records), each side reads what the other wrote.
+  bytes. No bridge. A Go program in `rust/golden/<unit>/` drives the
+  original and prints its answers into a committed file,
+  `rust/tools/golden.sh` prints them again and compares, and a Rust test
+  repeats every line. The Go tests of the unit are ported as Rust tests.
+  Where both sides produce data for the other (patches, encrypted records),
+  each side reads what the other wrote. `rust/BRIDGE.md` has the rules.
 
 A unit has one lane, the one its main work needs. A lane C unit whose pure
 exports cross as they are can still get a verification crate for those
