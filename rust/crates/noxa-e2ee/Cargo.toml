@@ -1,0 +1,32 @@
+[package]
+name = "noxa-e2ee"
+description = "Cryptographic helpers of private chat: prekey bundles, file chunks, signed key records (port of internal/e2ee)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm = "0.11.1"
+base64 = "0.23.1"
+curve25519-dalek = "5.1.0"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+noxa-gocompat-ed25519 = { path = "../noxa-gocompat-ed25519" }
+serde_json = "1"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+
+[features]
+# Lets the caller give the random bytes. Only the comparison with Go
+# (rust/e2ee-rs) and this crate's tests turn it on; no product crate may:
+# a nonce used twice breaks the encryption.
+deterministic-for-parity = []
+
+[dev-dependencies]
+noxa-e2ee = { path = ".", features = ["deterministic-for-parity"] }
+ed25519-dalek = "3.0.0"
+
+[lints]
+workspace = true
