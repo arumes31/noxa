@@ -402,11 +402,11 @@ memory use: both sides hold the old file, the new file and the patch.
 
 ### Pure exports of lane C units
 
-These cross as they are and can keep a verification crate of their own,
-while the rest of the unit is checked as lane C: `rules.Hash`,
-`speechnames.Normalize` and `Key`, `tlscert.FingerprintDER`,
-`config.ValidateHTTPSOrigin`, and `Parse`, `Compare`, `IsPrerelease`,
-`IsRelease` and `ClientRecommended` of `internal/version`.
+These cross the bridge as they are: `rules.Hash`, `speechnames.Normalize`
+and `Key`, `tlscert.FingerprintDER`, `config.ValidateHTTPSOrigin`, and
+`Parse`, `Compare`, `IsPrerelease`, `IsRelease` and `ClientRecommended` of
+`internal/version`. They get no verification crate: the golden check of
+their unit covers them, as it does for `rules` and `version`.
 
 ### `internal/defaultavatars/` is not lane A
 
@@ -441,7 +441,8 @@ stop during a task (it waits for the task, does not log its error, runs
 nothing after it), a parent context that is over before the start, one
 that ends during a task, and no tasks. The Rust test runs the same five.
 
-What it cannot reach: the rounds after the first. Go takes its ticker from
+What it cannot reach in a check that runs in seconds: the rounds after the
+first. Go takes its ticker from
 the runtime and the next round comes after five minutes; `tests/schedule.rs`
 checks them in Rust only, with a clock that ticks at once. Not compared:
 the time a task is given (Go: now in UTC, the program fails otherwise), and
@@ -451,7 +452,8 @@ the deadline is 9 to 10 seconds away).
 Differences: Go's `stop` ends a context of its own and leaves the caller's
 alone; the port has one signal (`Stop`), set by the caller or by
 `Worker::stop`. A task that ignores the deadline is not interrupted on
-either side. The port runs on a thread, not on an async runtime: none is
+either side. The catch-up of `SystemClock` after a late tick has no test.
+The port runs on a thread, not on an async runtime: none is
 chosen yet.
 
 ### `internal/rules/`
@@ -474,8 +476,11 @@ acceptance: %w" texts). The Rust test drives the port with the same two
 fakes.
 
 What it cannot reach: the SQL itself (the upsert, `NOW()`, the count)
-against PostgreSQL, and a context that is over. The port has no context
-parameter and no `accepted_at`; both come with the store.
+against PostgreSQL. Reachable and not driven, because the port has no
+counterpart yet: a context that is over (the port's traits are synchronous
+and take no context) and `accepted_at`; both come with the store. Left
+out because the port takes text: rules and hashes that are not UTF-8
+through `Set` and `Accept` (`Hash` takes bytes on both sides).
 
 ### `internal/logging/`
 
@@ -492,9 +497,11 @@ the seven levels it writes; for an error the whole text, with Go's `%q`
 quoting (`noxa-gocompat-strconv`).
 
 What it cannot reach: the error "building ... logger" (zap does not fail
-with these configurations), the sampling numbers and the encoding of the
-logger Go built (`loggerConfig` is not exported; the ported Go test checks
-them in Rust only), and the lines a logger writes.
+with these configurations) and the sampling numbers (`loggerConfig` is not
+exported). Not driven: the encoding and the lines of the logger Go built,
+which a program could read from the logger's output; the port writes no
+lines to compare them with. Sampling and encoding of the port are checked
+by the ported Go test in Rust only.
 
 ### `internal/version/`
 
@@ -514,8 +521,12 @@ The texts include spaces Go trims (Unicode ones too), leading zeros,
 numbers at and past the largest integer, and build metadata that is no
 number or too large a number.
 
-What it cannot reach: a version that is not UTF-8. Go takes any bytes, the
-port takes text, so the line could not be repeated. `DECLARED_RELEASE` is
+What it cannot reach: `Current`, `String` and `Short` of the package, which
+answer for the program that asks. Reachable and not driven, because they
+are not ported: `Detect` and `NextRelease`, which a program can run on a
+temporary folder with a Git repository. Left out because the port takes
+text: a version that is not UTF-8. Go takes any bytes, so the line could
+not be repeated. `DECLARED_RELEASE` is
 written out in the port, and the first line of `golden.txt` is Go's: after
 a change of the release line `golden.sh` fails until both follow.
 
