@@ -212,6 +212,14 @@ name = "noxa-retention"
 version = "0.7.1"
 
 [[package]]
+name = "noxa-rules"
+version = "0.7.1"
+dependencies = [
+ "noxa-gocompat-strings",
+ "sha2",
+]
+
+[[package]]
 name = "noxa-safecast"
 version = "0.7.1"
 

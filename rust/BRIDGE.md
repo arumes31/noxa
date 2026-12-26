@@ -454,6 +454,29 @@ alone; the port has one signal (`Stop`), set by the caller or by
 either side. The port runs on a thread, not on an async runtime: none is
 chosen yet.
 
+### `internal/rules/`
+
+The port (`noxa-rules`) has `hash`, the settings as a trait like Go's
+interface, and the acceptance table as a second trait (`Acceptance`: the
+hash a user accepted, record one, count one) where Go has three SQL
+statements on a `*sql.DB`. The state in the map is `part`: those three
+statements wait for the store unit, which will implement the trait.
+
+`golden.txt` (102 lines) has `Hash` for 15 texts (blank ones with Unicode
+spaces, bytes that are not UTF-8) and one service driven through `Set`,
+`Text`, `Pending`, `Accept`, `AcceptedCount` and `Inspect`: no rules, blank
+rules, rules accepted by some users, a stale and a wrong hash, new wording,
+the first wording again, a failing database, failing settings, both, and
+cleared rules. The settings are a map as in the Go test. The database is a
+`database/sql` driver inside `gen.go` that keeps the table in a map, so
+Go's own code after the SQL runs (`sql.ErrNoRows`, the three "... rules
+acceptance: %w" texts). The Rust test drives the port with the same two
+fakes.
+
+What it cannot reach: the SQL itself (the upsert, `NOW()`, the count)
+against PostgreSQL, and a context that is over. The port has no context
+parameter and no `accepted_at`; both come with the store.
+
 ### What a waiver does not do
 
 `internal/safecast/` matches on 342 cases and fails one check of the gate,
