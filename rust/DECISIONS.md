@@ -133,3 +133,38 @@ Not shown by the spike, and so still to prove in phase 3: Firefox and
 Safari, simulcast, hours of runtime, RTX, the relay's own congestion
 control, pacer and NACK code inside `rtc`, per-viewer codec choice,
 keyframe detection, external addresses, CPU per peer against Go.
+
+Result of the second spike, 2026-12-26 (`rust/spikes/ui-slint-chatlog`,
+see its `REPORT.md`): open point 1 is answered with yes. Text layout is
+done in Rust with parley, the same library and font collection Slint draws
+with, and Slint gets one plain `Text` per style run per line. Inline
+styles, links, mentions, inline emoji, spoilers, block elements, selection
+across messages with auto-scroll, word and paragraph selection, copy, and a
+virtual list of 10,000 messages all work with synthetic input. Private
+memory is 8.6 MB with 30 messages and 13.0 MB with 10,000. About 1,290
+lines of Rust would stay. Estimate to production quality: 7 to 9 weeks.
+
+Risks it names: it depends on Slint's feature `unstable-fontique-012` and
+on copying three of Slint's text placement rules, so every Slint upgrade
+needs a pixel check in CI; the screen reader gets the message text but no
+text pattern; real input and a real GPU are untested.
+
+It also found that the first spike drew Segoe UI instead of Outfit: the
+bundled font file names its family "Outfit Thin". The product must fix the
+font's name table.
+
+Still open: points 2 (licence, the owner's choice) and 3 (a run on a real
+PC). Work continues on the assumption that Slint is chosen.
+
+## Phase 1 result
+
+Written 2026-12-26, as the plan asks before phase 2 starts.
+
+| Spike | Result |
+|---|---|
+| Media relay | Go (ADR-007) |
+| UI toolkit | Slint proposed (ADR-006); chat log shown possible |
+| Client media (microphone, echo cancellation, playback, capture) | Split in two. The part that needs no devices (a Rust client next to browser clients: Opus, media encryption, jitter buffer, echo cancellation on files, software video decode) runs in `rust/spikes/client-media`. Device capture and playback and GPU decode need a real PC. Not marked passed. |
+
+Phases 2 and 3 do not depend on the client media spike. Phase 5 does, and
+must not start before that spike has run on a real PC.

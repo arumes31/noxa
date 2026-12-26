@@ -1,0 +1,182 @@
+// noXa chat log spike: Slint only paints a display list that Rust laid out with parley.
+// Every text fragment, background, underline and picture arrives with its final position.
+import "../../ui-slint/fonts/Outfit-latin-wght.ttf";
+import "../../ui-slint/fonts/JetBrainsMono-latin-wght.ttf";
+
+export struct Frag { x: length, y: length, text: string, family: string, size: length, weight: int, italic: bool, color: color }
+export struct Deco { x: length, y: length, w: length, h: length, color: color, radius: length, border: color, dotted: bool }
+export struct Pic { x: length, y: length, w: length, h: length, source: image, radius: length }
+export struct Row {
+    id: int, y: length, h: length,
+    label: string, body: string, body-y: length, body-h: length,
+    letter: string, avatar: color,
+    under: [Deco], sel: [Deco], frags: [Frag], over: [Deco], pics: [Pic],
+}
+
+export global LogState {
+    in property <[Row]> rows;
+    in property <length> origin-y;
+    in property <int> hover-id: -1;
+    in property <int> cursor; // 0 default, 1 pointer, 2 text
+    in property <length> thumb-y;
+    in property <length> thumb-h;
+    in property <bool> at-bottom: true;
+    in property <image> dot; // 2x1 px, one opaque pixel: tiled for the dotted link underline
+    callback pointer(kind: int, x: length, y: length, shift: bool); // 0 down, 1 up, 2 move, 3 left the log
+    callback wheel(dy: length);
+    callback key(text: string, ctrl: bool, shift: bool) -> bool;
+    callback resized(w: length, h: length);
+    callback thumb-dragged(y: length);
+    callback jump-bottom();
+}
+
+component DecoBox inherits Rectangle {
+    in property <Deco> d;
+    x: d.x; y: d.y; width: d.w; height: d.h;
+    background: d.dotted ? transparent : d.color;
+    border-radius: d.radius;
+    border-width: d.border.alpha > 0 ? 1px : 0px;
+    border-color: d.border;
+    if d.dotted: Image {
+        width: 100%; height: 100%;
+        source: LogState.dot; horizontal-tiling: repeat; colorize: d.color;
+        image-rendering: pixelated; accessible-role: none;
+    }
+}
+
+component ChatLog inherits Rectangle {
+    background: #03070a;
+    clip: true;
+    forward-focus: fs;
+    accessible-role: list;
+    accessible-label: "Messages in general";
+    changed width => { LogState.resized(self.width, self.height); }
+    changed height => { LogState.resized(self.width, self.height); }
+    init => { LogState.resized(self.width, self.height); }
+
+    fs := FocusScope {
+        key-pressed(e) => { LogState.key(e.text, e.modifiers.control, e.modifiers.shift) ? accept : reject }
+    }
+
+    Rectangle {
+        x: 24px; y: LogState.origin-y; width: root.width - 54px; height: 1px;
+        for r in LogState.rows: Rectangle {
+            x: 0px; y: r.y; width: parent.width; height: r.h;
+            border-radius: 8px;
+            background: r.id == LogState.hover-id ? #070d12 : transparent;
+            accessible-role: list-item;
+            accessible-label: r.label;
+            Rectangle {
+                x: 2px; y: 11px; width: 32px; height: 32px; border-radius: 16px; background: r.avatar;
+                Text {
+                    text: r.letter; color: #101820; font-size: 14px; font-weight: 600;
+                    horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                }
+            }
+            for d in r.under: DecoBox { d: d; }
+            for d in r.sel: Rectangle { x: d.x; y: d.y; width: d.w; height: d.h; background: d.color; }
+            // One Text per style run per line. Hidden from assistive tech: the body node below speaks.
+            for f in r.frags: Text {
+                x: f.x; y: f.y; text: f.text; color: f.color;
+                font-family: f.family; font-size: f.size; font-weight: f.weight; font-italic: f.italic;
+                accessible-role: none;
+            }
+            for p in r.pics: Rectangle {
+                x: p.x; y: p.y; width: p.w; height: p.h; border-radius: p.radius; clip: true;
+                Image { width: 100%; height: 100%; source: p.source; image-fit: cover; accessible-role: none; }
+            }
+            for d in r.over: DecoBox { d: d; }
+            Rectangle {
+                x: 46px; y: r.body-y; width: parent.width - 50px; height: r.body-h;
+                accessible-role: text;
+                accessible-label: r.body;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        width: root.width - 10px; x: 0px;
+        mouse-cursor: LogState.cursor == 1 ? pointer : LogState.cursor == 2 ? text : default;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                fs.focus();
+                LogState.pointer(0, self.mouse-x, self.mouse-y, e.modifiers.shift);
+            } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                LogState.pointer(1, self.mouse-x, self.mouse-y, e.modifiers.shift);
+            } else if e.kind == PointerEventKind.move {
+                LogState.pointer(2, self.mouse-x, self.mouse-y, e.modifiers.shift);
+            }
+        }
+        changed has-hover => {
+            if !self.has-hover && !self.pressed { LogState.pointer(3, 0px, 0px, false); }
+        }
+        scroll-event(e) => { LogState.wheel(e.delta-y); accept }
+    }
+
+    Rectangle {
+        x: root.width - 6px; width: 6px;
+        Rectangle {
+            y: LogState.thumb-y; height: LogState.thumb-h; border-radius: 3px;
+            background: sb.pressed ? #34d9ef : sb.has-hover ? #8a9dad : #20313e;
+        }
+        sb := TouchArea {
+            property <length> grab;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down {
+                    self.grab = self.mouse-y >= LogState.thumb-y && self.mouse-y <= LogState.thumb-y + LogState.thumb-h
+                        ? self.mouse-y - LogState.thumb-y : LogState.thumb-h / 2;
+                    LogState.thumb-dragged(self.mouse-y - self.grab);
+                }
+            }
+            moved => { LogState.thumb-dragged(self.mouse-y - self.grab); }
+        }
+    }
+
+    if !LogState.at-bottom: Rectangle {
+        x: (root.width - self.width) / 2; y: root.height - 46px; width: 136px; height: 30px;
+        border-radius: 15px; background: jump.has-hover ? #13222c : #0c141c;
+        border-width: 1px; border-color: #20313e;
+        accessible-role: button;
+        accessible-label: "Jump to bottom";
+        accessible-action-default => { LogState.jump-bottom(); }
+        Text { text: "Jump to bottom"; color: #edf4f8; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+        jump := TouchArea { mouse-cursor: pointer; clicked => { LogState.jump-bottom(); } }
+    }
+}
+
+export component Main inherits Window {
+    title: "noXa Slint chat log spike";
+    preferred-width: 710px;
+    preferred-height: 560px;
+    background: #03070a;
+    default-font-family: "Outfit Thin";
+    default-font-size: 14px;
+    // Slint has no clipboard call for application code; a hidden TextInput has one.
+    public function copy-to-clipboard(text: string) {
+        clip.text = text;
+        clip.select-all();
+        clip.copy();
+        // Must be emptied again: with 770 KB of text left in it the next frame panics inside
+        // Slint (euclid size cast), although the element is not visible.
+        clip.text = "";
+    }
+    ChatLog { }
+    clip := TextInput { visible: false; width: 0px; height: 0px; accessible-role: none; }
+}
+
+// --probe: the same paragraph once as one Slint Text and once as our fragments, side by side.
+export component Probe inherits Window {
+    in property <string> text;
+    in property <length> wrap-w;
+    in property <[Frag]> frags;
+    width: wrap-w * 2 + 60px;
+    height: 200px;
+    background: #03070a;
+    default-font-family: "Outfit Thin";
+    default-font-size: 14px;
+    Text { x: 20px; y: 16px; width: root.wrap-w; text: root.text; wrap: word-wrap; color: #edf4f8; vertical-alignment: top; }
+    for f in root.frags: Text {
+        x: 40px + root.wrap-w + f.x; y: 16px + f.y; text: f.text; color: f.color;
+        font-family: f.family; font-size: f.size; font-weight: f.weight; font-italic: f.italic;
+    }
+}

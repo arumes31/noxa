@@ -1,0 +1,38 @@
+saved inline-styles.png 710x760
+PASS 1 line rhythm: 4 lines, tops [35.0, 58.1, 81.2, 104.3]
+PASS 1 fragments: 28 text fragments, 2 backgrounds, 4 overlays, 1 pictures in the showcase row
+saved selection-across-messages.png 710x760
+PASS 3 drag across three messages: 544 bytes copied, 18 highlight rectangles
+--- copied text ---
+lex: 15:18
+Plan for tonight: bold text, italic text, both, struck out, inline code, a link https://example.org/raids/second-boss?tab=loot and @Daniel mentioned, custom emoji :noxa: next to Unicode 😀 👍🏽 🎉, and a hidden spoiler near the end of a paragraph that is long enough to wrap over several lines.
+Joshi: 15:20
+The config that fixed it:
+[voice]
+codec = "opus"
+bitrate = 64000   # was 32000
+Restart the client after saving.
+Jonas: 15:21
+Need before greed, and one item per boss.
+That was the rule last week too.
+Agreed, and no ex
+---
+PASS 3 auto-scroll up while dragging: scrolled 330px up in 360ms, selection focus moved to message 9970
+PASS 3 auto-scroll down while dragging: scrolled 315px down in 360ms
+PASS 3 selection kept while its rows are recycled: rows on screen 0..12, selection still Some((9975, 9977))
+PASS 3 highlight back after scrolling back: 18 highlight rectangles
+saved selection-after-recycle.png 710x760
+PASS 3 double-click selects a word: "italic"
+PASS 3 triple-click selects a paragraph line: "Need before greed, and one item per boss."
+PASS 3 Ctrl+A then Ctrl+C: 10000 messages, 772013 bytes, 22331 lines, 30.6ms for both keys; first line "Bene: 19:02"
+PASS 3 Escape clears: 
+PASS 1 link and mention: cursor over link 1 (1 = pointer), over text 2 (2 = text), over avatar 0; events ["link https://example.org/raids/second-boss?tab=loot", "mention Daniel"]
+PASS 1 spoiler opens on click: row height 138.4 before, 138.4 after
+saved spoiler-open.png 710x760
+PASS 4 row above grows, view stays: message 4996 got a link card (+135.8px): row 5001 stayed at y 18.00 -> 18.00; a row below changed the scroll position by 0
+PASS 4 scrollbar drag: thumb dragged to the middle: scroll 468959 of 937918 (expected 468959), thumb 24px
+PASS 4 jump to bottom: scroll 937918 = max, last row 10000 on screen
+PASS 4 thumb from exact heights: fresh layout of all 10000 rows took 822ms (82.2 microseconds per row); largest difference to the stored heights 0px; content 938678.0px, view 760px, thumb 24.0px
+PASS 4 window made narrower: first visible row 5007 before and 5007 after re-wrapping all rows at 560px
+saved narrow.png 560x760
+demo finished, 0 failed
