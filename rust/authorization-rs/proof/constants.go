@@ -10,7 +10,7 @@
 //	error       name, text: every exported error value
 //	reason      text: every reason the source gives a decision
 //
-// Run from the repository root: go run rust/authorization-rs/constants/gen.go
+// Run from the repository root: go run rust/authorization-rs/proof/constants.go
 // The output is constants.txt next to this file. rust/tools/parity.sh
 // compares the two, and a test of noxa-authorization compares that file with
 // the constants of the port.
