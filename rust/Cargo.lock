@@ -132,6 +132,10 @@ name = "noxa-keyframe"
 version = "0.7.1"
 
 [[package]]
+name = "noxa-netguard"
+version = "0.7.1"
+
+[[package]]
 name = "noxa-ntp"
 version = "0.7.1"
 

@@ -45,6 +45,10 @@ exports; `rust/BRIDGE.md` names them.
   passed. In Go a gate that forwarded a request at the zero time counts as
   one that never forwarded any; Rust has no such time. The gate has no lock
   of its own: `allow` takes `&mut self`.
+- `noxa-netguard`: Rust's `IpAddr` has no zone and no invalid value. The
+  zone of an address is a second argument of `public_in_zone`; `public` is
+  the same without a zone. Go's zero `netip.Addr`, which is not public,
+  cannot be passed.
 
 ## Verification crates
 
@@ -52,6 +56,7 @@ exports; `rust/BRIDGE.md` names them.
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
 | `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 385 | gated |
+| `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 548 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units
@@ -72,7 +77,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
-| 0 | `internal/netguard/` | 26 | B | todo |
+| 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
 | 0 | `internal/retention/` | 38 | C | todo |
 | 0 | `internal/rules/` | 96 | C | todo |

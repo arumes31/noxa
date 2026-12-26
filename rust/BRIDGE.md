@@ -122,6 +122,27 @@ smallest duration, so a request at the far end of `int64` after one at the
 near end is forwarded, and the other way round it is deferred. The port
 uses a saturating subtraction.
 
+### An address as bytes: `netguard-rs`
+
+`netguard.Public` takes a `netip.Addr`. Its adapter takes the bytes of the
+address and its IPv6 zone and builds the address with
+`netip.AddrFromSlice` and `WithZone`, so there is no text to parse and no
+error to repeat. Any number of bytes other than 4 and 16 is the zero
+`Addr`. 548 recorded cases (451 own, 97 generated), all match, gate passed,
+55 lines of Rust for 35 lines of Go.
+
+`record` with generated inputs left out between 1 and 3 of 218 inputs, other
+ones on every run, with "the driver skipped it". That is the loss on a
+loaded machine `rust/tools/parity.sh` names. The snapshot in
+`inputs/generated.jsonl` was taken from a run with `--allow-dropped`; the
+committed recording is made from the fixed files and drops nothing.
+
+What the recording showed about Go there: an IPv6 address with a zone is
+never public, also a global one such as `2606:2800:220:1:248:1893:25c8:1946%eth0`,
+because `netip.Prefix.Contains` is false for every address with a zone and
+the unit asks whether `2000::/3` contains the address. An IPv4-mapped IPv6
+address loses its zone in `Unmap`, so `::ffff:93.184.216.34%eth0` is public.
+
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
@@ -205,9 +226,9 @@ branch `rust-wave0-a-blocked-safecast`.
 
 ### Lanes that are guesses
 
-Only `ntp`, `keyframe` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
+Only `ntp`, `keyframe`, `netguard` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
 and compared, and `defaultavatars` far enough to move it to lane C. The other lane B units (`authorization`, `e2ee`,
-`e2ee/olmdir`, `framecrypt`, `netguard`, `e2ee/admission`,
+`e2ee/olmdir`, `framecrypt`, `e2ee/admission`,
 `mediacc/cc`, `netproto`) are sorted by what they import. `e2ee` and
 `framecrypt` use `crypto/rand`; where a result depends on it, that export
 moves to lane C.
