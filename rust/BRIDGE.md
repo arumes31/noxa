@@ -93,6 +93,35 @@ For example `ToNTP` of the last nanosecond of `int64` is
 image is built for both. The Rust port gives the amd64 answer on every
 platform; `rust/MAP.md` lists that under "Known differences from Go".
 
+### A type with methods: `keyframe-rs`
+
+`internal/mediacc/keyframe/` exports the type `FeedbackGate` with two
+methods and three constants, and no function. Its adapter has one function
+for the type, `FeedbackGate(steps []Step) Life`: it makes the zero value,
+calls `Deferred`, then `Allow` and `Deferred` for every step, and returns
+all answers. Each constant is a function without parameters. 385 recorded
+cases (192 own, 193 generated), all match, gate passed, 67 lines of Rust
+for 72 lines of Go.
+
+What the tool does with such an adapter:
+
+- A slice of a struct declared in the adapter crosses, also inside another
+  struct. In `port.rs` both are `serde_json::Value`, with the Go field names
+  as keys.
+- The generated inputs hold `null` for a slice parameter, which Go takes as
+  the nil slice. The generated `Vec` parameter refuses it, so the port's
+  parameter is `Option<Vec<..>>`, followed by `rust-anything refresh`.
+  `refresh` keeps the hand-set `root`.
+- A function without parameters is recorded once.
+- `gate` skips its held-out step for Go, so the recorded cases are the only
+  inputs compared. `inputs/gen.go` has to reach every branch by itself.
+
+What the recording showed about Go there: `Time.Sub` does not wrap. For two
+times further apart than a `Duration` holds it gives the largest or the
+smallest duration, so a request at the far end of `int64` after one at the
+near end is forwarded, and the other way round it is deferred. The port
+uses a saturating subtraction.
+
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
@@ -176,9 +205,9 @@ branch `rust-wave0-a-blocked-safecast`.
 
 ### Lanes that are guesses
 
-Only `ntp` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
+Only `ntp`, `keyframe` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
 and compared, and `defaultavatars` far enough to move it to lane C. The other lane B units (`authorization`, `e2ee`,
-`e2ee/olmdir`, `framecrypt`, `keyframe`, `netguard`, `e2ee/admission`,
+`e2ee/olmdir`, `framecrypt`, `netguard`, `e2ee/admission`,
 `mediacc/cc`, `netproto`) are sorted by what they import. `e2ee` and
 `framecrypt` use `crypto/rand`; where a result depends on it, that export
 moves to lane C.

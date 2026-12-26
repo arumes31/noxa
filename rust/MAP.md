@@ -40,12 +40,18 @@ exports; `rust/BRIDGE.md` names them.
 - `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, Go's `ToNTP`
   gives a fraction of 0 on amd64 and of `0xFFFFFFFF` on arm64. The Rust port
   gives the amd64 answer on every platform.
+- `noxa-keyframe`: `FeedbackGate::allow` takes the time as Unix nanoseconds.
+  Go's zero `time.Time` and times outside the years 1678 to 2262 cannot be
+  passed. In Go a gate that forwarded a request at the zero time counts as
+  one that never forwarded any; Rust has no such time. The gate has no lock
+  of its own: `allow` takes `&mut self`.
 
 ## Verification crates
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
+| `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 385 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units
@@ -63,7 +69,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | todo |
 | 0 | `internal/logging/` | 31 | C | todo |
-| 0 | `internal/mediacc/keyframe/` | 43 | B | todo |
+| 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
 | 0 | `internal/netguard/` | 26 | B | todo |

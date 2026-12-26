@@ -128,6 +128,10 @@ name = "noxa-gocompat-strings"
 version = "0.7.1"
 
 [[package]]
+name = "noxa-keyframe"
+version = "0.7.1"
+
+[[package]]
 name = "noxa-ntp"
 version = "0.7.1"
 
