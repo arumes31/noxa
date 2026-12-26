@@ -125,8 +125,8 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
 | 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
-| 0 | `internal/retention/` | 38 | C | golden (16 lines) |
-| 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store |
+| 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only; API provisional (thread-based) until the async runtime is decided |
+| 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation) until the database client is decided |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | todo |
 | 0 | `internal/state/` | 855 | C | todo |

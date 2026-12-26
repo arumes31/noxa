@@ -429,6 +429,10 @@ the size of a picture from its WebP header; Go's test decodes the picture.
 
 ### `internal/retention/`
 
+The API of the port is provisional: it runs on a thread, and may be
+rewritten when the owner has decided the async runtime. The state in the
+map is `part`: the rounds after a tick are checked in Rust only.
+
 The port (`noxa-retention`) takes the time and the wait between two rounds
 as a parameter (`Clock`), and the logger as a function that gets the name
 of the task and its error. A run gets a `Batch` in place of Go's context:
@@ -449,14 +453,24 @@ the time a task is given (Go: now in UTC, the program fails otherwise), and
 that a run is over after 10 seconds without a stop (both sides check that
 the deadline is 9 to 10 seconds away).
 
-Differences: Go's `stop` ends a context of its own and leaves the caller's
-alone; the port has one signal (`Stop`), set by the caller or by
-`Worker::stop`. A task that ignores the deadline is not interrupted on
-either side. The catch-up of `SystemClock` after a late tick has no test.
-The port runs on a thread, not on an async runtime: none is
-chosen yet.
+As in Go, the worker gets a stop signal of its own, derived from the
+caller's (`Stop::child`): the caller's signal stops the worker, and
+`Worker::stop` leaves the caller's alone; `tests/schedule.rs` checks both.
+A task that ignores the deadline is not interrupted on either side.
+
+`SystemClock` ticks as Go's ticker does for a slow receiver: one late tick
+is received at once, the ones that passed meanwhile are dropped, and the
+schedule stays. The expected values of its test are what Go 1.27.5 printed
+for a ticker of 200 ms whose receiver slept 0, 0.5, 1.5, 2.5 and 4.25
+periods first (ticks at 1 2 3 4, 1 2 3 4, 1.5 2 3 4, 2.5 3 4 5 and
+4.25 5 6 7 periods). That program measures real time, so it is not in the
+repository and `golden.sh` does not run it.
 
 ### `internal/rules/`
+
+The API of the port is provisional: its traits are synchronous and take no
+cancellation, and may be rewritten when the owner has decided the async
+runtime and the database client.
 
 The port (`noxa-rules`) has `hash`, the settings as a trait like Go's
 interface, and the acceptance table as a second trait (`Acceptance`: the

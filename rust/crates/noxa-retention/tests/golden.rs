@@ -50,7 +50,7 @@ fn play(
         let line = format!("warn\t{WARNING}\tdataset={dataset}\terror={error}");
         warned.lock().expect("events").push(line);
     };
-    let worker = start(stop, SystemClock::default(), warn, tasks(&events));
+    let worker = start(&stop, SystemClock::default(), warn, tasks(&events));
     during();
     worker.stop();
     let mut events = std::mem::take(&mut *events.lock().expect("events"));
