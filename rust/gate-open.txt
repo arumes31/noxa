@@ -1,0 +1,7 @@
+# Verification crates whose gate may fail exactly the checks named here.
+# Only the project owner adds a line; each needs its ADR in DECISIONS.md.
+# rust/tools/parity.sh reads this. Format:
+# <crate> <check name> <ADR-id> <detail>
+# The detail is what the gate names under the FAIL line (several lines are
+# joined by "; "); anything more or anything else there fails the run.
+safecast-rs error cases ADR-009 Uint32ToInt fails at internal/safecast/safecast.go:52

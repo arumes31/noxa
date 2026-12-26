@@ -35,6 +35,13 @@ A unit has one lane, the one its main work needs. A lane C unit whose pure
 exports cross as they are can still get a verification crate for those
 exports; `rust/BRIDGE.md` names them.
 
+A unit stays at `matches` with a failing gate only by a decision of the
+owner: a line in `rust/gate-open.txt` names the crate, the one check that
+may fail, the ADR and what the gate names under that check.
+`rust/tools/parity.sh` still runs the whole gate for it and fails on any
+other failing check, on any other detail, on a missing ADR and on a line
+whose gate passes again. So far: `safecast-rs` (ADR-009).
+
 ## Known differences from Go
 
 - `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, Go's `ToNTP`
@@ -63,6 +70,7 @@ exports; `rust/BRIDGE.md` names them.
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
+| `safecast-rs` | `internal/safecast/` | `noxa-safecast` | 342 | matches; gate open: error cases, ADR-009 |
 | `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 385 | gated |
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 548 | gated |
 | `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 146 | gated |
@@ -75,7 +83,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `client/internal/wintoast/` | 26 | C | todo |
 | 0 | `client/third_party/go-webview2/pkg/edge/` | 1295 | - | skip: not needed, no WebView2 (ADR-001) |
 | 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
-| 0 | `internal/authorization/` | 1752 | B | todo |
+| 0 | `internal/authorization/` | 1752 | C | todo; the port on branch `rust-laneb-3-blocked-authorization` matches 10538 cases through an adapter and fails the gate's `literals` check, which an adapter unit that returns the package's constant texts cannot pass (`rust/BRIDGE.md`) |
 | 0 | `internal/chatcrypto/` | 202 | C | todo |
 | 0 | `internal/defaultavatars/` | 18 | C | todo |
 | 0 | `internal/e2ee/` | 219 | B | todo |
@@ -90,7 +98,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `internal/quicconn/` | 60 | C | todo |
 | 0 | `internal/retention/` | 38 | C | todo |
 | 0 | `internal/rules/` | 96 | C | todo |
-| 0 | `internal/safecast/` | 56 | A | todo; the port on branch `rust-wave0-a-blocked-safecast` matches 342 cases and fails the gate's `error cases` check, which a waiver does not lift (`rust/BRIDGE.md`) |
+| 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | todo |
 | 0 | `internal/state/` | 855 | C | todo |
 | 0 | `internal/tlscert/` | 256 | C | todo |
@@ -113,7 +121,7 @@ exports; `rust/BRIDGE.md` names them.
 | 2 | `internal/e2ee/durable/` | 2149 | C | todo |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
-| 2 | `internal/netproto/` | 4277 | B | todo |
+| 2 | `internal/netproto/` | 4277 | C | todo; not bridged: constant names and limits (`literals`), `encoding/json` over about 150 structs, and it imports units that are not ported (`rust/BRIDGE.md`) |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
 | 3 | `internal/botvoice/` | 214 | - | todo |

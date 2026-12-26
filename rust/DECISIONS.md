@@ -194,3 +194,30 @@ Consequences: `gate` accepts the unit's `size` check only while the port stays w
 Note 2026-12-26: the shared crate named above is now three,
 `noxa-gocompat-base64`, `noxa-gocompat-strconv` and `noxa-gocompat-strings`
 (ADR-003). The unit counts 1,062 lines of the 1,207 this decision allows.
+
+## ADR-009: `internal/safecast/` stays at matches
+
+Decided 2026-12-26 by the project owner ("leave safecast at matches"),
+passed on by the coordinator of the rewrite. This is not a rust-anything
+waiver: nothing was written with `obligations waive` or into
+`obligations-decisions.toml`.
+
+Reason: the gate's `error cases` check fails for `Uint32ToInt`. Its
+overflow branch needs a Go `int` of 32 bits and the recorder runs on 64
+bits, so no failing call can be recorded. rust-anything 6.4.0 wants a
+recorded failing call for every bridged function that returns an error and
+reads waivers only after that rule, so no waiver lifts it.
+
+Still checked on every run of `rust/tools/parity.sh`: the 342 recorded
+cases match and every other check of the gate passes. The Rust branch
+(`u32_to_isize` failing) has a unit test in `noxa-safecast` that is
+compiled only for 32-bit targets; it has not been run. The line for
+`safecast-rs` in `rust/gate-open.txt` lets the script accept this one
+failing check with this one error path (`Uint32ToInt fails at
+internal/safecast/safecast.go:52`) and nothing else: another failing
+check, another or a second error path, a missing ADR or a gate that passes
+again is an error. Only the owner adds a
+line to that file.
+
+Revisit with a tool version that reads waivers first, or with a 32-bit
+recording run. Then the line is removed and the unit becomes `gated`.
