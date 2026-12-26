@@ -243,18 +243,50 @@ ADR-011 are on the branch of pull request #495.)
    output and a reload layer for level changes. The sampling is a filter
    of our own that repeats zap's "first N, then every Mth" exactly, and is
    checked against Go. Not chosen: tracing-throttle and slog.
-3. **TLS.** rustls (0.23.49) with ring as the one crypto provider for the
-   whole tree; ring is the default of rtc, rcgen and quinn. rcgen (0.14.12)
-   makes the self-signed certificate with
-   `generate_for(&PKCS_ECDSA_P256_SHA256)`; plain `generate()` is P-384.
-   x509-parser reads certificates, and a fingerprint is the SHA-256 of the
-   DER. Risk: ring has had no release for 21 months; revisit if that stays
-   so or if rustls 0.24 changes the provider setup. Consequence: every
-   crate that defaults to aws-lc-rs must be configured to ring, and a
-   check that only one provider is in the tree (`cargo tree`) is added
-   when the first TLS unit lands.
+3. **TLS.** rustls (0.23.49) with aws-lc-rs (1.20.0) as the one crypto
+   provider for the whole tree. rcgen (0.14.12) makes the self-signed
+   certificate with `generate_for(&PKCS_ECDSA_P256_SHA256)`; plain
+   `generate()` is P-384. x509-parser reads certificates, and a
+   fingerprint is the SHA-256 of the DER.
+
+   Changed 2026-12-26 by the project owner. Earlier the same day this item
+   named ring, on the coordinator's recommendation, because ring is the
+   default of rtc, rcgen and quinn. The port of `internal/tlscert/` showed
+   the conflict: the Go server pins the hybrid post-quantum key exchange
+   X25519MLKEM768 on purpose (`CurvePreferences`, against traffic that is
+   recorded now and decrypted later), and rustls 0.23 has that group only
+   with aws-lc-rs. Read in the source of rustls 0.23.49:
+   `rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768` exists behind the
+   crate feature `aws_lc_rs` (alias `aws-lc-rs`), and
+   `rustls::crypto::ring::kx_group` holds `X25519`, `SECP256R1` and
+   `SECP384R1` and nothing else. The feature `prefer-post-quantum` is
+   obsolete and has no effect.
+
+   Consequences:
+   - The provider's own order (`DEFAULT_KX_GROUPS`: X25519MLKEM768,
+     SECP384R1, X25519, SECP256R1) is not Go's. Every endpoint takes its
+     provider from `noxa-tlscert`, which sets `kx_groups` to
+     X25519MLKEM768, X25519, SECP256R1.
+   - Every crate that defaults to ring is configured off it: rustls with
+     `default-features = false` and `aws_lc_rs`; rcgen with
+     `default-features = false` and `crypto`, `aws_lc_rs` (its default is
+     `ring`); quinn (0.11.12) without its default `rustls-ring`, with
+     `rustls-aws-lc-rs`; rtc (0.21.5) without its default `crypto-ring`,
+     with `crypto-aws-lc-rs`. The quinn and rtc features are read from
+     their manifests and not built yet.
+   - The build needs a C compiler. On Windows x64 it also needs NASM,
+     unless the objects that aws-lc-sys ships are used: the feature
+     `aws-lc-rs/prebuilt-nasm`, which the `aws_lc_rs` feature of rustls
+     0.23.49 switches on, or `AWS_LC_SYS_PREBUILT_NASM=1`. A NASM that is
+     found is always used. CMake is not needed (it is for the FIPS build).
+   - `rust/tools/golden.sh` fails when the package `ring` is anywhere in
+     the workspace's `cargo tree`, and when rustls is built without
+     `aws_lc_rs` (added with `noxa-tlscert`).
+   - Risk: aws-lc-sys is a large C and assembly library that is compiled
+     with every clean build. Revisit if rustls 0.24 changes the provider
+     setup.
 4. **zstd.** The `zstd` crate, which wraps the C library. A C compiler is
-   needed to build; ring needs one too. Pure Rust encoders cannot make
+   needed to build; aws-lc-rs needs one too. Pure Rust encoders cannot make
    prefix patches today (ruzstd) or are unproven (structured-zstd).
 
 QUIC is quinn. It requires tokio, and the lockfile must resolve
