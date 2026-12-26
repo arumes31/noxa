@@ -46,6 +46,18 @@ exports; `rust/BRIDGE.md` names them.
   no ring is loaded without a key. Where an error of the key file quotes the
   operating system, the wording is Rust's (`No such file or directory (os
   error 2)`), not Go's (`open <path>: no such file or directory`).
+- `noxa-e2ee`: `new_pre_key_bundle` returns an error for a signing key
+  whose public half is not a curve point; Go signs with it and makes a
+  signature that nothing verifies. It takes the key as 64 bytes by type; Go
+  panics on another length. `sign_key_record` has no difference: Go refuses
+  such keys too. `generate_x25519` is not compared with Go, because Go's
+  `crypto/ecdh` ignores the reader it is given; a test checks it against
+  RFC 7748. A text that is not valid UTF-8 (a unique id, a conversation or
+  file name) is a Go string and not a Rust `&str`, and JSON cannot carry it
+  over the bridge: Go hashes or refuses its bytes, Rust cannot be given it.
+  A nil slice and an empty one are the same `Vec` in Rust; where Go answers
+  nil (an empty file chunk, a bundle made from a key pair without a public
+  key) the Rust value is empty.
 
 ## Verification crates
 
@@ -55,6 +67,7 @@ exports; `rust/BRIDGE.md` names them.
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 | `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 353 | gated |
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1244 | gated; the key file does not cross |
+| `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1881 | gated; `GenerateX25519` does not cross |
 
 ## Units
 
@@ -66,7 +79,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `internal/authorization/` | 1752 | B | todo |
 | 0 | `internal/chatcrypto/` | 202 | B | gated (`chatcrypto-rs`, through an adapter; the key file by the tests of `noxa-chatcrypto`) |
 | 0 | `internal/defaultavatars/` | 18 | C | todo |
-| 0 | `internal/e2ee/` | 219 | B | todo |
+| 0 | `internal/e2ee/` | 219 | B | gated (`e2ee-rs`, through an adapter; `GenerateX25519` by the tests of `noxa-e2ee`) |
 | 0 | `internal/e2ee/olmdir/` | 309 | B | todo |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |

@@ -96,8 +96,8 @@ platform; `rust/MAP.md` lists that under "Known differences from Go".
 ### Randomness a unit reads by itself
 
 `framecrypt`, `chatcrypto` and `e2ee` take no reader: they read the global
-`crypto/rand.Reader` (`rand.Int`, `rand.Read`, `io.ReadFull(rand.Reader, ..)`,
-`ecdh.GenerateKey(rand.Reader)`). That variable can be set, so an adapter
+`crypto/rand.Reader` (`rand.Int`, `rand.Read`, `io.ReadFull(rand.Reader, ..)`).
+That variable can be set, so an adapter
 makes the bytes a parameter without a change under `internal/`: it puts a
 reader of the given bytes in place under a mutex and puts the old one back
 when the call returns. Recording the same inputs twice gives the same file.
@@ -181,6 +181,43 @@ long for a recorded case.
 lines of Rust for 272 lines of Go. The wrapped keys in the inputs are made
 by Go's `secretbox` with fixed nonces, so `Unwrap` opens what Go sealed, and
 `Wrap` with the same nonce must give the same bytes.
+
+### `internal/e2ee/`: everything but `GenerateX25519`
+
+The adapter has one function per export and per method of `KeyRecord`; keys
+of `crypto/ed25519` cross as bytes, the nonce of `EncryptFileChunk` is a
+parameter. 1,881 recorded cases (807 own, 1,074 generated), all match, gate
+passed, 529 lines of Rust for 307 lines of Go.
+
+`GenerateX25519` is not in the adapter. It calls
+`ecdh.X25519().GenerateKey(rand.Reader)`, and from Go 1.26 on `crypto/ecdh`
+ignores the reader it is given unless the program runs with
+`GODEBUG=cryptocustomrand=1`. So the key cannot be made a parameter and
+the error cannot be reached, and the adapter does not set a debug switch
+the product does not run with. `noxa-e2ee` has `generate_x25519_with`,
+which takes the 32 random bytes; its test is the key pair of RFC 7748
+section 6.1, and that the public key is what `x25519` makes of the private
+one.
+
+`EncryptFileChunk` is compared whole, because its nonce is a parameter:
+same nonce, same bytes. `DecryptFileChunk` opens chunks that Go sealed.
+
+Ed25519 is `noxa-gocompat-ed25519`, a crate of its own on `ed25519-dalek`:
+Go's private key is the seed and then the public key, and Go signs with the
+seed and hashes the public half as it is, whether or not the two belong
+together. `ed25519-dalek`'s `SigningKey` derives the public half, so the
+crate signs through `hazmat::raw_sign` with the public half given. Recorded:
+halves of two keys, public halves of small order and not canonical. Not
+recorded, and the one difference: a public half that is no curve point.
+Go's verification is the one `ed25519-dalek` calls `verify` (not
+`verify_strict`): it accepts keys of small order and refuses a signature
+whose `S` is not below the group order; both are recorded.
+
+What the adapter cannot pass: a signing key of another length than 64
+bytes to `NewPreKeyBundle` (Go panics, and the Rust function takes 64 bytes
+by type), and a string that is not valid UTF-8 (JSON replaces the bytes).
+A nil slice is passed as JSON `null` and an empty one as `[]`, for every
+slice of every function, and the port answers `null` where Go answers nil.
 
 ### The snapshot of generated inputs
 

@@ -366,6 +366,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-e2ee"
+version = "0.7.1"
+dependencies = [
+ "aes-gcm",
+ "base64",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hkdf",
+ "noxa-gocompat-ed25519",
+ "serde_json",
+ "sha2",
+ "subtle",
+]
+
+[[package]]
 name = "noxa-framecrypt"
 version = "0.7.1"
 dependencies = [
@@ -379,6 +395,14 @@ dependencies = [
 [[package]]
 name = "noxa-gocompat-base64"
 version = "0.7.1"
+
+[[package]]
+name = "noxa-gocompat-ed25519"
+version = "0.7.1"
+dependencies = [
+ "ed25519-dalek",
+ "sha2",
+]
 
 [[package]]
 name = "noxa-gocompat-strconv"
