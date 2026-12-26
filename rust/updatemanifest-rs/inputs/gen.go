@@ -9,9 +9,11 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"strings"
 )
@@ -77,13 +79,64 @@ func main() {
 	for _, key := range [][]byte{notPoint, identity, nonCanonical} {
 		verify(m, sig, base64.StdEncoding.EncodeToString(key), "v1.2.3")
 		verify(m, sig, base64.StdEncoding.EncodeToString(key)+","+pub, "v1.2.3")
-		// R = identity, S = 0 satisfies the equation for a small-order key, so
-		// this is where a stricter verifier than Go's would answer differently.
+		// R = identity, S = 0 satisfies the equation for the identity key, so
+		// a verifier that refuses small-order keys answers differently there.
+		// A non-canonical R is refused by Go: that guards a lax R decoder.
 		for _, r := range [][]byte{identity, nonCanonical} {
 			zero := base64.StdEncoding.EncodeToString(append(append([]byte{}, r...), make([]byte, 32)...))
 			verify(m, []byte(zero), base64.StdEncoding.EncodeToString(key), "v1.2.3")
 		}
 	}
+
+	// Small-order R with an ordinary key: S = k*a makes [S]B - [k]A the
+	// identity. Go accepts it; a verifier that refuses small-order R does not.
+	le := func(b []byte) *big.Int {
+		r := make([]byte, len(b))
+		for i, v := range b {
+			r[len(b)-1-i] = v
+		}
+		return new(big.Int).SetBytes(r)
+	}
+	groupOrder, _ := new(big.Int).SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
+	seedHash := sha512.Sum512(priv.Seed())
+	seedHash[0] &= 248
+	seedHash[31] &= 127
+	seedHash[31] |= 64
+	a := le(seedHash[:32])
+	challenge := func(r, key, msg []byte) *big.Int {
+		h := sha512.Sum512(append(append(append([]byte{}, r...), key...), msg...))
+		return new(big.Int).Mod(le(h[:]), groupOrder)
+	}
+	s := new(big.Int).Mod(new(big.Int).Mul(challenge(identity, priv.Public().(ed25519.PublicKey), m), a), groupOrder).FillBytes(make([]byte, 32))
+	for i, j := 0, 31; i < j; i, j = i+1, j-1 {
+		s[i], s[j] = s[j], s[i]
+	}
+	verify(m, []byte(base64.StdEncoding.EncodeToString(append(append([]byte{}, identity...), s...))), pub, "v1.2.3")
+	// Keys of order 2 and 4 (and the order-4 key written non-canonically, and
+	// the identity with the sign bit set), with R = identity and S = 0. Go
+	// accepts only when the challenge is a multiple of the key's order, so
+	// several messages are tried; a cofactored verifier accepts all of them.
+	order2 := append([]byte{0xec}, append(bytes.Repeat([]byte{0xff}, 30), 0x7f)...)
+	order4 := make([]byte, 32)
+	order4High := append([]byte{0xed}, append(bytes.Repeat([]byte{0xff}, 30), 0x7f)...)
+	identitySign := append([]byte{1}, append(make([]byte, 30), 0x80)...)
+	zeroSig := []byte(base64.StdEncoding.EncodeToString(append(append([]byte{}, identity...), make([]byte, 32)...)))
+	for _, key := range [][]byte{order2, order4, order4High, identitySign} {
+		for i := 0; i < 6; i++ {
+			verify([]byte(prefix+"v1.2.3\nabc  client.exe\n"+strings.Repeat("x", i)), zeroSig, base64.StdEncoding.EncodeToString(key), "v1.2.3")
+		}
+	}
+
+	// S equal to the group order, and R as the identity with the sign bit
+	// set: Go refuses both. Not covered here: points of mixed order (a
+	// prime-order point plus a torsion point), keys of order 8 and small-order
+	// R other than the identity; they need point addition.
+	orderLE := groupOrder.FillBytes(make([]byte, 32))
+	for i, j := 0, 31; i < j; i, j = i+1, j-1 {
+		orderLE[i], orderLE[j] = orderLE[j], orderLE[i]
+	}
+	verify(m, []byte(base64.StdEncoding.EncodeToString(append(append([]byte{}, identity...), orderLE...))), base64.StdEncoding.EncodeToString(identity), "v1.2.3")
+	verify(m, []byte(base64.StdEncoding.EncodeToString(append(append([]byte{}, identitySign...), make([]byte, 32)...))), base64.StdEncoding.EncodeToString(identity), "v1.2.3")
 
 	// Signatures: spacing, line breaks, bad encodings, lengths, malleability.
 	raw := ed25519.Sign(priv, m)

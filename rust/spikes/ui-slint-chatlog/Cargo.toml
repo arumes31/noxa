@@ -1,0 +1,19 @@
+[package]
+name = "ui-slint-chatlog"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# unstable-fontique-012: hands out the font collection Slint itself draws with, so our parley
+# layout and Slint's Text agree on fonts and fallback.
+slint = { version = "=1.19.1", features = ["unstable-fontique-012"] }
+# Must stay the parley version Slint links (i-slint-core 1.19.1 -> parley 0.12.0).
+parley = "=0.12.0"
+serde_json = { version = "1", features = ["preserve_order"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"

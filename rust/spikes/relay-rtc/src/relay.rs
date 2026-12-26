@@ -6,7 +6,7 @@ use rtc::ice::mdns::MulticastDnsMode;
 use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::certificate::{CertificateParams, RTCCertificate};
-use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtc::peer_connection::configuration::interceptor_registry::{configure_nack, configure_rtcp_reports, configure_twcc_receiver_only};
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_VP8};
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
@@ -18,7 +18,8 @@ use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability,
+    RtpCodecKind,
 };
 use rtc::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId, RTCRtpTransceiverId};
 use rtc::sansio::Protocol;
@@ -320,7 +321,19 @@ impl Relay {
             RtpCodecKind::Video,
         )?;
         let registry = Registry::new().with(Slot::from(14_000), DeliverRtcp::default());
-        let registry = register_default_interceptors(registry, &mut media)?;
+        // `register_default_interceptors` without the two RID extensions. rtc
+        // 0.21 cannot be told an extension id; it gave them 1 and 2, which
+        // are Chromium's ids for audio level and abs-send-time, and a client
+        // offer then failed now and then ("BUNDLE ... collision for header
+        // extension id=2"). MID and transport-cc take the ids of the client's
+        // first offer. shortcut: no simulcast; it needs fixed ids (Go: 246, 245).
+        let registry = configure_nack(registry, &mut media);
+        media.register_header_extension(
+            RTCRtpHeaderExtensionCapability { uri: "urn:ietf:params:rtp-hdrext:sdes:mid".to_owned() },
+            RtpCodecKind::Video,
+            None,
+        )?;
+        let registry = configure_rtcp_reports(configure_twcc_receiver_only(registry, &mut media)?);
         RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().with_certificates(vec![self.cert.clone()]).build())
             // Browser mDNS candidates are discarded; the browser's own checks

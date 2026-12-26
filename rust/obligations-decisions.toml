@@ -1,0 +1,6 @@
+[[size]]
+adr = "ADR-008"
+date = "2026-12-26"
+reason = "Per-unit size exception decided by the project owner on 2026-12-26: the unit needs the shared Go-compatibility crate (exact Go base64, quoting and a generated Unicode table)"
+unit = "internal/updatemanifest/"
+max = 13.0

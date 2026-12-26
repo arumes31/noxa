@@ -1,0 +1,4 @@
+# Throwaway experiments kept as records; they are not product code.
+reviews:
+  path_filters:
+    - "!rust/spikes/**"

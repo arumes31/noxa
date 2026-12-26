@@ -7,12 +7,20 @@ export LC_ALL=C # the same input file order everywhere
 cd "$(dirname "$0")/../.."
 
 # Tables generated from Go must be what the Go release in go.mod produces.
-go run rust/crates/noxa-gocompat/gen/isprint.go > rust/crates/noxa-gocompat/src/isprint_table.rs
-git diff --exit-code -- rust/crates/noxa-gocompat/src/isprint_table.rs
+go run rust/crates/noxa-gocompat/gen/isprint.go | diff -q - rust/crates/noxa-gocompat/src/isprint_table.rs
 
 failed=0
+checked=0
+trap 'rm -f rust/*-rs/.inputs.jsonl' EXIT
 for crate in rust/*-rs; do
+  [[ -d "$crate" ]] || continue
   echo "== $crate"
+  checked=$((checked + 1))
+  # The hand-picked inputs must be what their generator prints.
+  if [[ -f "$crate/inputs/gen.go" ]]; then
+    go run "$crate/inputs/gen.go" | diff -q - "$crate/inputs/own.jsonl"
+  fi
+  git ls-files --error-unmatch "$crate/cases.jsonl" > /dev/null
   # inputs/own.jsonl is hand-picked; inputs/generated.jsonl is a snapshot of
   # the inputs rust-anything generated that Go accepted. Generating them again
   # on every run is not reliable: on a loaded machine the recorder loses some.
@@ -27,18 +35,14 @@ for crate in rust/*-rs; do
   rust-anything diff "$crate"
   # Passing needs exit 0, no FAIL line and the words "Gate passed".
   rc=0
-  report="$(rust-anything gate "$crate" 2>&1 | tee /dev/stderr)" || rc=$?
+  report="$(NO_COLOR=1 rust-anything gate "$crate" 2>&1)" || rc=$?
+  printf '%s\n' "$report" >&2
   fails="$(awk '/^FAIL / {print $2}' <<<"$report" | sort -u | tr '\n' ' ')"
   if [[ $rc -eq 0 && -z "$fails" ]] && grep -q '^Gate passed' <<<"$report"; then
     continue
   fi
-  # A unit that rust/MAP.md lists as waiting for the size decision may fail
-  # that one check and no other, and gate must have run to its end.
-  if [[ "$fails" == "size " ]] && grep -q '^Gate failed' <<<"$report" && grep -q "^| \`$(basename "$crate")\` .*gate open: size" rust/MAP.md; then
-    echo "::warning::$crate: only the size check fails, see rust/MAP.md"
-  else
-    echo "::error::$crate: gate failed: ${fails:-no check named}"
-    failed=1
-  fi
+  echo "::error::$crate: gate failed: ${fails:-no check named}"
+  failed=1
 done
+[[ $checked -gt 0 ]] || { echo "::error::no rust/*-rs crate found"; exit 1; }
 exit "$failed"

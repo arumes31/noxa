@@ -10,9 +10,7 @@ States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`.
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
-| `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 323 | matches; gate open: size decision ADR-004 |
-
-<!-- rust/tools/parity.sh reads the words "gate open: size" in this table. -->
+| `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units
 
@@ -41,7 +39,7 @@ States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`.
 | 0 | `internal/state/` | 855 | todo |
 | 0 | `internal/tlscert/` | 256 | todo |
 | 0 | `internal/traffic/` | 306 | todo |
-| 0 | `internal/updatemanifest/` | 89 | matches (`updatemanifest-rs`) |
+| 0 | `internal/updatemanifest/` | 89 | gated (`updatemanifest-rs`) |
 | 0 | `internal/updatepatch/` | 61 | todo |
 | 0 | `internal/version/` | 682 | todo |
 | 0 | `internal/webrtc/nackgen/` | 289 | todo |
