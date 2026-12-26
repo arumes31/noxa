@@ -123,7 +123,12 @@ crate_unit() {
   root="$(sed -n 's/^  "root": "\(.*\)",\{0,1\}$/\1/p' "$1/rust-anything.json")"
   if [[ "$root" == testdata && -n "$unit" ]]; then
     unit="$(cat "$1/testdata/$unit"*.go | sed -n 's|^[[:space:]]*\([A-Za-z_.][A-Za-z0-9_]*[[:space:]]\{1,\}\)\{0,1\}"noxa/\(internal/[^"]*\)"$|\2/|p' | sort -u)"
-    [[ "$unit" != *$'\n'* ]] || unit=""
+    if [[ "$unit" == *$'\n'* ]]; then
+      # Several imports (types of a neighbour package): the unit is the one named like the adapter folder.
+      local folder="${1%/}"; folder="$(sed -n 's/^  "unit": "\(.*\)\/",\{0,1\}$/\1/p' "$folder/rust-anything.json")"
+      unit="$(grep -E "(^|/)${folder##*/}/\$" <<<"$unit" || true)"
+      [[ -n "$unit" && "$unit" != *$'\n'* ]] || unit=""
+    fi
   elif [[ "$root" != "../.." ]]; then
     unit=""
   fi
