@@ -244,7 +244,7 @@ What the recording showed about Go there:
 ### Constants of the package: `authorization-rs`
 
 `internal/authorization/` is checked through an adapter with one function
-for each export: 5025 recorded cases (2856 own, 2169 generated), 3421 of
+for each export: 5039 recorded cases (2870 own, 2169 generated), 3429 of
 them errors, all match, error texts included. The gate fails one check:
 
 ```
@@ -343,7 +343,13 @@ and, for the policies of the tests, an eighth of the capabilities each;
 one policy is still asked every capability for every user in every scope.
 A call is printed a second time with `null` for its empty lists only when
 its line is shorter than 4096 bytes. The Rust tests of `noxa-authorization`
-are the Go tests of the package and cover the rest.
+are the Go tests of the package and cover the rest. Compared with the
+12740 cases recorded before the thinning, no outcome is gone: the same
+error texts for each function (but for the name of the capability in
+one), the same kinds of change with each result, the same reasons with
+both answers, and for an `Authority` the same results of each method in
+each state of the context. What the thinning dropped was added again as
+single calls.
 
 ### `internal/webrtc/nackgen/` stays in lane C
 

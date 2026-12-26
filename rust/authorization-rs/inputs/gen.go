@@ -1393,6 +1393,19 @@ func roleChanges() {
 			applyRole(p, actor, auth.RoleChange{Kind: auth.MemberRolesSet, UserID: 2, RoleIDs: ids, ExpectedRevision: 7})
 		}
 	}
+	// And the ways the owner's change of a role or of a channel is refused.
+	for _, c := range []struct {
+		id   int64
+		more auth.Capability
+	}{{10, auth.Administrator}, {10, auth.ReadHistory}, {11, auth.Administrator}, {11, auth.Speak}, {13, auth.ManageRoles}, {14, auth.Administrator}} {
+		more := role(c.id)
+		more.Permissions = append(slices.Clone(more.Permissions), c.more)
+		applyRole(p, 1, auth.RoleChange{Kind: auth.RoleUpdate, Role: more, ExpectedRevision: 7})
+	}
+	applyRole(p, 2, auth.RoleChange{Kind: "unknown", RoleID: 11, UserID: 2, Role: role(11), ExpectedRevision: 7})
+	top := p.Channels[0]
+	top.Synced = true
+	applyRole(p, 1, auth.RoleChange{Kind: auth.ChannelAccessSet, Channel: top, ExpectedRevision: 7})
 	for _, revision := range []int64{-1, 0, 6, 8, math.MaxInt64} {
 		applyRole(p, 1, auth.RoleChange{Kind: auth.RoleDelete, RoleID: 12, ExpectedRevision: revision})
 	}
@@ -1910,6 +1923,16 @@ func authorities() {
 			with(refresh(5, true), m{"Before": store(p), "Reconcile": failure(1, "key rotation failed")}))
 	}
 	tail := []m{{"Op": 3}, access(3, 102, auth.ViewChannel), {"Op": 10}, {"Op": 5}}
+	// Each reading method with a context that is over, in each closed state.
+	for _, state := range states[1:4] {
+		for _, ctx := range contexts[1:] {
+			steps := slices.Clone(state)
+			for _, op := range []int{1, 2, 3, 4, 5, 10} {
+				steps = append(steps, with(access(3, 102, auth.ViewChannel), m{"Op": op, "Ctx": ctx}))
+			}
+			script(fixture, steps...)
+		}
+	}
 	for _, base := range []auth.RolePolicy{fixture, registered} {
 		for i, state := range states {
 			for j, probe := range probes {

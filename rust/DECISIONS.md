@@ -256,12 +256,18 @@ are the constants of the package:
   file: a constant Go does not have, one missing in the port and one with
   another value all fail. In the port the keys, kinds, effects and reasons
   are declared through macros that also make the list the test reads, so
-  a new one cannot be left out of it.
+  a new one cannot be left out of it. The three limits and the ten errors
+  are listed in the test by hand: one more in Go fails, one more in the
+  port alone does not.
 
-Which flagged values that covers. The gate does not list its 139. Read
-by its rule (a text or a number in a recorded answer that is a literal in
-`port.rs` or in a crate it depends on, and not in the adapter), the port
-holds 144 texts and 31 numbers. Covered by the proof:
+Which flagged values that covers. The gate does not list its 139: the
+report, `gate --json` and `.rust-anything/last-gate.json` hold the same
+five. The list here is our own reading of its rule (a text or a plain
+decimal number in a recorded answer that is a literal in `port.rs` or in
+a crate it depends on, and not in the adapter). It finds 144 texts and 31
+numbers, more than the gate counts, and may still miss a value the gate
+counts in another way. The count follows the recording: it was 185 with
+the 12740 cases recorded before the thinning. Covered by the proof:
 
 - `capabilities.rs`: the 37 keys, the 7 groups and the 73 English and
   German labels (`const Capability` and `capability` lines), and `37`, the
@@ -304,7 +310,7 @@ Not covered, each for its reason:
   library and have their own tests against Go. They are flagged because
   the answers hold the same small numbers as ids, positions and counts.
 
-Still checked on every run of `rust/tools/parity.sh`: the 5025 recorded
+Still checked on every run of `rust/tools/parity.sh`: the 5039 recorded
 cases match, every other check of the gate passes, the constants file is
 what Go prints, and the line for `authorization-rs` in
 `rust/gate-open.txt` accepts this one failing check with exactly the text
