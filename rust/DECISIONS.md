@@ -13,18 +13,15 @@ Added 2026-12-25 by the project owner: the window has no Windows title bar.
 Minimize, maximize and close are part of the app's own top bar, as in the
 Go client today.
 
-## ADR-002: The Rust line starts at 0.7.1; the Go line stays on 0.6.x
+## ADR-002: One release line, 0.7.x, for Go and Rust
 
-Decided 2026-12-25 by the project owner. `rust/Cargo.toml` carries the
-version. `VERSION` stays on the 0.6 line until a Rust part ships.
+Changed 2026-12-26 by the project owner: `VERSION` moved to 0.7.1 (PR #490),
+so the app, the server and the updater show 0.7.x now. This replaces the
+decision of 2026-12-25 to keep 0.7.x for the Rust version only.
 
-Two facts follow from the code as it is:
-
-- `internal/version` refuses to release when a stable tag newer than the
-  `VERSION` line exists. A stable `v0.7.1` tag would stop every Go release,
-  so the version tool needs two lines before the first Rust release.
-- Go clients install whatever GitHub marks as the latest release. 0.7.x
-  releases are pre-releases until the Rust client can replace the Go client.
+`rust/Cargo.toml` stays at 0.7.1 until a Rust part ships. Releases keep
+coming from `VERSION` and the tags, so no second line is needed in the
+version tool.
 
 ## ADR-003: Layout of `rust/`
 
@@ -44,7 +41,7 @@ Decided 2026-12-25.
 
 ## ADR-004 (proposed, not decided): size allowance for `internal/updatemanifest/`
 
-rust-anything's gate fails a port that is more than three times the size of
+rust-anything's gate fails a port that is more than three times (plus 50 lines) the size of
 the original. This port is far over that for 89 lines of Go: about 30 lines
 are the adapter and 150 the port; the rest is `noxa-gocompat`, which rebuilds
 what Go's `encoding/base64`, `strconv.Quote` (with a 745-line table of
@@ -58,3 +55,61 @@ helper out of the count another way.
 The tool leaves this decision to the project owner. If accepted, it is
 recorded in `rust/obligations-decisions.toml` with a `max` for the unit. Until then the
 unit is listed as "gate open" in `rust/MAP.md`.
+
+## ADR-005: Every feature is ported
+
+Decided 2026-12-25 by the project owner. The Rust version has every feature
+the Go and JavaScript version has. `rust/FEATURES.md` is the list. A feature
+is done when its row names the Rust test that proves it. A row is removed
+only by a new decision in this file.
+
+Added 2026-12-26: this includes every animation, such as the speaking
+animation and the motion of the gaming overlay, with the same timing.
+`rust/FEATURES.md` lists them in their own area.
+
+Also named by the owner on 2026-12-26: every sound and every spoken
+phrase, the updater, the login screen and every other screen and dialog.
+The sound and speech files are reused as they are.
+
+Also named on 2026-12-26: every setting and every theme. The owner's rule
+is "everything": when it is unclear whether something is a feature, it is
+listed and ported.
+
+## ADR-006 (proposed): Slint for the desktop UI
+
+Proposed 2026-12-26 from the three phase 1 spikes in `rust/spikes/ui-*`
+(same screen, same reference, see each `REPORT.md`). Not decided: the
+licence point below is the project owner's.
+
+| | Slint 1.19 | iced 0.14 | egui 0.38 |
+|---|---|---|---|
+| Private memory, 30 / 10,000 messages | 11.8 / 13.7 MB | 83 / 85 MB (14.5 with the CPU renderer) | 309 / 309 MB |
+| Binary | 16.6 MB | 15.1 MB | 15.5 MB |
+| Code for the screen | 814 lines markup + 310 Rust | 1,043 Rust | 1,976 Rust |
+| Select message text | inside one line only | no | yes, across messages on screen |
+| Screen reader tree | yes, message body missing | none | yes, names by hand |
+| Animation | declarative, follows "reduce motion" itself | per-frame code | per-frame code, whole window repaints |
+| Speaking animation cost | about 5% of one core | 105-120% (17% CPU renderer) | 39% |
+| SVG icons | built in | built in | extra crate |
+| Embedded window buttons | built in | built in | by hand |
+| Windows 11 snap-layout flyout | needs raw Win32 | needs raw Win32 | needs raw Win32 |
+| Licence | GPLv3, or free with attribution, or paid | MIT | MIT / Apache-2.0 |
+
+All numbers come from a virtual machine without a GPU and with Windows
+animations switched off. They must be measured again on a real PC.
+
+Why Slint: lowest memory by far, the least code per screen, and animation,
+icons, the frameless window and "reduce motion" are built in. iced has no
+text selection and no screen reader support. egui can do both but every
+widget, state and animation is hand-written and each animation repaints the
+whole window.
+
+Open before this is decided:
+
+1. The chat log. Slint text has no mixed styles in one line and no selection
+   across messages. A second spike must show a chat log with inline styles,
+   links, mentions, inline images and selection across messages, or Slint is
+   not chosen.
+2. Licence. The free licence needs Slint's attribution in an About screen.
+   That is the owner's choice.
+3. A run on a real PC with a GPU, with a real mouse and a screen reader.
