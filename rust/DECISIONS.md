@@ -113,3 +113,22 @@ Open before this is decided:
 2. Licence. The free licence needs Slint's attribution in an About screen.
    That is the owner's choice.
 3. A run on a real PC with a GPU, with a real mouse and a screen reader.
+
+## ADR-007: The media relay is built on `rtc` (webrtc-rs)
+
+Decided 2026-12-26 from the phase 1 spike in `rust/spikes/relay-rtc`
+(see its `REPORT.md`). Go for phase 3.
+
+A Rust relay of 1,242 lines on `rtc` 0.21.5 passes the unchanged browser
+test `internal/webrtc/testdata/browser_e2ee.mjs` with VP8 and with H264:
+release build 5 of 5 runs. The last check of the script ("no page error")
+fails now and then on a loaded machine for the Go relay too (Go 4 of 6
+runs passed), when a slow page answers a repeated offer twice.
+
+`rtc` did not block anywhere, so `str0m` was not tried and stays the
+fallback.
+
+Not shown by the spike, and so still to prove in phase 3: Firefox and
+Safari, simulcast, hours of runtime, RTX, the relay's own congestion
+control, pacer and NACK code inside `rtc`, per-viewer codec choice,
+keyframe detection, external addresses, CPU per peer against Go.
