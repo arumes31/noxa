@@ -93,6 +93,143 @@ For example `ToNTP` of the last nanosecond of `int64` is
 image is built for both. The Rust port gives the amd64 answer on every
 platform; `rust/MAP.md` lists that under "Known differences from Go".
 
+### A type with methods: `keyframe-rs`
+
+`internal/mediacc/keyframe/` exports the type `FeedbackGate` with two
+methods and three constants, and no function. Its adapter has one function
+for the type, `FeedbackGate(steps []Step) Life`: it makes the zero value,
+calls `Deferred`, then `Allow` and `Deferred` for every step, and returns
+all answers. Each constant is a function without parameters. 385 recorded
+cases (192 own, 193 generated), all match, gate passed, 67 lines of Rust
+for 72 lines of Go.
+
+What the tool does with such an adapter:
+
+- A slice of a struct declared in the adapter crosses, also inside another
+  struct. In `port.rs` both are `serde_json::Value`, with the Go field names
+  as keys.
+- The generated inputs hold `null` for a slice parameter, which Go takes as
+  the nil slice. The generated `Vec` parameter refuses it, so the port's
+  parameter is `Option<Vec<..>>`, followed by `rust-anything refresh`.
+  `refresh` keeps the hand-set `root`.
+- A function without parameters is recorded once.
+- `gate` skips its held-out step for Go, so the recorded cases are the only
+  inputs compared. `inputs/gen.go` has to reach every branch by itself.
+
+What the recording showed about Go there: `Time.Sub` does not wrap. For two
+times further apart than a `Duration` holds it gives the largest or the
+smallest duration, so a request at the far end of `int64` after one at the
+near end is forwarded, and the other way round it is deferred. The port
+uses a saturating subtraction.
+
+### An address as bytes: `netguard-rs`
+
+`netguard.Public` takes a `netip.Addr`. Its adapter takes the bytes of the
+address and its IPv6 zone and builds the address with
+`netip.AddrFromSlice` and `WithZone`, so there is no text to parse and no
+error to repeat. Any number of bytes other than 4 and 16 is the zero
+`Addr`. 548 recorded cases (451 own, 97 generated), all match, gate passed,
+55 lines of Rust for 35 lines of Go.
+
+`record` with generated inputs left out between 1 and 3 of 218 inputs, other
+ones on every run, with "the driver skipped it". That is the loss on a
+loaded machine `rust/tools/parity.sh` names. The snapshot in
+`inputs/generated.jsonl` was taken from a run with `--allow-dropped`, which
+then dropped none: 97 inputs recorded and 121 do not fit Go's types. The
+committed recording is made from the fixed files and drops nothing.
+
+What the recording showed about Go there: an IPv6 address with a zone is
+never public, also a global one such as `2606:2800:220:1:248:1893:25c8:1946%eth0`,
+because `netip.Prefix.Contains` is false for every address with a zone and
+the unit asks whether `2000::/3` contains the address. An IPv4-mapped IPv6
+address loses its zone in `Unmap`, so `::ffff:93.184.216.34%eth0` is public.
+
+### Errors in the life of a value: `cc-rs`
+
+`internal/mediacc/cc/` exports `FeedbackAdapter` with three methods, two of
+them returning an error, the type `Acknowledgment` with `String`, and two
+constants. Its adapter has `FeedbackAdapter(steps []Step) ([]Result, error)`:
+a step is the `OnSent` calls, then the `OnTransportCCFeedback` calls, then
+the `OnRFC8888Feedback` calls, so every generated value is a valid life and
+no method name crosses as text. The pion types are structs of the fields
+the unit reads, times go in as `time.Unix(sec, nsec)` and come out as
+seconds and nanoseconds (the arrivals of TWCC count from Go's zero time,
+which Unix nanoseconds cannot hold), and every acknowledgment carries what
+`String` prints. The port keeps such a time in `noxa-gocompat-time`, whose
+tests hold what Go's `time.Unix`, `Add`, `UnixNano` and `IsZero` answer,
+also at the ends of the range. 146 recorded cases (142 own, 4 generated), 36 of them
+failing lives, all match, gate passed, 568 lines of Rust for 484 lines of
+Go.
+
+What the tool does with such an adapter:
+
+- The first error of a call ends the life and is the error of the adapter
+  function. A first version went on after an error and returned its text
+  in the result. All cases matched and `gate` failed `literals`: "4
+  recorded values are written into the port, and the original spells out
+  none of them", among them both error texts. The check reads the adapter,
+  not the package it imports, and a text in a result is a recorded value,
+  which the text of a returned `error` is not. So what a value does after
+  a failed call is not recorded; the Rust tests check it.
+- `literals` passes with a remark about one value, 48862 (`0xBEDE`), the
+  profile of one-byte RTP header extensions. The Go unit takes it from
+  pion's `rtp`; the port has pion's `Header.MarshalSize` and `GetExtension`
+  in its own `Header`. The tool offers a `// recorded-literal:` mark for
+  such a line. That is the owner's decision and is not made.
+- The generator fills such nested structs badly: 4 of 202 generated inputs
+  fit the Go types (the run with `--allow-dropped` dropped none). Past its nesting limit it writes `null` for a field,
+  which Go reads as the zero value; `port.rs` takes such fields out before
+  decoding.
+- A `[]byte` field inside a struct is given as a list of numbers.
+- The keys of a struct result need not be in Go's order: `port.rs` returns
+  them sorted and the cases match.
+
+What the recording showed about Go there:
+
+- `OnSent` tests `hdrExtensionID != 0` on an interface value. That compares
+  a `uint8` with an `int` and is always true, so the extension id 0 is used
+  like any other id.
+- The arrival of a TWCC feedback is Go's zero time plus the reference time
+  and the deltas. A packet received with reference time 0 and delta 0 has
+  the zero time as its arrival, which is also what "not received" looks
+  like.
+- `String` prints `UnixNano` in milliseconds, and `UnixNano` wraps outside
+  the years 1678 to 2262: a packet sent at the zero time prints
+  `DEPARTURE: -6795364578871`.
+- A delta in microseconds that does not fit in nanoseconds wraps, and so
+  does the size of a packet at the ends of `int`.
+- The history has one key space: a packet sent without a transport
+  sequence number on SSRC 0 is found by a TWCC feedback, and a packet with
+  one by an RFC 8888 report for SSRC 0.
+- Of two header extensions with the same id the first one counts, also when
+  it is too short and the second one is not.
+
+### `internal/webrtc/nackgen/` stays in lane C
+
+Checked by reading the unit, not by a run. What decides which packets are
+asked for again is `collect` and `receiveLog`, both unexported, so an
+adapter in `testdata/` cannot call them. The exports reach them one way
+only: `Generator.BindRTCPWriter` starts a goroutine that calls `collect` on
+every tick of a `time.NewTicker` and sends the result with a sender SSRC
+from `rand.Uint32()`. Neither is a parameter, and neither can become one
+without changing `internal/`.
+
+A list of calls cannot make that the same on every run:
+
+- How many ticks pass between two scripted packets is decided by the
+  scheduler. With `MaxNacksPerPacket` the answer of a tick depends on how
+  many ticks came before it.
+- A tick with nothing to ask for writes nothing, so the adapter cannot
+  count ticks, and "nothing was sent" could only be a timeout.
+- Every packet carries the random sender SSRC, and the order of the packets
+  of one tick is the order of a Go map.
+
+Only the size check of `Factory.NewInterceptor` (an error for a history
+that is not a power of two from 64 on) has the same answer every time.
+The unit stays in lane C. A Go program outside the package meets the same
+limit there; `generator_test.go`, inside the package, calls `collect` with
+a fixed sender SSRC.
+
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
@@ -181,10 +318,10 @@ line; a port that fails a check is otherwise reported, not listed.
 
 ### Lanes that are guesses
 
-Only `ntp` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
+Only `ntp`, `keyframe`, `netguard`, `mediacc/cc` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
 and compared, and `defaultavatars` far enough to move it to lane C. The other lane B units (`authorization`, `e2ee`,
-`e2ee/olmdir`, `framecrypt`, `keyframe`, `netguard`, `e2ee/admission`,
-`mediacc/cc`, `netproto`) are sorted by what they import. `e2ee` and
+`e2ee/olmdir`, `framecrypt`, `e2ee/admission`,
+`netproto`) are sorted by what they import. `e2ee` and
 `framecrypt` use `crypto/rand`; where a result depends on it, that export
 moves to lane C.
 
@@ -206,8 +343,8 @@ So the layout decides what a unit pays for:
 - One product crate per Go unit. A second unit in the same crate is counted
   for the first.
 - Go standard library behaviour is one crate per Go package:
-  `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`.
-  A unit depends only on the packages it uses.
+  `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
+  `noxa-gocompat-time`. A unit depends only on the packages it uses.
 - Tests of product crates are in `tests/`, not in `#[cfg(test)]` modules.
 
 A unit's count still moves when a crate it uses grows. `updatemanifest`

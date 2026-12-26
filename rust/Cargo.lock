@@ -116,6 +116,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "noxa-cc"
+version = "0.7.1"
+dependencies = [
+ "noxa-gocompat-time",
+ "noxa-ntp",
+]
+
+[[package]]
 name = "noxa-gocompat-base64"
 version = "0.7.1"
 
@@ -125,6 +133,18 @@ version = "0.7.1"
 
 [[package]]
 name = "noxa-gocompat-strings"
+version = "0.7.1"
+
+[[package]]
+name = "noxa-gocompat-time"
+version = "0.7.1"
+
+[[package]]
+name = "noxa-keyframe"
+version = "0.7.1"
+
+[[package]]
+name = "noxa-netguard"
 version = "0.7.1"
 
 [[package]]

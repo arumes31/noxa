@@ -1,0 +1,15 @@
+[package]
+name = "noxa-cc"
+description = "Common constructs of congestion controllers (port of internal/mediacc/cc)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-gocompat-time = { path = "../noxa-gocompat-time" }
+noxa-ntp = { path = "../noxa-ntp" }
+
+[lints]
+workspace = true

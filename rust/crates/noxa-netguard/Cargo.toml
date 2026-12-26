@@ -1,0 +1,11 @@
+[package]
+name = "noxa-netguard"
+description = "Which addresses outbound fetches may reach (port of internal/netguard)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

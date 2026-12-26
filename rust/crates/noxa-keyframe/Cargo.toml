@@ -1,0 +1,11 @@
+[package]
+name = "noxa-keyframe"
+description = "Policy for receiver keyframe requests (port of internal/mediacc/keyframe)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

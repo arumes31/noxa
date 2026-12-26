@@ -47,6 +47,23 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
 - `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, Go's `ToNTP`
   gives a fraction of 0 on amd64 and of `0xFFFFFFFF` on arm64. The Rust port
   gives the amd64 answer on every platform.
+- `noxa-keyframe`: `FeedbackGate::allow` takes the time as Unix nanoseconds.
+  Go's zero `time.Time` and times outside the years 1678 to 2262 cannot be
+  passed. In Go a gate that forwarded a request at the zero time counts as
+  one that never forwarded any; Rust has no such time. The gate has no lock
+  of its own: `allow` takes `&mut self`.
+- `noxa-netguard`: Rust's `IpAddr` has no zone and no invalid value. The
+  zone of an address is a second argument of `public_in_zone`; `public` is
+  the same without a zone. Go's zero `netip.Addr`, which is not public,
+  cannot be passed.
+- `noxa-cc`: `FeedbackAdapter` has no lock of its own: `on_sent` takes
+  `&mut self`. `on_sent` takes the id of the TWCC header extension as
+  `Option<u8>` where Go takes an attribute map; a Go attribute that is not
+  a `uint8` is `None`. The two feedback methods do not take the time that
+  Go ignores. The RTP header and the RTCP packets are structs of the crate
+  with the fields the unit reads, not pion's types; a chunk of a kind the
+  unit does not know is `PacketStatusChunk::Unknown` and a nil delta is
+  `None`.
 
 ## Verification crates
 
@@ -54,6 +71,9 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
 | `safecast-rs` | `internal/safecast/` | `noxa-safecast` | 342 | matches; gate open: error cases, ADR-009 |
+| `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 385 | gated |
+| `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 548 | gated |
+| `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 146 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units
@@ -71,10 +91,10 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | todo |
 | 0 | `internal/logging/` | 31 | C | todo |
-| 0 | `internal/mediacc/keyframe/` | 43 | B | todo |
+| 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
-| 0 | `internal/netguard/` | 26 | B | todo |
+| 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
 | 0 | `internal/retention/` | 38 | C | todo |
 | 0 | `internal/rules/` | 96 | C | todo |
@@ -86,7 +106,7 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
 | 0 | `internal/updatepatch/` | 61 | C | todo |
 | 0 | `internal/version/` | 682 | C | todo |
-| 0 | `internal/webrtc/nackgen/` | 289 | C | todo |
+| 0 | `internal/webrtc/nackgen/` | 289 | C | todo; an adapter cannot drive it (`rust/BRIDGE.md`) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
 | 1 | `client/internal/nativecapture/` | 453 | C | todo |
 | 1 | `cmd/mkpatch/` | 49 | C | todo |
@@ -96,7 +116,7 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
 | 1 | `internal/config/` | 1150 | C | todo |
 | 1 | `internal/e2ee/admission/` | 562 | B | todo |
 | 1 | `internal/health/` | 271 | C | todo |
-| 1 | `internal/mediacc/cc/` | 268 | B | todo |
+| 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
 | 1 | `internal/webpush/` | 375 | C | todo |
 | 2 | `internal/e2ee/durable/` | 2149 | C | todo |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
