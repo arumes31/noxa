@@ -22,6 +22,9 @@
 # (ADR-012). The package ring anywhere in `cargo tree` fails, for whatever
 # reason it is there, and so does a rustls without the feature aws_lc_rs.
 #
+# The Unicode tables of noxa-speechnames are the ones Go's unicode package
+# gives: its generator is run and must print the committed file.
+#
 # The script starts with a test of itself. Run from anywhere; needs go and
 # cargo.
 set -euo pipefail
@@ -87,6 +90,12 @@ provider_problem() {
     }'
 }
 
+# What is wrong with a generated file of a crate, if anything: the
+# generator's output ($1) must be the committed file ($2).
+generated_problem() {
+  cmp -s "$1" "$2" || echo "$2 is not what $3 prints (go run $3 > $2)"
+}
+
 # Self-test: the map is read as meant, and the count of a test is only
 # taken from a line of its own.
 selftest_map=$'| 0 | `internal/a/` | 18 | C | golden (555 lines) |\n| 1 | `internal/b/c/` | 9 | C | todo; later (`x`) |\n| 0 | `cmd/d/` | 1 | C | part (7 lines): the SQL waits |\n| 0 | `internal/e/` | 2 | B | gated |\n| 0 | `internal/f/` | 2 | C | gated |\n text | C | golden (1 lines) |'
@@ -109,7 +118,21 @@ selftest_tree=$'noxa-tlscert v0.7.1 (/x)\nrustls feature "aws_lc_rs"\nrustls v0.
 for tree in "$selftest_tree"$'\nring v0.17.14' "$selftest_tree"$'\nring v0.17.14 (*)' "${selftest_tree/rustls feature \"aws_lc_rs\"/rustls feature \"ring\"}" "${selftest_tree//rustls/rustls-webpki}" 'ring v0.17.14' ''; do
   [[ -n "$(provider_problem <<<"$tree")" ]] || fail "self-test: a tree with ring, without aws_lc_rs or without rustls was accepted"
 done
+printf 'a\n' >"$work/same" && printf 'a\n' >"$work/same2" && printf 'b\n' >"$work/other" && : >"$work/empty"
+[[ -z "$(generated_problem "$work/same" "$work/same2" gen.go)" ]] || fail "self-test: a generated file that is up to date was refused"
+for other in "$work/other" "$work/empty" "$work/missing"; do
+  [[ -n "$(generated_problem "$work/same" "$other" gen.go)" && -n "$(generated_problem "$other" "$work/same" gen.go)" ]] ||
+    fail "self-test: a generated file that differs, is empty or is missing was accepted"
+done
 [[ $failed -eq 0 ]] || exit 1
+
+tables=rust/crates/noxa-speechnames
+if ! go run "$tables/gen/tables.go" >"$work/tables.rs"; then
+  fail "go run $tables/gen/tables.go failed"
+else
+  problem="$(generated_problem "$work/tables.rs" "$tables/src/tables.rs" "$tables/gen/tables.go")"
+  [[ -z "$problem" ]] || fail "$problem"
+fi
 
 if ! (cd rust && cargo tree --workspace --locked --target all -e features --prefix none) >"$work/tree"; then
   fail "cargo tree failed"

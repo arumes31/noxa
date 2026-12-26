@@ -305,12 +305,15 @@ clocks, randomness, or a result that is right without being the same bytes).
    folder. A test that is run without it repeats the other lines and must
    not print the count of all of them.
 
-One check of `golden.sh` is not about one unit. Before the units it
+Two checks of `golden.sh` are not about one unit. Before the units it
 reads `cargo tree` of the workspace: the package `ring` anywhere in it
 fails, whoever asks for it, and so does a rustls without its feature
 `aws_lc_rs` (ADR-012: one TLS provider). `Cargo.lock` still names
 `ring`: a lock file lists every optional dependency, and rustls, rcgen and
-rustls-webpki have it as one. It is not in the tree and is not built.
+rustls-webpki have it as one. It is not in the tree and is not built. And it runs
+`rust/crates/noxa-speechnames/gen/tables.go` and compares the output with
+the crate's `src/tables.rs`, as `parity.sh` does for the table of
+`noxa-gocompat-strconv`.
 
 `golden.sh` also fails when a lane C row of the map says `golden` and there
 is no folder, when a folder has no such row or no test, and when a lane C
@@ -323,7 +326,9 @@ must be read as meant (which rows are lane C, their names, which states
 name a number of lines, which states are refused), and the count of a test
 must only be taken from a line of the test's own. A tree of crates with
 aws-lc-rs alone must pass and one with ring, with a rustls that has no
-`aws_lc_rs`, or without rustls must not.
+`aws_lc_rs`, or without rustls must not; a generated file that is the
+committed one must pass and one that differs, is empty or is missing must
+not.
 
 What this does not have, compared with the gate of lanes A and B: no canary
 (nothing shows that a wrong port would fail, beyond the self-test and the
@@ -357,6 +362,11 @@ Tried by breaking it on purpose (the script must exit 1):
 | `tlscert`: valid one day longer; the key under the label "PRIVATE KEY"; the key file with mode 0644 | the test fails on its own description of the pair |
 | `tlscert`: X25519 before the hybrid group; the provider keeps the default groups of aws-lc-rs | the test fails on the line `curves` |
 | `tlscert`: the test reports another fingerprint than the one of its pair; it does not write `handshakes.txt` | "Go does not take what the port made" |
+| speechnames: one range of `src/tables.rs` changed | "src/tables.rs is not what ... gen/tables.go prints", and the test fails on a `normalize` line |
+| speechnames: the fade divides by 144 and not 143; names compared in lower case and not as `EqualFold`; a timeout is held against the name; `prune` asks `Path::extension` (which has none for a file named `.tmp`); the name of a clip without the language | the test fails, each on a line of its own |
+| speechnames: the last line of `golden.txt` removed; the map says one line less; the row says `golden` | "is stale", "rust/MAP.md says 2221 lines", "lane C has the states ..." |
+| speechnames: the target level of the mastering one bit off | nothing fails: no 16-bit sample of the clips changes |
+| speechnames: the peak ceiling 0.116 and not 0.115 | the test fails on the clip with the high peak |
 
 Where the Go code needs a database, a socket or a real clock, the program
 uses the fakes the Go tests already use (`rules` has an in-memory settings
@@ -718,6 +728,107 @@ dir", "writing private key", "writing certificate", "generating" and
 "marshaling private key" (a folder that cannot be made, a full disk, a
 random source that fails), and Windows, where the modes are not checked;
 the golden test runs on Unix only.
+
+### `internal/speechnames/`
+
+The port (`noxa-speechnames`) has all of the package: `normalize` and
+`key`, the service (`clip`, `touch`, `prune`), the mastering, the blended
+voice style and the engine that runs the sherpa-onnx CLI and ffmpeg. The
+state in the map is `part`, for what the golden cannot show: `NewEngine`
+only succeeds with the voice.bin of the server image, whose blended style
+has the pinned hash, and `Open` only with the image's fixed paths. So the
+bytes of a blended style are compared with Go only by the ported test
+(one small voice), and by the pinned hash when a test runs with
+`NOXA_SPEECH_MODEL_DIR`.
+
+It uses tokio 1.55.0 (MIT) for the background syntheses, their 15 seconds
+and the child processes, serde_json 1.0.157 (MIT OR Apache-2.0) for the
+pronunciation list, cap-std 4.0.3 (Apache-2.0 WITH LLVM-exception OR
+Apache-2.0 OR MIT, with cap-primitives and rustix) for a folder that
+cannot be left, which is what Go's `os.Root` is in `Prune`, sha2 and
+tracing.
+
+`Normalize` asks Go's `unicode` package what a space, a letter, a digit
+and a character to take out is, and the pronunciation list compares names
+with `strings.EqualFold`. Both are tables of the Go release, not of a
+Unicode version a Rust crate picked: `gen/tables.go` prints
+`src/tables.rs` from Go, and `golden.sh` runs it and compares.
+
+`golden.txt` (2224 lines):
+
+- 1722 lines `normalize` and 12 lines `id` (`Key`): the cases of the Go test;
+  the duplicate suffix in some 30 forms; spaces, the cut at 32 characters,
+  emoji, marks, symbols, digits of other scripts and characters whose
+  case folds oddly; some 30 inputs with bytes that are not UTF-8; the two ends
+  of every range of every script Go knows; and the ends, with the
+  characters next to them, of every range of what is taken out (Cc, Cf,
+  Co, Cs, So, Sk, Me, the variation selectors), of the spaces and of the
+  decimal digits.
+- 439 lines `service`: steps on a service with a synthesizer that
+  `gen.go` and the test both have. It answers a triangle wave (no function
+  of a math library, so both sides have the same samples) whose shape
+  follows the text, fails as the engine or otherwise for texts that start
+  with a word, and waits for texts that start with another. The steps:
+  one synthesis for every form of a name while requests return at once;
+  the allowance, asked only for a new synthesis; the WAV file byte for
+  byte (length and SHA-256) for the shapes of samples the mastering
+  takes (quiet, loud, with a peak that limits the level, with an offset,
+  from the first sample to the last)
+  and the six it refuses; an engine that is down and switches the
+  feature off; a name the engine fails on, which does not; the answer for
+  a name that failed; sixteen syntheses waiting and the seventeenth
+  refused; a synthesis that is given up after its 15 seconds (really
+  waited, on both sides) and tried again; the pronunciation list in some
+  30 forms, with names that match by case in other scripts; and `Prune` and
+  `Touch` on a folder with old and new clips, leftovers, other files,
+  nested folders and links that point out of the folder, to a file in it
+  and nowhere, with the listing of the folder and of the one next to it
+  after each call.
+- 30 lines `engine`: an `Engine` whose tts and ffmpeg are two shell
+  scripts that record their arguments: the arguments in order (a text
+  that looks like an option stays the last one, after `--`), the samples
+  read from ffmpeg's output, the error texts for a tts that fails (with
+  the last 200 bytes of its output) and an ffmpeg that fails, that the
+  work folder is empty afterwards, and a tts, an ffmpeg and a work folder
+  that are not there.
+- 21 lines `newengine`: what `NewEngine` refuses, in its order: no tts,
+  no ffmpeg in `PATH` (none, not executable, a folder, an empty `PATH`),
+  no voice.bin, a short one, eight malformed ones, two without the ST13
+  presets, and three well-formed ones that are not the pinned voice.
+
+Differences that stay, each also in the map:
+
+- A nickname is bytes (`&[u8]`), as a Go string may not be UTF-8; the
+  spoken name and the text for the synthesizer are always UTF-8.
+- The service needs a tokio runtime. A synthesizer is an asynchronous
+  function; after 15 seconds its future is dropped, where Go cancels a
+  context. The engine's children are killed then (`kill_on_drop`). `prune`
+  is asynchronous and is stopped by dropping it.
+- Go's nil `*Service`, which is switched off, is an `Option` that is
+  `None`.
+- The pronunciation list is read by serde_json. It refuses a string with
+  a `\ud800` escape that has no second half, which Go reads as U+FFFD; the
+  port then ignores the whole list, as both do for any other error.
+- The mastering multiplies and adds in separate steps on every platform.
+  That is Go on amd64, where `golden.txt` is made. Go on arm64 may fuse
+  `sum += v * v` into one operation; whether a clip then differs in a
+  sample was not measured.
+- The weights of a blend are a list of pairs where Go has a map. Go adds
+  in the map's order, which changes from run to run and gives the same
+  sums for the two weights of ST13.
+- The error texts of the system are Rust's. An ffmpeg that is found
+  through a relative entry of `PATH` is refused like Go, with the text
+  for "not found". A child that a signal ended is described with the
+  signal's number, not its name. Temporary files are named with the
+  process id and a counter where Go uses a random number.
+- Log lines go to `tracing` with zap's messages.
+
+What it cannot reach: a successful `NewEngine`, and so the style file it
+writes and the engine writing it again when it is gone; `Open`; the real
+CLI and ffmpeg; a name being tried again one hour after it failed and the
+limit of 1024 remembered failures (both are in the ported test, which
+moves tokio's clock); a synthesis that waits its whole 15 seconds for the
+one slot; and `Prune` stopped half way.
 
 ### What a waiver does not do
 

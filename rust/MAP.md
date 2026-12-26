@@ -104,6 +104,15 @@ passes again. So far: `safecast-rs` (ADR-009).
   decides; the texts of the system and of the certificate and key parsers
   are the libraries'. Base64 in a PEM file is read strictly, where Go takes
   a last character with unused bits set. Host names are `&str`.
+- `noxa-speechnames`: a nickname is bytes, the service needs a tokio
+  runtime, a synthesizer is asynchronous and is stopped by dropping its
+  future where Go cancels a context, and Go's nil `*Service` is an
+  `Option` that is `None`. The pronunciation list is read by `serde_json`,
+  which refuses a `\ud800` escape without its other half (Go reads it as
+  U+FFFD); such a list is ignored whole. The mastering multiplies and adds
+  in separate steps on every platform, as Go does on amd64; Go on arm64
+  may fuse them (not measured). An ffmpeg found through a relative entry
+  of `PATH` is refused with the text for "not found".
 
 ## Verification crates
 
@@ -139,7 +148,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only; API provisional (a thread): moves to tokio when the unit is completed (ADR-012) |
 | 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation): moves to tokio and async traits when the unit is completed (ADR-012) |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
-| 0 | `internal/speechnames/` | 505 | C | todo |
+| 0 | `internal/speechnames/` | 505 | C | part (2224 lines): `NewEngine` with the voice of the server image (only there is the blended style checked) and `Open` wait for that image |
 | 0 | `internal/state/` | 855 | C | todo |
 | 0 | `internal/tlscert/` | 256 | C | golden (158 lines) |
 | 0 | `internal/traffic/` | 306 | C | todo |
