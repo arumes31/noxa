@@ -12,9 +12,10 @@
 #   4. Each line of copies.txt, if there is one, names a folder of the Go
 #      package and its copy in the crate. They must hold the same files.
 #
-# A lane C unit that rust/MAP.md calls `golden (<n> lines)` must have a
-# folder, and a folder must have such a row. Run from anywhere; needs go
-# and cargo.
+# A lane C unit that rust/MAP.md calls `golden (<n> lines)`, or
+# `part (<n> lines): <what waits>` when only a part of it is ported, must
+# have a folder, and a folder must have such a row. The script starts with
+# a test of itself. Run from anywhere; needs go and cargo.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -27,20 +28,67 @@ fail() {
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# name <tab> state, for the lane C rows of the map. The name of
+# name <tab> state, for the lane C rows of a map on stdin. The name of
 # `internal/a/b/` is a-b, the one of `cmd/a/` is cmd-a.
-rows="$(sed -n 's/^| [0-9]* | `\([^`]*\)\/` | [0-9]* | C | \(.*\) |$/\1\t\2/p' rust/MAP.md |
-  sed 's/^internal\///' | awk -F'\t' -v OFS='\t' '{ gsub("/", "-", $1); print }')"
+map_rows() {
+  sed -n 's/^| [0-9]* | `\([^`]*\)\/` | [0-9]* | C | \(.*\) |$/\1\t\2/p' |
+    sed 's/^internal\///' | awk -F'\t' -v OFS='\t' '{ gsub("/", "-", $1); print }'
+}
+
+# The number of lines a state names: `golden (<n> lines)` for a whole unit,
+# `part (<n> lines): <what waits>` for a part of one. Nothing for another state.
+state_lines() {
+  if [[ "$1" =~ ^golden\ \(([0-9]+)\ lines\)$ || "$1" =~ ^part\ \(([0-9]+)\ lines\):\ .+$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  fi
+}
+
+# What is wrong with a row of lane C, if anything.
+row_problem() {
+  local name="$1" state="$2"
+  case "$state" in
+    todo | todo\;* | skip | skip:*) ;;
+    *)
+      if [[ -z "$(state_lines "$state")" ]]; then
+        echo "$name: lane C has the states todo, skip, golden (<n> lines) and part (<n> lines): <what waits>, not '$state'"
+      elif [[ ! -d "rust/golden/$name" ]]; then
+        echo "$name: rust/MAP.md says '$state' and there is no rust/golden/$name/"
+      fi
+      ;;
+  esac
+}
+
+# The number of lines the test of a unit says it repeated, from its output
+# on stdin.
+repeated() {
+  sed -n "s/^golden $1: \([0-9]*\) lines\$/\1/p"
+}
+
+# Self-test: the map is read as meant, and the count of a test is only
+# taken from a line of its own.
+selftest_map=$'| 0 | `internal/a/` | 18 | C | golden (555 lines) |\n| 1 | `internal/b/c/` | 9 | C | todo; later (`x`) |\n| 0 | `cmd/d/` | 1 | C | part (7 lines): the SQL waits |\n| 0 | `internal/e/` | 2 | B | gated |\n| 0 | `internal/f/` | 2 | C | gated |\n text | C | golden (1 lines) |'
+selftest_want=$'a\tgolden (555 lines)\nb-c\ttodo; later (`x`)\ncmd-d\tpart (7 lines): the SQL waits\nf\tgated'
+[[ "$(map_rows <<<"$selftest_map")" == "$selftest_want" ]] || fail "self-test: the lane C rows of a map are not read as meant"
+for state in 'golden (555 lines)=555' 'part (7 lines): the SQL waits=7' 'golden (5 lines) =' 'golden (x lines)=' 'golden=' 'part (7 lines)=' 'part (7 lines): =' 'gated (5 lines)=' 'todo=' ' golden (5 lines)='; do
+  [[ "$(state_lines "${state%=*}")" == "${state##*=}" ]] || fail "self-test: state '${state%=*}' is not read as '${state##*=}' lines"
+done
+for state in todo 'todo; later' skip 'skip: not needed'; do
+  [[ -z "$(row_problem no-such-unit "$state")" ]] || fail "self-test: the state '$state' was refused"
+done
+for state in gated matches 'golden (5 lines)' 'part (5 lines): x' 'golden (5 lines); gate open' todoo ''; do
+  [[ -n "$(row_problem no-such-unit "$state")" ]] || fail "self-test: the state '$state' was accepted for a unit without a folder"
+done
+selftest_out=$'running 1 test\ngolden a: 12 lines\ntest x ... ok\n// golden b: 3 lines\ngolden bb: 4 lines\ngolden c: lines\ngolden a: 12 lines repeated'
+[[ "$(repeated a <<<"$selftest_out")" == 12 && -z "$(repeated b <<<"$selftest_out")" && "$(repeated c <<<"$selftest_out")" == "" ]] ||
+  fail "self-test: the count of a test is not read as meant"
+[[ $failed -eq 0 ]] || exit 1
+
+rows="$(map_rows <rust/MAP.md)"
 [[ -n "$rows" ]] || fail "rust/MAP.md has no lane C rows"
 
 while IFS=$'\t' read -r name state; do
-  case "$state" in
-    todo* | skip*) ;;
-    golden\ \(*\ lines\))
-      [[ -d "rust/golden/$name" ]] || fail "$name: rust/MAP.md says '$state' and there is no rust/golden/$name/"
-      ;;
-    *) fail "$name: lane C has the states todo, skip and golden (<n> lines), not '$state'" ;;
-  esac
+  problem="$(row_problem "$name" "$state")"
+  [[ -z "$problem" ]] || fail "$problem"
 done <<<"$rows"
 
 checked=0
@@ -52,11 +100,11 @@ for dir in rust/golden/*/; do
   echo "== $name"
 
   state="$(awk -F'\t' -v u="$name" '$1 == u { print $2 }' <<<"$rows")"
-  if [[ ! "$state" =~ ^golden\ \(([0-9]+)\ lines\)$ ]]; then
-    fail "$name: has a golden folder and rust/MAP.md does not say 'golden (<n> lines)' for it"
+  mapped="$(state_lines "$state")"
+  if [[ -z "$mapped" ]]; then
+    fail "$name: has a golden folder and rust/MAP.md does not say 'golden (<n> lines)' or 'part (<n> lines): ...' for it"
     continue
   fi
-  mapped="${BASH_REMATCH[1]}"
 
   if [[ ! -f "$dir/gen.go" || ! -f "$dir/golden.txt" ]]; then
     fail "$name: $dir needs gen.go and golden.txt"
@@ -87,7 +135,7 @@ for dir in rust/golden/*/; do
     fail "$name: the test golden of noxa-$name fails"
     continue
   fi
-  read_lines="$(sed -n "s/^golden $name: \([0-9]*\) lines\$/\1/p" "$work/test")"
+  read_lines="$(repeated "$name" <"$work/test")"
   if [[ "$read_lines" != "$lines" ]]; then
     fail "$name: $dir/golden.txt has $lines lines and the test repeated '${read_lines:-none}'"
     continue

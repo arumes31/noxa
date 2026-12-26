@@ -387,3 +387,42 @@ package the adapter imports. Only the owner adds a line.
 Revisit with a tool version whose `literals` check reads the package an
 adapter wraps, or when the unit is compared without an adapter. Then the
 line is removed and the unit becomes `gated`; the proof can stay.
+
+## ADR-012: Base stack of the Rust server and client
+
+Decided 2026-12-26 by the project owner, passed on by the coordinator of
+the rewrite. The versions are the ones checked that day. (ADR-010 and
+ADR-011 are on the branch of pull request #495.)
+
+1. **Async runtime and database.** tokio (1.55.0) with tokio-postgres
+   (0.7.19) and deadpool-postgres (0.15.0). Plain SQL as in Go. The
+   numbered migrations and the separate migrate tool are kept.
+   LISTEN/NOTIFY uses one dedicated connection outside the pool. Not
+   chosen: sqlx (its migrator needs a baseline step for the existing
+   database) and diesel-async.
+2. **Logging.** tracing (0.1.45) with tracing-subscriber (0.3.24): JSON
+   output and a reload layer for level changes. The sampling is a filter
+   of our own that repeats zap's "first N, then every Mth" exactly, and is
+   checked against Go. Not chosen: tracing-throttle and slog.
+3. **TLS.** rustls (0.23.49) with ring as the one crypto provider for the
+   whole tree; ring is the default of rtc, rcgen and quinn. rcgen (0.14.12)
+   makes the self-signed certificate with
+   `generate_for(&PKCS_ECDSA_P256_SHA256)`; plain `generate()` is P-384.
+   x509-parser reads certificates, and a fingerprint is the SHA-256 of the
+   DER. Risk: ring has had no release for 21 months; revisit if that stays
+   so or if rustls 0.24 changes the provider setup. Consequence: every
+   crate that defaults to aws-lc-rs must be configured to ring, and a
+   check that only one provider is in the tree (`cargo tree`) is added
+   when the first TLS unit lands.
+4. **zstd.** The `zstd` crate, which wraps the C library. A C compiler is
+   needed to build; ring needs one too. Pure Rust encoders cannot make
+   prefix patches today (ruzstd) or are unproven (structured-zstd).
+
+QUIC is quinn. It requires tokio, and the lockfile must resolve
+quinn-proto 0.11.19 or later because of the advisories of 2026.
+
+Consequences for units already ported: `noxa-retention` (a thread) and
+`noxa-rules` (synchronous traits, no cancellation) move to tokio and async
+traits with cancellation when their units are completed, not before.
+`noxa-logging` gets its logger from item 2, and `noxa-updatepatch` already
+uses the crate of item 4.

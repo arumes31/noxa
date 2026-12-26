@@ -9,7 +9,9 @@ for lane C `golden (<n> lines)`: the Rust tests repeat the n lines Go printed
 for the unit. That is weaker than `gated`: no canary shows that the check
 can fail, the inputs are the ones the Go program lists and none are
 generated, and there is no size rule. Whether the lines cover the unit is
-judged by reading the Go program in `rust/golden/<unit>/`.
+judged by reading the Go program in `rust/golden/<unit>/`. A lane C unit
+of which only a part is ported says `part (<n> lines): <what waits>`: the
+same check for that part, and the unit is not done.
 
 Lanes say how a unit is checked against Go. They come from running `bridge`
 on every unit of waves 0 to 2 and from the unit's imports, not from reading
@@ -274,14 +276,14 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/e2ee/olmdir/` | 309 | B | matches (`olmdir-rs`, through an adapter); gate open: literals, ADR-011 |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
-| 0 | `internal/logging/` | 31 | C | todo |
+| 0 | `internal/logging/` | 31 | C | part (72 lines): no logger is built yet (tracing, ADR-012) |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
 | 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
-| 0 | `internal/retention/` | 38 | C | todo |
-| 0 | `internal/rules/` | 96 | C | todo |
+| 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only; API provisional (a thread): moves to tokio when the unit is completed (ADR-012) |
+| 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation): moves to tokio and async traits when the unit is completed (ADR-012) |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | todo |
 | 0 | `internal/state/` | 855 | C | todo |
@@ -289,7 +291,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/traffic/` | 306 | C | todo |
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
 | 0 | `internal/updatepatch/` | 61 | C | golden (99 lines) |
-| 0 | `internal/version/` | 682 | C | todo |
+| 0 | `internal/version/` | 682 | C | part (9345 lines): Current, Detect and NextRelease wait for the build of the binaries |
 | 0 | `internal/webrtc/nackgen/` | 289 | C | todo; an adapter cannot drive it (`rust/BRIDGE.md`) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
 | 1 | `client/internal/nativecapture/` | 453 | C | todo |

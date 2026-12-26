@@ -651,10 +651,18 @@ clocks, randomness, or a result that is right without being the same bytes).
 
 `golden.sh` also fails when a lane C row of the map says `golden` and there
 is no folder, when a folder has no such row or no test, and when a lane C
-row has another state than `todo`, `skip` or `golden (<n> lines)`.
+row has another state than `todo`, `skip`, `golden (<n> lines)` or
+`part (<n> lines): <what waits>`. The last one is for a unit of which only
+a part is ported; the check is the same and the unit is not done.
+
+The script starts with a test of itself, as `parity.sh` does: a small map
+must be read as meant (which rows are lane C, their names, which states
+name a number of lines, which states are refused), and the count of a test
+must only be taken from a line of the test's own.
 
 What this does not have, compared with the gate of lanes A and B: no canary
-(nothing shows that a wrong port would fail, beyond the table below), no
+(nothing shows that a wrong port would fail, beyond the self-test and the
+table below), no
 generated inputs (only the calls `gen.go` lists), no size rule, and no
 reading of the Rust code. A reviewer reads `gen.go` to see what is covered.
 A Rust test can still pass a line without comparing all of it; the tests
@@ -744,11 +752,11 @@ memory use: both sides hold the old file, the new file and the patch.
 
 ### Pure exports of lane C units
 
-These cross as they are and can keep a verification crate of their own,
-while the rest of the unit is checked as lane C: `rules.Hash`,
-`speechnames.Normalize` and `Key`, `tlscert.FingerprintDER`,
-`config.ValidateHTTPSOrigin`, and `Parse`, `Compare`, `IsPrerelease`,
-`IsRelease` and `ClientRecommended` of `internal/version`.
+These cross the bridge as they are: `rules.Hash`, `speechnames.Normalize`
+and `Key`, `tlscert.FingerprintDER`, `config.ValidateHTTPSOrigin`, and
+`Parse`, `Compare`, `IsPrerelease`, `IsRelease` and `ClientRecommended` of
+`internal/version`. They get no verification crate: the golden check of
+their unit covers them, as it does for `rules` and `version`.
 
 ### `internal/defaultavatars/` is not lane A
 
@@ -768,6 +776,126 @@ second, and `golden.sh` compares the two folders.
 `get` returns `None` where Go returns `fs.ErrNotExist`, and takes bytes as
 well as text, since a Go string need not be UTF-8. The ported test reads
 the size of a picture from its WebP header; Go's test decodes the picture.
+
+### `internal/retention/`
+
+The API of the port is provisional: it runs on a thread. It moves to
+tokio, with cancellation, when the unit is completed (ADR-012), and is not
+rewritten before. The state in the
+map is `part`: the rounds after a tick are checked in Rust only.
+
+The port (`noxa-retention`) takes the time and the wait between two rounds
+as a parameter (`Clock`), and the logger as a function that gets the name
+of the task and its error. A run gets a `Batch` in place of Go's context:
+its deadline, whether it is over, and a wait for that.
+
+`golden.txt` (16 lines) has five scenarios run through Go's `Start` with a
+recording logger: every task once at startup in order, a failure logged as
+a warning with the fields `dataset` and `error` (also an empty error text),
+stop during a task (it waits for the task, does not log its error, runs
+nothing after it), a parent context that is over before the start, one
+that ends during a task, and no tasks. The Rust test runs the same five.
+
+What it cannot reach in a check that runs in seconds: the rounds after the
+first. Go takes its ticker from
+the runtime and the next round comes after five minutes; `tests/schedule.rs`
+checks them in Rust only, with a clock that ticks at once. Not compared:
+the time a task is given (Go: now in UTC, the program fails otherwise), and
+that a run is over after 10 seconds without a stop (both sides check that
+the deadline is 9 to 10 seconds away).
+
+As in Go, the worker gets a stop signal of its own, derived from the
+caller's (`Stop::child`): the caller's signal stops the worker, and
+`Worker::stop` leaves the caller's alone; `tests/schedule.rs` checks both.
+A task that ignores the deadline is not interrupted on either side.
+
+`SystemClock` ticks as Go's ticker does for a slow receiver: one late tick
+is received at once, the ones that passed meanwhile are dropped, and the
+schedule stays. The expected values of its test are what Go 1.27.5 printed
+for a ticker of 200 ms whose receiver slept 0, 0.5, 1.5, 2.5 and 4.25
+periods first (ticks at 1 2 3 4, 1 2 3 4, 1.5 2 3 4, 2.5 3 4 5 and
+4.25 5 6 7 periods). That program measures real time, so it is not in the
+repository and `golden.sh` does not run it.
+
+### `internal/rules/`
+
+The API of the port is provisional: its traits are synchronous and take no
+cancellation. It moves to tokio and async traits with cancellation when
+the unit is completed with the store on tokio-postgres (ADR-012), and is
+not rewritten before.
+
+The port (`noxa-rules`) has `hash`, the settings as a trait like Go's
+interface, and the acceptance table as a second trait (`Acceptance`: the
+hash a user accepted, record one, count one) where Go has three SQL
+statements on a `*sql.DB`. The state in the map is `part`: those three
+statements wait for the store unit, which will implement the trait.
+
+`golden.txt` (102 lines) has `Hash` for 15 texts (blank ones with Unicode
+spaces, bytes that are not UTF-8) and one service driven through `Set`,
+`Text`, `Pending`, `Accept`, `AcceptedCount` and `Inspect`: no rules, blank
+rules, rules accepted by some users, a stale and a wrong hash, new wording,
+the first wording again, a failing database, failing settings, both, and
+cleared rules. The settings are a map as in the Go test. The database is a
+`database/sql` driver inside `gen.go` that keeps the table in a map, so
+Go's own code after the SQL runs (`sql.ErrNoRows`, the three "... rules
+acceptance: %w" texts). The Rust test drives the port with the same two
+fakes.
+
+What it cannot reach: the SQL itself (the upsert, `NOW()`, the count)
+against PostgreSQL. Reachable and not driven, because the port has no
+counterpart yet: a context that is over (the port's traits are synchronous
+and take no context) and `accepted_at`; both come with the store. Left
+out because the port takes text: rules and hashes that are not UTF-8
+through `Set` and `Accept` (`Hash` takes bytes on both sides).
+
+### `internal/logging/`
+
+Go's `New` returns a zap logger. The port (`noxa-logging`) returns what was
+asked for: the mode, the level and the sampling (100, then every 10th, in
+production; none in development). The state in the map is `part`: no
+logger is built yet. It will be tracing with a sampling filter of our own
+(ADR-012).
+
+`golden.txt` (72 lines) has `New` in both modes for 36 level texts: the
+seven levels, `warning`, the empty text (info), upper and mixed case,
+unknown ones, bytes that are not UTF-8, and letters that only Go's
+lower-casing turns into a level (`İNFO`). For a logger it prints which of
+the seven levels it writes; for an error the whole text, with Go's `%q`
+quoting (`noxa-gocompat-strconv`).
+
+What it cannot reach: the error "building ... logger" (zap does not fail
+with these configurations) and the sampling numbers (`loggerConfig` is not
+exported). Not driven: the encoding and the lines of the logger Go built,
+which a program could read from the logger's output; the port writes no
+lines to compare them with. Sampling and encoding of the port are checked
+by the ported Go test in Rust only.
+
+### `internal/version/`
+
+The port (`noxa-version`) has `parse`, `compare`, `is_prerelease`,
+`is_release`, `ClientMinimum`, `client_recommended` and the text of a
+`Metadata`. The state in the map is `part`: `Current`, `String` and `Short`
+of the package (the identity of the running binary, from linker flags and
+Go's build information), `Detect` (a source tree with Git) and `NextRelease`
+(the tags of a repository) wait for the build of the Rust binaries.
+
+`golden.txt` (9345 lines) has 85 version texts through `Parse`,
+`IsPrerelease`, `IsRelease` and `Metadata.String` and `Short`, every pair
+of them through `Compare` (7225 lines), and 19 configured values with 7
+server versions through `NewClientMinimum` (with `Rejection` for 17 client
+versions where it is valid) and `ClientRecommended`, with both error texts.
+The texts include spaces Go trims (Unicode ones too), leading zeros,
+numbers at and past the largest integer, and build metadata that is no
+number or too large a number.
+
+What it cannot reach: `Current`, `String` and `Short` of the package, which
+answer for the program that asks. Reachable and not driven, because they
+are not ported: `Detect` and `NextRelease`, which a program can run on a
+temporary folder with a Git repository. Left out because the port takes
+text: a version that is not UTF-8. Go takes any bytes, so the line could
+not be repeated. `DECLARED_RELEASE` is
+written out in the port, and the first line of `golden.txt` is Go's: after
+a change of the release line `golden.sh` fails until both follow.
 
 ### What a waiver does not do
 
