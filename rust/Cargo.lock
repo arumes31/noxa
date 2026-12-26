@@ -248,6 +248,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-version"
+version = "0.7.1"
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"

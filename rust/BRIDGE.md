@@ -496,6 +496,29 @@ with these configurations), the sampling numbers and the encoding of the
 logger Go built (`loggerConfig` is not exported; the ported Go test checks
 them in Rust only), and the lines a logger writes.
 
+### `internal/version/`
+
+The port (`noxa-version`) has `parse`, `compare`, `is_prerelease`,
+`is_release`, `ClientMinimum`, `client_recommended` and the text of a
+`Metadata`. The state in the map is `part`: `Current`, `String` and `Short`
+of the package (the identity of the running binary, from linker flags and
+Go's build information), `Detect` (a source tree with Git) and `NextRelease`
+(the tags of a repository) wait for the build of the Rust binaries.
+
+`golden.txt` (9345 lines) has 85 version texts through `Parse`,
+`IsPrerelease`, `IsRelease` and `Metadata.String` and `Short`, every pair
+of them through `Compare` (7225 lines), and 19 configured values with 7
+server versions through `NewClientMinimum` (with `Rejection` for 17 client
+versions where it is valid) and `ClientRecommended`, with both error texts.
+The texts include spaces Go trims (Unicode ones too), leading zeros,
+numbers at and past the largest integer, and build metadata that is no
+number or too large a number.
+
+What it cannot reach: a version that is not UTF-8. Go takes any bytes, the
+port takes text, so the line could not be repeated. `DECLARED_RELEASE` is
+written out in the port, and the first line of `golden.txt` is Go's: after
+a change of the release line `golden.sh` fails until both follow.
+
 ### What a waiver does not do
 
 `internal/safecast/` matches on 342 cases and fails one check of the gate,
