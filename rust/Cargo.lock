@@ -116,6 +116,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "noxa-core"
+version = "0.7.1"
+
+[[package]]
 name = "noxa-gocompat"
 version = "0.7.1"
 

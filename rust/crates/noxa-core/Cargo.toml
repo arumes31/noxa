@@ -1,0 +1,11 @@
+[package]
+name = "noxa-core"
+description = "Small helpers shared by the noXa crates (port of internal/safecast)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

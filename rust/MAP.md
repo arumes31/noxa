@@ -10,6 +10,7 @@ States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`.
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
+| `safecast-rs` | `internal/safecast/` | `noxa-core` | 342 | matches; gate fails `error cases` only: the error of `Uint32ToInt` cannot happen where Go's `int` has 64 bits |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units
@@ -34,7 +35,7 @@ States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`.
 | 0 | `internal/quicconn/` | 60 | todo |
 | 0 | `internal/retention/` | 38 | todo |
 | 0 | `internal/rules/` | 96 | todo |
-| 0 | `internal/safecast/` | 56 | todo |
+| 0 | `internal/safecast/` | 56 | matches (`safecast-rs`) |
 | 0 | `internal/speechnames/` | 505 | todo |
 | 0 | `internal/state/` | 855 | todo |
 | 0 | `internal/tlscert/` | 256 | todo |
