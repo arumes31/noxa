@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/rust-anything
-          key: ${{ runner.os }}-rust-anything-${{ env.RUST_ANYTHING_VERSION }}
+          key: ${{ runner.os }}-${{ env.ImageOS }}-rust-anything-${{ env.RUST_ANYTHING_VERSION }}
       - name: Install rust-anything
         if: steps.tool.outputs.cache-hit != 'true'
         working-directory: rust

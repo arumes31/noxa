@@ -17,3 +17,4 @@ rust/*-rs/src/lib.rs
 rust/*-rs/src/wire.rs
 rust/*-rs/cases.jsonl
 rust/*-rs/inputs/inputs.jsonl
+rust/spikes/

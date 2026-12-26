@@ -1,0 +1,336 @@
+11884 X POST /register {"ID":"X","Principal":"u-X","Device":"dev-X"} -> 200 {"ok":true}
+12137 X POST /join {"ID":"X"} -> 200 {"ok":true}
+12260 X <- roster X
+12547 X POST /leave {"ID":"X"} -> 200 {"ok":true}
+12625 X <- roster 
+14508 A POST /register {"ID":"A","Principal":"u-A","Device":"dev-A"} -> 200 {"ok":true}
+15184 B POST /register {"ID":"B","Principal":"u-B","Device":"dev-B"} -> 200 {"ok":true}
+15350 A POST /begin {"ID":"A"} -> 200 {"generation":1}
+15843 X <- roster 
+15857 B <- roster 
+15878 A <- roster A
+15816 A POST /join {"ID":"A","Channel":1} -> 200 {"ok":true}
+15963 A POST /offer gen 1 [{"track_id":"e1da6c5a-51b8-4675-9add-22cb88f5a35d","slot":"mic"}] 0:a:sendrecv:e1da6c5a-51b8-4675-9add-22cb88f5a35d[111,63,9,0,8,13,110,126]
+16005 A   -> 200 ANSWER 0:a:recvonly:-[111]
+15977 A POST /candidate {"PeerGeneration":1,"ID":"A","Candidate":"candidate:2915018376 1 udp 2113937151 c1dfa83b-c02d-4798-8e80-b1f052581783.local 33733 typ host generation 0 ufrag GJmF network-cost 999","Mid":"0","Index":0} -> 200 {"ok":true}
+16066 A <- candidate {"candidate":"candidate:2693830880 1 udp 2130706431 127.0.0.1 54641 typ host","index":0,"mid":"0","type":"candidate"}
+16090 B POST /begin {"ID":"B"} -> 200 {"generation":1}
+16182 B POST /join {"ID":"B"} -> 200 {"ok":true}
+16229 X <- roster 
+16257 B <- roster A,B
+16283 A <- roster A,B
+16283 A <- OFFER 0:a:sendrecv:B[111] 1:v:sendrecv:B|cam[96,102]
+16477 A POST /control to dev-B epoch 1798241105352 -> {"ok":true,"state":"accepted"}
+16485 A POST /answer 0:a:sendrecv:e1da6c5a-51b8-4675-9add-22cb88f5a35d[111] 1:v:recvonly:-[96,102] -> 200 {"ok":true}
+16560 B <- control from dev-A epoch 1798241105352
+16703 B POST /offer gen 1 [{"track_id":"dd76b36f-9910-4a7d-9647-aa53a7d6cdc1","slot":"mic"}] 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111,63,9,0,8,13,110,126]
+16739 B   -> 200 ANSWER 0:a:sendrecv:A[111]
+16725 B POST /candidate {"PeerGeneration":1,"ID":"B","Candidate":"candidate:775368813 1 udp 2113937151 f38cc5ab-ee39-4937-b4be-3e8da1a0e480.local 34610 typ host generation 0 ufrag HKB4 network-cost 999","Mid":"0","Index":0} -> 200 {"ok":true}
+16728 B POST /control to dev-A epoch 1798241106247 -> {"ok":true,"state":"accepted"}
+16843 A <- control from dev-B epoch 1798241106247
+16860 B <- candidate {"candidate":"candidate:2693830880 1 udp 2130706431 127.0.0.1 54641 typ host","index":0,"mid":"0","type":"candidate"}
+16860 B <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[96,102]
+16997 B POST /answer 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111] 1:v:recvonly:-[102,96] -> 200 {"ok":true}
+19677 A POST /offer gen 1 [{"track_id":"e1da6c5a-51b8-4675-9add-22cb88f5a35d","slot":"mic"},{"track_id":"0a4eaefe-8c3d-4140-a479-a3df40030831","slot":"cam"}] 0:a:sendrecv:e1da6c5a-51b8-4675-9add-22cb88f5a35d[111,63,9,0,8,13,110,126] 1:v:recvonly:-[96,102,97,98,99,100,101,35,36,37,38,103,104,107,108,109,114,115,116,117,39,40,41,42,43,44,45,46,47,48,118,119,120,49] 2:v:sendonly:0a4eaefe-8c3d-4140-a479-a3df40030831[96,97,102,103,104,107,108,109,114,115,116,117,39,40,45,46,98,99,100,101,118,119,120]
+19724 A   -> 200 ANSWER 0:a:sendrecv:B[111] 1:v:sendonly:B|cam[96,102] 2:v:recvonly:-[96,102]
+19853 A POST /publish {"ID":"A","Slot":"cam","Active":true} -> 200 {"generation":1}
+20052 A POST /offer gen 1 [{"track_id":"e1da6c5a-51b8-4675-9add-22cb88f5a35d","slot":"mic"},{"track_id":"0a4eaefe-8c3d-4140-a479-a3df40030831","slot":"cam"},{"track_id":"80abfacf-98b6-49cc-966d-fa2c34ffe27f","slot":"screen"},{"track_id":"632c8af2-997d-4db5-845a-d97aeda2882e","slot":"screenaudio"}] 0:a:sendrecv:e1da6c5a-51b8-4675-9add-22cb88f5a35d[111,63,9,0,8,13,110,126] 1:v:recvonly:-[96,102,97,98,99,100,101,35,36,37,38,103,104,107,108,109,114,115,116,117,39,40,41,42,43,44,45,46,47,48,118,119,120,49] 2:v:sendonly:0a4eaefe-8c3d-4140-a479-a3df40030831[96,97,102,103,104,107,108,109,114,115,116,117,39,40,45,46,98,99,100,101,118,119,120] 3:v:sendonly:80abfacf-98b6-49cc-966d-fa2c34ffe27f[96,97,102,103,104,107,108,109,114,115,116,117,39,40,45,46,98,99,100,101,118,119,120] 4:a:sendonly:632c8af2-997d-4db5-845a-d97aeda2882e[111,63,9,0,8,13,110,126]
+20089 A   -> 200 ANSWER 0:a:sendrecv:B[111] 1:v:sendonly:B|cam[96,102] 2:v:recvonly:-[96,102] 3:v:recvonly:-[96,102] 4:a:recvonly:-[111]
+20071 A POST /control to dev-B epoch 1798241105353 -> {"ok":true,"state":"accepted"}
+20149 B <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:sendrecv:A|screen[102,96] 3:a:sendrecv:A|screenaudio[111]
+20149 B <- control from dev-A epoch 1798241105353
+20168 A POST /publish {"ID":"A","Slot":"screen","Active":true} -> 200 {"generation":2}
+20256 B POST /answer 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] -> 200 {"ok":true}
+20327 A POST /control to dev-B epoch 1798241105354 -> {"ok":true,"state":"accepted"}
+20330 B POST /offer gen 1 [{"track_id":"dd76b36f-9910-4a7d-9647-aa53a7d6cdc1","slot":"mic"},{"track_id":"4aaadd58-f8ab-4931-813f-f67267c88bd6","slot":"cam"}] 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111,63,9,0,8,13,110,126] 1:v:recvonly:-[45,46,47,48,98,99,100,101,35,36,37,38,102,103,104,107,108,109,114,115,116,117,39,40,41,42,43,44,96,97,118,119,120,49] 2:v:recvonly:-[45,46,47,48,98,99,100,101,35,36,37,38,102,103,104,107,108,109,114,115,116,117,39,40,41,42,43,44,96,97,118,119,120,49] 3:a:recvonly:-[111,63,9,0,8,13,110,126] 4:v:sendonly:4aaadd58-f8ab-4931-813f-f67267c88bd6[96,97]
+20394 B   -> 200 ANSWER 0:a:sendrecv:A[111] 1:v:sendonly:A|cam[102,96] 2:v:sendonly:A|screen[102,96] 3:a:sendonly:A|screenaudio[111] 4:v:recvonly:-[96]
+20411 B <- control from dev-A epoch 1798241105354
+20453 B POST /publish {"ID":"B","Slot":"cam","Active":true,"Generation":"0"} -> 200 {"generation":3}
+20514 B POST /watch {"ID":"B","Publisher":"A","Slot":"cam"} -> 200 {"generation":1,"started":true}
+20524 B POST /control to dev-A epoch 1798241106248 -> {"ok":true,"state":"accepted"}
+20580 A <- control from dev-B epoch 1798241106248
+20606 B POST /watch {"ID":"B","Publisher":"A","Slot":"screen"} -> 200 {"generation":2,"started":true}
+20661 A POST /watch {"ID":"A","Publisher":"B","Slot":"cam"} -> 200 {"generation":3,"started":true}
+20956 B POST /keyframe {"ID":"B","Publisher":"A","Slot":"screen"} -> 200 {"ok":true}
+20967 B POST /keyframe {"ID":"B","Publisher":"A","Slot":"cam"} -> 200 {"ok":true}
+29448 C POST /register {"ID":"C","Principal":"u-C","Device":"dev-C"} -> 200 {"ok":true}
+29529 C POST /begin {"ID":"C"} -> 200 {"generation":1}
+29805 C POST /join {"ID":"C","Channel":1} -> 200 {"ok":true}
+29880 X <- roster 
+29897 A <- roster A,C,B
+29897 A <- OFFER 0:a:sendrecv:B[111] 1:v:sendrecv:B|cam[96,102] 2:v:recvonly:-[96,102] 3:v:recvonly:-[96,102] 4:a:recvonly:-[111] 5:a:sendrecv:C[111] 6:v:sendrecv:C|cam[96,102]
+29926 B <- roster A,C,B
+29926 B <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:sendrecv:A|screen[102,96] 3:a:sendrecv:A|screenaudio[111] 4:v:recvonly:-[96] 5:a:sendrecv:C[111] 6:v:sendrecv:C|cam[102,96]
+29939 C <- roster A,C,B
+29916 C POST /offer gen 1 [{"track_id":"1fab116e-3da5-4333-a8f6-ee902ca68fa4","slot":"mic"}] 0:a:sendrecv:1fab116e-3da5-4333-a8f6-ee902ca68fa4[111,63,9,0,8,13,110,126]
+29953 C   -> 200 ANSWER 0:a:sendrecv:A[111]
+29918 C POST /candidate {"PeerGeneration":1,"ID":"C","Candidate":"candidate:2122130411 1 udp 2113937151 79dff5eb-99d1-4365-9ead-2e94771cd0d1.local 57749 typ host generation 0 ufrag tw/q network-cost 999","Mid":"0","Index":0} -> 200 {"ok":true}
+30066 C <- candidate {"candidate":"candidate:2693830880 1 udp 2130706431 127.0.0.1 54641 typ host","index":0,"mid":"0","type":"candidate"}
+30066 C <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[96,102] 2:v:sendrecv:A|screen[96,102] 3:a:sendrecv:A|screenaudio[111] 4:a:sendrecv:B[111] 5:v:sendrecv:B|cam[96,102]
+30039 C POST /watch {"ID":"C","Publisher":"A","Slot":"cam"} -> 200 {"generation":1,"started":true}
+30041 A POST /answer 0:a:sendrecv:e1da6c5a-51b8-4675-9add-22cb88f5a35d[111] 1:v:recvonly:-[96,102] 2:v:sendonly:0a4eaefe-8c3d-4140-a479-a3df40030831[96,102] 3:v:sendonly:80abfacf-98b6-49cc-966d-fa2c34ffe27f[96,102] 4:a:sendonly:632c8af2-997d-4db5-845a-d97aeda2882e[111] 5:a:recvonly:-[111] 6:v:recvonly:-[96,102] -> 200 {"ok":true}
+30108 A POST /control to dev-B epoch 1798241105355 -> {"ok":true,"state":"accepted"}
+30173 C POST /control to dev-A epoch 1798241119334 -> {"ok":true,"state":"accepted"}
+30158 A POST /control to dev-C epoch 1798241105355 -> {"ok":true,"state":"accepted"}
+30179 C POST /control to dev-B epoch 1798241119334 -> {"ok":true,"state":"accepted"}
+30226 B POST /control to dev-A epoch 1798241106249 -> {"ok":true,"state":"accepted"}
+30236 B POST /answer 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:v:sendonly:4aaadd58-f8ab-4931-813f-f67267c88bd6[96] 5:a:recvonly:-[111] 6:v:recvonly:-[102,96] -> 200 {"ok":true}
+30233 B POST /control to dev-C epoch 1798241106249 -> {"ok":true,"state":"accepted"}
+30563 A <- control from dev-C epoch 1798241119334
+30563 A <- control from dev-B epoch 1798241106249
+30420 C POST /answer 0:a:sendrecv:1fab116e-3da5-4333-a8f6-ee902ca68fa4[111] 1:v:recvonly:-[96,102] 2:v:recvonly:-[96,102] 3:a:recvonly:-[111] 4:a:recvonly:-[111] 5:v:recvonly:-[96,102] -> 200 {"ok":true}
+30597 B <- control from dev-A epoch 1798241105355
+30597 B <- control from dev-C epoch 1798241119334
+30661 C <- control from dev-A epoch 1798241105355
+30661 C <- control from dev-B epoch 1798241106249
+30921 C POST /keyframe {"ID":"C","Publisher":"A","Slot":"cam"} -> 200 {"ok":true}
+32065  GET /controls {} -> 200 [{"epoch":1798241105352,"from":"dev-A","to":"dev-B"},{"epoch":1798241106247,"from":"dev-B","to":"dev-A"},{"epoch":1798241105353,"from":"dev-A","to":"dev-B"},{"epoch":1798241105354,"from":"dev-A","to":"dev-B"},{"epoch":1798241106248,"from":"dev-B","to":"dev-A"},{"epoch":1798241105355,"from":"dev-A","
+32852 A POST /hide {"ID":"A","Hide":"C"} -> 200 {"ok":true}
+32905 A <- roster A,B
+32924 X <- roster 
+32944 B <- roster A,C,B
+32963 C <- roster A,C,B
+33201 A POST /control to dev-B epoch 1798241122707 -> {"ok":true,"state":"accepted"}
+33260 B <- control from dev-A epoch 1798241122707
+41636  GET /controls {} -> 200 [{"epoch":1798241105352,"from":"dev-A","to":"dev-B"},{"epoch":1798241106247,"from":"dev-B","to":"dev-A"},{"epoch":1798241105353,"from":"dev-A","to":"dev-B"},{"epoch":1798241105354,"from":"dev-A","to":"dev-B"},{"epoch":1798241106248,"from":"dev-B","to":"dev-A"},{"epoch":1798241105355,"from":"dev-A","
+42422 C POST /close {"PeerGeneration":1,"ID":"C"} -> 200 {"ok":true}
+42578 A <- OFFER 0:a:sendrecv:B[111] 1:v:sendrecv:B|cam[96,102] 2:v:recvonly:-[96,102] 3:v:recvonly:-[96,102] 4:a:recvonly:-[111] 5:a:recvonly:-[111] 6:v:recvonly:-[96,102]
+42607 B <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:sendrecv:A|screen[102,96] 3:a:sendrecv:A|screenaudio[111] 4:v:recvonly:-[96] 5:a:recvonly:-[111] 6:v:recvonly:-[102,96]
+42518 C POST /leave {"ID":"C"} -> 200 {"ok":true}
+42664 X <- roster 
+42678 C <- roster 
+42729 B <- roster A,B
+42747 A POST /answer 0:a:sendrecv:e1da6c5a-51b8-4675-9add-22cb88f5a35d[111] 1:v:recvonly:-[96,102] 2:v:sendonly:0a4eaefe-8c3d-4140-a479-a3df40030831[96,102] 3:v:sendonly:80abfacf-98b6-49cc-966d-fa2c34ffe27f[96,102] 4:a:sendonly:632c8af2-997d-4db5-845a-d97aeda2882e[111] 5:a:inactive:-[111] 6:v:inactive:-[96,102] -> 200 {"ok":true}
+42840 B POST /answer 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:v:sendonly:4aaadd58-f8ab-4931-813f-f67267c88bd6[96] 5:a:inactive:-[111] 6:v:inactive:-[102,96] -> 200 {"ok":true}
+42971 A <- roster A,B
+43054 B POST /control to dev-A epoch 1798241132555 -> {"ok":true,"state":"accepted"}
+43098 A <- control from dev-B epoch 1798241132555
+43810 D POST /register {"ID":"D","Principal":"u-D","Device":"dev-D"} -> 200 {"ok":true}
+43906 D POST /begin {"ID":"D"} -> 200 {"generation":1}
+44022 D POST /join {"ID":"D"} -> 200 {"ok":true}
+44132 X <- roster 
+44148 C <- roster 
+44174 D <- roster A,D,B
+44196 B <- roster A,D,B
+44196 B <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:sendrecv:A|screen[102,96] 3:a:sendrecv:A|screenaudio[111] 4:v:recvonly:-[96] 5:a:sendrecv:D[111] 6:v:recvonly:-[102,96] 7:v:sendrecv:D|cam[102,96]
+44205 A <- roster A,D,B
+44205 A <- OFFER 0:a:sendrecv:B[111] 1:v:sendrecv:B|cam[96,102] 2:v:recvonly:-[96,102] 3:v:recvonly:-[96,102] 4:a:recvonly:-[111] 5:a:recvonly:-[111] 6:v:recvonly:-[96,102] 7:a:sendrecv:D[111] 8:v:sendrecv:D|cam[96,102]
+44412 A POST /control to dev-B epoch 1798241122708 -> {"ok":true,"state":"accepted"}
+44414 A POST /control to dev-D epoch 1798241122708 -> {"ok":true,"state":"accepted"}
+44417 B POST /control to dev-A epoch 1798241132556 -> {"ok":true,"state":"accepted"}
+44420 B POST /control to dev-D epoch 1798241132556 -> {"ok":true,"state":"accepted"}
+44423 B POST /answer 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:v:sendonly:4aaadd58-f8ab-4931-813f-f67267c88bd6[96] 5:a:recvonly:-[111] 6:v:inactive:-[102,96] 7:v:recvonly:-[102,96] -> 200 {"ok":true}
+44426 A POST /answer 0:a:sendrecv:e1da6c5a-51b8-4675-9add-22cb88f5a35d[111] 1:v:recvonly:-[96,102] 2:v:sendonly:0a4eaefe-8c3d-4140-a479-a3df40030831[96,102] 3:v:sendonly:80abfacf-98b6-49cc-966d-fa2c34ffe27f[96,102] 4:a:sendonly:632c8af2-997d-4db5-845a-d97aeda2882e[111] 5:a:inactive:-[111] 6:v:inactive:-[96,102] 7:a:recvonly:-[111] 8:v:recvonly:-[96,102] -> 200 {"ok":true}
+44718 D <- control from dev-A epoch 1798241122708
+44718 D <- control from dev-B epoch 1798241132556
+44750 B <- control from dev-A epoch 1798241122708
+44511 D POST /offer gen 1 [{"track_id":"872e7409-253f-4340-a344-3b7a4741df7e","slot":"mic"}] 0:a:sendrecv:872e7409-253f-4340-a344-3b7a4741df7e[111,63,9,0,8,13,110,126]
+44766 D   -> 200 ANSWER 0:a:sendrecv:A[111]
+44525 D POST /candidate {"PeerGeneration":1,"ID":"D","Candidate":"candidate:1822966791 1 udp 2113937151 029cfe76-7476-49d3-a1d3-621080442456.local 35275 typ host generation 0 ufrag YDJH network-cost 999","Mid":"0","Index":0} -> 200 {"ok":true}
+44569 D POST /control to dev-A epoch 1798241134055 -> {"ok":true,"state":"accepted"}
+44575 D POST /control to dev-B epoch 1798241134055 -> {"ok":true,"state":"accepted"}
+44866 A <- control from dev-B epoch 1798241132556
+44866 A <- control from dev-D epoch 1798241134055
+44896 D <- candidate {"candidate":"candidate:2693830880 1 udp 2130706431 127.0.0.1 54641 typ host","index":0,"mid":"0","type":"candidate"}
+44896 D <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[96,102] 2:v:sendrecv:A|screen[96,102] 3:a:sendrecv:A|screenaudio[111] 4:a:sendrecv:B[111] 5:v:sendrecv:B|cam[96,102]
+44908 B <- control from dev-D epoch 1798241134055
+45162 D POST /answer 0:a:sendrecv:872e7409-253f-4340-a344-3b7a4741df7e[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:a:recvonly:-[111] 5:v:recvonly:-[102,96] -> 200 {"ok":true}
+46033 A POST /close {"PeerGeneration":1,"ID":"A"} -> 200 {"ok":true}
+46157 B <- OFFER 0:a:recvonly:-[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:v:recvonly:-[96] 5:a:sendrecv:D[111] 6:v:recvonly:-[102,96] 7:v:sendrecv:D|cam[102,96]
+46207 D <- OFFER 0:a:recvonly:-[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:a:sendrecv:B[111] 5:v:sendrecv:B|cam[102,96]
+46136 A POST /leave {"ID":"A"} -> 200 {"ok":true}
+46279 X <- roster 
+46292 C <- roster 
+46316 B <- roster D,B
+46336 A <- roster 
+46364 D <- roster D,B
+46356 A POST /begin {"ID":"A"} -> 200 {"generation":2}
+46521 D POST /answer 0:a:sendonly:872e7409-253f-4340-a344-3b7a4741df7e[111] 1:v:inactive:-[102,96] 2:v:inactive:-[102,96] 3:a:inactive:-[111] 4:a:recvonly:-[111] 5:v:recvonly:-[102,96] -> 200 {"ok":true}
+46574 B POST /answer 0:a:sendonly:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111] 1:v:inactive:-[102,96] 2:v:inactive:-[102,96] 3:a:inactive:-[111] 4:v:sendonly:4aaadd58-f8ab-4931-813f-f67267c88bd6[96] 5:a:recvonly:-[111] 6:v:inactive:-[102,96] 7:v:recvonly:-[102,96] -> 200 {"ok":true}
+46616 B POST /control to dev-D epoch 1798241136114 -> {"ok":true,"state":"accepted"}
+46667 D POST /control to dev-B epoch 1798241136191 -> {"ok":true,"state":"accepted"}
+46763 B <- control from dev-D epoch 1798241136191
+46794 D <- control from dev-B epoch 1798241136114
+46844 A POST /join {"ID":"A","Channel":1} -> 200 {"ok":true}
+46899 B <- roster A,D,B
+46946 D <- roster A,D,B
+46946 D <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:a:sendrecv:B[111] 5:v:sendrecv:B|cam[102,96]
+46971 C <- roster 
+46997 A <- roster A,D,B
+47018 X <- roster 
+47046 B <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:v:recvonly:-[96] 5:a:sendrecv:D[111] 6:v:recvonly:-[102,96] 7:v:sendrecv:D|cam[102,96]
+47069 A POST /offer gen 2 [{"track_id":"3b34e2a5-9b3f-4c95-9b34-550bc099454d","slot":"mic"}] 0:a:sendrecv:3b34e2a5-9b3f-4c95-9b34-550bc099454d[111,63,9,0,8,13,110,126]
+47121 A   -> 200 ANSWER 0:a:sendrecv:B[111]
+47073 A POST /candidate {"PeerGeneration":2,"ID":"A","Candidate":"candidate:617126961 1 udp 2113937151 c1dfa83b-c02d-4798-8e80-b1f052581783.local 45282 typ host generation 0 ufrag HhAF network-cost 999","Mid":"0","Index":0} -> 200 {"ok":true}
+47174 A <- candidate {"candidate":"candidate:2693830880 1 udp 2130706431 127.0.0.1 54641 typ host","index":0,"mid":"0","type":"candidate"}
+47085 D POST /answer 0:a:sendrecv:872e7409-253f-4340-a344-3b7a4741df7e[111] 1:v:recvonly:-[102,96] 2:v:inactive:-[102,96] 3:a:inactive:-[111] 4:a:recvonly:-[111] 5:v:recvonly:-[102,96] -> 200 {"ok":true}
+47132 A POST /control to dev-B epoch 1798241136360 -> {"ok":true,"state":"accepted"}
+47135 A POST /control to dev-D epoch 1798241136360 -> {"ok":true,"state":"accepted"}
+47303 D <- control from dev-A epoch 1798241136360
+47184 B POST /answer 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111] 1:v:recvonly:-[102,96] 2:v:inactive:-[102,96] 3:a:inactive:-[111] 4:v:sendonly:4aaadd58-f8ab-4931-813f-f67267c88bd6[96] 5:a:recvonly:-[111] 6:v:inactive:-[102,96] 7:v:recvonly:-[102,96] -> 200 {"ok":true}
+47380 A <- OFFER 0:a:sendrecv:B[111] 1:v:sendrecv:B|cam[96,102] 2:a:sendrecv:D[111] 3:v:sendrecv:D|cam[96,102]
+47401 B <- control from dev-A epoch 1798241136360
+47559 A POST /answer 0:a:sendrecv:3b34e2a5-9b3f-4c95-9b34-550bc099454d[111] 1:v:recvonly:-[96,102] 2:a:recvonly:-[111] 3:v:recvonly:-[96,102] -> 200 {"ok":true}
+47950 D POST /control to dev-A epoch 1798241136192 -> {"ok":true,"state":"accepted"}
+47965 D POST /control to dev-B epoch 1798241136192 -> {"ok":true,"state":"accepted"}
+48103 B <- control from dev-D epoch 1798241136192
+48143 A <- control from dev-D epoch 1798241136192
+48124 B POST /control to dev-A epoch 1798241136115 -> {"ok":true,"state":"accepted"}
+48176 B POST /control to dev-D epoch 1798241136115 -> {"ok":true,"state":"accepted"}
+48296 D <- control from dev-B epoch 1798241136115
+48340 A <- control from dev-B epoch 1798241136115
+48555 A POST /control to dev-B epoch 1798241136361 -> {"ok":true,"state":"accepted"}
+48569 A POST /control to dev-D epoch 1798241136361 -> {"ok":true,"state":"accepted"}
+48716 B <- control from dev-A epoch 1798241136361
+48733 D <- control from dev-A epoch 1798241136361
+49253 A POST /control to dev-B epoch 1798241136362 -> {"ok":true,"state":"accepted"}
+49255 A POST /control to dev-D epoch 1798241136362 -> {"ok":true,"state":"accepted"}
+49367 B <- control from dev-A epoch 1798241136362
+49393 D <- control from dev-A epoch 1798241136362
+50154 A POST /control to dev-B epoch 1798241136363 -> {"ok":true,"state":"accepted"}
+50220 B <- control from dev-A epoch 1798241136363
+50180 A POST /control to dev-D epoch 1798241136363 -> {"ok":true,"state":"accepted"}
+50296 D <- control from dev-A epoch 1798241136363
+51240  POST /loss {"Active":true} -> 200 {"ok":true}
+52518  POST /loss {"Active":false} -> 200 {"ok":true}
+53613 E POST /register {"ID":"E","Principal":"u-E","Device":"dev-E"} -> 200 {"ok":true}
+53738 E POST /begin {"ID":"E"} -> 200 {"generation":1}
+54175 E POST /join {"ID":"E","Channel":2} -> 200 {"ok":true}
+54247 X <- roster 
+54256 A <- roster D,B,A
+54265 C <- roster 
+54275 D <- roster D,B,A
+54287 E <- roster E
+54300 B <- roster D,B,A
+54461 E POST /offer gen 1 [{"track_id":"037f7cfa-12a8-4ae1-965e-3eef6c3c23b8","slot":"mic"}] 0:a:sendrecv:037f7cfa-12a8-4ae1-965e-3eef6c3c23b8[111,63,9,0,8,13,110,126]
+54495 E   -> 200 ANSWER 0:a:sendrecv:E[111]
+54511 E <- candidate {"candidate":"candidate:2693830880 1 udp 2130706431 127.0.0.1 54641 typ host","index":0,"mid":"0","type":"candidate"}
+54485 E POST /candidate {"PeerGeneration":1,"ID":"E","Candidate":"candidate:3196102168 1 udp 2113937151 0299551d-b199-4a16-a098-41331bd6826e.local 40616 typ host generation 0 ufrag PMDB network-cost 999","Mid":"0","Index":0} -> 200 {"ok":true}
+54584 E <- OFFER 0:a:sendrecv:E[111] 1:v:sendrecv:E|cam[96,102]
+54729 E POST /answer 0:a:sendrecv:037f7cfa-12a8-4ae1-965e-3eef6c3c23b8[111] 1:v:recvonly:-[96,102] -> 200 {"ok":true}
+55389  GET /controls {} -> 200 [{"epoch":1798241105352,"from":"dev-A","to":"dev-B"},{"epoch":1798241106247,"from":"dev-B","to":"dev-A"},{"epoch":1798241105353,"from":"dev-A","to":"dev-B"},{"epoch":1798241105354,"from":"dev-A","to":"dev-B"},{"epoch":1798241106248,"from":"dev-B","to":"dev-A"},{"epoch":1798241105355,"from":"dev-A","
+55693 A POST /offer gen 2 [{"track_id":"3b34e2a5-9b3f-4c95-9b34-550bc099454d","slot":"mic"},{"track_id":"a6d117ad-bb11-4e43-8a88-d8e12d149f01","slot":"cam"}] 0:a:sendrecv:3b34e2a5-9b3f-4c95-9b34-550bc099454d[111,63,9,0,8,13,110,126] 1:v:recvonly:-[96,102,97,98,99,100,101,35,36,37,38,103,104,107,108,109,114,115,116,117,39,40,41,42,43,44,45,46,47,48,118,119,120,49] 2:a:recvonly:-[111,63,9,0,8,13,110,126] 3:v:recvonly:-[96,102,97,98,99,100,101,35,36,37,38,103,104,107,108,109,114,115,116,117,39,40,41,42,43,44,45,46,47,48,118,119,120,49] 4:v:sendonly:a6d117ad-bb11-4e43-8a88-d8e12d149f01[96,97,102,103,104,107,108,109,114,115,116,117,39,40,45,46,98,99,100,101,118,119,120]
+55803 A   -> 200 ANSWER 0:a:sendrecv:B[111] 1:v:sendonly:B|cam[96,102] 2:a:sendonly:D[111] 3:v:sendonly:D|cam[96,102] 4:v:recvonly:-[96,102]
+55967 A POST /publish {"ID":"A","Slot":"cam","Active":true} -> 200 {"generation":4}
+56042 B POST /watch {"ID":"B","Publisher":"A","Slot":"cam"} -> 200 {"generation":4,"started":true}
+56207 B POST /keyframe {"ID":"B","Publisher":"A","Slot":"cam"} -> 200 {"ok":true}
+56592 A POST /control to dev-B epoch 1798241136364 -> {"ok":true,"state":"accepted"}
+56698 B <- control from dev-A epoch 1798241136364
+56618 A POST /control to dev-D epoch 1798241136364 -> {"ok":true,"state":"accepted"}
+56954 D <- control from dev-A epoch 1798241136364
+57493  POST /reorder {"Active":true} -> 200 {"ok":true,"reordered":0}
+59963  POST /reorder {"Active":false} -> 200 {"ok":true,"reordered":126}
+60360  GET /keyframes {} -> 200 {"refused":0,"served":4}
+62269 F POST /register {"ID":"F","Principal":"u-F","Device":"dev-F"} -> 200 {"ok":true}
+62381 F POST /begin {"ID":"F"} -> 200 {"generation":1}
+62782 F POST /join {"ID":"F","Channel":1} -> 200 {"ok":true}
+62879 C <- roster 
+62900 E <- roster E
+62914 X <- roster 
+62941 F <- roster D,B,A,F
+62949 B <- roster D,B,A,F
+62949 B <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:sendrecv:F|cam[102,96] 3:a:sendrecv:F[111] 4:v:recvonly:-[96] 5:a:sendrecv:D[111] 6:v:recvonly:-[102,96] 7:v:sendrecv:D|cam[102,96]
+62974 A <- roster D,B,A,F
+62974 A <- OFFER 0:a:sendrecv:B[111] 1:v:sendrecv:B|cam[96,102] 2:a:sendrecv:D[111] 3:v:sendrecv:D|cam[96,102] 4:v:recvonly:-[96,102] 5:a:sendrecv:F[111] 6:v:sendrecv:F|cam[96,102]
+62992 D <- roster D,B,A,F
+62992 D <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:sendrecv:F|cam[102,96] 3:a:sendrecv:F[111] 4:a:sendrecv:B[111] 5:v:sendrecv:B|cam[102,96]
+63003 F POST /offer gen 1 [{"track_id":"d419b51f-a499-453d-a4f6-f81f4a2be997","slot":"mic"}] 0:a:sendrecv:d419b51f-a499-453d-a4f6-f81f4a2be997[111,63,9,0,8,13,110,126]
+63055 F   -> 200 ANSWER 0:a:sendrecv:A[111]
+63024 F POST /candidate {"PeerGeneration":1,"ID":"F","Candidate":"candidate:648150540 1 udp 2113937151 8c51299f-5edb-4318-ad01-55a2d4cc080e.local 47731 typ host generation 0 ufrag VRjy network-cost 999","Mid":"0","Index":0} -> 200 {"ok":true}
+63169 F <- candidate {"candidate":"candidate:2693830880 1 udp 2130706431 127.0.0.1 54641 typ host","index":0,"mid":"0","type":"candidate"}
+63169 F <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[96,102] 2:a:sendrecv:B[111] 3:v:sendrecv:B|cam[96,102] 4:a:sendrecv:D[111] 5:v:sendrecv:D|cam[96,102]
+63124 F POST /control to dev-A epoch 1798241152315 -> {"ok":true,"state":"accepted"}
+63126 F POST /control to dev-B epoch 1798241152315 -> {"ok":true,"state":"accepted"}
+63131 B POST /control to dev-A epoch 1798241136116 -> {"ok":true,"state":"accepted"}
+63129 F POST /control to dev-D epoch 1798241152315 -> {"ok":true,"state":"accepted"}
+63132 B POST /control to dev-D epoch 1798241136116 -> {"ok":true,"state":"accepted"}
+63134 B POST /control to dev-F epoch 1798241136116 -> {"ok":true,"state":"accepted"}
+63139 B POST /answer 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:v:sendonly:4aaadd58-f8ab-4931-813f-f67267c88bd6[96] 5:a:recvonly:-[111] 6:v:inactive:-[102,96] 7:v:recvonly:-[102,96] -> 200 {"ok":true}
+63146 A POST /answer 0:a:sendrecv:3b34e2a5-9b3f-4c95-9b34-550bc099454d[111] 1:v:recvonly:-[96,102] 2:a:recvonly:-[111] 3:v:recvonly:-[96,102] 4:v:sendonly:a6d117ad-bb11-4e43-8a88-d8e12d149f01[96,102] 5:a:recvonly:-[111] 6:v:recvonly:-[96,102] -> 200 {"ok":true}
+63419 D <- control from dev-F epoch 1798241152315
+63419 D <- control from dev-B epoch 1798241136116
+63445 B <- control from dev-F epoch 1798241152315
+63202 A POST /control to dev-B epoch 1798241136365 -> {"ok":true,"state":"accepted"}
+63225 A POST /control to dev-D epoch 1798241136365 -> {"ok":true,"state":"accepted"}
+63256 A POST /control to dev-F epoch 1798241136365 -> {"ok":true,"state":"accepted"}
+63270 D POST /answer 0:a:sendrecv:872e7409-253f-4340-a344-3b7a4741df7e[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:a:recvonly:-[111] 5:v:recvonly:-[102,96] -> 200 {"ok":true}
+63289 D POST /control to dev-A epoch 1798241136193 -> {"ok":true,"state":"accepted"}
+63303 D POST /control to dev-B epoch 1798241136193 -> {"ok":true,"state":"accepted"}
+63305 D POST /control to dev-F epoch 1798241136193 -> {"ok":true,"state":"accepted"}
+63353 F POST /answer 0:a:sendrecv:d419b51f-a499-453d-a4f6-f81f4a2be997[111] 1:v:recvonly:-[96,102] 2:a:recvonly:-[111] 3:v:recvonly:-[96,102] 4:a:recvonly:-[111] 5:v:recvonly:-[96,102] -> 200 {"ok":true}
+63699 D <- control from dev-A epoch 1798241136365
+63722 A <- control from dev-F epoch 1798241152315
+63722 A <- control from dev-B epoch 1798241136116
+63722 A <- control from dev-D epoch 1798241136193
+63733 B <- control from dev-A epoch 1798241136365
+63733 B <- control from dev-D epoch 1798241136193
+63756 F <- control from dev-B epoch 1798241136116
+63756 F <- control from dev-A epoch 1798241136365
+63756 F <- control from dev-D epoch 1798241136193
+65603 G POST /register {"ID":"G","Principal":"u-G","Device":"dev-G"} -> 200 {"ok":true}
+65742 G POST /begin {"ID":"G"} -> 200 {"generation":1}
+65822 G POST /join {"ID":"G"} -> 200 {"ok":true}
+65982 C <- roster 
+65997 E <- roster E
+66008 X <- roster 
+66025 G <- roster G,D,B,A,F
+66036 D <- roster G,D,B,A,F
+66036 D <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:sendrecv:F|cam[102,96] 3:a:sendrecv:F[111] 4:a:sendrecv:B[111] 5:v:sendrecv:B|cam[102,96] 6:a:sendrecv:G[111] 7:v:sendrecv:G|cam[102,96]
+66048 B <- roster G,D,B,A,F
+66048 B <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[102,96] 2:v:sendrecv:F|cam[102,96] 3:a:sendrecv:F[111] 4:v:recvonly:-[96] 5:a:sendrecv:D[111] 6:v:recvonly:-[102,96] 7:v:sendrecv:D|cam[102,96] 8:a:sendrecv:G[111] 9:v:sendrecv:G|cam[102,96]
+66079 F <- roster G,D,B,A,F
+66079 F <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[96,102] 2:a:sendrecv:B[111] 3:v:sendrecv:B|cam[96,102] 4:a:sendrecv:D[111] 5:v:sendrecv:D|cam[96,102] 6:a:sendrecv:G[111] 7:v:sendrecv:G|cam[96,102]
+66132 A <- roster G,D,B,A,F
+66132 A <- OFFER 0:a:sendrecv:B[111] 1:v:sendrecv:B|cam[96,102] 2:a:sendrecv:D[111] 3:v:sendrecv:D|cam[96,102] 4:v:recvonly:-[96,102] 5:a:sendrecv:F[111] 6:v:sendrecv:F|cam[96,102] 7:a:sendrecv:G[111] 8:v:sendrecv:G|cam[96,102]
+66310 F POST /control to dev-A epoch 1798241152316 -> {"ok":true,"state":"accepted"}
+66313 F POST /control to dev-B epoch 1798241152316 -> {"ok":true,"state":"accepted"}
+66324 F POST /control to dev-D epoch 1798241152316 -> {"ok":true,"state":"accepted"}
+66328 F POST /control to dev-G epoch 1798241152316 -> {"ok":true,"state":"accepted"}
+66478 D <- control from dev-F epoch 1798241152316
+66493 G <- control from dev-F epoch 1798241152316
+66516 B <- control from dev-F epoch 1798241152316
+66378 B POST /answer 0:a:sendrecv:dd76b36f-9910-4a7d-9647-aa53a7d6cdc1[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:v:sendonly:4aaadd58-f8ab-4931-813f-f67267c88bd6[96] 5:a:recvonly:-[111] 6:v:inactive:-[102,96] 7:v:recvonly:-[102,96] 8:a:recvonly:-[111] 9:v:recvonly:-[102,96] -> 200 {"ok":true}
+66386 A POST /answer 0:a:sendrecv:3b34e2a5-9b3f-4c95-9b34-550bc099454d[111] 1:v:recvonly:-[96,102] 2:a:recvonly:-[111] 3:v:recvonly:-[96,102] 4:v:sendonly:a6d117ad-bb11-4e43-8a88-d8e12d149f01[96,102] 5:a:recvonly:-[111] 6:v:recvonly:-[96,102] 7:a:recvonly:-[111] 8:v:recvonly:-[96,102] -> 200 {"ok":true}
+66395 B POST /control to dev-A epoch 1798241136117 -> {"ok":true,"state":"accepted"}
+66528 A POST /control to dev-B epoch 1798241136366 -> {"ok":true,"state":"accepted"}
+66624 B POST /control to dev-D epoch 1798241136117 -> {"ok":true,"state":"accepted"}
+66640 B POST /control to dev-F epoch 1798241136117 -> {"ok":true,"state":"accepted"}
+66664 B POST /control to dev-G epoch 1798241136117 -> {"ok":true,"state":"accepted"}
+66668 A POST /control to dev-D epoch 1798241136366 -> {"ok":true,"state":"accepted"}
+66674 A POST /control to dev-F epoch 1798241136366 -> {"ok":true,"state":"accepted"}
+66683 A POST /control to dev-G epoch 1798241136366 -> {"ok":true,"state":"accepted"}
+66686 D POST /control to dev-A epoch 1798241136194 -> {"ok":true,"state":"accepted"}
+66694 D POST /control to dev-B epoch 1798241136194 -> {"ok":true,"state":"accepted"}
+66697 D POST /control to dev-F epoch 1798241136194 -> {"ok":true,"state":"accepted"}
+66700 D POST /control to dev-G epoch 1798241136194 -> {"ok":true,"state":"accepted"}
+66702 D POST /answer 0:a:sendrecv:872e7409-253f-4340-a344-3b7a4741df7e[111] 1:v:recvonly:-[102,96] 2:v:recvonly:-[102,96] 3:a:recvonly:-[111] 4:a:recvonly:-[111] 5:v:recvonly:-[102,96] 6:a:recvonly:-[111] 7:v:recvonly:-[102,96] -> 200 {"ok":true}
+66957 G <- control from dev-B epoch 1798241136117
+66957 G <- control from dev-A epoch 1798241136366
+66957 G <- control from dev-D epoch 1798241136194
+66967 D <- control from dev-B epoch 1798241136117
+66967 D <- control from dev-A epoch 1798241136366
+66974 A <- control from dev-F epoch 1798241152316
+66974 A <- control from dev-B epoch 1798241136117
+66974 A <- control from dev-D epoch 1798241136194
+66996 F <- control from dev-B epoch 1798241136117
+66996 F <- control from dev-A epoch 1798241136366
+66996 F <- control from dev-D epoch 1798241136194
+67009 B <- control from dev-A epoch 1798241136366
+67009 B <- control from dev-D epoch 1798241136194
+67889 F <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[96,102] 2:a:sendrecv:B[111] 3:v:sendrecv:B|cam[96,102] 4:a:sendrecv:D[111] 5:v:sendrecv:D|cam[96,102] 6:a:sendrecv:G[111] 7:v:sendrecv:G|cam[96,102]
+70750 G POST /offer gen 1 [{"track_id":"1cbbf9f6-b0d8-454b-b140-9929b10895e1","slot":"mic"}] 0:a:sendrecv:1cbbf9f6-b0d8-454b-b140-9929b10895e1[111,63,9,0,8,13,110,126]
+70824 G   -> 200 ANSWER 0:a:sendrecv:A[111]
+70801 G POST /candidate {"PeerGeneration":1,"ID":"G","Candidate":"candidate:229374465 1 udp 2113937151 7403e72e-0dd8-471e-bd4f-8654cda00704.local 55136 typ host generation 0 ufrag yNVE network-cost 999","Mid":"0","Index":0} -> 200 {"ok":true}
+70971 G <- candidate {"candidate":"candidate:2693830880 1 udp 2130706431 127.0.0.1 54641 typ host","index":0,"mid":"0","type":"candidate"}
+70971 G <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[96,102] 2:a:sendrecv:B[111] 3:v:sendrecv:B|cam[96,102] 4:a:sendrecv:D[111] 5:v:sendrecv:D|cam[96,102] 6:a:sendrecv:F[111] 7:v:sendrecv:F|cam[96,102]
+70958 G POST /control to dev-A epoch 1798241160273 -> {"ok":true,"state":"accepted"}
+71071 A <- control from dev-G epoch 1798241160273
+71038 G POST /control to dev-B epoch 1798241160273 -> {"ok":true,"state":"accepted"}
+71121 B <- control from dev-G epoch 1798241160273
+71097 G POST /control to dev-D epoch 1798241160273 -> {"ok":true,"state":"accepted"}
+71282 D <- control from dev-G epoch 1798241160273
+71192 G POST /control to dev-F epoch 1798241160273 -> {"ok":true,"state":"accepted"}
+71358 F <- control from dev-G epoch 1798241160273
+71536 G POST /answer 0:a:sendrecv:1cbbf9f6-b0d8-454b-b140-9929b10895e1[111] 1:v:recvonly:-[102,96] 2:a:recvonly:-[111] 3:v:recvonly:-[102,96] 4:a:recvonly:-[111] 5:v:recvonly:-[102,96] 6:a:recvonly:-[111] 7:v:recvonly:-[102,96] -> 200 {"ok":true}
+72116 F <- OFFER 0:a:sendrecv:A[111] 1:v:sendrecv:A|cam[96,102] 2:a:sendrecv:B[111] 3:v:sendrecv:B|cam[96,102] 4:a:sendrecv:D[111] 5:v:sendrecv:D|cam[96,102] 6:a:sendrecv:G[111] 7:v:sendrecv:G|cam[96,102]
+74882  GET /tap {} -> 200 {"audio":8397,"audio_encrypted":8397,"cand_in":{"A":2,"B":1,"C":1,"D":1,"E":1,"F":1,"G":1},"cand_out":{"A":2,"B":1,"C":1,"D":1,"E":1,"F":1,"G":1},"video":1522,"video_encrypted":1522}

@@ -1041,3 +1041,96 @@ SDP) before relying on them.
 14. **Generation of `/publish`.** Go uses one process-wide counter shared
     with watch bookkeeping (`video_watch.go`:143-150). The script needs
     only: not 0, and the PWA sends it back as a string to stop (S:257).
+
+### Answers from a Go run (2026-12-25)
+
+Source: one passing run of each Go test in a Linux container, with a logging
+proxy between the script and the Go bridge. No Go file was changed. The
+captures and the commands are in `rust/spikes/relay-rtc/go-capture/`
+(`*.jsonl` = every HTTP exchange, `*.summary.txt` = one line per exchange,
+`*.go-test.log` = `go test -v` output). Times below are milliseconds in
+`vp8.summary.txt` unless a file is named.
+
+One fact was missing from the sections above: **the recorder tap is a
+publisher in the SDP of every client in the main channel** (not the client
+in the echo channel). Each client gets two output tracks
+`recorder-tap` (audio) and `recorder-tap|cam` (video) with stream ids
+`noxa-recorder-tap` and `noxa-recorder-tap|cam`. Nothing is ever sent on
+them. The script does not look at them.
+
+1. **Which output rides on the client's own m-sections.** The first audio
+   output the relay adds takes the client's `sendrecv` microphone section
+   (mid 0) in the first answer. Which one is first is not fixed. Seen:
+   `recorder-tap` (A, B, C, F, G in the default run), `B` (D at 37680),
+   `E` itself (echo channel, 48565), `A` (B in the H264 run). When the
+   client is alone the tap track is the only candidate. All other outputs
+   come in a server offer 20 to 100 ms later. A client section that the
+   client only sends on (`sendonly` camera, screen, screen audio) never got
+   an output. A former microphone section that the client had set to
+   `recvonly` did get one (`h264.summary.txt`: `C` on B's mid 7 and on A's
+   mid 8).
+2. **Exact SDP of a removed output.** The section stays, with the same mid
+   and a non-zero port (`m=audio 9 ...`). It has `a=recvonly` and no
+   `a=msid` and no `a=ssrc` lines. The browser answers `a=inactive`. In
+   later server offers the section is written as `a=inactive` (23678, mids
+   2 and 3 for A). So S:461 holds through the browser's answer.
+3. **MID reuse.** A new output takes the first free section of its kind in
+   m-line order. "Free" means: no output on it, the client is not sending
+   on it, and the viewer's answer to the removal was applied. Seen: C's
+   outputs on B moved from mids 7/8 to 9/10 when C's peer was created
+   (remove and add in one step, so 7/8 were still in flight); after C left,
+   D got 7/8 (37027), and moved to 9/10 when D's own peer was created
+   (37710). So one publisher can change MIDs on a viewer without leaving.
+4. **`mid` and `index` in `candidate` events.** Always `"mid": "0"` and
+   `"index": 0`. The candidate text is
+   `candidate:2878742611 1 udp 2130706431 127.0.0.1 <port> typ host ufrag <relay ufrag> generation 0`.
+   One event per media peer. The port is the same for all clients.
+5. **Candidates inside the answer SDP.** 0 or 2 (the same host candidate,
+   components 1 and 2), depending on whether gathering finished before the
+   answer was returned. Default run: 8 answers with 0 and 4 with 2. The
+   clients work with both.
+6. **Payload type numbers in server offers.** Audio `111`. Video
+   `96 97 102 103` (VP8, RTX, H264, RTX), on every video section, also when
+   only VP8 is in use. After a client listed H264 first in its own offer or
+   answer, the relay's later offers to that client use `102 103 96 97`. The
+   numbers are the ones Go registers; Chromium uses the same numbers for
+   these codecs. Header extension ids in server offers: `1` audio level, `3`
+   transport-wide CC, `4` MID, `246` RID, `245` repaired RID.
+7. **Unhandled promise rejections as page errors.** Confirmed: they are
+   page errors and fail the script. The first Go H264 run failed for this
+   reason at S:370 (`h264-run1-failed.*`): the relay sent its offer to the
+   PWA page C again after 2 s, C answered both copies, the second
+   `/answer` got 409 `setting remote answer: InvalidModificationError ...
+   stable->SetRemote(answer)->stable`. All media checks of that run had
+   passed. The second run passed. So the Go baseline itself is flaky on a
+   slow machine.
+8. **PWA stream controls other than `keyframe` and `publish`.** None
+   reached the bridge. The only PWA call to `/publish` was the camera start
+   (`{"Slot":"cam","Active":true,"Generation":"0"}`, reply 200). No request
+   of the three runs got a non-2xx reply, except one collision 409 on
+   `/offer` (`h264-run1-failed.summary.txt`, client A) and the 409 of
+   point 7.
+9. **ICE-lite.** Still untested. Go answers without `ice-lite`. The Rust
+   spike relay is a full ICE agent too.
+10. **Stricter than needed?** Not tested.
+11. **`/begin` while in a channel.** Does not happen in the script.
+12. **Empty-list encoding.** Go sends `"clients":null`. The Rust spike
+    relay sends `[]` for empty rosters and for an empty control log, and
+    all pages worked with it.
+13. **H264 encoder in the browser.** Playwright's own Chromium (headless
+    shell, revision 1248, Linux) encodes and decodes H264 baseline. No
+    `NOXA_BROWSER` is needed.
+14. **Generation of `/publish`.** Seen: 1, 2, 3, and 11 for A's second
+    camera publication. So the counter is shared with other bookkeeping, as
+    read from the code.
+
+Also seen, and useful for a new relay:
+
+- Timing of server offers after `/join`: 30 to 130 ms.
+- The glare rule is used in practice: `h264-run1-failed.summary.txt` has
+  a client offer refused with 409 `webrtc negotiation collision`, followed
+  by the client's answer and a second offer.
+- A publisher is given to viewers already at `/join` (before its peer
+  exists), and again when its peer is created.
+- The Go relay answered a client offer with H264 first
+  (`6:v:recvonly [102,103,96,97]`), keeping the client's order.

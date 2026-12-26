@@ -1,0 +1,23 @@
+[package]
+name = "ui-egui"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not part of the parent workspace.
+[workspace]
+
+[features]
+default = ["wgpu"]
+wgpu = ["eframe/wgpu"]   # eframe's default renderer
+glow = ["eframe/glow"]   # OpenGL renderer: build with --no-default-features --features glow
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard"] }
+epaint = { version = "0.38.1", features = ["color_fonts"] } # colour emoji (COLR, sbix); off by default
+egui_extras = { version = "0.38.1", default-features = false, features = ["svg"] } # SVG icons (resvg)
+winit = { version = "0.30", default-features = false } # only for the rounded window corners
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

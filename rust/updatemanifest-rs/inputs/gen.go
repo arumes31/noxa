@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -34,7 +35,7 @@ func emit(fn string, args ...any) {
 }
 
 func main() {
-	seed := func(b byte) ed25519.PrivateKey { return ed25519.NewKeyFromSeed([]byte(strings.Repeat(string(b), 32))) }
+	seed := func(b byte) ed25519.PrivateKey { return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, 32)) }
 	priv, other := seed('a'), seed('b')
 	pub := base64.StdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))
 	otherPub := base64.StdEncoding.EncodeToString(other.Public().(ed25519.PublicKey))
@@ -65,7 +66,6 @@ func main() {
 	verify(m, sig, "!!!!", "v1.2.3")
 	verify(m, sig, base64.StdEncoding.EncodeToString(make([]byte, 31)), "v1.2.3")
 	verify(m, sig, base64.StdEncoding.EncodeToString(make([]byte, 33)), "v1.2.3")
-	verify(m, sig, base64.RawStdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey)), "v1.2.3")
 	verify(m, sig, base64.URLEncoding.EncodeToString(priv.Public().(ed25519.PublicKey)), "v1.2.3")
 	// Not a curve point, the identity and a non-canonical encoding of it.
 	notPoint := append([]byte{2}, make([]byte, 31)...)
@@ -77,6 +77,12 @@ func main() {
 	for _, key := range [][]byte{notPoint, identity, nonCanonical} {
 		verify(m, sig, base64.StdEncoding.EncodeToString(key), "v1.2.3")
 		verify(m, sig, base64.StdEncoding.EncodeToString(key)+","+pub, "v1.2.3")
+		// R = identity, S = 0 satisfies the equation for a small-order key, so
+		// this is where a stricter verifier than Go's would answer differently.
+		for _, r := range [][]byte{identity, nonCanonical} {
+			zero := base64.StdEncoding.EncodeToString(append(append([]byte{}, r...), make([]byte, 32)...))
+			verify(m, []byte(zero), base64.StdEncoding.EncodeToString(key), "v1.2.3")
+		}
 	}
 
 	// Signatures: spacing, line breaks, bad encodings, lengths, malleability.

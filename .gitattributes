@@ -17,3 +17,6 @@ mobile/unit/fixtures/history-envelope.txt -text
 
 # The Rust line and its recordings are byte-checked against the Go original.
 rust/** text eol=lf
+rust/**/*.png binary
+rust/**/*.jpg binary
+rust/**/*.ttf binary

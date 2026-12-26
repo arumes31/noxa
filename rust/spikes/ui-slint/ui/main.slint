@@ -1,0 +1,814 @@
+// noXa UI spike: the reference chat screen in Slint.
+// Positions come from ../reference/tokens.md (section 7) and measurements.json.
+import { ListView } from "std-widgets.slint";
+import "../fonts/Outfit-latin-wght.ttf";
+import "../fonts/JetBrainsMono-latin-wght.ttf";
+
+global C {
+    out property <color> bg: #03070a;
+    out property <color> raised: #070d12;
+    out property <color> panel: #0c141c;
+    out property <color> hover: #13222c;
+    out property <color> border: #20313e;
+    out property <color> text: #edf4f8;
+    out property <color> dim: #b5c4d1;
+    out property <color> faint: #8a9dad;
+    out property <color> accent: #34d9ef;
+    out property <color> accent-dim: #0b2833;
+}
+
+export struct Reaction { emoji: string, count: int }
+export struct Msg {
+    letter: string,
+    colour: color,
+    author: string,
+    own: bool,
+    time: string,
+    plain: string,
+    lines: [styled-text],
+    reply: string,
+    reactions: [Reaction],
+    card: bool,
+    provider: string,
+    title: string,
+    card-author: string,
+    site: string,
+    thumb: image,
+}
+export struct Member { letter: string, colour: color, name: string, state: string, away: bool, muted: bool, deafened: bool, you: bool, speak-from: color, speak-to: color }
+export struct Channel { name: string, selected: bool, linked: bool }
+
+component T inherits Text {
+    vertical-alignment: center;
+    color: C.text;
+}
+
+// One of the app's icons (SVG files in ../reference/icons), drawn in colour `c`.
+component Ico inherits Image {
+    in property <length> s: 14px;
+    in property <image> src;
+    in property <color> c: C.dim;
+    source: src;
+    colorize: c;
+    width: s;
+    height: s;
+}
+
+// Symbols that the automatic font fallback did not find.
+component Sym inherits T {
+    font-family: "Segoe UI Symbol";
+}
+
+component Avatar inherits Rectangle {
+    in property <string> letter;
+    in property <length> s: 32px;
+    in property <color> fg: #101820;
+    in property <length> font: 14px;
+    width: s;
+    height: s;
+    border-radius: s / 2;
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.letter;
+        color: root.fg;
+        font-size: root.font;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A bordered button box with a placeholder icon in the middle.
+component IconBox inherits Rectangle {
+    in property <length> icon: 20px;
+    in property <color> icon-colour: C.dim;
+    in property <string> glyph;
+    in property <string> label;
+    in property <image> src;
+    border-width: 1px;
+    border-color: ta.has-hover ? C.accent : C.border;
+    border-radius: 6px;
+    background: C.panel;
+    accessible-role: button;
+    accessible-label: root.label;
+    ta := TouchArea { }
+    Ico {
+        src: root.src;
+        s: root.icon;
+        // hover recolours the same SVG; no second image file
+        c: ta.has-hover ? C.text : root.icon-colour;
+    }
+    if root.glyph != "": Sym { text: root.glyph; font-size: 16px; color: ta.has-hover ? C.text : root.icon-colour; }
+}
+
+component Line inherits Rectangle {
+    background: C.border;
+}
+
+component Section inherits T {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    color: C.faint;
+    height: 14px;
+    x: 14px;
+}
+
+component LinkCard inherits Rectangle {
+    in property <Msg> m;
+    width: 484.8px;
+    height: 119.8px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: C.border;
+    background: C.panel;
+    clip: true;
+    Rectangle {
+        x: 1px;
+        y: 2.9px;
+        width: 202.8px;
+        height: 114px;
+        background: #020405;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.m.thumb;
+            image-fit: cover;
+            image-rendering: smooth;
+        }
+        Rectangle {
+            width: 36px;
+            height: 36px;
+            border-radius: 18px;
+            background: #000000c0;
+            border-width: 1px;
+            border-color: #ffffff80;
+            Path {
+                x: 13px;
+                y: 11px;
+                width: 12px;
+                height: 14px;
+                commands: "M 0 0 L 12 7 L 0 14 Z";
+                fill: white;
+            }
+        }
+    }
+    VerticalLayout {
+        x: 203.8px;
+        width: 280px;
+        padding: 12px;
+        spacing: 6px;
+        alignment: start;
+        T { text: root.m.provider; font-size: 10.9px; color: C.dim; height: 18px; }
+        T { text: root.m.title; font-size: 14.6px; font-weight: 700; height: 19.7px; overflow: elide; }
+        T { text: root.m.card-author; font-size: 12.2px; color: C.dim; height: 20.1px; }
+        T { text: root.m.site; font-size: 10.9px; color: C.faint; height: 18px; }
+    }
+}
+
+component MsgRow inherits Rectangle {
+    in property <Msg> m;
+    in property <bool> first;
+    in property <bool> last;
+    accessible-role: list-item;
+    accessible-label: m.author + ", " + m.time + ": " + m.plain;
+    VerticalLayout {
+        // Rows repeat every 71px (69px row + 2px margin); the log has 18px padding at both ends.
+        padding-top: root.first ? 19px : 1px;
+        padding-bottom: root.last ? 21px : 1px;
+        ta := TouchArea {
+            Rectangle {
+                background: ta.has-hover ? C.raised : transparent;
+                border-radius: 8px;
+            }
+            HorizontalLayout {
+                padding-top: 11px;
+                padding-bottom: 11px;
+                padding-left: 2px;
+                padding-right: 2px;
+                spacing: 12px;
+                VerticalLayout {
+                    width: 34px;
+                    alignment: start;
+                    HorizontalLayout {
+                        alignment: start;
+                        Avatar { letter: root.m.letter; background: root.m.colour; }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    HorizontalLayout {
+                        height: 18px;
+                        alignment: start;
+                        spacing: 12px;
+                        T {
+                            text: root.m.author + ":";
+                            font-weight: 600;
+                            color: root.m.own ? C.accent : C.text;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            T { text: root.m.time; font-size: 11.2px; color: C.faint; }
+                            VerticalLayout {
+                                alignment: center;
+                                Ico { src: @image-url("../../reference/icons/shield.svg"); s: 14px; opacity: 0.7; }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        for line[li] in root.m.lines: HorizontalLayout {
+                            if li == 0 && root.m.reply != "": VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                padding-right: 6px;
+                                Rectangle {
+                                    height: 19.8px;
+                                    border-radius: 3px;
+                                    background: C.panel;
+                                    Rectangle { x: 0; width: 2px; background: C.faint; }
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 6px;
+                                        spacing: 3px;
+                                        Sym { text: "↪"; font-size: 12px; color: C.dim; }
+                                        T { text: root.m.reply + ":"; font-size: 12px; color: C.dim; }
+                                    }
+                                }
+                            }
+                            StyledText {
+                                horizontal-stretch: 1;
+                                text: line;
+                                min-height: 23.1px;
+                                vertical-alignment: center;
+                                default-color: C.text;
+                                default-font-size: 14px;
+                                link-color: C.accent;
+                                selectable: true;
+                                selection-background-color: #1f6f8b;
+                                selection-foreground-color: C.text;
+                            }
+                        }
+                        if root.m.card: VerticalLayout {
+                            padding-top: 12px;
+                            padding-bottom: 4px;
+                            HorizontalLayout {
+                                alignment: start;
+                                LinkCard { m: root.m; }
+                            }
+                        }
+                    }
+                    if root.m.reactions.length > 0: HorizontalLayout {
+                        height: 34px;
+                        padding-left: 8px;
+                        padding-top: 3px;
+                        padding-bottom: 3px;
+                        spacing: 6px;
+                        alignment: start;
+                        for r in root.m.reactions: Rectangle {
+                            border-radius: 14px;
+                            border-width: 1px;
+                            border-color: C.border;
+                            background: C.panel;
+                            accessible-role: button;
+                            accessible-label: r.emoji + " " + r.count;
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 4px;
+                                T { text: r.emoji; font-size: 11.9px; height: 26px; }
+                                T { text: r.count; font-size: 11.9px; height: 26px; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component WinButton inherits Rectangle {
+    in property <string> label;
+    in property <color> hover-colour: C.hover;
+    in property <image> src;
+    callback clicked <=> ta.clicked;
+    y: 4px;
+    width: 42px;
+    height: 35px;
+    background: ta.pressed && root.hover-colour == C.hover ? C.border : ta.has-hover ? root.hover-colour : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { ta.clicked(); }
+    ta := TouchArea { }
+    Ico { src: root.src; s: 12px; c: !ta.has-hover ? C.dim : root.hover-colour == C.hover ? C.text : white; }
+}
+
+component TopBar inherits Rectangle {
+    in property <bool> maximized;
+    in property <int> latency;
+    callback minimize();
+    callback toggle-maximize();
+    callback close();
+    background: C.raised;
+    // (e) The bar drags the window; a double click maximises or restores it.
+    WindowMoveArea {
+        TouchArea {
+            double-clicked => { root.toggle-maximize(); }
+        }
+    }
+    Line { y: 43px; height: 1px; }
+    Image { x: 12px; y: 10.5px; width: 22px; height: 22px; source: @image-url("../../reference/icons/logo.png"); }
+    T { x: 42px; y: 12.5px; height: 18px; text: "noXa"; font-weight: 700; }
+    HorizontalLayout {
+        x: 94.8px; y: 8.5px; height: 26px;
+        alignment: start;
+        for item in ["Connections", "Settings", "View", "Tools", "Help"]: Rectangle {
+            accessible-role: button;
+            accessible-label: item;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 12px;
+                T { text: item; font-size: 13.3px; color: C.dim; }
+            }
+        }
+    }
+    Line { x: 417px; width: 1px; height: 43px; }
+    Rectangle {
+        x: 427px; y: 7px; width: 156px; height: 30px;
+        border-radius: 6px; border-width: 1px; border-color: #1c4a58; background: C.panel;
+        Rectangle { x: 10px; width: 7px; height: 7px; border-radius: 3.5px; background: #58d68d; }
+        T { x: 26px; text: "crew.example"; font-size: 13px; font-weight: 600; }
+        Sym { x: 128px; text: "✕"; font-size: 14px; color: C.faint; }
+    }
+    T { x: 598px; height: 43px; text: "+"; font-size: 20px; font-weight: 600; color: C.accent; }
+    Rectangle {
+        x: parent.width - 507.7px; y: 11.5px; width: 48px; height: 20px;
+        border-radius: 10px; border-width: 1px; border-color: C.border;
+        Text { text: "ALPHA"; font-size: 9px; font-weight: 500; letter-spacing: 1px; color: #f2c078; }
+    }
+    Rectangle {
+        x: parent.width - 450.7px; y: 6.5px; width: 202.7px; height: 30px;
+        border-radius: 8px; border-width: 1px; border-color: C.border; background: C.panel;
+        accessible-role: button;
+        accessible-label: "Search or jump to";
+        Ico { src: @image-url("../../reference/icons/search.svg"); x: 10px; s: 16px; }
+        T { x: 34px; text: "Search or jump to…"; font-size: 12px; font-weight: 500; color: C.dim; }
+        Rectangle {
+            x: 146px; width: 47px; height: 20px;
+            border-radius: 4px; border-width: 1px; border-color: C.border; background: C.hover;
+            Text { text: "Ctrl K"; font-family: "JetBrains Mono"; font-size: 10.5px; color: C.dim; }
+        }
+    }
+    Rectangle {
+        x: parent.width - 239px; y: 9.5px; width: 63px; height: 24px;
+        border-radius: 6px;
+        background: lta.has-hover ? C.hover : transparent;
+        accessible-role: button;
+        accessible-label: "Server round-trip latency " + root.latency + " ms, good";
+        lta := TouchArea { }
+        Rectangle { x: 4px; width: 7px; height: 7px; border-radius: 3.5px; background: #54dfac; drop-shadow-blur: 8px; drop-shadow-color: #54dfac66; }
+        T { x: 17px; text: root.latency + " ms"; font-family: "JetBrains Mono"; font-size: 12px; color: C.dim; }
+    }
+    IconBox { src: @image-url("../../reference/icons/bell.svg"); x: parent.width - 167px; y: 7.5px; width: 28px; height: 28px; border-radius: 4px; background: C.hover; icon: 16px; label: "Notifications"; }
+    WinButton {
+        x: parent.width - 126px; label: "Minimize";
+        clicked => { root.minimize(); }
+        src: @image-url("../../reference/icons/window-minimise.svg");
+    }
+    WinButton {
+        x: parent.width - 84px; label: root.maximized ? "Restore" : "Maximize";
+        clicked => { root.toggle-maximize(); }
+        src: root.maximized ? @image-url("../../reference/icons/window-restore.svg") : @image-url("../../reference/icons/window-maximise.svg");
+    }
+    WinButton {
+        x: parent.width - 42px; label: "Close"; hover-colour: #c42b1c;
+        clicked => { root.close(); }
+        src: @image-url("../../reference/icons/window-close.svg");
+    }
+}
+
+component Sidebar inherits Rectangle {
+    in property <[Member]> tree;
+    in property <[Channel]> channels;
+    in property <string> server-name;
+    in property <string> summary;
+    in property <string> status;
+    in property <bool> voice;
+    in property <bool> speaking;
+    in property <bool> reduce-motion;
+    in property <bool> force-motion;
+    background: C.raised;
+    Line { x: 289px; width: 1px; }
+    // Server header
+    Rectangle {
+        x: 14px; y: 22px; width: 34px; height: 34px;
+        border-radius: 8px; border-width: 1px; border-color: C.border; background: C.panel;
+        Image { width: 28px; height: 28px; source: @image-url("../../reference/icons/logo.png"); }
+    }
+    T { x: 58px; y: 14.5px; height: 25px; text: root.server-name; font-size: 15.4px; font-weight: 600; }
+    T { x: 58px; y: 42.5px; height: 15px; text: root.summary; font-size: 12px; color: C.dim; }
+    Ico { src: @image-url("../../reference/icons/chevron.svg"); x: 249px; y: 29.5px; s: 16px; }
+    Line { y: 75px; height: 1px; width: 289px; x: 0; }
+    // Scrolling part: Direct, Voice tree, Text list
+    scroll := Flickable {
+        x: 0; y: 76px; width: 289px; height: parent.height - 96px - card.height;
+        content-height: 311px + root.tree.length * 37px;
+        Rectangle {
+            y: -76px; height: 76px + scroll.content-height;
+            Section { y: 90px; text: "Direct"; }
+            Rectangle {
+                x: 8px; y: 112px; width: 273px; height: 30px;
+                accessible-role: button;
+                accessible-label: "Messages";
+                Ico { src: @image-url("../../reference/icons/messages.svg"); x: 8px; s: 16px; c: C.faint; }
+                T { x: 32px; text: "Messages"; font-size: 13.5px; font-weight: 500; }
+            }
+            Section { y: 168px; text: "Voice"; }
+            Ico { src: @image-url("../../reference/icons/search.svg"); x: 226px; y: 168px; s: 14px; c: C.faint; }
+            Ico { src: @image-url("../../reference/icons/plus.svg"); x: 260px; y: 168px; s: 14px; c: C.faint; }
+            Rectangle {
+                x: 8px; y: 190px; width: 273px; height: 30px;
+                border-radius: 4px;
+                background: root.voice ? C.accent-dim : transparent;
+                accessible-role: button;
+                accessible-label: "Voice channel Lobby, " + root.tree.length + " members";
+                if root.voice: Rectangle { x: 0; width: 3px; background: C.accent; }
+                Ico { src: @image-url("../../reference/icons/chevron.svg"); x: 8px; s: 12px; c: C.faint; }
+                Ico { src: @image-url("../../reference/icons/speaker.svg"); x: 27px; s: 14px; c: root.voice ? C.accent : C.faint; }
+                T { x: 49px; text: "Lobby"; font-weight: root.voice ? 600 : 500; color: root.voice ? C.text : C.dim; }
+                T { x: 257.9px; text: root.tree.length; font-size: 11.9px; color: C.dim; }
+            }
+            Line { x: 26px; y: 224px; width: 1px; height: root.tree.length * 37px - 1px; }
+            for mb[i] in root.tree: trow := Rectangle {
+                x: 33px; y: 224px + i * 37px; width: 248px; height: 36px;
+                accessible-role: list-item;
+                accessible-label: mb.name + (mb.away ? ", away" : ", online") + (mb.deafened ? ", deafened" : mb.muted ? ", muted" : "");
+                // Item 11: the speaking animation of speaking-avatar.css on the second member.
+                // CSS: filter brightness(1.12) saturate(1.04) -> brightness(1.32) saturate(1.12),
+                // 1.1s ease-in-out infinite alternate; without motion a fixed brightness(1.22) saturate(1.08).
+                property <bool> talking: root.speaking && i == 1;
+                property <float> phase: 0.5;
+                states [
+                    moving when self.talking && !root.reduce-motion: {
+                        phase: 1;
+                        in {
+                            animate phase { duration: 1100ms; easing: ease-in-out; iteration-count: -1; direction: alternate; }
+                        }
+                    }
+                ]
+                init => { self.phase = 0; }
+                // --force-motion: this machine has Windows animations switched off, and Slint then
+                // turns every `animate` off. To still show motion, the same curve is computed from
+                // animation-tick(); smoothstep stands in for ease-in-out here.
+                property <float> saw: !self.talking || !root.force-motion ? 0 : Math.mod(animation-tick() / 1ms, 2200) / 1100;
+                property <float> lin: self.saw <= 1 ? self.saw : 2 - self.saw;
+                property <float> forced: self.lin * self.lin * (3 - 2 * self.lin);
+                Avatar {
+                    x: 7px; s: 26px; font: 11px; letter: mb.letter;
+                    background: !trow.talking ? mb.colour : root.force-motion ? mb.speak-to.mix(mb.speak-from, trow.forced) : root.reduce-motion ? mb.speak-to.mix(mb.speak-from, 0.5) : mb.speak-to.mix(mb.speak-from, trow.phase);
+                }
+                // the static ring of `.speaking-avatar::after`
+                if trow.talking: Rectangle {
+                    x: 7px; width: 26px; height: 26px; border-radius: 13px;
+                    border-width: 1px; border-color: #52dff1;
+                    drop-shadow-blur: 7px; drop-shadow-color: #34d9ef99;
+                }
+                Rectangle {
+                    x: 25px; y: 23px; width: 10px; height: 10px;
+                    border-radius: 5px; border-width: 2px; border-color: C.panel;
+                    background: mb.away ? #f2c078 : #58d68d;
+                }
+                T { x: 47px; text: mb.name; color: C.dim; opacity: mb.away ? 0.6 : 1; }
+                HorizontalLayout {
+                    alignment: end;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    if root.voice && !mb.you: VerticalLayout { alignment: center; Rectangle { width: 10px; height: 10px; border-radius: 5px; border-width: 2px; border-color: C.accent; } }
+                    if mb.away: T { width: 16px; text: "🕐"; font-size: 10px; horizontal-alignment: center; }
+                    if mb.muted: VerticalLayout { alignment: center; Ico { src: @image-url("../../reference/icons/micOff.svg"); s: 16px; } }
+                    if mb.you && !mb.muted: VerticalLayout { alignment: center; Ico { src: @image-url("../../reference/icons/mic.svg"); s: 16px; } }
+                    if mb.deafened: VerticalLayout { alignment: center; Ico { src: @image-url("../../reference/icons/headphonesOff.svg"); s: 16px; } }
+                }
+            }
+            Section { y: 259px + root.tree.length * 37px; text: "Text"; }
+            for ch[i] in root.channels: row := Rectangle {
+                property <bool> live: root.voice && ch.linked;
+                x: 8px; y: 281px + root.tree.length * 37px + i * 30px; width: 273px; height: 30px;
+                border-radius: 4px;
+                background: ch.selected ? C.accent-dim : self.live ? #34d9ef17 : cta.has-hover ? C.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: "Text channel " + ch.name;
+                accessible-item-selected: ch.selected;
+                cta := TouchArea { }
+                Ico { src: @image-url("../../reference/icons/hash.svg"); x: 8px; s: 14px; c: C.faint; }
+                T { x: 30px; text: ch.name; font-size: 13.5px; font-weight: 500; color: ch.selected || row.live || cta.has-hover ? C.text : C.dim; }
+                if ch.linked: Ico { src: @image-url("../../reference/icons/speaker.svg"); x: 251px; s: 12px; c: row.live ? C.accent : C.faint; }
+            }
+        }
+    }
+    // 4px scrollbar of the sidebar, shown only when the list is longer than its box
+    if scroll.content-height > scroll.height: Rectangle {
+        x: 284px; width: 4px;
+        y: scroll.y + (scroll.height - self.height) * (-scroll.content-y / (scroll.content-height - scroll.height));
+        height: scroll.height * scroll.height / scroll.content-height;
+        border-radius: 2px;
+        background: #8a9dad59;
+    }
+    // Voice bar card
+    card := Rectangle {
+        x: 10px; y: parent.height - self.height - 10px; width: 269px; height: root.voice ? 236px : 195px;
+        border-radius: 12px; border-width: 1px; border-color: C.border; background: C.panel;
+        Avatar { x: 13px; y: 13px; letter: "D"; background: #bd905e; fg: white; }
+        T { x: 54px; y: 13px; height: 32px; text: "Daniel"; font-weight: 600; }
+        T { x: 13px; y: 49px; width: root.voice ? 122px : 182px; height: 16px; text: root.status; font-size: 10.5px; overflow: elide; }
+        Ico { src: @image-url("../../reference/icons/server.svg"); x: root.voice ? 143px : 206px; y: 49px; s: 16px; c: #75d6a6; }
+        if !root.voice: Ico { src: @image-url("../../reference/icons/phoneOff.svg"); x: 236px; y: 49px; s: 16px; }
+        if root.voice: Ico { src: @image-url("../../reference/icons/phone.svg"); x: 173px; y: 49px; s: 16px; }
+        if root.voice: Ico { src: @image-url("../../reference/icons/phone.svg"); x: 207px; y: 49px; s: 16px; }
+        if root.voice: Ico { src: @image-url("../../reference/icons/lock.svg"); x: 236px; y: 49px; s: 16px; c: C.accent; }
+        T { x: 21px; y: 85px; height: 16px; text: "Push to talk: F8"; font-size: 10.5px; font-weight: 500; }
+        Rectangle {
+            x: 13px; y: 113px; width: 243px; height: 27px;
+            border-radius: 4px; border-width: 1px; border-color: C.border; background: C.raised;
+            accessible-role: button;
+            accessible-label: "Hold to talk";
+            Text { text: "Hold to talk"; font-size: 10.5px; font-weight: 600; color: C.text; }
+        }
+        IconBox { src: @image-url("../../reference/icons/mic.svg"); x: 13px; y: 148px; width: 35px; height: 34px; label: "Microphone"; icon-colour: C.text; }
+        IconBox { src: @image-url("../../reference/icons/headphones.svg"); x: 53px; y: 148px; width: 51px; height: 34px; label: "Headphones"; icon-colour: C.text; }
+        IconBox { src: @image-url("../../reference/icons/cameraOff.svg"); x: 109px; y: 148px; width: 51px; height: 34px; label: "Camera"; icon-colour: root.voice ? C.text : #edf4f88c; }
+        IconBox { src: @image-url("../../reference/icons/screen.svg"); x: 165px; y: 148px; width: 51px; height: 34px; label: "Share screen"; icon-colour: C.text; }
+        IconBox { src: @image-url("../../reference/icons/settings.svg"); x: 221px; y: 148px; width: 35px; height: 34px; label: "Settings"; icon-colour: C.text; }
+        if root.voice: Rectangle {
+            x: 13px; y: 193px; width: 243px; height: 30px;
+            border-radius: 7px; border-width: 1px; border-color: #b43d50; background: #8a2635;
+            accessible-role: button;
+            accessible-label: "Leave voice channel";
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                VerticalLayout { alignment: center; Ico { src: @image-url("../../reference/icons/disconnect.svg"); s: 20px; c: #ff8294; } }
+                T { text: "Leave voice channel"; font-size: 12.6px; font-weight: 500; color: #ff8294; }
+            }
+        }
+    }
+}
+
+component Details inherits Rectangle {
+    in property <[Member]> members;
+    in property <string> room;
+    in property <string> topic;
+    background: C.raised;
+    Line { x: 0; width: 1px; }
+    T { x: 17px; y: 20.5px; height: 16px; text: "Room details"; font-size: 13.3px; font-weight: 600; }
+    Ico { x: 230px; y: 18.5px; src: @image-url("../../reference/icons/close.svg"); s: 20px; }
+    Line { x: 17px; y: 57px; width: 241px; height: 1px; }
+    // Room picture placeholder
+    Rectangle {
+        x: 1px; y: 58px; width: 273px; height: 110px;
+        clip: true;
+        background: @linear-gradient(180deg, #081224 0%, #203347 100%);
+        Rectangle { x: 200px; y: 26px; width: 10px; height: 10px; border-radius: 5px; background: #dcecf8; }
+        Path { x: 0; y: 40px; width: 273px; height: 70px; commands: "M 0 70 L 0 45 L 60 20 L 110 45 L 170 5 L 273 55 L 273 70 Z"; fill: #101d2b; }
+        Path { x: 0; y: 60px; width: 273px; height: 50px; commands: "M 0 50 L 0 20 L 90 0 L 160 25 L 230 10 L 273 30 L 273 50 Z"; fill: #080f18; }
+    }
+    T { x: 17px; y: 188px; height: 28px; text: root.room; font-size: 21.7px; font-weight: 700; letter-spacing: -0.5px; }
+    T { x: 17px; y: 224px; height: 18.5px; text: root.topic; font-size: 12.3px; color: C.dim; }
+    for it[i] in [
+        { label: "Chat", src: @image-url("../../reference/icons/chat.svg") },
+        { label: "Files", src: @image-url("../../reference/icons/file.svg") },
+        { label: "Pinned", src: @image-url("../../reference/icons/pin.svg") },
+    ]: IconBox {
+        x: 17px + i * 83px; y: 258.5px; width: 75px; height: 38px;
+        border-radius: 9px; label: it.label; src: it.src; icon-colour: C.text;
+    }
+    Line { x: 17px; y: 316px; width: 241px; height: 1px; }
+    T { x: 17px; y: 335.5px; height: 16px; text: "In voice (0)"; font-size: 12.9px; font-weight: 700; }
+    T { x: 17px; y: 381.5px; height: 16px; text: "Online (" + root.members.length + ")"; font-size: 12.9px; font-weight: 700; }
+    for mb[i] in root.members: Rectangle {
+        x: 17px; y: 409.5px + i * 51px; width: 241px; height: 51px;
+        accessible-role: list-item;
+        accessible-label: mb.name + ", " + mb.state;
+        Avatar { x: 0; s: 34px; font: 12px; fg: #091016; letter: mb.letter; background: mb.colour; border-width: 1px; border-color: C.border; }
+        T { x: 44px; y: 8px; height: 18px; text: mb.name; font-weight: 600; }
+        T { x: 44px; y: 29px; height: 14px; text: mb.state; font-size: 11.2px; color: C.faint; }
+        Ico { x: 221px; s: 20px; c: C.faint; src: mb.muted && !mb.deafened ? @image-url("../../reference/icons/micOff.svg") : @image-url("../../reference/icons/mic.svg"); }
+    }
+    Line { x: 17px; y: parent.height - 21px; width: 241px; height: 1px; }
+}
+
+export component Main inherits Window {
+    in property <[Msg]> messages;
+    in property <[Member]> tree;
+    in property <[Member]> members;
+    in property <[Channel]> channels;
+    in property <string> title-text;
+    in property <string> topic;
+    in property <string> placeholder;
+    in property <string> server-name;
+    in property <string> summary;
+    in property <string> status;
+    in property <string> in-voice;
+    in property <bool> voice;
+    in property <int> latency;
+    callback send(string);
+    in-out property <bool> speaking;
+    in property <bool> reduce-motion;
+    in property <bool> force-motion;
+    // Key S toggles the speaking animation while the composer does not have the focus.
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == "s" || e.text == "S" {
+                root.speaking = !root.speaking;
+                return accept;
+            }
+            return reject;
+        }
+    }
+    // scroll position of the chat log, read by the bench
+    out property <length> log-y: list.content-y;
+    public function scroll-to-end() {
+        list.ensure-row-visible(root.messages.length - 1, ScrollBehavior.instant);
+    }
+
+    title: "noXa Slint spike";
+    // (e) no OS title bar; Slint still resizes the window from a 5px border
+    no-frame: true;
+    resize-border-width: 5px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    min-width: 960px;
+    min-height: 600px;
+    background: C.bg;
+    default-font-family: "Outfit";
+    default-font-size: 14px;
+    default-font-weight: 400;
+
+    TopBar {
+        x: 0; y: 0; width: parent.width; height: 44px;
+        maximized: root.maximized;
+        latency: root.latency;
+        // maximized, minimized and close() are built into Slint's Window
+        minimize => { root.minimized = true; }
+        toggle-maximize => { root.maximized = !root.maximized; }
+        close => { root.close(); }
+    }
+    Sidebar {
+        x: 0; y: 44px; width: 290px; height: parent.height - 44px;
+        tree: root.tree; channels: root.channels; server-name: root.server-name; summary: root.summary; status: root.status; voice: root.voice;
+        speaking: root.speaking; reduce-motion: root.reduce-motion; force-motion: root.force-motion;
+    }
+    Details {
+        x: parent.width - 280px; y: 44px; width: 280px; height: parent.height - 44px;
+        members: root.members; room: root.title-text; topic: root.topic;
+    }
+
+    // Centre column
+    Rectangle {
+        x: 290px; y: 44px; width: parent.width - 570px; height: parent.height - 44px;
+        // Chat header
+        T { x: 20px; y: 14.5px; height: 25px; text: root.title-text; font-size: 19.6px; font-weight: 650; }
+        T { x: 20px; y: 44.5px; height: 16px; text: root.topic; font-size: 13px; color: C.dim; }
+        T { x: parent.width - 236px; y: 30px; height: 16px; text: root.in-voice; font-size: 11.5px; color: C.dim; }
+        Ico { src: @image-url("../../reference/icons/search.svg"); x: parent.width - 179px; y: 28px; s: 20px; }
+        Ico { x: parent.width - 145px; y: 28px; src: @image-url("../../reference/icons/more.svg"); s: 20px; }
+        Rectangle {
+            x: parent.width - 107px; y: 22px; width: 47px; height: 32px;
+            border-radius: 4px; border-width: 1px; border-color: C.border;
+            accessible-role: button;
+            accessible-label: "Inbox";
+            Text { text: "Inbox"; font-size: 12.5px; font-weight: 500; color: C.text; }
+        }
+        IconBox { src: @image-url("../../reference/icons/bookmark.svg"); x: parent.width - 56px; y: 22px; width: 35px; height: 32px; border-radius: 4px; background: transparent; label: "Bookmarks"; icon-colour: C.text; }
+        Line { y: 75px; height: 1px; }
+        // Chat / Files tabs
+        Rectangle {
+            x: 18px; y: 76px; width: 86.7px; height: 43px;
+            accessible-role: tab;
+            accessible-label: "Chat";
+            Ico { src: @image-url("../../reference/icons/chat.svg"); x: 14px; s: 20px; c: C.accent; }
+            T { x: 42px; text: "Chat"; font-weight: 500; color: C.accent; }
+            Rectangle { y: 41px; height: 2px; background: C.accent; }
+        }
+        Rectangle {
+            x: 106.7px; y: 76px; width: 84px; height: 43px;
+            accessible-role: tab;
+            accessible-label: "Files";
+            Ico { src: @image-url("../../reference/icons/file.svg"); x: 14px; s: 20px; }
+            T { x: 42px; text: "Files"; font-weight: 500; color: C.dim; }
+        }
+        Ico { src: @image-url("../../reference/icons/transfer.svg"); x: parent.width - 44px; y: 88px; s: 20px; }
+        Line { y: 119px; height: 1px; }
+        // Conversation tab
+        Rectangle {
+            x: 23px; y: 138px; width: 88px; height: 25px;
+            border-radius: 7px; border-width: 1px; border-color: C.accent; background: #071a22;
+            T { x: 8px; text: "# " + root.title-text; font-size: 12px; }
+            Sym { x: 68px; text: "✕"; font-size: 11px; color: C.faint; }
+        }
+        Rectangle {
+            x: parent.width - 43px; y: 136px; width: 28px; height: 28px;
+            border-radius: 6px; border-width: 1px; border-color: C.border; background: C.panel;
+            Ico { src: @image-url("../../reference/icons/chevron.svg"); s: 14px; }
+        }
+
+        // Chat log: a virtualised ListView. Its own scrollbar is hidden, ours is drawn below.
+        list := ListView {
+            x: 24px; y: 174px; width: parent.width - 54px; height: parent.height - 259.6px;
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Messages in " + root.title-text;
+            for m[i] in root.messages: MsgRow {
+                m: m;
+                first: i == 0;
+                last: i == root.messages.length - 1;
+            }
+        }
+        // 6px scrollbar from tokens.md section 5
+        sb := Rectangle {
+            property <length> range: max(1px, list.content-height - list.visible-height);
+            property <length> thumb-h: max(28px, self.height * list.visible-height / max(1px, list.content-height));
+            x: parent.width - 6px; y: 174px; width: 6px; height: list.height;
+            visible: list.content-height > list.visible-height;
+            sta := TouchArea {
+                property <length> start;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        self.start = list.content-y;
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        list.content-y = clamp(self.start - (self.mouse-y - self.pressed-y) * sb.range / (sb.height - sb.thumb-h), -sb.range, 0px);
+                    }
+                }
+            }
+            Rectangle {
+                y: (sb.height - sb.thumb-h) * (-list.content-y / sb.range);
+                height: sb.thumb-h;
+                border-radius: 3px;
+                background: sta.pressed ? C.accent : sta.has-hover ? #8a9dad8c : #8a9dad59;
+            }
+        }
+
+        // "Room details" toggle tab on the edge to the right panel
+        Rectangle {
+            x: parent.width - 30px; y: 362px; width: 30px; height: 32px;
+            border-top-left-radius: 6px; border-bottom-left-radius: 6px;
+            background: C.accent-dim;
+            accessible-role: button;
+            accessible-label: "Room details";
+            Ico { src: @image-url("../../reference/icons/users.svg"); s: 20px; c: C.accent; }
+        }
+
+        // Composer
+        Rectangle {
+            x: 18px; y: parent.height - 73.6px; width: parent.width - 36px; height: 55.6px;
+            border-radius: 12px; border-width: 1px; border-color: C.border; background: C.panel;
+            Rectangle {
+                x: 9px; y: 9.8px; width: 121px; height: 36px;
+                border-radius: 4px; border-width: 1px; border-color: C.border;
+                accessible-role: combobox;
+                accessible-label: "Send to";
+                accessible-value: "This channel";
+                T { x: 12px; text: "This channel"; font-size: 12.6px; }
+                Sym { x: 104px; text: "▾"; font-size: 12px; }
+            }
+            Rectangle {
+                x: 134px; y: 9px; width: parent.width - 371px; height: 37.6px;
+                if input.text == "": T { x: 8px; text: root.placeholder; color: C.faint; }
+                input := TextInput {
+                    x: 8px; width: parent.width - 16px;
+                    y: 9px; height: 19.6px;
+                    color: C.text;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    single-line: true;
+                    selection-background-color: #1f6f8b;
+                    accessible-label: root.placeholder;
+                    accepted => {
+                        if self.text != "" {
+                            root.send(self.text);
+                            self.text = "";
+                            root.scroll-to-end();
+                        }
+                    }
+                }
+            }
+            IconBox { src: @image-url("../../reference/icons/attach.svg"); x: parent.width - 233px; y: 9.8px; width: 32px; height: 36px; border-width: 0; background: transparent; label: "Attach file"; }
+            IconBox { src: @image-url("../../reference/icons/mic.svg"); x: parent.width - 197px; y: 9.8px; width: 36px; height: 36px; border-radius: 4px; background: C.hover; label: "Voice message"; }
+            IconBox { glyph: "☷"; x: parent.width - 157px; y: 9.8px; width: 36px; height: 36px; border-radius: 4px; background: C.hover; label: "Threads and forum"; }
+            IconBox { glyph: "▥"; x: parent.width - 117px; y: 9.8px; width: 36px; height: 36px; border-radius: 4px; background: C.hover; label: "Create poll"; }
+            IconBox { src: @image-url("../../reference/icons/smile.svg"); x: parent.width - 77px; y: 9.8px; width: 32px; height: 36px; border-width: 0; background: transparent; label: "Emoji"; }
+            Rectangle {
+                x: parent.width - 41px; y: 9.8px; width: 32px; height: 36px;
+                accessible-role: button;
+                accessible-label: "Send";
+                Ico { src: @image-url("../../reference/icons/send.svg"); s: 20px; c: C.accent; }
+            }
+        }
+    }
+}

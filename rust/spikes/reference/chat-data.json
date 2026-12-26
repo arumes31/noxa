@@ -1,0 +1,330 @@
+{
+  "about": "Seed data for the noXa reference chat screen. capture.spec.mjs reads this file, so the screenshot shows exactly this content.",
+  "viewport": {
+    "width": 1280,
+    "height": 800,
+    "device_scale_factor": 1
+  },
+  "clock": {
+    "now": "2026-12-18T20:00:00Z",
+    "timezone": "UTC",
+    "locale": "en-GB"
+  },
+  "theme": "OLED Midnight (the default dark theme)",
+  "settings": {
+    "about": "Settings given to the app for the capture. They are the defaults from client/settings.go (DefaultSettings) that change the look, plus one change: hotkey_ptt.",
+    "defaults": {
+      "theme": "midnight",
+      "ui_font": "outfit",
+      "ui_font_size": 14,
+      "window_opacity": 100,
+      "chat_max_lines": 200,
+      "effects_enabled": true
+    },
+    "changed": {
+      "hotkey_ptt": "F8"
+    }
+  },
+  "server": {
+    "tab_id": "server-a",
+    "address": "crew.example:9987",
+    "name": "crew.example"
+  },
+  "self": {
+    "client_id": "c-daniel",
+    "unique_id": "u-daniel",
+    "voice_channel_id": 0
+  },
+  "connection": {
+    "about": "Shown in both pictures: the latency button in the top bar. The app asks the server for the own ping every 5 seconds.",
+    "latency_ms": 24,
+    "quality": "good",
+    "quality_rule": "below 100 ms good, below 250 ms fair, else poor; a value older than 15 seconds is stale"
+  },
+  "voice_state": {
+    "about": "Second picture (chat-voice-1280x800.png): the same data, but self has joined a voice channel and voice is connected. Nobody is speaking, self is not muted.",
+    "self_voice_channel_id": 1,
+    "self_voice": "idle",
+    "voice_status": "Voice connected",
+    "ui_text_changes": {
+      "chat_header_right": "5 in voice",
+      "voice_bar_status_line": "crew.example:9987 · Lobby",
+      "voice_bar_leave_button": "Leave voice channel",
+      "sidebar_own_row": "Daniel (you)",
+      "sidebar_voice_channel_count": 5,
+      "right_panel_order": "Daniel, Bene, Joshi, Mia, Alex, Jonas",
+      "sidebar_tree_order": "Alex, Bene, Daniel (you), Joshi, Mia"
+    },
+    "not_real": "No audio flows and no other member sent encryption keys, because there is no server. So the voice bar says \"Connected, waiting for audio\" and the other members of the channel show the key exchange ring."
+  },
+  "open_channel_id": 11,
+  "ui_text": {
+    "chat_header_title": "general",
+    "chat_header_topic": "Plans, links and small talk",
+    "chat_header_right": "0 in voice",
+    "composer_placeholder": "Message general…",
+    "composer_scope": "This channel",
+    "conversation_tab": "# general",
+    "sidebar_server_name": "noXa",
+    "sidebar_server_summary": "6 online",
+    "sidebar_sections": [
+      "Direct",
+      "Voice",
+      "Text"
+    ],
+    "sidebar_direct_row": "Messages",
+    "voice_bar": {
+      "name": "Daniel",
+      "status_line": "crew.example:9987 · Not in a voice channel",
+      "hint": "Push to talk: F8",
+      "button": "Hold to talk"
+    },
+    "right_panel": {
+      "heading": "Room details",
+      "room_name": "general",
+      "room_topic": "Plans, links and small talk",
+      "sections": [
+        "In voice (0)",
+        "Online (6)"
+      ]
+    },
+    "text_channel_list": [
+      "Lobby (the linked chat of the voice channel, with a small speaker mark)",
+      "general (selected)",
+      "screenshots"
+    ],
+    "message_header": "Author name with a colon, then the time as HH:MM (UTC), then a small shield icon.",
+    "top_bar": {
+      "menu": [
+        "Connections",
+        "Settings",
+        "View",
+        "Tools",
+        "Help"
+      ],
+      "server_tab": "crew.example",
+      "badge": "ALPHA",
+      "search": "Search or jump to…",
+      "search_key": "Ctrl K",
+      "latency": "24 ms",
+      "window_buttons": [
+        "minimise",
+        "maximise",
+        "close"
+      ]
+    }
+  },
+  "channels": [
+    {
+      "id": 1,
+      "name": "Lobby",
+      "kind": "voice"
+    },
+    {
+      "id": 11,
+      "name": "general",
+      "kind": "text",
+      "topic": "Plans, links and small talk"
+    },
+    {
+      "id": 12,
+      "name": "screenshots",
+      "kind": "text"
+    }
+  ],
+  "members": [
+    {
+      "client_id": "c-daniel",
+      "unique_id": "u-daniel",
+      "name": "Daniel",
+      "voice_channel_id": 0,
+      "status": "online",
+      "voice": "idle",
+      "avatar": {
+        "text": "D",
+        "colour": "#efb36f",
+        "text_colour": "#101820"
+      }
+    },
+    {
+      "client_id": "c-bene",
+      "unique_id": "u-bene",
+      "name": "Bene",
+      "voice_channel_id": 1,
+      "status": "online",
+      "voice": "idle",
+      "avatar": {
+        "text": "B",
+        "colour": "#73c590",
+        "text_colour": "#101820"
+      }
+    },
+    {
+      "client_id": "c-joshi",
+      "unique_id": "u-joshi",
+      "name": "Joshi",
+      "voice_channel_id": 1,
+      "status": "online",
+      "voice": "muted",
+      "avatar": {
+        "text": "J",
+        "colour": "#efb36f",
+        "text_colour": "#101820"
+      }
+    },
+    {
+      "client_id": "c-mia",
+      "unique_id": "u-mia",
+      "name": "Mia",
+      "voice_channel_id": 1,
+      "status": "online",
+      "voice": "idle",
+      "avatar": {
+        "text": "M",
+        "colour": "#ec91b3",
+        "text_colour": "#101820"
+      }
+    },
+    {
+      "client_id": "c-alex",
+      "unique_id": "u-alex",
+      "name": "Alex",
+      "voice_channel_id": 1,
+      "status": "away",
+      "voice": "deafened",
+      "avatar": {
+        "text": "A",
+        "colour": "#ec91b3",
+        "text_colour": "#101820"
+      }
+    },
+    {
+      "client_id": "c-jonas",
+      "unique_id": "u-jonas",
+      "name": "Jonas",
+      "voice_channel_id": 0,
+      "status": "away",
+      "voice": "muted",
+      "avatar": {
+        "text": "J",
+        "colour": "#73c590",
+        "text_colour": "#101820"
+      }
+    }
+  ],
+  "avatar_rule": {
+    "about": "No member has an avatar image. The app draws the first letter of the name on a colour picked from unique_id.",
+    "palette": [
+      "#70b7f5",
+      "#aa92e8",
+      "#73c590",
+      "#ec91b3",
+      "#efb36f"
+    ],
+    "rule": "hash = 0; for each Unicode code point c of unique_id: hash = (hash * 31 + c) mod 2^32; colour = palette[hash mod 5]"
+  },
+  "member_notes": {
+    "voice_channel_id": "0 means online but not in a voice channel. Such members are in the right panel only, not in the sidebar tree.",
+    "sidebar_tree_order": "Members of a voice channel are sorted by name: Alex, Bene, Joshi, Mia.",
+    "right_panel_order": "Members of voice channels first, in the order of this list, then the others: Bene, Joshi, Mia, Alex, Daniel, Jonas.",
+    "right_panel_state_text": {
+      "idle": "In voice",
+      "muted": "Microphone muted",
+      "deafened": "Deafened"
+    },
+    "sidebar_tree_marks": {
+      "away": "amber presence dot, name at 60% opacity and a clock emoji",
+      "online": "green presence dot",
+      "muted": "crossed microphone icon",
+      "deafened": "crossed microphone icon and crossed headphone icon"
+    },
+    "offline": "The app has no offline member list. Every member here is connected."
+  },
+  "messages_notes": {
+    "order": "Oldest first. The chat log is scrolled to the end.",
+    "author": "unique_id of a member.",
+    "text": "Plain text. \\n is a line break.",
+    "reactions": "emoji -> count, shown as chips under the text in this order.",
+    "reply_to_id": "id of the quoted message. The app shows a chip \"↪ <author of that message>:\" before the text.",
+    "link_preview": "Shown as a card under the text. image is a file in this folder (320x180 JPEG).",
+    "own_messages": "Messages by self.unique_id show the author name in the accent colour."
+  },
+  "messages": [
+    { "id": 1, "author": "u-bene", "sent_at": "2026-12-18T19:02:10Z", "text": "Evening all. Is the raid still on for 20:00?" },
+    { "id": 2, "author": "u-mia", "sent_at": "2026-12-18T19:02:40Z", "text": "Yes, I am in." },
+    { "id": 3, "author": "u-joshi", "sent_at": "2026-12-18T19:03:20Z", "text": "Same here. I only need ten minutes to patch." },
+    { "id": 4, "author": "u-alex", "sent_at": "2026-12-18T19:04:05Z", "text": "I can tank tonight if nobody else wants to." },
+    { "id": 5, "author": "u-daniel", "sent_at": "2026-12-18T19:05:00Z", "text": "Perfect. Then we have a full group." },
+    { "id": 6, "author": "u-daniel", "sent_at": "2026-12-18T19:05:30Z", "text": "Who brings the flasks?" },
+    { "id": 7, "author": "u-jonas", "sent_at": "2026-12-18T19:07:15Z", "text": "I have twenty left from last week." },
+    { "id": 8, "author": "u-mia", "sent_at": "2026-12-18T19:08:00Z", "text": "Thank you, Jonas." },
+    { "id": 9, "author": "u-alex", "sent_at": "2026-12-18T19:10:45Z", "text": "Which room do we use?" },
+    { "id": 10, "author": "u-daniel", "sent_at": "2026-12-18T19:11:30Z", "text": "The Raid room. Voice check at 19:50, please." },
+    { "id": 11, "author": "u-joshi", "sent_at": "2026-12-18T19:12:50Z", "text": "The patch is done. That was faster than expected." },
+    { "id": 12, "author": "u-mia", "sent_at": "2026-12-18T19:14:20Z", "text": "My headset is new. Tell me if I am too quiet." },
+    { "id": 13, "author": "u-jonas", "sent_at": "2026-12-18T19:15:00Z", "text": "Will do." },
+    { "id": 14, "author": "u-bene", "sent_at": "2026-12-18T19:17:30Z", "text": "I moved the old screenshots to the screenshots channel." },
+    { "id": 15, "author": "u-alex", "sent_at": "2026-12-18T19:18:10Z", "text": "Good idea, this channel was getting long." },
+    { "id": 16, "author": "u-joshi", "sent_at": "2026-12-18T19:20:00Z", "text": "Does anyone have a spare shield for me?" },
+    { "id": 17, "author": "u-jonas", "sent_at": "2026-12-18T19:21:25Z", "text": "I do. I will trade it before we start." },
+    { "id": 18, "author": "u-daniel", "sent_at": "2026-12-18T19:24:00Z", "text": "Has everyone seen the second boss before?" },
+    { "id": 19, "author": "u-mia", "sent_at": "2026-12-18T19:25:10Z", "text": "Only on video." },
+    { "id": 20, "author": "u-alex", "sent_at": "2026-12-18T19:26:30Z", "text": "Not yet. The second phase looks hard." },
+    { "id": 21, "author": "u-bene", "sent_at": "2026-12-18T19:28:00Z", "text": "We will take it slowly." },
+    { "id": 22, "author": "u-jonas", "sent_at": "2026-12-18T19:30:15Z", "text": "Flasks are in the guild bank now." },
+    { "id": 23, "author": "u-daniel", "sent_at": "2026-12-18T19:32:00Z", "text": "I will open the Raid room ten minutes early." },
+    { "id": 24, "author": "u-alex", "sent_at": "2026-12-18T19:33:40Z", "text": "Is there a good guide for the second boss?" },
+    { "id": 25, "author": "u-mia", "sent_at": "2026-12-18T19:35:20Z", "text": "Can somebody invite my friend Lena as a guest?" },
+    { "id": 26, "author": "u-daniel", "sent_at": "2026-12-18T19:36:05Z", "text": "Yes, I will send her an invite link." },
+    {
+      "id": 27,
+      "author": "u-bene",
+      "sent_at": "2026-12-18T19:38:30Z",
+      "text": "This guide is short and clear: https://www.youtube.com/watch?v=Fvr-SJPAh7o",
+      "link_preview": {
+        "kind": "youtube",
+        "url": "https://www.youtube.com/watch?v=Fvr-SJPAh7o",
+        "site": "youtube.com",
+        "provider_label": "▶ YouTube",
+        "title": "Second boss in five minutes",
+        "description": "Raid School",
+        "description_role": "video author (the YouTube card has no description field)",
+        "image": "link-thumb.jpg"
+      }
+    },
+    { "id": 28, "author": "u-daniel", "sent_at": "2026-12-18T19:41:00Z", "text": "Loot rules for tonight:\nNeed before greed, and one item per boss." },
+    {
+      "id": 29,
+      "author": "u-joshi",
+      "sent_at": "2026-12-18T19:42:20Z",
+      "text": "Sounds good 👍🏽 😀",
+      "reactions": {
+        "👍": 3,
+        "🎉": 1
+      }
+    },
+    {
+      "id": 30,
+      "author": "u-mia",
+      "sent_at": "2026-12-18T19:43:45Z",
+      "text": "Fine with me. See you all in voice!",
+      "reply_to_id": 28
+    }
+  ],
+  "scaling_rule": {
+    "about": "How to make N messages (the spike task uses N = 10000) from the 30 messages above.",
+    "rule": [
+      "For i from 0 to N-1: take base = messages[i mod 30] and cycle = floor(i / 30).",
+      "id = i + 1.",
+      "author, text, reactions and link_preview are copied from base.",
+      "sent_at = base.sent_at + cycle * 3600 seconds.",
+      "reply_to_id (if base has one) = base.reply_to_id + cycle * 30, so a reply points into its own cycle."
+    ],
+    "check": "N = 10000 gives 333 full cycles plus 10 messages. Message id 10000 is a copy of message 10 with sent_at 2027-01-01T16:11:30Z. Message id 9990 replies to id 9988."
+  },
+  "runtime": {
+    "about": "What the native runtime stub answers.",
+    "platform": "windows",
+    "window_maximised": false
+  }
+}
