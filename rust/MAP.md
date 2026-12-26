@@ -86,7 +86,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `internal/chatcrypto/` | 202 | B | gated (`chatcrypto-rs`, through an adapter; the key file by the tests of `noxa-chatcrypto`) |
 | 0 | `internal/defaultavatars/` | 18 | C | todo |
 | 0 | `internal/e2ee/` | 219 | B | gated (`e2ee-rs`, through an adapter; `GenerateX25519` by the tests of `noxa-e2ee`) |
-| 0 | `internal/e2ee/olmdir/` | 309 | B | todo |
+| 0 | `internal/e2ee/olmdir/` | 309 | B | blocked: ported, all 4,071 cases match, the gate fails `literals` (branch `rust-laneb-2-blocked-olmdir`, see `rust/BRIDGE.md`) |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
 | 0 | `internal/logging/` | 31 | C | todo |

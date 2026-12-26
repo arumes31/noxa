@@ -235,6 +235,37 @@ differ from Go exactly there while the gate passes. So for each parameter:
   differences from Go"): the zero value of a type with a constructor, a nil
   pointer, a string that is not valid UTF-8, an input on which Go panics.
 
+### `internal/e2ee/olmdir/`: blocked on `literals`
+
+Ported on the branch `rust-laneb-2-blocked-olmdir` (`noxa-olmdir`,
+`rust/olmdir-rs`), not merged. 4,071 recorded cases (2,080 own, 1,991
+generated), all match; 719 lines of Rust for 476 lines of Go (1.5x); every
+gate check passes but one:
+
+    FAIL  literals  6 recorded values are written into the port, and the
+    original spells out none of them: "noxa-olm-directory-v1",
+    "noxa-olm-v1", "tls-sha256:", "invalid Olm directory bundle",
+    "noxa-olm-reset-v1", 1 more
+
+The check takes a text that is a whole value in the recording, as an
+argument or as a result, and a literal in the port or its product crate,
+and asks whether the original spells it out. For an adapter unit "the
+original" is the adapter folder alone: the Go package that does spell
+these texts out, `internal/e2ee/olmdir`, is not read. One such text passes
+(`e2ee-rs`: "noxa-dm-key-v1:"), three fail (the first `chatcrypto`
+adapter).
+
+Here the texts are the protocol: every valid bundle carries
+`"version": "noxa-olm-directory-v1"` and `"protocol": "noxa-olm-v1"`,
+every valid reset `"version": "noxa-olm-reset-v1"` and a reason of "lost"
+or "restored", and the port must compare with them. Two of the six could
+go ("invalid Olm directory bundle" is a result only of `PackageConstants`,
+"tls-sha256:" alone is one input); four cannot without recording no valid
+bundle. So the check cannot be met by an adapter for this unit. The ways
+out are the owner's: a decision that lets `literals` read the Go unit an
+adapter wraps, or `// recorded-literal:` (at most two, so not enough
+here). Nothing was waived, and the inputs were not thinned.
+
 ### The snapshot of generated inputs
 
 `inputs/generated.jsonl` is made once: `rust-anything record` with its
