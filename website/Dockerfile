@@ -1,8 +1,8 @@
 # The validated static artifact is the only application content in this image.
-FROM caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 # Port 8080 needs no privileged file capability. Leaving the base image's
 # capability on the binary prevents exec when the runtime drops all capabilities.
-RUN setcap -r /usr/bin/caddy
+RUN apk add --no-cache 'busybox>=1.37.0-r35' 'busybox-binsh>=1.37.0-r35' 'ssl_client>=1.37.0-r35' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' && setcap -r /usr/bin/caddy
 COPY Caddyfile /etc/caddy/Caddyfile
 COPY public/ /srv/
 USER 10001:10001

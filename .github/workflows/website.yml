@@ -87,8 +87,8 @@ jobs:
         id: meta
         shell: bash
         run: echo "repo=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      # Every event smoke-tests the locally loaded image BEFORE anything is
-      # published; the publish job below rebuilds from the same cache.
+      # Every event smoke-tests the locally loaded image. The main-only
+      # publisher independently verifies its actual immutable registry image.
       - name: Build website image for testing
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -146,26 +146,122 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish website image
+      - name: Build registry candidate (not a deployment tag)
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: website
           file: website/Dockerfile
+          platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/${{ steps.meta.outputs.repo }}-website:sha-${{ github.sha }}
+            ghcr.io/${{ steps.meta.outputs.repo }}-website:candidate-${{ github.run_id }}-${{ github.run_attempt }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=website
           provenance: true
           sbom: true
-      - name: Export published image for deployment
+      - name: Resolve exact registry candidate
+        shell: bash
+        id: candidate
+        env:
+          REPO: ghcr.io/${{ steps.meta.outputs.repo }}-website
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          image="ghcr.io/${{ steps.meta.outputs.repo }}-website:sha-${{ github.sha }}"
-          docker pull "$image"
-          docker save "$image" | gzip > "$RUNNER_TEMP/noxa-website-image.tar.gz"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image="$REPO@$DIGEST"
+          docker buildx imagetools inspect --raw "$image" > "$RUNNER_TEMP/website-index.json"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/website-index.json" | cut -d ' ' -f 1)" = "$DIGEST"
+          # The published index must include exactly one runnable Linux/AMD64
+          # child and its provenance/SBOM attestation manifest.
+          child="$(jq -er '
+            [.manifests[] | select(.platform.os != "unknown" and .platform.architecture != "unknown")] as $images
+            | select(($images | length) == 1 and $images[0].platform.os == "linux" and $images[0].platform.architecture == "amd64")
+            | $images[0].digest
+          ' "$RUNNER_TEMP/website-index.json")"
+          [[ "$child" =~ ^sha256:[0-9a-f]{64}$ ]]
+          attestation="$(jq -er --arg child "$child" '
+            [.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest"
+              and .annotations["vnd.docker.reference.digest"] == $child)] as $matches
+            | select(($matches | length) == 1) | $matches[0].digest
+          ' "$RUNNER_TEMP/website-index.json")"
+          [[ "$attestation" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect --raw "$REPO@$attestation" > "$RUNNER_TEMP/website-attestation.json"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/website-attestation.json" | cut -d ' ' -f 1)" = "$attestation"
+          jq -e '
+            [.layers[].annotations["in-toto.io/predicate-type"]] as $types
+            | ($types | index("https://spdx.dev/Document")) != null
+              and any($types[]; type == "string" and startswith("https://slsa.dev/provenance/"))
+          ' "$RUNNER_TEMP/website-attestation.json"
+          runtime="$REPO@$child"
+          docker pull --platform linux/amd64 "$runtime"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "runtime=$runtime" >> "$GITHUB_OUTPUT"
+      - name: Scan exact registry candidate
+        shell: bash
+        env:
+          RUNTIME: ${{ steps.candidate.outputs.runtime }}
+        run: |
+          curl --fail --silent --show-error --location \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz \
+            -o "$RUNNER_TEMP/trivy.tar.gz"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+          echo "ced1c210b96d6c27142c6d08b2abcd5a818cc3248c9d98deb23e8f93ed39ac37  $RUNNER_TEMP/trivy" | sha256sum --check
+          "$RUNNER_TEMP/trivy" image --image-src remote --platform linux/amd64 \
+            --scanners vuln --list-all-pkgs --severity HIGH,CRITICAL --format json \
+            --output "$RUNNER_TEMP/website-scan.json" "$RUNTIME"
+          jq -e '
+            any(.Results[]; .Type == "alpine" and (.Packages | length) > 0)
+              and any(.Results[]; .Type == "gobinary" and (.Packages | length) > 0)
+          ' "$RUNNER_TEMP/website-scan.json"
+          jq -r '.Results[] | .Vulnerabilities[]? | [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "")] | @tsv' "$RUNNER_TEMP/website-scan.json"
+          jq -e 'all(.Results[] | .Vulnerabilities[]?; .Severity != "CRITICAL")' "$RUNNER_TEMP/website-scan.json"
+      - name: Check exact registry image responses
+        shell: bash
+        env:
+          RUNTIME: ${{ steps.candidate.outputs.runtime }}
+        run: |
+          docker run --pull=never --platform linux/amd64 -d --name website --read-only --tmpfs /data:uid=10001,gid=10001 --tmpfs /config:uid=10001,gid=10001 --cap-drop ALL --security-opt no-new-privileges:true -p 127.0.0.1:8080:8080 "$RUNTIME"
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent http://127.0.0.1:8080/ >/dev/null; then break; fi
+            echo "Waiting for website (attempt $attempt/20)"
+            sleep 1
+          done
+          curl --fail --silent --show-error http://127.0.0.1:8080/ >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/guides/server-setup/ -o "$RUNNER_TEMP/website-guide.html"
+          grep -q 'Initialize the database' "$RUNNER_TEMP/website-guide.html"
+          curl --fail --silent --show-error http://127.0.0.1:8080/robots.txt -o "$RUNNER_TEMP/website-robots.txt"
+          grep -q 'sitemap.xml' "$RUNNER_TEMP/website-robots.txt"
+          curl --fail --silent --show-error http://127.0.0.1:8080/sitemap.xml -o "$RUNNER_TEMP/website-sitemap.xml"
+          grep -q '/guides/server-setup/' "$RUNNER_TEMP/website-sitemap.xml"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/package.json)" = 404
+      - name: Preserve website startup diagnostics
+        if: failure()
+        run: docker logs website || true
+
+      - name: Publish verified registry index and export deployment image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.candidate.outputs.image }}
+          RUNTIME: ${{ steps.candidate.outputs.runtime }}
+          TAG: ghcr.io/${{ steps.meta.outputs.repo }}-website:sha-${{ github.sha }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          # A single index source is carbon-copied; compare raw manifest bytes
+          # so provenance/SBOM and the exact tested image remain bound.
+          docker buildx imagetools create --dry-run "$IMAGE" > "$RUNNER_TEMP/website-promotion.json"
+          # buildx dry-run appends a newline; compare its exact input plus that newline.
+          { cat "$RUNNER_TEMP/website-index.json"; printf '\n'; } | cmp - "$RUNNER_TEMP/website-promotion.json"
+          docker buildx imagetools create --tag "$TAG" "$IMAGE"
+          published="sha256:$(docker buildx imagetools inspect --raw "$TAG" | sha256sum | cut -d ' ' -f 1)"
+          test "$published" = "$DIGEST"
+          docker tag "$RUNTIME" "$TAG"
+          docker save "$TAG" | gzip > "$RUNNER_TEMP/noxa-website-image.tar.gz"
+          printf '%s\n' "$IMAGE" > "$RUNNER_TEMP/noxa-website-image.ref"
           (cd "$RUNNER_TEMP" && sha256sum noxa-website-image.tar.gz > noxa-website-image.sha256)
+          printf "Verified website deployment reference: \`%s\`\n" "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
       - name: Retain deployment image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -173,4 +269,8 @@ jobs:
           path: |
             ${{ runner.temp }}/noxa-website-image.tar.gz
             ${{ runner.temp }}/noxa-website-image.sha256
+            ${{ runner.temp }}/noxa-website-image.ref
+            ${{ runner.temp }}/website-index.json
+            ${{ runner.temp }}/website-attestation.json
+            ${{ runner.temp }}/website-scan.json
           retention-days: 7
