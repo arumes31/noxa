@@ -94,6 +94,17 @@ passes again. So far: `safecast-rs` (ADR-009).
   Go also returns the bytes decoded before it (`"AAAA!"`: 3 bytes and
   `CorruptInputError(4)`). No ported caller reads those bytes.
 
+- `noxa-tlscert`: a certificate it makes has the same fields as Go's and
+  its three extensions in another order (names, key usage, extended key
+  usage; Go: key usage, extended key usage, names). The key exchange groups
+  are Go's three in Go's order. A client of rustls sends them in that
+  order; a Go client sends its groups in an order of crypto/tls, whatever
+  its list says (for these three it is the same order). Error
+  texts are Go's where the package or the port's copy of `tls.X509KeyPair`
+  decides; the texts of the system and of the certificate and key parsers
+  are the libraries'. Base64 in a PEM file is read strictly, where Go takes
+  a last character with unused bits set. Host names are `&str`.
+
 ## Verification crates
 
 | Crate | Go unit | Product crate | Cases | State |
@@ -130,7 +141,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | todo |
 | 0 | `internal/state/` | 855 | C | todo |
-| 0 | `internal/tlscert/` | 256 | C | todo |
+| 0 | `internal/tlscert/` | 256 | C | golden (158 lines) |
 | 0 | `internal/traffic/` | 306 | C | todo |
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
 | 0 | `internal/updatepatch/` | 61 | C | golden (99 lines) |

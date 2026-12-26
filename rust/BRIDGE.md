@@ -298,6 +298,19 @@ clocks, randomness, or a result that is right without being the same bytes).
 5. Where the crate carries copies of files of the Go package,
    `rust/golden/<unit>/copies.txt` names both folders in one line, and
    `golden.sh` fails when they do not hold the same files.
+6. Where Go makes something that is not the same bytes twice and that
+   should not be committed (a private key), `gen.go` leaves it in the
+   folder `NOXA_GOLDEN_IN` on the run that is compared with `golden.txt`,
+   and the test reads it from there. `golden.sh` gives every unit a fresh
+   folder. A test that is run without it repeats the other lines and must
+   not print the count of all of them.
+
+One check of `golden.sh` is not about one unit. Before the units it
+reads `cargo tree` of the workspace: the package `ring` anywhere in it
+fails, whoever asks for it, and so does a rustls without its feature
+`aws_lc_rs` (ADR-012: one TLS provider). `Cargo.lock` still names
+`ring`: a lock file lists every optional dependency, and rustls, rcgen and
+rustls-webpki have it as one. It is not in the tree and is not built.
 
 `golden.sh` also fails when a lane C row of the map says `golden` and there
 is no folder, when a folder has no such row or no test, and when a lane C
@@ -308,7 +321,9 @@ a part is ported; the check is the same and the unit is not done.
 The script starts with a test of itself, as `parity.sh` does: a small map
 must be read as meant (which rows are lane C, their names, which states
 name a number of lines, which states are refused), and the count of a test
-must only be taken from a line of the test's own.
+must only be taken from a line of the test's own. A tree of crates with
+aws-lc-rs alone must pass and one with ring, with a rustls that has no
+`aws_lc_rs`, or without rustls must not.
 
 What this does not have, compared with the gate of lanes A and B: no canary
 (nothing shows that a wrong port would fail, beyond the self-test and the
@@ -335,6 +350,13 @@ Tried by breaking it on purpose (the script must exit 1):
 | The map says 98 lines, `todo` with a folder, or `gated` for a lane C unit | fails, each with its own text |
 | `create` does not write the dictionary id; `apply` ignores the output limit; `get` picks the next picture | the test fails |
 | The test writes a patch without its last byte | "Go does not take what the port made" |
+| `ring` added to a crate, the lock file updated | "the package ring is in the tree" |
+| The same, the lock file not updated | "cargo tree failed", "no rustls in the tree", and every test fails |
+| The test of `tlscert` is run without `NOXA_GOLDEN_IN` and `NOXA_GOLDEN_OUT` | "golden.txt has 158 lines and the test repeated 'none'" |
+| Without `NOXA_GOLDEN_IN` only | the test fails (it writes nothing for Go without Go's files) |
+| `tlscert`: valid one day longer; the key under the label "PRIVATE KEY"; the key file with mode 0644 | the test fails on its own description of the pair |
+| `tlscert`: X25519 before the hybrid group; the provider keeps the default groups of aws-lc-rs | the test fails on the line `curves` |
+| `tlscert`: the test reports another fingerprint than the one of its pair; it does not write `handshakes.txt` | "Go does not take what the port made" |
 
 Where the Go code needs a database, a socket or a real clock, the program
 uses the fakes the Go tests already use (`rules` has an in-memory settings
@@ -585,6 +607,117 @@ text: a version that is not UTF-8. Go takes any bytes, so the line could
 not be repeated. `DECLARED_RELEASE` is
 written out in the port, and the first line of `golden.txt` is Go's: after
 a change of the release line `golden.sh` fails until both follow.
+
+### `internal/tlscert/`
+
+The requirement: a certificate with its key made by Go loads in Rust with
+the same fingerprint, one made by Rust loads in Go, each side takes the
+other's TLS handshake, and both negotiate the hybrid group
+X25519MLKEM768. The certificate bytes are never the same twice (a new key
+and serial number), so a line of `golden.txt` describes a pair of files by
+what does not change.
+
+The port (`noxa-tlscert`) follows ADR-012, item 3: rustls 0.23.49
+(Apache-2.0 OR ISC OR MIT) with its feature `aws_lc_rs` and without its
+default features, so the provider is aws-lc-rs 1.20.0 (ISC AND (Apache-2.0
+OR ISC); aws-lc-sys 0.48.0 compiles AWS-LC with the C compiler of the build
+machine). The certificate is made by rcgen 0.14.12 (MIT OR Apache-2.0,
+features `crypto` and `aws_lc_rs`), read by x509-parser 0.18.1 (MIT OR
+Apache-2.0; nom 7.1.3, MIT), hashed by sha2 0.11.3 (MIT OR Apache-2.0),
+with the times of `time` 0.3.55 (MIT OR Apache-2.0). `provider()` is the
+provider every noxa TLS endpoint takes: rustls reads the key exchange
+groups from the provider, so that is where Go's `CurvePreferences` lives
+(`curve_preferences()`: X25519MLKEM768, X25519, P-256). rcgen writes a key
+as PKCS #8 only; the SEC 1 form Go writes ("EC PRIVATE KEY") comes from
+aws-lc-rs. PEM is read by a port of Go's `pem.Decode` and written as
+`pem.EncodeToMemory` writes it, and a pair is checked by a port of
+`tls.X509KeyPair` with its texts.
+
+No private key is committed. `gen.go` makes Go's pairs on every run and,
+with `NOXA_GOLDEN_IN` set (`golden.sh` sets it for every unit), leaves them
+in that folder for the test. Without it the test repeats the lines that
+need no file and prints "N of M lines", which `golden.sh` does not take.
+
+`golden.txt` (158 lines):
+
+- 8 lines `fingerprint` and 1 line `curves`.
+- 8 lines `make`: `Ensure` on an empty folder in three layouts (default
+  names, both files named, the key in a folder of its own that is not
+  there) with host lists (none, repeated, empty, upper case, not ASCII,
+  IP addresses in both forms, an IPv4 address written as IPv6). A line is the description of
+  the pair: the PEM block types and that each file is one block written
+  as Go writes it, the modes of the files and folders, no file left over,
+  version, the length of the serial number, signature algorithm, issuer
+  and subject as bytes and as text, the validity relative to the call
+  (one hour before, 3650 days), public key, key usage, extended key usage,
+  CA or not, the names, the extensions sorted with their bytes, the form
+  of the key, and that `tls.X509KeyPair` takes the pair. The Rust test
+  makes its own pair and must describe it in the same words.
+- 60 lines `load`: files Go made or an operator could bring, loaded by
+  `Ensure`: the key as SEC 1, PKCS #8 and under other labels, RSA,
+  Ed25519 and P-384 keys, a chain, text and other blocks around the
+  certificate, CRLF, PEM headers, modes, one file of the two missing, a
+  folder in the place of a file, a key that is too large or too open, no
+  PEM, the files swapped, a key of another certificate, an X25519 key,
+  broken DER and broken PEM. An accepted pair has the same description
+  and the fingerprint Go returned; a refused one has the error.
+- 69 lines `expires` and 4 lines `leaf`: `ExpiresBy` one nanosecond
+  before, at and after `NotAfter` for 23 loaded pairs, and what `Leaf`,
+  `NotAfter`, `ExpiresBy` and `Fingerprint` say for a chain that is empty
+  or not a certificate.
+- 8 lines `handshake`: a TLS 1.3 handshake of two Go endpoints with the
+  pinned groups on the server and a list of groups on the client, and the
+  group they agree on or that they do not. The Rust test repeats each one
+  in memory with two rustls endpoints, then with its client against a Go
+  server (`gen.go -serve`) and with a Go client (`gen.go -dial`) against
+  its server, over TCP on the loopback address, and writes the 16 results
+  to `handshakes.txt`. Both sides report the group, and both must report
+  the one of the line: 4588 (X25519MLKEM768) on the two lines where the
+  client has it, one of them with X25519 listed first.
+
+`gen.go -verify` reads back the 8 pairs the port made: Go describes each
+in the words of its own, with the validity taken from the two times the
+test wrote around its call; `Ensure` loads it and returns the fingerprint
+the port returned; and `handshakes.txt` must have the 16 results.
+
+Differences that stay, each also in the map:
+
+- The order of the three extensions (rcgen: names, key usage, extended
+  key usage; Go: key usage, extended key usage, names). The description
+  sorts them.
+- The order in which a client offers its groups. A Go client sends them
+  in an order of crypto/tls (the hybrid groups, P-384, X25519, P-256)
+  whatever the order of its `CurvePreferences`, so a handshake line is
+  Go's answer for a set of groups. A client of rustls sends the groups of
+  its provider as they are listed, with a key share for the first. For
+  the pinned list both orders are the same. For the golden lines the
+  test's client sorts its groups as Go does; after them the test sends
+  four lists as they are (P-256 before X25519 and the reverse, X25519
+  before the hybrid group, the pinned list) to its own server and to
+  Go's, and both servers answer alike: the hybrid group when it is
+  listed, otherwise the first of the list. The rules behind that are not
+  the same code (Go's server: its own order, groups with a key share
+  first, then hybrid groups first; rustls 0.23: hybrid groups first, then
+  the client's order), and a client that lists one classical group first
+  and sends its key share for another was not tried.
+- Error texts. The text of the package is the same up to the colon. Of
+  what follows, the port repeats the texts of `tls.X509KeyPair` it decides
+  itself (not "tls: found unknown private key type in PKCS#8 wrapping" and
+  "tls: unknown public key algorithm", which cannot happen with the key
+  types rustls reads) and the texts for a key file (not a regular file,
+  too open, too large). The texts of the system and of the parsers of
+  certificates and keys are the libraries'; the test wants the same kind
+  of error there and does not compare the text.
+- Base64 in a PEM block is decoded strictly. Go takes a last character
+  whose unused bits are set; the port refuses that block.
+- Host names are `&str`; Go takes any bytes. The validity is counted from
+  one reading of the clock where Go reads it twice.
+
+What it cannot reach: the errors "creating TLS dir", "creating TLS key
+dir", "writing private key", "writing certificate", "generating" and
+"marshaling private key" (a folder that cannot be made, a full disk, a
+random source that fails), and Windows, where the modes are not checked;
+the golden test runs on Unix only.
 
 ### What a waiver does not do
 
