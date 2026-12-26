@@ -119,6 +119,9 @@ impl<'a> Decoder<'a> {
         if ihdr[10] != 0 || ihdr[11] != 0 || ihdr[12] > 1 || width <= 0 || height <= 0 {
             return None;
         }
+        // Go's "dimension overflow": a pixel can be 8 bytes, and their
+        // number times 8 must fit its `int`, of 64 bits here.
+        (i64::from(width) * i64::from(height)).checked_mul(8)?;
         self.color = Some(match (ihdr[8], ihdr[9]) {
             (1 | 2 | 4 | 8 | 16, 0) => Format::Gray,
             (8 | 16, 2) => Format::TrueColor,

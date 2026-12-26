@@ -244,4 +244,14 @@ func main() {
 			}
 		}
 	}
+	// Sizes around Go's "dimension overflow" (the pixels times 8 must fit an
+	// int of 64 bits: fewer than 1<<60), no size and sizes below zero.
+	for _, size := range [][2]uint32{
+		{1 << 30, 1 << 30}, {1<<30 - 1, 1 << 30}, {1 << 30, 1<<30 - 1}, {1<<30 + 1, 1 << 30}, {1<<30 + 1, 1<<30 - 1},
+		{1<<31 - 1, 1 << 29}, {1<<31 - 1, 1<<29 + 1}, {1 << 29, 1<<31 - 1}, {1<<31 - 1, 1<<31 - 1}, {1<<31 - 1, 1}, {1, 1<<31 - 1},
+		{0, 0}, {0, 1}, {1, 0}, {1 << 31, 1}, {1, 1 << 31}, {1 << 31, 1 << 31}, {1<<32 - 1, 1<<32 - 1}, {1<<32 - 1, 1}, {1, 1<<32 - 1},
+	} {
+		emit(file(ihdr(size[0], size[1], 8, 0, 0), iend))
+		emit(file(ihdr(size[0], size[1], 16, 6, 1), iend))
+	}
 }

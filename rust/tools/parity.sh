@@ -11,6 +11,7 @@ cd "$(dirname "$0")/../.."
 # Tables generated from Go must be what the Go release in go.mod produces.
 go run rust/crates/noxa-gocompat-strconv/gen/isprint.go | diff -q - rust/crates/noxa-gocompat-strconv/src/isprint_table.rs
 go run rust/crates/noxa-gocompat-ed25519/gen/vectors.go | diff -q - rust/crates/noxa-gocompat-ed25519/tests/vectors.txt
+go run rust/crates/noxa-gocompat-png/tests/corpus.go | diff -q - rust/crates/noxa-gocompat-png/tests/corpus.txt
 
 # The feature `deterministic-for-parity` lets a verification crate give a
 # product crate its random bytes. Product code never turns it on: it may be
