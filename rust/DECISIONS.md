@@ -49,7 +49,7 @@ verification crate depends on by path. So:
   `internal/updatemanifest`).
 - Go standard library behaviour is one crate per Go package:
   `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
-  `noxa-gocompat-time`.
+  `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`.
 - The tests of product crates are in `tests/`.
 - A unit the bridge cannot carry gets a Go adapter in its verification
   crate's `testdata/` (`rust/BRIDGE.md`).

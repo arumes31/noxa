@@ -578,7 +578,7 @@ So the layout decides what a unit pays for:
   for the first.
 - Go standard library behaviour is one crate per Go package:
   `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
-  `noxa-gocompat-time`. A unit depends only on the packages it uses.
+  `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`. A unit depends only on the packages it uses.
 - Tests of product crates are in `tests/`, not in `#[cfg(test)]` modules.
 
 A unit's count still moves when a crate it uses grows. `updatemanifest`
