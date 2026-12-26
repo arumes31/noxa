@@ -58,8 +58,10 @@ odd_marks() {
 # The file $1 (stdin when there is none) without the digest of the
 # rust-anything binary that recorded: two builds of one release differ in
 # it, and the release and the target stay. Fails unless it is one line.
+# Ends with a line "end": $(...) drops empty lines at the end, and they
+# are compared too.
 without_tool_digest() {
-  awk '/^    "sha256": "[0-9a-f]+",?$/ { n++; next } { print } END { exit n != 1 }' "$@"
+  awk '/^    "sha256": "[0-9a-f]+",?$/ { n++; next } { print } END { if (n != 1) exit 1; print "end" }' "$@"
 }
 
 # rust/gate-open.txt: "<crate> <check name> <ADR-id> <detail>" per line.
@@ -153,7 +155,7 @@ selftest_got="$(printf 'pass\tsize\tx\nFAIL\tsize\tx\nskip\ttests\t0 tests, 0 as
 selftest_got="$(printf 'skip\tcanary\tskipped: only a plain string, number or boolean is changed, and no recorded call that must match answers with one\nskip\tcoverage\tx\n' | odd_marks framecrypt-rs | paste -sd, -)"
 [[ "$selftest_got" == 'skip coverage' ]]
 selftest_got="$(printf '{\n  "a": {\n    "sha256": "0a",\n    "t": 1\n  },\n  "x/sha256": "0a"\n}\n' | without_tool_digest | paste -sd' ' -)"
-[[ "$selftest_got" == '{   "a": {     "t": 1   },   "x/sha256": "0a" }' ]]
+[[ "$selftest_got" == '{   "a": {     "t": 1   },   "x/sha256": "0a" } end' ]]
 for bad in '{}' $'    "sha256": "0a",\n    "sha256": "0b"'; do
   if without_tool_digest <<<"$bad" > /dev/null; then
     echo "::error::self-test: a recorded-from.json without exactly one tool digest was accepted"
