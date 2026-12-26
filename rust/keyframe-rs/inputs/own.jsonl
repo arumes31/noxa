@@ -323,6 +323,8 @@
 {"fn":"FeedbackGate","args":[[{"NowSec":9223372036854775807,"NowNsec":0,"Backlog":1000000000},{"NowSec":1099511627776,"NowNsec":999999999,"Backlog":1000000000},{"NowSec":1099511627776,"NowNsec":999999999,"Backlog":1000000000},{"NowSec":1099511627776,"NowNsec":2999999999,"Backlog":1000000000}]]}
 {"fn":"FeedbackGate","args":[[{"NowSec":9223372036854775807,"NowNsec":0,"Backlog":1000000000},{"NowSec":9223371974719179007,"NowNsec":999999999,"Backlog":1000000000},{"NowSec":9223371974719179007,"NowNsec":999999999,"Backlog":1000000000},{"NowSec":9223371974719179007,"NowNsec":2999999999,"Backlog":1000000000}]]}
 {"fn":"FeedbackGate","args":[[{"NowSec":9223372036854775807,"NowNsec":0,"Backlog":1000000000},{"NowSec":9223372036854775807,"NowNsec":0,"Backlog":1000000000},{"NowSec":9223372036854775807,"NowNsec":0,"Backlog":1000000000},{"NowSec":9223372036854775807,"NowNsec":2000000000,"Backlog":1000000000}]]}
+{"fn":"FeedbackGate","args":[[{"NowSec":-62135596800,"NowNsec":1,"Backlog":250000000},{"NowSec":-62135596800,"NowNsec":2,"Backlog":1000000000}]]}
+{"fn":"FeedbackGate","args":[[{"NowSec":100,"NowNsec":-1,"Backlog":250000000},{"NowSec":102,"NowNsec":-2,"Backlog":1000000000},{"NowSec":99,"NowNsec":2999999999,"Backlog":1000000000},{"NowSec":104,"NowNsec":-1000000001,"Backlog":1000000000}]]}
 {"fn":"FeedbackGate","args":[null]}
 {"fn":"FeedbackGate","args":[[null]]}
 {"fn":"FeedbackGate","args":[[{},{"Backlog":1000000000},{"NowSec":null,"NowNsec":null,"Backlog":1000000000},null]]}

@@ -1,0 +1,15 @@
+[package]
+name = "noxa-gocompat-ed25519"
+description = "Go's crypto/ed25519 behaviour that ports must keep byte for byte"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", features = ["hazmat"] }
+sha2 = "0.11.3"
+
+[lints]
+workspace = true

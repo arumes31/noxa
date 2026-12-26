@@ -1,0 +1,641 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "testdata",
+  "unit": "authorization/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "authorization-rs",
+  "exports": [
+    {
+      "name": "Capabilities",
+      "file": "authorization/adapter.go",
+      "line": 28,
+      "params": [],
+      "returns": "({ Key: string; Group: string; English: string; German: string; Channel: boolean; Requires: string[] })[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]CapabilityInfo)",
+      "prototype": "func Capabilities() []CapabilityInfo"
+    },
+    {
+      "name": "StarterRoles",
+      "file": "authorization/adapter.go",
+      "line": 183,
+      "params": [],
+      "returns": "({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]Role)",
+      "prototype": "func StarterRoles() []Role"
+    },
+    {
+      "name": "MaxRoleIconBytes",
+      "file": "authorization/adapter.go",
+      "line": 192,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int)",
+      "prototype": "func MaxRoleIconBytes() int"
+    },
+    {
+      "name": "MaxRoleIconDimension",
+      "file": "authorization/adapter.go",
+      "line": 195,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int)",
+      "prototype": "func MaxRoleIconDimension() int"
+    },
+    {
+      "name": "MaxRoleIconImagesEncoded",
+      "file": "authorization/adapter.go",
+      "line": 198,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int)",
+      "prototype": "func MaxRoleIconImagesEncoded() int"
+    },
+    {
+      "name": "RoleIconImage",
+      "file": "authorization/adapter.go",
+      "line": 201,
+      "params": [
+        {
+          "name": "has",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "bool"
+        },
+        {
+          "name": "value",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func RoleIconImage(has bool, value string) string"
+    },
+    {
+      "name": "ErrAuthorizationUnavailable",
+      "file": "authorization/adapter.go",
+      "line": 210,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrAuthorizationUnavailable() error"
+    },
+    {
+      "name": "ErrAuthorizationBusy",
+      "file": "authorization/adapter.go",
+      "line": 211,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrAuthorizationBusy() error"
+    },
+    {
+      "name": "ErrLifecycleUnchanged",
+      "file": "authorization/adapter.go",
+      "line": 212,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrLifecycleUnchanged() error"
+    },
+    {
+      "name": "ErrEnforcementPending",
+      "file": "authorization/adapter.go",
+      "line": 213,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrEnforcementPending() error"
+    },
+    {
+      "name": "ErrRoleForbidden",
+      "file": "authorization/adapter.go",
+      "line": 214,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrRoleForbidden() error"
+    },
+    {
+      "name": "ErrRoleConflict",
+      "file": "authorization/adapter.go",
+      "line": 215,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrRoleConflict() error"
+    },
+    {
+      "name": "ErrRoleInvalid",
+      "file": "authorization/adapter.go",
+      "line": 216,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrRoleInvalid() error"
+    },
+    {
+      "name": "ErrRolesNotConfigured",
+      "file": "authorization/adapter.go",
+      "line": 217,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrRolesNotConfigured() error"
+    },
+    {
+      "name": "ErrRolesInactive",
+      "file": "authorization/adapter.go",
+      "line": 218,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrRolesInactive() error"
+    },
+    {
+      "name": "ErrIncompatibleAdministration",
+      "file": "authorization/adapter.go",
+      "line": 219,
+      "params": [],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ErrIncompatibleAdministration() error"
+    },
+    {
+      "name": "Evaluator",
+      "file": "authorization/adapter.go",
+      "line": 267,
+      "params": [
+        {
+          "name": "p",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "queries",
+          "ts_type": "({ Actor: int; Target: int; Channel: int; Role: int; Capability: string })[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]Query"
+        }
+      ],
+      "returns": "({ Decision: { Allowed: boolean; Reason: string; RoleIDs: int[]; ChannelID: int; Requirement: string; Revision: int }; HighestRole: int; EffectiveOverrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[]; CanManageMember: boolean; CanMoveMember: boolean; CanManageRole: boolean; CanManageChannelRole: boolean; MemberAppearance: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; Hoist: boolean })[]; RoleImage: string })[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]Answer, error)",
+      "prototype": "func Evaluator(p Policy, queries []Query) ([]Answer, error)"
+    },
+    {
+      "name": "Evaluate",
+      "file": "authorization/adapter.go",
+      "line": 296,
+      "params": [
+        {
+          "name": "p",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "userIDs",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]int64"
+        },
+        {
+          "name": "channelIDs",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]int64"
+        },
+        {
+          "name": "capabilities",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]string"
+        }
+      ],
+      "returns": "({ Allowed: boolean; Reason: string; RoleIDs: int[]; ChannelID: int; Requirement: string; Revision: int })[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]Decision, error)",
+      "prototype": "func Evaluate(p Policy, userIDs, channelIDs []int64, capabilities []string) ([]Decision, error)"
+    },
+    {
+      "name": "EvaluatorPolicy",
+      "file": "authorization/adapter.go",
+      "line": 314,
+      "params": [
+        {
+          "name": "p",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        }
+      ],
+      "returns": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Policy, error)",
+      "prototype": "func EvaluatorPolicy(p Policy) (Policy, error)"
+    },
+    {
+      "name": "BoundedPolicy",
+      "file": "authorization/adapter.go",
+      "line": 323,
+      "params": [
+        {
+          "name": "p",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "ctx",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "limit",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Policy, error)",
+      "prototype": "func BoundedPolicy(p Policy, ctx int, limit int) (Policy, error)"
+    },
+    {
+      "name": "ImpactDescendants",
+      "file": "authorization/adapter.go",
+      "line": 333,
+      "params": [
+        {
+          "name": "p",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "ctx",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "actorID",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "sourceID",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]int64, error)",
+      "prototype": "func ImpactDescendants(p Policy, ctx int, actorID, sourceID int64) ([]int64, error)"
+    },
+    {
+      "name": "RevokedReadScopes",
+      "file": "authorization/adapter.go",
+      "line": 343,
+      "params": [
+        {
+          "name": "before",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "after",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]int64, error)",
+      "prototype": "func RevokedReadScopes(before, after Policy) ([]int64, error)"
+    },
+    {
+      "name": "ApplyRoleChange",
+      "file": "authorization/adapter.go",
+      "line": 373,
+      "params": [
+        {
+          "name": "p",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "actorID",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "change",
+          "ts_type": "{ Kind: string; ExpectedRevision: int; Role: { ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] }; RoleID: int; RoleIDs: int[]; UserID: int; MemberUniqueID: string; Channel: { SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] }; KeepDeletionProtection: boolean }",
+          "optional": false,
+          "rest": false,
+          "native_type": "RoleChange"
+        }
+      ],
+      "returns": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Policy, error)",
+      "prototype": "func ApplyRoleChange(p Policy, actorID int64, change RoleChange) (Policy, error)"
+    },
+    {
+      "name": "ApplyChannelTreeChange",
+      "file": "authorization/adapter.go",
+      "line": 401,
+      "params": [
+        {
+          "name": "p",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "actorID",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "change",
+          "ts_type": "{ Kind: string; ExpectedRevision: int; ChannelID: int; ParentID: int; Temporary: boolean; Access: { SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] }; SyncToParent: boolean; HasOrderIndex: boolean; OrderIndex: int }",
+          "optional": false,
+          "rest": false,
+          "native_type": "TreeChange"
+        }
+      ],
+      "returns": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Policy, error)",
+      "prototype": "func ApplyChannelTreeChange(p Policy, actorID int64, change TreeChange) (Policy, error)"
+    },
+    {
+      "name": "PreviewChannelAccessInScope",
+      "file": "authorization/adapter.go",
+      "line": 455,
+      "params": [
+        {
+          "name": "ctx",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "p",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "actorID",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "change",
+          "ts_type": "{ Kind: string; ExpectedRevision: int; Role: { ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] }; RoleID: int; RoleIDs: int[]; UserID: int; MemberUniqueID: string; Channel: { SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] }; KeepDeletionProtection: boolean }",
+          "optional": false,
+          "rest": false,
+          "native_type": "RoleChange"
+        },
+        {
+          "name": "scopeID",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "userIDs",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]int64"
+        }
+      ],
+      "returns": "{ Revision: int; ChannelID: int; Members: ({ UserID: int; Changes: ({ Capability: string; Before: boolean; After: boolean })[]; Permissions: ({ Capability: string; Before: boolean; After: boolean })[] })[]; Roles: ({ RoleID: int; Name: string; Changes: ({ Capability: string; Before: boolean; After: boolean })[] })[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Impact, error)",
+      "prototype": "func PreviewChannelAccessInScope(ctx int, p Policy, actorID int64, change RoleChange, scopeID int64, userIDs []int64) (Impact, error)"
+    },
+    {
+      "name": "PreviewChannelTreeInScope",
+      "file": "authorization/adapter.go",
+      "line": 461,
+      "params": [
+        {
+          "name": "ctx",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "p",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "actorID",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "change",
+          "ts_type": "{ Kind: string; ExpectedRevision: int; ChannelID: int; ParentID: int; Temporary: boolean; Access: { SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] }; SyncToParent: boolean; HasOrderIndex: boolean; OrderIndex: int }",
+          "optional": false,
+          "rest": false,
+          "native_type": "TreeChange"
+        },
+        {
+          "name": "previewScopeID",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "userIDs",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]int64"
+        }
+      ],
+      "returns": "{ Revision: int; ChannelID: int; Members: ({ UserID: int; Changes: ({ Capability: string; Before: boolean; After: boolean })[]; Permissions: ({ Capability: string; Before: boolean; After: boolean })[] })[]; Roles: ({ RoleID: int; Name: string; Changes: ({ Capability: string; Before: boolean; After: boolean })[] })[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Impact, error)",
+      "prototype": "func PreviewChannelTreeInScope(ctx int, p Policy, actorID int64, change TreeChange, previewScopeID int64, userIDs []int64) (Impact, error)"
+    },
+    {
+      "name": "Authority",
+      "file": "authorization/adapter.go",
+      "line": 575,
+      "params": [
+        {
+          "name": "first",
+          "ts_type": "{ Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Policy"
+        },
+        {
+          "name": "steps",
+          "ts_type": "({ Op: int; Ctx: int; ActorID: int; ChannelID: int; Capability: string; Effect: { Kind: int; Text: string }; Nested: boolean; Change: { Kind: string; ExpectedRevision: int; Role: { ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] }; RoleID: int; RoleIDs: int[]; UserID: int; MemberUniqueID: string; Channel: { SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] }; KeepDeletionProtection: boolean }; CancelInCommit: boolean; HasValidate: boolean; Validate: { Kind: int; Text: string }; ExpectedRevision: int; Commit: { Kind: int; Text: string }; HasPolicy: boolean; Policy: { Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }; Storage: { Kind: int; Text: string }; Reconcile: { Kind: int; Text: string }; AdmittedUserID: int; HasNoLiveSession: boolean; NoLiveSession: boolean })[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]Step"
+        }
+      ],
+      "returns": "({ Error: string; Unavailable: boolean; Policy: { Revision: int; OwnerID: int; EveryoneID: int; DefaultMemberRoleID: int; Roles: ({ ID: int; Name: string; Position: int; Color: string; Icon: string; HasIconImage: boolean; IconImage: string; Hoist: boolean; Mentionable: boolean; DeletionProtected: boolean; Permissions: string[] })[]; Members: ({ UserID: int; RoleIDs: int[] })[]; Channels: ({ SystemKind: string; ChannelID: int; ParentID: int; Synced: boolean; Overrides: ({ RoleID: int; UserID: int; Capability: string; Effect: string })[] })[] }; Seen: int[]; Reconciled: int[]; Asked: int[]; Nested: string; Stored: int })[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]Outcome, error)",
+      "prototype": "func Authority(first Policy, steps []Step) ([]Outcome, error)"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

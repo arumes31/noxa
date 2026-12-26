@@ -1,0 +1,96 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "testdata",
+  "unit": "framecrypt/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "framecrypt-rs",
+  "exports": [
+    {
+      "name": "SplitAnnexB",
+      "file": "framecrypt/adapter.go",
+      "line": 17,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "int[][]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([][]byte)",
+      "prototype": "func SplitAnnexB(b []byte) [][]byte"
+    },
+    {
+      "name": "CanonicalH264",
+      "file": "framecrypt/adapter.go",
+      "line": 22,
+      "params": [
+        {
+          "name": "au",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "sps",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "pps",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "[int[], boolean]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte, bool, error)",
+      "prototype": "func CanonicalH264(au, sps, pps []byte) ([]byte, bool, error)"
+    },
+    {
+      "name": "Encryptor",
+      "file": "framecrypt/adapter.go",
+      "line": 70,
+      "params": [
+        {
+          "name": "random",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "calls",
+          "ts_type": "({ Op: string; Epoch: int; Kid: int; Data: int[]; SSRC: int; Timestamp: int })[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]Call"
+        }
+      ],
+      "returns": "({ Err: string; NoKey: boolean; Data: int[]; Epoch: int; OK: boolean })[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]Result)",
+      "prototype": "func Encryptor(random []byte, calls []Call) []Result"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

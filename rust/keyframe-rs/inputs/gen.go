@@ -154,6 +154,11 @@ func main() {
 		}
 	}
 
+	// One nanosecond after the zero time is a time like any other, and
+	// nanoseconds below zero and above a second count into the seconds.
+	lifeFar(far{zeroSec, 1, limit}, far{zeroSec, 2, second})
+	lifeFar(far{100, -1, limit}, far{102, -2, second}, far{99, 3*second - 1, second}, far{104, -1_000_000_001, second})
+
 	// What the bridge does with no list, with a step that is null and with
 	// one without its fields: Go leaves them at zero.
 	fmt.Println(`{"fn":"FeedbackGate","args":[null]}`)

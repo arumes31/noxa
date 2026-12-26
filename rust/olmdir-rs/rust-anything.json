@@ -1,0 +1,662 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "testdata",
+  "unit": "olmdir/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "olmdir-rs",
+  "exports": [
+    {
+      "name": "PackageConstants",
+      "file": "olmdir/adapter.go",
+      "line": 30,
+      "params": [],
+      "returns": "{ Version: string; Protocol: string; MaxKeys: int; MaxBytes: int; MaxLifetime: int; DeliveryGrace: int; ResetVersion: string; MaxResetChainPages: int; ErrInvalid: string }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Constants)",
+      "prototype": "func PackageConstants() Constants"
+    },
+    {
+      "name": "ServerBinding",
+      "file": "olmdir/adapter.go",
+      "line": 39,
+      "params": [
+        {
+          "name": "verifiedFingerprint",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ServerBinding(verifiedFingerprint string) (string, error)"
+    },
+    {
+      "name": "ValidText",
+      "file": "olmdir/adapter.go",
+      "line": 44,
+      "params": [
+        {
+          "name": "s",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(bool)",
+      "prototype": "func ValidText(s string) bool"
+    },
+    {
+      "name": "KeyNumber",
+      "file": "olmdir/adapter.go",
+      "line": 47,
+      "params": [
+        {
+          "name": "id",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int64, error)",
+      "prototype": "func KeyNumber(id string) (int64, error)"
+    },
+    {
+      "name": "ValidCurve",
+      "file": "olmdir/adapter.go",
+      "line": 50,
+      "params": [
+        {
+          "name": "s",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(bool)",
+      "prototype": "func ValidCurve(s string) bool"
+    },
+    {
+      "name": "ValidSigning",
+      "file": "olmdir/adapter.go",
+      "line": 53,
+      "params": [
+        {
+          "name": "s",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(bool)",
+      "prototype": "func ValidSigning(s string) bool"
+    },
+    {
+      "name": "BundleTranscript",
+      "file": "olmdir/adapter.go",
+      "line": 109,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "{ version: string; protocol: string; server: string; principal: string; device_id: string; account_epoch: int; generation: int; issued_at: int; expires_at: int; identity: string; signing: string; one_time_keys: ({ id: string; key: string })[]; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Bundle"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte, error)",
+      "prototype": "func BundleTranscript(b Bundle) ([]byte, error)"
+    },
+    {
+      "name": "BundleVerify",
+      "file": "olmdir/adapter.go",
+      "line": 112,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "{ version: string; protocol: string; server: string; principal: string; device_id: string; account_epoch: int; generation: int; issued_at: int; expires_at: int; identity: string; signing: string; one_time_keys: ({ id: string; key: string })[]; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Bundle"
+        },
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "server",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "principal",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "device",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "now",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        }
+      ],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func BundleVerify(b Bundle, key []byte, server, principal, device string, now int64) error"
+    },
+    {
+      "name": "BundleVerifyClaim",
+      "file": "olmdir/adapter.go",
+      "line": 117,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "{ version: string; protocol: string; server: string; principal: string; device_id: string; account_epoch: int; generation: int; issued_at: int; expires_at: int; identity: string; signing: string; one_time_keys: ({ id: string; key: string })[]; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Bundle"
+        },
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "server",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "principal",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "device",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "pinnedIdentity",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "claimedID",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "now",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        }
+      ],
+      "returns": "{ id: string; key: string }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Key, error)",
+      "prototype": "func BundleVerifyClaim(b Bundle, key []byte, server, principal, device, pinnedIdentity, claimedID string, now int64) (Key, error)"
+    },
+    {
+      "name": "BundleSign",
+      "file": "olmdir/adapter.go",
+      "line": 124,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "{ version: string; protocol: string; server: string; principal: string; device_id: string; account_epoch: int; generation: int; issued_at: int; expires_at: int; identity: string; signing: string; one_time_keys: ({ id: string; key: string })[]; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Bundle"
+        },
+        {
+          "name": "noxaDeviceKey",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "{ version: string; protocol: string; server: string; principal: string; device_id: string; account_epoch: int; generation: int; issued_at: int; expires_at: int; identity: string; signing: string; one_time_keys: ({ id: string; key: string })[]; signature: int[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Bundle, error)",
+      "prototype": "func BundleSign(b Bundle, noxaDeviceKey []byte) (Bundle, error)"
+    },
+    {
+      "name": "BundleVerifyEvidence",
+      "file": "olmdir/adapter.go",
+      "line": 130,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "{ version: string; protocol: string; server: string; principal: string; device_id: string; account_epoch: int; generation: int; issued_at: int; expires_at: int; identity: string; signing: string; one_time_keys: ({ id: string; key: string })[]; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Bundle"
+        },
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "server",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "principal",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "device",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func BundleVerifyEvidence(b Bundle, key []byte, server, principal, device string) error"
+    },
+    {
+      "name": "BundleVerifyReservedClaim",
+      "file": "olmdir/adapter.go",
+      "line": 136,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "{ version: string; protocol: string; server: string; principal: string; device_id: string; account_epoch: int; generation: int; issued_at: int; expires_at: int; identity: string; signing: string; one_time_keys: ({ id: string; key: string })[]; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Bundle"
+        },
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "server",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "principal",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "device",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "pinnedIdentity",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "claimedID",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "claimUntil",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "now",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        }
+      ],
+      "returns": "{ id: string; key: string }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Key, error)",
+      "prototype": "func BundleVerifyReservedClaim(b Bundle, key []byte, server, principal, device, pinnedIdentity, claimedID string, claimUntil, now int64) (Key, error)"
+    },
+    {
+      "name": "PublicationDigest",
+      "file": "olmdir/adapter.go",
+      "line": 142,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "{ version: string; protocol: string; server: string; principal: string; device_id: string; account_epoch: int; generation: int; issued_at: int; expires_at: int; identity: string; signing: string; one_time_keys: ({ id: string; key: string })[]; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Bundle"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func PublicationDigest(b Bundle) (string, error)"
+    },
+    {
+      "name": "ResetTranscript",
+      "file": "olmdir/adapter.go",
+      "line": 164,
+      "params": [
+        {
+          "name": "r",
+          "ts_type": "{ version: string; server: string; principal: string; device: string; transition_id: string; old_epoch: int; old_identity: string; old_signing: string; new_epoch: int; new_identity: string; new_signing: string; generation: int; publication_digest: string; reason: string; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Reset"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte, error)",
+      "prototype": "func ResetTranscript(r Reset) ([]byte, error)"
+    },
+    {
+      "name": "ResetSign",
+      "file": "olmdir/adapter.go",
+      "line": 167,
+      "params": [
+        {
+          "name": "r",
+          "ts_type": "{ version: string; server: string; principal: string; device: string; transition_id: string; old_epoch: int; old_identity: string; old_signing: string; new_epoch: int; new_identity: string; new_signing: string; generation: int; publication_digest: string; reason: string; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Reset"
+        },
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "{ version: string; server: string; principal: string; device: string; transition_id: string; old_epoch: int; old_identity: string; old_signing: string; new_epoch: int; new_identity: string; new_signing: string; generation: int; publication_digest: string; reason: string; signature: int[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Reset, error)",
+      "prototype": "func ResetSign(r Reset, key []byte) (Reset, error)"
+    },
+    {
+      "name": "ResetVerify",
+      "file": "olmdir/adapter.go",
+      "line": 173,
+      "params": [
+        {
+          "name": "r",
+          "ts_type": "{ version: string; server: string; principal: string; device: string; transition_id: string; old_epoch: int; old_identity: string; old_signing: string; new_epoch: int; new_identity: string; new_signing: string; generation: int; publication_digest: string; reason: string; signature: int[] }",
+          "optional": false,
+          "rest": false,
+          "native_type": "Reset"
+        },
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "server",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "principal",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "device",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "epoch",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "identity",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "signing",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "void",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(error)",
+      "prototype": "func ResetVerify(r Reset, key []byte, server, principal, device string, epoch int64, identity, signing string) error"
+    },
+    {
+      "name": "Receipt",
+      "file": "olmdir/adapter.go",
+      "line": 189,
+      "params": [
+        {
+          "name": "r",
+          "ts_type": "{ server: string; device: string; transition_id: string; account_epoch: int; digest: string; publication_digest: string }",
+          "optional": false,
+          "rest": false,
+          "native_type": "ResetReceipt"
+        }
+      ],
+      "returns": "{ server: string; device: string; transition_id: string; account_epoch: int; digest: string; publication_digest: string }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(ResetReceipt)",
+      "prototype": "func Receipt(r ResetReceipt) ResetReceipt"
+    },
+    {
+      "name": "VerifyResetChain",
+      "file": "olmdir/adapter.go",
+      "line": 210,
+      "params": [
+        {
+          "name": "from",
+          "ts_type": "{ epoch: int; identity: string; signing: string }",
+          "optional": false,
+          "rest": false,
+          "native_type": "ResetPin"
+        },
+        {
+          "name": "to",
+          "ts_type": "{ epoch: int; identity: string; signing: string }",
+          "optional": false,
+          "rest": false,
+          "native_type": "ResetPin"
+        },
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "server",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "principal",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "device",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "pages",
+          "ts_type": "(({ version: string; server: string; principal: string; device: string; transition_id: string; old_epoch: int; old_identity: string; old_signing: string; new_epoch: int; new_identity: string; new_signing: string; generation: int; publication_digest: string; reason: string; signature: int[] })[])[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[][]Reset"
+        },
+        {
+          "name": "fetchError",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "{ Pin: { epoch: int; identity: string; signing: string }; Passed: ({ epoch: int; identity: string; signing: string })[]; Fetched: int[] }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Chain, error)",
+      "prototype": "func VerifyResetChain(from, to ResetPin, key []byte, server, principal, device string, pages [][]Reset, fetchError string) (Chain, error)"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

@@ -2,3 +2,15 @@
 reviews:
   path_filters:
     - "!rust/spikes/**"
+    # Recordings and what rust-anything generates; the hand-written port,
+    # adapter and inputs generator of a verification crate stay in review.
+    - "!rust/**/cases.jsonl"
+    - "!rust/**/inputs/*.jsonl"
+    - "!rust/*-rs/src/lib.rs"
+    - "!rust/*-rs/src/wire.rs"
+    - "!rust/*-rs/go/**"
+    - "!rust/**/recorded-from.json"
+    - "!rust/**/Cargo.lock"
+    - "!rust/*-rs/proof/constants.txt"
+    - "!rust/crates/*/tests/vectors.txt"
+    - "!rust/crates/*/tests/corpus.txt"

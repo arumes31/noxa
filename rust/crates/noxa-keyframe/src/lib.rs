@@ -38,6 +38,11 @@ pub struct FeedbackGate {
 impl FeedbackGate {
     /// Reports whether a receiver request arriving at `now`, with the given
     /// relay backlog for that receiver, may be forwarded to the publisher.
+    ///
+    /// `now` must come from a monotonic clock, for example a wall-clock time
+    /// taken once plus the monotonic time elapsed since. Go's callers pass
+    /// `time.Now()`, whose monotonic reading keeps the allowance right when
+    /// the wall clock is set; [`Time`] has no such reading.
     pub fn allow(&mut self, now: Time, backlog: i64) -> bool {
         if backlog <= BACKLOG_LIMIT {
             self.interval = 0;

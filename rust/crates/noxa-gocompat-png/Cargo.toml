@@ -1,0 +1,11 @@
+[package]
+name = "noxa-gocompat-png"
+description = "Go's `image/png` behaviour: which images it decodes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

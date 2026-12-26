@@ -41,3 +41,14 @@ paths = ['^mobile/unit/fixtures/interop\.json$']
 [[rules.allowlists]]
 description = "Frame cipher test vectors"
 paths = ['^internal/framecrypt/testdata/livekit-(h264|opus)-vectors\.json$']
+
+# Recordings of the Rust port checks (rust/tools/parity.sh): the inputs, what
+# Go answered for them, and the hashes of the Go sources. Every key in them
+# is derived from fixed test seeds by the generator next to it
+# (inputs/gen.go, proof/constants.go, gen/vectors.go) and protects nothing.
+[[rules.allowlists]]
+description = "Recorded cases and Go-printed vectors of the Rust port"
+paths = [
+  '''^rust/[a-z0-9]+-rs/(recorded-from\.json|cases\.jsonl|inputs/[a-z]+\.jsonl|proof/constants\.txt)$''',
+  '''^rust/crates/noxa-[a-z0-9-]+/tests/(vectors|corpus)\.txt$''',
+]

@@ -1,0 +1,158 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "testdata",
+  "unit": "chatcrypto/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "chatcrypto-rs",
+  "exports": [
+    {
+      "name": "WrappedLen",
+      "file": "chatcrypto/adapter.go",
+      "line": 19,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int)",
+      "prototype": "func WrappedLen() int"
+    },
+    {
+      "name": "Wrap",
+      "file": "chatcrypto/adapter.go",
+      "line": 52,
+      "params": [
+        {
+          "name": "envB64",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "random",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[32]byte"
+        }
+      ],
+      "returns": "[int, int[]]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(uint16, []byte, error)",
+      "prototype": "func Wrap(envB64 string, random []byte, key [32]byte) (kekID uint16, wrapped []byte, err error)"
+    },
+    {
+      "name": "Unwrap",
+      "file": "chatcrypto/adapter.go",
+      "line": 62,
+      "params": [
+        {
+          "name": "envB64",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "kekID",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "uint16"
+        },
+        {
+          "name": "wrapped",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte, error)",
+      "prototype": "func Unwrap(envB64 string, kekID uint16, wrapped []byte) ([]byte, error)"
+    },
+    {
+      "name": "NewestID",
+      "file": "chatcrypto/adapter.go",
+      "line": 75,
+      "params": [
+        {
+          "name": "envB64",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(uint16, error)",
+      "prototype": "func NewestID(envB64 string) (uint16, error)"
+    },
+    {
+      "name": "IDs",
+      "file": "chatcrypto/adapter.go",
+      "line": 85,
+      "params": [
+        {
+          "name": "envB64",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]uint16, error)",
+      "prototype": "func IDs(envB64 string) ([]uint16, error)"
+    },
+    {
+      "name": "Fingerprint",
+      "file": "chatcrypto/adapter.go",
+      "line": 96,
+      "params": [
+        {
+          "name": "envB64",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func Fingerprint(envB64 string) (string, error)"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

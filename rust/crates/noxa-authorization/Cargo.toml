@@ -1,0 +1,16 @@
+[package]
+name = "noxa-authorization"
+description = "Roles, channel overrides and the changes to them: who may do what, and where"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-gocompat-base64 = { path = "../noxa-gocompat-base64" }
+noxa-gocompat-png = { path = "../noxa-gocompat-png" }
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+
+[lints]
+workspace = true

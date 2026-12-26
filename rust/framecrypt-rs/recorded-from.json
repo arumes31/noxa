@@ -1,0 +1,56 @@
+{
+  "unit": "framecrypt/",
+  "files": 5,
+  "fingerprint": "f4cd2c11d8c9a1d8",
+  "file_sha256": {
+    "go.mod": "958a136c47f8250fbecb9cbc8672f6c77f00baa9c3b1e87e9c47580ac2249903",
+    "go.sum": "4e5196ac51b81dcc225bbebd73252d9100cb978d4556325681053b5cbbf06bde",
+    "internal/framecrypt/annexb.go": "099be3895fa5923fe689432c8d97aa55499a73ca6b8b1279b446ef0383a19667",
+    "internal/framecrypt/framecrypt.go": "38d36402374ec2335b91eaf909bacf3517f1368a43508301b16100a72c705f76",
+    "rust/framecrypt-rs/testdata/framecrypt/adapter.go": "7f53098df75b90c6c0b8197d7ed59cd8dcdb22a7bd84684cfa8c01959cfafa87"
+  },
+  "closure": 2,
+  "producer": {
+    "version": "6.4.0",
+    "sha256": "799ebe9f0ad75d5d98154e92eb0f3e9a900fc13e1b6e5966e1eb204c2266fc22",
+    "target": "x86_64-linux"
+  },
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": "C",
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 358,
+  "cases_hash": "bf9f0a07a153f64b",
+  "generated": 358,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "go",
+    "version": "go version go1.27.5 linux/amd64"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/framecrypt-rs",
+      "--count",
+      "0",
+      "--inputs",
+      "rust/framecrypt-rs/.inputs.jsonl"
+    ],
+    "cwd": "../.."
+  }
+}
