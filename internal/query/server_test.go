@@ -62,6 +62,24 @@ func startQueryServer(t *testing.T, backend Backend) (string, *Server) {
 	return startQueryServerWith(t, backend, nil)
 }
 
+// waitForQueryConnCount observes completion of the server's connection cleanup.
+// A client can receive EOF before the server unregisters its connection.
+func waitForQueryConnCount(t *testing.T, srv *Server, want int, deadline time.Time) {
+	t.Helper()
+	for {
+		srv.mu.Lock()
+		got := len(srv.conns)
+		srv.mu.Unlock()
+		if got == want {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("query connection count = %d, want %d", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // startQueryServerWith is startQueryServer with a hook to tune limits before
 // the listener starts.
 func startQueryServerWith(t *testing.T, backend Backend, configure func(*Server)) (string, *Server) {
@@ -99,10 +117,11 @@ func startQueryServerWith(t *testing.T, backend Backend, configure func(*Server)
 			if _, err := io.WriteString(conn, "quit\n"); err != nil {
 				t.Fatalf("readiness quit: %v", err)
 			}
-			// Server-side EOF follows unregisterConn, so no probe occupies a slot.
+			// EOF can precede unregisterConn; wait for the fixture's slot release.
 			if _, err := io.Copy(io.Discard, conn); err != nil {
 				t.Fatalf("readiness cleanup: %v", err)
 			}
+			waitForQueryConnCount(t, srv, 0, deadline)
 			return addr, srv
 		}
 		time.Sleep(10 * time.Millisecond)
