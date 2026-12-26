@@ -119,14 +119,14 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/e2ee/olmdir/` | 309 | B | todo |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | todo |
-| 0 | `internal/logging/` | 31 | C | part (72 lines): no logger is built, the Rust logger is undecided |
+| 0 | `internal/logging/` | 31 | C | part (72 lines): no logger is built yet (tracing, ADR-012) |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
 | 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
-| 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only; API provisional (thread-based) until the async runtime is decided |
-| 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation) until the database client is decided |
+| 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only; API provisional (a thread): moves to tokio when the unit is completed (ADR-012) |
+| 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation): moves to tokio and async traits when the unit is completed (ADR-012) |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | todo |
 | 0 | `internal/state/` | 855 | C | todo |

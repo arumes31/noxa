@@ -1,7 +1,7 @@
 //! The level and the mode of the server's log.
 //!
 //! Go builds a zap logger here. The port stops at what the caller asked
-//! for: which logger writes it is not decided yet (rust/BRIDGE.md).
+//! for: the logger will be tracing (ADR-012, rust/BRIDGE.md).
 
 use std::fmt;
 

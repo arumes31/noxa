@@ -429,8 +429,9 @@ the size of a picture from its WebP header; Go's test decodes the picture.
 
 ### `internal/retention/`
 
-The API of the port is provisional: it runs on a thread, and may be
-rewritten when the owner has decided the async runtime. The state in the
+The API of the port is provisional: it runs on a thread. It moves to
+tokio, with cancellation, when the unit is completed (ADR-012), and is not
+rewritten before. The state in the
 map is `part`: the rounds after a tick are checked in Rust only.
 
 The port (`noxa-retention`) takes the time and the wait between two rounds
@@ -469,8 +470,9 @@ repository and `golden.sh` does not run it.
 ### `internal/rules/`
 
 The API of the port is provisional: its traits are synchronous and take no
-cancellation, and may be rewritten when the owner has decided the async
-runtime and the database client.
+cancellation. It moves to tokio and async traits with cancellation when
+the unit is completed with the store on tokio-postgres (ADR-012), and is
+not rewritten before.
 
 The port (`noxa-rules`) has `hash`, the settings as a trait like Go's
 interface, and the acceptance table as a second trait (`Acceptance`: the
@@ -501,7 +503,8 @@ through `Set` and `Accept` (`Hash` takes bytes on both sides).
 Go's `New` returns a zap logger. The port (`noxa-logging`) returns what was
 asked for: the mode, the level and the sampling (100, then every 10th, in
 production; none in development). The state in the map is `part`: no
-logger is built, because which Rust logger writes the lines is not decided.
+logger is built yet. It will be tracing with a sampling filter of our own
+(ADR-012).
 
 `golden.txt` (72 lines) has `New` in both modes for 36 level texts: the
 seven levels, `warning`, the empty text (info), upper and mixed case,
