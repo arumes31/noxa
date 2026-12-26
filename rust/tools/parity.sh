@@ -4,6 +4,8 @@
 # Needs Go, the pinned Rust toolchain and rust-anything 6.4.0 on PATH.
 set -euo pipefail
 export LC_ALL=C # the same input file order everywhere
+# recorded-from.json holds these three too; LC_ALL=C rules either way.
+unset LANG LC_CTYPE LC_MESSAGES
 cd "$(dirname "$0")/../.."
 
 # Tables generated from Go must be what the Go release in go.mod produces.
@@ -33,6 +35,33 @@ GATE_ORDER=$'fmt\nclippy\ncargo test\nunsafe\nlockfile\nported\nsize\nliterals\n
 # `-v` awk would read a backslash in it as an escape.
 export GATE_CHECKS="$GATE_ORDER"$'\naccepted diffs\nknown failures\nbatch\napp replay\nobligations'
 
+# The only checks that may be 'skip', each with the whole text the gate
+# prints: "<crate, or * for every crate><TAB><check><TAB><text>". The first
+# three the tool does not do for Go. The canary changes recorded answers and
+# expects the comparison to notice; it takes only an answer that is a plain
+# string, number or boolean, and framecrypt has none, so there it does not
+# run (rust/MAP.md).
+export GATE_SKIPS=$'*\ttests\t0 tests, 0 assertions; saved as the baseline once gate passes
+*\tside effects\tnothing looked for calls that change files, use the network or start programs in Go
+*\theld-out\tskipped: fuzz is only tested for TypeScript/JavaScript napi and Python PyO3 ports, and this one is Go (a JSON dispatcher); the recorded cases are the only inputs checked
+framecrypt-rs\tcanary\tskipped: only a plain string, number or boolean is changed, and no recorded call that must match answers with one'
+# Prints "mark check" for each line of gate_checks output (stdin) of crate
+# $1 that is not 'pass', not 'FAIL' (judged where the gate is judged) and
+# not one of those skips.
+odd_marks() {
+  CRATE="$1" awk -F'\t' 'BEGIN { n = split(ENVIRON["GATE_SKIPS"], list, "\n"); for (i = 1; i <= n; i++) ok[list[i]] = 1 }
+    $1 == "pass" || $1 == "FAIL" { next }
+    $1 == "skip" && (("*\t" $2 "\t" $3) in ok || (ENVIRON["CRATE"] "\t" $2 "\t" $3) in ok) { next }
+    { print $1 " " $2 }'
+}
+
+# The file $1 (stdin when there is none) without the digest of the
+# rust-anything binary that recorded: two builds of one release differ in
+# it, and the release and the target stay. Fails unless it is one line.
+without_tool_digest() {
+  awk '/^    "sha256": "[0-9a-f]+",?$/ { n++; next } { print } END { exit n != 1 }' "$@"
+}
+
 # rust/gate-open.txt: "<crate> <check name> <ADR-id> <detail>" per line.
 # Prints "crate<TAB>check<TAB>ADR<TAB>detail" for each line of that file (or
 # $1) and fails on a line that is not of this form.
@@ -48,7 +77,8 @@ open_records() {
 }
 
 # Reads a gate report and prints "mark<TAB>check<TAB>text" for each check
-# line up to the "Gate ..." line. The gate prints "<mark>  <name, padded>
+# line up to the "Gate ..." line; a check line or a second "Gate ..." line
+# after it is printed with the mark "????". The gate prints "<mark>  <name, padded>
 # <text>" and then the rest of the text indented; a name can hold a space
 # and the longest has one space after it, so a line is matched against the
 # known names, whole. The text is everything the gate prints for the check,
@@ -57,7 +87,9 @@ open_records() {
 gate_checks() {
   awk 'BEGIN { n = split(ENVIRON["GATE_CHECKS"], list, "\n") }
     function flush() { if (have) print mark "\t" name "\t" text; have = 0 }
-    /^Gate (passed|failed)\.$/ { flush(); exit }
+    ended && /^((pass|FAIL|warn|skip)  |Gate )/ { print "????\t?\tafter the end: " $0; next }
+    ended { next }
+    /^Gate (passed|failed)\.$/ { flush(); ended = 1; next }
     /^(pass|FAIL|warn|skip)  / {
       flush(); mark = substr($0, 1, 4); rest = substr($0, 7); name = ""
       for (i = 1; i <= n; i++) if (index(rest, list[i] " ") == 1 && length(list[i]) > length(name)) name = list[i]
@@ -103,8 +135,8 @@ adr_names_unit() {
 }
 
 # Self-test of the parsing above, on every run.
-selftest_report=$'note: FAIL  fmt in a note\nFAIL  error cases  no case: add\\ninputs\n                   A fails at a.go:1\n                   FAIL  B fails at a.go:2\n                   fix: do something\nFAIL  side effects writes a file\npass  behavior     3/3\nFAIL  error cases  again\nFAIL  errors       x\n\nsomething else\nGate failed.\nFAIL  size after the end'
-selftest_want=$'FAIL\terror cases\tno case: add\\ninputs; A fails at a.go:1; FAIL  B fails at a.go:2; fix: do something\nFAIL\tside effects\twrites a file\npass\tbehavior\t3/3\nFAIL\terror cases\tagain\n????\t?\terrors       x\n????\t?\t\n????\t?\tsomething else'
+selftest_report=$'note: FAIL  fmt in a note\nFAIL  error cases  no case: add\\ninputs\n                   A fails at a.go:1\n                   FAIL  B fails at a.go:2\n                   fix: do something\nFAIL  side effects writes a file\npass  behavior     3/3\nFAIL  error cases  again\nFAIL  errors       x\n\nsomething else\nGate failed.\n\nNot ready.\nFAIL  size after the end\n  more\nGate passed.'
+selftest_want=$'FAIL\terror cases\tno case: add\\ninputs; A fails at a.go:1; FAIL  B fails at a.go:2; fix: do something\nFAIL\tside effects\twrites a file\npass\tbehavior\t3/3\nFAIL\terror cases\tagain\n????\t?\terrors       x\n????\t?\t\n????\t?\tsomething else\n????\t?\tafter the end: FAIL  size after the end\n????\t?\tafter the end: Gate passed.'
 selftest_got="$(gate_checks <<<"$selftest_report")"
 [[ "$selftest_got" == "$selftest_want" ]]
 selftest_got="$(strip_checkout /src <<<$'"x" (/src/rust/a/src/lib.rs:1), "/src/b"\n/src/c in /work/src/rust and /srcx/ and src/ and /src')"
@@ -116,6 +148,18 @@ selftest_got="$(printf 'a-rs\tsize\tx\na-rs\tx\tdeterministic-for-parity\nb v1 (
 [[ "$(crate_unit rust/safecast-rs)" == internal/safecast/ && "$(crate_unit rust/ntp-rs)" == internal/mediacc/ntp/ ]]
 selftest_got="$(open_records <(printf '# x\n\na-rs error cases ADR-012 A fails at a.go:1; \\n x\nba-rs size ADR-013 ADR-014 x'))"
 [[ "$selftest_got" == $'a-rs\terror cases\tADR-012\tA fails at a.go:1; \\n x\nba-rs\tsize\tADR-013\tADR-014 x' ]]
+selftest_got="$(printf 'pass\tsize\tx\nFAIL\tsize\tx\nskip\ttests\t0 tests, 0 assertions; saved as the baseline once gate passes\nskip\ttests\t1 test\nskip\tcanary\tskipped: only a plain string, number or boolean is changed, and no recorded call that must match answers with one\nwarn\tapi\tx\n????\t?\tx\n' | odd_marks ntp-rs | paste -sd, -)"
+[[ "$selftest_got" == 'skip tests,skip canary,warn api,???? ?' ]]
+selftest_got="$(printf 'skip\tcanary\tskipped: only a plain string, number or boolean is changed, and no recorded call that must match answers with one\nskip\tcoverage\tx\n' | odd_marks framecrypt-rs | paste -sd, -)"
+[[ "$selftest_got" == 'skip coverage' ]]
+selftest_got="$(printf '{\n  "a": {\n    "sha256": "0a",\n    "t": 1\n  },\n  "x/sha256": "0a"\n}\n' | without_tool_digest | paste -sd' ' -)"
+[[ "$selftest_got" == '{ "a": { "t": 1 }, "x/sha256": "0a" }' ]]
+for bad in '{}' $'    "sha256": "0a",\n    "sha256": "0b"'; do
+  if without_tool_digest <<<"$bad" > /dev/null; then
+    echo "::error::self-test: a recorded-from.json without exactly one tool digest was accepted"
+    exit 1
+  fi
+done
 for bad in 'a-rs size ADR-014' 'a-rs error ADR-014 x' 'a-rs error cases x' 'a size ADR-014 x' 'a-rs  size ADR-014 x' $'a-rs size ADR-014 x\ty' 'a-rs/ size ADR-014 x' 'a-rs tests x ADR-014 x'; do
   if open_records <(printf '%s' "$bad") > /dev/null 2>&1; then
     echo "::error::self-test: a bad line of rust/gate-open.txt was accepted: $bad"
@@ -130,7 +174,10 @@ done <<<"$open_all"
 
 failed=0
 checked=0
-trap 'rm -f rust/*-rs/.inputs.jsonl' EXIT
+# A recording that differs from the committed one only in the tool digest
+# is put back at the end, so that a run leaves the checkout as it was.
+same=()
+trap 'rm -f rust/*-rs/.inputs.jsonl; [[ ${#same[@]} -eq 0 ]] || git checkout -q -- "${same[@]}"' EXIT
 for crate in rust/*-rs; do
   [[ -d "$crate" ]] || continue
   echo "== $crate"
@@ -160,8 +207,15 @@ for crate in rust/*-rs; do
   # The committed recording must be what the current Go code answers, and
   # be made from the current sources: recorded-from.json holds their
   # fingerprints and the exports, so a change there fails the run too.
-  git ls-files --error-unmatch "$crate/recorded-from.json" > /dev/null
-  git diff --exit-code -- "$crate/cases.jsonl" "$crate/recorded-from.json"
+  git diff --exit-code -- "$crate/cases.jsonl"
+  committed="$(git show ":$crate/recorded-from.json" | without_tool_digest)"
+  recorded="$(without_tool_digest "$crate/recorded-from.json")"
+  if [[ "$committed" != "$recorded" ]]; then
+    git diff -- "$crate/recorded-from.json"
+    echo "::error::$crate: recorded-from.json is not the committed one"
+    exit 1
+  fi
+  same+=("$crate/recorded-from.json")
   rust-anything build "$crate"
   rust-anything diff "$crate"
   # Passing needs exit 0, no FAIL line and the words "Gate passed".
@@ -170,8 +224,22 @@ for crate in rust/*-rs; do
   printf '%s\n' "$report" >&2
   name="${crate##*/}"
   checks="$(strip_checkout "$PWD" <<<"$report" | gate_checks)"
-  # On every crate, open or not: these four must have run and passed.
-  compared="$(awk -F'\t' '$1 == "pass" && ($2 == "behavior" || $2 == "recording" || $2 == "coverage" || $2 == "api")' <<<"$checks" | grep -c . || true)"
+  # On every crate, open or not: the gate printed each of its checks once
+  # and in its order, and no check after its end; each is 'pass', a known
+  # skip, or a FAIL judged below; and these four have run and passed.
+  printed="$(cut -f2 <<<"$checks")"
+  if [[ "$printed" != "$GATE_ORDER" ]]; then
+    echo "::error::$crate: the gate did not print each of its checks once and in order, and none after its end: ${printed//$'\n'/, }"
+    failed=1
+    continue
+  fi
+  odd="$(odd_marks "$name" <<<"$checks" | paste -sd, -)"
+  if [[ -n "$odd" ]]; then
+    echo "::error::$crate: a check is neither 'pass' nor a skip this script knows: $odd"
+    failed=1
+    continue
+  fi
+  compared="$(awk -F'\t' '$1 == "pass" && ($2 == "behavior" || $2 == "recording" || $2 == "coverage" || $2 == "api") { print $2 }' <<<"$checks" | sort -u | grep -c . || true)"
   if [[ $compared -ne 4 ]]; then
     echo "::error::$crate: behavior, recording, coverage and api must each be 'pass'"
     failed=1
@@ -188,19 +256,15 @@ for crate in rust/*-rs; do
     continue
   fi
   # Listed in rust/gate-open.txt. The gate must have run to its end and have
-  # failed (exit 1), with every check there once and in the tool's order,
-  # and fail exactly the listed checks, each with the listed text and with
+  # failed (exit 1), and fail exactly the listed checks, each with the listed text and with
   # an ADR that names the unit.
   problem=""
   ended="$(grep -c '^Gate failed\.$' <<<"$report" || true)"
   answer="$(grep -c '^Not ready\. No difference was found, but a check failed\.$' <<<"$report" || true)"
   unit="$(crate_unit "$crate")"
-  printed="$(cut -f2 <<<"$checks")"
   listed_count="$(grep -c . <<<"$open")"
   if [[ $rc -ne 1 || $ended -ne 1 || $answer -ne 1 ]] || grep -q '^Gate passed' <<<"$report"; then
     problem="listed in rust/gate-open.txt but its gate did not end with 'Gate failed.' and no difference (exit $rc); remove a stale entry"
-  elif [[ "$printed" != "$GATE_ORDER" ]]; then
-    problem="the gate did not print each of its checks once and in order: ${printed//$'\n'/, }"
   elif [[ -z "$unit" ]]; then
     problem="rust/gate-open.txt is only for a crate whose unit is one Go package, itself or through an adapter that imports exactly one noxa/internal/... package"
   fi
