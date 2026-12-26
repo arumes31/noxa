@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Bundle, Error, MAX_SAFE_INTEGER, base64_bytes, is_fingerprint, is_server, sign_transcript,
-    signed, transcript, valid_curve, valid_signing, valid_text,
+    Bundle, Error, MAX_SAFE_INTEGER, go_json, is_fingerprint, is_server, sign_transcript, signed,
+    transcript, valid_curve, valid_signing, valid_text,
 };
 
 pub const RESET_VERSION: &str = "noxa-olm-reset-v1";
@@ -21,21 +21,38 @@ pub const MAX_RESET_CHAIN_PAGES: usize = 64;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Reset {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub version: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub server: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub principal: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub device: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub transition_id: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub old_epoch: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub old_identity: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub old_signing: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub new_epoch: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub new_identity: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub new_signing: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub generation: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub publication_digest: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub reason: String,
-    #[serde(with = "base64_bytes")]
+    #[serde(
+        deserialize_with = "go_json::bytes",
+        serialize_with = "go_json::write_bytes"
+    )]
     pub signature: Vec<u8>,
 }
 
@@ -130,11 +147,17 @@ impl Reset {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResetReceipt {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub server: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub device: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub transition_id: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub account_epoch: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub digest: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub publication_digest: String,
 }
 
@@ -143,8 +166,11 @@ pub struct ResetReceipt {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResetPin {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub epoch: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub identity: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub signing: String,
 }
 

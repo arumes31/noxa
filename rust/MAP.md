@@ -50,10 +50,20 @@ by the Go package the adapter wraps. A crate whose open check is
 `proof/constants.txt`). So far: `safecast-rs` (ADR-009),
 `authorization-rs` (ADR-010), `olmdir-rs` (ADR-011).
 
-On every crate, open or not, the script also wants `behavior`, `recording`,
-`coverage` and `api` printed as `pass`, and `recorded-from.json` unchanged
-after recording: it holds the fingerprints of the Go sources and the list
-of exports, so a new export or a changed source fails the run even when
+On every crate, open or not, the script also wants the 21 checks printed
+once, in the gate's order and none after its end, with `behavior`,
+`recording`, `coverage` and `api` as `pass`. No check may be `warn`. A
+check may be `skip` only with the text the script holds for it: `tests`,
+`side effects` and `held-out`, which the tool does not do for Go, and
+`canary` on `framecrypt-rs`. The canary changes recorded answers and
+expects the comparison to notice; it changes only an answer that is a
+plain string, number or boolean, and no export of the framecrypt adapter
+answers with one, so for `framecrypt-rs` the canary does not run. Its
+comparison is the tool's own, the same as in the ten crates where it runs.
+`recorded-from.json` must be unchanged after recording, but for the digest
+of the rust-anything binary, which differs between two builds of the same
+release: it holds the fingerprints of the Go sources and the list of
+exports, so a new export or a changed source fails the run even when
 every answer is the same. It also fails when a product crate turns on the
 feature `deterministic-for-parity` outside a dev-dependency.
 
@@ -138,7 +148,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   over the bridge: Go hashes or refuses its bytes, Rust cannot be given it.
   A nil slice and an empty one are the same `Vec` in Rust; where Go answers
   nil (an empty file chunk, a bundle made from a key pair without a public
-  key) the Rust value is empty. A key record is signed over the JSON text
+  key) the Rust value is empty. A pre-key bundle has no JSON form in Go or
+  in Rust. A key record counts in Go only when it is the exact text Go
+  writes for it, so whatever `encoding/json` reads besides (a null, a list
+  of numbers for the bytes, `\r` or `\n` or left-over bits in the base64)
+  is refused by both (recorded). A key record is signed over the JSON text
   of its unique id, and the port writes that text as Go 1.27.5 does
   (measured and recorded): U+0008 and U+000C as `\b` and `\f`. Go before
   1.22 wrote `\u0008` and `\u000c`. A record that a client built with such
@@ -166,7 +180,31 @@ feature `deterministic-for-parity` outside a dev-dependency.
   not valid UTF-8 cannot be given to Rust; Go refuses it. `fetch` of
   `verify_reset_chain` returns a page or an error; Go's can return both
   (the page is ignored) and can be nil (a panic). A nil page and an empty
-  one are the same in Rust; Go only loops over it.
+  one are the same in Rust; Go only loops over it. No export has an `int`,
+  so a 32-bit Go answers the same.
+  The JSON form (`Key`, `Bundle`, `Reset`, `ResetReceipt`, `ResetPin`) is
+  serde's, made to read and write like `encoding/json` of Go 1.27.5 where
+  that was measured: a null is the zero value, for a field and for an
+  element of a list; a signature is base64 in which `\r` and `\n` are
+  skipped and bits left over in the last character are dropped, or a list
+  of numbers; a zero list and a zero signature are written as null. The
+  package itself reads and writes no JSON, so this does not cross the
+  bridge: `rust/olmdir-rs/proof/constants.go` prints what Go answers for 75
+  texts, and a test of the crate compares. For 14 of them the crate
+  answers otherwise, and the test holds its answer for each:
+  it refuses a document that is `null` (Go: the zero value), `-0` for a
+  number (Go: 0), a text with half of a surrogate pair (Go: U+FFFD) and a
+  name given twice (Go: the last one that is not null);
+  it reads a name only as it is written, so `"Identity"` is not `identity`
+  and the field stays at its zero value (Go ignores case);
+  it reads a list as the struct, field after field (Go refuses);
+  it writes an empty list and an empty signature as null, where Go writes
+  `[]` and `""` for one that is empty and not nil, which Go has after
+  reading `[]`, `""` or a list without numbers;
+  and it writes `<`, `>`, `&`, U+2028 and U+2029 as they are, where Go
+  writes `\u003c` and so on. Nothing is signed over this JSON: the
+  transcript does not depend on it. Reading and writing exactly like Go
+  needs a JSON reader of its own, which is not written.
 - `noxa-authorization`: a list is never nil. Go's `Authority` compares the
   policy of the storage with `reflect.DeepEqual`, so the same policy with
   a nil list in place of an empty one, or the other way round, is
@@ -178,7 +216,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   The context is the trait `Context` with one method, `check`; a commit
   and its reconciliation get a context of the crate with Go's 15 seconds.
   `RoleEvaluator::policy` lends the policy where Go copies it, and
-  `RoleIconImage` is `Option::unwrap_or_default`. There is no nil backend,
+  `RoleIconImage` is `Option::unwrap_or_default`. The position of a
+  role, the answer of `highest_role` and the limit of `bounded_policy` are
+  `i64` where Go has `int`: the port answers like Go on a 64-bit platform,
+  and the recording is from amd64. The Go types have JSON tags; the crate
+  has no JSON form yet, so nothing of it is compared. There is no nil backend,
   callback or evaluator and no zero `Authority`; a closed `Authority` is
   the nearest state. `commit` answers a `CommitError`, which can carry the
   policy the database holds, where Go returns a policy and an error.
@@ -189,16 +231,16 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 341 | gated |
-| `authorization-rs` | `internal/authorization/` through `rust/authorization-rs/testdata/authorization/` | `noxa-authorization` | 5039 | matches; gate open: literals, ADR-010, with the constants proof in `rust/authorization-rs/constants/`. Kept under 20 MB: the sweeps over actors, channels and capabilities are thinned (`rust/BRIDGE.md`), the Rust unit tests cover the rest. Of the 2169 generated inputs 1958 fail in Go, most on a policy that is not valid: the decisions rest on the 2870 own inputs |
+| `authorization-rs` | `internal/authorization/` through `rust/authorization-rs/testdata/authorization/` | `noxa-authorization` | 5039 | matches; gate open: literals, ADR-010, with the constants proof in `rust/authorization-rs/proof/`. Kept under 20 MB: the sweeps over actors, channels and capabilities are thinned (`rust/BRIDGE.md`), the Rust unit tests cover the rest. Of the 2169 generated inputs 1958 fail in Go, most on a policy that is not valid: the decisions rest on the 2870 own inputs |
 | `safecast-rs` | `internal/safecast/` | `noxa-safecast` | 342 | matches; gate open: error cases, ADR-009 |
 | `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 523 | gated |
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 550 | gated |
 | `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 149 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
-| `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 358 | gated |
+| `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 358 | gated; the canary does not run (no plain answer) |
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
 | `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | matches; gate open: literals, ADR-011 |
-| `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1938 | gated; `GenerateX25519` does not cross |
+| `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1944 | gated; `GenerateX25519` does not cross |
 
 ## Units
 

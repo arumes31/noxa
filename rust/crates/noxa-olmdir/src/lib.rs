@@ -138,20 +138,75 @@ pub fn valid_signing(s: &str) -> bool {
         .is_some_and(|p| p.compress() == compressed && !p.is_small_order())
 }
 
-/// Go writes a byte slice as base64 in JSON, and a nil one as null.
-mod base64_bytes {
+/// The JSON form of a field as `encoding/json` of Go 1.27.5 reads and
+/// writes it; `rust/olmdir-rs/proof/constants.txt` holds what Go answers,
+/// and `rust/MAP.md` what stays different.
+mod go_json {
     use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use base64::alphabet::STANDARD;
+    use base64::engine::general_purpose::{GeneralPurpose, PAD};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(bytes))
+    /// Go's `base64.StdEncoding`: bits left over in the last character are
+    /// dropped, not refused.
+    const BASE64: GeneralPurpose =
+        GeneralPurpose::new(&STANDARD, PAD.with_decode_allow_trailing_bits(true));
+
+    /// A null leaves a field at its zero value.
+    pub fn null_is_zero<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Default + Deserialize<'de>,
+    {
+        Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        match Option::<String>::deserialize(deserializer)? {
-            Some(text) => STANDARD.decode(text).map_err(D::Error::custom),
+    /// A list; a null in it is an element at its zero value.
+    pub fn list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Default + Deserialize<'de>,
+    {
+        let list: Vec<Option<T>> = null_is_zero(deserializer)?;
+        Ok(list.into_iter().map(Option::unwrap_or_default).collect())
+    }
+
+    /// Go writes a nil slice as null. A list here is never nil, so an
+    /// empty one is written as Go writes the zero value.
+    pub fn write_list<S: Serializer, T: Serialize>(list: &[T], s: S) -> Result<S::Ok, S::Error> {
+        if list.is_empty() {
+            s.serialize_none()
+        } else {
+            list.serialize(s)
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bytes {
+        Text(String),
+        List(Vec<Option<u8>>),
+    }
+
+    /// A byte slice: base64 in which Go skips `\r` and `\n`, or a list of
+    /// numbers.
+    pub fn bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        match Option::<Bytes>::deserialize(deserializer)? {
             None => Ok(Vec::new()),
+            Some(Bytes::Text(text)) => BASE64
+                .decode(text.replace(['\r', '\n'], ""))
+                .map_err(D::Error::custom),
+            Some(Bytes::List(list)) => {
+                Ok(list.into_iter().map(Option::unwrap_or_default).collect())
+            }
+        }
+    }
+
+    pub fn write_bytes<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        if bytes.is_empty() {
+            s.serialize_none()
+        } else {
+            s.serialize_str(&BASE64.encode(bytes))
         }
     }
 }
@@ -181,7 +236,9 @@ fn sign_transcript(key: &[u8], transcript: &[u8]) -> Result<Vec<u8>, Error> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Key {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub id: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub key: String,
 }
 
@@ -189,19 +246,37 @@ pub struct Key {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bundle {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub version: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub protocol: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub server: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub principal: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub device_id: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub account_epoch: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub generation: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub issued_at: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub expires_at: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub identity: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub signing: String,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub one_time_keys: Vec<Key>,
-    #[serde(with = "base64_bytes")]
+    #[serde(
+        deserialize_with = "go_json::bytes",
+        serialize_with = "go_json::write_bytes"
+    )]
     pub signature: Vec<u8>,
 }
 

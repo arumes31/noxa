@@ -154,6 +154,20 @@ func plusOrder(sig []byte) []byte {
 	return out
 }
 
+// leftOver is the base64 of 32 bytes with a bit set that belongs to no
+// byte: the last character before the padding holds four bits of them.
+func leftOver(text string) string {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	at := len(text) - 2
+	return text[:at] + string(alphabet[strings.IndexByte(alphabet, text[at])|1]) + text[at+1:]
+}
+
+// numbers is b as a JSON list of numbers.
+func numbers(b []byte) []byte {
+	out, _ := json.Marshal(ints(b))
+	return out
+}
+
 func flip(b []byte, at int) []byte {
 	out := append([]byte{}, b...)
 	out[at] ^= 1
@@ -517,6 +531,11 @@ func main() {
 		prefix + text64(bytes.Replace(raw, []byte(`"account-alias"`), []byte(`"\ud800"`), 1)),
 		prefix + text64(bytes.Replace(raw, []byte(`account-alias`), []byte("account\xffalias"), 1)),
 		prefix + text64(bytes.Replace(raw, []byte(`=="}`), []byte(`==\n"}`), 1)),
+		// What encoding/json also reads into a byte slice: \r in the
+		// base64, bits left over in its last character, a list of numbers.
+		prefix + text64(bytes.Replace(raw, []byte(`=="}`), []byte(`==\r"}`), 1)),
+		prefix + text64(bytes.Replace(raw, []byte(text64(base.SigningKey)), []byte(leftOver(text64(base.SigningKey))), 1)),
+		prefix + text64(bytes.Replace(raw, []byte(`"`+text64(base.Signature)+`"`), numbers(base.Signature), 1)),
 	} {
 		parse(encoded, "account-alias")
 	}

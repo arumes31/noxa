@@ -9,9 +9,11 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::SigningKey;
 use noxa_olmdir::{
-    Bundle, ChainError, Error, MAX_RESET_CHAIN_PAGES, RESET_VERSION, Reset, ResetPin,
-    publication_digest, server_binding, valid_curve, verify_reset_chain,
+    Bundle, ChainError, Error, Key, MAX_RESET_CHAIN_PAGES, RESET_VERSION, Reset, ResetPin,
+    ResetReceipt, publication_digest, server_binding, valid_curve, verify_reset_chain,
 };
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 const SERVER: &str = "tls-sha256:abababababababababababababababababababababababababababababababab";
@@ -410,7 +412,7 @@ fn json_layout_matches_go() {
 #[test]
 fn constants_are_what_the_go_package_defines() {
     let proof = include_str!("../../../olmdir-rs/proof/constants.txt");
-    let mut seen = 0;
+    let (mut seen, mut different, mut unequal) = (0, 0, Vec::new());
     for line in proof.lines() {
         let (name, value) = line.split_once('=').expect("name=value");
         let fingerprint = "ab".repeat(32);
@@ -453,9 +455,101 @@ fn constants_are_what_the_go_package_defines() {
                 };
                 assert_eq!(reset.transcript().is_ok(), answer == "accepted", "{line}");
             }
+            "JSON" => {
+                let mut parts = value.split('\t');
+                let (kind, text, go) = (
+                    parts.next().unwrap(),
+                    parts.next().unwrap(),
+                    parts.next().unwrap(),
+                );
+                let rust = match kind {
+                    "Key" => json_answer::<Key>(text),
+                    "Bundle" => json_answer::<Bundle>(text),
+                    "Reset" => json_answer::<Reset>(text),
+                    "ResetReceipt" => json_answer::<ResetReceipt>(text),
+                    "ResetPin" => json_answer::<ResetPin>(text),
+                    other => panic!("constants.txt has JSON of {other}"),
+                };
+                let known = JSON_DIFFERENT
+                    .iter()
+                    .find(|(k, t, _)| (*k, *t) == (kind, text));
+                match known {
+                    Some((_, _, answer)) => {
+                        assert_eq!(rust, *answer, "{kind} {text}");
+                        assert_ne!(rust, go, "no longer different: {kind} {text}");
+                        different += 1;
+                    }
+                    None if rust != go => unequal.push(format!("{kind}\t{text}\t{rust}")),
+                    None => {}
+                }
+            }
             other => panic!("constants.txt names {other}, which this test does not know"),
         }
         seen += 1;
     }
-    assert_eq!(seen, 18);
+    assert_eq!(seen, 18 + 75);
+    assert_eq!(different, JSON_DIFFERENT.len());
+    assert!(
+        unequal.is_empty(),
+        "not Go's answer:\n{}",
+        unequal.join("\n")
+    );
 }
+
+/// What this crate reads from a JSON text and writes for it again, or
+/// "refused"; `jsonVector` of `rust/olmdir-rs/proof/constants.go` in Rust.
+fn json_answer<T: Serialize + DeserializeOwned>(text: &str) -> String {
+    serde_json::from_str::<T>(text).map_or("refused".into(), |v| serde_json::to_string(&v).unwrap())
+}
+
+/// The inputs of the proof for which this crate does not answer as Go's
+/// `encoding/json` does, with what it answers (`rust/MAP.md`): the type,
+/// the input and the answer.
+const JSON_DIFFERENT: &[(&str, &str, &str)] = &[
+    ("Bundle", r#"null"#, "refused"),
+    ("ResetPin", r#"null"#, "refused"),
+    (
+        "Bundle",
+        r#"{"one_time_keys":[],"signature":""}"#,
+        r#"{"version":"","protocol":"","server":"","principal":"","device_id":"","account_epoch":0,"generation":0,"issued_at":0,"expires_at":0,"identity":"","signing":"","one_time_keys":null,"signature":null}"#,
+    ),
+    (
+        "Reset",
+        r#"{"signature":""}"#,
+        r#"{"version":"","server":"","principal":"","device":"","transition_id":"","old_epoch":0,"old_identity":"","old_signing":"","new_epoch":0,"new_identity":"","new_signing":"","generation":0,"publication_digest":"","reason":"","signature":null}"#,
+    ),
+    (
+        "Reset",
+        r#"{"signature":[]}"#,
+        r#"{"version":"","server":"","principal":"","device":"","transition_id":"","old_epoch":0,"old_identity":"","old_signing":"","new_epoch":0,"new_identity":"","new_signing":"","generation":0,"publication_digest":"","reason":"","signature":null}"#,
+    ),
+    ("ResetPin", r#"{"epoch":-0}"#, "refused"),
+    (
+        "ResetPin",
+        r#"{"identity":"<&>\u2028\u2029\u007f\u0000\b\f\n\r\t\"\\/\u00e9\ud83d\ude00"}"#,
+        r#"{"epoch":0,"identity":"<&>  \u0000\b\f\n\r\t\"\\/é😀","signing":""}"#,
+    ),
+    ("ResetPin", r#"{"identity":"\ud800"}"#, "refused"),
+    ("ResetPin", r#"{"identity":"\ude00x"}"#, "refused"),
+    (
+        "ResetPin",
+        r#"{"Identity":"a","EPOCH":3}"#,
+        r#"{"epoch":0,"identity":"","signing":""}"#,
+    ),
+    (
+        "ResetPin",
+        r#"{"identity":"a","identity":"b","epoch":1,"epoch":2}"#,
+        "refused",
+    ),
+    (
+        "ResetPin",
+        r#"{"identity":"a","IDENTITY":"b"}"#,
+        r#"{"epoch":0,"identity":"a","signing":""}"#,
+    ),
+    ("ResetPin", r#"{"identity":"a","identity":null}"#, "refused"),
+    (
+        "ResetPin",
+        r#"[]"#,
+        r#"{"epoch":0,"identity":"","signing":""}"#,
+    ),
+];

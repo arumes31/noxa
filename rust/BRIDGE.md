@@ -484,7 +484,7 @@ by Go's `secretbox` with fixed nonces, so `Unwrap` opens what Go sealed, and
 
 The adapter has one function per export and per method of `KeyRecord`; keys
 of `crypto/ed25519` cross as bytes, the nonce of `EncryptFileChunk` is a
-parameter. 1,938 recorded cases (864 own, 1,074 generated), all match, gate
+parameter. 1,944 recorded cases (870 own, 1,074 generated), all match, gate
 passed, 543 lines of Rust for 307 lines of Go.
 
 `GenerateX25519` is not in the adapter. It calls
@@ -564,7 +564,10 @@ the check stays open in `rust/gate-open.txt`, and
 `rust/olmdir-rs/proof/constants.go` prints the constants and these texts
 from the Go package into `proof/constants.txt`, which `parity.sh`
 regenerates and compares and a test of `noxa-olmdir` holds the Rust
-constants against.
+constants against. The same file holds what `encoding/json` reads and
+writes for the package's types, which the package itself never does and
+the adapter cannot carry (Go decodes an adapter's inputs before either
+side is called); `rust/MAP.md` lists where the crate answers otherwise.
 
 ### The snapshot of generated inputs
 

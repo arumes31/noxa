@@ -33,15 +33,9 @@ fn ints(bytes: &[u8]) -> Vec<i64> {
     bytes.iter().map(|&b| b.into()).collect()
 }
 
-/// A struct of the adapter. Go's nil slice is null, which leaves the field
-/// at its zero value; a signature can also be a list of numbers.
-fn object<T: DeserializeOwned>(mut value: Value) -> Result<T, String> {
-    if let Some(fields) = value.as_object_mut() {
-        fields.retain(|_, field| !field.is_null());
-        if let Some(signature) = fields.get_mut("signature") {
-            *signature = Value::String(STANDARD.encode(bytes(signature)?));
-        }
-    }
+/// A struct of the adapter, read as the product reads JSON: a null leaves
+/// a field at its zero value, and a signature is a list of numbers here.
+fn object<T: DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(bridge)
 }
 
