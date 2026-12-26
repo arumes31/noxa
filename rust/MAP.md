@@ -276,7 +276,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/e2ee/olmdir/` | 309 | B | matches (`olmdir-rs`, through an adapter); gate open: literals, ADR-011 |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
-| 0 | `internal/logging/` | 31 | C | part (72 lines): no logger is built yet (tracing, ADR-012) |
+| 0 | `internal/logging/` | 31 | C | part (1084 lines): the console lines of development mode wait. Known differences: no stack trace from error on; the caller is the Rust source position; no events above error (dpanic, panic, fatal); only the field kinds of `tracing`; `Debug` values are written as text (`rust/BRIDGE.md`) |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |

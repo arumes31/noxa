@@ -850,25 +850,64 @@ through `Set` and `Accept` (`Hash` takes bytes on both sides).
 
 ### `internal/logging/`
 
-Go's `New` returns a zap logger. The port (`noxa-logging`) returns what was
-asked for: the mode, the level and the sampling (100, then every 10th, in
-production; none in development). The state in the map is `part`: no
-logger is built yet. It will be tracing with a sampling filter of our own
-(ADR-012).
+Go's `New` returns a zap logger. The port (`noxa-logging`) follows ADR-012:
+`new` reads the mode and the level, `Config::layer` is a `tracing` layer
+that writes zap's production JSON lines, `Config::level_filter` is the
+filter to put in front of it inside a `tracing_subscriber::reload::Layer`,
+and `Sampler` repeats zap's sampler. The state in the map is `part`: the
+console lines of development mode wait; a development configuration
+writes the JSON lines, without sampling.
 
-`golden.txt` (72 lines) has `New` in both modes for 36 level texts: the
-seven levels, `warning`, the empty text (info), upper and mixed case,
-unknown ones, bytes that are not UTF-8, and letters that only Go's
-lower-casing turns into a level (`İNFO`). For a logger it prints which of
-the seven levels it writes; for an error the whole text, with Go's `%q`
-quoting (`noxa-gocompat-strconv`).
+zap's sampler, as read from its source (`zapcore/sampler.go`, 1.28.0):
+it counts per level and per counter, 4096 counters a level, the counter
+of a message being its FNV-1a hash (32 bits) modulo 4096, so two messages
+with the same counter are counted together. A counter's tick starts with
+its first call and ends one second later; a call at or after that end
+starts a new tick with the count 1, a call with a time before the start
+counts on. Call n of a tick is written when n is at most 100, and after
+that when n minus 100 is a multiple of 10. A call below the level is not
+counted. The time is the entry's, so `gen.go` drives it with a clock of
+its own (`zap.WithClock`) and no real waiting.
 
-What it cannot reach: the error "building ... logger" (zap does not fail
-with these configurations) and the sampling numbers (`loggerConfig` is not
-exported). Not driven: the encoding and the lines of the logger Go built,
-which a program could read from the logger's output; the port writes no
-lines to compare them with. Sampling and encoding of the port are checked
-by the ported Go test in Rust only.
+`golden.txt` (1084 lines):
+
+- 72 lines `new`, as before: both modes for 36 level texts.
+- 58 lines `entry`: one call of the production logger and the exact line
+  it wrote (`gen.go` puts a file in the place of standard error): the
+  levels debug to panic with and without fields; 11 times (0, negative,
+  the largest and smallest); 14 texts as message, key, string and error
+  (quotes, control characters, U+2028, bytes that are not UTF-8); integers
+  at their limits, booleans; 19 floats (-0, 1e21, the largest, NaN and the
+  infinities); the same key twice and keys named like the fixed ones.
+  The Rust test gives the same values to `encode` and wants the same bytes.
+- 954 lines `sampler` and `sample`: four loggers and whether each call was
+  written: 250 of one message, another message, another level and a level
+  that is off in between, the end of the second to the nanosecond, a time
+  before the first call, two messages in one counter, the empty message,
+  development (nothing dropped), and the level panic.
+
+Known differences, each also in the map:
+
+1. No stack trace. zap adds `"stacktrace"` from error on in production;
+   `gen.go` takes it out of the line (it names files and addresses of the
+   run) and the port writes none.
+2. The caller is the position of the `tracing` macro in the Rust source,
+   in zap's short form (`folder/file.rs:line`). The golden lines pass Go's
+   caller text to `encode`; `tests/layer.rs` checks the Rust one.
+3. `tracing` has no levels above error. A configured dpanic, panic or
+   fatal lets nothing through, as in Go for the events up to error; there
+   is no event that logs and then panics or exits.
+4. Fields come from `tracing`: text, integers, booleans, floats and
+   errors. zap's other kinds (durations, times, arrays, objects, the
+   "errorVerbose" of rich errors) have no counterpart; the Go code would
+   have to be read for the ones it uses when its callers are ported.
+5. A value `tracing` records with `Debug` is written as its text.
+
+What it cannot reach: the level fatal (it ends the program), the error
+"building ... logger" (zap does not fail with these configurations) and
+the sampling numbers as such (`loggerConfig` is not exported; the samples
+show their effect). Not driven: the console lines of development mode,
+which a program can read the same way.
 
 ### `internal/version/`
 

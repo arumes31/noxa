@@ -1,11 +1,36 @@
-//! The level and the mode of the server's log.
+//! The log of the server: its level and mode, the sampling of repeated
+//! messages and the lines it writes, as zap does them in Go.
 //!
-//! Go builds a zap logger here. The port stops at what the caller asked
-//! for: the logger will be tracing (ADR-012, rust/BRIDGE.md).
+//! [`new`] reads what the operator configured. [`Config::layer`] gives the
+//! `tracing` layer that writes zap's production JSON lines, and
+//! [`Config::level_filter`] the filter to put in front of it, inside a
+//! `tracing_subscriber::reload::Layer` where the level changes at runtime:
+//!
+//! ```
+//! use tracing_subscriber::{prelude::*, reload};
+//! let config = noxa_logging::new(false, "info").expect("level");
+//! let (filter, _handle) = reload::Layer::new(config.level_filter());
+//! let subscriber = tracing_subscriber::registry()
+//!     .with(filter)
+//!     .with(config.layer(std::io::stderr()));
+//! tracing::subscriber::with_default(subscriber, || tracing::info!("ready"));
+//! ```
+//!
+//! Not ported: the console lines of zap's development mode. A development
+//! configuration writes the JSON lines too, without sampling.
 
 use std::fmt;
 
 use noxa_gocompat_strconv::quote;
+use tracing_subscriber::filter::LevelFilter;
+
+mod json;
+mod layer;
+mod sampler;
+
+pub use json::{Value, encode};
+pub use layer::JsonLayer;
+pub use sampler::Sampler;
 
 /// A logging priority, lowest first, as zap orders them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,6 +45,19 @@ pub enum Level {
 }
 
 impl Level {
+    /// The name zap writes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::DPanic => "dpanic",
+            Self::Panic => "panic",
+            Self::Fatal => "fatal",
+        }
+    }
+
     pub const ALL: [Self; 7] = [
         Self::Debug,
         Self::Info,
@@ -95,6 +133,24 @@ impl Config {
 
     pub fn encoding(&self) -> &'static str {
         if self.development { "console" } else { "json" }
+    }
+
+    /// The filter of `tracing` for the level. The levels above error have
+    /// no events in `tracing`, so they let nothing through.
+    pub fn level_filter(&self) -> LevelFilter {
+        match self.level {
+            Level::Debug => LevelFilter::DEBUG,
+            Level::Info => LevelFilter::INFO,
+            Level::Warn => LevelFilter::WARN,
+            Level::Error => LevelFilter::ERROR,
+            Level::DPanic | Level::Panic | Level::Fatal => LevelFilter::OFF,
+        }
+    }
+
+    /// The layer that writes the lines to `writer`, with the sampling of
+    /// this configuration and the clock of the machine.
+    pub fn layer<W: std::io::Write + Send + 'static>(&self, writer: W) -> JsonLayer<W> {
+        JsonLayer::new(writer, self.sampling.map(Sampler::new))
     }
 }
 
