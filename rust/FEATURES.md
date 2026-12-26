@@ -10,6 +10,8 @@ this file were checked to exist at `010cc3de`.
 The rule of the project owner: all features must be ported. This file is the
 list that the rule is checked against.
 
+Note: most of `docs/` is git-ignored in this repository (`/docs/*` in `.gitignore`), so rows that cite a `docs/...` file may point at a file that exists only in the owner's checkout. The code path in the same row is the source to port from.
+
 ## How to use this file
 
 - One row is one feature. A feature is done when its `Rust status` is `done`
@@ -1358,7 +1360,7 @@ One row per key of the desktop settings file (`settings.json` in the noXa profil
 
 | ID | Feature | Where today | Tests today | Layer | Rust status |
 | --- | --- | --- | --- | --- | --- |
-| OPT-001 | Setting `settings_base` (string). SettingsBase accompanies frontend edits only, never disk snapshots. It lets the transaction distinguish edits from unchanged, stale fields. Default "". No control in the settings dialog; set by: edit transaction baseline. Stored in settings.json | `client/settings.go:110`, `client/frontend/src/settings-catalog.js` | `client/settings_test.go`, `client/frontend/unit/settings-catalog.test.mjs` | client core | todo |
+| OPT-001 | Setting `settings_base` (string). Not persisted: it is cleared before `settings.json` is written. SettingsBase accompanies frontend edits only, never disk snapshots. It lets the transaction distinguish edits from unchanged, stale fields. Default "". No control in the settings dialog; set by: edit transaction baseline. Stored in settings.json | `client/settings.go:110`, `client/frontend/src/settings-catalog.js` | `client/settings_test.go`, `client/frontend/unit/settings-catalog.test.mjs` | client core | todo |
 | OPT-002 | Setting `settings_version` (int). SettingsVersion is the generation this file was written by (0 = before versioning). See migrateSettings. Default 15 (the current version). No control in the settings dialog; set by: migration generation. Stored in settings.json | `client/settings.go:113`, `client/frontend/src/settings-catalog.js` | `client/settings_test.go`, `client/frontend/unit/settings-catalog.test.mjs` | client core | todo |
 | OPT-003 | Setting `bookmarks` ([]Bookmark). No comment in code. Default empty. No control in the settings dialog; set by: bookmark manager. Stored in settings.json | `client/settings.go:115`, `client/frontend/src/settings-catalog.js` | `client/settings_test.go`, `client/frontend/unit/settings-catalog.test.mjs` | client core | todo |
 | OPT-004 | Setting `recents` ([]RecentServer). last 10 servers. Default empty. No control in the settings dialog; set by: connect dialog history (Go-owned). Stored in settings.json | `client/settings.go:116`, `client/frontend/src/settings-catalog.js` | `client/settings_test.go`, `client/frontend/unit/settings-catalog.test.mjs` | client core | todo |

@@ -23,7 +23,7 @@ const server = createServer(async (req, res) => {
         for (const h of ["access-control-allow-origin", "access-control-allow-headers"]) if (up.headers.get(h)) headers[h] = up.headers.get(h);
         res.writeHead(up.status, headers); res.end(text);
     } catch (error) {
-        entry.error = String(error); res.writeHead(502); res.end(String(error));
+        entry.error = String(error); res.writeHead(502); res.end("bridge request failed");
     }
     if (!(req.url.startsWith("/events") && entry.res === "[]\n")) appendFileSync(out, JSON.stringify(entry) + "\n");
 });

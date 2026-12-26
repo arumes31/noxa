@@ -10,8 +10,9 @@ States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`.
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
-<!-- rust/tools/parity.sh reads the words "gate open: size" in this table. -->
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 323 | matches; gate open: size decision ADR-004 |
+
+<!-- rust/tools/parity.sh reads the words "gate open: size" in this table. -->
 
 ## Units
 

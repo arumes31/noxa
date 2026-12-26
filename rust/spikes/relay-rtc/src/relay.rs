@@ -336,7 +336,10 @@ impl Relay {
     }
 
     pub fn join(&mut self, id: &str, channel: i64) {
-        self.members.insert(id.to_owned(), channel);
+        // A repeated join of the same channel keeps publications and watches.
+        if self.members.insert(id.to_owned(), channel) == Some(channel) {
+            return;
+        }
         self.forget_video(id);
         self.sync_all();
     }

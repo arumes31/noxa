@@ -1052,7 +1052,8 @@ captures and the commands are in `rust/spikes/relay-rtc/go-capture/`
 `vp8.summary.txt` unless a file is named.
 
 One fact was missing from the sections above: **the recorder tap is a
-publisher in every client's SDP.** Each client gets two output tracks
+publisher in the SDP of every client in the main channel** (not the client
+in the echo channel). Each client gets two output tracks
 `recorder-tap` (audio) and `recorder-tap|cam` (video) with stream ids
 `noxa-recorder-tap` and `noxa-recorder-tap|cam`. Nothing is ever sent on
 them. The script does not look at them.

@@ -110,7 +110,8 @@ Open before this is decided:
    across messages. A second spike must show a chat log with inline styles,
    links, mentions, inline images and selection across messages, or Slint is
    not chosen.
-2. Licence. The free licence needs Slint's attribution in an About screen.
+2. Licence. The free licence needs Slint's attribution: its widget in an
+   About screen, or its badge on a public web page.
    That is the owner's choice.
 3. A run on a real PC with a GPU, with a real mouse and a screen reader.
 

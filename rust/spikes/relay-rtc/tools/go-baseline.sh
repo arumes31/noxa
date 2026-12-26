@@ -10,4 +10,6 @@ test=TestBrowserE2EEChannelMediaThroughSFU
 mkdir -p /opt/fakebin && cp /spike/tools/fake-node.sh /opt/fakebin/node && chmod +x /opt/fakebin/node
 cd /work/noxa
 CAPTURE_OUT=/spike/go-capture/$name.jsonl PATH=/opt/fakebin:$PATH \
-  go test -tags integration -count=1 -timeout=12m -run "^$test\$" -v ./internal/webrtc 2>&1 | tee /spike/go-capture/$name.go-test.log
+  go test -tags integration -count=1 -timeout=12m -run "^$test\$" -v ./internal/webrtc > /spike/go-capture/$name.go-test.log 2>&1 || code=$?
+cat /spike/go-capture/$name.go-test.log
+exit ${code:-0}

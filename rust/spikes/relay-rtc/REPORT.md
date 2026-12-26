@@ -128,7 +128,7 @@ Only there because of the test setup:
    (media-bridge.md 7.3). Here the relay reports these values about itself
    and `run-rust.sh` prints them. The script does not call it.
 2. The tap only counts. Go has a real extra publisher `recorder-tap` with
-   two tracks in every client's SDP and builds whole frames. The Rust relay
+   two tracks in the SDP of every main-channel client and builds whole frames. The Rust relay
    has no such tracks. It counts audio packets and video packets with the
    marker bit in channel 1, and calls one "encrypted" when the payload ends
    with the trailer of the frame encryption (`... 12, key index < 16`). For
