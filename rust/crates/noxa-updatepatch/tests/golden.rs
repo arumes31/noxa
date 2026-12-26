@@ -109,6 +109,10 @@ fn every_line_of_the_golden_file() {
                 // one too is for Go to say (gen.go -verify).
                 let got = apply(old, &patch[..], i64::MAX).expect("apply");
                 assert!(got == new, "line {line_number}: another file");
+                // At the exact size as the limit a new file under 1 KiB is
+                // refused, as Go refuses its own patch there.
+                let exact = apply(old, &patch[..], new.len().max(1) as i64);
+                assert_eq!(exact.is_ok(), new.len() >= 1024, "line {line_number}");
                 created += 1;
                 if let Some(out) = &out {
                     std::fs::write(out.join(format!("{created}.patch")), &patch).expect("write");

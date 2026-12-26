@@ -385,6 +385,10 @@ Differences that stay:
 - Size. For the 3 MiB files of `patch_test.go` Go's patch has 395 bytes and
   the port's 327 (level 19, long-distance matching).
 
+`golden.txt` holds patches as klauspost/compress v1.21.0 makes them. When
+`go.mod` moves to another version and the patches change, `golden.sh` fails
+until the file is printed again.
+
 Not tried: files near the 512 MiB limit (the largest pair is 9 MB), and
 memory use: both sides hold the old file, the new file and the patch.
 
