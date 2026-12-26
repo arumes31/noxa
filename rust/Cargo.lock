@@ -355,6 +355,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "noxa-authorization"
+version = "0.7.1"
+dependencies = [
+ "noxa-gocompat-base64",
+ "noxa-gocompat-png",
+ "noxa-gocompat-strconv",
+]
+
+[[package]]
 name = "noxa-cc"
 version = "0.7.1"
 dependencies = [
@@ -418,6 +427,10 @@ dependencies = [
 
 [[package]]
 name = "noxa-gocompat-filepath"
+version = "0.7.1"
+
+[[package]]
+name = "noxa-gocompat-png"
 version = "0.7.1"
 
 [[package]]

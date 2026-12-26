@@ -1,0 +1,69 @@
+{
+  "unit": "authorization/",
+  "files": 18,
+  "fingerprint": "83720774cef74f4e",
+  "file_sha256": {
+    "go.mod": "958a136c47f8250fbecb9cbc8672f6c77f00baa9c3b1e87e9c47580ac2249903",
+    "go.sum": "4e5196ac51b81dcc225bbebd73252d9100cb978d4556325681053b5cbbf06bde",
+    "internal/authorization/access_impact.go": "706e749780c7404f50f853c70e2edf78fefbac365e12a3819a198d6fba498a9e",
+    "internal/authorization/authority.go": "6998793a044fa89cfd100f1c0c5b0f1c066e2444e52929e3588d45848d990ed7",
+    "internal/authorization/capabilities.go": "4877652faf0436c14b52b17c516c9380e2649ee548c974170a0f307012392653",
+    "internal/authorization/channel_changes.go": "2936082829fbf425b3fa7a3702e98f2c15315b2a8d35b21b37844b70f1a9cd33",
+    "internal/authorization/channel_tree_impact.go": "e995344d9622bc905714238033cc9865edf8de9758205ffbebb703b92618c3cb",
+    "internal/authorization/impact_scope.go": "3461ea0cc18793cd491b39aca91e3707500d5dc82968df1845416bcd3b06134f",
+    "internal/authorization/members.go": "713ffbedd72b71d16fe1c6fabed9e229e2a3de2d18c289586bc7cab221a2833f",
+    "internal/authorization/revocation.go": "99d90e98607206f6355fd72af07d6d4e9fe3499eff53dd4a93ac3ea915d4184b",
+    "internal/authorization/role_appearance.go": "9c4f1649f245bcfef17ec2c541f26f3f4624b19fef0bb10fa22d21f71202e524",
+    "internal/authorization/role_changes.go": "ee5067c8fd842cfd81db697d76b65a3f5e2281b6df58ae16bcf9fe453fab871e",
+    "internal/authorization/role_icons.go": "b9c3e83c527ee1ba5449e73d8382826df90bc27beac85f2b141b0cf231f26851",
+    "internal/authorization/role_projection.go": "b2f2f7014506b1b0ffcd3c1b222fb5a7f641ba8bd1a4152c8ab5196d0c297d74",
+    "internal/authorization/role_templates.go": "7b84c8508fb16e2d2653be20d4b247db91a49f7f8efbb03ed98ac3e785334fcb",
+    "internal/authorization/roles.go": "6f822b6c72e77ab220e824bcb88e1e4caae7292570b13df067545d8774c7d3a0",
+    "internal/authorization/transport.go": "bbbc095d8983ccfe122e86c24297a3947cb74ca1c501fc4b5350376fc93d43b6",
+    "rust/authorization-rs/testdata/authorization/adapter.go": "62208b76357fa564d0e2cff38cf04e5c7b61ccffc79ed14f2846d8aaccd902ce"
+  },
+  "closure": 2,
+  "producer": {
+    "version": "6.4.0",
+    "sha256": "799ebe9f0ad75d5d98154e92eb0f3e9a900fc13e1b6e5966e1eb204c2266fc22",
+    "target": "x86_64-linux"
+  },
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": "C",
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 5039,
+  "cases_hash": "35bf5fe75e2c5205",
+  "generated": 5039,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "go",
+    "version": "go version go1.27.5 linux/amd64"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/authorization-rs",
+      "--count",
+      "0",
+      "--inputs",
+      "rust/authorization-rs/.inputs.jsonl"
+    ],
+    "cwd": "../.."
+  }
+}

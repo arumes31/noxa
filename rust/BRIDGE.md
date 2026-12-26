@@ -241,6 +241,116 @@ What the recording showed about Go there:
 - Of two header extensions with the same id the first one counts, also when
   it is too short and the second one is not.
 
+### Constants of the package: `authorization-rs`
+
+`internal/authorization/` is checked through an adapter with one function
+for each export: 5039 recorded cases (2870 own, 2169 generated), 3429 of
+them errors, all match, error texts included. The gate fails one check:
+
+```
+FAIL  literals     139 recorded values are written into the port, and the original spells out none of them: "administrator" (rust/crates/noxa-authorization/src/capabilities.rs:42), "view_channel" (...:43), ...
+```
+
+The values are what the package exists to define: the 37 capability keys
+with their groups and their English and German labels, the reasons of a
+decision (`role_grant`, `member_override`, ...), the names of the starter
+roles and the three limits of a role picture. The Go adapter gets all of
+them from `internal/authorization` and spells out none, and `literals`
+reads the unit's own files, which for an adapter unit is the adapter, not
+the package it imports. (`size` does count the imported package: 2301
+lines of Go with the adapter.) Two layouts were tried and fail alike: the
+adapter in `testdata/` with `"root": "testdata"`, and the adapter bridged
+with the repository as root. Returning numbers for keys and reasons
+instead of their texts would pass the check and hide exactly what a
+client reads, so it was not done.
+
+This holds for every adapter unit whose results are constant texts or
+numbers of the package: a catalog, names of kinds, limits.
+
+The owner decided to leave the check open and to prove the constants
+another way (ADR-010): `rust/authorization-rs/proof/constants.go` prints the
+constants of the Go package into `constants.txt`, `rust/tools/parity.sh`
+checks that the file is what the program prints, and a test of
+`noxa-authorization` compares the file with the constants of the port,
+whole. A unit like this one gets the same three parts and its own ADR.
+
+What the adapter does there:
+
+- A method of `RoleEvaluator` takes the policy its evaluator is made of.
+  `Evaluate` takes lists of users, channels and capabilities and answers
+  every combination; `Evaluator` answers the other methods for a list of
+  queries.
+- `Authority` is one function: the first policy and a list of steps, one
+  for each call of a method. The storage, the reconciliation and the
+  `validate`, `commit`, `effect` and `noLiveSession` callbacks are scripted
+  in the step: what each answers, and with which error. The result lists
+  for each step the error, whether it is `ErrAuthorizationUnavailable`, the
+  policy, and which callbacks ran with which revisions. `TryWithPolicy`
+  inside the effect of `WithExclusivePolicy` gives `ErrAuthorizationBusy`
+  without a second thread. What needs a second thread (a writer that waits
+  behind a reader) is in the Rust tests only.
+- A context is a number: live, cancelled, past its deadline. The storage
+  of a step can cancel the caller's context in the middle of a commit.
+- A nil list goes to Go as nil and an empty one as empty: the inputs hold
+  a real `null` for every list of a policy, of a change and of the users of
+  a preview. A `*string` and a `*int32` are a flag and a value.
+
+What the adapter cannot pass, and why:
+
+- A nil `context.Context`, a nil `effect` or `commit`, a nil
+  `PolicyBackend` or `ReconcilePolicy`, a nil `*RoleEvaluator` and the zero
+  `Authority{}`: Go panics or answers `ErrAuthorizationUnavailable`; the
+  Rust types have no such value. A nil `validate` and a nil
+  `noLiveSession` are passed.
+- A string that is not UTF-8: JSON cannot carry it and a Rust `String`
+  cannot hold it.
+- A list that comes out of Go nil is given as empty.
+- A deadline in the future, and a context cancelled by another thread
+  during a call.
+
+What the recording showed about Go there:
+
+- Nil and empty lists behave the same in every function recorded.
+- `Revision++` wraps at the largest `int64`, and so does the position of a
+  role that a new role pushes up. The port wraps too.
+- `png.Decode` decides whether a role picture is valid, and what it
+  accepts depends on the 4096-byte buffer zlib puts around the IDAT
+  reader: bytes after the end of the compressed stream are an error only
+  when they are in a chunk the buffer has not read past. `noxa-gocompat-png`
+  repeats that; a corpus of 6208 files with Go's verdicts checks it.
+- Of the 2169 generated inputs Go accepts, 1958 end in an error, most on
+  a policy that is not valid. The decisions rest on the own inputs.
+
+Measured with a Go program and not recorded, because the port differs
+there: `Authority.reload` compares the stored policy with
+`reflect.DeepEqual`. Storage that answers the same policy at the same
+revision with a nil list where it had an empty one, or the other way
+round, is reconciled once more by `RefreshIfChanged` (measured for the
+permissions of a role and for the members: one more call each; none when
+the lists are the same kind). Rust has one empty list, compares with `==`
+and does not reconcile. It is a known difference in `rust/MAP.md`.
+
+The recording is kept under 20 MB (decided by the owner; it is 19.1 MB,
+the own inputs 7.0 MB). Whole: every call of the Go tests, every way a
+policy is refused, every limit with the value before and after it, every
+kind of change by the owner where it is not one of many, the lives of an
+`Authority` in the open state. Thinned, by `thin` in `inputs/gen.go`: each
+actor with each change (the owner gets one in 17 of the changes that are
+many of a kind, the administrator and a moderator one in 37, the others
+one in 199), each actor with each channel and parent, the previews in
+each scope, the evaluator's answers about each pair of users (a quarter)
+and, for the policies of the tests, an eighth of the capabilities each;
+one policy is still asked every capability for every user in every scope.
+A call is printed a second time with `null` for its empty lists only when
+its line is shorter than 4096 bytes. The Rust tests of `noxa-authorization`
+are the Go tests of the package and cover the rest. Compared with the
+12740 cases recorded before the thinning, no outcome is gone: the same
+error texts for each function (but for the name of the capability in
+one), the same kinds of change with each result, the same reasons with
+both answers, and for an `Authority` the same results of each method in
+each state of the context. What the thinning dropped was added again as
+single calls.
+
 ### `internal/webrtc/nackgen/` stays in lane C
 
 Checked by reading the unit, not by a run. What decides which packets are
@@ -461,6 +571,37 @@ generated inputs that do not decode into the Go types, and then refuses the
 recording; only that throwaway run is given `--allow-dropped`. The
 committed recording is made from the two input files with `--count 0`,
 drops nothing, and `recorded-from.json` says `"dropped": 0`.
+### `internal/netproto/` was not ported
+
+Nothing of it was ported and no bridge was run. The move to lane C was
+decided by reading the unit: 61 files, 4277 lines of code without tests
+(5996 with comments and blank lines). The file groups that could cross
+were not tried.
+
+What speaks against lane B for the unit as a whole:
+
+- `Encode` and `Decode` are `json.Marshal` and `json.Unmarshal` over 264
+  structs, 106 of them in `codec.go`. The bytes and the error texts are
+  those of `encoding/json`: field order, `omitempty`, HTML escaping,
+  numbers, unknown and repeated fields, the text of a type error. That
+  needs a `noxa-gocompat-json` with values from running Go before the
+  first struct is worth porting, and a bridge turns every message into a
+  `serde_json::Value` on the way, which hides part of what is to be
+  checked.
+- It imports `authorization`, `e2ee/olmdir`,
+  `e2ee/admission` (not ported) and `safecast`: 55 uses, the role and
+  channel changes inside the message structs among them.
+- `ReadFrameLimitPooled` with `Frame.Release` is a `sync.Pool`.
+- About 160 message types with their names from `MessageType.String`, the
+  UDP message types and limits such as `MaxFrameSize` are constants an
+  adapter returns and a port writes. That this fails `literals` as
+  `authorization` does is expected and was not tried; `cc-rs` passed with
+  one such value.
+
+The pure parts (`frame.go` over a byte list, `pow.go`, `file_name.go`,
+`display_name.go`, the transcripts in `devices.go`, `call.go`,
+`conversation.go`) would cross through an adapter. They can be the first
+piece of work on this unit, in one verification crate for the package.
 
 ## Lane C: expected values from Go
 
@@ -551,13 +692,14 @@ line; a port that fails a check is otherwise reported, not listed.
 
 ### Lanes that are guesses
 
-Only `ntp`, `keyframe`, `netguard`, `mediacc/cc`, `framecrypt`, `chatcrypto`, `e2ee` (B), `updatemanifest` and
-`safecast` (A) were bridged, recorded and compared, `e2ee/olmdir` (B) up to
-the gate's `literals` check, and `defaultavatars` far enough to move it to
-lane C. The other lane B units (`authorization`, `e2ee/admission`,
-`netproto`) are sorted by what they import. `e2ee` and `framecrypt` use
-`crypto/rand`; an adapter makes its bytes a parameter ("Randomness a unit
-reads by itself").
+Only `ntp`, `keyframe`, `netguard`, `mediacc/cc`, `framecrypt`,
+`chatcrypto`, `e2ee` (B), `updatemanifest` and `safecast` (A) were bridged,
+recorded and compared, `authorization` and `e2ee/olmdir` (B) up to the
+gate's `literals` check, and `defaultavatars` far enough to move it to
+lane C; `netproto` was read and moved there. The other lane B unit,
+`e2ee/admission`, is sorted by what it imports. `e2ee` and `framecrypt`
+use `crypto/rand`; an adapter makes its bytes a parameter ("Randomness a
+unit reads by itself").
 
 ## Size: what one unit's count depends on
 
@@ -578,7 +720,8 @@ So the layout decides what a unit pays for:
   for the first.
 - Go standard library behaviour is one crate per Go package:
   `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
-  `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`. A unit depends only on the packages it uses.
+  `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`,
+  `noxa-gocompat-png`. A unit depends only on the packages it uses.
 - Tests of product crates are in `tests/`, not in `#[cfg(test)]` modules.
 
 A unit's count still moves when a crate it uses grows. `updatemanifest`

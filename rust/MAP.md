@@ -42,8 +42,20 @@ may fail, the ADR and everything the gate prints for that check.
 other failing check, on any other text for the open check, on a gate that
 does not print each of its 21 checks once and in order or prints another
 line among them, on a gate that reports a difference, on an ADR whose
-heading does not name the unit in backticks, and on a line whose gate
-passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
+heading does not name the Go package in backticks (`internal/<path>/`),
+and on a line whose gate
+passes again. A crate that checks through an adapter is named in its ADR
+by the Go package the adapter wraps. A crate whose open check is
+`literals` must have a constants proof (`proof/constants.go`,
+`proof/constants.txt`). So far: `safecast-rs` (ADR-009),
+`authorization-rs` (ADR-010), `olmdir-rs` (ADR-011).
+
+On every crate, open or not, the script also wants `behavior`, `recording`,
+`coverage` and `api` printed as `pass`, and `recorded-from.json` unchanged
+after recording: it holds the fingerprints of the Go sources and the list
+of exports, so a new export or a changed source fails the run even when
+every answer is the same. It also fails when a product crate turns on the
+feature `deterministic-for-parity` outside a dev-dependency.
 
 ## Known differences from Go
 
@@ -66,7 +78,13 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
   `ToTime32` only return times from 1900 to 2036.
 - `noxa-keyframe`: the gate has no lock of its own: `allow` takes
   `&mut self`. The time is `noxa-gocompat-time`'s `Time`, which holds every
-  `time.Time` without a monotonic clock reading, Go's zero time too.
+  `time.Time` without a monotonic clock reading, Go's zero time too. Go's
+  callers pass `time.Now()`, which carries a monotonic reading, so Go's
+  `Sub` between two such times is not moved by a step of the wall clock.
+  `Time` has no such reading: the Rust caller must pass times that come
+  from a monotonic clock (one wall-clock time taken at start plus the
+  monotonic time elapsed since), or a clock step shortens or lengthens the
+  allowance.
 - `noxa-netguard`: Rust's `IpAddr` has no zone and no invalid value. The
   zone of an address is a second argument of `public_in_zone`; `public` is
   the same without a zone. Go's zero `netip.Addr`, which is not public,
@@ -149,12 +167,29 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
   `verify_reset_chain` returns a page or an error; Go's can return both
   (the page is ignored) and can be nil (a panic). A nil page and an empty
   one are the same in Rust; Go only loops over it.
+- `noxa-authorization`: a list is never nil. Go's `Authority` compares the
+  policy of the storage with `reflect.DeepEqual`, so the same policy with
+  a nil list in place of an empty one, or the other way round, is
+  reconciled once more by `RefreshIfChanged` (measured in Go: one more
+  call of the reconciliation); Rust compares with `==` and does not. A
+  capability, an effect and a kind of change are types that hold any
+  text, as in Go, so that a text the catalog does not know gets Go's
+  error. A name is a `String`: text that is not UTF-8 cannot be passed.
+  The context is the trait `Context` with one method, `check`; a commit
+  and its reconciliation get a context of the crate with Go's 15 seconds.
+  `RoleEvaluator::policy` lends the policy where Go copies it, and
+  `RoleIconImage` is `Option::unwrap_or_default`. There is no nil backend,
+  callback or evaluator and no zero `Authority`; a closed `Authority` is
+  the nearest state. `commit` answers a `CommitError`, which can carry the
+  policy the database holds, where Go returns a policy and an error.
+  Benchmarks are not ported.
 
 ## Verification crates
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 341 | gated |
+| `authorization-rs` | `internal/authorization/` through `rust/authorization-rs/testdata/authorization/` | `noxa-authorization` | 5039 | matches; gate open: literals, ADR-010, with the constants proof in `rust/authorization-rs/constants/`. Kept under 20 MB: the sweeps over actors, channels and capabilities are thinned (`rust/BRIDGE.md`), the Rust unit tests cover the rest. Of the 2169 generated inputs 1958 fail in Go, most on a policy that is not valid: the decisions rest on the 2870 own inputs |
 | `safecast-rs` | `internal/safecast/` | `noxa-safecast` | 342 | matches; gate open: error cases, ADR-009 |
 | `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 521 | gated |
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 550 | gated |
@@ -172,7 +207,7 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
 | 0 | `client/internal/wintoast/` | 26 | C | todo |
 | 0 | `client/third_party/go-webview2/pkg/edge/` | 1295 | - | skip: not needed, no WebView2 (ADR-001) |
 | 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
-| 0 | `internal/authorization/` | 1752 | B | todo |
+| 0 | `internal/authorization/` | 1752 | B | matches (`authorization-rs`); gate open: literals, ADR-010 |
 | 0 | `internal/chatcrypto/` | 202 | B | gated (`chatcrypto-rs`, through an adapter; the key file by the tests of `noxa-chatcrypto`) |
 | 0 | `internal/defaultavatars/` | 18 | C | todo |
 | 0 | `internal/e2ee/` | 219 | B | gated (`e2ee-rs`, through an adapter; `GenerateX25519` by the tests of `noxa-e2ee`) |
@@ -210,7 +245,7 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
 | 2 | `internal/e2ee/durable/` | 2149 | C | todo |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
-| 2 | `internal/netproto/` | 4277 | B | todo |
+| 2 | `internal/netproto/` | 4277 | C | todo; nothing ported, decided by reading, the pure file groups not tried: constant names and limits (`literals`), `encoding/json` over 264 structs, and it imports units that are not ported (`rust/BRIDGE.md`) |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
 | 3 | `internal/botvoice/` | 214 | - | todo |
