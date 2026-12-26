@@ -1,0 +1,116 @@
+const	Capability	Administrator	administrator
+const	Capability	BanMembers	ban_members
+const	Capability	BypassChannelPassword	bypass_channel_password
+const	Capability	BypassSlowmode	bypass_slowmode
+const	Capability	Connect	connect
+const	Capability	CreateTemporaryChannels	create_temporary_channels
+const	Capability	DeafenMembers	deafen_members
+const	Capability	DisconnectMembers	disconnect_members
+const	Capability	DownloadFiles	download_files
+const	Capability	InviteOthers	invite_others
+const	Capability	KickMembers	kick_members
+const	Capability	ManageChannelAccess	manage_channel_access
+const	Capability	ManageChannels	manage_channels
+const	Capability	ManageChatFilters	manage_chat_filters
+const	Capability	ManageEmoji	manage_emoji
+const	Capability	ManageFiles	manage_files
+const	Capability	ManageMessages	manage_messages
+const	Capability	ManageRoles	manage_roles
+const	Capability	ManageServer	manage_server
+const	Capability	MentionEveryone	mention_everyone
+const	Capability	MoveMembers	move_members
+const	Capability	MuteMembers	mute_members
+const	Capability	PokeMembers	poke_members
+const	Capability	PrioritySpeaker	priority_speaker
+const	Capability	ReadHistory	read_history
+const	Capability	RecordChannel	record_channel
+const	Capability	SendMessages	send_messages
+const	Capability	ShareCamera	share_camera
+const	Capability	ShareScreen	share_screen
+const	Capability	Speak	speak
+const	Capability	UploadAvatar	upload_avatar
+const	Capability	UploadFiles	upload_files
+const	Capability	ViewAuditLog	view_audit_log
+const	Capability	ViewChannel	view_channel
+const	Capability	ViewConnectionInfo	view_connection_info
+const	Capability	ViewRemoteAddresses	view_remote_addresses
+const	Capability	Whisper	whisper
+const	ChannelChangeKind	ChannelCreate	channel_create
+const	ChannelChangeKind	ChannelDelete	channel_delete
+const	ChannelChangeKind	ChannelEdit	channel_edit
+const	ChannelChangeKind	ChannelMove	channel_move
+const	OverrideEffect	Allow	allow
+const	OverrideEffect	Deny	deny
+const	RoleChangeKind	ChannelAccessSet	channel_access_set
+const	RoleChangeKind	DefaultMemberRoleSet	default_member_role_set
+const	RoleChangeKind	MemberRolesSet	member_roles_set
+const	RoleChangeKind	OwnerTransfer	owner_transfer
+const	RoleChangeKind	RoleCreate	role_create
+const	RoleChangeKind	RoleDelete	role_delete
+const	RoleChangeKind	RoleUpdate	role_update
+const	RoleChangeKind	RolesReorder	roles_reorder
+const	untyped int	MaxRoleIconBytes	8192
+const	untyped int	MaxRoleIconDimension	32
+const	untyped int	MaxRoleIconImagesEncoded	131072
+capability	administrator	server	Administrator	Administrator	false	
+capability	view_channel	access	View channel	Kanal sehen	true	
+capability	read_history	text	Read message history	Nachrichtenverlauf lesen	true	view_channel
+capability	send_messages	text	Send messages	Nachrichten senden	true	view_channel
+capability	mention_everyone	text	Mention everyone	Alle erwähnen	true	send_messages
+capability	manage_messages	text	Manage messages	Nachrichten verwalten	true	view_channel
+capability	bypass_slowmode	text	Bypass slowmode	Langsamen Modus umgehen	true	send_messages
+capability	connect	voice	Connect to voice	Sprachkanal betreten	true	view_channel
+capability	speak	voice	Speak	Sprechen	true	connect
+capability	share_camera	voice	Share camera	Kamera teilen	true	connect
+capability	share_screen	voice	Share screen	Bildschirm teilen	true	connect
+capability	whisper	voice	Whisper	Flüstern	true	speak
+capability	priority_speaker	voice	Priority speaker	Vorrangiger Sprecher	true	speak
+capability	upload_files	files	Upload files	Dateien hochladen	true	view_channel
+capability	download_files	files	Download files	Dateien herunterladen	true	view_channel
+capability	manage_files	files	Manage others' files	Dateien anderer verwalten	true	view_channel
+capability	move_members	moderation	Move members	Mitglieder verschieben	true	view_channel
+capability	mute_members	moderation	Mute members	Mitglieder stummschalten	true	view_channel
+capability	deafen_members	moderation	Deafen members	Mitglieder gehörlos schalten	true	view_channel
+capability	disconnect_members	moderation	Disconnect members from voice	Mitglieder aus Sprachkanal entfernen	true	view_channel
+capability	kick_members	moderation	Kick members from server	Mitglieder vom Server entfernen	false	
+capability	ban_members	moderation	Ban members	Mitglieder sperren	false	
+capability	manage_channels	access	Manage channels	Kanäle verwalten	true	view_channel
+capability	invite_others	access	Invite others	Andere einladen	true	view_channel
+capability	manage_channel_access	access	Manage channel access	Kanalzugriff verwalten	true	view_channel
+capability	create_temporary_channels	access	Create temporary channels	Temporäre Kanäle erstellen	true	view_channel
+capability	bypass_channel_password	access	Bypass channel password	Kanalpasswort umgehen	true	view_channel
+capability	manage_roles	server	Manage roles	Rollen verwalten	false	
+capability	manage_server	server	Manage server	Server verwalten	false	
+capability	manage_emoji	server	Manage emoji	Emoji verwalten	false	
+capability	manage_chat_filters	server	Manage chat filters	Chatfilter verwalten	false	
+capability	view_audit_log	server	View audit log	Prüfprotokoll ansehen	false	
+capability	view_connection_info	server	View connection statistics and invisible members	Verbindungsstatistik und unsichtbare Mitglieder ansehen	false	
+capability	view_remote_addresses	server	View remote addresses	Remote-Adressen ansehen	false	
+capability	record_channel	voice	Record channel	Kanal aufnehmen	true	connect
+capability	upload_avatar	profile	Upload avatar	Avatar hochladen	false	
+capability	poke_members	profile	Poke members	Mitglieder anstupsen	false	
+starter	Member	1			false	false	false	view_channel,read_history,send_messages,connect,speak
+starter	Moderator	2			false	false	false	view_channel,read_history,send_messages,connect,speak,manage_messages,move_members,mute_members,deafen_members,disconnect_members,kick_members
+starter	Administrator	3			false	false	true	administrator
+error	ErrAuthorizationBusy	policy gate busy: authorization unavailable
+error	ErrAuthorizationUnavailable	authorization unavailable
+error	ErrEnforcementPending	policy saved; enforcement pending: authorization unavailable
+error	ErrIncompatibleAdministration	this administration API does not support roles-v1; use a compatible client
+error	ErrLifecycleUnchanged	channel lifecycle unchanged
+error	ErrRoleConflict	authorization revision changed
+error	ErrRoleForbidden	role change forbidden
+error	ErrRoleInvalid	invalid role change
+error	ErrRolesInactive	role authorization is not active
+error	ErrRolesNotConfigured	role authorization is not configured
+reason	administrator
+reason	everyone_override
+reason	home_channel
+reason	invalid_context
+reason	invalid_scope
+reason	member_override
+reason	not_granted
+reason	owner
+reason	requires
+reason	role_grant
+reason	role_override
+reason	unknown_channel
