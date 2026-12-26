@@ -1,3 +1,4 @@
 target/
 # rust-anything appends to this on every gate run.
 audit.jsonl
+.rust-anything/

@@ -39,22 +39,15 @@ Decided 2026-12-25.
   workspace.
 - The cgo bridge is for checking only. `rust-anything enable` is never run.
 
-## ADR-004 (proposed, not decided): size allowance for `internal/updatemanifest/`
+## ADR-004: Size exceptions are given per unit
 
-rust-anything's gate fails a port that is more than three times (plus 50 lines) the size of
-the original. This port is far over that for 89 lines of Go: about 30 lines
-are the adapter and 150 the port; the rest is `noxa-gocompat`, which rebuilds
-what Go's `encoding/base64`, `strconv.Quote` (with a 745-line table of
-printable characters generated from Go) and `strings.TrimSpace` do. The
-recorded error texts depend on them and no crate reproduces them.
-
-Every unit that uses `noxa-gocompat` will meet the same rule, so the decision
-is really about the helper crate: accept an allowance per unit, or keep the
-helper out of the count another way.
-
-The tool leaves this decision to the project owner. If accepted, it is
-recorded in `rust/obligations-decisions.toml` with a `max` for the unit. Until then the
-unit is listed as "gate open" in `rust/MAP.md`.
+Decided 2026-12-26 by the project owner. rust-anything's gate fails a port
+that is more than three times (plus 50 lines) the size of the original. A
+unit that needs the shared `noxa-gocompat` crate goes over that. The owner
+chose a per-unit exception: each such unit gets its own entry with a `max`,
+written with `rust-anything obligations size`, and its own ADR. The first
+one is ADR-008. An exception is asked for unit by unit; it is never written
+without the owner's yes for that unit.
 
 ## ADR-005: Every feature is ported
 
@@ -75,86 +68,83 @@ Also named on 2026-12-26: every setting and every theme. The owner's rule
 is "everything": when it is unclear whether something is a feature, it is
 listed and ported.
 
-## ADR-006 (proposed): Slint for the desktop UI
+## ADR-006: egui for the desktop UI
 
-Proposed 2026-12-26 from the three phase 1 spikes in `rust/spikes/ui-*`
-(same screen, same reference, see each `REPORT.md`). Not decided: the
-licence point below is the project owner's.
+Decided 2026-12-26 by the project owner, after the three phase 1 spikes in
+`rust/spikes/ui-*` (same screen, same reference; see each `REPORT.md`).
+Slint was the recommendation; the owner chose egui, which has no licence
+conditions (MIT or Apache-2.0).
+
+What the spikes measured. All of it on a virtual machine without a GPU and
+with Windows animations switched off, with synthetic input:
 
 | | Slint 1.19 | iced 0.14 | egui 0.38 |
 |---|---|---|---|
-| Private memory, 30 / 10,000 messages | 11.8 / 13.7 MB | 83 / 85 MB (14.5 with the CPU renderer) | 309 / 309 MB |
-| Binary | 16.6 MB | 15.1 MB | 15.5 MB |
-| Code for the screen | 814 lines markup + 310 Rust | 1,043 Rust | 1,976 Rust |
-| Select message text | inside one line only | no | yes, across messages on screen |
-| Screen reader tree | yes, message body missing | none | yes, names by hand |
-| Animation | declarative, follows "reduce motion" itself | per-frame code | per-frame code, whole window repaints |
-| Speaking animation cost | about 5% of one core | 105-120% (17% CPU renderer) | 39% |
-| SVG icons | built in | built in | extra crate |
-| Embedded window buttons | built in | built in | by hand |
+| Private memory, 30 / 10,000 messages | 11.8 / 13.7 MB (renderer not determined) | 83 / 85 MB with wgpu, 14.5 / 14.8 MB with the CPU renderer | 309 / 309 MB with wgpu on a software driver |
+| Binary | 17.4 MB, not stripped | 15.1 MB, stripped | 16.3 MB, not stripped |
+| Code for the screen, without checks | 814 lines markup + about 310 Rust | 1,043 Rust (long lines) | about 1,900 Rust |
+| Select message text | inside one element; across messages with own layout code (second spike) | no | yes, across messages on screen |
+| Screen reader tree | yes, names by hand | none | yes, names by hand |
+| Animation | declarative, not seen running (animations were off); 5% of a core with a hand-driven stand-in | per-frame code; 105-120% with wgpu, 17% CPU renderer | per-frame code, whole window repaints; 39% |
+| SVG icons | built in | built in | `egui_extras` |
+| Window buttons | own buttons on built-in window commands | same | same |
 | Windows 11 snap-layout flyout | needs raw Win32 | needs raw Win32 | needs raw Win32 |
-| Licence | GPLv3, or free with attribution, or paid | MIT | MIT / Apache-2.0 |
+| Licence | GPLv3, or free with attribution, or paid | MIT | MIT or Apache-2.0 |
 
-All numbers come from a virtual machine without a GPU and with Windows
-animations switched off. They must be measured again on a real PC.
+What follows from choosing egui, from its spike report:
 
-Why Slint: lowest memory by far, the least code per screen, and animation,
-icons, the frameless window and "reduce motion" are built in. iced has no
-text selection and no screen reader support. egui can do both but every
-widget, state and animation is hand-written and each animation repaints the
-whole window.
+- A design-system crate comes first: there is no style sheet, so colours,
+  spacing, states and every base widget (buttons, inputs, menus,
+  drop-downs, lists, dialogs) are our own code.
+- Every animation is per-frame code, and an animation repaints the whole
+  window. The cost must be measured on a real GPU.
+- Accessibility names and roles are set by hand for every custom widget.
+- CSS effects (filters, dotted underlines, inner shadows, gradients) have
+  no match and are rebuilt case by case.
+- The 309 MB were measured with a software DirectX 12 driver. It is not
+  known what a real PC shows. If it stays that high, the memory goal of
+  the rewrite is missed for the client, and this decision is reopened.
+- The Windows 11 snap-layout flyout, rounded corners and the window shadow
+  need raw Win32 calls.
 
-Open before this is decided:
-
-1. The chat log. Slint text has no mixed styles in one line and no selection
-   across messages. A second spike must show a chat log with inline styles,
-   links, mentions, inline images and selection across messages, or Slint is
-   not chosen.
-2. Licence. The free licence needs Slint's attribution: its widget in an
-   About screen, or its badge on a public web page.
-   That is the owner's choice.
-3. A run on a real PC with a GPU, with a real mouse and a screen reader.
+Open: a run of the egui spike on a real PC with a GPU, a real mouse and a
+screen reader. `rust/spikes/ui-slint-chatlog` (a full chat log in Slint,
+shown possible) is kept as the record of the alternative.
 
 ## ADR-007: The media relay is built on `rtc` (webrtc-rs)
 
 Decided 2026-12-26 from the phase 1 spike in `rust/spikes/relay-rtc`
 (see its `REPORT.md`). Go for phase 3.
 
-A Rust relay of 1,242 lines on `rtc` 0.21.5 passes the unchanged browser
-test `internal/webrtc/testdata/browser_e2ee.mjs` with VP8 and with H264:
-release build 5 of 5 runs. The last check of the script ("no page error")
-fails now and then on a loaded machine for the Go relay too (Go 4 of 6
-runs passed), when a slow page answers a repeated offer twice.
-
-`rtc` did not block anywhere, so `str0m` was not tried and stays the
+A Rust relay of about 1,260 lines on `rtc` 0.21.5 passes the unchanged
+browser test `internal/webrtc/testdata/browser_e2ee.mjs` with VP8 and with
+H264. Runs of the release build on the code in the repository: VP8 3 of 3,
+H264 5 of 5. Earlier states of the code: release 5 of 5, debug 6 of 9, and
+one H264 failure in 7 that led to a fix (below). The Go relay passed 6 of
+8 runs on the same loaded machine. `str0m` was not tried and stays the
 fallback.
 
-Not shown by the spike, and so still to prove in phase 3: Firefox and
-Safari, simulcast, hours of runtime, RTX, the relay's own congestion
-control, pacer and NACK code inside `rtc`, per-viewer codec choice,
-keyframe detection, external addresses, CPU per peer against Go.
+The spike is a proof, not a base. It passes the test with shortcuts the
+real relay must not have. Found by the spike and two reviews:
 
-Result of the second spike, 2026-12-26 (`rust/spikes/ui-slint-chatlog`,
-see its `REPORT.md`): open point 1 is answered with yes. Text layout is
-done in Rust with parley, the same library and font collection Slint draws
-with, and Slint gets one plain `Text` per style run per line. Inline
-styles, links, mentions, inline emoji, spoilers, block elements, selection
-across messages with auto-scroll, word and paragraph selection, copy, and a
-virtual list of 10,000 messages all work with synthetic input. Private
-memory is 8.6 MB with 30 messages and 13.0 MB with 10,000. About 1,290
-lines of Rust would stay. Estimate to production quality: 7 to 9 weeks.
+- No simulcast: `rtc` 0.21.5 cannot be told which id a header extension
+  gets, its default ids clash with Chromium's, and the spike dropped the
+  RID extensions. Simulcast needs a change in `rtc`, version 0.22, or SDP
+  rewriting.
+- The UDP demultiplexer trusts the user name of an unauthenticated STUN
+  packet, so any sender can take over a peer's address mapping.
+- A packet on an unknown track falls back to the microphone or camera slot
+  and is forwarded without the watch check.
+- State is left behind after leave, close, a repeated begin and the resend
+  limit; a client offer can wipe pending server changes.
+- One lock is held across socket reads, ticks and SDP work.
+- No recorder tap tracks, RTX, keyframe detection, per-viewer codec choice,
+  own congestion control, pacer or NACK code.
+- The spike drops a queued copy of an offer when its answer arrives, which
+  makes the double-answer failure of the test rarer than in Go.
 
-Risks it names: it depends on Slint's feature `unstable-fontique-012` and
-on copying three of Slint's text placement rules, so every Slint upgrade
-needs a pixel check in CI; the screen reader gets the message text but no
-text pattern; real input and a real GPU are untested.
-
-It also found that the first spike drew Segoe UI instead of Outfit: the
-bundled font file names its family "Outfit Thin". The product must fix the
-font's name table.
-
-Still open: points 2 (licence, the owner's choice) and 3 (a run on a real
-PC). Work continues on the assumption that Slint is chosen.
+Still to prove in phase 3: Firefox and Safari, hours of runtime, external
+addresses, CPU per peer against Go.
 
 ## Phase 1 result
 
@@ -163,8 +153,16 @@ Written 2026-12-26, as the plan asks before phase 2 starts.
 | Spike | Result |
 |---|---|
 | Media relay | Go (ADR-007) |
-| UI toolkit | Slint proposed (ADR-006); chat log shown possible |
-| Client media (microphone, echo cancellation, playback, capture) | Split in two. The part that needs no devices (a Rust client next to browser clients: Opus, media encryption, jitter buffer, echo cancellation on files, software video decode) runs in `rust/spikes/client-media`. Device capture and playback and GPU decode need a real PC. Not marked passed. |
+| UI toolkit | egui, decided by the owner (ADR-006) |
+| Client media | Device-free part: go, with conditions (`rust/spikes/client-media/REPORT.md`). A Rust client on `rtc` next to Chromium clients on the Go relay: sends and receives encrypted Opus, decodes encrypted VP8 and H264, follows key rotation, echo cancellation in pure Rust (`sonora`) reaches 27.6 dB on files. Weak: its minimal jitter buffer concealed up to 24% of frames in one run with no fault, and video under reordering lost half its frames. Not done: video sending, the full key engine. Device part (capture, playback, real echo path, latency, GPU decode): needs a real PC; test plan is in the report. Not marked passed. |
 
-Phases 2 and 3 do not depend on the client media spike. Phase 5 does, and
-must not start before that spike has run on a real PC.
+Phases 2 and 3 do not depend on the client media spike. Phase 5 does: its
+device-free parts (jitter buffers, NACK and RTX, codecs, key engine) can
+start, its device parts wait for the run on a real PC. The spike's estimate
+for phase 5 is 26 to 36 weeks for one developer, voice only 14 to 18.
+
+## ADR-008: Allow `internal/updatemanifest/` a larger port
+Status: accepted (2026-12-26)
+Context: the Rust port of `internal/updatemanifest/` needs more than 3 times the original's lines, plus the fixed allowance
+Decision: allow up to 13 times the original's lines, because Per-unit size exception decided by the project owner on 2026-12-26: the unit needs the shared Go-compatibility crate (exact Go base64, quoting and a generated Unicode table)
+Consequences: `gate` accepts the unit's `size` check only while the port stays within this limit; a larger port still fails

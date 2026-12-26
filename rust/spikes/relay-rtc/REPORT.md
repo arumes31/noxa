@@ -18,12 +18,41 @@ default, S:370 H264: "no page error") fails now and then on this loaded
 machine, **for the Go relay as well as for the Rust relay, in the same
 way**. Details below the table.
 
+Current code (after the review changes and the extension-id fix), release
+build, captures `rust-capture/*-v3-*`, Go captures `go-capture/*-v2.*`:
+
+| Target | Scenario | Runs | Passed |
+|---|---|---|---|
+| Rust relay, current code | default (VP8) | 3 | 3 |
+| Rust relay, current code | H264 | 5 | 5 |
+| Go bridge (baseline) | default (VP8) | 1 | 1 |
+| Go bridge (baseline) | H264 | 1 | 1 |
+
+After the review changes, before the extension-id fix, release build,
+captures `rust-capture/*-v2-*`:
+
+| Target | Scenario | Runs | Passed |
+|---|---|---|---|
+| Rust relay | default (VP8) | 3 | 3 |
+| Rust relay | H264 | 2 | 1 |
+
+The failed H264 run stopped at S:327 (the page call of S:310): Chromium
+refused its own offer with `A BUNDLE group contains a codec collision for
+header extension id=2`. Cause and fix: section c, point 15. This failure
+is the relay's (and `rtc`'s), not the machine's. It was not seen in the
+6 H264 runs before, so it is rare, and 5 runs without it after the fix
+are not a proof by count. The reason it is gone is that the two
+extensions with the clashing ids are no longer in any SDP of the relay
+(checked in `rust-capture/vp8-v3-r1.jsonl`).
+
+Before the review changes:
+
 | Target | Scenario | Runs | Passed |
 |---|---|---|---|
 | Go bridge (baseline) | default (VP8) | 4 | 3 |
 | Go bridge (baseline) | H264 | 2 | 1 |
-| Rust relay, release build (final state) | default (VP8) | 4 | 4 |
-| Rust relay, release build (final state) | H264 | 1 | 1 |
+| Rust relay, release build | default (VP8) | 4 | 4 |
+| Rust relay, release build | H264 | 1 | 1 |
 | Rust relay, debug build (same code) | default (VP8) | 5 | 2 |
 | Rust relay, debug build (same code) | H264 | 4 | 4 |
 | Rust relay, first version (before the lock fix) | default (VP8) | 1 | 0 |
@@ -32,7 +61,9 @@ The captures of the first two failed Rust runs (the one before the lock
 fix and the first one after it) were overwritten by the next run under the
 same name `vp8`. Their outcome is known from the session only.
 
-What passed in every Rust run of the final code (14 runs), with the line of
+What passed in every Rust run that reached the end (all runs of the three
+tables except the one stopped at S:327; the failures at S:609 came after
+these checks), with the line of
 the log message that follows the checks:
 
 - Default scenario: unsupported runtime refused (S:378), phase 1 (S:402),
@@ -94,6 +125,8 @@ docker rm -f relayspike-dev
 docker volume rm relayspike-work relayspike-go relayspike-cargo-target relayspike-cargo-reg
 ```
 
+- A new container needs `sync-repo.sh` again: the test browser is
+  installed in the container, not in a volume.
 - `sync-repo.sh` copies the repository to `/work/noxa` (the mount is
   read-only), runs `npm ci` in `client/frontend` and `mobile` there and
   installs Playwright's Chromium (revision 1248). Nothing is installed in
@@ -190,14 +223,30 @@ Simpler than Go:
     does not need this check; why Pion skips these sections was not
     looked up.
 
+15. **No RID header extensions.** `rtc` 0.21.5 cannot be told which id a
+    header extension gets (`register_header_extension` takes no id; the
+    field does not exist in `MediaEngineHeaderExtension`). With
+    `register_default_interceptors` it gave RID and repaired RID the ids 1
+    and 2 in the relay's offers. Chromium uses 1 for audio level and 2 for
+    abs-send-time, and one H264 run failed at S:327 because of it. The
+    relay now registers only MID and transport-wide CC, which take the ids
+    of the client's first offer (4 and 3). Go offers RID with the fixed
+    ids 246 and 245. Without RID there is no simulcast.
+16. **A repeated `/join` of the same channel** keeps publications and
+    watches (review change). Go does the same: it leaves the old channel
+    and closes the peer only when the channel differs
+    (`internal/webrtc/router.go`:478, `internal/webrtc/voice.go`:892).
+
 ## d) The three gaps of `rust/research/pion-webrtc.md`
 
 1. **Maturity with real browsers.** Partly answered, and well. Headless
    Chromium (one engine, one version) connected to `rtc` on the first try:
    ICE, DTLS, SRTP, Opus, VP8, H264. Server offers that add and remove
    tracks, MID reuse, glare, a client that never answers, and a reconnect
-   all worked in 14 runs without a stuck negotiation. `rtc` returned no
-   error that needed a workaround, apart from point 14 above.
+   all worked without a stuck negotiation. Two things needed a
+   workaround: points 14 and 15 above. Point 15 matters for this gap:
+   simulcast needs the RID extensions, and `rtc` 0.21.5 offers them with
+   ids that Chromium can refuse.
    Not touched: Firefox, Safari, simulcast, hours of runtime, more than
    seven peers.
 2. **The relay's own chain inside `rtc`.** Touched only at one place: an
@@ -211,9 +260,10 @@ Simpler than Go:
    UDP socket for all peers with the relay's own demultiplexer works: a
    new address is tied to a peer by the name in the first STUN check. One
    shared certificate for all peers works. Faults below SRTP were easy
-   because the relay owns the socket. Fixed extension ids were not tried:
-   `rtc` chose `1` RID, `2` repaired RID, `3` transport-wide CC, `4` MID
-   in its offers (Go: 246, 245, 3, 4), and Chromium accepted them.
+   because the relay owns the socket. **Fixed extension ids are not
+   possible in `rtc` 0.21.5** (point 15 of section c), and the ids it
+   picks by itself broke one run. This needs a change in `rtc`, a look at
+   0.22, or SDP rewriting in the relay before simulcast can be offered.
    Not touched: external IP candidates, remote IP filter, a 10-year
    certificate, DSCP, CPU per peer.
 
@@ -221,7 +271,7 @@ Simpler than Go:
 
 ## e) Size and crates
 
-- Rust written: 1242 lines (`src/relay.rs` 885, `src/main.rs` 357),
+- Rust written: 1258 lines (`src/relay.rs` 901, `src/main.rs` 357),
   including comments and blank lines.
 - Helper scripts: 122 lines (`tools/`), `docker/Dockerfile` 9 lines.
 - Crates: `rtc` 0.21.5 (pinned), `tiny_http` 0.12.0, `serde_json` 1.0.157,
@@ -259,6 +309,9 @@ Simpler than Go:
 3. The Go baseline is not stable on this machine, so "passes like Go" had
    to be shown with repeated runs of both.
 
+4. Extension ids (point 15 of section c). Found only in the reruns after
+   the review, in 1 of 7 H264 runs before the fix.
+
 ## Files
 
 - `src/main.rs`: HTTP bridge and event long-poll.
@@ -266,6 +319,7 @@ Simpler than Go:
 - `go-capture/`: ground truth from Go runs. `vp8.*` and `h264.*` are
   passing runs, `h264-run1-failed.*` and `vp8-r5.*` failed runs.
 - `rust-capture/`: all Rust runs of the final code. `vp8.*` and `h264.*`
-  are debug-build passes, `*-r5` to `*-r8` release-build runs.
+  are debug-build passes, `*-r5` to `*-r8` release-build runs, `*-v2-*`
+  the runs after the review changes, `*-v3-*` the runs of the current code.
 - Answers to the open questions: `rust/research/media-bridge.md`,
   section 11, "Answers from a Go run (2026-12-25)".

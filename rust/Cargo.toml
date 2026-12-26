@@ -1,4 +1,4 @@
-# The Rust line of noXa. It starts at 0.7.1; the Go line stays on 0.6.x.
+# The Rust line of noXa. It shares the 0.7.x release line with Go (ADR-002).
 # Crates named `<unit>-rs` next to this file are rust-anything verification
 # crates with their own workspace; they are not members.
 [workspace]

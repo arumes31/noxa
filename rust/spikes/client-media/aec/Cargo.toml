@@ -1,0 +1,21 @@
+[package]
+name = "aec-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Own workspace: this spike is not a member of rust/Cargo.toml.
+[workspace]
+
+[features]
+# The C++ WebRTC APM binding; needs meson, ninja, pkg-config, a C++ compiler and libclang.
+cpp = ["dep:webrtc-audio-processing"]
+
+[dependencies]
+sonora = "=0.3.0"
+nnnoiseless = { version = "=0.5.2", default-features = false }
+hound = "3.5"
+webrtc-audio-processing = { version = "=2.1.0", features = ["bundled"], optional = true }
+
+[profile.release]
+debug = false
