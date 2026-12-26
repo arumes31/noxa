@@ -1,0 +1,169 @@
+fingerprint		=>	e3:b0:c4:42:98:fc:1c:14:9a:fb:f4:c8:99:6f:b9:24:27:ae:41:e4:64:9b:93:4c:a4:95:99:1b:78:52:b8:55
+fingerprint	00	=>	6e:34:0b:9c:ff:b3:7a:98:9c:a5:44:e6:bb:78:0a:2c:78:90:1d:3f:b3:37:38:76:85:11:a3:06:17:af:a0:1d
+fingerprint	61	=>	ca:97:81:12:ca:1b:bd:ca:fa:c2:31:b3:9a:23:dc:4d:a7:86:ef:f8:14:7c:4e:72:b9:80:77:85:af:ee:48:bb
+fingerprint	6e6f7861	=>	65:1a:b1:db:4b:55:16:47:a8:09:81:0e:b6:71:17:68:06:de:89:05:e1:4f:ab:1c:fc:f6:e5:1e:b6:29:28:3c
+fingerprint	ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff	=>	aa:da:ed:00:a3:c5:fb:b8:07:2a:e7:f1:98:4b:a8:19:9f:be:52:72:de:42:7d:11:ea:f3:15:83:af:37:db:51
+fingerprint	ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff	=>	52:8f:f5:0a:b0:5e:77:bb:bd:22:4a:9e:c8:61:65:db:b6:82:4a:9a:9e:fb:54:4b:e0:a1:d5:7d:5b:41:64:57
+fingerprint	6e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f78616e6f7861	=>	62:22:82:55:45:8f:75:40:61:0a:f6:7b:08:fc:87:f9:d9:61:b0:f0:78:a7:09:5d:c2:09:8c:ce:9e:8c:f4:b3
+fingerprint	3003020101	=>	1b:65:f6:8a:52:2c:85:87:15:f5:dd:95:1c:d0:40:2d:c1:66:91:77:88:14:bf:07:59:82:2b:7a:25:74:21:d0
+curves	=>	4588,29,23
+make	default	-	=>	ok	cert=CERTIFICATE (as Go writes it) key=EC PRIVATE KEY (as Go writes it) modes=644/600 dirs=750/750 other files=0 version=3 serial=positive, at most 128 bits signature=ECDSA-SHA256 issuer=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject text=CN=noxa,O=noxa (self-signed) valid=now - 1h to now + 10 * 365 days public key=ECDSA P-256 key usage=1 extended key usage=1 ca=false,false names="localhost",7f000001,00000000000000000000000000000001 extensions=2.5.29.15:true:03020780;2.5.29.17:false:302382096c6f63616c686f737487047f000001871000000000000000000000000000000001;2.5.29.37:false:300a06082b06010505070301 key form=SEC1 as Go writes it pair=the key of the certificate
+make	default	6e6f7861	=>	ok	cert=CERTIFICATE (as Go writes it) key=EC PRIVATE KEY (as Go writes it) modes=644/600 dirs=750/750 other files=0 version=3 serial=positive, at most 128 bits signature=ECDSA-SHA256 issuer=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject text=CN=noxa,O=noxa (self-signed) valid=now - 1h to now + 10 * 365 days public key=ECDSA P-256 key usage=1 extended key usage=1 ca=false,false names="localhost","noxa",7f000001,00000000000000000000000000000001 extensions=2.5.29.15:true:03020780;2.5.29.17:false:302982096c6f63616c686f737482046e6f786187047f000001871000000000000000000000000000000001;2.5.29.37:false:300a06082b06010505070301 key form=SEC1 as Go writes it pair=the key of the certificate
+make	default	766f6963652e6578616d706c652e74657374,766f6963652e6578616d706c652e74657374,	=>	ok	cert=CERTIFICATE (as Go writes it) key=EC PRIVATE KEY (as Go writes it) modes=644/600 dirs=750/750 other files=0 version=3 serial=positive, at most 128 bits signature=ECDSA-SHA256 issuer=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject text=CN=noxa,O=noxa (self-signed) valid=now - 1h to now + 10 * 365 days public key=ECDSA P-256 key usage=1 extended key usage=1 ca=false,false names="localhost","voice.example.test",7f000001,00000000000000000000000000000001 extensions=2.5.29.15:true:03020780;2.5.29.17:false:303782096c6f63616c686f73748212766f6963652e6578616d706c652e7465737487047f000001871000000000000000000000000000000001;2.5.29.37:false:300a06082b06010505070301 key form=SEC1 as Go writes it pair=the key of the certificate
+make	explicit	6c6f63616c686f7374,3132372e302e302e31,3a3a31	=>	ok	cert=CERTIFICATE (as Go writes it) key=EC PRIVATE KEY (as Go writes it) modes=644/600 dirs=750/750 other files=0 version=3 serial=positive, at most 128 bits signature=ECDSA-SHA256 issuer=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject text=CN=noxa,O=noxa (self-signed) valid=now - 1h to now + 10 * 365 days public key=ECDSA P-256 key usage=1 extended key usage=1 ca=false,false names="localhost",7f000001,00000000000000000000000000000001 extensions=2.5.29.15:true:03020780;2.5.29.17:false:302382096c6f63616c686f737487047f000001871000000000000000000000000000000001;2.5.29.37:false:300a06082b06010505070301 key form=SEC1 as Go writes it pair=the key of the certificate
+make	separate	6e6f7861	=>	ok	cert=CERTIFICATE (as Go writes it) key=EC PRIVATE KEY (as Go writes it) modes=644/600 dirs=750/700/700 other files=0 version=3 serial=positive, at most 128 bits signature=ECDSA-SHA256 issuer=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject text=CN=noxa,O=noxa (self-signed) valid=now - 1h to now + 10 * 365 days public key=ECDSA P-256 key usage=1 extended key usage=1 ca=false,false names="localhost","noxa",7f000001,00000000000000000000000000000001 extensions=2.5.29.15:true:03020780;2.5.29.17:false:302982096c6f63616c686f737482046e6f786187047f000001871000000000000000000000000000000001;2.5.29.37:false:300a06082b06010505070301 key form=SEC1 as Go writes it pair=the key of the certificate
+make	default	4c4f43414c484f5354,31302e312e322e33,3a3a666666663a312e322e332e34,3a3a464646463a3130323a333034,323030313a6462383a3a31,323030313a4442383a3a31,303a303a303a303a303a303a303a31,3132372e302e302e31,666538303a3a312565746830,3031302e312e312e31,312e322e33,312e322e332e342e35,3235362e312e312e31,307837662e302e302e31,312e322e332e343a343433,5b3a3a315d,3a3a,302e302e302e30,3235352e3235352e3235352e323535,3a3a312e322e332e34,313a3a,313a323a333a343a353a363a373a38,313a323a333a343a353a363a373a3a,313a323a333a343a353a363a312e322e332e34,3a3a666666663a303a312e322e332e34,36343a666639623a3a312e322e332e34,3a31,313a3a3a32,31323334353a3a,673a3a31,203132372e302e302e31,3132372e302e302e3120,612062,2a2e6578616d706c652e74657374,786e2d2d6d6e6368656e2d3379612e6578616d706c65,6578616d706c652e746573742e,2e,5f7372762e6578616d706c652e74657374,55505045522e4578616d706c652e54455354,610962,31302e312e322e33,30303a313a3a,3a3a3030303031,312e322e332e2d34,2b312e322e332e34,6e6f7861	=>	ok	cert=CERTIFICATE (as Go writes it) key=EC PRIVATE KEY (as Go writes it) modes=644/600 dirs=750/750 other files=0 version=3 serial=positive, at most 128 bits signature=ECDSA-SHA256 issuer=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 subject text=CN=noxa,O=noxa (self-signed) valid=now - 1h to now + 10 * 365 days public key=ECDSA P-256 key usage=1 extended key usage=1 ca=false,false names="localhost","LOCALHOST","fe80::1%eth0","010.1.1.1","1.2.3","1.2.3.4.5","256.1.1.1","0x7f.0.0.1","1.2.3.4:443","[::1]",":1","1:::2","12345::","g::1"," 127.0.0.1","127.0.0.1 ","a b","*.example.test","xn--mnchen-3ya.example","example.test.",".","_srv.example.test","UPPER.Example.TEST","a\tb","::00001","1.2.3.-4","+1.2.3.4","noxa",7f000001,00000000000000000000000000000001,0a010203,01020304,01020304,20010db8000000000000000000000001,20010db8000000000000000000000001,00000000000000000000000000000001,00000000000000000000000000000000,00000000,ffffffff,00000000000000000000000001020304,00010000000000000000000000000000,00010002000300040005000600070008,00010002000300040005000600070000,00010002000300040005000601020304,0000000000000000ffff000001020304,0064ff9b000000000000000001020304,00000001000000000000000000000000 extensions=2.5.29.15:true:03020780;2.5.29.17:false:3082023a82096c6f63616c686f737482094c4f43414c484f5354820c666538303a3a31256574683082093031302e312e312e318205312e322e338209312e322e332e342e3582093235362e312e312e31820a307837662e302e302e31820b312e322e332e343a34343382055b3a3a315d82023a318205313a3a3a32820731323334353a3a8204673a3a31820a203132372e302e302e31820a3132372e302e302e31208203612062820e2a2e6578616d706c652e746573748216786e2d2d6d6e6368656e2d3379612e6578616d706c65820d6578616d706c652e746573742e82012e82115f7372762e6578616d706c652e74657374821255505045522e4578616d706c652e54455354820361096282073a3a30303030318208312e322e332e2d3482082b312e322e332e3482046e6f786187047f00000187100000000000000000000000000000000187040a010203870401020304870401020304871020010db8000000000000000000000001871020010db80000000000000000000000018710000000000000000000000000000000018710000000000000000000000000000000008704000000008704ffffffff87100000000000000000000000000102030487100001000000000000000000000000000087100001000200030004000500060007000887100001000200030004000500060007000087100001000200030004000500060102030487100000000000000000ffff00000102030487100064ff9b000000000000000001020304871000000001000000000000000000000000;2.5.29.37:false:300a06082b06010505070301 key form=SEC1 as Go writes it pair=the key of the certificate
+make	default	766f6963652e6578616d706c652e74657374,6dc3bc6e6368656e2e6578616d706c65	=>	error	generating TLS certificate: 	x509: "münchen.example" cannot be encoded as an IA5String	files left: 0
+make	separate	6f6b2e6578616d706c65,c3a9	=>	error	generating TLS certificate: 	x509: "é" cannot be encoded as an IA5String	files left: 0
+load	sec1	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	sec1	-1	=>	false
+expires	sec1	0	=>	true
+expires	sec1	1	=>	true
+load	pkcs8	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	pkcs8	-1	=>	false
+expires	pkcs8	0	=>	true
+expires	pkcs8	1	=>	true
+load	pkcs8-named-ec	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	pkcs8-named-ec	-1	=>	false
+expires	pkcs8-named-ec	0	=>	true
+expires	pkcs8-named-ec	1	=>	true
+load	sec1-named-plain	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	sec1-named-plain	-1	=>	false
+expires	sec1-named-plain	0	=>	true
+expires	sec1-named-plain	1	=>	true
+load	sec1-named-other	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	sec1-named-other	-1	=>	false
+expires	sec1-named-other	0	=>	true
+expires	sec1-named-other	1	=>	true
+load	rsa-pkcs1	=>	ok	chain=1 subject=30243122302006035504031319616e206f70657261746f722773206365727469666963617465 names=noxa.test signer=*rsa.PrivateKey
+expires	rsa-pkcs1	-1	=>	false
+expires	rsa-pkcs1	0	=>	true
+expires	rsa-pkcs1	1	=>	true
+load	rsa-pkcs8	=>	ok	chain=1 subject=30243122302006035504031319616e206f70657261746f722773206365727469666963617465 names=noxa.test signer=*rsa.PrivateKey
+expires	rsa-pkcs8	-1	=>	false
+expires	rsa-pkcs8	0	=>	true
+expires	rsa-pkcs8	1	=>	true
+load	ed25519	=>	ok	chain=1 subject=30243122302006035504031319616e206f70657261746f722773206365727469666963617465 names=noxa.test signer=ed25519.PrivateKey
+expires	ed25519	-1	=>	false
+expires	ed25519	0	=>	true
+expires	ed25519	1	=>	true
+load	p384	=>	ok	chain=1 subject=30243122302006035504031319616e206f70657261746f722773206365727469666963617465 names=noxa.test signer=*ecdsa.PrivateKey
+expires	p384	-1	=>	false
+expires	p384	0	=>	true
+expires	p384	1	=>	true
+load	chain	=>	ok	chain=2 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	chain	-1	=>	false
+expires	chain	0	=>	true
+expires	chain	1	=>	true
+load	chain-second-broken	=>	ok	chain=2 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	chain-second-broken	-1	=>	false
+expires	chain-second-broken	0	=>	true
+expires	chain-second-broken	1	=>	true
+load	text-around	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	text-around	-1	=>	false
+expires	text-around	0	=>	true
+expires	text-around	1	=>	true
+load	crlf	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	crlf	-1	=>	false
+expires	crlf	0	=>	true
+expires	crlf	1	=>	true
+load	no-last-newline	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	no-last-newline	-1	=>	false
+expires	no-last-newline	0	=>	true
+expires	no-last-newline	1	=>	true
+load	one-line	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	one-line	-1	=>	false
+expires	one-line	0	=>	true
+expires	one-line	1	=>	true
+load	headers	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	headers	-1	=>	false
+expires	headers	0	=>	true
+expires	headers	1	=>	true
+load	parameters-first	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	parameters-first	-1	=>	false
+expires	parameters-first	0	=>	true
+expires	parameters-first	1	=>	true
+load	both-in-both	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	both-in-both	-1	=>	false
+expires	both-in-both	0	=>	true
+expires	both-in-both	1	=>	true
+load	key-0400	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	key-0400	-1	=>	false
+expires	key-0400	0	=>	true
+expires	key-0400	1	=>	true
+load	key-0700	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	key-0700	-1	=>	false
+expires	key-0700	0	=>	true
+expires	key-0700	1	=>	true
+load	cert-0600	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	cert-0600	-1	=>	false
+expires	cert-0600	0	=>	true
+expires	cert-0600	1	=>	true
+load	key-symlink	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	key-symlink	-1	=>	false
+expires	key-symlink	0	=>	true
+expires	key-symlink	1	=>	true
+load	cert-symlink	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	cert-symlink	-1	=>	false
+expires	cert-symlink	0	=>	true
+expires	cert-symlink	1	=>	true
+load	key-symlink-open	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" permissions 644 are too permissive; remove group and other access
+load	key-symlink-dangling	=>	error	TLS private key is missing while certificate exists: 	open <dir>/key.pem: no such file or directory
+load	cert-symlink-dangling	=>	error	TLS certificate is missing while private key exists: 	open <dir>/cert.pem: no such file or directory
+load	cert-missing	=>	error	TLS certificate is missing while private key exists: 	open <dir>/cert.pem: no such file or directory
+load	key-missing	=>	error	TLS private key is missing while certificate exists: 	open <dir>/key.pem: no such file or directory
+load	cert-missing-key-open	=>	error	loading TLS certificate: 	open <dir>/cert.pem: no such file or directory
+load	key-missing-cert-folder	=>	error	loading TLS certificate: 	read <dir>/cert.pem: is a directory
+load	cert-folder	=>	error	loading TLS certificate: 	read <dir>/cert.pem: is a directory
+load	key-folder	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" is not a regular file
+load	key-folder-open	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" is not a regular file
+load	key-0644	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" permissions 644 are too permissive; remove group and other access
+load	key-0640	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" permissions 640 are too permissive; remove group and other access
+load	key-0604	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" permissions 604 are too permissive; remove group and other access
+load	key-0610	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" permissions 610 are too permissive; remove group and other access
+load	key-0601	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" permissions 601 are too permissive; remove group and other access
+load	key-0660	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" permissions 660 are too permissive; remove group and other access
+load	key-0777	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" permissions 777 are too permissive; remove group and other access
+load	key-0620	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" permissions 620 are too permissive; remove group and other access
+load	key-too-large	=>	error	loading TLS private key: 	TLS private key "<dir>/key.pem" exceeds 1048576 bytes
+load	key-largest	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	key-largest	-1	=>	false
+expires	key-largest	0	=>	true
+expires	key-largest	1	=>	true
+load	cert-no-pem	=>	error	loading TLS certificate: 	tls: failed to find any PEM data in certificate input
+load	key-no-pem	=>	error	loading TLS certificate: 	tls: failed to find any PEM data in key input
+load	both-empty	=>	error	loading TLS certificate: 	tls: failed to find any PEM data in certificate input
+load	key-empty	=>	error	loading TLS certificate: 	tls: failed to find any PEM data in key input
+load	swapped	=>	error	loading TLS certificate: 	tls: failed to find certificate PEM data in certificate input, but did find a private key; PEM inputs may have been switched
+load	cert-other-blocks	=>	error	loading TLS certificate: 	tls: failed to find "CERTIFICATE" PEM block in certificate input after skipping PEM blocks of the following types: [X509 CRL TRUSTED CERTIFICATE]
+load	cert-two-keys	=>	error	loading TLS certificate: 	tls: failed to find "CERTIFICATE" PEM block in certificate input after skipping PEM blocks of the following types: [EC PRIVATE KEY PRIVATE KEY]
+load	key-other-blocks	=>	error	loading TLS certificate: 	tls: failed to find PEM block with type ending in "PRIVATE KEY" in key input after skipping PEM blocks of the following types: [EC PARAMETERS PRIVATE KEYS]
+load	key-public	=>	error	loading TLS certificate: 	tls: failed to find PEM block with type ending in "PRIVATE KEY" in key input after skipping PEM blocks of the following types: [PUBLIC KEY]
+load	other-key	=>	error	loading TLS certificate: 	tls: private key does not match public key
+load	other-curve	=>	error	loading TLS certificate: 	tls: private key does not match public key
+load	key-x25519	=>	error	loading TLS certificate: 	tls: found unknown private key type in PKCS#8 wrapping
+load	other-kind	=>	error	loading TLS certificate: 	tls: private key type does not match public key type
+load	rsa-cert-ec-key	=>	error	loading TLS certificate: 	tls: private key type does not match public key type
+load	cert-not-der	=>	error	loading TLS certificate: 	x509: malformed certificate
+load	cert-cut	=>	error	loading TLS certificate: 	x509: malformed certificate
+load	cert-empty-block	=>	error	loading TLS certificate: 	x509: malformed certificate
+load	key-not-der	=>	error	loading TLS certificate: 	tls: failed to parse private key: asn1: structure error: tags don't match (16 vs {class:0 tag:1 length:2 isCompound:false}) {optional:false explicit:false application:false private:false defaultValue:<nil> tag:<nil> stringType:0 timeType:0 set:false omitEmpty:false} pkcs8 @2
+load	key-cut	=>	error	loading TLS certificate: 	tls: failed to parse private key: asn1: syntax error: data truncated
+load	pem-no-end	=>	error	loading TLS certificate: 	tls: failed to find any PEM data in certificate input
+load	pem-bad-base64	=>	error	loading TLS certificate: 	tls: failed to find any PEM data in certificate input
+load	pem-broken-then-good	=>	ok	chain=1 subject=302c311b3019060355040a13126e6f7861202873656c662d7369676e656429310d300b060355040313046e6f7861 names=localhost,noxa.test signer=*ecdsa.PrivateKey
+expires	pem-broken-then-good	-1	=>	false
+expires	pem-broken-then-good	0	=>	true
+expires	pem-broken-then-good	1	=>	true
+leaf	no chain		=>	error	tlscert: certificate has no chain	
+leaf	empty		=>	error	parsing leaf certificate: 	x509: malformed certificate
+leaf	three bytes	010203	=>	error	parsing leaf certificate: 	x509: malformed certificate
+leaf	text	6e6f7420444552	=>	error	parsing leaf certificate: 	x509: malformed certificate
+handshake	4588,29,23	=>	4588
+handshake	29,4588	=>	4588
+handshake	29	=>	29
+handshake	23	=>	23
+handshake	23,29	=>	29
+handshake	24,29	=>	29
+handshake	24	=>	refused
+handshake	4587	=>	refused
