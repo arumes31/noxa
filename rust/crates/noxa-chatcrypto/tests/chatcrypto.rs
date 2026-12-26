@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use noxa_chatcrypto::{Error, KekRing, WRAPPED_LEN, load_kek_ring};
+use noxa_chatcrypto::{Error, KekRing, WRAPPED_LEN, deterministic, load_kek_ring};
 use sha2::{Digest, Sha256};
 
 /// Encodes 32 distinct raw bytes as one KEK value.
@@ -66,13 +66,13 @@ fn message(result: Result<KekRing, Error>) -> String {
 fn kek_wrap_unwrap_round_trip() {
     let ring = load(&[&format!("1:{}", b64_key(7))]).unwrap();
     let scope: [u8; 32] = std::array::from_fn(|i| 200 - i as u8);
-    let (kek_id, wrapped) = ring.wrap(&scope);
+    let (kek_id, wrapped) = ring.wrap(&scope).unwrap();
     assert_eq!((kek_id, ring.newest_id()), (1, 1));
     assert_eq!(wrapped.len(), WRAPPED_LEN);
     assert_eq!(ring.unwrap(kek_id, &wrapped).unwrap(), scope);
 
     // A second wrap of the same key must not repeat the nonce.
-    let (_, wrapped2) = ring.wrap(&scope);
+    let (_, wrapped2) = ring.wrap(&scope).unwrap();
     assert_ne!(wrapped2[..24], wrapped[..24], "wrap nonce repeated");
 
     // Tamper and truncation are both refused rather than returning garbage.
@@ -96,7 +96,7 @@ fn kek_rotation_unwraps_older_generations() {
     let old = load(&[&format!("1:{}", b64_key(1))]).unwrap();
     let mut scope = [0; 32];
     scope[0] = 0xab;
-    let (kek_id, wrapped) = old.wrap(&scope);
+    let (kek_id, wrapped) = old.wrap(&scope).unwrap();
 
     let rotated = load(&[
         "# rotated",
@@ -112,7 +112,7 @@ fn kek_rotation_unwraps_older_generations() {
         scope,
         "old generation unreadable after rotation"
     );
-    assert_eq!(rotated.wrap(&scope).0, 2);
+    assert_eq!(rotated.wrap(&scope).unwrap().0, 2);
     // The retired ring must not be able to open the new generation's KEK id.
     assert!(
         old.unwrap(2, &wrapped).is_err(),
@@ -168,7 +168,7 @@ fn missing_kek_fails_closed() {
     // Reloading returns the same material, and creation never clobbers.
     let again = load_kek_ring(&missing, "", true).unwrap();
     assert_eq!(again.fingerprint(), ring.fingerprint());
-    let wrapped = ring.wrap(&[9; 32]).1;
+    let wrapped = ring.wrap(&[9; 32]).unwrap().1;
     assert_eq!(again.unwrap(1, &wrapped).unwrap(), [9; 32]);
 
     // The environment wins over the file and stays copy-pasteable without an id.
@@ -348,4 +348,117 @@ fn parse_ring_seeds_and_line_limit() {
         err.starts_with("chat master key NOXA_CHAT_MASTER_KEY line 1: "),
         "{err}"
     );
+}
+
+/// Go's errors when the operating system gives no random numbers, and the
+/// nonce where the caller gives it. The comparison with Go never reaches
+/// the errors: its reader does not fail, because Go ends the program there.
+#[test]
+fn random_failure_is_an_error() {
+    let ring = load(&[&format!("1:{}", b64_key(7))]).unwrap();
+    let mut none = |_: &mut [u8]| Err(getrandom::Error::UNSUPPORTED);
+    let err = deterministic::wrap(&ring, &[1; 32], &mut none).unwrap_err();
+    assert!(matches!(err, Error::Random { .. }));
+    let text = err.to_string();
+    assert!(text.starts_with("generating wrap nonce: "), "{text}");
+
+    let missing = temp_dir().join("keys").join("chat_master.key");
+    let err = message(deterministic::load_kek_ring(&missing, "", true, &mut none));
+    assert!(err.starts_with("generating chat master key: "), "{err}");
+    assert!(!missing.exists());
+
+    let mut fixed = |buf: &mut [u8]| {
+        buf.fill(5);
+        Ok(())
+    };
+    let (id, wrapped) = deterministic::wrap(&ring, &[1; 32], &mut fixed).unwrap();
+    assert_eq!((id, &wrapped[..24]), (1, [5; 24].as_slice()));
+    assert_eq!(ring.unwrap(1, &wrapped).unwrap(), [1; 32]);
+}
+
+/// Where Go puts the ring for a path that is not clean: `filepath.Dir`
+/// cleans it by its text. The answers are those of Go 1.27.5 on Linux.
+#[cfg(unix)]
+#[test]
+fn key_path_is_cleaned_like_go() {
+    let root = temp_dir();
+    let at = |rest: &str| PathBuf::from(format!("{}/{rest}", root.display()));
+    let create = |rest: &str| load_kek_ring(&at(rest), "", true);
+
+    // A trailing slash: the directory is made, the ring cannot be linked
+    // onto it, and nothing is left of the staging file.
+    let err = message(create("c/d/"));
+    let want = format!("creating chat master key {}: ", at("c/d/").display());
+    assert!(err.starts_with(&want), "{err}");
+    assert_eq!(fs::read_dir(at("c/d")).unwrap().count(), 0);
+
+    // ".." after a directory that is not there: Go makes "x" only.
+    let err = message(create("x/missing/../k"));
+    let want = format!(
+        "creating chat master key {}: ",
+        at("x/missing/../k").display()
+    );
+    assert!(err.starts_with(&want), "{err}");
+    assert!(at("x").is_dir() && !at("x/missing").exists());
+    assert_eq!(fs::read_dir(at("x")).unwrap().count(), 0);
+
+    fs::create_dir_all(at("y/there")).unwrap();
+    for (path, file) in [("y/there/../k", "y/k"), ("z//k", "z/k"), ("./q/./k", "q/k")] {
+        create(path).unwrap();
+        assert!(at(file).is_file(), "{path}");
+    }
+
+    fs::create_dir_all(at("a/b")).unwrap();
+    assert_eq!(
+        message(create("a/b/")),
+        format!(
+            "chat master key file is unsafe: {} is not a regular file",
+            at("a/b/").display()
+        )
+    );
+}
+
+/// The ring is private to the owner whatever the umask: Go sets the mode
+/// after creating the file, and so does the port. The umask belongs to the
+/// process, so the ring is made by this test run again under `umask 377`.
+#[cfg(unix)]
+#[test]
+fn created_ring_is_private_under_any_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "NOXA_CHATCRYPTO_UMASK_TEST";
+    if let Some(path) = std::env::var_os(CHILD) {
+        load_kek_ring(Path::new(&path), "", true).unwrap();
+        return;
+    }
+    let path = temp_dir().join("chat_master.key");
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask 377 && exec \"$0\" --exact created_ring_is_private_under_any_umask")
+        .arg(std::env::current_exe().unwrap())
+        .env(CHILD, &path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// A directory that cannot be opened is an error of reading, as in Go
+/// ("open <path>: permission denied"), not "not a regular file": the port
+/// asks nothing about a path it could not open.
+#[cfg(unix)]
+#[test]
+fn unreadable_directory_is_a_reading_error() {
+    let dir = temp_dir();
+    set_mode(&dir, 0o000);
+    let opened = fs::File::open(&dir).is_ok();
+    let err = message(load_kek_ring(&dir, "", true));
+    set_mode(&dir, 0o700);
+    if opened {
+        // The superuser opens it all the same, and then it is a directory.
+        assert!(err.ends_with("is not a regular file"), "{err}");
+    } else {
+        let want = format!("reading chat master key {}: ", dir.display());
+        assert!(err.starts_with(&want), "{err}");
+    }
 }

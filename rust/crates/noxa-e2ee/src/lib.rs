@@ -66,14 +66,20 @@ fn os_random(buf: &mut [u8]) -> Result<(), getrandom::Error> {
 
 /// Makes a fresh X25519 key pair.
 pub fn generate_x25519() -> Result<KeyPair, getrandom::Error> {
-    generate_x25519_with(os_random)
+    x25519_from(os_random)
 }
 
 /// Like [`generate_x25519`], with `random` filling the 32 bytes of the
-/// private key.
+/// private key. For the comparison with Go and for tests only; Go has no
+/// such function.
+#[cfg(feature = "deterministic-for-parity")]
 pub fn generate_x25519_with<E>(
     random: impl FnOnce(&mut [u8]) -> Result<(), E>,
 ) -> Result<KeyPair, E> {
+    x25519_from(random)
+}
+
+fn x25519_from<E>(random: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<KeyPair, E> {
     let mut private = [0; 32];
     random(&mut private)?;
     let public = MontgomeryPoint::mul_base_clamped(private);
@@ -192,12 +198,24 @@ pub fn encrypt_file_chunk(
     index: u64,
     plain: &[u8],
 ) -> Result<Vec<u8>, getrandom::Error> {
-    encrypt_file_chunk_with(os_random, master, file_id, index, plain)
+    seal_file_chunk(os_random, master, file_id, index, plain)
 }
 
 /// Like [`encrypt_file_chunk`], with `random` filling the 12 bytes of the
-/// nonce. A nonce must never be used twice for one chunk key.
+/// nonce. For the comparison with Go and for tests only; Go has no such
+/// function: a nonce must never be used twice for one chunk key.
+#[cfg(feature = "deterministic-for-parity")]
 pub fn encrypt_file_chunk_with<E>(
+    random: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    master: &[u8],
+    file_id: &str,
+    index: u64,
+    plain: &[u8],
+) -> Result<Vec<u8>, E> {
+    seal_file_chunk(random, master, file_id, index, plain)
+}
+
+fn seal_file_chunk<E>(
     random: impl FnOnce(&mut [u8]) -> Result<(), E>,
     master: &[u8],
     file_id: &str,

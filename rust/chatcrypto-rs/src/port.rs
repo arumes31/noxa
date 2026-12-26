@@ -46,9 +46,14 @@ pub fn wrap(env_b64: String, random: Value, key: Vec<i64>) -> Result<Value, Stri
     let key: [u8; 32] = bytes(key)
         .try_into()
         .map_err(|_| "bridge: a scope key is 32 bytes")?;
+    // Like the adapter's reader: the given bytes, then zeros.
     let mut random = random.into_iter();
-    let nonce = std::array::from_fn(|_| random.next().unwrap_or(0));
-    let (kek_id, wrapped) = ring.wrap_with_nonce(&key, nonce);
+    let mut fixed = |buf: &mut [u8]| {
+        buf.fill_with(|| random.next().unwrap_or(0));
+        Ok(())
+    };
+    let (kek_id, wrapped) =
+        noxa_chatcrypto::deterministic::wrap(&ring, &key, &mut fixed).map_err(|e| e.to_string())?;
     Ok(json!([kek_id, ints(&wrapped)]))
 }
 

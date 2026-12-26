@@ -369,6 +369,8 @@ dependencies = [
  "base64",
  "crypto_secretbox",
  "getrandom 0.4.4",
+ "noxa-chatcrypto",
+ "noxa-gocompat-filepath",
  "noxa-gocompat-strings",
  "sha2",
 ]
@@ -383,6 +385,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hkdf",
+ "noxa-e2ee",
  "noxa-gocompat-ed25519",
  "serde_json",
  "sha2",
@@ -396,6 +399,7 @@ dependencies = [
  "aes-gcm",
  "getrandom 0.4.4",
  "hkdf",
+ "noxa-framecrypt",
  "serde_json",
  "sha2",
 ]
@@ -411,6 +415,10 @@ dependencies = [
  "ed25519-dalek",
  "sha2",
 ]
+
+[[package]]
+name = "noxa-gocompat-filepath"
+version = "0.7.1"
 
 [[package]]
 name = "noxa-gocompat-strconv"

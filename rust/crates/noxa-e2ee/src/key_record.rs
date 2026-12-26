@@ -39,8 +39,12 @@ pub struct KeyRecord {
     pub signature: Vec<u8>,
 }
 
-/// A string as Go's `json.Marshal` writes it: `<`, `>`, `&`, U+2028 and
-/// U+2029 are escaped as well.
+/// A string as `json.Marshal` of Go 1.27.5 writes it (measured, and
+/// recorded in `rust/e2ee-rs`): `<`, `>`, `&`, U+2028 and U+2029 are
+/// escaped as well, U+0008 and U+000C are `\b` and `\f`, U+007F is written
+/// as it is. This text is what gets signed, so it must stay what the Go
+/// release of the other clients writes; `rust/MAP.md` says what that means
+/// for a Go release that escapes otherwise.
 fn go_json_string(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {

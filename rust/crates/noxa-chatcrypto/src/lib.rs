@@ -11,8 +11,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::{
@@ -73,6 +74,12 @@ pub enum Error {
     UnknownKek(u16),
     WrappedLength(usize),
     Unwrap,
+    /// The operating system gave no random numbers. `what` is "wrap nonce"
+    /// or "chat master key".
+    Random {
+        what: &'static str,
+        source: getrandom::Error,
+    },
 }
 
 impl fmt::Display for Error {
@@ -122,6 +129,7 @@ impl fmt::Display for Error {
                 write!(f, "wrapped scope key is {n} bytes, want {WRAPPED_LEN}")
             }
             Self::Unwrap => f.write_str("unwrapping scope key failed (wrong chat master key?)"),
+            Self::Random { what, source } => write!(f, "generating {what}: {source}"),
         }
     }
 }
@@ -142,6 +150,42 @@ pub struct KekRing {
 /// every stored message, so a missing ring is otherwise a fatal startup
 /// error.
 pub fn load_kek_ring(path: &Path, env_b64: &str, allow_create: bool) -> Result<KekRing, Error> {
+    load_with(path, env_b64, allow_create, &mut getrandom::fill)
+}
+
+/// What fills a buffer with random bytes.
+type Random<'a> = &'a mut dyn FnMut(&mut [u8]) -> Result<(), getrandom::Error>;
+
+/// The functions that take the random bytes from the caller, for the
+/// comparison with Go and for tests only: a nonce used twice under one key
+/// breaks the ring. Go has no such functions.
+#[cfg(feature = "deterministic-for-parity")]
+pub mod deterministic {
+    use super::{Error, KekRing, Path, Random};
+
+    /// [`super::load_kek_ring`] with `random` in place of the operating
+    /// system.
+    pub fn load_kek_ring(
+        path: &Path,
+        env_b64: &str,
+        allow_create: bool,
+        random: Random,
+    ) -> Result<KekRing, Error> {
+        super::load_with(path, env_b64, allow_create, random)
+    }
+
+    /// [`KekRing::wrap`] with `random` in place of the operating system.
+    pub fn wrap(ring: &KekRing, key: &[u8; 32], random: Random) -> Result<(u16, Vec<u8>), Error> {
+        ring.wrap_with(key, random)
+    }
+}
+
+fn load_with(
+    path: &Path,
+    env_b64: &str,
+    allow_create: bool,
+    random: Random,
+) -> Result<KekRing, Error> {
     if !env_b64.trim().is_empty() {
         return parse_ring(env_b64.as_bytes(), ENV_ORIGIN);
     }
@@ -153,7 +197,7 @@ pub fn load_kek_ring(path: &Path, env_b64: &str, allow_create: bool) -> Result<K
         Ok(raw) => parse_ring(&raw, &origin),
         Err(Error::File { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             if allow_create {
-                create_ring(path)
+                create_ring(path, random)
             } else {
                 Err(Error::Missing(origin))
             }
@@ -173,14 +217,15 @@ fn file_error(action: &'static str, path: &Path) -> impl Fn(io::Error) -> Error 
 fn read_key_file(path: &Path) -> Result<Vec<u8>, Error> {
     let not_regular = || Error::UnsafeFile(format!("{} is not a regular file", path.display()));
     let reading = file_error("reading", path);
-    // Windows refuses to open a directory; elsewhere the check is below.
-    let mut file = File::open(path).map_err(|e| {
-        if path.is_dir() {
-            not_regular()
-        } else {
-            reading(e)
-        }
-    })?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Go opens a directory on Windows too, and refuses it by what it is.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+    }
+    let mut file = options.open(path).map_err(&reading)?;
     let info = file.metadata().map_err(&reading)?;
     if !info.is_file() {
         return Err(not_regular());
@@ -269,18 +314,30 @@ fn parse_ring(data: &[u8], origin: &str) -> Result<KekRing, Error> {
     }
 }
 
-fn random<const N: usize>() -> [u8; N] {
-    let mut bytes = [0; N];
-    getrandom::fill(&mut bytes).expect("operating system random numbers");
-    bytes
-}
-
-/// Writes a fresh single-key ring, private to the owner.
-fn create_ring(path: &Path) -> Result<KekRing, Error> {
+/// Go's `filepath.Dir` and `filepath.Base` of the key path: the directory
+/// is cleaned by its text, so `x/missing/../k` is staged in `x`.
+fn dir_and_base(path: &Path) -> (PathBuf, String) {
+    // shortcut: Go's rules for `/` only; elsewhere, and for a path that is
+    // not UTF-8, the parent as Rust sees it. The server runs on Linux.
+    #[cfg(unix)]
+    if let Some(text) = path.to_str() {
+        return (
+            noxa_gocompat_filepath::dir(text).into(),
+            noxa_gocompat_filepath::base(text).to_owned(),
+        );
+    }
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    (dir.to_owned(), name.into_owned())
+}
+
+/// Writes a fresh single-key ring, private to the owner.
+fn create_ring(path: &Path, random: Random) -> Result<KekRing, Error> {
+    let (dir, name) = dir_and_base(path);
+    let dir = dir.as_path();
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     let mut options = OpenOptions::new();
@@ -297,17 +354,30 @@ fn create_ring(path: &Path) -> Result<KekRing, Error> {
             dir: dir.display().to_string(),
             source,
         })?;
-    let key: [u8; 32] = random();
+    let mut key = [0; 32];
+    random(&mut key).map_err(|source| Error::Random {
+        what: "chat master key",
+        source,
+    })?;
     let line = format!("1:{}\n", STANDARD.encode(key));
     // Stage and hard-link so a partial write never leaves a corrupt file at
     // path, and an existing file is never replaced.
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.tmp-{:016x}", u64::from_le_bytes(random())));
+    let unique = RandomState::new().hash_one(0);
+    let tmp = dir.join(format!(".{name}.tmp-{unique:016x}"));
     let staged = (|| {
         let mut file = options.open(&tmp).map_err(file_error("creating", path))?;
+        // The mode of the open is cut by the umask; Go sets it again too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(file_error("creating", path))?;
+        }
         file.write_all(line.as_bytes())
             .map_err(file_error("writing", path))?;
         file.sync_all().map_err(file_error("syncing", path))?;
+        // Go also reports a failing close. Rust's standard library does not
+        // return it; the data is already synced.
         drop(file);
         fs::hard_link(&tmp, path).map_err(file_error("creating", path))
     })();
@@ -329,17 +399,20 @@ impl KekRing {
 
     /// Seals a scope key under the newest KEK with a fresh random nonce and
     /// returns that KEK's id.
-    pub fn wrap(&self, key: &[u8; 32]) -> (u16, Vec<u8>) {
-        self.wrap_with_nonce(key, random())
+    pub fn wrap(&self, key: &[u8; 32]) -> Result<(u16, Vec<u8>), Error> {
+        self.wrap_with(key, &mut getrandom::fill)
     }
 
-    /// Like [`KekRing::wrap`] with the nonce given. A nonce must never be
-    /// used twice under one KEK.
-    pub fn wrap_with_nonce(&self, key: &[u8; 32], nonce: [u8; NONCE_LEN]) -> (u16, Vec<u8>) {
+    fn wrap_with(&self, key: &[u8; 32], random: Random) -> Result<(u16, Vec<u8>), Error> {
+        let mut nonce = [0; NONCE_LEN];
+        random(&mut nonce).map_err(|source| Error::Random {
+            what: "wrap nonce",
+            source,
+        })?;
         let sealed = Self::cipher(&self.keys[&self.newest])
             .encrypt(&nonce.into(), key.as_slice())
             .expect("32 bytes are within the secretbox limit");
-        (self.newest, [nonce.as_slice(), &sealed].concat())
+        Ok((self.newest, [nonce.as_slice(), &sealed].concat()))
     }
 
     /// Recovers a scope key wrapped under the KEK named by `kek_id`.

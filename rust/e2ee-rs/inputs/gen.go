@@ -402,6 +402,8 @@ func main() {
 		"", "a", strings.Repeat("a", 256), strings.Repeat("a", 257), strings.Repeat("é", 128), strings.Repeat("é", 129),
 		"a\x00b", "<script>&amp;</script>", "line\u2028sep\u2029", "quote\"back\\slash/", "\b\f\n\r\t\x01\x1f\x7f", "ünï 😀 \u00a0\ufeff",
 		"\ufffd", " padded ", "UID", "null", strings.Repeat("<", 256), strings.Repeat("\x01", 256),
+		// Every character Go's JSON writes in a way of its own, in one id.
+		"\b\f\x7f\u2028\u2029<>&\"\\\ufffd",
 	}
 	// The longest and the first too long record: 2048 bytes of text.
 	for n := 1; n <= 256; n++ {
@@ -434,6 +436,18 @@ func main() {
 		emit("DecodeKeyRecord", encoded)
 	}
 	parse(valid, "account-alias")
+	// A record for each of the unique ids above, signed over what Go's JSON
+	// writes for it, and the same record written with the escapes of
+	// another JSON writer (\u0008 for \b, \u000c for \f, \u007f, < as it
+	// is).
+	for _, uid := range uids {
+		raw, _ := json.Marshal(signed(uid, enc[:], signing))
+		parse(encodeJSON(raw), uid)
+		other := strings.NewReplacer(`\b`, `\u0008`, `\f`, `\u000c`, "\x7f", `\u007f`, `\u003c`, "<")
+		if rewritten := other.Replace(string(raw)); rewritten != string(raw) {
+			parse(encodeJSON([]byte(rewritten)), uid)
+		}
+	}
 	parse(valid, "other-account")
 	parse(valid, "")
 	parse(valid, "account-alias ")

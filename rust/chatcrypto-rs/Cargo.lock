@@ -235,9 +235,14 @@ dependencies = [
  "base64",
  "crypto_secretbox",
  "getrandom 0.4.4",
+ "noxa-gocompat-filepath",
  "noxa-gocompat-strings",
  "sha2",
 ]
+
+[[package]]
+name = "noxa-gocompat-filepath"
+version = "0.7.1"
 
 [[package]]
 name = "noxa-gocompat-strings"

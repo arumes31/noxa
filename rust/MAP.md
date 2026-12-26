@@ -91,12 +91,23 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
   Rust; Go treats them alike in this unit, and both are recorded.
 - `noxa-chatcrypto`: there is no ring but a loaded one; Go's zero
   `KEKRing{}` (the only ring for which `Wrap` fails) cannot be made in Rust.
-  `KekRing::ids` returns the ids in ascending order; Go
-  returns them in map order, which changes from call to call. `wrap` cannot
-  fail: Go's error "chat master key ring is empty" is not reachable, because
-  no ring is loaded without a key. Where an error of the key file quotes the
-  operating system, the wording is Rust's (`No such file or directory (os
-  error 2)`), not Go's (`open <path>: no such file or directory`).
+  `KekRing::ids` returns the ids in ascending order; in Go the order is
+  not specified (map order, which changes from call to call), and the
+  adapter sorts Go's answer before it is compared. Go's error "chat master
+  key ring is empty" is not reachable, because no ring is loaded without a
+  key. Where an error of the key file quotes the operating system, the
+  wording is Rust's (`No such file or directory (os error 2)`), not Go's
+  (`open <path>: no such file or directory`). Where the operating system
+  gives no random numbers, `wrap` and `load_kek_ring` return Go's errors
+  ("generating wrap nonce: ...", "generating chat master key: ..."); Go
+  1.27 itself never returns them, because its `crypto/rand.Read` ends the
+  program instead. That is also why the adapter's reader yields zeros after
+  the given bytes and no recorded case fails there; a test of the crate
+  does. The key file: a failing close of the staging file is not reported
+  (Rust's standard library does not return it; the file is synced before),
+  and the directory of the key path is cleaned as Go's `filepath.Dir` does
+  on Unix only (on Windows it is the parent as Rust sees it, and a
+  directory is opened as Go opens it but untested there).
 - `noxa-e2ee`: `new_pre_key_bundle` returns an error for a signing key
   whose public half is not a curve point; Go signs with it and makes a
   signature that nothing verifies. It takes the key as 64 bytes by type; Go
@@ -108,7 +119,26 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
   over the bridge: Go hashes or refuses its bytes, Rust cannot be given it.
   A nil slice and an empty one are the same `Vec` in Rust; where Go answers
   nil (an empty file chunk, a bundle made from a key pair without a public
-  key) the Rust value is empty.
+  key) the Rust value is empty. A key record is signed over the JSON text
+  of its unique id, and the port writes that text as Go 1.27.5 does
+  (measured and recorded): U+0008 and U+000C as `\b` and `\f`. Go before
+  1.22 wrote `\u0008` and `\u000c`. A record that a client built with such
+  a Go signed for a unique id with one of these two characters does not
+  verify, in Go 1.22 and later as in the port, and a record written with
+  other escapes than Go's is refused by both (recorded). No other
+  character is affected.
+- `noxa-gocompat-ed25519`: `verify` answers false for a public key that is
+  not 32 bytes, where Go panics. `sign` returns nothing for a private key
+  whose public half is not a curve point, where Go signs and makes a
+  signature that nothing verifies. Everything else is Go's answer, checked
+  against `tests/vectors.txt`, which `gen/vectors.go` prints from Go.
+- The functions that take the random bytes from the caller
+  (`Encryptor::with_random`, `deterministic::wrap` and
+  `deterministic::load_kek_ring` of `noxa-chatcrypto`,
+  `encrypt_file_chunk_with`, `generate_x25519_with`) do not exist in Go.
+  They are compiled only with the feature `deterministic-for-parity`, which
+  the verification crates and the crates' own tests turn on and no product
+  crate may.
 - `noxa-olmdir`:
   `Bundle::sign` and `Reset::sign` return an error for a signing key whose
   public half is not a curve point; Go signs with it and makes a signature
@@ -132,7 +162,7 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
 | `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 358 | gated |
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
 | `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | matches; gate open: literals, ADR-011 |
-| `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1881 | gated; `GenerateX25519` does not cross |
+| `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1938 | gated; `GenerateX25519` does not cross |
 
 ## Units
 

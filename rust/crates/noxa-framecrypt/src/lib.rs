@@ -98,12 +98,19 @@ pub struct Encryptor {
 impl Encryptor {
     /// Returns an Encryptor without keys.
     pub fn new() -> Self {
-        Self::with_random(|buf| getrandom::fill(buf).expect("operating system random numbers"))
+        Self::seeded_by(|buf| getrandom::fill(buf).expect("operating system random numbers"))
     }
 
     /// Like [`Encryptor::new`], with `random` filling the bytes the first
-    /// send count of every SSRC is drawn from.
+    /// send count of every SSRC is drawn from. For the comparison with Go
+    /// and for tests only; Go has no such function. A source that never
+    /// yields a number below 0xffff never returns, as with Go's `rand.Int`.
+    #[cfg(feature = "deterministic-for-parity")]
     pub fn with_random(random: impl FnMut(&mut [u8]) + Send + 'static) -> Self {
+        Self::seeded_by(random)
+    }
+
+    fn seeded_by(random: impl FnMut(&mut [u8]) + Send + 'static) -> Self {
         Self {
             epochs: BTreeMap::new(),
             active: 0,

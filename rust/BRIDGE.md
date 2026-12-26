@@ -285,7 +285,17 @@ What the reader does after the given bytes is part of the adapter:
   with `io.EOF`, so a call with too few bytes is its recorded failing case.
 
 The Rust product crate takes the random source as a value for the same
-reason; its default is the operating system (`getrandom`).
+reason, but only with its feature `deterministic-for-parity`: the
+verification crate names it in its `Cargo.toml`, the crate's own tests get
+it through a dev-dependency on the crate itself, and a product crate never
+turns it on, so normal callers have only the functions that read the
+operating system (`getrandom`). A nonce or a key given by the caller is a
+way to use one twice.
+
+`framecrypt` draws a send count the way Go's `rand.Int` does: two bytes,
+and again while the number is not below 0xffff. Go's loop has no bound
+(`crypto/rand/util.go`), so the port's has none either; with a source that
+only yields 0xffff both never return, which only the feature can arrange.
 
 ### What the wire does with a `[]byte`
 
@@ -322,7 +332,7 @@ call must still run; the function itself returns no error. The first send
 count of an SSRC is the two random bytes read big-endian, drawn again when
 they are `0xffff`, as `rand.Int(rand.Reader, 0xffff)` does.
 
-358 recorded cases (275 own, 83 generated), all match, gate passed, 482
+358 recorded cases (275 own, 83 generated), all match, gate passed, 486
 lines of Rust for 426 lines of Go (the adapter and the unit).
 
 ### `internal/chatcrypto/`: lane B for the ring, tests for the key file
@@ -351,7 +361,7 @@ overwriting it. The tests of `noxa-chatcrypto` are the Go tests of those
 paths, ported, and the scanner's limit of 64 KiB for a line, which is too
 long for a recorded case.
 
-1,246 recorded cases (448 own, 798 generated), all match, gate passed, 366
+1,246 recorded cases (448 own, 798 generated), all match, gate passed, 456
 lines of Rust for 272 lines of Go. The wrapped keys in the inputs are made
 by Go's `secretbox` with fixed nonces, so `Unwrap` opens what Go sealed, and
 `Wrap` with the same nonce must give the same bytes.
@@ -360,8 +370,8 @@ by Go's `secretbox` with fixed nonces, so `Unwrap` opens what Go sealed, and
 
 The adapter has one function per export and per method of `KeyRecord`; keys
 of `crypto/ed25519` cross as bytes, the nonce of `EncryptFileChunk` is a
-parameter. 1,881 recorded cases (807 own, 1,074 generated), all match, gate
-passed, 529 lines of Rust for 307 lines of Go.
+parameter. 1,938 recorded cases (864 own, 1,074 generated), all match, gate
+passed, 543 lines of Rust for 307 lines of Go.
 
 `GenerateX25519` is not in the adapter. It calls
 `ecdh.X25519().GenerateKey(rand.Reader)`, and from Go 1.26 on `crypto/ecdh`

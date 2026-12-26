@@ -8,6 +8,7 @@ cd "$(dirname "$0")/../.."
 
 # Tables generated from Go must be what the Go release in go.mod produces.
 go run rust/crates/noxa-gocompat-strconv/gen/isprint.go | diff -q - rust/crates/noxa-gocompat-strconv/src/isprint_table.rs
+go run rust/crates/noxa-gocompat-ed25519/gen/vectors.go | diff -q - rust/crates/noxa-gocompat-ed25519/tests/vectors.txt
 
 # The checks `rust-anything gate` 6.4.0 prints for a Go crate, in its order.
 GATE_ORDER=$'fmt\nclippy\ncargo test\nunsafe\nlockfile\nported\nsize\nliterals\nruntime\nspawns\ntests\nerror cases\nside effects\npanics\nbuild\nrecording\ncoverage\napi\nbehavior\ncanary\nheld-out'
@@ -111,8 +112,10 @@ for crate in rust/*-rs; do
   printf '%s\n' "$report" >&2
   name="${crate##*/}"
   # The gate prints some files with the path of this checkout; the text
-  # compared is the same on every machine without it.
-  checks="$(gate_checks <<<"${report//"$PWD/"/}")"
+  # compared is the same on every machine without it. Only where a path
+  # begins: the checkout can be /src, and a file is in .../src/ too.
+  here="$(printf '%s/' "$PWD" | sed 's/[][\\.*^$#]/\\&/g')"
+  checks="$(sed "s#\\(^\\|[^A-Za-z0-9_./-]\\)$here#\\1#g" <<<"$report" | gate_checks)"
   open="$(awk -F'\t' -v c="$name" '$1 == c' <<<"$open_all")"
   if [[ -z "$open" ]]; then
     if [[ $rc -eq 0 ]] && ! grep -q '^FAIL ' <<<"$report" && grep -q '^Gate passed' <<<"$report"; then

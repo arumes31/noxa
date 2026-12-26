@@ -42,3 +42,59 @@ fn the_halves_need_not_belong_together() {
     private[32..].copy_from_slice(&[2; 32]);
     assert_eq!(sign(&private, b"m"), None);
 }
+
+fn bytes(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// `tests/vectors.txt` is what `gen/vectors.go` prints from Go's
+/// `crypto/ed25519`: keys of small order, encodings that are not canonical,
+/// scalars that are not reduced, private keys whose halves do not belong
+/// together. `rust/tools/parity.sh` keeps the file current.
+#[test]
+fn edge_cases_like_go() {
+    let (mut verified, mut signed, mut refused) = (0, 0, 0);
+    for line in include_str!("vectors.txt").lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [kind, key, message, signature, answer] = fields[..] else {
+            panic!("five fields: {line}");
+        };
+        let (key, message, signature) = (bytes(key), bytes(message), bytes(signature));
+        let answer = answer == "true";
+        match kind {
+            "verify" => {
+                assert_eq!(verify(&key, &message, &signature), answer, "{line}");
+                verified += usize::from(answer);
+            }
+            // Go signs with these halves; the answer is whether the
+            // signature verifies under the public half.
+            "sign" => {
+                let private: [u8; 64] = key.try_into().expect("64 bytes");
+                let made = sign(&private, &message).expect("a public half that is a point");
+                assert_eq!(made.as_slice(), signature, "{line}");
+                assert_eq!(verify(&private[32..], &message, &made), answer, "{line}");
+                signed += 1;
+            }
+            // The known difference: Go signs, the port does not.
+            "sign-no-point" => {
+                let private: [u8; 64] = key.try_into().expect("64 bytes");
+                assert_eq!(sign(&private, &message), None, "{line}");
+                assert!(!answer, "{line}");
+                refused += 1;
+            }
+            other => panic!("unknown line {other}"),
+        }
+    }
+    assert!(verified > 2 && signed > 2 && refused > 0);
+}
+
+/// Go panics on a public key that is not 32 bytes; the port answers false.
+#[test]
+fn verify_refuses_a_key_of_another_length() {
+    assert!(!verify(&[1; 31], b"", &[0; 64]));
+    assert!(!verify(&[1; 33], b"", &[0; 64]));
+    assert!(!verify(&[], b"", &[0; 64]));
+}

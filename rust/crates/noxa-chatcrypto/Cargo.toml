@@ -11,8 +11,19 @@ publish.workspace = true
 base64 = "0.23.1"
 crypto_secretbox = "0.1.1"
 getrandom = "0.4.4"
+noxa-gocompat-filepath = { path = "../noxa-gocompat-filepath" }
 noxa-gocompat-strings = { path = "../noxa-gocompat-strings" }
 sha2 = "0.11.3"
+
+[features]
+# Lets the caller give the random bytes. Only the comparison with Go
+# (rust/chatcrypto-rs) and this crate's tests turn it on; no product crate
+# may: a nonce used twice breaks the encryption.
+deterministic-for-parity = []
+
+[dev-dependencies]
+getrandom = "0.4.4"
+noxa-chatcrypto = { path = ".", features = ["deterministic-for-parity"] }
 
 [lints]
 workspace = true

@@ -14,7 +14,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 mimalloc = { version = "0.1", features = ["local_dynamic_tls"] }
 base64 = "0.23"
-noxa-e2ee = { path = "../crates/noxa-e2ee" }
+noxa-e2ee = { path = "../crates/noxa-e2ee", features = ["deterministic-for-parity"] }
 
 [profile.release]
 lto = true
