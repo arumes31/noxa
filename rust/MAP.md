@@ -109,6 +109,15 @@ passes again. So far: `safecast-rs` (ADR-009).
   A nil slice and an empty one are the same `Vec` in Rust; where Go answers
   nil (an empty file chunk, a bundle made from a key pair without a public
   key) the Rust value is empty.
+- `noxa-olmdir` (not merged, blocked on the gate's `literals` check):
+  `Bundle::sign` and `Reset::sign` return an error for a signing key whose
+  public half is not a curve point; Go signs with it and makes a signature
+  that nothing verifies. The time is Unix seconds, which is all Go reads of
+  its `time.Time` (the zero time is -62135596800, recorded). A text that is
+  not valid UTF-8 cannot be given to Rust; Go refuses it. `fetch` of
+  `verify_reset_chain` returns a page or an error; Go's can return both
+  (the page is ignored) and can be nil (a panic). A nil page and an empty
+  one are the same in Rust; Go only loops over it.
 
 ## Verification crates
 
@@ -122,6 +131,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 | `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 358 | gated |
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
+| `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | all match; gate fails `literals` |
 | `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1881 | gated; `GenerateX25519` does not cross |
 
 ## Units
