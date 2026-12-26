@@ -620,16 +620,63 @@ piece of work on this unit, in one verification crate for the package.
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
-clocks, randomness) the check has three parts. None of it is built yet.
+clocks, randomness, or a result that is right without being the same bytes).
 
-1. `rust/crates/<crate>/gen/expected.go` (`//go:build ignore`) calls the
-   original with fixed inputs, a fixed clock and fixed seeds, and prints one
-   JSON line per call with the inputs and the result or the error text.
-2. Its output is committed as `rust/crates/<crate>/tests/expected.jsonl`.
-   `rust/tools/parity.sh` runs the program again and compares, as it does
-   for the `isprint` table, so the file cannot drift from the Go code.
-3. A Rust test in `tests/` reads the file and compares every line. The
-   unit's Go tests are ported as Rust tests next to it.
+### How lane C is checked
+
+`rust/tools/golden.sh`, run by the CI job `parity` after `parity.sh`.
+
+1. `rust/golden/<unit>/gen.go` (`//go:build ignore`, run from the repository
+   root) drives the original package through its exports: fixed inputs,
+   temporary folders, in-memory pipes, and a fixed clock and fixed seeds
+   where the exports take them. It prints one line per call with the inputs
+   and the result or the error text, tabs between the fields. The name of
+   the folder is the unit's path without `internal/`, with `-` for `/`.
+2. The output is committed as `rust/golden/<unit>/golden.txt`. `golden.sh`
+   runs the program again and compares, so the file cannot drift from the
+   Go code.
+3. The test `golden` of the product crate (`rust/crates/noxa-<unit>/tests/golden.rs`)
+   reads the file and repeats every line. A line it does not know fails it.
+   It prints `golden <unit>: <n> lines`, and `golden.sh` compares n with the
+   lines of the file and with the `golden (<n> lines)` of `rust/MAP.md`.
+   The unit's Go tests are ported as Rust tests next to it.
+4. Where the result is not the same bytes on both sides, each side reads
+   what the other wrote. The lines of `golden.txt` carry what Go made. The
+   Rust test writes what it made into the folder `NOXA_GOLDEN_OUT`, and
+   `golden.sh` runs `gen.go -verify <folder>`, which reads it back with the
+   original. This runs for a `gen.go` that has the flag.
+5. Where the crate carries copies of files of the Go package,
+   `rust/golden/<unit>/copies.txt` names both folders in one line, and
+   `golden.sh` fails when they do not hold the same files.
+
+`golden.sh` also fails when a lane C row of the map says `golden` and there
+is no folder, when a folder has no such row or no test, and when a lane C
+row has another state than `todo`, `skip` or `golden (<n> lines)`.
+
+What this does not have, compared with the gate of lanes A and B: no canary
+(nothing shows that a wrong port would fail, beyond the table below), no
+generated inputs (only the calls `gen.go` lists), no size rule, and no
+reading of the Rust code. A reviewer reads `gen.go` to see what is covered.
+A Rust test can still pass a line without comparing all of it; the tests
+here panic on a line they do not know and compare every field.
+
+Tried by breaking it on purpose (the script must exit 1):
+
+| Change | Result |
+| --- | --- |
+| A line of `golden.txt` edited, its last line removed, or one more call in `gen.go` | "golden.txt is stale: Go prints something else" |
+| The test stops after 90 of 99 lines | the test fails on its own count |
+| The same, with the count removed from the test | "golden.txt has 99 lines and the test repeated '90'" |
+| A kind of line the test does not know, printed by `gen.go` and committed | the test fails: "not a line this test knows" |
+| `rust/golden/updatepatch/` removed | "rust/MAP.md says 'golden (99 lines)' and there is no rust/golden/updatepatch/" |
+| `tests/golden.rs` removed, or the crate | "no Rust test reads the golden file" |
+| The test does not print its count | "the test repeated 'none'" |
+| One byte of a picture in the crate changed | the test fails (SHA-256) |
+| One byte of a picture in the Go folder changed, or in both alike | "golden.txt is stale" |
+| One more file in the crate's folder | "is not a copy of internal/defaultavatars/portraits" |
+| The map says 98 lines, `todo` with a folder, or `gated` for a lane C unit | fails, each with its own text |
+| `create` does not write the dictionary id; `apply` ignores the output limit; `get` picks the next picture | the test fails |
+| The test writes a patch without its last byte | "Go does not take what the port made" |
 
 Where the Go code needs a database, a socket or a real clock, the program
 uses the fakes the Go tests already use (`rules` has an in-memory settings
@@ -637,37 +684,63 @@ table). What still cannot be driven that way (SQL against PostgreSQL, a
 listening socket) is checked by the end-to-end tests of the later phases
 and is named in the unit's row when it is ported.
 
-Where the result is not the same bytes on both sides, the check is that each
-side reads what the other wrote: the Go program writes samples for the Rust
-tests, and a second mode of it reads samples the Rust tests wrote.
-
 ### `internal/updatepatch/`
 
 The requirement: a patch made by Go applies in Rust, and a patch made by
 Rust applies in Go, each giving the new file exactly. The patch bytes need
 not be the same, and they are not: the encoders differ.
 
-Tried with the `zstd` crate 0.13.6 (libzstd 1.6.0) on the files of
-`patch_test.go` (3 MiB of random bytes, a change in the middle, a tail):
-
-| Case | Result |
-| --- | --- |
-| Go patch (395 bytes) in Rust, old file as raw dictionary or as prefix | refused: "Dictionary mismatch" |
-| The same after removing the dictionary id from the frame header | applies, output equal |
-| That, with a wrong old file | refused: checksum |
-| That, with one patch byte changed | refused: "Data corruption detected" |
-| Rust patch (326 bytes, level 19, long-distance matching, prefix) in Go | refused: "match offset (3145728) bigger than current history (1)" |
-| The same after writing dictionary id 1 into the frame header | applies, output equal |
+The port (`noxa-updatepatch`) uses the `zstd` crate 0.13.6 (BSD-3-Clause)
+without its default features. It wraps the C library: `zstd-sys` 2.2.1
+(BSD-3-Clause and BSD-2-Clause) compiles libzstd 1.6.0 with the C compiler
+of the build machine. Pure Rust does not do the job today: `ruzstd` 0.9.1
+(MIT) has an encoder with the levels "uncompressed" and "fastest" only, and
+it takes no dictionary or prefix and has no long-distance matching, so it
+cannot make a patch. Its decoder takes dictionaries in zstd's dictionary
+format; whether it can be given the old file as raw content was not tried.
 
 The Go code gives its raw dictionary the id 1 and writes that id into the
 frame. libzstd gives a raw dictionary the id 0 and refuses a frame that asks
-for another one; the Go decoder uses its dictionary only for a frame that
-asks for id 1. So the Rust port rewrites one field of the frame header in
-both directions: it removes the id before decoding and adds id 1 after
-encoding. The content checksum does not cover the header.
+for another one ("Dictionary mismatch"); the Go decoder uses its dictionary
+only for a frame that asks for id 1 (without it: "match offset (3145728)
+bigger than current history (1)"). So the port rewrites one field of the
+frame header in both directions: it removes the id before decoding and adds
+id 1 after encoding. The content checksum does not cover the header.
 
-Not tried: files near the 512 MiB limit, the output limit of `Apply`, and a
-pure Rust decoder (`ruzstd`).
+`golden.txt` (99 lines) has 10 pairs of files with the patch Go made for
+each, applied at six output limits, the inputs `Create` and `Apply` refuse,
+a wrong old file, a damaged and a cut patch, bytes that are no patch, two
+frames, a skippable frame, and frames `Create` does not make (another
+dictionary id, none, no checksum). `gen.go -verify` applies the 10 patches
+the port made at the same six limits and wants the answer Go gives for its
+own patch: the same file, or an error where its own patch fails too.
+
+Differences that stay:
+
+- Error texts. The texts of the package are the same. Of the texts of Go's
+  zstd package the port repeats five, for what it decides itself as Go's
+  decoder does (four from the frame header, one for a patch that ends early): "window size exceeded", "decompressed size
+  exceeds configured limit", "invalid input: window size was too small",
+  "unknown dictionary" and "unexpected EOF". Everything else Go refuses
+  ("CRC check failed", "match offset ... bigger than current history",
+  "invalid input: magic number mismatch") is refused with libzstd's text
+  after "apply patch: ". The test wants an error of that kind there and
+  does not compare the text.
+- A new file under 1 KiB. Go refuses its own patch at the exact size as the
+  limit (a window is at least 1 KiB and may not be larger than the limit).
+  The port does the same with Go's patches and with its own.
+- The first bytes of the old file. A patch of libzstd does not copy them,
+  so the ported test changes a byte in the middle for "wrong old file"
+  where Go's test changes the first one.
+- Size. For the 3 MiB files of `patch_test.go` Go's patch has 395 bytes and
+  the port's 327 (level 19, long-distance matching).
+
+`golden.txt` holds patches as klauspost/compress v1.21.0 makes them. When
+`go.mod` moves to another version and the patches change, `golden.sh` fails
+until the file is printed again.
+
+Not tried: files near the 512 MiB limit (the largest pair is 9 MB), and
+memory use: both sides hold the old file, the new file and the patch.
 
 ### Pure exports of lane C units
 
@@ -683,9 +756,18 @@ Tried in a throwaway copy: `Get` crosses, and 211 cases record (2.9 MB,
 each result is a whole picture). A port that includes the 100 pictures
 from `internal/defaultavatars/portraits/` fails the gate: `runtime` says
 "Rust include outside the crate", and then `behavior` is not compared at
-all. Not tried: the pictures copied into the product crate. The unit is
-lane C: the Go program prints the picture number and its SHA-256 for a
-list of ids.
+all. So the unit is lane C and the pictures are copied into the product
+crate (`rust/crates/noxa-defaultavatars/portraits/`, 1.4 MB). `golden.txt`
+(555 lines) has the SHA-256 and the size of every picture of the Go folder
+and, for 455 ids, the number and the SHA-256 of the picture `Get` answers:
+the ids of the Go test, the empty one, one that is not UTF-8, and
+`account-<i>` until every picture was answered once. The Rust test compares
+the files of the crate with the first and what `get` returns with the
+second, and `golden.sh` compares the two folders.
+
+`get` returns `None` where Go returns `fs.ErrNotExist`, and takes bytes as
+well as text, since a Go string need not be UTF-8. The ported test reads
+the size of a picture from its WebP header; Go's test decodes the picture.
 
 ### What a waiver does not do
 
