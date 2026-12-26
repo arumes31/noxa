@@ -313,7 +313,7 @@ Not covered, each for its reason:
   library and have their own tests against Go. They are flagged because
   the answers hold the same small numbers as ids, positions and counts.
 
-Still checked on every run of `rust/tools/parity.sh`: the 5039 recorded
+Still checked on every run of `rust/tools/parity.sh`: the 5040 recorded
 cases match, every other check of the gate passes, or is one of the three the tool
 skips for Go (`tests`, `side effects`, `held-out`), the constants file is
 what Go prints, and the line for `authorization-rs` in

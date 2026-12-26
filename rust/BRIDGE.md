@@ -251,7 +251,7 @@ What the recording showed about Go there:
 ### Constants of the package: `authorization-rs`
 
 `internal/authorization/` is checked through an adapter with one function
-for each export: 5039 recorded cases (2870 own, 2169 generated), 3429 of
+for each export: 5040 recorded cases (2871 own, 2169 generated), 3430 of
 them errors, all match, error texts included. The gate fails one check:
 
 ```

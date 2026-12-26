@@ -243,7 +243,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 341 | gated |
-| `authorization-rs` | `internal/authorization/` through `rust/authorization-rs/testdata/authorization/` | `noxa-authorization` | 5039 | matches; gate open: literals, ADR-010, with the constants proof in `rust/authorization-rs/proof/`. Kept under 20 MB: the sweeps over actors, channels and capabilities are thinned (`rust/BRIDGE.md`), the Rust unit tests cover the rest. Of the 2169 generated inputs 1958 fail in Go, most on a policy that is not valid: the decisions rest on the 2870 own inputs |
+| `authorization-rs` | `internal/authorization/` through `rust/authorization-rs/testdata/authorization/` | `noxa-authorization` | 5040 | matches; gate open: literals, ADR-010, with the constants proof in `rust/authorization-rs/proof/`. Kept under 20 MB: the sweeps over actors, channels and capabilities are thinned (`rust/BRIDGE.md`), the Rust unit tests cover the rest. Of the 2169 generated inputs 1958 fail in Go, most on a policy that is not valid: the decisions rest on the 2870 own inputs |
 | `safecast-rs` | `internal/safecast/` | `noxa-safecast` | 342 | matches; gate open: error cases, ADR-009 |
 | `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 523 | gated |
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 550 | gated |
