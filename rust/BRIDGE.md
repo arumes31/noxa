@@ -477,6 +477,25 @@ What it cannot reach: the SQL itself (the upsert, `NOW()`, the count)
 against PostgreSQL, and a context that is over. The port has no context
 parameter and no `accepted_at`; both come with the store.
 
+### `internal/logging/`
+
+Go's `New` returns a zap logger. The port (`noxa-logging`) returns what was
+asked for: the mode, the level and the sampling (100, then every 10th, in
+production; none in development). The state in the map is `part`: no
+logger is built, because which Rust logger writes the lines is not decided.
+
+`golden.txt` (72 lines) has `New` in both modes for 36 level texts: the
+seven levels, `warning`, the empty text (info), upper and mixed case,
+unknown ones, bytes that are not UTF-8, and letters that only Go's
+lower-casing turns into a level (`İNFO`). For a logger it prints which of
+the seven levels it writes; for an error the whole text, with Go's `%q`
+quoting (`noxa-gocompat-strconv`).
+
+What it cannot reach: the error "building ... logger" (zap does not fail
+with these configurations), the sampling numbers and the encoding of the
+logger Go built (`loggerConfig` is not exported; the ported Go test checks
+them in Rust only), and the lines a logger writes.
+
 ### What a waiver does not do
 
 `internal/safecast/` matches on 342 cases and fails one check of the gate,

@@ -119,7 +119,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/e2ee/olmdir/` | 309 | B | todo |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | todo |
-| 0 | `internal/logging/` | 31 | C | todo |
+| 0 | `internal/logging/` | 31 | C | part (72 lines): no logger is built, the Rust logger is undecided |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |

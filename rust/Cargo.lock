@@ -200,6 +200,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-logging"
+version = "0.7.1"
+dependencies = [
+ "noxa-gocompat-strconv",
+]
+
+[[package]]
 name = "noxa-netguard"
 version = "0.7.1"
 
