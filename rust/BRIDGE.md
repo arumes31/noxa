@@ -301,10 +301,18 @@ clocks, randomness, or a result that is right without being the same bytes).
 
 `golden.sh` also fails when a lane C row of the map says `golden` and there
 is no folder, when a folder has no such row or no test, and when a lane C
-row has another state than `todo`, `skip` or `golden (<n> lines)`.
+row has another state than `todo`, `skip`, `golden (<n> lines)` or
+`part (<n> lines): <what waits>`. The last one is for a unit of which only
+a part is ported; the check is the same and the unit is not done.
+
+The script starts with a test of itself, as `parity.sh` does: a small map
+must be read as meant (which rows are lane C, their names, which states
+name a number of lines, which states are refused), and the count of a test
+must only be taken from a line of the test's own.
 
 What this does not have, compared with the gate of lanes A and B: no canary
-(nothing shows that a wrong port would fail, beyond the table below), no
+(nothing shows that a wrong port would fail, beyond the self-test and the
+table below), no
 generated inputs (only the calls `gen.go` lists), no size rule, and no
 reading of the Rust code. A reviewer reads `gen.go` to see what is covered.
 A Rust test can still pass a line without comparing all of it; the tests

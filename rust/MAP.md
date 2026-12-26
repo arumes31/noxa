@@ -9,7 +9,9 @@ for lane C `golden (<n> lines)`: the Rust tests repeat the n lines Go printed
 for the unit. That is weaker than `gated`: no canary shows that the check
 can fail, the inputs are the ones the Go program lists and none are
 generated, and there is no size rule. Whether the lines cover the unit is
-judged by reading the Go program in `rust/golden/<unit>/`.
+judged by reading the Go program in `rust/golden/<unit>/`. A lane C unit
+of which only a part is ported says `part (<n> lines): <what waits>`: the
+same check for that part, and the unit is not done.
 
 Lanes say how a unit is checked against Go. They come from running `bridge`
 on every unit of waves 0 to 2 and from the unit's imports, not from reading
