@@ -17,6 +17,8 @@
 # have a folder, and a folder must have such a row. The script starts with
 # a test of itself. Run from anywhere; needs go and cargo.
 set -euo pipefail
+export LC_ALL=C # the same folder order and file comparison everywhere, as in parity.sh
+unset LANG LC_CTYPE LC_MESSAGES
 cd "$(dirname "$0")/../.."
 
 failed=0
