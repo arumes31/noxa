@@ -51,7 +51,7 @@ verification crate depends on by path. So:
 - Go standard library behaviour is one crate per Go package:
   `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
   `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`,
-  `noxa-gocompat-png`.
+  `noxa-gocompat-png`, `noxa-gocompat-json`.
 - The tests of product crates are in `tests/`.
 - A unit the bridge cannot carry gets a Go adapter in its verification
   crate's `testdata/` (`rust/BRIDGE.md`).
@@ -383,6 +383,230 @@ file and line, and nothing else; a change of those lines of the product
 crate changes the text and needs the line written again. For this the
 script takes an adapter crate in that file: its ADR must name the one Go
 package the adapter imports. Only the owner adds a line.
+
+Revisit with a tool version whose `literals` check reads the package an
+adapter wraps, or when the unit is compared without an adapter. Then the
+line is removed and the unit becomes `gated`; the proof can stay.
+
+## ADR-012: Base stack of the Rust server and client
+
+Decided 2026-12-26 by the project owner, passed on by the coordinator of
+the rewrite. The versions are the ones checked that day.
+
+1. **Async runtime and database.** tokio (1.55.0) with tokio-postgres
+   (0.7.19) and deadpool-postgres (0.15.0). Plain SQL as in Go. The
+   numbered migrations and the separate migrate tool are kept.
+   LISTEN/NOTIFY uses one dedicated connection outside the pool. Not
+   chosen: sqlx (its migrator needs a baseline step for the existing
+   database) and diesel-async.
+2. **Logging.** tracing (0.1.45) with tracing-subscriber (0.3.24): JSON
+   output and a reload layer for level changes. The sampling is a filter
+   of our own that repeats zap's "first N, then every Mth" exactly, and is
+   checked against Go. Not chosen: tracing-throttle and slog.
+3. **TLS.** rustls (0.23.49) with aws-lc-rs (1.20.0) as the one crypto
+   provider for the whole tree. rcgen (0.14.12) makes the self-signed
+   certificate with `generate_for(&PKCS_ECDSA_P256_SHA256)`; plain
+   `generate()` is P-384. x509-parser reads certificates, and a
+   fingerprint is the SHA-256 of the DER.
+
+   Changed 2026-12-26 by the project owner. Earlier the same day this item
+   named ring, on the coordinator's recommendation, because ring is the
+   default of rtc, rcgen and quinn. The port of `internal/tlscert/` showed
+   the conflict: the Go server pins the hybrid post-quantum key exchange
+   X25519MLKEM768 on purpose (`CurvePreferences`, against traffic that is
+   recorded now and decrypted later), and rustls 0.23 has that group only
+   with aws-lc-rs. Read in the source of rustls 0.23.49:
+   `rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768` exists behind the
+   crate feature `aws_lc_rs` (alias `aws-lc-rs`), and
+   `rustls::crypto::ring::kx_group` holds `X25519`, `SECP256R1` and
+   `SECP384R1` and nothing else. The feature `prefer-post-quantum` is
+   obsolete and has no effect.
+
+   Consequences:
+   - The provider's own order (`DEFAULT_KX_GROUPS`: X25519MLKEM768,
+     SECP384R1, X25519, SECP256R1) is not Go's. Every endpoint takes its
+     provider from `noxa-tlscert`, which sets `kx_groups` to
+     X25519MLKEM768, X25519, SECP256R1.
+   - Every crate that defaults to ring is configured off it: rustls with
+     `default-features = false` and `aws_lc_rs`; rcgen with
+     `default-features = false` and `crypto`, `aws_lc_rs` (its default is
+     `ring`); quinn (0.11.12) without its default `rustls-ring`, with
+     `rustls-aws-lc-rs`; rtc (0.21.5) without its default `crypto-ring`,
+     with `crypto-aws-lc-rs`. The quinn and rtc features are read from
+     their manifests and not built yet.
+   - The build needs a C compiler. On Windows x64 it also needs NASM,
+     unless the objects that aws-lc-sys ships are used: the feature
+     `aws-lc-rs/prebuilt-nasm`, which the `aws_lc_rs` feature of rustls
+     0.23.49 switches on, or `AWS_LC_SYS_PREBUILT_NASM=1`. A NASM that is
+     found is always used. CMake is not needed (it is for the FIPS build).
+   - `rust/tools/golden.sh` is to fail when the package `ring` is
+     anywhere in the workspace's `cargo tree`, and when rustls is built
+     without `aws_lc_rs`. That check comes with `noxa-tlscert`, the first
+     TLS unit; until then no crate of the workspace uses TLS and the
+     script does not look.
+   - Risk: aws-lc-sys is a large C and assembly library that is compiled
+     with every clean build. Revisit if rustls 0.24 changes the provider
+     setup.
+4. **zstd.** The `zstd` crate, which wraps the C library. A C compiler is
+   needed to build; aws-lc-rs needs one too. Pure Rust encoders cannot make
+   prefix patches today (ruzstd) or are unproven (structured-zstd).
+
+QUIC is quinn. It requires tokio, and the lockfile must resolve
+quinn-proto 0.11.19 or later because of the advisories of 2026.
+
+Consequences for units already ported: `noxa-retention` (a thread) and
+`noxa-rules` (synchronous traits, no cancellation) move to tokio and async
+traits with cancellation when their units are completed, not before.
+`noxa-logging` gets its logger from item 2, and `noxa-updatepatch` already
+uses the crate of item 4.
+
+## ADR-013: Open `literals` with a constants proof is the rule for adapter units
+
+Decided 2026-12-26 by the project owner ("Make it the rule"), passed on by
+the coordinator of the rewrite. The question came up three times in a row
+(`internal/authorization/`, ADR-010; `internal/e2ee/olmdir/`, ADR-011;
+`internal/e2ee/admission/`, ADR-014) and was answered the same way each
+time. From here on it is not asked again for a unit that meets all of
+this:
+
+- The unit is checked through an adapter (lane B, `rust/BRIDGE.md`).
+- Its gate fails the `literals` check and no other.
+- Every value the check flags is a constant or a text of the one Go
+  package the adapter wraps. The check flags them because it reads the
+  adapter as "the original" and not the package behind it.
+
+Such a unit is listed in `rust/gate-open.txt` and stays at `matches`.
+What it must bring, each unit for itself:
+
+- An ADR of its own in this file, written by hand, whose heading names
+  the Go package in backticks. No `rust-anything obligations` command is
+  run, nothing is written into `obligations-decisions.toml`, and no line
+  gets a `// recorded-literal:` comment.
+- A proof of its own: `rust/<unit>-rs/proof/constants.go` prints the
+  constants and texts from the Go package into `proof/constants.txt`,
+  `rust/tools/parity.sh` prints the file again and compares, and a test
+  of the product crate holds the port against the file.
+- In that ADR, for every value the gate flags, either where the proof
+  covers it or, one by one, why it does not. Where the gate names only
+  some of its values, the ADR says how the others were found.
+- The line in `rust/gate-open.txt` with exactly what the gate prints.
+
+Everything else still goes to the owner before anything is listed:
+another failing check, alone or next to `literals`; a flagged value that
+comes from outside the wrapped package (another unit, a library, the
+standard library); a `size` failure; a unit that is not checked through
+an adapter; and a line the script refuses for any reason.
+
+`rust/tools/parity.sh` is not changed by this. It accepts an open check
+only with the text listed for it, an ADR whose heading names the unit,
+and for `literals` the two proof files, and it does not know who wrote
+the line. The rule says who may write it.
+
+Revisit with a tool version whose `literals` check reads the package an
+adapter wraps. Then these lines are removed and the units become `gated`.
+
+## ADR-014: `internal/e2ee/admission/` stays at matches, with a proof of its constants
+
+Decided 2026-12-26 by the project owner, in the answer that also made
+the rule of ADR-013 ("Make it the rule"), passed on by the coordinator of
+the rewrite. The question first said that all 11 values were constants
+of the package; after the correction (six are, five match by chance,
+see below) the owner kept the decision the same day ("Yes, keep it
+open"). This is not a rust-anything waiver: no `obligations` command
+was run, nothing was written into `obligations-decisions.toml`, and no
+line carries a `// recorded-literal:` comment.
+
+Reason: the gate's `literals` check fails for `admission-rs`, and no
+other check does. The unit is compared through an adapter
+(`rust/admission-rs/testdata/admission/`), and the check reads the
+adapter as "the original", not the package it wraps (ADR-010, ADR-011).
+It counts 11 values and names five.
+
+How the other six were found. The gate prints five values and a count,
+in the report, in `gate --json` and in `.rust-anything/last-gate.json`
+alike. In a throwaway copy the named texts were taken from a longer text
+(`"#delivered".split_at(1).1`; a `concat!` is seen through), so that
+they were no literals, and the gate named the next ones. After two
+rounds it had printed all eleven. Nothing of that copy is committed.
+
+Six are texts of the wire. Five of them are written in the package, one
+in `internal/e2ee/ratchet/`. The proof covers all six:
+
+| Value | In the port | In Go | Line of `proof/constants.txt` |
+| --- | --- | --- | --- |
+| `delivered` | `noxa-admission/src/control.rs:157` | `control.go:167`, an answer of `ControlDisposition` | `ControlDisposition=1000 delivered` |
+| `noxa-olm-admission-v1` | `src/lib.rs:19` | `manifest.go:15`, `const Version` | `Version=` |
+| `invalid Olm admission` | `src/lib.rs:42` | `manifest.go:23`, `ErrInvalid` | `ErrInvalid=` |
+| `tls-sha256:` | `src/lib.rs:331` | `manifest.go:96`, a literal in the check of a manifest | the four `Server=` lines: the prefix is accepted, and `TLS-SHA256:`, `tls-sha256;` and `sha256:` are refused |
+| `media-key` | `src/payload.rs:193` | `payload.go:104`, a literal in `ExpectedBinding` | `BindingPurpose=control media-key` |
+| `noxa-olm-v1` | `src/payload.rs:13` | `internal/e2ee/ratchet/engine.go:23`, `const Version` | `RatchetVersion=`, and the `Envelope=` line, which `CheckEnvelope` accepts |
+
+`noxa-olm-v1` is not a constant of this package. `CheckEnvelope` compares
+the version of an envelope with `ratchet.Version`, and
+`internal/e2ee/ratchet/` is not ported (lane C, `todo`), so
+`noxa-admission` holds the text as `RATCHET_VERSION`, next to
+`MAX_PLAINTEXT`, `Binding` and `Envelope` of that unit, until it is.
+`proof/constants.go` prints it from the ratchet package itself and not
+from a copy, so the stand-in cannot drift. This value was named when the
+decision was asked for. When the ratchet is ported the constant moves
+there and the line of the proof with it.
+
+Five are not values of the package at all. They are in crates the port
+depends on, and the proof does not cover them. One by one:
+
+- `json: error calling MarshalJSON for type *jsontext.Value: `
+  (`noxa-gocompat-json/src/lib.rs:501`) is a text of Go's
+  `encoding/json`, the start of the error `SealPayload` returns for a
+  body that is not JSON. It is no constant that could be printed from
+  the package. What holds it is the recording: 211 recorded calls of
+  `SealPayload` fail with it, and the comparison takes the whole text of
+  an error.
+- `11123`, `11126`, `11507` and `11513`
+  (`noxa-gocompat-strconv/src/isprint_table.rs:259` to `261`, written
+  there as `0x2b73`, `0x2b76`, `0x2cf3` and `0x2cf9`) are bounds of
+  ranges in the table of `strconv.IsPrint`. No argument and no answer of
+  the recording holds them. The recording keeps for each case the line
+  of its input, there are 11,521 cases, and these four numbers are lines
+  11123, 11126, 11507 and 11513. The match is by chance and says nothing
+  about the port. The table is generated: `rust/tools/parity.sh` runs
+  `gen/isprint.go` and fails if the file differs. `noxa-gocompat-json`
+  reaches the table through `is_print` and `quote` of
+  `noxa-gocompat-strconv`.
+
+These five were found after the decision, which rested on what the gate
+prints: the five names and "6 more". ADR-013 sends a value from outside
+the package to the owner, so for a later unit they would be a question
+and not a line. For this unit they were reported to the owner with this
+record.
+
+The texts the check does not count are in the proof too: the purposes
+`chat`, `edit`, `delete` and `control`, the scopes `direct` and `group`,
+`message`, `expired` and `invalid`, and every exported constant.
+
+In place of the check, the proof:
+`rust/admission-rs/proof/constants.go` imports the Go package and prints
+its 14 exported constants and the text of `ErrInvalid`, `Version` and
+`MaxPlaintext` of the ratchet, and what the package does with the texts
+it does not export: which server, purpose and scope a manifest is valid
+with, the purpose and conversation of a binding, the JSON of a manifest,
+a payload, a part, an envelope and a receipt, and the three answers of
+`ControlDisposition`. Its output is `rust/admission-rs/proof/constants.txt`
+(63 lines). `rust/tools/parity.sh` runs the program and fails if the file
+differs, and the test `constants_are_what_the_go_package_defines` of
+`noxa-admission` reads the file, repeats every line with the port and
+fails on a difference, on a line it does not know and on another number
+of lines.
+
+Still checked on every run of `rust/tools/parity.sh`: the 11,521 recorded
+cases match, with the text of each of the 6,368 errors, and every other
+check of the gate passes, or is one of the three the tool skips for Go
+(`tests`, `side effects`, `held-out`). The line for `admission-rs` in
+`rust/gate-open.txt` accepts this one failing check with exactly the
+text the gate prints for it: the count 11 and the five texts it names
+with file and line. A change of those lines of the product crate changes
+the text, and so can a recording of another length, which moves the
+numbers that match by chance; then the line is written again, after
+looking at what the gate counts.
 
 Revisit with a tool version whose `literals` check reads the package an
 adapter wraps, or when the unit is compared without an adapter. Then the

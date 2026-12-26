@@ -4,7 +4,14 @@ Every Go unit rust-anything 6.4.0 found (`analyze . --whole-app`), in import
 order. Update the state in the same pull request that changes it. The
 JavaScript units are added when phase 5 starts.
 
-States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`.
+States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`, and
+for lane C `golden (<n> lines)`: the Rust tests repeat the n lines Go printed
+for the unit. That is weaker than `gated`: no canary shows that the check
+can fail, the inputs are the ones the Go program lists and none are
+generated, and there is no size rule. Whether the lines cover the unit is
+judged by reading the Go program in `rust/golden/<unit>/`. A lane C unit
+of which only a part is ported says `part (<n> lines): <what waits>`: the
+same check for that part, and the unit is not done.
 
 Lanes say how a unit is checked against Go. They come from running `bridge`
 on every unit of waves 0 to 2 and from the unit's imports, not from reading
@@ -25,15 +32,16 @@ sorted yet.
   The unit's own package is fingerprinted and counted with the adapter.
 - **C, stateful or bound to I/O.** Goroutines, sockets, files, a database,
   clocks, randomness, or a result that is correct without being the same
-  bytes. No bridge. A Go program run against the original prints expected
-  values into a committed file, `rust/tools/parity.sh` prints them again and
-  compares, and Rust tests read the file. The Go tests of the unit are
-  ported as Rust tests. Where both sides produce data for the other
-  (patches, encrypted records), each side reads what the other wrote.
+  bytes. No bridge. A Go program in `rust/golden/<unit>/` drives the
+  original and prints its answers into a committed file,
+  `rust/tools/golden.sh` prints them again and compares, and a Rust test
+  repeats every line. The Go tests of the unit are ported as Rust tests.
+  Where both sides produce data for the other (patches, encrypted records),
+  each side reads what the other wrote. `rust/BRIDGE.md` has the rules.
 
-A unit has one lane, the one its main work needs. A lane C unit whose pure
-exports cross as they are can still get a verification crate for those
-exports; `rust/BRIDGE.md` names them.
+A unit has one lane, the one its main work needs. A lane C unit gets no
+verification crate for its pure exports: its golden check covers them
+(`rust/BRIDGE.md`).
 
 A unit stays at `matches` with a failing gate only by a decision of the
 owner: a line in `rust/gate-open.txt` names the crate, the one check that
@@ -48,7 +56,15 @@ passes again. A crate that checks through an adapter is named in its ADR
 by the Go package the adapter wraps. A crate whose open check is
 `literals` must have a constants proof (`proof/constants.go`,
 `proof/constants.txt`). So far: `safecast-rs` (ADR-009),
-`authorization-rs` (ADR-010), `olmdir-rs` (ADR-011).
+`authorization-rs` (ADR-010), `olmdir-rs` (ADR-011), `admission-rs`
+(ADR-014).
+
+One case the owner decided in advance (ADR-013): a unit that is checked
+through an adapter and fails only `literals`, on constants of the Go
+package the adapter wraps, is listed without asking again, with an ADR of
+its own and a constants proof of its own that covers every flagged value
+or explains it one by one. Another failing check, a value from outside the
+package and a size failure still go to the owner.
 
 On every crate, open or not, the script also wants the 21 checks printed
 once, in the gate's order and none after its end, with `behavior`,
@@ -59,7 +75,7 @@ check may be `skip` only with the text the script holds for it: `tests`,
 expects the comparison to notice; it changes only an answer that is a
 plain string, number or boolean, and no export of the framecrypt adapter
 answers with one, so for `framecrypt-rs` the canary does not run. Its
-comparison is the tool's own, the same as in the ten crates where it runs.
+comparison is the tool's own, the same as in the eleven crates where it runs.
 `recorded-from.json` must be unchanged after recording, but for the digest
 of the rust-anything binary, which differs between two builds of the same
 release: it holds the fingerprints of the Go sources and the list of
@@ -237,6 +253,50 @@ feature `deterministic-for-parity` outside a dev-dependency.
   is stricter on purpose. A panic before `commit` (in `validate`) changes
   nothing in either.
   Benchmarks are not ported.
+- `noxa-admission`: a text that is not valid UTF-8 (a principal, a device,
+  an id) is a Go string and not a Rust `String`, and JSON cannot carry it
+  over the bridge; Go refuses it in `Validate` and writes U+FFFD for its
+  bytes elsewhere. Bodies, envelopes, parts and the plaintext of a payload
+  cross with any bytes. Nil stays apart from empty only for the body of
+  `SealPayload` and the envelope of a copy; a nil part, control body or
+  plaintext is the empty one here (Go's plaintext is a string, which has
+  no nil). `freeze` takes `&mut Manifest`; Go refuses a nil pointer. `decode`
+  takes its limit as `usize`; Go's is an `int`, and a negative one refuses
+  every input (recorded: the bridge gives the port 0 there, which refuses
+  the same inputs). `decode` fills the types of this wire (`Manifest`,
+  `Vec<Copy>`, `Receipt`, `PayloadContext`, `Envelope`, or a type declared
+  with `decode_struct!`); Go's takes any pointer, writes into the value
+  that is already there and leaves it partly written when it fails, where
+  the port starts from an empty value and returns none with an error (the
+  package itself only decodes into empty values and drops them on an
+  error). A nil slice and an empty
+  one are the same `Vec`: Go decodes `[]` to an empty slice and `null` to
+  nil, and the bridge answers both as nil. Go's `int` is `i64` here (the
+  length of a part). The sums `now + MaxControlTTL + ControlClockSkew`
+  wrap as Go's do (recorded up to the ends of `int64`). An error is Go's
+  text: "invalid Olm admission", or the text of `encoding/json` where
+  `SealPayload` and the last part of `Freeze` return that error. The port
+  answers `Error::Invalid` where Go's error is `ErrInvalid`; over the
+  bridge only the text crosses. `Version`, `MaxPlaintext`,
+  `Binding` and `Envelope` of `internal/e2ee/ratchet` are in this crate
+  until that unit is ported. `TestMaxControlEnvelopeFitsCap` is not
+  ported: it encrypts with the ratchet. Who has sent an attempt before
+  (replay) is not in this package; it is in `internal/e2ee/durable` and
+  the server.
+- `noxa-gocompat-json`: `encoding/json` as Go 1.27.5 builds it (on
+  `encoding/json/v2` and `jsontext`, with the old behaviour), for what the
+  admission wire uses and no more: reading tokens, `Valid`, `Compact`,
+  writing a `RawMessage` and a string, and decoding strings, integers,
+  booleans, slices, raw values and structs that refuse unknown names. The
+  error texts and the limit of 10000 nested values are that version's
+  (measured, and recorded through `SealPayload` and `Freeze`). The names
+  of a struct are matched exactly; Go also takes another case, which no
+  caller reaches, because the admission wire refuses such a name first
+  (recorded). Floats, maps, interfaces, the
+  options of a `Decoder` and `Marshal` of a whole value are not there.
+  Open: `noxa-olmdir` (serde, the 14 differences above) and `noxa-e2ee`
+  (its own `go_json_string`) do not use this crate yet (`rust/BRIDGE.md`,
+  "One `encoding/json` for every ported type").
 
 ## Verification crates
 
@@ -253,6 +313,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
 | `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | matches; gate open: literals, ADR-011 |
 | `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1944 | gated; `GenerateX25519` does not cross |
+| `admission-rs` | `internal/e2ee/admission/` through `rust/admission-rs/testdata/admission/` | `noxa-admission`, `noxa-gocompat-json`, `noxa-olmdir` | 11521 | matches; gate open: literals, ADR-014, with the constants proof in `rust/admission-rs/proof/` |
 
 ## Units
 
@@ -263,27 +324,27 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
 | 0 | `internal/authorization/` | 1752 | B | matches (`authorization-rs`); gate open: literals, ADR-010 |
 | 0 | `internal/chatcrypto/` | 202 | B | gated (`chatcrypto-rs`, through an adapter; the key file by the tests of `noxa-chatcrypto`) |
-| 0 | `internal/defaultavatars/` | 18 | C | todo |
+| 0 | `internal/defaultavatars/` | 18 | C | golden (555 lines) |
 | 0 | `internal/e2ee/` | 219 | B | gated (`e2ee-rs`, through an adapter; `GenerateX25519` by the tests of `noxa-e2ee`) |
 | 0 | `internal/e2ee/olmdir/` | 309 | B | matches (`olmdir-rs`, through an adapter); gate open: literals, ADR-011 |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
-| 0 | `internal/logging/` | 31 | C | todo |
+| 0 | `internal/logging/` | 31 | C | part (1084 lines): the console lines of development mode wait. Known differences: no stack trace from error on; the caller is the Rust source position; no events above error (dpanic, panic, fatal); only the field kinds of `tracing`; `Debug` values are written as text (`rust/BRIDGE.md`) |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
 | 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
-| 0 | `internal/retention/` | 38 | C | todo |
-| 0 | `internal/rules/` | 96 | C | todo |
+| 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only; API provisional (a thread): moves to tokio when the unit is completed (ADR-012) |
+| 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation): moves to tokio and async traits when the unit is completed (ADR-012) |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | todo |
 | 0 | `internal/state/` | 855 | C | todo |
 | 0 | `internal/tlscert/` | 256 | C | todo |
 | 0 | `internal/traffic/` | 306 | C | todo |
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
-| 0 | `internal/updatepatch/` | 61 | C | todo |
-| 0 | `internal/version/` | 682 | C | todo |
+| 0 | `internal/updatepatch/` | 61 | C | golden (99 lines) |
+| 0 | `internal/version/` | 682 | C | part (9358 lines): Current, Detect and NextRelease wait for the build of the binaries |
 | 0 | `internal/webrtc/nackgen/` | 289 | C | todo; an adapter cannot drive it (`rust/BRIDGE.md`) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
 | 1 | `client/internal/nativecapture/` | 453 | C | todo |
@@ -292,7 +353,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 1 | `cmd/version/` | 287 | C | todo |
 | 1 | `internal/broadcast/` | 466 | C | todo |
 | 1 | `internal/config/` | 1150 | C | todo |
-| 1 | `internal/e2ee/admission/` | 562 | B | todo |
+| 1 | `internal/e2ee/admission/` | 562 | B | matches (`admission-rs`, through an adapter); gate open: literals, ADR-014 |
 | 1 | `internal/health/` | 271 | C | todo |
 | 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
 | 1 | `internal/webpush/` | 375 | C | todo |

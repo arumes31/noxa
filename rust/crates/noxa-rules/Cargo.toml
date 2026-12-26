@@ -1,0 +1,15 @@
+[package]
+name = "noxa-rules"
+description = "Server rules and who accepted them (port of internal/rules)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-gocompat-strings = { path = "../noxa-gocompat-strings" }
+sha2 = "0.11"
+
+[lints]
+workspace = true

@@ -14,3 +14,8 @@ reviews:
     - "!rust/*-rs/proof/constants.txt"
     - "!rust/crates/*/tests/vectors.txt"
     - "!rust/crates/*/tests/corpus.txt"
+    # Lane C (rust/tools/golden.sh): what Go printed, and the pictures that
+    # are byte copies of internal/defaultavatars/portraits (golden.sh
+    # compares the two folders). The Go program gen.go stays in review.
+    - "!rust/golden/**/golden.txt"
+    - "!rust/crates/noxa-defaultavatars/portraits/**"

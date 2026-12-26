@@ -576,6 +576,93 @@ writes for the package's types, which the package itself never does and
 the adapter cannot carry (Go decodes an adapter's inputs before either
 side is called); `rust/MAP.md` lists where the crate answers otherwise.
 
+### `internal/e2ee/admission/`: `literals` stays open
+
+Ported as `noxa-admission` and `rust/admission-rs`, with `encoding/json`
+as `noxa-gocompat-json`. 11,521 recorded cases (9,161 own, 2,360
+generated), all match, with the text of each of the 6,368 errors; 3,039
+lines of Rust for 1,317 lines of Go (2.3x); every gate check passes but
+one:
+
+    FAIL  literals  11 recorded values are written into the port, and the
+    original spells out none of them: "delivered",
+    "noxa-olm-admission-v1", "invalid Olm admission", "tls-sha256:",
+    "noxa-olm-v1", 6 more
+
+It is the case of `olmdir` above. The texts are the protocol: a valid
+manifest carries `"version": "noxa-olm-admission-v1"`, a purpose of
+"chat", "edit", "delete" or "control" and a scope of "direct" or "group";
+a valid envelope carries "noxa-olm-v1"; `ControlDisposition` answers
+"delivered", "expired" or "invalid". The adapter folder spells none of
+them out, and the Go package that does is not read. Nothing was waived,
+and no input was taken out to meet the check. The owner decided
+(ADR-014, and ADR-013 for the units that come after): the check stays
+open in `rust/gate-open.txt`. The proof is there as for `olmdir`:
+`rust/admission-rs/proof/constants.go` prints the constants, the two that
+come from `internal/e2ee/ratchet` and these texts as the Go package shows
+them into `proof/constants.txt`, which `parity.sh` regenerates and
+compares and a test of `noxa-admission` holds the port against.
+
+The gate names five of its 11 values. The other six were made visible in
+a throwaway copy: a named text is taken from a longer one
+(`"#delivered".split_at(1).1`), so that it is no literal, and the gate
+names the next (a `concat!` does not do it, the gate reads through it).
+Six of the 11 are texts of the wire: the five the gate names and
+"media-key", the purpose of a binding. Five have nothing to do with the
+unit: the start of an error text of Go's `encoding/json` in
+`noxa-gocompat-json`, and four numbers of the generated `IsPrint` table
+of `noxa-gocompat-strconv` (`0x2b73` and three more, counted as 11123
+and so on). The recording keeps the line of each input, and with more
+than 9,999 cases a number of five digits in any crate the port depends
+on can be the line of some input. Seen here: such a number is counted
+when it is written in hexadecimal too, and `86400` and the other
+constants that are in the answers were not counted. ADR-014 has the
+list. A unit with a recording that long should expect this, and it is
+not the case ADR-013 decides in advance.
+
+The adapter repeats the structs with their JSON names, takes a
+`json.RawMessage` and the plaintext of a payload as bytes (so nil, empty
+and text that is not UTF-8 cross), has one `Decode` function for each
+type of the wire, and answers `Freeze` with the manifest it wrote into
+and the text of its error, because Go changes the manifest before it
+fails. `inputs/gen.go` gives long byte arguments as base64, which Go's
+JSON reads into a `[]byte` as it reads a list. The recording is 17 MB and
+its inputs 9 MB: the bounds of the wire (a part of 512 KiB, an envelope
+of 24 KiB, a manifest of 128 KiB, 160 targets, JSON nested 10000 deep)
+cannot be reached with little. A first list of 16,457 own inputs (37 MB)
+was cut to 9,161 before anything was compared, for size alone: a change
+of a text is recorded through `Validate` in every base and through the
+other functions where the manifest stays valid, and the largest values
+are given once. No `Freeze` that makes more than one part succeeds in the
+recording (it would take 512 KiB of valid envelopes); the split shows in
+the digests and lengths `Freeze` leaves in the manifest when it then
+refuses the copies, and `Open` is recorded with several parts.
+
+### One `encoding/json` for every ported type
+
+Open work, not done yet. `noxa-gocompat-json` (written for `admission`)
+reads and writes JSON as Go 1.27.5 does, for the part that unit uses.
+Two crates were written before it and have their own JSON:
+
+- `noxa-olmdir` uses serde and answers otherwise than Go for 14 of the 75
+  texts its proof prints (`rust/MAP.md` lists them, a test of the crate
+  holds each). It should move onto `noxa-gocompat-json`; then the 14 go,
+  and the crate needs what `noxa-gocompat-json` does not have yet (a name
+  in another case, writing a whole value; `rust/MAP.md`).
+- `noxa-e2ee` has its own `go_json_string` (`src/key_record.rs`) for the
+  text a key record is signed over. It should use the crate's writer.
+
+And a rule for every unit from here on: a ported type that has `json`
+tags in Go needs vectors printed by Go for both directions, what
+`encoding/json` writes for a value and what it reads from a text, with a
+Rust test that repeats them. The gate does not see this. An adapter's
+arguments are JSON that Go decodes before either side is called, and its
+answers are encoded by Go after, so how the port itself reads and writes
+JSON never crosses the bridge. `olmdir-rs/proof/constants.go` and
+`admission-rs` (through `Decode`, `SealPayload` and `Freeze`, which take
+and return the bytes) show two ways to do it. `noxa-authorization` has no
+JSON form yet and needs this when it gets one.
+
 ### The snapshot of generated inputs
 
 `inputs/generated.jsonl` is made once: `rust-anything record` with its
@@ -620,16 +707,71 @@ piece of work on this unit, in one verification crate for the package.
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
-clocks, randomness) the check has three parts. None of it is built yet.
+clocks, randomness, or a result that is right without being the same bytes).
 
-1. `rust/crates/<crate>/gen/expected.go` (`//go:build ignore`) calls the
-   original with fixed inputs, a fixed clock and fixed seeds, and prints one
-   JSON line per call with the inputs and the result or the error text.
-2. Its output is committed as `rust/crates/<crate>/tests/expected.jsonl`.
-   `rust/tools/parity.sh` runs the program again and compares, as it does
-   for the `isprint` table, so the file cannot drift from the Go code.
-3. A Rust test in `tests/` reads the file and compares every line. The
-   unit's Go tests are ported as Rust tests next to it.
+### How lane C is checked
+
+`rust/tools/golden.sh`, run by the CI job `parity` after `parity.sh`.
+
+1. `rust/golden/<unit>/gen.go` (`//go:build ignore`, run from the repository
+   root) drives the original package through its exports: fixed inputs,
+   temporary folders, in-memory pipes, and a fixed clock and fixed seeds
+   where the exports take them. It prints one line per call with the inputs
+   and the result or the error text, tabs between the fields. The name of
+   the folder is the unit's path without `internal/`, with `-` for `/`.
+2. The output is committed as `rust/golden/<unit>/golden.txt`. `golden.sh`
+   runs the program again and compares, so the file cannot drift from the
+   Go code.
+3. The test `golden` of the product crate (`rust/crates/noxa-<unit>/tests/golden.rs`)
+   reads the file and repeats every line. A line it does not know fails it.
+   It prints `golden <unit>: <n> lines`, and `golden.sh` compares n with the
+   lines of the file and with the `golden (<n> lines)` of `rust/MAP.md`.
+   The unit's Go tests are ported as Rust tests next to it.
+4. Where the result is not the same bytes on both sides, each side reads
+   what the other wrote. The lines of `golden.txt` carry what Go made. The
+   Rust test writes what it made into the folder `NOXA_GOLDEN_OUT`, and
+   `golden.sh` runs `gen.go -verify <folder>`, which reads it back with the
+   original. This runs for a `gen.go` that has the flag.
+5. Where the crate carries copies of files of the Go package,
+   `rust/golden/<unit>/copies.txt` names both folders in one line, and
+   `golden.sh` fails when they do not hold the same files.
+
+`golden.sh` also fails when a lane C row of the map says `golden` and there
+is no folder, when a folder has no such row or no test, and when a lane C
+row has another state than `todo`, `skip`, `golden (<n> lines)` or
+`part (<n> lines): <what waits>`. The last one is for a unit of which only
+a part is ported; the check is the same and the unit is not done.
+
+The script starts with a test of itself, as `parity.sh` does: a small map
+must be read as meant (which rows are lane C, their names, which states
+name a number of lines, which states are refused), and the count of a test
+must only be taken from a line of the test's own.
+
+What this does not have, compared with the gate of lanes A and B: no canary
+(nothing shows that a wrong port would fail, beyond the self-test and the
+table below), no
+generated inputs (only the calls `gen.go` lists), no size rule, and no
+reading of the Rust code. A reviewer reads `gen.go` to see what is covered.
+A Rust test can still pass a line without comparing all of it; the tests
+here panic on a line they do not know and compare every field.
+
+Tried by breaking it on purpose (the script must exit 1):
+
+| Change | Result |
+| --- | --- |
+| A line of `golden.txt` edited, its last line removed, or one more call in `gen.go` | "golden.txt is stale: Go prints something else" |
+| The test stops after 90 of 99 lines | the test fails on its own count |
+| The same, with the count removed from the test | "golden.txt has 99 lines and the test repeated '90'" |
+| A kind of line the test does not know, printed by `gen.go` and committed | the test fails: "not a line this test knows" |
+| `rust/golden/updatepatch/` removed | "rust/MAP.md says 'golden (99 lines)' and there is no rust/golden/updatepatch/" |
+| `tests/golden.rs` removed, or the crate | "no Rust test reads the golden file" |
+| The test does not print its count | "the test repeated 'none'" |
+| One byte of a picture in the crate changed | the test fails (SHA-256) |
+| One byte of a picture in the Go folder changed, or in both alike | "golden.txt is stale" |
+| One more file in the crate's folder | "is not a copy of internal/defaultavatars/portraits" |
+| The map says 98 lines, `todo` with a folder, or `gated` for a lane C unit | fails, each with its own text |
+| `create` does not write the dictionary id; `apply` ignores the output limit; `get` picks the next picture | the test fails |
+| The test writes a patch without its last byte | "Go does not take what the port made" |
 
 Where the Go code needs a database, a socket or a real clock, the program
 uses the fakes the Go tests already use (`rules` has an in-memory settings
@@ -637,45 +779,71 @@ table). What still cannot be driven that way (SQL against PostgreSQL, a
 listening socket) is checked by the end-to-end tests of the later phases
 and is named in the unit's row when it is ported.
 
-Where the result is not the same bytes on both sides, the check is that each
-side reads what the other wrote: the Go program writes samples for the Rust
-tests, and a second mode of it reads samples the Rust tests wrote.
-
 ### `internal/updatepatch/`
 
 The requirement: a patch made by Go applies in Rust, and a patch made by
 Rust applies in Go, each giving the new file exactly. The patch bytes need
 not be the same, and they are not: the encoders differ.
 
-Tried with the `zstd` crate 0.13.6 (libzstd 1.6.0) on the files of
-`patch_test.go` (3 MiB of random bytes, a change in the middle, a tail):
-
-| Case | Result |
-| --- | --- |
-| Go patch (395 bytes) in Rust, old file as raw dictionary or as prefix | refused: "Dictionary mismatch" |
-| The same after removing the dictionary id from the frame header | applies, output equal |
-| That, with a wrong old file | refused: checksum |
-| That, with one patch byte changed | refused: "Data corruption detected" |
-| Rust patch (326 bytes, level 19, long-distance matching, prefix) in Go | refused: "match offset (3145728) bigger than current history (1)" |
-| The same after writing dictionary id 1 into the frame header | applies, output equal |
+The port (`noxa-updatepatch`) uses the `zstd` crate 0.13.6 (BSD-3-Clause)
+without its default features. It wraps the C library: `zstd-sys` 2.2.1
+(BSD-3-Clause and BSD-2-Clause) compiles libzstd 1.6.0 with the C compiler
+of the build machine. Pure Rust does not do the job today: `ruzstd` 0.9.1
+(MIT) has an encoder with the levels "uncompressed" and "fastest" only, and
+it takes no dictionary or prefix and has no long-distance matching, so it
+cannot make a patch. Its decoder takes dictionaries in zstd's dictionary
+format; whether it can be given the old file as raw content was not tried.
 
 The Go code gives its raw dictionary the id 1 and writes that id into the
 frame. libzstd gives a raw dictionary the id 0 and refuses a frame that asks
-for another one; the Go decoder uses its dictionary only for a frame that
-asks for id 1. So the Rust port rewrites one field of the frame header in
-both directions: it removes the id before decoding and adds id 1 after
-encoding. The content checksum does not cover the header.
+for another one ("Dictionary mismatch"); the Go decoder uses its dictionary
+only for a frame that asks for id 1 (without it: "match offset (3145728)
+bigger than current history (1)"). So the port rewrites one field of the
+frame header in both directions: it removes the id before decoding and adds
+id 1 after encoding. The content checksum does not cover the header.
 
-Not tried: files near the 512 MiB limit, the output limit of `Apply`, and a
-pure Rust decoder (`ruzstd`).
+`golden.txt` (99 lines) has 10 pairs of files with the patch Go made for
+each, applied at six output limits, the inputs `Create` and `Apply` refuse,
+a wrong old file, a damaged and a cut patch, bytes that are no patch, two
+frames, a skippable frame, and frames `Create` does not make (another
+dictionary id, none, no checksum). `gen.go -verify` applies the 10 patches
+the port made at the same six limits and wants the answer Go gives for its
+own patch: the same file, or an error where its own patch fails too.
+
+Differences that stay:
+
+- Error texts. The texts of the package are the same. Of the texts of Go's
+  zstd package the port repeats five, for what it decides itself as Go's
+  decoder does (four from the frame header, one for a patch that ends early): "window size exceeded", "decompressed size
+  exceeds configured limit", "invalid input: window size was too small",
+  "unknown dictionary" and "unexpected EOF". Everything else Go refuses
+  ("CRC check failed", "match offset ... bigger than current history",
+  "invalid input: magic number mismatch") is refused with libzstd's text
+  after "apply patch: ". The test wants an error of that kind there and
+  does not compare the text.
+- A new file under 1 KiB. Go refuses its own patch at the exact size as the
+  limit (a window is at least 1 KiB and may not be larger than the limit).
+  The port does the same with Go's patches and with its own.
+- The first bytes of the old file. A patch of libzstd does not copy them,
+  so the ported test changes a byte in the middle for "wrong old file"
+  where Go's test changes the first one.
+- Size. For the 3 MiB files of `patch_test.go` Go's patch has 395 bytes and
+  the port's 327 (level 19, long-distance matching).
+
+`golden.txt` holds patches as klauspost/compress v1.21.0 makes them. When
+`go.mod` moves to another version and the patches change, `golden.sh` fails
+until the file is printed again.
+
+Not tried: files near the 512 MiB limit (the largest pair is 9 MB), and
+memory use: both sides hold the old file, the new file and the patch.
 
 ### Pure exports of lane C units
 
-These cross as they are and can keep a verification crate of their own,
-while the rest of the unit is checked as lane C: `rules.Hash`,
-`speechnames.Normalize` and `Key`, `tlscert.FingerprintDER`,
-`config.ValidateHTTPSOrigin`, and `Parse`, `Compare`, `IsPrerelease`,
-`IsRelease` and `ClientRecommended` of `internal/version`.
+These cross the bridge as they are: `rules.Hash`, `speechnames.Normalize`
+and `Key`, `tlscert.FingerprintDER`, `config.ValidateHTTPSOrigin`, and
+`Parse`, `Compare`, `IsPrerelease`, `IsRelease` and `ClientRecommended` of
+`internal/version`. They get no verification crate: the golden check of
+their unit covers them, as it does for `rules` and `version`.
 
 ### `internal/defaultavatars/` is not lane A
 
@@ -683,9 +851,179 @@ Tried in a throwaway copy: `Get` crosses, and 211 cases record (2.9 MB,
 each result is a whole picture). A port that includes the 100 pictures
 from `internal/defaultavatars/portraits/` fails the gate: `runtime` says
 "Rust include outside the crate", and then `behavior` is not compared at
-all. Not tried: the pictures copied into the product crate. The unit is
-lane C: the Go program prints the picture number and its SHA-256 for a
-list of ids.
+all. So the unit is lane C and the pictures are copied into the product
+crate (`rust/crates/noxa-defaultavatars/portraits/`, 1.4 MB). `golden.txt`
+(555 lines) has the SHA-256 and the size of every picture of the Go folder
+and, for 455 ids, the number and the SHA-256 of the picture `Get` answers:
+the ids of the Go test, the empty one, one that is not UTF-8, and
+`account-<i>` until every picture was answered once. The Rust test compares
+the files of the crate with the first and what `get` returns with the
+second, and `golden.sh` compares the two folders.
+
+`get` returns `None` where Go returns `fs.ErrNotExist`, and takes bytes as
+well as text, since a Go string need not be UTF-8. The ported test reads
+the size of a picture from its WebP header; Go's test decodes the picture.
+
+### `internal/retention/`
+
+The API of the port is provisional: it runs on a thread. It moves to
+tokio, with cancellation, when the unit is completed (ADR-012), and is not
+rewritten before. The state in the
+map is `part`: the rounds after a tick are checked in Rust only.
+
+The port (`noxa-retention`) takes the time and the wait between two rounds
+as a parameter (`Clock`), and the logger as a function that gets the name
+of the task and its error. A run gets a `Batch` in place of Go's context:
+its deadline, whether it is over, and a wait for that.
+
+`golden.txt` (16 lines) has five scenarios run through Go's `Start` with a
+recording logger: every task once at startup in order, a failure logged as
+a warning with the fields `dataset` and `error` (also an empty error text),
+stop during a task (it waits for the task, does not log its error, runs
+nothing after it), a parent context that is over before the start, one
+that ends during a task, and no tasks. The Rust test runs the same five.
+
+What it cannot reach in a check that runs in seconds: the rounds after the
+first. Go takes its ticker from
+the runtime and the next round comes after five minutes; `tests/schedule.rs`
+checks them in Rust only, with a clock that ticks at once. Not compared:
+the time a task is given (Go: now in UTC, the program fails otherwise), and
+that a run is over after 10 seconds without a stop (both sides check that
+the deadline is 9 to 10 seconds away).
+
+As in Go, the worker gets a stop signal of its own, derived from the
+caller's (`Stop::child`): the caller's signal stops the worker, and
+`Worker::stop` leaves the caller's alone; `tests/schedule.rs` checks both.
+A task that ignores the deadline is not interrupted on either side.
+
+`SystemClock` ticks as Go's ticker does for a slow receiver: one late tick
+is received at once, the ones that passed meanwhile are dropped, and the
+schedule stays. The expected values of its test are what Go 1.27.5 printed
+for a ticker of 200 ms whose receiver slept 0, 0.5, 1.5, 2.5 and 4.25
+periods first (ticks at 1 2 3 4, 1 2 3 4, 1.5 2 3 4, 2.5 3 4 5 and
+4.25 5 6 7 periods). That program measures real time, so it is not in the
+repository and `golden.sh` does not run it.
+
+### `internal/rules/`
+
+The API of the port is provisional: its traits are synchronous and take no
+cancellation. It moves to tokio and async traits with cancellation when
+the unit is completed with the store on tokio-postgres (ADR-012), and is
+not rewritten before.
+
+The port (`noxa-rules`) has `hash`, the settings as a trait like Go's
+interface, and the acceptance table as a second trait (`Acceptance`: the
+hash a user accepted, record one, count one) where Go has three SQL
+statements on a `*sql.DB`. The state in the map is `part`: those three
+statements wait for the store unit, which will implement the trait.
+
+`golden.txt` (102 lines) has `Hash` for 15 texts (blank ones with Unicode
+spaces, bytes that are not UTF-8) and one service driven through `Set`,
+`Text`, `Pending`, `Accept`, `AcceptedCount` and `Inspect`: no rules, blank
+rules, rules accepted by some users, a stale and a wrong hash, new wording,
+the first wording again, a failing database, failing settings, both, and
+cleared rules. The settings are a map as in the Go test. The database is a
+`database/sql` driver inside `gen.go` that keeps the table in a map, so
+Go's own code after the SQL runs (`sql.ErrNoRows`, the three "... rules
+acceptance: %w" texts). The Rust test drives the port with the same two
+fakes.
+
+What it cannot reach: the SQL itself (the upsert, `NOW()`, the count)
+against PostgreSQL. Reachable and not driven, because the port has no
+counterpart yet: a context that is over (the port's traits are synchronous
+and take no context) and `accepted_at`; both come with the store. Left
+out because the port takes text: rules and hashes that are not UTF-8
+through `Set` and `Accept` (`Hash` takes bytes on both sides).
+
+### `internal/logging/`
+
+Go's `New` returns a zap logger. The port (`noxa-logging`) follows ADR-012:
+`new` reads the mode and the level, `Config::layer` is a `tracing` layer
+that writes zap's production JSON lines, `Config::level_filter` is the
+filter to put in front of it inside a `tracing_subscriber::reload::Layer`,
+and `Sampler` repeats zap's sampler. The state in the map is `part`: the
+console lines of development mode wait; a development configuration
+writes the JSON lines, without sampling.
+
+zap's sampler, as read from its source (`zapcore/sampler.go`, 1.28.0):
+it counts per level and per counter, 4096 counters a level, the counter
+of a message being its FNV-1a hash (32 bits) modulo 4096, so two messages
+with the same counter are counted together. A counter's tick starts with
+its first call and ends one second later; a call at or after that end
+starts a new tick with the count 1, a call with a time before the start
+counts on. Call n of a tick is written when n is at most 100, and after
+that when n minus 100 is a multiple of 10. A call below the level is not
+counted. The time is the entry's, so `gen.go` drives it with a clock of
+its own (`zap.WithClock`) and no real waiting.
+
+`golden.txt` (1084 lines):
+
+- 72 lines `new`, as before: both modes for 36 level texts.
+- 58 lines `entry`: one call of the production logger and the exact line
+  it wrote (`gen.go` puts a file in the place of standard error): the
+  levels debug to panic with and without fields; 11 times (0, negative,
+  the largest and smallest); 14 texts as message, key, string and error
+  (quotes, control characters, U+2028, bytes that are not UTF-8); integers
+  at their limits, booleans; 19 floats (-0, 1e21, the largest, NaN and the
+  infinities); the same key twice and keys named like the fixed ones.
+  The Rust test gives the same values to `encode` and wants the same bytes.
+- 954 lines `sampler` and `sample`: four loggers and whether each call was
+  written: 250 of one message, another message, another level and a level
+  that is off in between, the end of the second to the nanosecond, a time
+  before the first call, two messages in one counter, the empty message,
+  development (nothing dropped), and the level panic.
+
+Known differences, each also in the map:
+
+1. No stack trace. zap adds `"stacktrace"` from error on in production;
+   `gen.go` takes it out of the line (it names files and addresses of the
+   run) and the port writes none.
+2. The caller is the position of the `tracing` macro in the Rust source,
+   in zap's short form (`folder/file.rs:line`). The golden lines pass Go's
+   caller text to `encode`; `tests/layer.rs` checks the Rust one.
+3. `tracing` has no levels above error. A configured dpanic, panic or
+   fatal lets nothing through, as in Go for the events up to error; there
+   is no event that logs and then panics or exits.
+4. Fields come from `tracing`: text, integers, booleans, floats and
+   errors. zap's other kinds (durations, times, arrays, objects, the
+   "errorVerbose" of rich errors) have no counterpart; the Go code would
+   have to be read for the ones it uses when its callers are ported.
+5. A value `tracing` records with `Debug` is written as its text.
+
+What it cannot reach: the level fatal (it ends the program), the error
+"building ... logger" (zap does not fail with these configurations) and
+the sampling numbers as such (`loggerConfig` is not exported; the samples
+show their effect). Not driven: the console lines of development mode,
+which a program can read the same way.
+
+### `internal/version/`
+
+The port (`noxa-version`) has `parse`, `compare`, `is_prerelease`,
+`is_release`, `ClientMinimum`, `client_recommended` and the text of a
+`Metadata`. The state in the map is `part`: `Current`, `String` and `Short`
+of the package (the identity of the running binary, from linker flags and
+Go's build information), `Detect` (a source tree with Git) and `NextRelease`
+(the tags of a repository) wait for the build of the Rust binaries.
+
+`golden.txt` (9358 lines) has 85 version texts through `Parse`,
+`IsPrerelease`, `IsRelease` and `Metadata.String` and `Short`, 13 more
+through `Parse` only (a build number that overflows before or after a
+character that is no digit), every pair
+of them through `Compare` (7225 lines), and 19 configured values with 7
+server versions through `NewClientMinimum` (with `Rejection` for 17 client
+versions where it is valid) and `ClientRecommended`, with both error texts.
+The texts include spaces Go trims (Unicode ones too), leading zeros,
+numbers at and past the largest integer, and build metadata that is no
+number or too large a number.
+
+What it cannot reach: `Current`, `String` and `Short` of the package, which
+answer for the program that asks. Reachable and not driven, because they
+are not ported: `Detect` and `NextRelease`, which a program can run on a
+temporary folder with a Git repository. Left out because the port takes
+text: a version that is not UTF-8. Go takes any bytes, so the line could
+not be repeated. `DECLARED_RELEASE` is
+written out in the port, and the first line of `golden.txt` is Go's: after
+a change of the release line `golden.sh` fails until both follow.
 
 ### What a waiver does not do
 
@@ -702,16 +1040,22 @@ The way to do that is not a waiver: a line in `rust/gate-open.txt` names
 the crate, the one check that may fail, the ADR and everything the gate
 prints for that check, and `rust/tools/parity.sh` accepts exactly that
 (`rust/MAP.md`, "How each lane is checked", lists what it fails on). Only the owner adds such a
-line; a port that fails a check is otherwise reported, not listed.
+line; a port that fails a check is otherwise reported, not listed. The one
+case decided in advance is ADR-013: an adapter unit that fails only
+`literals` on constants of the package it wraps, with its own ADR and
+constants proof.
 
 ### Lanes that are guesses
 
 Only `ntp`, `keyframe`, `netguard`, `mediacc/cc`, `framecrypt`,
 `chatcrypto`, `e2ee` (B), `updatemanifest` and `safecast` (A) were bridged,
-recorded and compared, `authorization` and `e2ee/olmdir` (B) up to the
-gate's `literals` check, and `defaultavatars` far enough to move it to
-lane C; `netproto` was read and moved there. The other lane B unit,
-`e2ee/admission`, is sorted by what it imports. `e2ee` and `framecrypt`
+recorded and compared, `authorization`, `e2ee/olmdir` and
+`e2ee/admission` (B) up to the gate's `literals` check, and
+`defaultavatars` far enough to move it to lane C; `netproto` was read and
+moved there. Every lane B unit of waves 0 to 2 is now ported. Of lane C,
+`updatepatch`, `defaultavatars`, `retention`, `rules`, `logging` and
+`version` were driven by a Go program; the others are sorted by what they
+import. `e2ee` and `framecrypt`
 use `crypto/rand`; an adapter makes its bytes a parameter ("Randomness a
 unit reads by itself").
 
@@ -735,8 +1079,10 @@ So the layout decides what a unit pays for:
 - Go standard library behaviour is one crate per Go package:
   `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
   `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`,
-  `noxa-gocompat-png`. A unit depends only on the packages it uses.
-- Tests of product crates are in `tests/`, not in `#[cfg(test)]` modules.
+  `noxa-gocompat-png`, `noxa-gocompat-json`. A unit depends only on the
+  packages it uses.
+- Tests of product crates are in `tests/`, not in `#[cfg(test)]` modules,
+  except a test of a private helper (the tick schedule of `noxa-retention`).
 
 A unit's count still moves when a crate it uses grows. `updatemanifest`
 uses all three `gocompat` crates, and 740 of its lines are the generated
