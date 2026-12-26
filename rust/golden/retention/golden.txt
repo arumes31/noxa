@@ -1,0 +1,16 @@
+startup	run	first	deadline 10s
+startup	run	failure	deadline 10s
+startup	warn	retention batch failed	dataset=failure	error=unavailable
+startup	run	second failure	deadline 10s
+startup	warn	retention batch failed	dataset=second failure	error=
+startup	run	last	deadline 10s
+startup	end
+stop during a task	run	failure	deadline 10s
+stop during a task	warn	retention batch failed	dataset=failure	error=unavailable
+stop during a task	run	pending	deadline 10s
+stop during a task	run	pending is over	deadline 10s
+stop during a task	end
+canceled parent	end
+parent ends during a task	run	ends the parent	deadline 10s
+parent ends during a task	end
+no tasks	end

@@ -125,7 +125,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
 | 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
-| 0 | `internal/retention/` | 38 | C | todo |
+| 0 | `internal/retention/` | 38 | C | golden (16 lines) |
 | 0 | `internal/rules/` | 96 | C | todo |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | todo |

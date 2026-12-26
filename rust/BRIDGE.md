@@ -427,6 +427,33 @@ second, and `golden.sh` compares the two folders.
 well as text, since a Go string need not be UTF-8. The ported test reads
 the size of a picture from its WebP header; Go's test decodes the picture.
 
+### `internal/retention/`
+
+The port (`noxa-retention`) takes the time and the wait between two rounds
+as a parameter (`Clock`), and the logger as a function that gets the name
+of the task and its error. A run gets a `Batch` in place of Go's context:
+its deadline, whether it is over, and a wait for that.
+
+`golden.txt` (16 lines) has five scenarios run through Go's `Start` with a
+recording logger: every task once at startup in order, a failure logged as
+a warning with the fields `dataset` and `error` (also an empty error text),
+stop during a task (it waits for the task, does not log its error, runs
+nothing after it), a parent context that is over before the start, one
+that ends during a task, and no tasks. The Rust test runs the same five.
+
+What it cannot reach: the rounds after the first. Go takes its ticker from
+the runtime and the next round comes after five minutes; `tests/schedule.rs`
+checks them in Rust only, with a clock that ticks at once. Not compared:
+the time a task is given (Go: now in UTC, the program fails otherwise), and
+that a run is over after 10 seconds without a stop (both sides check that
+the deadline is 9 to 10 seconds away).
+
+Differences: Go's `stop` ends a context of its own and leaves the caller's
+alone; the port has one signal (`Stop`), set by the caller or by
+`Worker::stop`. A task that ignores the deadline is not interrupted on
+either side. The port runs on a thread, not on an async runtime: none is
+chosen yet.
+
 ### What a waiver does not do
 
 `internal/safecast/` matches on 342 cases and fails one check of the gate,
