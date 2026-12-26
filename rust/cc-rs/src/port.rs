@@ -18,8 +18,8 @@ use noxa_cc::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Go's `encoding/json` leaves a field at its zero value for `null`, and the
-/// generated inputs hold such fields. They are taken out before decoding.
+/// Go decodes the inputs, so the port gets `null` only for a nil slice of
+/// Go. Such fields are taken out, and the field's default, no items, stands.
 fn without_nulls(value: Value) -> Value {
     match value {
         Value::Object(fields) => {

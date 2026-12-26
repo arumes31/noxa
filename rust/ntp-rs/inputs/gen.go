@@ -38,7 +38,7 @@ func main() {
 		rollover - second, rollover - 1, rollover, rollover + 1, rollover + second, rollover + 1_500_000_000,
 		zero + 65535*second, zero + 65536*second, zero + 65537*second,
 		math.MinInt64, math.MinInt64 + 1, math.MaxInt64 - 1, math.MaxInt64,
-		half, most,
+		half, most, zero - 500_000_000,
 	}
 	for _, t := range times {
 		fmt.Printf("{\"fn\":\"ToNTP\",\"args\":[%d]}\n", t)

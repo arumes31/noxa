@@ -88,14 +88,16 @@ CHANGELOG 6.4.0, #2861; checked on `ntp-rs`):
   the owner's decision.
 
 `ntp-rs` is the model: 4 exports, 4 adapter functions with a time as Unix
-nanoseconds, 339 recorded cases (197 own, 142 generated), all match, gate
+nanoseconds, 341 recorded cases (199 own, 142 generated), all match, gate
 passed, 42 lines of Rust for 41 lines of Go. Nanoseconds are enough here:
 the unit reads a time only through `UnixNano()` and returns times from 1900
 to 2036.
 
 What the recording showed about Go there: `uint32(f)` of a float outside
 the range of `uint32` is not defined by the language, and `ToNTP` reaches it
-for times before 1900 and from 7 February 2036 06:28:16 UTC on. Measured
+for times before 1900 and from 7 February 2036 06:28:16 UTC on (and for
+the last nanoseconds before it, where the seconds as a float are already
+2^32). Measured
 with Go 1.27.5 on linux/amd64 and on linux/arm64 (emulated), 16 times and
 again with `time.Unix(-2208988801, 0)`, a year before it and Go's zero
 time:
@@ -103,14 +105,15 @@ time:
 | Time | amd64 | arm64 |
 | --- | --- | --- |
 | 1900 to the rollover in 2036 | exact | the same |
-| Before 1900 | seconds wrap, fraction 0 | the same |
+| Before 1900, on a whole second | seconds wrap, fraction 0 | the same |
+| Before 1900, between seconds | the seconds are cut towards 1900 and wrap, the fraction wraps too: half a second before 1900 is `0x80000001` | the same |
 | From the rollover on | seconds wrap, fraction 0 | seconds wrap, fraction `0xFFFFFFFF` |
 
 `ToNTP32` holds the high 16 bits of that fraction, so from the rollover on
 its low 16 bits are 0 on amd64 and `0xFFFF` on arm64. `ToTime32` answers
 the same on both for every reference: it takes the high 16 bits of the
 reference's seconds and nothing of the fraction. One second before 1900
-both give `0xFFFFFFFF00000000`. arm64 was not measured on real hardware.
+both give `0xFFFFFFFF00000000`, one nanosecond before it both give 0. arm64 was not measured on real hardware.
 
 For example `ToNTP` of the last nanosecond of `int64` is
 12208127759272116224 on amd64 and 12208127763567083519 on arm64. The server

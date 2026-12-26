@@ -47,11 +47,15 @@ passes again. So far: `safecast-rs` (ADR-009).
 
 ## Known differences from Go
 
-- `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, Go's `ToNTP`
-  gives a fraction of 0 on amd64 and of `0xFFFFFFFF` on arm64, and so the
+- `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, and for the
+  last nanoseconds before it, where the seconds as a float are already
+  2^32, Go's `ToNTP` gives a fraction of 0 on amd64 and of `0xFFFFFFFF` on
+  arm64, and so the
   low 16 bits of `ToNTP32` are 0 on amd64 and `0xFFFF` on arm64. `ToTime32`
   answers the same on both, because it takes only the high 16 bits of the
-  reference's seconds. Before 1900 both answer the same (the seconds wrap).
+  reference's seconds. Before 1900 both answer the same: the seconds wrap,
+  and so does the fraction of a time that is not on a whole second (half a
+  second before 1900 is 0 seconds and the fraction `0x80000001`).
   The Rust port gives the amd64 answer on every platform. Measured with Go
   1.27.5, arm64 under emulation.
 - `noxa-ntp` takes and returns a time as Unix nanoseconds in an `i64`. That
@@ -86,7 +90,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
-| `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 339 | gated |
+| `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 341 | gated |
 | `safecast-rs` | `internal/safecast/` | `noxa-safecast` | 342 | matches; gate open: error cases, ADR-009 |
 | `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 521 | gated |
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 550 | gated |
