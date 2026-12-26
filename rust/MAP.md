@@ -203,7 +203,7 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
 | 1 | `cmd/version/` | 287 | C | todo |
 | 1 | `internal/broadcast/` | 466 | C | todo |
 | 1 | `internal/config/` | 1150 | C | todo |
-| 1 | `internal/e2ee/admission/` | 562 | B | todo |
+| 1 | `internal/e2ee/admission/` | 562 | B | ported on the branch `rust-laneb-4-blocked-admission`: every recorded case matches and the gate fails `literals` alone; not merged before the owner decides |
 | 1 | `internal/health/` | 271 | C | todo |
 | 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
 | 1 | `internal/webpush/` | 375 | C | todo |
