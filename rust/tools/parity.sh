@@ -10,10 +10,12 @@ cd "$(dirname "$0")/../.."
 go run rust/crates/noxa-gocompat/gen/isprint.go | diff -q - rust/crates/noxa-gocompat/src/isprint_table.rs
 
 failed=0
+checked=0
 trap 'rm -f rust/*-rs/.inputs.jsonl' EXIT
 for crate in rust/*-rs; do
   [[ -d "$crate" ]] || continue
   echo "== $crate"
+  checked=$((checked + 1))
   # The hand-picked inputs must be what their generator prints.
   if [[ -f "$crate/inputs/gen.go" ]]; then
     go run "$crate/inputs/gen.go" | diff -q - "$crate/inputs/own.jsonl"
@@ -42,4 +44,5 @@ for crate in rust/*-rs; do
   echo "::error::$crate: gate failed: ${fails:-no check named}"
   failed=1
 done
+[[ $checked -gt 0 ]] || { echo "::error::no rust/*-rs crate found"; exit 1; }
 exit "$failed"

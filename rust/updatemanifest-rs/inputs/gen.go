@@ -8,12 +8,12 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha512"
-	"math/big"
 	"crypto/ed25519"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"strings"
 )
@@ -126,6 +126,17 @@ func main() {
 			verify([]byte(prefix+"v1.2.3\nabc  client.exe\n"+strings.Repeat("x", i)), zeroSig, base64.StdEncoding.EncodeToString(key), "v1.2.3")
 		}
 	}
+
+	// S equal to the group order, and R as the identity with the sign bit
+	// set: Go refuses both. Not covered here: points of mixed order (a
+	// prime-order point plus a torsion point), keys of order 8 and small-order
+	// R other than the identity; they need point addition.
+	orderLE := groupOrder.FillBytes(make([]byte, 32))
+	for i, j := 0, 31; i < j; i, j = i+1, j-1 {
+		orderLE[i], orderLE[j] = orderLE[j], orderLE[i]
+	}
+	verify(m, []byte(base64.StdEncoding.EncodeToString(append(append([]byte{}, identity...), orderLE...))), base64.StdEncoding.EncodeToString(identity), "v1.2.3")
+	verify(m, []byte(base64.StdEncoding.EncodeToString(append(append([]byte{}, identitySign...), make([]byte, 32)...))), base64.StdEncoding.EncodeToString(identity), "v1.2.3")
 
 	// Signatures: spacing, line breaks, bad encodings, lengths, malleability.
 	raw := ed25519.Sign(priv, m)

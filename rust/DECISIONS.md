@@ -76,13 +76,15 @@ Slint was the recommendation; the owner chose egui, which has no licence
 conditions (MIT or Apache-2.0).
 
 What the spikes measured. All of it on a virtual machine without a GPU and
-with Windows animations switched off, with synthetic input:
+with Windows animations switched off. Slint and egui were driven with
+synthetic input, iced also with the real mouse and keys. Memory is in MiB
+(bytes / 1,048,576), binaries in MB (bytes / 1,000,000):
 
 | | Slint 1.19 | iced 0.14 | egui 0.38 |
 |---|---|---|---|
 | Private memory, 30 / 10,000 messages | 11.8 / 13.7 MB (renderer not determined) | 83 / 85 MB with wgpu, 14.5 / 14.8 MB with the CPU renderer | 309 / 309 MB with wgpu on a software driver |
 | Binary | 17.4 MB, not stripped | 15.1 MB, stripped | 16.3 MB, not stripped |
-| Code for the screen, without checks | 814 lines markup + about 310 Rust | 1,043 Rust (long lines) | about 1,900 Rust |
+| Code for the screen, without checks | 814 lines markup + about 310 Rust | 1,043 Rust (long lines) | 1,945 Rust |
 | Select message text | inside one element; across messages with own layout code (second spike) | no | yes, across messages on screen |
 | Screen reader tree | yes, names by hand | none | yes, names by hand |
 | Animation | declarative, not seen running (animations were off); 5% of a core with a hand-driven stand-in | per-frame code; 105-120% with wgpu, 17% CPU renderer | per-frame code, whole window repaints; 39% |
@@ -99,13 +101,15 @@ What follows from choosing egui, from its spike report:
 - Every animation is per-frame code, and an animation repaints the whole
   window. The cost must be measured on a real GPU.
 - Accessibility names and roles are set by hand for every custom widget.
-- CSS effects (filters, dotted underlines, inner shadows, gradients) have
-  no match and are rebuilt case by case.
+- CSS effects (filters, dotted underlines, inner shadows) have no match
+  and are rebuilt case by case (full egui report in the spike session; the
+  Slint and iced reports say the same of their toolkits).
 - The 309 MB were measured with a software DirectX 12 driver. It is not
   known what a real PC shows. If it stays that high, the memory goal of
   the rewrite is missed for the client, and this decision is reopened.
-- The Windows 11 snap-layout flyout, rounded corners and the window shadow
-  need raw Win32 calls.
+- The Windows 11 snap-layout flyout needs raw Win32 calls. Rounded corners
+  are asked for through winit; whether they and the window shadow show was
+  not confirmed on the test machine.
 
 Open: a run of the egui spike on a real PC with a GPU, a real mouse and a
 screen reader. `rust/spikes/ui-slint-chatlog` (a full chat log in Slint,
@@ -119,13 +123,16 @@ Decided 2026-12-26 from the phase 1 spike in `rust/spikes/relay-rtc`
 A Rust relay of about 1,260 lines on `rtc` 0.21.5 passes the unchanged
 browser test `internal/webrtc/testdata/browser_e2ee.mjs` with VP8 and with
 H264. Runs of the release build on the code in the repository: VP8 3 of 3,
-H264 5 of 5. Earlier states of the code: release 5 of 5, debug 6 of 9, and
-one H264 failure in 7 that led to a fix (below). The Go relay passed 6 of
+H264 5 of 5. Earlier states of the code failed at times (first run 0 of
+1, debug build 6 of 9, one H264 run that led to a fix, below); the run
+tables are in the report. The Go relay passed 6 of
 8 runs on the same loaded machine. `str0m` was not tried and stays the
 fallback.
 
 The spike is a proof, not a base. It passes the test with shortcuts the
-real relay must not have. Found by the spike and two reviews:
+real relay must not have. The first and last two points are from the
+spike's report; the others were found by reviews of its code and are not
+in that report:
 
 - No simulcast: `rtc` 0.21.5 cannot be told which id a header extension
   gets, its default ids clash with Chromium's, and the spike dropped the
@@ -133,15 +140,18 @@ real relay must not have. Found by the spike and two reviews:
   rewriting.
 - The UDP demultiplexer trusts the user name of an unauthenticated STUN
   packet, so any sender can take over a peer's address mapping.
-- A packet on an unknown track falls back to the microphone or camera slot
-  and is forwarded without the watch check.
+- Audio on a track the client did not declare falls back to the microphone
+  slot and is forwarded to the whole channel without a watch check (screen
+  audio could leak that way). Undeclared video falls back to the camera
+  slot and keeps its checks.
 - State is left behind after leave, close, a repeated begin and the resend
   limit; a client offer can wipe pending server changes.
 - One lock is held across socket reads, ticks and SDP work.
 - No recorder tap tracks, RTX, keyframe detection, per-viewer codec choice,
   own congestion control, pacer or NACK code.
 - The spike drops a queued copy of an offer when its answer arrives, which
-  makes the double-answer failure of the test rarer than in Go.
+  makes the double-answer failure of the test less likely. Whether Go does
+  the same was not checked.
 
 Still to prove in phase 3: Firefox and Safari, hours of runtime, external
 addresses, CPU per peer against Go.
@@ -154,7 +164,7 @@ Written 2026-12-26, as the plan asks before phase 2 starts.
 |---|---|
 | Media relay | Go (ADR-007) |
 | UI toolkit | egui, decided by the owner (ADR-006) |
-| Client media | Device-free part: go, with conditions (`rust/spikes/client-media/REPORT.md`). A Rust client on `rtc` next to Chromium clients on the Go relay: sends and receives encrypted Opus, decodes encrypted VP8 and H264, follows key rotation, echo cancellation in pure Rust (`sonora`) reaches 27.6 dB on files. Weak: its minimal jitter buffer concealed up to 24% of frames in one run with no fault, and video under reordering lost half its frames. Not done: video sending, the full key engine. Device part (capture, playback, real echo path, latency, GPU decode): needs a real PC; test plan is in the report. Not marked passed. |
+| Client media | Device-free part: go, with conditions (`rust/spikes/client-media/REPORT.md`). A Rust client on `rtc` next to Chromium clients on the Go relay: sends and receives encrypted Opus, decodes encrypted VP8 and H264, follows key rotation, echo cancellation in pure Rust (`sonora`) reaches 27.6 dB on files. Weak: its minimal jitter buffer concealed up to 24% of frames in one run with no fault, and video under reordering lost half its frames. Not done: video sending, the full key engine. A review of the spike's code found its key and frame handling differs from the app's in places (successor keys are not verified, the replay cache is too small for a key's lifetime, the H264 clear-header parsing differs from `shared/media-frame-envelope.js`), so its media encryption is not a base for the product. Device part (capture, playback, real echo path, latency, GPU decode): needs a real PC; test plan is in the report. Not marked passed. |
 
 Phases 2 and 3 do not depend on the client media spike. Phase 5 does: its
 device-free parts (jitter buffers, NACK and RTX, codecs, key engine) can

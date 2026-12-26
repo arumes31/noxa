@@ -118,7 +118,7 @@ function delta(a, b) {
     }
     return { sent: b.sent - a.sent, send_nokey: b.send_nokey - a.send_nokey, streams: out };
 }
-const analyze = (pid, from, to) => JSON.parse(execFileSync(rustBinary, ["analyze", `${outDir}/${pid.replace("|", "_")}.wav`, String(from), String(to)], { encoding: "utf8" }));
+const analyze = (pid, from, to) => JSON.parse(execFileSync(rustBinary, ["analyze", `${outDir}/${pid.replaceAll("|", "_")}.wav`, String(from), String(to)], { encoding: "utf8" }));
 
 const result = { mode: h264 ? "h264" : "vp8", bridge };
 const R = "R";
