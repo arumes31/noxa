@@ -87,6 +87,11 @@ for crate in rust/*-rs; do
   if [[ -f "$crate/inputs/gen.go" ]]; then
     go run "$crate/inputs/gen.go" | diff -q - "$crate/inputs/own.jsonl"
   fi
+  # The constants a port spells out must be what the Go package has. A test
+  # of the product crate compares the port with this file.
+  if [[ -f "$crate/constants/gen.go" ]]; then
+    go run "$crate/constants/gen.go" | diff -q - "$crate/constants/constants.txt"
+  fi
   git ls-files --error-unmatch "$crate/cases.jsonl" > /dev/null
   # inputs/own.jsonl is hand-picked; inputs/generated.jsonl is a snapshot of
   # the inputs rust-anything generated that Go accepted. Generating them again
@@ -104,6 +109,9 @@ for crate in rust/*-rs; do
   rc=0
   report="$(NO_COLOR=1 rust-anything gate "$crate" 2>&1)" || rc=$?
   printf '%s\n' "$report" >&2
+  # The gate names a file of a path dependency with the folder of this
+  # checkout before it; what is compared below starts at the repository.
+  report="${report//"$PWD/"/}"
   name="${crate##*/}"
   checks="$(gate_checks <<<"$report")"
   open="$(awk -F'\t' -v c="$name" '$1 == c' <<<"$open_all")"
@@ -131,8 +139,12 @@ for crate in rust/*-rs; do
     problem="listed in rust/gate-open.txt but its gate did not end with 'Gate failed.' and no difference (exit $rc); remove a stale entry"
   elif [[ "$printed" != "$GATE_ORDER" ]]; then
     problem="the gate did not print each of its checks once and in order: ${printed//$'\n'/, }"
+  elif [[ "$root" == "testdata" && -n "$unit" ]]; then
+    # A crate that checks through an adapter (rust/BRIDGE.md): its unit is
+    # the adapter, and the ADR names that folder from the repository root.
+    unit="$crate/testdata/$unit"
   elif [[ "$root" != "../.." || -z "$unit" ]]; then
-    problem="rust/gate-open.txt is only for a crate whose unit is the Go package itself (root '$root', unit '$unit')"
+    problem="rust/gate-open.txt is only for a crate whose unit is the Go package itself or an adapter in testdata (root '$root', unit '$unit')"
   fi
   seen=0
   while IFS=$'\t' read -r mark check text; do
