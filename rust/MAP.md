@@ -40,6 +40,12 @@ exports; `rust/BRIDGE.md` names them.
 - `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, Go's `ToNTP`
   gives a fraction of 0 on amd64 and of `0xFFFFFFFF` on arm64. The Rust port
   gives the amd64 answer on every platform.
+- `noxa-chatcrypto`: `KekRing::ids` returns the ids in ascending order; Go
+  returns them in map order, which changes from call to call. `wrap` cannot
+  fail: Go's error "chat master key ring is empty" is not reachable, because
+  no ring is loaded without a key. Where an error of the key file quotes the
+  operating system, the wording is Rust's (`No such file or directory (os
+  error 2)`), not Go's (`open <path>: no such file or directory`).
 
 ## Verification crates
 
@@ -48,6 +54,7 @@ exports; `rust/BRIDGE.md` names them.
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 | `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 353 | gated |
+| `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1244 | gated; the key file does not cross |
 
 ## Units
 
@@ -57,7 +64,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `client/third_party/go-webview2/pkg/edge/` | 1295 | - | skip: not needed, no WebView2 (ADR-001) |
 | 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
 | 0 | `internal/authorization/` | 1752 | B | todo |
-| 0 | `internal/chatcrypto/` | 202 | C | todo |
+| 0 | `internal/chatcrypto/` | 202 | B | gated (`chatcrypto-rs`, through an adapter; the key file by the tests of `noxa-chatcrypto`) |
 | 0 | `internal/defaultavatars/` | 18 | C | todo |
 | 0 | `internal/e2ee/` | 219 | B | todo |
 | 0 | `internal/e2ee/olmdir/` | 309 | B | todo |

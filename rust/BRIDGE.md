@@ -130,6 +130,12 @@ Found on `framecrypt-rs`, and the same in the later adapter crates:
 - A function with more than one result crosses as a list of the results.
   A struct crosses with its Go field names, or its `json` tags if it has
   them.
+- Which form a call takes is the tool's choice and can change with
+  `refresh`. The generated `go/<unit>.go` says it: a wrapper that calls
+  `rustAnythingCall` crosses as JSON, one commented "binary wire, no JSON"
+  does not. In the binary form a `[]byte` is a list of numbers in both
+  directions, also inside a struct; a port that answers with base64 there
+  fails with "the port returned ... where the original returns a list".
 
 ### A type with methods: `framecrypt.Encryptor`
 
@@ -144,6 +150,37 @@ they are `0xffff`, as `rand.Int(rand.Reader, 0xffff)` does.
 
 353 recorded cases (270 own, 83 generated), all match, gate passed, 486
 lines of Rust for 426 lines of Go (the adapter and the unit).
+
+### `internal/chatcrypto/`: lane B for the ring, tests for the key file
+
+Triaged as lane C because `LoadKEKRing` reads, checks and creates a key
+file. The rest is pure once the ring is loaded, and `LoadKEKRing` also takes
+the ring as text (the value of `NOXA_CHAT_MASTER_KEY`). So the adapter has
+one function per method of `KEKRing` (`Wrap`, `Unwrap`, `NewestID`, `IDs`,
+`Fingerprint`), each loading the ring from that text first, and
+`WrappedLen`. Every parse error of the ring is the error of each function.
+`Wrap` takes the 24 bytes `crypto/rand` yields for the nonce; `IDs` sorts,
+because Go returns map order.
+
+A first adapter drove one ring with a list of calls, like `Encryptor`. It
+matched on every case and failed the gate's `literals` check: the error of a
+call was text inside a result, and the check takes a result text that the
+port spells out and the adapter does not ("unwrapping scope key failed
+(wrong chat master key?)") for a copied answer, although the Go unit spells
+it out too. As the error of a function the same text is compared and not
+flagged. A ring has no state that a call changes, so one function per
+method loses nothing.
+
+What does not cross: the key file (`path`, `allowCreate`): its permission
+check, creating it, refusing to create it where history exists, never
+overwriting it. The tests of `noxa-chatcrypto` are the Go tests of those
+paths, ported, and the scanner's limit of 64 KiB for a line, which is too
+long for a recorded case.
+
+1,244 recorded cases (446 own, 798 generated), all match, gate passed, 366
+lines of Rust for 272 lines of Go. The wrapped keys in the inputs are made
+by Go's `secretbox` with fixed nonces, so `Unwrap` opens what Go sealed, and
+`Wrap` with the same nonce must give the same bytes.
 
 ### The snapshot of generated inputs
 
