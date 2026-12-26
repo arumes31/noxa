@@ -1,0 +1,1074 @@
+{"fn":"FileChunkCiphertextOverhead","args":[]}
+{"fn":"VerifyPreKeyBundle","args":[{"a":"b"}]}
+{"fn":"VerifyPreKeyBundle","args":[{"a":{"b":"c"}}]}
+{"fn":"VerifyPreKeyBundle","args":[{"IdentityDH":[7],"SigningPublic":[42,2],"SignedPreKeyID":100,"SignedPreKey":[],"Signature":[255,255],"OneTimePreKeyID":255,"OneTimePreKey":[]}]}
+{"fn":"VerifyPreKeyBundle","args":[{}]}
+{"fn":"VerifyPreKeyBundle","args":[null]}
+{"fn":"VerifyPreKeyBundle","args":[{"IdentityDH":[1],"SigningPublic":[],"SignedPreKeyID":0,"SignedPreKey":[],"Signature":[1,7],"OneTimePreKeyID":2,"OneTimePreKey":[]}]}
+{"fn":"VerifyPreKeyBundle","args":[{"IdentityDH":[7,42],"SigningPublic":[],"SignedPreKeyID":2,"SignedPreKey":[0,255,0],"Signature":[1],"OneTimePreKeyID":42,"OneTimePreKey":[1,255,0]}]}
+{"fn":"VerifyPreKeyBundle","args":[{"IdentityDH":[7],"SigningPublic":[1,2,2],"SignedPreKeyID":255,"SignedPreKey":[2,7],"Signature":[42],"OneTimePreKeyID":0,"OneTimePreKey":[]}]}
+{"fn":"DeriveMessageKey","args":[[255,255],"abc",7]}
+{"fn":"DeriveMessageKey","args":[[100],"  padded  ",0]}
+{"fn":"DeriveMessageKey","args":[[0],"日本語のテキスト",0]}
+{"fn":"DeriveMessageKey","args":[[1],"a😀b😀c",7]}
+{"fn":"DeriveMessageKey","args":[[1],"﻿bom",1]}
+{"fn":"DeriveMessageKey","args":[[2],"trailing.",255]}
+{"fn":"DeriveMessageKey","args":[[0],"emoji 👍🏽 mix",100]}
+{"fn":"DeriveMessageKey","args":[[],"key_name-1",1]}
+{"fn":"DeriveMessageKey","args":[[],"line1\nline2",2147483647]}
+{"fn":"DeriveMessageKey","args":[[],"ΣΊΣΥΦΟΣİstanbul",0]}
+{"fn":"DeriveMessageKey","args":[[],"a😀b😀ckey_name-1",1]}
+{"fn":"DeriveMessageKey","args":[[],"😀a..b",2]}
+{"fn":"DeriveMessageKey","args":[[42],"line1\nline2",100]}
+{"fn":"DeriveMessageKey","args":[[100,42],"straße",255]}
+{"fn":"DeriveMessageKey","args":[[1],"ΣΊΣΥΦΟΣ",255]}
+{"fn":"DeriveMessageKey","args":[[],"Hello Worlda😀b😀c",9223372036854775807]}
+{"fn":"DeriveMessageKey","args":[[7,255],"İstanbul",42]}
+{"fn":"DeriveMessageKey","args":[[],"a😀b😀c",100]}
+{"fn":"DeriveMessageKey","args":[[],"日本語のテキストstraße",255]}
+{"fn":"DeriveMessageKey","args":[[],"😀",1]}
+{"fn":"DeriveMessageKey","args":[[],"{name} has {count} items",2]}
+{"fn":"DeriveMessageKey","args":[[7],"line1\nline2",100]}
+{"fn":"DeriveMessageKey","args":[[1,42],"line1\nline2",255]}
+{"fn":"DeriveMessageKey","args":[[0],":abc",100]}
+{"fn":"DeriveMessageKey","args":[[],"key_name-1",42]}
+{"fn":"DeriveMessageKey","args":[[7,7],"é",1]}
+{"fn":"DeriveMessageKey","args":[[],"日本語のテキスト",9223372036854775807]}
+{"fn":"DeriveMessageKey","args":[[1],"a",42]}
+{"fn":"DeriveMessageKey","args":[[],"src/a/b.ts",2]}
+{"fn":"DeriveMessageKey","args":[[255],"a:b:c",0]}
+{"fn":"DeriveMessageKey","args":[[],"İstanbul",0]}
+{"fn":"DeriveMessageKey","args":[[7,7],"straße",2147483647]}
+{"fn":"DeriveMessageKey","args":[[100,2,1],"İstanbul",42]}
+{"fn":"DeriveMessageKey","args":[[],"ΣΊΣΥΦΟΣ",2147483647]}
+{"fn":"DeriveMessageKey","args":[[],"a😀b😀c.leading",2147483647]}
+{"fn":"DeriveMessageKey","args":[[],"a:b:c",0]}
+{"fn":"DeriveMessageKey","args":[[100],"ΣΊΣΥΦΟΣ",2]}
+{"fn":"DeriveMessageKey","args":[[],"a",100]}
+{"fn":"DeriveMessageKey","args":[[],"hello",255]}
+{"fn":"DeriveMessageKey","args":[[42],"ab",2147483647]}
+{"fn":"DeriveMessageKey","args":[[7],"İstanbul",2147483647]}
+{"fn":"DeriveMessageKey","args":[[1,2],"hello worlda..b",0]}
+{"fn":"DeriveMessageKey","args":[[42,100],"trailing.",0]}
+{"fn":"DeriveMessageKey","args":[[255],"line1\nline2",2]}
+{"fn":"DeriveMessageKey","args":[[2,42],"tab\tseparated",7]}
+{"fn":"DeriveMessageKey","args":[[],"tab\tseparated",7]}
+{"fn":"DeriveMessageKey","args":[[42],"emoji 👍🏽 mix",100]}
+{"fn":"DeriveMessageKey","args":[[255,255,1],"tab\tseparatedns:key.path",42]}
+{"fn":"DeriveMessageKey","args":[[],"ΣΊΣΥΦΟΣstraße",2147483647]}
+{"fn":"DeriveMessageKey","args":[[100,0],"abc",9223372036854775807]}
+{"fn":"DeriveMessageKey","args":[[1,2],"emoji 👍🏽 mixünïcödé",2]}
+{"fn":"DeriveMessageKey","args":[[],"日本語のテキスト",2147483647]}
+{"fn":"DeriveMessageKey","args":[[],"hello",2]}
+{"fn":"DeriveMessageKey","args":[[],"  padded  ",7]}
+{"fn":"DeriveMessageKey","args":[[],":",2147483647]}
+{"fn":"DeriveMessageKey","args":[[],"{name} has {count} items",7]}
+{"fn":"DeriveMessageKey","args":[[100],"straße",2]}
+{"fn":"DeriveMessageKey","args":[[255],"hello world",255]}
+{"fn":"DeriveMessageKey","args":[[1,100,0],"ΣΊΣΥΦΟΣ",0]}
+{"fn":"DeriveMessageKey","args":[[100],"Hello World",2147483647]}
+{"fn":"DeriveMessageKey","args":[[0],"HELLO",2147483647]}
+{"fn":"DeriveMessageKey","args":[[0],"emoji 👍🏽 mix",9223372036854775807]}
+{"fn":"DeriveMessageKey","args":[[7,42,1],"HELLO",2]}
+{"fn":"DeriveMessageKey","args":[[0,7],"./x/**/*.json",1]}
+{"fn":"DeriveMessageKey","args":[[0,100],"a😀b😀c",42]}
+{"fn":"DeriveMessageKey","args":[[],"Hello World",42]}
+{"fn":"DeriveMessageKey","args":[[1,7,255],"hello world",100]}
+{"fn":"DeriveMessageKey","args":[[100],"a:b:c",100]}
+{"fn":"DeriveMessageKey","args":[[2],".leading",0]}
+{"fn":"DeriveMessageKey","args":[[],"hello",0]}
+{"fn":"DeriveMessageKey","args":[[42],"ab",1]}
+{"fn":"DeriveMessageKey","args":[[100],"hello",2147483647]}
+{"fn":"DeriveMessageKey","args":[[],"abc",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"héllo wörld",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"👍🏽 thumbs",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"日本語",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"é",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"İstanbul",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"straße",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"ılık ırmak",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"👨‍👩‍👧 family",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"a b",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"ΣΊΣΥΦΟΣ",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"a😀b",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"﻿bom",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"a²b x½ y①",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"aⅠb Ⅻ",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"a𐐀b 𝐀bc",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"कि ٣٤",7]}
+{"fn":"DeriveMessageKey","args":[[255,255],"abc",0]}
+{"fn":"DeriveMessageKey","args":[[255,255],"abc",2147483648]}
+{"fn":"DeriveMessageKey","args":[[255,255],"abc",9007199254740993]}
+{"fn":"DeriveMessageKey","args":[[255,255],"abc",9223372036854775807]}
+{"fn":"EncryptFileChunk","args":[[1,100],[],"é",2,[7,7]]}
+{"fn":"EncryptFileChunk","args":[[2],[],"ünïcödé",2,[100]]}
+{"fn":"EncryptFileChunk","args":[[],[],"./x/**/*.jsonHello World",9223372036854775807,[]]}
+{"fn":"EncryptFileChunk","args":[[],[],"﻿bom",2,[]]}
+{"fn":"EncryptFileChunk","args":[[1,255,2],[100,255],"hello world",9223372036854775807,[]]}
+{"fn":"EncryptFileChunk","args":[[1,42],[],"a:b:c",255,[2,255]]}
+{"fn":"EncryptFileChunk","args":[[],[],"hello",7,[]]}
+{"fn":"EncryptFileChunk","args":[[42,42],[],"éline1\nline2",9223372036854775807,[]]}
+{"fn":"EncryptFileChunk","args":[[7,42],[0,100],"a",2147483647,[]]}
+{"fn":"EncryptFileChunk","args":[[],[],"hello world",42,[2,2,7]]}
+{"fn":"EncryptFileChunk","args":[[],[100],"ünïcödé",2,[42,42]]}
+{"fn":"EncryptFileChunk","args":[[],[7,0,2],"HELLO",1,[]]}
+{"fn":"EncryptFileChunk","args":[[],[],"日本語のテキスト",2,[]]}
+{"fn":"EncryptFileChunk","args":[[],[],"abc",42,[]]}
+{"fn":"EncryptFileChunk","args":[[],[],"./x/**/*.json",42,[]]}
+{"fn":"EncryptFileChunk","args":[[],[],":",1,[]]}
+{"fn":"EncryptFileChunk","args":[[],[7,7,100],"a",2147483647,[2]]}
+{"fn":"EncryptFileChunk","args":[[],[100,1,0],"İstanbul",255,[]]}
+{"fn":"EncryptFileChunk","args":[[0],[2],"ab",9223372036854775807,[2]]}
+{"fn":"EncryptFileChunk","args":[[],[],"😀",2147483647,[]]}
+{"fn":"EncryptFileChunk","args":[[],[],"./x/**/*.json",7,[]]}
+{"fn":"DecryptFileChunk","args":[[255,1],"trailing.",7,[]]}
+{"fn":"DecryptFileChunk","args":[[],"{name} has {count} items",42,[42,7,1]]}
+{"fn":"DecryptFileChunk","args":[[100,7,1],"a.b.c",100,[]]}
+{"fn":"DecryptFileChunk","args":[[255,255],"a",7,[]]}
+{"fn":"DecryptFileChunk","args":[[],"é",100,[255]]}
+{"fn":"DecryptFileChunk","args":[[],"emoji 👍🏽 mix",2147483647,[]]}
+{"fn":"DecryptFileChunk","args":[[],"{name} has {count} items",100,[]]}
+{"fn":"DecryptFileChunk","args":[[100],"tab\tseparated",9223372036854775807,[100,0,0]]}
+{"fn":"DecryptFileChunk","args":[[0],"abc",1,[]]}
+{"fn":"DecryptFileChunk","args":[[255],"a:b:c",1,[]]}
+{"fn":"DecryptFileChunk","args":[[7,0],"a",2,[]]}
+{"fn":"DecryptFileChunk","args":[[],"trailing.",1,[7,7]]}
+{"fn":"DecryptFileChunk","args":[[],"a.b.c",255,[1,100]]}
+{"fn":"DecryptFileChunk","args":[[],"src/a/b.ts",9223372036854775807,[]]}
+{"fn":"DecryptFileChunk","args":[[],"hellotrailing.",7,[]]}
+{"fn":"DecryptFileChunk","args":[[255],"line1\nline2",7,[255]]}
+{"fn":"DecryptFileChunk","args":[[42,1],":",100,[100]]}
+{"fn":"DecryptFileChunk","args":[[255],"hello",42,[2]]}
+{"fn":"DecryptFileChunk","args":[[],"straße",1,[100,1]]}
+{"fn":"DecryptFileChunk","args":[[],"key_name-1",1,[100]]}
+{"fn":"DecryptFileChunk","args":[[2],"{name} has {count} items",2147483647,[]]}
+{"fn":"DecryptFileChunk","args":[[1,0,255],"HELLO",7,[100,1]]}
+{"fn":"DecryptFileChunk","args":[[],"a:b:c",1,[2,255]]}
+{"fn":"DecryptFileChunk","args":[[0,2],"a:b:c",42,[2,1]]}
+{"fn":"DecryptFileChunk","args":[[],"tab\tseparated",7,[7]]}
+{"fn":"DecryptFileChunk","args":[[100],"straße",42,[]]}
+{"fn":"DecryptFileChunk","args":[[42],"  padded  straße",0,[]]}
+{"fn":"DecryptFileChunk","args":[[],"trailing.",42,[]]}
+{"fn":"DecryptFileChunk","args":[[],"straße",100,[2]]}
+{"fn":"DecryptFileChunk","args":[[0,1],"key_name-1",2147483647,[]]}
+{"fn":"DecryptFileChunk","args":[[100,0],"src/a/b.ts",255,[]]}
+{"fn":"DecryptFileChunk","args":[[],"ünïcödé",9223372036854775807,[100]]}
+{"fn":"DecryptFileChunk","args":[[],"emoji 👍🏽 mix",9223372036854775807,[]]}
+{"fn":"DecryptFileChunk","args":[[],"src/a/b.ts",42,[]]}
+{"fn":"DecryptFileChunk","args":[[2,2],"😀a..b",2147483647,[0]]}
+{"fn":"DecryptFileChunk","args":[[1],"emoji 👍🏽 mix",2147483647,[1]]}
+{"fn":"DecryptFileChunk","args":[[255],"ns:key.pathns:key.path",1,[]]}
+{"fn":"DecryptFileChunk","args":[[],"a😀b😀c",2147483647,[42,7]]}
+{"fn":"DecryptFileChunk","args":[[],"abc",1,[255,7]]}
+{"fn":"DecryptFileChunk","args":[[2,100],"",100,[]]}
+{"fn":"DecryptFileChunk","args":[[],"key_name-1key_name-1",0,[]]}
+{"fn":"DecryptFileChunk","args":[[],"hello worlda",2147483647,[255]]}
+{"fn":"DecryptFileChunk","args":[[],"aba..b",42,[255]]}
+{"fn":"DecryptFileChunk","args":[[100],"HELLO",1,[0,7]]}
+{"fn":"DecryptFileChunk","args":[[],"{name} has {count} items",2,[]]}
+{"fn":"EqualFingerprint","args":[[],[]]}
+{"fn":"EqualFingerprint","args":[[255,100,2],[255]]}
+{"fn":"EqualFingerprint","args":[[42,1],[]]}
+{"fn":"EqualFingerprint","args":[[100,0,7],[]]}
+{"fn":"EqualFingerprint","args":[[42],[255]]}
+{"fn":"EqualFingerprint","args":[[2],[100,100]]}
+{"fn":"EqualFingerprint","args":[[],[100]]}
+{"fn":"EqualFingerprint","args":[[],[0,42]]}
+{"fn":"EqualFingerprint","args":[[7],[0]]}
+{"fn":"EqualFingerprint","args":[[255],[]]}
+{"fn":"EqualFingerprint","args":[[7],[7]]}
+{"fn":"EqualFingerprint","args":[[255],[7]]}
+{"fn":"EqualFingerprint","args":[[1],[]]}
+{"fn":"EqualFingerprint","args":[[],[1]]}
+{"fn":"EqualFingerprint","args":[[100,42],[0,2]]}
+{"fn":"EqualFingerprint","args":[[7],[]]}
+{"fn":"EqualFingerprint","args":[[100],[42]]}
+{"fn":"EqualFingerprint","args":[[7],[2]]}
+{"fn":"EqualFingerprint","args":[[2],[]]}
+{"fn":"EqualFingerprint","args":[[0,1],[255,7]]}
+{"fn":"EqualFingerprint","args":[[42],[7]]}
+{"fn":"EqualFingerprint","args":[[],[0]]}
+{"fn":"EqualFingerprint","args":[[7,100],[]]}
+{"fn":"EqualFingerprint","args":[[2,0],[0,2]]}
+{"fn":"EqualFingerprint","args":[[],[255,1]]}
+{"fn":"EqualFingerprint","args":[[],[1,255]]}
+{"fn":"EqualFingerprint","args":[[42,2,1],[]]}
+{"fn":"EqualFingerprint","args":[[],[7]]}
+{"fn":"EqualFingerprint","args":[[],[42]]}
+{"fn":"EqualFingerprint","args":[[],[100,0,2]]}
+{"fn":"EqualFingerprint","args":[[100,1,42],[0,2]]}
+{"fn":"EqualFingerprint","args":[[0,2,1],[1,255,1]]}
+{"fn":"EqualFingerprint","args":[[0,7],[]]}
+{"fn":"EqualFingerprint","args":[[0],[0,100,1]]}
+{"fn":"EqualFingerprint","args":[[],[1,2]]}
+{"fn":"EqualFingerprint","args":[[7,1],[]]}
+{"fn":"EqualFingerprint","args":[[],[1,0]]}
+{"fn":"EqualFingerprint","args":[[100],[2,0]]}
+{"fn":"EqualFingerprint","args":[[100],[255,0]]}
+{"fn":"EqualFingerprint","args":[[100],[]]}
+{"fn":"SignKeyRecord","args":["straße",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["a",[1,2,7,156,100,2,100,7,42,2,255,0,255,255,0,156,255,0,255,255,255,2,2,255,255,255,255,0,2,156,100,156],[42]]}
+{"fn":"SignKeyRecord","args":["ΣΊΣΥΦΟΣ",[156,1,100,255,255,42,0,156,156,2,0,255,255,2,100,255,0,42,0,7,100,2,255,255,0,255,100,2,156,255,255,0],[255,0]]}
+{"fn":"SignKeyRecord","args":["日本語のテキスト",[7,100,0,1,1,255,7,255,255,42,100,100,255,0,100,100,255,156,255,2,255,255,156,156,0,7,2,255,255,100,255,42],[1]]}
+{"fn":"SignKeyRecord","args":["./x/**/*.json",[42,0,100,255,100,1,255,2,156,255,255,255,7,1,255,100,255,255,2,0,255,42,0,42,1,42,0,100,0,255,255,255],[0]]}
+{"fn":"SignKeyRecord","args":["a",[255,100,0,255,100,255,0,255,255,255,255,255,2,255,255,255,0,0,0,7,255,0,0,0,2,0,100,7,100,255,255,7],[1]]}
+{"fn":"SignKeyRecord","args":["a😀b😀c  padded  ",[2,100,7,255,2,255,255,42,0,7,255,255,100,2,1,42,255,255,42,255,255,255,255,7,0,0,255,156,0,255,255,255],[]]}
+{"fn":"SignKeyRecord","args":["key_name-1",[255,100,100,255,7,7,1,255,7,156,255,255,2,0,255,100,7,255,255,255,7,7,42,42,0,255,1,42,2,7,255,7],[]]}
+{"fn":"SignKeyRecord","args":["ns:key.path",[0,255,1,0,255,0,1,2,100,2,100,255,42,1,1,7,0,0,0,255,255,100,255,0,255,0,255,100,2,100,100,255],[]]}
+{"fn":"SignKeyRecord","args":["emoji 👍🏽 mix",[100,1,7,42,156,42,255,0,0,42,7,42,255,255,156,0,0,255,0,0,255,255,1,255,42,255,255,255,1,0,7,7],[]]}
+{"fn":"SignKeyRecord","args":["a😀b😀c",[100,255,0,0,255,0,2,2,156,255,255,255,255,2,255,255,1,255,0,156,255,156,0,1,0,1,255,255,255,0,255,156],[]]}
+{"fn":"SignKeyRecord","args":["﻿bom",[42,2,7,7,255,255,42,255,0,2,1,42,0,0,255,1,0,255,255,0,42,255,0,100,156,100,2,0,255,255,156,1],[100,42]]}
+{"fn":"SignKeyRecord","args":["HELLO./x/**/*.json",[0,255,0,255,1,1,42,7,156,100,100,7,7,1,100,7,0,100,156,100,255,100,255,255,100,255,255,255,7,255,156,255],[2,0]]}
+{"fn":"SignKeyRecord","args":["Hello World",[7,0,255,100,255,1,100,255,0,100,255,42,255,0,0,1,0,255,255,255,255,2,0,255,7,1,255,42,100,156,156,100],[255,100]]}
+{"fn":"SignKeyRecord","args":["日本語のテキストünïcödé",[42,100,1,255,2,2,42,255,2,0,255,1,255,1,156,1,100,156,156,255,100,255,156,7,7,42,2,7,255,156,42,0],[42]]}
+{"fn":"SignKeyRecord","args":["  padded  ",[156,255,100,0,7,255,100,42,42,255,1,255,100,1,100,7,255,7,0,156,2,0,42,255,42,0,255,100,100,1,255,255],[]]}
+{"fn":"SignKeyRecord","args":["ΣΊΣΥΦΟΣ",[0,255,255,255,42,156,156,1,255,0,255,1,255,156,1,255,7,0,2,255,0,156,0,7,255,7,255,255,7,255,0,255],[]]}
+{"fn":"SignKeyRecord","args":["abc",[100,1,255,255,156,2,255,255,156,42,2,0,255,1,255,255,255,0,255,100,100,255,255,156,7,100,255,255,255,1,42,1],[255]]}
+{"fn":"SignKeyRecord","args":["key_name-1",[255,100,2,255,0,156,255,255,156,1,1,0,100,7,255,0,100,0,255,255,100,255,255,255,156,0,42,100,255,7,0,255],[1,255,7]]}
+{"fn":"SignKeyRecord","args":["hello",[0,42,7,156,255,255,42,0,7,100,0,1,0,156,0,2,255,7,1,7,0,7,156,156,255,255,255,1,7,255,255,255],[2]]}
+{"fn":"SignKeyRecord","args":["ab",[255,100,42,156,42,0,7,42,156,255,1,2,1,156,0,255,100,255,100,255,7,100,2,7,100,255,0,255,156,0,255,42],[2]]}
+{"fn":"SignKeyRecord","args":["﻿bom",[255,100,7,2,255,255,255,42,255,42,0,7,7,156,0,42,2,156,255,0,2,2,100,255,156,2,156,1,0,2,1,0],[]]}
+{"fn":"SignKeyRecord","args":[":",[156,255,2,0,255,156,0,2,0,0,0,2,7,7,255,100,156,2,156,42,2,42,0,0,7,255,0,255,0,1,100,2],[100]]}
+{"fn":"SignKeyRecord","args":["hello",[255,0,0,156,42,255,0,2,255,255,100,255,0,255,100,156,156,7,0,255,1,100,42,0,0,42,255,156,7,100,2,1],[7]]}
+{"fn":"SignKeyRecord","args":["helloİstanbul",[42,156,0,7,100,255,42,255,156,1,42,100,42,100,255,42,255,0,255,0,0,255,0,255,156,255,42,0,7,1,100,42],[]]}
+{"fn":"SignKeyRecord","args":["src/a/b.tstrailing.",[2,255,42,1,255,255,255,255,255,100,255,255,0,1,2,255,7,2,156,156,255,1,0,100,2,1,255,255,0,2,0,255],[255,2]]}
+{"fn":"SignKeyRecord","args":["trailing.﻿bom",[0,0,2,1,1,255,156,1,0,255,0,255,1,255,255,42,255,100,255,0,100,255,255,2,255,255,0,2,255,255,1,100],[255]]}
+{"fn":"SignKeyRecord","args":["ΣΊΣΥΦΟΣ",[1,0,100,255,255,0,156,255,0,255,7,1,255,7,255,100,7,255,42,100,255,0,100,255,0,2,0,255,0,0,255,42],[100,1]]}
+{"fn":"SignKeyRecord","args":["{name} has {count} items",[2,255,42,0,255,255,100,0,0,1,42,0,0,255,255,2,2,0,0,156,255,255,0,156,0,0,255,42,255,255,255,2],[]]}
+{"fn":"SignKeyRecord","args":["ünïcödé",[255,0,255,2,1,255,255,1,255,255,255,156,100,156,255,42,255,1,2,255,0,255,0,255,255,42,42,100,42,255,255,255],[]]}
+{"fn":"SignKeyRecord","args":["line1\nline2",[0,2,156,255,0,255,7,255,255,100,255,2,255,255,156,156,255,1,1,7,42,2,156,100,255,255,255,7,255,255,42,255],[]]}
+{"fn":"SignKeyRecord","args":["a:b:c",[255,2,1,156,0,0,255,100,2,7,2,255,7,2,255,156,0,100,100,255,255,156,42,42,7,42,42,2,0,2,156,1],[]]}
+{"fn":"SignKeyRecord","args":["abc{name} has {count} items",[255,0,255,255,0,0,255,0,255,1,255,0,100,7,255,255,156,2,2,255,255,42,255,255,156,1,0,255,0,100,100,0],[]]}
+{"fn":"SignKeyRecord","args":["abc",[255,2,7,255,100,0,255,100,42,255,255,100,0,0,255,255,1,42,100,1,100,0,1,100,100,255,7,42,42,100,156,2],[]]}
+{"fn":"SignKeyRecord","args":["key_name-1trailing.",[255,255,255,0,2,255,255,42,156,255,255,156,255,255,42,255,255,0,255,156,100,7,0,255,255,255,255,255,0,7,0,1],[]]}
+{"fn":"SignKeyRecord","args":["ünïcödé",[42,2,100,2,255,2,0,255,100,1,255,255,100,156,7,7,42,0,255,0,7,1,255,100,2,255,255,0,255,7,0,255],[0]]}
+{"fn":"SignKeyRecord","args":["ab",[255,1,0,255,255,255,42,0,42,255,7,255,0,255,100,0,1,255,1,1,2,255,255,0,255,156,255,255,255,255,7,7],[255,255]]}
+{"fn":"SignKeyRecord","args":["a😀b😀c",[100,0,7,42,0,7,100,255,255,255,42,156,255,255,0,100,7,255,255,1,1,255,255,255,0,7,0,0,2,0,7,156],[2]]}
+{"fn":"SignKeyRecord","args":[":",[0,7,1,255,2,42,156,255,42,0,255,2,42,255,255,42,2,255,7,255,156,0,255,255,0,42,2,7,7,2,255,255],[0,100]]}
+{"fn":"SignKeyRecord","args":["straße",[0,255,42,255,255,42,100,255,255,0,0,7,255,255,156,255,100,255,255,255,100,255,255,156,100,2,1,255,42,7,42,7],[2]]}
+{"fn":"SignKeyRecord","args":["日本語のテキスト",[1,0,255,0,255,0,255,255,7,2,255,0,255,156,156,255,0,255,255,156,7,156,42,1,2,0,7,156,1,7,255,255],[100]]}
+{"fn":"SignKeyRecord","args":["key_name-1",[0,255,1,255,100,0,0,255,156,2,255,100,156,1,156,255,7,42,7,100,7,255,2,255,1,1,0,255,255,255,7,42],[1]]}
+{"fn":"SignKeyRecord","args":[".leading",[255,0,0,0,255,255,2,7,2,0,42,255,1,2,0,0,255,255,255,42,0,255,1,0,255,100,255,42,7,255,0,42],[255,0]]}
+{"fn":"SignKeyRecord","args":["😀",[100,42,0,255,1,42,7,7,100,1,42,2,255,100,7,42,156,7,100,156,255,100,255,7,2,255,1,7,42,255,0,7],[]]}
+{"fn":"SignKeyRecord","args":["hello",[255,255,255,100,100,2,42,0,255,255,1,2,42,255,2,156,7,42,255,255,156,255,255,0,0,1,7,0,156,0,1,1],[42,100,0]]}
+{"fn":"SignKeyRecord","args":["hello world",[100,255,100,0,0,255,2,7,100,7,2,255,7,7,0,0,0,0,100,100,1,7,255,255,0,7,0,255,156,42,255,156],[7,0]]}
+{"fn":"SignKeyRecord","args":["a.b.cline1\nline2",[1,1,0,42,0,255,0,7,255,1,0,1,0,100,0,100,0,0,255,255,255,100,156,1,255,255,156,156,0,255,255,100],[1]]}
+{"fn":"SignKeyRecord","args":["ab",[2,42,100,255,0,255,255,156,0,255,0,255,255,255,255,0,1,156,255,2,0,42,255,255,255,1,255,100,255,0,255,0],[2]]}
+{"fn":"SignKeyRecord","args":["emoji 👍🏽 mix",[7,7,255,0,1,255,255,0,255,255,42,0,7,255,7,255,255,255,7,0,2,1,2,255,255,2,100,0,100,255,0,255],[42,2,2]]}
+{"fn":"SignKeyRecord","args":["日本語のテキスト",[255,42,7,7,255,2,255,255,100,255,2,156,42,255,7,255,255,42,255,100,255,156,255,42,0,7,7,2,255,2,255,100],[]]}
+{"fn":"SignKeyRecord","args":["a:b:c",[0,42,255,255,255,0,255,0,100,7,255,0,0,0,255,2,0,255,42,100,156,0,156,0,2,42,255,7,156,42,2,7],[]]}
+{"fn":"SignKeyRecord","args":["{name} has {count} items",[100,2,0,42,255,255,1,7,0,255,156,156,42,255,0,255,255,255,0,100,0,255,1,100,42,0,255,2,0,255,7,42],[]]}
+{"fn":"SignKeyRecord","args":["a..b",[2,1,0,156,0,7,100,156,255,0,7,7,0,255,2,255,2,100,42,255,255,42,42,42,255,0,100,255,7,156,0,1],[]]}
+{"fn":"SignKeyRecord","args":["hellotrailing.",[100,0,100,255,156,255,255,255,255,255,42,2,255,2,7,2,0,255,255,0,2,2,255,42,0,255,7,1,0,255,255,7],[]]}
+{"fn":"SignKeyRecord","args":["日本語のテキスト",[0,255,0,1,100,255,7,156,255,255,255,156,255,42,100,255,0,255,255,42,255,255,255,255,7,42,255,0,255,156,255,156],[]]}
+{"fn":"SignKeyRecord","args":["./x/**/*.json",[255,1,7,7,255,0,156,255,0,42,7,7,7,1,7,42,255,255,1,42,255,255,2,255,156,156,1,2,255,255,7,100],[255]]}
+{"fn":"SignKeyRecord","args":["a😀b😀c",[156,2,2,255,255,42,156,255,100,255,156,255,255,1,255,0,255,1,42,0,255,0,255,42,7,2,0,2,100,2,42,100],[2,255,100]]}
+{"fn":"SignKeyRecord","args":["abc",[1,255,255,255,100,100,42,0,0,7,255,255,1,2,255,255,255,255,255,255,255,0,0,255,100,0,0,255,255,7,0,100],[42]]}
+{"fn":"SignKeyRecord","args":["HELLO",[2,255,7,255,1,100,0,100,7,42,100,255,100,255,255,255,7,255,2,0,1,7,255,0,0,0,255,0,255,0,100,42],[42,255]]}
+{"fn":"SignKeyRecord","args":["a:b:c",[255,255,1,100,255,2,255,255,255,0,1,255,2,7,100,255,0,255,255,0,100,0,0,1,255,100,255,255,1,156,255,255],[255]]}
+{"fn":"SignKeyRecord","args":["hello world",[255,42,100,255,0,255,1,255,255,255,156,0,42,100,255,156,0,255,42,7,0,100,0,156,42,100,0,255,0,255,156,255],[42,7,100]]}
+{"fn":"SignKeyRecord","args":["./x/**/*.json",[255,0,156,0,156,255,255,255,255,255,2,255,1,2,255,255,1,1,7,1,42,100,0,255,0,156,42,7,2,1,100,0],[]]}
+{"fn":"SignKeyRecord","args":["src/a/b.ts",[156,156,255,0,0,100,100,255,255,255,1,100,156,0,255,255,2,255,156,255,1,2,255,255,255,1,255,255,7,255,255,100],[255,100]]}
+{"fn":"SignKeyRecord","args":["hello world",[156,1,156,156,1,255,42,255,100,255,0,7,0,255,0,100,0,7,1,1,100,255,2,156,7,7,1,1,0,156,156,156],[42]]}
+{"fn":"SignKeyRecord","args":["ns:key.path",[42,0,1,255,255,1,0,255,2,255,255,42,255,1,255,255,0,100,255,7,0,2,255,7,100,100,156,42,255,156,1,7],[100]]}
+{"fn":"SignKeyRecord","args":["﻿bom",[0,100,255,2,255,42,2,42,0,255,2,255,7,42,1,100,2,7,100,255,255,255,255,0,42,255,1,255,0,2,0,1],[]]}
+{"fn":"SignKeyRecord","args":["ns:key.path",[0,156,42,42,100,255,156,255,255,255,255,100,255,1,0,255,0,0,255,255,255,2,255,255,255,1,1,1,7,255,156,100],[255,100]]}
+{"fn":"SignKeyRecord","args":["😀",[100,0,156,255,255,1,7,0,1,100,100,2,100,1,255,7,2,1,7,100,255,255,156,255,156,255,255,255,0,156,255,100],[]]}
+{"fn":"SignKeyRecord","args":["a..b",[7,255,0,255,7,100,255,7,255,255,2,42,255,156,255,255,255,42,100,0,0,1,255,255,255,156,255,0,2,1,255,255],[0]]}
+{"fn":"SignKeyRecord","args":["./x/**/*.json",[0,0,100,42,1,255,0,0,1,2,156,0,1,255,255,255,255,7,100,156,255,0,255,156,255,42,0,2,1,255,2,255],[]]}
+{"fn":"SignKeyRecord","args":["a.b.c",[7,255,255,2,156,7,255,2,42,156,2,100,255,100,42,255,7,255,156,255,2,156,255,1,156,0,0,0,255,42,7,255],[]]}
+{"fn":"SignKeyRecord","args":["src/a/b.ts",[42,2,7,42,255,255,255,255,1,255,42,255,2,100,7,156,0,7,156,2,0,255,255,2,255,255,0,2,0,2,0,42],[255,100]]}
+{"fn":"SignKeyRecord","args":["emoji 👍🏽 mix",[42,0,255,7,255,100,2,0,255,100,255,42,1,255,255,2,0,255,0,255,2,2,7,255,156,42,1,255,42,0,0,255],[1,7]]}
+{"fn":"SignKeyRecord","args":["straße",[0,255,255,0,42,0,1,255,7,255,100,1,0,0,255,2,2,255,0,42,100,255,42,255,7,0,255,255,156,255,0,0],[]]}
+{"fn":"SignKeyRecord","args":["tab\tseparated",[255,255,0,255,0,0,255,0,255,100,1,255,255,100,255,0,255,2,255,255,255,255,0,1,0,255,255,255,42,0,255,0],[2]]}
+{"fn":"SignKeyRecord","args":["trailing.ünïcödé",[255,0,255,156,255,255,1,100,42,7,255,255,7,255,255,0,255,0,0,2,42,255,42,0,255,255,2,156,255,255,156,255],[]]}
+{"fn":"SignKeyRecord","args":["ΣΊΣΥΦΟΣ",[42,0,156,42,42,1,2,255,156,1,42,42,255,255,255,0,156,0,255,100,2,2,255,255,7,42,100,0,0,255,2,42],[7]]}
+{"fn":"SignKeyRecord","args":["line1\nline2",[0,255,255,0,255,100,1,42,0,2,42,0,255,42,1,255,0,255,255,156,7,255,1,255,0,255,255,255,42,2,255,255],[0]]}
+{"fn":"SignKeyRecord","args":["tab\tseparatedHello World",[255,42,0,156,1,255,42,156,7,100,156,42,0,0,255,255,2,2,7,7,0,156,2,255,100,2,255,1,255,42,100,2],[100]]}
+{"fn":"SignKeyRecord","args":["",[7,255,156,7,255,2,7,255,255,156,255,7,7,1,0,7,1,255,255,156,255,42,42,42,100,255,255,255,1,255,42,0],[]]}
+{"fn":"SignKeyRecord","args":[":",[100,255,0,2,156,255,255,100,2,2,2,1,255,7,0,100,255,7,0,255,7,255,42,42,42,2,255,42,156,1,42,7],[]]}
+{"fn":"SignKeyRecord","args":["src/a/b.tsns:key.path",[7,42,1,1,255,0,0,100,100,100,255,255,255,156,0,0,0,1,100,255,0,255,42,1,7,42,42,2,0,156,156,1],[]]}
+{"fn":"SignKeyRecord","args":["abc﻿bom",[0,100,7,255,1,255,0,1,255,2,255,255,0,1,255,0,156,255,42,255,42,0,7,100,0,2,2,255,7,0,0,255],[42]]}
+{"fn":"SignKeyRecord","args":["key_name-1",[255,42,1,156,7,255,156,7,100,1,156,255,42,42,156,255,0,0,7,0,1,100,42,0,100,0,100,1,42,0,0,0],[42,1]]}
+{"fn":"SignKeyRecord","args":["é",[255,42,255,2,100,255,255,1,0,255,0,2,7,1,255,255,156,100,1,1,255,42,2,156,7,2,2,255,2,0,0,255],[]]}
+{"fn":"SignKeyRecord","args":["abc",[100,255,2,255,100,100,100,255,0,0,42,0,156,255,100,156,255,255,100,100,42,255,156,100,255,0,156,42,255,42,255,7],[7,2]]}
+{"fn":"SignKeyRecord","args":["  padded  ",[7,7,7,7,0,42,0,7,156,100,255,255,100,100,2,255,42,255,255,255,255,255,0,42,0,156,100,1,156,255,0,255],[]]}
+{"fn":"SignKeyRecord","args":["﻿bom",[156,255,100,0,2,255,1,255,255,255,255,100,2,2,100,42,255,42,255,255,100,255,1,0,7,255,42,255,255,255,255,255],[100]]}
+{"fn":"SignKeyRecord","args":["a.b.c",[255,100,0,7,0,100,255,255,2,156,1,1,1,7,156,255,7,255,1,255,255,255,100,2,255,255,1,42,255,100,2,100],[0,0,0]]}
+{"fn":"SignKeyRecord","args":["abc:",[2,0,100,156,100,2,255,0,7,1,255,7,156,255,42,255,156,156,100,255,100,255,255,255,7,255,255,255,255,0,0,255],[]]}
+{"fn":"SignKeyRecord","args":["ns:key.path",[255,0,0,0,42,2,255,42,255,255,2,255,100,0,7,0,156,0,42,7,7,42,255,255,100,7,42,100,2,255,100,255],[42,42]]}
+{"fn":"SignKeyRecord","args":["Hello World  padded  ",[42,7,255,255,2,0,1,255,100,0,100,100,0,42,1,255,42,1,1,1,255,42,100,0,255,2,0,255,2,255,255,156],[]]}
+{"fn":"SignKeyRecord","args":["HELLO",[255,0,7,255,255,7,255,255,1,1,100,42,1,100,1,100,156,100,2,42,2,255,255,7,100,156,0,100,255,42,255,0],[2]]}
+{"fn":"SignKeyRecord","args":["a..b",[0,100,0,255,1,255,7,100,100,255,0,255,255,1,2,2,255,1,2,100,255,156,2,1,255,2,255,255,0,1,255,2],[]]}
+{"fn":"SignKeyRecord","args":["a./x/**/*.json",[0,255,42,255,255,255,100,0,255,156,255,2,0,255,7,100,255,255,255,2,0,255,100,255,255,0,255,42,0,100,100,255],[2]]}
+{"fn":"SignKeyRecord","args":["é",[0,0,0,7,255,255,255,2,255,1,1,255,7,100,255,255,42,7,255,255,2,255,156,156,2,1,255,0,42,7,1,42],[]]}
+{"fn":"SignKeyRecord","args":["﻿bom",[255,0,255,255,7,255,0,255,42,100,0,2,1,100,42,255,255,7,255,255,1,255,156,255,0,7,255,0,255,255,0,2],[]]}
+{"fn":"SignKeyRecord","args":["a.b.c",[255,156,42,255,7,255,2,0,255,156,255,100,1,255,156,255,255,2,1,255,0,1,255,255,100,1,42,0,156,0,255,255],[]]}
+{"fn":"SignKeyRecord","args":["ab",[255,2,255,42,255,0,0,0,255,0,156,156,156,255,2,255,0,255,7,100,1,42,0,255,42,1,0,255,255,0,7,2],[]]}
+{"fn":"SignKeyRecord","args":["hello",[255,255,2,255,156,255,7,2,255,255,42,100,0,2,255,0,0,255,42,2,255,255,255,2,100,255,2,2,255,7,100,0],[7,1]]}
+{"fn":"SignKeyRecord","args":["HELLO",[255,156,7,255,255,0,1,255,1,255,7,156,2,7,0,0,1,42,2,255,2,255,0,7,100,1,0,42,156,0,7,255],[]]}
+{"fn":"SignKeyRecord","args":["日本語のテキストΣΊΣΥΦΟΣ",[156,2,0,100,255,0,100,2,0,0,2,0,255,2,100,255,255,2,255,7,100,7,2,255,1,42,0,0,255,2,0,42],[1,1,42]]}
+{"fn":"SignKeyRecord","args":["Hello World",[255,0,255,42,42,255,255,42,0,255,255,0,255,1,1,1,255,255,1,255,156,2,0,42,2,255,1,0,255,255,1,255],[100,100]]}
+{"fn":"SignKeyRecord","args":["é",[255,0,156,42,1,255,1,2,2,255,255,156,255,255,255,0,0,255,255,0,255,156,0,7,0,100,0,100,7,255,255,255],[255]]}
+{"fn":"SignKeyRecord","args":["key_name-1",[156,156,1,0,255,0,255,0,2,0,42,156,0,255,255,42,1,0,1,7,255,7,255,255,100,255,255,7,2,2,255,255],[]]}
+{"fn":"SignKeyRecord","args":["straße",[255,255,255,100,255,7,1,255,2,7,0,255,255,0,156,255,7,255,255,100,156,0,1,42,7,0,2,255,255,255,7,42],[]]}
+{"fn":"SignKeyRecord","args":["trailing.",[0,255,7,255,156,156,0,0,255,255,255,2,0,100,255,100,0,1,7,255,1,0,255,0,7,255,1,2,42,255,156,0],[255,2,0]]}
+{"fn":"SignKeyRecord","args":["İstanbul",[0,156,1,42,255,255,7,255,2,7,255,255,2,7,100,255,0,1,255,7,255,255,255,0,156,0,156,0,0,255,255,7],[100,42]]}
+{"fn":"SignKeyRecord","args":["é",[156,156,7,1,255,255,7,7,156,255,100,255,2,42,156,7,7,156,42,255,100,255,42,7,7,255,0,2,1,2,255,7],[]]}
+{"fn":"SignKeyRecord","args":["héllo wörld",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["👍🏽 thumbs",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["日本語",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["é",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["İstanbul",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["ılık ırmak",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["👨‍👩‍👧 family",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["a b",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["ΣΊΣΥΦΟΣ",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["a😀b",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["﻿bom",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["a²b x½ y①",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["aⅠb Ⅻ",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["a𐐀b 𝐀bc",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"SignKeyRecord","args":["कि ٣٤",[0,7,100,100,100,255,255,42,156,255,255,255,42,255,255,0,0,2,255,255,0,1,156,156,7,156,42,255,7,100,2,255],[]]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["HELLOemoji 👍🏽 mix","a..b"]}
+{"fn":"ParseKeyRecord","args":["a😀b😀c","a😀"]}
+{"fn":"ParseKeyRecord","args":["a:b:ca:b:c","{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["ns:key.pathtab\tseparated","key_name-1"]}
+{"fn":"ParseKeyRecord","args":["HELLO","a:b:c"]}
+{"fn":"ParseKeyRecord","args":["hello","a.b.c"]}
+{"fn":"ParseKeyRecord","args":["emoji 👍🏽 mix",""]}
+{"fn":"ParseKeyRecord","args":["😀","a😀b😀cabc"]}
+{"fn":"ParseKeyRecord","args":["日本語のテキスト","a..b"]}
+{"fn":"ParseKeyRecord","args":["ΣΊΣΥΦΟΣ",":"]}
+{"fn":"ParseKeyRecord","args":["😀","😀"]}
+{"fn":"ParseKeyRecord","args":["src/a/b.ts",":"]}
+{"fn":"ParseKeyRecord","args":["tab\tseparated","Hello World"]}
+{"fn":"ParseKeyRecord","args":["abca😀b😀c","a"]}
+{"fn":"ParseKeyRecord","args":["a..b","  padded  "]}
+{"fn":"ParseKeyRecord","args":["HELLO","a"]}
+{"fn":"ParseKeyRecord","args":["a","a"]}
+{"fn":"ParseKeyRecord","args":["HELLO","hello world"]}
+{"fn":"ParseKeyRecord","args":["a.b.cstraße","ünïcödé"]}
+{"fn":"ParseKeyRecord","args":["key_name-1","1"]}
+{"fn":"ParseKeyRecord","args":["src/a/b.ts","ab"]}
+{"fn":"ParseKeyRecord","args":["ns:key.path日本語のテキスト","a..b"]}
+{"fn":"ParseKeyRecord","args":["e1",":line1\nline2"]}
+{"fn":"ParseKeyRecord","args":["  padded  ","tab\tseparated"]}
+{"fn":"ParseKeyRecord","args":["straße","{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["a😀b😀c","😀hello"]}
+{"fn":"ParseKeyRecord","args":["./x/**/*.json","src/a/b.ts"]}
+{"fn":"ParseKeyRecord","args":["İstanbul","Hello World"]}
+{"fn":"ParseKeyRecord","args":["trailing.","abHello World"]}
+{"fn":"ParseKeyRecord","args":["日本語のテキスト","日本語のテキスト"]}
+{"fn":"ParseKeyRecord","args":[":","﻿bom"]}
+{"fn":"ParseKeyRecord","args":[".leading","ünïcödé"]}
+{"fn":"ParseKeyRecord","args":["hello world","line1\nline2"]}
+{"fn":"ParseKeyRecord","args":["HELLOé","İstanbul😀"]}
+{"fn":"ParseKeyRecord","args":["İstanbul","ΣΊΣΥΦΟΣ"]}
+{"fn":"ParseKeyRecord","args":["a.b.chello world","helloa"]}
+{"fn":"ParseKeyRecord","args":["a😀b😀c","tab\tseparated"]}
+{"fn":"ParseKeyRecord","args":["a..bHello World","a.b.c"]}
+{"fn":"ParseKeyRecord","args":["abcHello World","src/a/b.ts"]}
+{"fn":"ParseKeyRecord","args":["key_name-1﻿bom","ΣΊΣΥΦΟΣ"]}
+{"fn":"ParseKeyRecord","args":["hello","./x/**/*.json"]}
+{"fn":"ParseKeyRecord","args":["a..b","  padded  ΣΊΣΥΦΟΣ"]}
+{"fn":"ParseKeyRecord","args":["a:b:c",":b:"]}
+{"fn":"ParseKeyRecord","args":["ΣΊΣΥΦΟΣ","emoji 👍🏽 mixabc"]}
+{"fn":"ParseKeyRecord","args":["e-1","key_name-1"]}
+{"fn":"ParseKeyRecord","args":[":",":"]}
+{"fn":"ParseKeyRecord","args":["ns:key.path","y"]}
+{"fn":"ParseKeyRecord","args":[".b","a..b"]}
+{"fn":"ParseKeyRecord","args":["{name} has {count} items","UNT} "]}
+{"fn":"ParseKeyRecord","args":["a.b.c","trailing."]}
+{"fn":"ParseKeyRecord","args":["日本語のテキストa","テキ"]}
+{"fn":"ParseKeyRecord","args":["line1\nline2","straße"]}
+{"fn":"ParseKeyRecord","args":["src/a/b.ts﻿bom",":"]}
+{"fn":"ParseKeyRecord","args":["hello world","trailing."]}
+{"fn":"ParseKeyRecord","args":["İstanbul","nbul"]}
+{"fn":"ParseKeyRecord","args":["日本語のテキスト","ab"]}
+{"fn":"ParseKeyRecord","args":["İstanbula","abctrailing."]}
+{"fn":"ParseKeyRecord","args":["hello","./x/**/*.jsonab"]}
+{"fn":"ParseKeyRecord","args":["a:b:c",":"]}
+{"fn":"ParseKeyRecord","args":["a","﻿bomtab\tseparated"]}
+{"fn":"ParseKeyRecord","args":["HELLO","İstanbul"]}
+{"fn":"ParseKeyRecord","args":["src/a/b.ts","key_name-1"]}
+{"fn":"ParseKeyRecord","args":["a","trailing."]}
+{"fn":"ParseKeyRecord","args":["a","Hello World"]}
+{"fn":"ParseKeyRecord","args":["trailing.","straße"]}
+{"fn":"ParseKeyRecord","args":["日本語のテキスト",".leading"]}
+{"fn":"ParseKeyRecord","args":["CÖDÉE","ünïcödéé"]}
+{"fn":"ParseKeyRecord","args":["hello",":"]}
+{"fn":"ParseKeyRecord","args":["hello","hello"]}
+{"fn":"ParseKeyRecord","args":["hello world","key_name-1"]}
+{"fn":"ParseKeyRecord","args":["a.b.c","a..b"]}
+{"fn":"ParseKeyRecord","args":["line1\nline2","a"]}
+{"fn":"ParseKeyRecord","args":["ab{name} has {count} items","éİstanbul"]}
+{"fn":"ParseKeyRecord","args":["emoji 👍🏽 mix","日本語のテキスト"]}
+{"fn":"ParseKeyRecord","args":["a..b","ns:key.path"]}
+{"fn":"ParseKeyRecord","args":["ns:key.patha:b:c","src/a/b.ts"]}
+{"fn":"ParseKeyRecord","args":["{name} has {count} items","helloa..b"]}
+{"fn":"ParseKeyRecord","args":["abc","C"]}
+{"fn":"ParseKeyRecord","args":["ab","abc"]}
+{"fn":"ParseKeyRecord","args":["","straße"]}
+{"fn":"ParseKeyRecord","args":["HELLO","tab\tseparated"]}
+{"fn":"ParseKeyRecord","args":[".leading","./x/**/*.json"]}
+{"fn":"ParseKeyRecord","args":["key_name-1","ey"]}
+{"fn":"ParseKeyRecord","args":["日本語のテキスト","é"]}
+{"fn":"ParseKeyRecord","args":["ünïcödé","nïcö"]}
+{"fn":"ParseKeyRecord","args":["Hello World","a:b:c"]}
+{"fn":"ParseKeyRecord","args":["trailing.","Hello World"]}
+{"fn":"ParseKeyRecord","args":["src/a/b.ts","b."]}
+{"fn":"ParseKeyRecord","args":["a.","a..b"]}
+{"fn":"ParseKeyRecord","args":["  padded  ","a.b.c"]}
+{"fn":"ParseKeyRecord","args":["line1\nline2","ne1\nli"]}
+{"fn":"ParseKeyRecord","args":[":","line1\nline2"]}
+{"fn":"ParseKeyRecord","args":[".leading  padded  ","日本語のテキスト"]}
+{"fn":"ParseKeyRecord","args":["ix","emoji 👍🏽 mix"]}
+{"fn":"ParseKeyRecord","args":["","a:b:c"]}
+{"fn":"ParseKeyRecord","args":["İstanbul","hello"]}
+{"fn":"ParseKeyRecord","args":["hello","a:b:c"]}
+{"fn":"ParseKeyRecord","args":["﻿bom","a:b:c"]}
+{"fn":"ParseKeyRecord","args":[":","a:b:c"]}
+{"fn":"ParseKeyRecord","args":["","line1\nline2"]}
+{"fn":"ParseKeyRecord","args":["emoji 👍🏽 mix",":"]}
+{"fn":"ParseKeyRecord","args":["ns:key.pathtrailing.","Hello Worldstraße"]}
+{"fn":"ParseKeyRecord","args":["./x/**/*.json","HELLO"]}
+{"fn":"ParseKeyRecord","args":[" ","emoji 👍🏽 mix"]}
+{"fn":"ParseKeyRecord","args":["emoji 👍🏽 mix","﻿bom"]}
+{"fn":"ParseKeyRecord","args":["hello world","İstanbul"]}
+{"fn":"ParseKeyRecord","args":["a..b","a..b"]}
+{"fn":"ParseKeyRecord","args":["{name} has {count} items","ünïcödé  padded  "]}
+{"fn":"ParseKeyRecord","args":["a","hello"]}
+{"fn":"ParseKeyRecord","args":["line1\nline2","Hello World"]}
+{"fn":"ParseKeyRecord","args":["a.b.cstraße","src/a/b.ts  padded  "]}
+{"fn":"ParseKeyRecord","args":["O WO","Hello World"]}
+{"fn":"ParseKeyRecord","args":["ab","hellohello world"]}
+{"fn":"ParseKeyRecord","args":["c.leadi","abc.leading"]}
+{"fn":"ParseKeyRecord","args":["line1\nline2",".leading"]}
+{"fn":"ParseKeyRecord","args":["日本語のテキスト","ΣΊΣΥΦΟΣ"]}
+{"fn":"ParseKeyRecord","args":["a.b.c","a.b.c"]}
+{"fn":"ParseKeyRecord","args":["﻿bom","a"]}
+{"fn":"ParseKeyRecord","args":["a:b:c",":b:c"]}
+{"fn":"ParseKeyRecord","args":["emoji 👍🏽 mix","HELLO"]}
+{"fn":"ParseKeyRecord","args":["﻿bom","ΣΊΣΥΦΟΣ"]}
+{"fn":"ParseKeyRecord","args":["line1\nline2a","ünïcödé"]}
+{"fn":"ParseKeyRecord","args":["a..b  padded  ","aa..b"]}
+{"fn":"ParseKeyRecord","args":["a.leading","line1\nline2"]}
+{"fn":"ParseKeyRecord","args":["a.b.ckey_name-1","İstanbul"]}
+{"fn":"ParseKeyRecord","args":["hello world","rl"]}
+{"fn":"ParseKeyRecord","args":["a:b:cemoji 👍🏽 mix","m"]}
+{"fn":"ParseKeyRecord","args":["line1\nline2","tab\tseparated"]}
+{"fn":"ParseKeyRecord","args":["ns:key.path日本語のテキスト","ΣΊΣΥΦΟΣ"]}
+{"fn":"ParseKeyRecord","args":["ns:key.path日本語のテキスト","ab"]}
+{"fn":"ParseKeyRecord","args":["Hello World","tab\tseparated"]}
+{"fn":"ParseKeyRecord","args":["emoji 👍🏽 mix","moji 👍🏽"]}
+{"fn":"ParseKeyRecord","args":["a..b","﻿bom"]}
+{"fn":"ParseKeyRecord","args":["日本語のテキスト","語"]}
+{"fn":"ParseKeyRecord","args":["src/a/b.ts","src/a/b.ts"]}
+{"fn":"ParseKeyRecord","args":["HELLO","L"]}
+{"fn":"ParseKeyRecord","args":["./x/**/*.json","a😀b😀c"]}
+{"fn":"ParseKeyRecord","args":["ΣΊΣΥΦΟΣa.b.c","Σa.b."]}
+{"fn":"ParseKeyRecord","args":["ΣΊΣΥΦΟΣ",".leading"]}
+{"fn":"ParseKeyRecord","args":["straßeünïcödé",""]}
+{"fn":"ParseKeyRecord","args":["İstanbul","b"]}
+{"fn":"ParseKeyRecord","args":["ünïcödé","n"]}
+{"fn":"ParseKeyRecord","args":["ns:key.path","é"]}
+{"fn":"ParseKeyRecord","args":[".leading","Hello World"]}
+{"fn":"ParseKeyRecord","args":["İstanbul","ns:key.path"]}
+{"fn":"ParseKeyRecord","args":["line1\nline2","ab"]}
+{"fn":"ParseKeyRecord","args":["İstanbul","é"]}
+{"fn":"ParseKeyRecord","args":["😀","é"]}
+{"fn":"ParseKeyRecord","args":["ll","hello"]}
+{"fn":"ParseKeyRecord","args":["a.b.c","日本語のテキスト"]}
+{"fn":"ParseKeyRecord","args":["a","ab"]}
+{"fn":"ParseKeyRecord","args":["abc","{name} has {count} items{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["Hello World","ΣΊΣΥΦΟΣ"]}
+{"fn":"ParseKeyRecord","args":["B","ab"]}
+{"fn":"ParseKeyRecord","args":["hello worldns:key.path","straße日本語のテキスト"]}
+{"fn":"ParseKeyRecord","args":["﻿bom.leading",":"]}
+{"fn":"ParseKeyRecord","args":["dé","ünïcödé"]}
+{"fn":"ParseKeyRecord","args":["😀","  padded  "]}
+{"fn":"ParseKeyRecord","args":["a:b:cHELLO","./x/**/*.json"]}
+{"fn":"ParseKeyRecord","args":["hello world","a😀b😀c"]}
+{"fn":"ParseKeyRecord","args":["a😀b😀c","B😀"]}
+{"fn":"ParseKeyRecord","args":["  padded  ","{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["éa.b.c",""]}
+{"fn":"ParseKeyRecord","args":["a..b","key_name-1"]}
+{"fn":"ParseKeyRecord","args":["﻿bom﻿bom","﻿bomline1\nline2"]}
+{"fn":"ParseKeyRecord","args":["","é"]}
+{"fn":"ParseKeyRecord","args":[":","a.b.c"]}
+{"fn":"ParseKeyRecord","args":["日本語のテキスト","hello world"]}
+{"fn":"ParseKeyRecord","args":["helloemoji 👍🏽 mix","tab\tseparated"]}
+{"fn":"ParseKeyRecord","args":["a.b.cab","HELLO"]}
+{"fn":"ParseKeyRecord","args":["😀HELLO","a😀b😀c"]}
+{"fn":"ParseKeyRecord","args":["İstanbul",":"]}
+{"fn":"ParseKeyRecord","args":["lead",".leadingns:key.path"]}
+{"fn":"ParseKeyRecord","args":["abc",":"]}
+{"fn":"ParseKeyRecord","args":["ΣΊΣΥΦΟΣabc","ab"]}
+{"fn":"ParseKeyRecord","args":["ab","a:b:c"]}
+{"fn":"ParseKeyRecord","args":["HELLO","key_name-1ab"]}
+{"fn":"ParseKeyRecord","args":["Hello World","a"]}
+{"fn":"ParseKeyRecord","args":["é","́"]}
+{"fn":"ParseKeyRecord","args":["AB","ab"]}
+{"fn":"ParseKeyRecord","args":["LO","hello"]}
+{"fn":"ParseKeyRecord","args":["a..bé","a.b.cab"]}
+{"fn":"ParseKeyRecord","args":["./x/**/*.json","日本語のテキストtab\tseparated"]}
+{"fn":"ParseKeyRecord","args":["c","ababc"]}
+{"fn":"ParseKeyRecord","args":["abc","a😀b😀c"]}
+{"fn":"ParseKeyRecord","args":["a:b:c","./x/**/*.json"]}
+{"fn":"ParseKeyRecord","args":[":","src/a/b.ts"]}
+{"fn":"ParseKeyRecord","args":["日本語のテキスト","テ"]}
+{"fn":"ParseKeyRecord","args":["Hello World","key_name-1"]}
+{"fn":"ParseKeyRecord","args":["trailing.abc",":"]}
+{"fn":"ParseKeyRecord","args":["trailing.","."]}
+{"fn":"ParseKeyRecord","args":["emoji 👍🏽 mixa..b","src/a/b.tsΣΊΣΥΦΟΣ"]}
+{"fn":"ParseKeyRecord","args":["line1\nline2","./x/**/*.json"]}
+{"fn":"ParseKeyRecord","args":["ns:key.path","a..b"]}
+{"fn":"ParseKeyRecord","args":["Hello World",""]}
+{"fn":"ParseKeyRecord","args":["abc","😀"]}
+{"fn":"ParseKeyRecord","args":["é😀",":emoji 👍🏽 mix"]}
+{"fn":"ParseKeyRecord","args":["","  padded  a:b:c"]}
+{"fn":"ParseKeyRecord","args":["ns:key.path","ünïcödé"]}
+{"fn":"ParseKeyRecord","args":["héllo wörld","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["👍🏽 thumbs","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["日本語","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["é","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["İstanbul","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["straße","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["ılık ırmak","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["👨‍👩‍👧 family","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["a b","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["ΣΊΣΥΦΟΣ","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["a😀b","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["﻿bom","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["a²b x½ y①","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["aⅠb Ⅻ","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["a𐐀b 𝐀bc","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["कि ٣٤","a{name} has {count} items"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","héllo wörld"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","👍🏽 thumbs"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","日本語"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT",""]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","é"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","İstanbul"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","straße"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","ılık ırmak"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","👨‍👩‍👧 family"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","a b"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","ΣΊΣΥΦΟΣ"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","a😀b"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","﻿bom"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","a²b x½ y①"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","aⅠb Ⅻ"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","a𐐀b 𝐀bc"]}
+{"fn":"ParseKeyRecord","args":["OUNT} IT","कि ٣٤"]}
+{"fn":"DecodeKeyRecord","args":["a😀b😀c"]}
+{"fn":"DecodeKeyRecord","args":["straße"]}
+{"fn":"DecodeKeyRecord","args":["abca..b"]}
+{"fn":"DecodeKeyRecord","args":["line1\nline2"]}
+{"fn":"DecodeKeyRecord","args":["abc"]}
+{"fn":"DecodeKeyRecord","args":["abcHELLO"]}
+{"fn":"DecodeKeyRecord","args":["😀"]}
+{"fn":"DecodeKeyRecord","args":["a:b:c"]}
+{"fn":"DecodeKeyRecord","args":["a..b"]}
+{"fn":"DecodeKeyRecord","args":["a.b.ca..b"]}
+{"fn":"DecodeKeyRecord","args":["Hello Worldhello"]}
+{"fn":"DecodeKeyRecord","args":["emoji 👍🏽 mix"]}
+{"fn":"DecodeKeyRecord","args":["İstanbul"]}
+{"fn":"DecodeKeyRecord","args":["HELLO"]}
+{"fn":"DecodeKeyRecord","args":["  padded  "]}
+{"fn":"DecodeKeyRecord","args":["trailing."]}
+{"fn":"DecodeKeyRecord","args":["key_name-1"]}
+{"fn":"DecodeKeyRecord","args":["hello world"]}
+{"fn":"DecodeKeyRecord","args":["tab\tseparatedünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["HELLO﻿bom"]}
+{"fn":"DecodeKeyRecord","args":["straßea:b:c"]}
+{"fn":"DecodeKeyRecord","args":["./x/**/*.json"]}
+{"fn":"DecodeKeyRecord","args":["straßens:key.path"]}
+{"fn":"DecodeKeyRecord","args":["ΣΊΣΥΦΟΣ"]}
+{"fn":"DecodeKeyRecord","args":["a😀b😀cünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["tab\tseparated"]}
+{"fn":"DecodeKeyRecord","args":["a"]}
+{"fn":"DecodeKeyRecord","args":[".leading"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} items"]}
+{"fn":"DecodeKeyRecord","args":["a.b.c"]}
+{"fn":"DecodeKeyRecord","args":["HELLOİstanbul"]}
+{"fn":"DecodeKeyRecord","args":["HELLOemoji 👍🏽 mix"]}
+{"fn":"DecodeKeyRecord","args":["ns:key.path"]}
+{"fn":"DecodeKeyRecord","args":["ab"]}
+{"fn":"DecodeKeyRecord","args":["straßea..b"]}
+{"fn":"DecodeKeyRecord","args":["ahello"]}
+{"fn":"DecodeKeyRecord","args":["HELLOa"]}
+{"fn":"DecodeKeyRecord","args":["﻿bom"]}
+{"fn":"DecodeKeyRecord","args":["日本語のテキストİstanbul"]}
+{"fn":"DecodeKeyRecord","args":["hello"]}
+{"fn":"DecodeKeyRecord","args":["a..bstraße"]}
+{"fn":"DecodeKeyRecord","args":["  padded    padded  "]}
+{"fn":"DecodeKeyRecord","args":["a.b.c:"]}
+{"fn":"DecodeKeyRecord","args":["a😀b😀cstraße"]}
+{"fn":"DecodeKeyRecord","args":["ünïcödéa😀b😀c"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} itemsünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["  padded  straße"]}
+{"fn":"DecodeKeyRecord","args":["Hello World"]}
+{"fn":"DecodeKeyRecord","args":["日本語のテキスト"]}
+{"fn":"DecodeKeyRecord","args":["a.b.c{name} has {count} items"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} itemstrailing."]}
+{"fn":"DecodeKeyRecord","args":["aemoji 👍🏽 mix"]}
+{"fn":"DecodeKeyRecord","args":[":"]}
+{"fn":"DecodeKeyRecord","args":["src/a/b.ts"]}
+{"fn":"DecodeKeyRecord","args":["﻿bom  padded  "]}
+{"fn":"DecodeKeyRecord","args":[""]}
+{"fn":"DecodeKeyRecord","args":["key_name-1{name} has {count} items"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} items日本語のテキスト"]}
+{"fn":"DecodeKeyRecord","args":["é"]}
+{"fn":"DecodeKeyRecord","args":["ünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["  padded  Hello World"]}
+{"fn":"DecodeKeyRecord","args":[".leadinga"]}
+{"fn":"DecodeKeyRecord","args":["ünïcödésrc/a/b.ts"]}
+{"fn":"DecodeKeyRecord","args":["emoji 👍🏽 mixtab\tseparated"]}
+{"fn":"DecodeKeyRecord","args":["./x/**/*.jsonHello World"]}
+{"fn":"DecodeKeyRecord","args":["line1\nline2ünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} items{name} has {count} items"]}
+{"fn":"DecodeKeyRecord","args":["﻿bomtrailing."]}
+{"fn":"DecodeKeyRecord","args":["日本語のテキスト﻿bom"]}
+{"fn":"DecodeKeyRecord","args":["﻿bomkey_name-1"]}
+{"fn":"DecodeKeyRecord","args":["asrc/a/b.ts"]}
+{"fn":"DecodeKeyRecord","args":["ΣΊΣΥΦΟΣ日本語のテキスト"]}
+{"fn":"DecodeKeyRecord","args":["trailing.ab"]}
+{"fn":"DecodeKeyRecord","args":["a..bhello"]}
+{"fn":"DecodeKeyRecord","args":["a😀b😀c  padded  "]}
+{"fn":"DecodeKeyRecord","args":["HELLOΣΊΣΥΦΟΣ"]}
+{"fn":"DecodeKeyRecord","args":["ΣΊΣΥΦΟΣtrailing."]}
+{"fn":"DecodeKeyRecord","args":["straße😀"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} itemsé"]}
+{"fn":"DecodeKeyRecord","args":[":tab\tseparated"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} itemsline1\nline2"]}
+{"fn":"DecodeKeyRecord","args":["a:b:c  padded  "]}
+{"fn":"DecodeKeyRecord","args":["日本語のテキストünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["line1\nline2./x/**/*.json"]}
+{"fn":"DecodeKeyRecord","args":["a.b.c.leading"]}
+{"fn":"DecodeKeyRecord","args":["İstanbula:b:c"]}
+{"fn":"DecodeKeyRecord","args":["straßehello world"]}
+{"fn":"DecodeKeyRecord","args":["src/a/b.ts.leading"]}
+{"fn":"DecodeKeyRecord","args":["İstanbulhello"]}
+{"fn":"DecodeKeyRecord","args":["a😀b😀c﻿bom"]}
+{"fn":"DecodeKeyRecord","args":["abİstanbul"]}
+{"fn":"DecodeKeyRecord","args":["ΣΊΣΥΦΟΣhello"]}
+{"fn":"DecodeKeyRecord","args":["straße:"]}
+{"fn":"DecodeKeyRecord","args":["a..ba..b"]}
+{"fn":"DecodeKeyRecord","args":["line1\nline2Hello World"]}
+{"fn":"DecodeKeyRecord","args":[".leading:"]}
+{"fn":"DecodeKeyRecord","args":["ünïcödékey_name-1"]}
+{"fn":"DecodeKeyRecord","args":["abcHello World"]}
+{"fn":"DecodeKeyRecord","args":["abca.b.c"]}
+{"fn":"DecodeKeyRecord","args":["emoji 👍🏽 mixabc"]}
+{"fn":"DecodeKeyRecord","args":["éa:b:c"]}
+{"fn":"DecodeKeyRecord","args":["ns:key.pathline1\nline2"]}
+{"fn":"DecodeKeyRecord","args":["helloünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["  padded  src/a/b.ts"]}
+{"fn":"DecodeKeyRecord","args":["  padded  hello world"]}
+{"fn":"DecodeKeyRecord","args":["  padded  key_name-1"]}
+{"fn":"DecodeKeyRecord","args":[":.leading"]}
+{"fn":"DecodeKeyRecord","args":["straßehello"]}
+{"fn":"DecodeKeyRecord","args":["a..bline1\nline2"]}
+{"fn":"DecodeKeyRecord","args":["tab\tseparated﻿bom"]}
+{"fn":"DecodeKeyRecord","args":["./x/**/*.jsonkey_name-1"]}
+{"fn":"DecodeKeyRecord","args":["src/a/b.tsünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["İstanbula..b"]}
+{"fn":"DecodeKeyRecord","args":["abcab"]}
+{"fn":"DecodeKeyRecord","args":["aa.b.c"]}
+{"fn":"DecodeKeyRecord","args":["日本語のテキストstraße"]}
+{"fn":"DecodeKeyRecord","args":["key_name-1  padded  "]}
+{"fn":"DecodeKeyRecord","args":["İstanbul:"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} itemskey_name-1"]}
+{"fn":"DecodeKeyRecord","args":["a😀b😀ca:b:c"]}
+{"fn":"DecodeKeyRecord","args":["straßeemoji 👍🏽 mix"]}
+{"fn":"DecodeKeyRecord","args":["src/a/b.tsabc"]}
+{"fn":"DecodeKeyRecord","args":["src/a/b.ts  padded  "]}
+{"fn":"DecodeKeyRecord","args":["hello world  padded  "]}
+{"fn":"DecodeKeyRecord","args":["trailing.hello world"]}
+{"fn":"DecodeKeyRecord","args":["straßestraße"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} itemsa..b"]}
+{"fn":"DecodeKeyRecord","args":["helloHello World"]}
+{"fn":"DecodeKeyRecord","args":["aünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["abtrailing."]}
+{"fn":"DecodeKeyRecord","args":["ΣΊΣΥΦΟΣemoji 👍🏽 mix"]}
+{"fn":"DecodeKeyRecord","args":["日本語のテキストhello world"]}
+{"fn":"DecodeKeyRecord","args":["hello worldemoji 👍🏽 mix"]}
+{"fn":"DecodeKeyRecord","args":["./x/**/*.jsontrailing."]}
+{"fn":"DecodeKeyRecord","args":["İstanbulsrc/a/b.ts"]}
+{"fn":"DecodeKeyRecord","args":["ΣΊΣΥΦΟΣa:b:c"]}
+{"fn":"DecodeKeyRecord","args":["emoji 👍🏽 mixkey_name-1"]}
+{"fn":"DecodeKeyRecord","args":["a:b:cHello World"]}
+{"fn":"DecodeKeyRecord","args":["HELLOtrailing."]}
+{"fn":"DecodeKeyRecord","args":["éline1\nline2"]}
+{"fn":"DecodeKeyRecord","args":["İstanbulab"]}
+{"fn":"DecodeKeyRecord","args":["aba..b"]}
+{"fn":"DecodeKeyRecord","args":["key_name-1😀"]}
+{"fn":"DecodeKeyRecord","args":["ΣΊΣΥΦΟΣé"]}
+{"fn":"DecodeKeyRecord","args":["key_name-1trailing."]}
+{"fn":"DecodeKeyRecord","args":["emoji 👍🏽 mixé"]}
+{"fn":"DecodeKeyRecord","args":["Hello Worldline1\nline2"]}
+{"fn":"DecodeKeyRecord","args":["trailing.ünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["./x/**/*.jsona:b:c"]}
+{"fn":"DecodeKeyRecord","args":["a:b:c{name} has {count} items"]}
+{"fn":"DecodeKeyRecord","args":["straßeΣΊΣΥΦΟΣ"]}
+{"fn":"DecodeKeyRecord","args":["  padded  .leading"]}
+{"fn":"DecodeKeyRecord","args":["😀hello world"]}
+{"fn":"DecodeKeyRecord","args":["key_name-1HELLO"]}
+{"fn":"DecodeKeyRecord","args":["key_name-1Hello World"]}
+{"fn":"DecodeKeyRecord","args":[".leadinghello"]}
+{"fn":"DecodeKeyRecord","args":["a..bΣΊΣΥΦΟΣ"]}
+{"fn":"DecodeKeyRecord","args":["ΣΊΣΥΦΟΣline1\nline2"]}
+{"fn":"DecodeKeyRecord","args":["日本語のテキストa:b:c"]}
+{"fn":"DecodeKeyRecord","args":["a:b:ctab\tseparated"]}
+{"fn":"DecodeKeyRecord","args":["Hello WorldΣΊΣΥΦΟΣ"]}
+{"fn":"DecodeKeyRecord","args":["{name} has {count} itemsab"]}
+{"fn":"DecodeKeyRecord","args":["helloΣΊΣΥΦΟΣ"]}
+{"fn":"DecodeKeyRecord","args":["﻿bomHello World"]}
+{"fn":"DecodeKeyRecord","args":["key_name-1ünïcödé"]}
+{"fn":"DecodeKeyRecord","args":["﻿bomsrc/a/b.ts"]}
+{"fn":"DecodeKeyRecord","args":[".leadingsrc/a/b.ts"]}
+{"fn":"DecodeKeyRecord","args":["hello日本語のテキスト"]}
+{"fn":"DecodeKeyRecord","args":["./x/**/*.jsonemoji 👍🏽 mix"]}
+{"fn":"DecodeKeyRecord","args":["ünïcödéline1\nline2"]}
+{"fn":"DecodeKeyRecord","args":["ns:key.path日本語のテキスト"]}
+{"fn":"DecodeKeyRecord","args":["tab\tseparated{name} has {count} items"]}
+{"fn":"DecodeKeyRecord","args":["İstanbul  padded  "]}
+{"fn":"DecodeKeyRecord","args":["abca:b:c"]}
+{"fn":"DecodeKeyRecord","args":["a😀b😀cline1\nline2"]}
+{"fn":"DecodeKeyRecord","args":["😀ab"]}
+{"fn":"DecodeKeyRecord","args":["a.b.ca.b.c"]}
+{"fn":"DecodeKeyRecord","args":["line1\nline2HELLO"]}
+{"fn":"DecodeKeyRecord","args":["a..bé"]}
+{"fn":"DecodeKeyRecord","args":["日本語のテキストé"]}
+{"fn":"DecodeKeyRecord","args":["İstanbula😀b😀c"]}
+{"fn":"DecodeKeyRecord","args":["hellotab\tseparated"]}
+{"fn":"DecodeKeyRecord","args":["src/a/b.ts😀"]}
+{"fn":"DecodeKeyRecord","args":["emoji 👍🏽 mixa"]}
+{"fn":"DecodeKeyRecord","args":["line1\nline2a..b"]}
+{"fn":"DecodeKeyRecord","args":["tab\tseparateda"]}
+{"fn":"DecodeKeyRecord","args":[".leadingtab\tseparated"]}
+{"fn":"DecodeKeyRecord","args":["trailing.é"]}
+{"fn":"DecodeKeyRecord","args":["emoji 👍🏽 mixΣΊΣΥΦΟΣ"]}
+{"fn":"DecodeKeyRecord","args":["  padded  a"]}
+{"fn":"DecodeKeyRecord","args":["ab﻿bom"]}
+{"fn":"DecodeKeyRecord","args":["İstanbul{name} has {count} items"]}
+{"fn":"DecodeKeyRecord","args":["﻿bomé"]}
+{"fn":"DecodeKeyRecord","args":["abc.leading"]}
+{"fn":"DecodeKeyRecord","args":["./x/**/*.jsonİstanbul"]}
+{"fn":"DecodeKeyRecord","args":[":ab"]}
+{"fn":"DecodeKeyRecord","args":["a:b:cabc"]}
+{"fn":"DecodeKeyRecord","args":["emoji 👍🏽 mixab"]}
+{"fn":"DecodeKeyRecord","args":["hellosrc/a/b.ts"]}
+{"fn":"DecodeKeyRecord","args":["./x/**/*.json{name} has {count} items"]}
+{"fn":"DecodeKeyRecord","args":["héllo wörld"]}
+{"fn":"DecodeKeyRecord","args":["👍🏽 thumbs"]}
+{"fn":"DecodeKeyRecord","args":["日本語"]}
+{"fn":"DecodeKeyRecord","args":["ılık ırmak"]}
+{"fn":"DecodeKeyRecord","args":["👨‍👩‍👧 family"]}
+{"fn":"DecodeKeyRecord","args":["a b"]}
+{"fn":"DecodeKeyRecord","args":["a😀b"]}
+{"fn":"DecodeKeyRecord","args":["a²b x½ y①"]}
+{"fn":"DecodeKeyRecord","args":["aⅠb Ⅻ"]}
+{"fn":"DecodeKeyRecord","args":["a𐐀b 𝐀bc"]}
+{"fn":"DecodeKeyRecord","args":["कि ٣٤"]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"line1\nline2a.b.c","signing_key":[],"encryption_key":[255],"signature":[100]}]}
+{"fn":"KeyRecordPublicKey","args":[{"a":"b"}]}
+{"fn":"KeyRecordPublicKey","args":[{"a":{"b":"c"}}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"straße日本語のテキスト","signing_key":[255,7],"encryption_key":[2],"signature":[255]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"{name} has {count} items","signing_key":[],"encryption_key":[],"signature":[2]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"é","signing_key":[],"encryption_key":[100,0],"signature":[2]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"aHello World","signing_key":[],"encryption_key":[100,255],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"a:b:c","signing_key":[42,7,100],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"  padded  ﻿bom","signing_key":[255,0],"encryption_key":[],"signature":[7,100,7]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"hello world","signing_key":[],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"﻿bom","signing_key":[],"encryption_key":[255],"signature":[0,42,1]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"😀","signing_key":[],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"key_name-1","signing_key":[],"encryption_key":[2],"signature":[42,7]}]}
+{"fn":"KeyRecordPublicKey","args":[{}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"﻿bom","signing_key":[],"encryption_key":[],"signature":[7,1]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"","signing_key":[2,7,100],"encryption_key":[],"signature":[100]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"a","signing_key":[2],"encryption_key":[],"signature":[2]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":":a.b.c","signing_key":[100,2,1],"encryption_key":[0],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"abc","signing_key":[],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"emoji 👍🏽 mix","signing_key":[],"encryption_key":[0],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[null]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"hello world","signing_key":[0],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"trailing.","signing_key":[],"encryption_key":[1,255],"signature":[255]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"Hello World","signing_key":[255,100,7],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"ΣΊΣΥΦΟΣ","signing_key":[1,0],"encryption_key":[7],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"a😀b😀c","signing_key":[],"encryption_key":[],"signature":[1]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"straße","signing_key":[2],"encryption_key":[],"signature":[100,7]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"abc","signing_key":[],"encryption_key":[1],"signature":[2,7]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"é","signing_key":[1],"encryption_key":[0,255],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"a..b","signing_key":[0],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"trailing.","signing_key":[],"encryption_key":[2],"signature":[100,7,255]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"  padded  ünïcödé","signing_key":[],"encryption_key":[0,42],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"ab","signing_key":[42],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"﻿bom  padded  ","signing_key":[],"encryption_key":[],"signature":[42]}]}
+{"fn":"KeyRecordPublicKey","args":[{"uid":"{name} has {count} items","signing_key":[2,255,1],"encryption_key":[1],"signature":[2]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"./x/**/*.json","signing_key":[],"encryption_key":[],"signature":[1]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"tab\tseparated","signing_key":[],"encryption_key":[7,42,255],"signature":[2]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"ns:key.path","signing_key":[],"encryption_key":[],"signature":[42,255,100]}]}
+{"fn":"KeyRecordFingerprint","args":[{"a":{"b":"c"}}]}
+{"fn":"KeyRecordFingerprint","args":[null]}
+{"fn":"KeyRecordFingerprint","args":[{}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"é","signing_key":[],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"Hello World","signing_key":[42],"encryption_key":[255,42],"signature":[1]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"line1\nline2","signing_key":[7],"encryption_key":[0,1,42],"signature":[0]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"İstanbul","signing_key":[2],"encryption_key":[7],"signature":[2,1]}]}
+{"fn":"KeyRecordFingerprint","args":[{"a":"b"}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"ünïcödé","signing_key":[255,2],"encryption_key":[0],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"abc日本語のテキスト","signing_key":[1],"encryption_key":[0],"signature":[100,255]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"a:b:c","signing_key":[],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"ns:key.path","signing_key":[255],"encryption_key":[2,2],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"absrc/a/b.ts","signing_key":[42,100],"encryption_key":[1],"signature":[100]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"İstanbul","signing_key":[0,1],"encryption_key":[],"signature":[1]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"abc","signing_key":[100],"encryption_key":[2],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"ab","signing_key":[42],"encryption_key":[],"signature":[100,100]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"src/a/b.ts","signing_key":[],"encryption_key":[],"signature":[42,0]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"trailing.a..b","signing_key":[],"encryption_key":[42,1],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"a","signing_key":[255,100],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"straße","signing_key":[100,1],"encryption_key":[255],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"ab","signing_key":[],"encryption_key":[100,0],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"tab\tseparated😀","signing_key":[7],"encryption_key":[],"signature":[]}]}
+{"fn":"KeyRecordFingerprint","args":[{"uid":"a","signing_key":[255,7,100],"encryption_key":[42,42],"signature":[1,0,0]}]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["﻿bom","{name} has {count} itemsünïcödé"]}
+{"fn":"FingerprintCertifiesUID","args":["hello","﻿bom"]}
+{"fn":"FingerprintCertifiesUID","args":["ΣΊΣΥΦΟΣ","HELLO"]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1","a"]}
+{"fn":"FingerprintCertifiesUID","args":["ng.","trailing."]}
+{"fn":"FingerprintCertifiesUID","args":["a.b.c😀","a.b.c😀"]}
+{"fn":"FingerprintCertifiesUID","args":["😀","tab\tseparated"]}
+{"fn":"FingerprintCertifiesUID","args":["src/a/b.ts","ΣΊΣΥΦΟΣ"]}
+{"fn":"FingerprintCertifiesUID","args":["ab","./x/**/*.json"]}
+{"fn":"FingerprintCertifiesUID","args":["ns:key.path","  padded  "]}
+{"fn":"FingerprintCertifiesUID","args":["tab\tseparated","at"]}
+{"fn":"FingerprintCertifiesUID","args":["straße","é"]}
+{"fn":"FingerprintCertifiesUID","args":["İstanbul","emoji 👍🏽 mix日本語のテキスト"]}
+{"fn":"FingerprintCertifiesUID","args":["é",""]}
+{"fn":"FingerprintCertifiesUID","args":["line1\nline2","日本語のテキスト"]}
+{"fn":"FingerprintCertifiesUID","args":["İstanbul","a😀b😀cline1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["İstanbul","./x/**/*.json"]}
+{"fn":"FingerprintCertifiesUID","args":["trailing.","  padded  "]}
+{"fn":"FingerprintCertifiesUID","args":["a","key_name-1"]}
+{"fn":"FingerprintCertifiesUID","args":["HELLOns:key.path","a:b:c"]}
+{"fn":"FingerprintCertifiesUID","args":["a.b.c","hello worldtrailing."]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1","./x/**/*.json"]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1.leading","İstanbula.b.c"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","日本語のテキスト"]}
+{"fn":"FingerprintCertifiesUID","args":[":","日本語のテキスト"]}
+{"fn":"FingerprintCertifiesUID","args":["hello",".leading"]}
+{"fn":"FingerprintCertifiesUID","args":["hello","a:b:c"]}
+{"fn":"FingerprintCertifiesUID","args":["  padded  ","a"]}
+{"fn":"FingerprintCertifiesUID","args":[".leading",".leadinga.b.c"]}
+{"fn":"FingerprintCertifiesUID","args":["hello","ab"]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1","trailing."]}
+{"fn":"FingerprintCertifiesUID","args":["😀",".leading"]}
+{"fn":"FingerprintCertifiesUID","args":["Hello WorldHELLO","a..b"]}
+{"fn":"FingerprintCertifiesUID","args":["😀","a.b.c"]}
+{"fn":"FingerprintCertifiesUID","args":[".","a..b"]}
+{"fn":"FingerprintCertifiesUID","args":["é","straße"]}
+{"fn":"FingerprintCertifiesUID","args":["straße","a..b"]}
+{"fn":"FingerprintCertifiesUID","args":["emoji 👍🏽 mix","  padded  "]}
+{"fn":"FingerprintCertifiesUID","args":["abc","😀a"]}
+{"fn":"FingerprintCertifiesUID","args":["a.b.c","tab\tseparated"]}
+{"fn":"FingerprintCertifiesUID","args":["é","{name} has {count} itemshello world"]}
+{"fn":"FingerprintCertifiesUID","args":["hello world","ünïcödé"]}
+{"fn":"FingerprintCertifiesUID","args":["﻿bom","a..b"]}
+{"fn":"FingerprintCertifiesUID","args":["a.b.c","straßea:b:c"]}
+{"fn":"FingerprintCertifiesUID","args":["tab\tseparated﻿bom",".leading"]}
+{"fn":"FingerprintCertifiesUID","args":["src/a/b.ts","hello world"]}
+{"fn":"FingerprintCertifiesUID","args":["u","İstanbul"]}
+{"fn":"FingerprintCertifiesUID","args":["a..b","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["abc","﻿bom"]}
+{"fn":"FingerprintCertifiesUID","args":["line1\nline2","abc"]}
+{"fn":"FingerprintCertifiesUID","args":["line1\nline2","n"]}
+{"fn":"FingerprintCertifiesUID","args":["hello world","a.b.c"]}
+{"fn":"FingerprintCertifiesUID","args":["EA",".leading"]}
+{"fn":"FingerprintCertifiesUID","args":["abc","a"]}
+{"fn":"FingerprintCertifiesUID","args":["ΣΊΣΥΦΟΣ","hello"]}
+{"fn":"FingerprintCertifiesUID","args":["straß","straße"]}
+{"fn":"FingerprintCertifiesUID","args":["line1\nline2",":src/a/b.ts"]}
+{"fn":"FingerprintCertifiesUID","args":["a..b",".leading"]}
+{"fn":"FingerprintCertifiesUID","args":["é","́"]}
+{"fn":"FingerprintCertifiesUID","args":["﻿bom","hello world  padded  "]}
+{"fn":"FingerprintCertifiesUID","args":["  padded  ","ΣΊΣΥΦΟΣ"]}
+{"fn":"FingerprintCertifiesUID","args":["ab","key_name-1"]}
+{"fn":"FingerprintCertifiesUID","args":["﻿bom﻿bom","o"]}
+{"fn":"FingerprintCertifiesUID","args":["ns:key.path","hello"]}
+{"fn":"FingerprintCertifiesUID","args":["İstanbul","a.b.c"]}
+{"fn":"FingerprintCertifiesUID","args":["hello","./x/**/*.json"]}
+{"fn":"FingerprintCertifiesUID","args":["HELLO","﻿bom"]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1","ünïcödé"]}
+{"fn":"FingerprintCertifiesUID","args":["*/*.json","./x/**/*.json"]}
+{"fn":"FingerprintCertifiesUID","args":["a.b.cab","ab"]}
+{"fn":"FingerprintCertifiesUID","args":["ME-","key_name-1"]}
+{"fn":"FingerprintCertifiesUID","args":["trailing.","src/a/b.ts"]}
+{"fn":"FingerprintCertifiesUID","args":["src/a/b.ts","abc"]}
+{"fn":"FingerprintCertifiesUID","args":["line1\nline2","ünïcödésrc/a/b.ts"]}
+{"fn":"FingerprintCertifiesUID","args":["﻿bomline1\nline2","in"]}
+{"fn":"FingerprintCertifiesUID","args":["ns:key.path","tab\tseparated"]}
+{"fn":"FingerprintCertifiesUID","args":["a.b.c","Hello World"]}
+{"fn":"FingerprintCertifiesUID","args":["ünïcödé","a..b.leading"]}
+{"fn":"FingerprintCertifiesUID","args":["Hello World",".leadingkey_name-1"]}
+{"fn":"FingerprintCertifiesUID","args":["src/a/b.tshello","a.b.c"]}
+{"fn":"FingerprintCertifiesUID","args":["{name} has {cou","{name} has {count} items"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","a:b:c"]}
+{"fn":"FingerprintCertifiesUID","args":["line1\nline2","ab"]}
+{"fn":"FingerprintCertifiesUID","args":["Hello World","é"]}
+{"fn":"FingerprintCertifiesUID","args":[".leading","a..b"]}
+{"fn":"FingerprintCertifiesUID","args":["éline1\nline2","abc"]}
+{"fn":"FingerprintCertifiesUID","args":["{name} has {count} items","S {COUNT"]}
+{"fn":"FingerprintCertifiesUID","args":["emoji 👍🏽 mix","hello world"]}
+{"fn":"FingerprintCertifiesUID","args":["trailing.a😀b😀c","c"]}
+{"fn":"FingerprintCertifiesUID","args":["日本語のテキスト","日本語のテキスト"]}
+{"fn":"FingerprintCertifiesUID","args":["ΦΟ","ΣΊΣΥΦΟΣ"]}
+{"fn":"FingerprintCertifiesUID","args":["straßeHello World","line1\nline2key_name-1"]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1","_NAME"]}
+{"fn":"FingerprintCertifiesUID","args":["﻿bom","hellons:key.path"]}
+{"fn":"FingerprintCertifiesUID","args":["Hello World","l"]}
+{"fn":"FingerprintCertifiesUID","args":["./x/**/*.json","./x/*"]}
+{"fn":"FingerprintCertifiesUID","args":[".leading","hello world"]}
+{"fn":"FingerprintCertifiesUID","args":["RAILI","trailing."]}
+{"fn":"FingerprintCertifiesUID","args":["M","﻿bom"]}
+{"fn":"FingerprintCertifiesUID","args":["日本語のテキスト","{name} has {count} items"]}
+{"fn":"FingerprintCertifiesUID","args":[":","Hello World"]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1","hello"]}
+{"fn":"FingerprintCertifiesUID","args":["日本語のテキストstraße","a:b:c"]}
+{"fn":"FingerprintCertifiesUID","args":["{name} has {count} items","HAS {COUNT} IT"]}
+{"fn":"FingerprintCertifiesUID","args":[":","helloünïcödé"]}
+{"fn":"FingerprintCertifiesUID","args":[".leading","a"]}
+{"fn":"FingerprintCertifiesUID","args":["İstanbul  padded  ","hello"]}
+{"fn":"FingerprintCertifiesUID","args":["ΣΊΣΥΦΟΣ",".leading"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c😀","key_name-1"]}
+{"fn":"FingerprintCertifiesUID","args":["  padded  ","a.b.c﻿bom"]}
+{"fn":"FingerprintCertifiesUID","args":["a😀b😀c","tab\tseparatedHELLO"]}
+{"fn":"FingerprintCertifiesUID","args":["an","key_name-1İstanbul"]}
+{"fn":"FingerprintCertifiesUID","args":["trailing.","{name} has {count} items"]}
+{"fn":"FingerprintCertifiesUID","args":["","straße"]}
+{"fn":"FingerprintCertifiesUID","args":["a😀b😀c","hello world"]}
+{"fn":"FingerprintCertifiesUID","args":["ab","😀abc"]}
+{"fn":"FingerprintCertifiesUID","args":["ABC","abc"]}
+{"fn":"FingerprintCertifiesUID","args":["ED ","  padded  "]}
+{"fn":"FingerprintCertifiesUID","args":["ünïcödé","a"]}
+{"fn":"FingerprintCertifiesUID","args":[":",":"]}
+{"fn":"FingerprintCertifiesUID","args":["aba:b:c","./x/**/*.jsonHello World"]}
+{"fn":"FingerprintCertifiesUID","args":["ns:key.path","a..b"]}
+{"fn":"FingerprintCertifiesUID","args":["İST","İstanbul"]}
+{"fn":"FingerprintCertifiesUID","args":["tab\tseparatedİstanbul","Hello World"]}
+{"fn":"FingerprintCertifiesUID","args":["a","A"]}
+{"fn":"FingerprintCertifiesUID","args":["ünïcödé","{name} has {count} items"]}
+{"fn":"FingerprintCertifiesUID","args":[".leading","a😀b😀c"]}
+{"fn":"FingerprintCertifiesUID","args":["ab","./x/**/*.jsonab"]}
+{"fn":"FingerprintCertifiesUID","args":["tab\tseparated","ns:key.path"]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1a:b:c","﻿bom"]}
+{"fn":"FingerprintCertifiesUID","args":["src/a/b.ts","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["a.b.c","trailing."]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1é","tab\tseparatedΣΊΣΥΦΟΣ"]}
+{"fn":"FingerprintCertifiesUID","args":["helloa:b:c","a:b:c"]}
+{"fn":"FingerprintCertifiesUID","args":["ns:key.path","HELLO"]}
+{"fn":"FingerprintCertifiesUID","args":["src/a/b.ts","c/a/b.ts"]}
+{"fn":"FingerprintCertifiesUID","args":["ctrail","a.b.ctrailing."]}
+{"fn":"FingerprintCertifiesUID","args":["ab","b"]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1","hello world😀"]}
+{"fn":"FingerprintCertifiesUID","args":["é","É"]}
+{"fn":"FingerprintCertifiesUID","args":["1\nlin","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["bu","İstanbul"]}
+{"fn":"FingerprintCertifiesUID","args":["emoji 👍🏽 mix",":"]}
+{"fn":"FingerprintCertifiesUID","args":["ünïcödékey_name-1",":"]}
+{"fn":"FingerprintCertifiesUID","args":["abcünïcödé","./x/**/*.json"]}
+{"fn":"FingerprintCertifiesUID","args":["﻿bom","a:b:c"]}
+{"fn":"FingerprintCertifiesUID","args":["n",".leading"]}
+{"fn":"FingerprintCertifiesUID","args":["hello","lo"]}
+{"fn":"FingerprintCertifiesUID","args":[":","a"]}
+{"fn":"FingerprintCertifiesUID","args":["rl","hellohello world"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","c"]}
+{"fn":"FingerprintCertifiesUID","args":["a","a"]}
+{"fn":"FingerprintCertifiesUID","args":["line1\nline2","hello"]}
+{"fn":"FingerprintCertifiesUID","args":["{name} has {count} items","emoji 👍🏽 mix"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:ctrailing.","ab"]}
+{"fn":"FingerprintCertifiesUID","args":["{name} has {count} items","a:b:c"]}
+{"fn":"FingerprintCertifiesUID","args":["h","ans:key.path"]}
+{"fn":"FingerprintCertifiesUID","args":["ab","trailing."]}
+{"fn":"FingerprintCertifiesUID","args":["{name} has {count} items","has {count} i"]}
+{"fn":"FingerprintCertifiesUID","args":["straße",""]}
+{"fn":"FingerprintCertifiesUID","args":["trailing.","hello"]}
+{"fn":"FingerprintCertifiesUID","args":["hello","  padded  "]}
+{"fn":"FingerprintCertifiesUID","args":["é","日本語のテキスト"]}
+{"fn":"FingerprintCertifiesUID","args":["raße","straße"]}
+{"fn":"FingerprintCertifiesUID","args":["é.leading","日本語のテキスト"]}
+{"fn":"FingerprintCertifiesUID","args":["ΣΊΣΥΦΟΣline1\nline2","ns:key.path"]}
+{"fn":"FingerprintCertifiesUID","args":["hello","ünïcödé"]}
+{"fn":"FingerprintCertifiesUID","args":[" ","emoji 👍🏽 mix"]}
+{"fn":"FingerprintCertifiesUID","args":[":","ünïcödéhello"]}
+{"fn":"FingerprintCertifiesUID","args":["日本語のテキスト😀","  padded  "]}
+{"fn":"FingerprintCertifiesUID","args":["ab","ab"]}
+{"fn":"FingerprintCertifiesUID","args":[":  padded  ","  padded  "]}
+{"fn":"FingerprintCertifiesUID","args":["😀","éline1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["tab\tseparated","b\ts"]}
+{"fn":"FingerprintCertifiesUID","args":["Hello World","llo Wo"]}
+{"fn":"FingerprintCertifiesUID","args":["Hello World","{name} has {count} items"]}
+{"fn":"FingerprintCertifiesUID","args":[":","tab\tseparated"]}
+{"fn":"FingerprintCertifiesUID","args":[".leading","ΣΊΣΥΦΟΣ"]}
+{"fn":"FingerprintCertifiesUID","args":["a","a.b.ctab\tseparated"]}
+{"fn":"FingerprintCertifiesUID","args":["trailing.hello world",".leading"]}
+{"fn":"FingerprintCertifiesUID","args":["ns:key.path","path"]}
+{"fn":"FingerprintCertifiesUID","args":["a😀b😀c😀",""]}
+{"fn":"FingerprintCertifiesUID","args":["ns:key.path","h"]}
+{"fn":"FingerprintCertifiesUID","args":[":","key_name-1"]}
+{"fn":"FingerprintCertifiesUID","args":["ab","İstanbul"]}
+{"fn":"FingerprintCertifiesUID","args":["hello world","key_name-1"]}
+{"fn":"FingerprintCertifiesUID","args":["語のテ","日本語のテキスト"]}
+{"fn":"FingerprintCertifiesUID","args":[".leading","ünïcödé"]}
+{"fn":"FingerprintCertifiesUID","args":["İstanbul","a:b:c"]}
+{"fn":"FingerprintCertifiesUID","args":["hello","src/a/b.ts"]}
+{"fn":"FingerprintCertifiesUID","args":["😀","a😀b😀c"]}
+{"fn":"FingerprintCertifiesUID","args":["a😀b😀c","a😀"]}
+{"fn":"FingerprintCertifiesUID","args":["abc","key_name-1"]}
+{"fn":"FingerprintCertifiesUID","args":["  ","  padded  "]}
+{"fn":"FingerprintCertifiesUID","args":["hello world","ab"]}
+{"fn":"FingerprintCertifiesUID","args":["key_name-1","trailing.é"]}
+{"fn":"FingerprintCertifiesUID","args":["g","trailing."]}
+{"fn":"FingerprintCertifiesUID","args":["straße","str"]}
+{"fn":"FingerprintCertifiesUID","args":["","a"]}
+{"fn":"FingerprintCertifiesUID","args":["héllo wörld","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["👍🏽 thumbs","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["日本語","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["é","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["İstanbul","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["straße","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["ılık ırmak","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["👨‍👩‍👧 family","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["a b","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["ΣΊΣΥΦΟΣ","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["a😀b","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["﻿bom","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["a²b x½ y①","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["aⅠb Ⅻ","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["a𐐀b 𝐀bc","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["कि ٣٤","line1\nline2"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","héllo wörld"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","👍🏽 thumbs"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","日本語"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c",""]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","é"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","İstanbul"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","straße"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","ılık ırmak"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","👨‍👩‍👧 family"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","a b"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","ΣΊΣΥΦΟΣ"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","a😀b"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","﻿bom"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","a²b x½ y①"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","aⅠb Ⅻ"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","a𐐀b 𝐀bc"]}
+{"fn":"FingerprintCertifiesUID","args":["a:b:c","कि ٣٤"]}

@@ -267,6 +267,189 @@ The unit stays in lane C. A Go program outside the package meets the same
 limit there; `generator_test.go`, inside the package, calls `collect` with
 a fixed sender SSRC.
 
+### Randomness a unit reads by itself
+
+`framecrypt`, `chatcrypto` and `e2ee` take no reader: they read the global
+`crypto/rand.Reader` (`rand.Int`, `rand.Read`, `io.ReadFull(rand.Reader, ..)`).
+That variable can be set, so an adapter
+makes the bytes a parameter without a change under `internal/`: it puts a
+reader of the given bytes in place under a mutex and puts the old one back
+when the call returns. Recording the same inputs twice gives the same file.
+
+What the reader does after the given bytes is part of the adapter:
+
+- `rand.Read` and `rand.Int` end the program when the reader fails, so the
+  reader for a unit that uses them (`framecrypt`, `chatcrypto`) yields zeros
+  after the given bytes.
+- A unit that returns the reader's error (`e2ee`) gets a reader that ends
+  with `io.EOF`, so a call with too few bytes is its recorded failing case.
+
+The Rust product crate takes the random source as a value for the same
+reason; its default is the operating system (`getrandom`).
+
+### What the wire does with a `[]byte`
+
+Found on `framecrypt-rs`, and the same in the later adapter crates:
+
+- An argument that is a `[]byte` reaches the port as a list of numbers
+  where the tool gives the call its binary form (`CanonicalH264`), and as
+  base64 text, null for a nil slice, where the call crosses as JSON
+  (`SplitAnnexB`, whose result can be null, and `Encryptor`, which takes
+  structs). The input files write a list of numbers in both cases.
+- A recorded result holds a `[]byte` inside a struct as base64, and a
+  `[][]byte` as lists of numbers.
+- Go's nil slice is recorded as `null` and an empty slice as `[]`, and the
+  comparison tells them apart. `SplitAnnexB` returns nil where there is no
+  NAL unit, so the port returns `null` there.
+- A function with more than one result crosses as a list of the results.
+  A struct crosses with its Go field names, or its `json` tags if it has
+  them.
+- Which form a call takes is the tool's choice and can change with
+  `refresh`. The generated `go/<unit>.go` says it: a wrapper that calls
+  `rustAnythingCall` crosses as JSON, one commented "binary wire, no JSON"
+  does not. In the binary form a `[]byte` is a list of numbers in both
+  directions, also inside a struct; a port that answers with base64 there
+  fails with "the port returned ... where the original returns a list".
+
+### A type with methods: `framecrypt.Encryptor`
+
+One adapter function, `Encryptor(random, calls)`, is one life of the value:
+it takes the bytes `crypto/rand` yields and a list of calls (`SetKey`,
+`Activate`, `Retire`, `RetireOne`, `Forget`, `Active`, `EncryptH264`,
+`EncryptOpus`) and returns one result per call. The error of a call is text
+in its result, with a flag for `errors.Is(err, ErrNoKey)`, because a later
+call must still run; the function itself returns no error. The first send
+count of an SSRC is the two random bytes read big-endian, drawn again when
+they are `0xffff`, as `rand.Int(rand.Reader, 0xffff)` does.
+
+358 recorded cases (275 own, 83 generated), all match, gate passed, 482
+lines of Rust for 426 lines of Go (the adapter and the unit).
+
+### `internal/chatcrypto/`: lane B for the ring, tests for the key file
+
+Triaged as lane C because `LoadKEKRing` reads, checks and creates a key
+file. The rest is pure once the ring is loaded, and `LoadKEKRing` also takes
+the ring as text (the value of `NOXA_CHAT_MASTER_KEY`). So the adapter has
+one function per method of `KEKRing` (`Wrap`, `Unwrap`, `NewestID`, `IDs`,
+`Fingerprint`), each loading the ring from that text first, and
+`WrappedLen`. Every parse error of the ring is the error of each function.
+`Wrap` takes the 24 bytes `crypto/rand` yields for the nonce; `IDs` sorts,
+because Go returns map order.
+
+A first adapter drove one ring with a list of calls, like `Encryptor`. It
+matched on every case and failed the gate's `literals` check: the error of a
+call was text inside a result, and the check takes a result text that the
+port spells out and the adapter does not ("unwrapping scope key failed
+(wrong chat master key?)") for a copied answer, although the Go unit spells
+it out too. As the error of a function the same text is compared and not
+flagged. A ring has no state that a call changes, so one function per
+method loses nothing.
+
+What does not cross: the key file (`path`, `allowCreate`): its permission
+check, creating it, refusing to create it where history exists, never
+overwriting it. The tests of `noxa-chatcrypto` are the Go tests of those
+paths, ported, and the scanner's limit of 64 KiB for a line, which is too
+long for a recorded case.
+
+1,246 recorded cases (448 own, 798 generated), all match, gate passed, 366
+lines of Rust for 272 lines of Go. The wrapped keys in the inputs are made
+by Go's `secretbox` with fixed nonces, so `Unwrap` opens what Go sealed, and
+`Wrap` with the same nonce must give the same bytes.
+
+### `internal/e2ee/`: everything but `GenerateX25519`
+
+The adapter has one function per export and per method of `KeyRecord`; keys
+of `crypto/ed25519` cross as bytes, the nonce of `EncryptFileChunk` is a
+parameter. 1,881 recorded cases (807 own, 1,074 generated), all match, gate
+passed, 529 lines of Rust for 307 lines of Go.
+
+`GenerateX25519` is not in the adapter. It calls
+`ecdh.X25519().GenerateKey(rand.Reader)`, and from Go 1.26 on `crypto/ecdh`
+ignores the reader it is given unless the program runs with
+`GODEBUG=cryptocustomrand=1`. So the key cannot be made a parameter and
+the error cannot be reached, and the adapter does not set a debug switch
+the product does not run with. `noxa-e2ee` has `generate_x25519_with`,
+which takes the 32 random bytes; its test is the key pair of RFC 7748
+section 6.1, and that the public key is what `x25519` makes of the private
+one.
+
+`EncryptFileChunk` is compared whole, because its nonce is a parameter:
+same nonce, same bytes. `DecryptFileChunk` opens chunks that Go sealed.
+
+Ed25519 is `noxa-gocompat-ed25519`, a crate of its own on `ed25519-dalek`:
+Go's private key is the seed and then the public key, and Go signs with the
+seed and hashes the public half as it is, whether or not the two belong
+together. `ed25519-dalek`'s `SigningKey` derives the public half, so the
+crate signs through `hazmat::raw_sign` with the public half given. Recorded:
+halves of two keys, public halves of small order and not canonical. Not
+recorded, and the one difference: a public half that is no curve point.
+Go's verification is the one `ed25519-dalek` calls `verify` (not
+`verify_strict`): it accepts keys of small order and refuses a signature
+whose `S` is not below the group order; both are recorded.
+
+What the adapter cannot pass: a signing key of another length than 64
+bytes to `NewPreKeyBundle` (Go panics, and the Rust function takes 64 bytes
+by type), and a string that is not valid UTF-8 (JSON replaces the bytes).
+A nil slice is passed as JSON `null` and an empty one as `[]`, for every
+slice of every function, and the port answers `null` where Go answers nil.
+
+### An adapter must not narrow what Go can receive
+
+A value the adapter cannot express is never recorded, and the port can
+differ from Go exactly there while the gate passes. So for each parameter:
+
+- A slice is passed as nil and as empty. The generator must print JSON
+  `null` for nil: a helper that turns a `[]byte` into a list of numbers
+  prints `[]` for both unless it returns nil for nil. The first generators
+  of `framecrypt-rs`, `chatcrypto-rs` and `e2ee-rs` did that; they print
+  `null` now, and each slice has a nil and an empty case.
+- A parameter keeps Go's type and width (`uint64` epochs, `uint32` SSRC,
+  `uint16` key ids, `[32]byte` keys), so every value of it can be written.
+- What stays out is written down per unit in `rust/MAP.md` ("Known
+  differences from Go"): the zero value of a type with a constructor, a nil
+  pointer, a string that is not valid UTF-8, an input on which Go panics.
+
+### `internal/e2ee/olmdir/`: blocked on `literals`
+
+Ported on the branch `rust-laneb-2-blocked-olmdir` (`noxa-olmdir`,
+`rust/olmdir-rs`), not merged. 4,071 recorded cases (2,080 own, 1,991
+generated), all match; 719 lines of Rust for 476 lines of Go (1.5x); every
+gate check passes but one:
+
+    FAIL  literals  6 recorded values are written into the port, and the
+    original spells out none of them: "noxa-olm-directory-v1",
+    "noxa-olm-v1", "tls-sha256:", "invalid Olm directory bundle",
+    "noxa-olm-reset-v1", 1 more
+
+The check takes a text that is a whole value in the recording, as an
+argument or as a result, and a literal in the port or its product crate,
+and asks whether the original spells it out. For an adapter unit "the
+original" is the adapter folder alone: the Go package that does spell
+these texts out, `internal/e2ee/olmdir`, is not read. One such text passes
+(`e2ee-rs`: "noxa-dm-key-v1:"), three fail (the first `chatcrypto`
+adapter).
+
+Here the texts are the protocol: every valid bundle carries
+`"version": "noxa-olm-directory-v1"` and `"protocol": "noxa-olm-v1"`,
+every valid reset `"version": "noxa-olm-reset-v1"` and a reason of "lost"
+or "restored", and the port must compare with them. Two of the six could
+go ("invalid Olm directory bundle" is a result only of `PackageConstants`,
+"tls-sha256:" alone is one input); four cannot without recording no valid
+bundle. So the check cannot be met by an adapter for this unit. The ways
+out are the owner's: a decision that lets `literals` read the Go unit an
+adapter wraps, or `// recorded-literal:` (at most two, so not enough
+here). Nothing was waived, and the inputs were not thinned.
+
+### The snapshot of generated inputs
+
+`inputs/generated.jsonl` is made once: `rust-anything record` with its
+default count, then the generated cases are copied out of `cases.jsonl`.
+For an adapter with byte slices and structs the recorder drops some
+generated inputs that do not decode into the Go types, and then refuses the
+recording; only that throwaway run is given `--allow-dropped`. The
+committed recording is made from the two input files with `--count 0`,
+drops nothing, and `recorded-from.json` says `"dropped": 0`.
+
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
@@ -356,12 +539,13 @@ line; a port that fails a check is otherwise reported, not listed.
 
 ### Lanes that are guesses
 
-Only `ntp`, `keyframe`, `netguard`, `mediacc/cc` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
-and compared, and `defaultavatars` far enough to move it to lane C. The other lane B units (`authorization`, `e2ee`,
-`e2ee/olmdir`, `framecrypt`, `e2ee/admission`,
-`netproto`) are sorted by what they import. `e2ee` and
-`framecrypt` use `crypto/rand`; where a result depends on it, that export
-moves to lane C.
+Only `ntp`, `keyframe`, `netguard`, `mediacc/cc`, `framecrypt`, `chatcrypto`, `e2ee` (B), `updatemanifest` and
+`safecast` (A) were bridged, recorded and compared, `e2ee/olmdir` (B) up to
+the gate's `literals` check, and `defaultavatars` far enough to move it to
+lane C. The other lane B units (`authorization`, `e2ee/admission`,
+`netproto`) are sorted by what they import. `e2ee` and `framecrypt` use
+`crypto/rand`; an adapter makes its bytes a parameter ("Randomness a unit
+reads by itself").
 
 ## Size: what one unit's count depends on
 

@@ -85,6 +85,30 @@ passes again. So far: `safecast-rs` (ADR-009).
 - `noxa-gocompat-base64`: `decode_std_strict` returns the error alone where
   Go also returns the bytes decoded before it (`"AAAA!"`: 3 bytes and
   `CorruptInputError(4)`). No ported caller reads those bytes.
+- `noxa-framecrypt`: there is no `Encryptor` but the one `new` makes. Go's
+  zero `Encryptor{}` and a nil `*Encryptor` panic on first use, and the Rust
+  type has no `Default`. A nil slice and an empty one are the same slice in
+  Rust; Go treats them alike in this unit, and both are recorded.
+- `noxa-chatcrypto`: there is no ring but a loaded one; Go's zero
+  `KEKRing{}` (the only ring for which `Wrap` fails) cannot be made in Rust.
+  `KekRing::ids` returns the ids in ascending order; Go
+  returns them in map order, which changes from call to call. `wrap` cannot
+  fail: Go's error "chat master key ring is empty" is not reachable, because
+  no ring is loaded without a key. Where an error of the key file quotes the
+  operating system, the wording is Rust's (`No such file or directory (os
+  error 2)`), not Go's (`open <path>: no such file or directory`).
+- `noxa-e2ee`: `new_pre_key_bundle` returns an error for a signing key
+  whose public half is not a curve point; Go signs with it and makes a
+  signature that nothing verifies. It takes the key as 64 bytes by type; Go
+  panics on another length. `sign_key_record` has no difference: Go refuses
+  such keys too. `generate_x25519` is not compared with Go, because Go's
+  `crypto/ecdh` ignores the reader it is given; a test checks it against
+  RFC 7748. A text that is not valid UTF-8 (a unique id, a conversation or
+  file name) is a Go string and not a Rust `&str`, and JSON cannot carry it
+  over the bridge: Go hashes or refuses its bytes, Rust cannot be given it.
+  A nil slice and an empty one are the same `Vec` in Rust; where Go answers
+  nil (an empty file chunk, a bundle made from a key pair without a public
+  key) the Rust value is empty.
 
 ## Verification crates
 
@@ -96,6 +120,9 @@ passes again. So far: `safecast-rs` (ADR-009).
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 550 | gated |
 | `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 149 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
+| `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 358 | gated |
+| `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
+| `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1881 | gated; `GenerateX25519` does not cross |
 
 ## Units
 
@@ -105,12 +132,12 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `client/third_party/go-webview2/pkg/edge/` | 1295 | - | skip: not needed, no WebView2 (ADR-001) |
 | 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
 | 0 | `internal/authorization/` | 1752 | B | todo |
-| 0 | `internal/chatcrypto/` | 202 | C | todo |
+| 0 | `internal/chatcrypto/` | 202 | B | gated (`chatcrypto-rs`, through an adapter; the key file by the tests of `noxa-chatcrypto`) |
 | 0 | `internal/defaultavatars/` | 18 | C | todo |
-| 0 | `internal/e2ee/` | 219 | B | todo |
-| 0 | `internal/e2ee/olmdir/` | 309 | B | todo |
+| 0 | `internal/e2ee/` | 219 | B | gated (`e2ee-rs`, through an adapter; `GenerateX25519` by the tests of `noxa-e2ee`) |
+| 0 | `internal/e2ee/olmdir/` | 309 | B | blocked: ported, all 4,071 cases match, the gate fails `literals` (branch `rust-laneb-2-blocked-olmdir`, see `rust/BRIDGE.md`) |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
-| 0 | `internal/framecrypt/` | 349 | B | todo |
+| 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
 | 0 | `internal/logging/` | 31 | C | todo |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |

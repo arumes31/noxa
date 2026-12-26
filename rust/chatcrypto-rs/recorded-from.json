@@ -1,0 +1,55 @@
+{
+  "unit": "chatcrypto/",
+  "files": 4,
+  "fingerprint": "6847d018fb5c7680",
+  "file_sha256": {
+    "go.mod": "958a136c47f8250fbecb9cbc8672f6c77f00baa9c3b1e87e9c47580ac2249903",
+    "go.sum": "4e5196ac51b81dcc225bbebd73252d9100cb978d4556325681053b5cbbf06bde",
+    "internal/chatcrypto/chatcrypto.go": "c7c8672ed106e4fbe4ce6d09350b33a9432ab52db581191e04825c82309f6ea2",
+    "rust/chatcrypto-rs/testdata/chatcrypto/adapter.go": "3acf6e9241f8b20ab771670d0404bef5ee85505dab0df2edc64e62347886a4c2"
+  },
+  "closure": 2,
+  "producer": {
+    "version": "6.4.0",
+    "sha256": "799ebe9f0ad75d5d98154e92eb0f3e9a900fc13e1b6e5966e1eb204c2266fc22",
+    "target": "x86_64-linux"
+  },
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": "C",
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 1246,
+  "cases_hash": "0bd1674bf62f50c4",
+  "generated": 1246,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "go",
+    "version": "go version go1.27.5 linux/amd64"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/chatcrypto-rs",
+      "--count",
+      "0",
+      "--inputs",
+      "rust/chatcrypto-rs/.inputs.jsonl"
+    ],
+    "cwd": "../.."
+  }
+}

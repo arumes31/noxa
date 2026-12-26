@@ -1,0 +1,56 @@
+{
+  "unit": "e2ee/",
+  "files": 5,
+  "fingerprint": "06568ade269b5b45",
+  "file_sha256": {
+    "go.mod": "958a136c47f8250fbecb9cbc8672f6c77f00baa9c3b1e87e9c47580ac2249903",
+    "go.sum": "4e5196ac51b81dcc225bbebd73252d9100cb978d4556325681053b5cbbf06bde",
+    "internal/e2ee/crypto.go": "ecd8dc2e709155292e3283ece942293922151297f8ae2ab6123d2fbffb981ee7",
+    "internal/e2ee/key_record.go": "0fc38867559d52b0c77d6f85a1e60c2d6bcf2bc57ef192772832c5a7ad6428b9",
+    "rust/e2ee-rs/testdata/e2ee/adapter.go": "9d7130835366dc146c615a5486938e55f3f18c6abcef14af4482b4ee30415f3c"
+  },
+  "closure": 2,
+  "producer": {
+    "version": "6.4.0",
+    "sha256": "799ebe9f0ad75d5d98154e92eb0f3e9a900fc13e1b6e5966e1eb204c2266fc22",
+    "target": "x86_64-linux"
+  },
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": "C",
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 1881,
+  "cases_hash": "413e7a861ffbae4c",
+  "generated": 1881,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "go",
+    "version": "go version go1.27.5 linux/amd64"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/e2ee-rs",
+      "--count",
+      "0",
+      "--inputs",
+      "rust/e2ee-rs/.inputs.jsonl"
+    ],
+    "cwd": "../.."
+  }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "noxa-chatcrypto"
+description = "Key-encryption-key ring for chat scope keys at rest (port of internal/chatcrypto)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+crypto_secretbox = "0.1.1"
+getrandom = "0.4.4"
+noxa-gocompat-strings = { path = "../noxa-gocompat-strings" }
+sha2 = "0.11.3"
+
+[lints]
+workspace = true
