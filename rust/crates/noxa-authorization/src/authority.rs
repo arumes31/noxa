@@ -87,6 +87,17 @@ pub struct Authority<B, R> {
     reconcile: R,
 }
 
+/// Closes protected operations when it is dropped. `commit` may have saved
+/// a revocation before it panicked, and the locks are taken again after a
+/// panic (`sound`), so the evaluator must not outlive an unwinding commit.
+struct CloseOnUnwind<'a>(&'a mut Option<RoleEvaluator>);
+
+impl Drop for CloseOnUnwind<'_> {
+    fn drop(&mut self) {
+        *self.0 = None;
+    }
+}
+
 fn sound<T>(lock: Result<T, PoisonError<T>>) -> T {
     lock.unwrap_or_else(PoisonError::into_inner)
 }
@@ -248,7 +259,10 @@ where
             return Err(Error::RoleConflict);
         }
         let mutation = Detached(Instant::now() + MUTATION_TIMEOUT);
-        let committed = match commit(&mutation) {
+        let closing = CloseOnUnwind(&mut state.evaluator);
+        let answer = commit(&mutation);
+        std::mem::forget(closing); // `commit` returned: its answer decides
+        let committed = match answer {
             Ok(committed) => committed,
             Err(CommitError { error, committed }) => {
                 let revision = committed.as_ref().map_or(0, |p| p.revision);

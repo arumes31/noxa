@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
@@ -579,6 +580,45 @@ fn lifecycle_known_commit_failure_retains_revision_for_recovery() {
     );
     *policy.lock().unwrap() = saved;
     assert!(a.reload(&Background) == Ok(()) && mirrored.load(Ordering::SeqCst));
+}
+
+/// Not in Go, where a panic in `commit` leaves the evaluator in place
+/// (`rust/MAP.md`): here it closes access until a reload, also for a
+/// caller that catches the panic.
+#[test]
+fn panic_in_commit_closes_access_until_reload() {
+    let policy = Mutex::new(fixture());
+    let a = Authority::new(&Background, store(&policy), quiet).unwrap();
+    // A panic before the commit changes nothing.
+    let validate = |_: &dyn Context| -> Result<(), Error> { panic!("validation") };
+    let change = delete_member_role();
+    let early = catch_unwind(AssertUnwindSafe(|| {
+        a.change_role_policy_validated(&Background, 1, &change, Some(&validate))
+    }));
+    assert!(early.is_err());
+    assert_eq!(a.with_policy(&Background, nothing), Ok(()));
+    assert_eq!(a.try_with_policy(nothing), Ok(()));
+    // The commit saves a revocation and panics.
+    let commit = |_: &dyn Context| -> Result<RolePolicy, CommitError> {
+        let mut policy = policy.lock().unwrap();
+        *policy = delete_channel(&policy);
+        drop(policy);
+        panic!("after the commit")
+    };
+    let late = catch_unwind(AssertUnwindSafe(|| {
+        a.change_lifecycle_policy(&Background, 1, commit)
+    }));
+    assert!(late.is_err());
+    assert!(
+        a.with_policy(&Background, nothing)
+            .unwrap_err()
+            .is_unavailable()
+    );
+    assert!(a.try_with_policy(nothing).unwrap_err().is_unavailable());
+    assert!(a.role_policy(&Background).unwrap_err().is_unavailable());
+    assert_eq!(a.reload(&Background), Ok(()));
+    assert_eq!(a.role_policy(&Background).map(|p| p.revision), Ok(2));
+    assert_eq!(a.try_with_policy(nothing), Ok(()));
 }
 
 #[test]
