@@ -1,0 +1,19 @@
+[package]
+name = "noxa-admission"
+description = "The Olm message transaction wire: manifests, copies, payloads and media controls (port of internal/e2ee/admission)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-gocompat-json = { path = "../noxa-gocompat-json" }
+noxa-olmdir = { path = "../noxa-olmdir" }
+sha2 = "0.11.3"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

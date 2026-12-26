@@ -1,0 +1,60 @@
+{
+  "unit": "admission/",
+  "files": 9,
+  "fingerprint": "c76793fc41f2d55c",
+  "file_sha256": {
+    "go.mod": "958a136c47f8250fbecb9cbc8672f6c77f00baa9c3b1e87e9c47580ac2249903",
+    "go.sum": "4e5196ac51b81dcc225bbebd73252d9100cb978d4556325681053b5cbbf06bde",
+    "internal/e2ee/admission/control.go": "49454e582d5fcacfb0a072f966bcc078f8b9cfbd71c0ec88d509e2e442fcf6fc",
+    "internal/e2ee/admission/manifest.go": "770b51b65d16bc235a00776fa197978fd2a0bad3caed68e1264a639b82566036",
+    "internal/e2ee/admission/payload.go": "95bbbe67b551ab1da55757321b9f631ff6c654ec892e81c85e1d2167b7906361",
+    "internal/e2ee/olmdir/bundle.go": "d4e205785dfb3047963cb116be1d4ca32ab8935baef141d99de6661dbfb1b677",
+    "internal/e2ee/olmdir/reset.go": "d7c13c3c25f47cdf24c175fb8cad790ee07d5e164593cb077539ad9eb213e482",
+    "internal/e2ee/ratchet/engine.go": "5fe282f5adf552db58f74cd0b3e0d20a2ba58f6cac7a400cf5e8892a06f1ce75",
+    "rust/admission-rs/testdata/admission/adapter.go": "fac8876c18920143d3fa52237a95c4bfb609b40a81569fcdd91e430687af0742"
+  },
+  "closure": 2,
+  "producer": {
+    "version": "6.4.0",
+    "sha256": "799ebe9f0ad75d5d98154e92eb0f3e9a900fc13e1b6e5966e1eb204c2266fc22",
+    "target": "x86_64-linux"
+  },
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": "C",
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 11521,
+  "cases_hash": "7340a67beb916e15",
+  "generated": 11521,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "go",
+    "version": "go version go1.27.5 linux/amd64"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/admission-rs",
+      "--count",
+      "0",
+      "--inputs",
+      "rust/admission-rs/.inputs.jsonl"
+    ],
+    "cwd": "../.."
+  }
+}

@@ -452,6 +452,53 @@ from the Go package into `proof/constants.txt`, which `parity.sh`
 regenerates and compares and a test of `noxa-olmdir` holds the Rust
 constants against.
 
+### `internal/e2ee/admission/`: `literals` fails, not decided
+
+Ported as `noxa-admission` and `rust/admission-rs`, with `encoding/json`
+as `noxa-gocompat-json`. 11,521 recorded cases (9,161 own, 2,360
+generated), all match, with the text of each of the 6,368 errors; 2,953
+lines of Rust for 1,317 lines of Go (2.2x); every gate check passes but
+one:
+
+    FAIL  literals  11 recorded values are written into the port, and the
+    original spells out none of them: "delivered",
+    "noxa-olm-admission-v1", "invalid Olm admission", "tls-sha256:",
+    "noxa-olm-v1", 6 more
+
+It is the case of `olmdir` above. The texts are the protocol: a valid
+manifest carries `"version": "noxa-olm-admission-v1"`, a purpose of
+"chat", "edit", "delete" or "control" and a scope of "direct" or "group";
+a valid envelope carries "noxa-olm-v1"; `ControlDisposition` answers
+"delivered", "expired" or "invalid". The adapter folder spells none of
+them out, and the Go package that does is not read. The owner decided
+this treatment for `olmdir` and `authorization`, not as a rule, so
+nothing was added to `rust/gate-open.txt`: the unit is on the branch
+`rust-laneb-4-blocked-admission`, where `rust/tools/parity.sh` fails for
+`admission-rs` alone. Nothing was waived, and no input was taken out to
+meet the check. The proof is there as for `olmdir`:
+`rust/admission-rs/proof/constants.go` prints the constants, the two that
+come from `internal/e2ee/ratchet` and these texts as the Go package shows
+them into `proof/constants.txt`, which `parity.sh` regenerates and
+compares and a test of `noxa-admission` holds the port against.
+
+The adapter repeats the structs with their JSON names, takes a
+`json.RawMessage` and the plaintext of a payload as bytes (so nil, empty
+and text that is not UTF-8 cross), has one `Decode` function for each
+type of the wire, and answers `Freeze` with the manifest it wrote into
+and the text of its error, because Go changes the manifest before it
+fails. `inputs/gen.go` gives long byte arguments as base64, which Go's
+JSON reads into a `[]byte` as it reads a list. The recording is 17 MB and
+its inputs 9 MB: the bounds of the wire (a part of 512 KiB, an envelope
+of 24 KiB, a manifest of 128 KiB, 160 targets, JSON nested 10000 deep)
+cannot be reached with little. A first list of 16,457 own inputs (37 MB)
+was cut to 9,161 before anything was compared, for size alone: a change
+of a text is recorded through `Validate` in every base and through the
+other functions where the manifest stays valid, and the largest values
+are given once. No `Freeze` that makes more than one part succeeds in the
+recording (it would take 512 KiB of valid envelopes); the split shows in
+the digests and lengths `Freeze` leaves in the manifest when it then
+refuses the copies, and `Open` is recorded with several parts.
+
 ### The snapshot of generated inputs
 
 `inputs/generated.jsonl` is made once: `rust-anything record` with its
@@ -578,7 +625,8 @@ So the layout decides what a unit pays for:
   for the first.
 - Go standard library behaviour is one crate per Go package:
   `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
-  `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`. A unit depends only on the packages it uses.
+  `noxa-gocompat-time`, `noxa-gocompat-ed25519`, `noxa-gocompat-filepath`,
+  `noxa-gocompat-json`. A unit depends only on the packages it uses.
 - Tests of product crates are in `tests/`, not in `#[cfg(test)]` modules.
 
 A unit's count still moves when a crate it uses grows. `updatemanifest`

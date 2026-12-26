@@ -149,6 +149,44 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
   `verify_reset_chain` returns a page or an error; Go's can return both
   (the page is ignored) and can be nil (a panic). A nil page and an empty
   one are the same in Rust; Go only loops over it.
+- `noxa-admission`: a text that is not valid UTF-8 (a principal, a device,
+  an id) is a Go string and not a Rust `String`, and JSON cannot carry it
+  over the bridge; Go refuses it in `Validate` and writes U+FFFD for its
+  bytes elsewhere. Bodies, envelopes, parts and the plaintext of a payload
+  are bytes on both sides, so those cross with any bytes, nil apart from
+  empty. `freeze` takes `&mut Manifest`; Go refuses a nil pointer. `decode`
+  takes its limit as `usize`; Go's is an `int`, and a negative one refuses
+  every input (recorded: the bridge gives the port 0 there, which refuses
+  the same inputs). `decode` fills the types of this wire (`Manifest`,
+  `Vec<Copy>`, `Receipt`, `PayloadContext`, `Envelope`, or a type declared
+  with `decode_struct!`); Go's takes any pointer, writes into the value
+  that is already there and leaves it partly written when it fails, where
+  the port starts from an empty value and returns none with an error (the
+  package itself only decodes into empty values and drops them on an
+  error). A nil slice and an empty
+  one are the same `Vec`: Go decodes `[]` to an empty slice and `null` to
+  nil, and the bridge answers both as nil. Go's `int` is `i64` here (the
+  length of a part). The sums `now + MaxControlTTL + ControlClockSkew`
+  wrap as Go's do (recorded up to the ends of `int64`). An error is Go's
+  text: "invalid Olm admission", or the text of `encoding/json` where
+  `SealPayload` and the last part of `Freeze` return that error; whether
+  it is `ErrInvalid` shows only in the text. `Version`, `MaxPlaintext`,
+  `Binding` and `Envelope` of `internal/e2ee/ratchet` are in this crate
+  until that unit is ported. `TestMaxControlEnvelopeFitsCap` is not
+  ported: it encrypts with the ratchet. Who has sent an attempt before
+  (replay) is not in this package; it is in `internal/e2ee/durable` and
+  the server.
+- `noxa-gocompat-json`: `encoding/json` as Go 1.27.5 builds it (on
+  `encoding/json/v2` and `jsontext`, with the old behaviour), for what the
+  admission wire uses and no more: reading tokens, `Valid`, `Compact`,
+  writing a `RawMessage` and a string, and decoding strings, integers,
+  booleans, slices, raw values and structs that refuse unknown names. The
+  error texts and the limit of 10000 nested values are that version's
+  (measured, and recorded through `SealPayload` and `Freeze`). The names
+  of a struct are matched exactly; Go also takes another case, which no
+  caller reaches, because the admission wire refuses such a name first
+  (recorded). Floats, maps, interfaces, `omitempty` on decoding, the
+  options of a `Decoder` and `Marshal` of a whole value are not there.
 
 ## Verification crates
 
@@ -164,6 +202,7 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
 | `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | matches; gate open: literals, ADR-011 |
 | `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1938 | gated; `GenerateX25519` does not cross |
+| `admission-rs` | `internal/e2ee/admission/` through `rust/admission-rs/testdata/admission/` | `noxa-admission`, `noxa-gocompat-json`, `noxa-olmdir` | 11521 | matches; the gate fails `literals`, not decided |
 
 ## Units
 
@@ -203,7 +242,7 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
 | 1 | `cmd/version/` | 287 | C | todo |
 | 1 | `internal/broadcast/` | 466 | C | todo |
 | 1 | `internal/config/` | 1150 | C | todo |
-| 1 | `internal/e2ee/admission/` | 562 | B | ported on the branch `rust-laneb-4-blocked-admission`: every recorded case matches and the gate fails `literals` alone; not merged before the owner decides |
+| 1 | `internal/e2ee/admission/` | 562 | B | matches (`admission-rs`, through an adapter); the gate fails `literals` alone and the owner has not decided: not in `rust/gate-open.txt`, so `rust/tools/parity.sh` fails on this branch (`rust-laneb-4-blocked-admission`) |
 | 1 | `internal/health/` | 271 | C | todo |
 | 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
 | 1 | `internal/webpush/` | 375 | C | todo |
