@@ -128,7 +128,7 @@ for the type, `FeedbackGate(steps []Step) Life`: it makes the zero value,
 calls `Deferred`, then `Allow` and `Deferred` for every step, and returns
 all answers. A step's time is `time.Unix(NowSec, NowNsec)`, so Go's zero
 time and times outside the years 1678 to 2262 are recorded too. Each
-constant is a function without parameters. 521 recorded cases (328 own,
+constant is a function without parameters. 523 recorded cases (330 own,
 193 generated), all match, gate passed, 128 lines of Rust for 73 lines of
 Go. When the adapter's struct changes, `refresh` does not write the new
 shape into `rust-anything.json`; the manifest is taken from a new `bridge`
@@ -272,7 +272,11 @@ another way (ADR-010): `rust/authorization-rs/proof/constants.go` prints the
 constants of the Go package into `constants.txt`, `rust/tools/parity.sh`
 checks that the file is what the program prints, and a test of
 `noxa-authorization` compares the file with the constants of the port,
-whole. A unit like this one gets the same three parts and its own ADR.
+whole. A unit like this one gets the same three parts and its own ADR. The
+form is the same for every crate: `rust/<unit>-rs/proof/constants.go`
+prints `proof/constants.txt`. `parity.sh` refuses a crate whose open check
+is `literals` without that pair, and its ADR heading names the Go package
+(`internal/authorization/`), not the adapter folder.
 
 What the adapter does there:
 
