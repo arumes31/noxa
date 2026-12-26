@@ -180,7 +180,12 @@ feature `deterministic-for-parity` outside a dev-dependency.
   not valid UTF-8 cannot be given to Rust; Go refuses it. `fetch` of
   `verify_reset_chain` returns a page or an error; Go's can return both
   (the page is ignored) and can be nil (a panic). A nil page and an empty
-  one are the same in Rust; Go only loops over it. No export has an `int`,
+  one are the same in Rust; Go only loops over it. With an error Go's
+  `VerifyResetChain` also returns the pin it was given and no passed pins,
+  and the adapter the list of fetches so far; the port returns the error
+  alone, and a value next to an error is outside what the bridge compares
+  (`rust/BRIDGE.md`). The one Go caller (`client/ratchet_trust.go`) returns
+  on the error and reads neither. No export has an `int`,
   so a 32-bit Go answers the same.
   The JSON form (`Key`, `Bundle`, `Reset`, `ResetReceipt`, `ResetPin`) is
   serde's, made to read and write like `encoding/json` of Go 1.27.5 where
@@ -224,6 +229,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
   callback or evaluator and no zero `Authority`; a closed `Authority` is
   the nearest state. `commit` answers a `CommitError`, which can carry the
   policy the database holds, where Go returns a policy and an error.
+  A `commit` that panics closes the authority until a `reload` succeeds,
+  as an ambiguous commit error does, and the panic goes on to the caller.
+  Go (measured, 1.27.5) releases the locks and keeps the evaluator: when
+  the caller recovers, protected operations go on with the grants from
+  before the commit, also when the commit had saved a revocation. The port
+  is stricter on purpose. A panic before `commit` (in `validate`) changes
+  nothing in either.
   Benchmarks are not ported.
 
 ## Verification crates

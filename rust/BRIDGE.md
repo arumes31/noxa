@@ -47,6 +47,13 @@ Rules for an adapter:
   failing case of every bridged function that returns an error, so an
   adapter does not remove that check, and it is never written to get past
   it.
+- A value returned next to an error is not compared. The generated wire
+  carries either the answer or the error text, so where Go returns both
+  (`olmdir.VerifyResetChain`: the pin it was given; its adapter: the
+  fetches so far) only the error is recorded and checked. A unit whose
+  callers read such a value needs it in the answer: the adapter returns
+  the error as a field then, as for `framecrypt`. `rust/MAP.md` names the
+  functions where this holds and that no caller reads the value.
 - A clock, random numbers, the environment and files become parameters of
   the adapter function. `bridge` refuses an export that reads them; it does
   not look into what an adapter calls.
