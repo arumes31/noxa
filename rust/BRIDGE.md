@@ -576,12 +576,12 @@ writes for the package's types, which the package itself never does and
 the adapter cannot carry (Go decodes an adapter's inputs before either
 side is called); `rust/MAP.md` lists where the crate answers otherwise.
 
-### `internal/e2ee/admission/`: `literals` fails, not decided
+### `internal/e2ee/admission/`: `literals` stays open
 
 Ported as `noxa-admission` and `rust/admission-rs`, with `encoding/json`
 as `noxa-gocompat-json`. 11,521 recorded cases (9,161 own, 2,360
-generated), all match, with the text of each of the 6,368 errors; 2,953
-lines of Rust for 1,317 lines of Go (2.2x); every gate check passes but
+generated), all match, with the text of each of the 6,368 errors; 3,039
+lines of Rust for 1,317 lines of Go (2.3x); every gate check passes but
 one:
 
     FAIL  literals  11 recorded values are written into the port, and the
@@ -594,16 +594,30 @@ manifest carries `"version": "noxa-olm-admission-v1"`, a purpose of
 "chat", "edit", "delete" or "control" and a scope of "direct" or "group";
 a valid envelope carries "noxa-olm-v1"; `ControlDisposition` answers
 "delivered", "expired" or "invalid". The adapter folder spells none of
-them out, and the Go package that does is not read. The owner decided
-this treatment for `olmdir` and `authorization`, not as a rule, so
-nothing was added to `rust/gate-open.txt`: the unit is on the branch
-`rust-laneb-4-blocked-admission`, where `rust/tools/parity.sh` fails for
-`admission-rs` alone. Nothing was waived, and no input was taken out to
-meet the check. The proof is there as for `olmdir`:
+them out, and the Go package that does is not read. Nothing was waived,
+and no input was taken out to meet the check. The owner decided
+(ADR-014, and ADR-013 for the units that come after): the check stays
+open in `rust/gate-open.txt`. The proof is there as for `olmdir`:
 `rust/admission-rs/proof/constants.go` prints the constants, the two that
 come from `internal/e2ee/ratchet` and these texts as the Go package shows
 them into `proof/constants.txt`, which `parity.sh` regenerates and
 compares and a test of `noxa-admission` holds the port against.
+
+The gate names five of its 11 values. The other six were made visible in
+a throwaway copy: a named text is taken from a longer one
+(`"#delivered".split_at(1).1`), so that it is no literal, and the gate
+names the next (a `concat!` does not do it, the gate reads through it).
+Six of the 11 are the texts above. Five have nothing to do with the
+unit: the start of an error text of Go's `encoding/json` in
+`noxa-gocompat-json`, and four numbers of the generated `IsPrint` table
+of `noxa-gocompat-strconv` (`0x2b73` and three more, counted as 11123
+and so on). The recording keeps the line of each input, and with more
+than 9,999 cases a number of five digits in any crate the port depends
+on can be the line of some input. Seen here: such a number is counted
+when it is written in hexadecimal too, and `86400` and the other
+constants that are in the answers were not counted. ADR-014 has the
+list. A unit with a recording that long should expect this, and it is
+not the case ADR-013 decides in advance.
 
 The adapter repeats the structs with their JSON names, takes a
 `json.RawMessage` and the plaintext of a payload as bytes (so nil, empty
@@ -622,6 +636,31 @@ are given once. No `Freeze` that makes more than one part succeeds in the
 recording (it would take 512 KiB of valid envelopes); the split shows in
 the digests and lengths `Freeze` leaves in the manifest when it then
 refuses the copies, and `Open` is recorded with several parts.
+
+### One `encoding/json` for every ported type
+
+Open work, not done yet. `noxa-gocompat-json` (written for `admission`)
+reads and writes JSON as Go 1.27.5 does, for the part that unit uses.
+Two crates were written before it and have their own JSON:
+
+- `noxa-olmdir` uses serde and answers otherwise than Go for 14 of the 75
+  texts its proof prints (`rust/MAP.md` lists them, a test of the crate
+  holds each). It should move onto `noxa-gocompat-json`; then the 14 go,
+  and the crate needs what `noxa-gocompat-json` does not have yet (a name
+  in another case, writing a whole value; `rust/MAP.md`).
+- `noxa-e2ee` has its own `go_json_string` (`src/key_record.rs`) for the
+  text a key record is signed over. It should use the crate's writer.
+
+And a rule for every unit from here on: a ported type that has `json`
+tags in Go needs vectors printed by Go for both directions, what
+`encoding/json` writes for a value and what it reads from a text, with a
+Rust test that repeats them. The gate does not see this. An adapter's
+arguments are JSON that Go decodes before either side is called, and its
+answers are encoded by Go after, so how the port itself reads and writes
+JSON never crosses the bridge. `olmdir-rs/proof/constants.go` and
+`admission-rs` (through `Decode`, `SealPayload` and `Freeze`, which take
+and return the bytes) show two ways to do it. `noxa-authorization` has no
+JSON form yet and needs this when it gets one.
 
 ### The snapshot of generated inputs
 
@@ -998,16 +1037,22 @@ The way to do that is not a waiver: a line in `rust/gate-open.txt` names
 the crate, the one check that may fail, the ADR and everything the gate
 prints for that check, and `rust/tools/parity.sh` accepts exactly that
 (`rust/MAP.md`, "How each lane is checked", lists what it fails on). Only the owner adds such a
-line; a port that fails a check is otherwise reported, not listed.
+line; a port that fails a check is otherwise reported, not listed. The one
+case decided in advance is ADR-013: an adapter unit that fails only
+`literals` on constants of the package it wraps, with its own ADR and
+constants proof.
 
 ### Lanes that are guesses
 
 Only `ntp`, `keyframe`, `netguard`, `mediacc/cc`, `framecrypt`,
 `chatcrypto`, `e2ee` (B), `updatemanifest` and `safecast` (A) were bridged,
-recorded and compared, `authorization` and `e2ee/olmdir` (B) up to the
-gate's `literals` check, and `defaultavatars` far enough to move it to
-lane C; `netproto` was read and moved there. The other lane B unit,
-`e2ee/admission`, is sorted by what it imports. `e2ee` and `framecrypt`
+recorded and compared, `authorization`, `e2ee/olmdir` and
+`e2ee/admission` (B) up to the gate's `literals` check, and
+`defaultavatars` far enough to move it to lane C; `netproto` was read and
+moved there. Every lane B unit of waves 0 to 2 is now ported. Of lane C,
+`updatepatch`, `defaultavatars`, `retention`, `rules`, `logging` and
+`version` were driven by a Go program; the others are sorted by what they
+import. `e2ee` and `framecrypt`
 use `crypto/rand`; an adapter makes its bytes a parameter ("Randomness a
 unit reads by itself").
 

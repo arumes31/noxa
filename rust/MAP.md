@@ -56,7 +56,15 @@ passes again. A crate that checks through an adapter is named in its ADR
 by the Go package the adapter wraps. A crate whose open check is
 `literals` must have a constants proof (`proof/constants.go`,
 `proof/constants.txt`). So far: `safecast-rs` (ADR-009),
-`authorization-rs` (ADR-010), `olmdir-rs` (ADR-011).
+`authorization-rs` (ADR-010), `olmdir-rs` (ADR-011), `admission-rs`
+(ADR-014).
+
+One case the owner decided in advance (ADR-013): a unit that is checked
+through an adapter and fails only `literals`, on constants of the Go
+package the adapter wraps, is listed without asking again, with an ADR of
+its own and a constants proof of its own that covers every flagged value
+or explains it one by one. Another failing check, a value from outside the
+package and a size failure still go to the owner.
 
 On every crate, open or not, the script also wants the 21 checks printed
 once, in the gate's order and none after its end, with `behavior`,
@@ -67,7 +75,7 @@ check may be `skip` only with the text the script holds for it: `tests`,
 expects the comparison to notice; it changes only an answer that is a
 plain string, number or boolean, and no export of the framecrypt adapter
 answers with one, so for `framecrypt-rs` the canary does not run. Its
-comparison is the tool's own, the same as in the ten crates where it runs.
+comparison is the tool's own, the same as in the eleven crates where it runs.
 `recorded-from.json` must be unchanged after recording, but for the digest
 of the rust-anything binary, which differs between two builds of the same
 release: it holds the fingerprints of the Go sources and the list of
@@ -283,6 +291,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   caller reaches, because the admission wire refuses such a name first
   (recorded). Floats, maps, interfaces, `omitempty` on decoding, the
   options of a `Decoder` and `Marshal` of a whole value are not there.
+  Open: `noxa-olmdir` (serde, the 14 differences above) and `noxa-e2ee`
+  (its own `go_json_string`) do not use this crate yet (`rust/BRIDGE.md`,
+  "One `encoding/json` for every ported type").
 
 ## Verification crates
 
@@ -299,7 +310,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
 | `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | matches; gate open: literals, ADR-011 |
 | `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1944 | gated; `GenerateX25519` does not cross |
-| `admission-rs` | `internal/e2ee/admission/` through `rust/admission-rs/testdata/admission/` | `noxa-admission`, `noxa-gocompat-json`, `noxa-olmdir` | 11521 | matches; the gate fails `literals`, not decided |
+| `admission-rs` | `internal/e2ee/admission/` through `rust/admission-rs/testdata/admission/` | `noxa-admission`, `noxa-gocompat-json`, `noxa-olmdir` | 11521 | matches; gate open: literals, ADR-014, with the constants proof in `rust/admission-rs/proof/` |
 
 ## Units
 
@@ -339,7 +350,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 1 | `cmd/version/` | 287 | C | todo |
 | 1 | `internal/broadcast/` | 466 | C | todo |
 | 1 | `internal/config/` | 1150 | C | todo |
-| 1 | `internal/e2ee/admission/` | 562 | B | matches (`admission-rs`, through an adapter); the gate fails `literals` alone and the owner has not decided: not in `rust/gate-open.txt`, so `rust/tools/parity.sh` fails on this branch (`rust-laneb-4-blocked-admission`) |
+| 1 | `internal/e2ee/admission/` | 562 | B | matches (`admission-rs`, through an adapter); gate open: literals, ADR-014 |
 | 1 | `internal/health/` | 271 | C | todo |
 | 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
 | 1 | `internal/webpush/` | 375 | C | todo |
