@@ -148,7 +148,7 @@ call must still run; the function itself returns no error. The first send
 count of an SSRC is the two random bytes read big-endian, drawn again when
 they are `0xffff`, as `rand.Int(rand.Reader, 0xffff)` does.
 
-353 recorded cases (270 own, 83 generated), all match, gate passed, 486
+358 recorded cases (275 own, 83 generated), all match, gate passed, 482
 lines of Rust for 426 lines of Go (the adapter and the unit).
 
 ### `internal/chatcrypto/`: lane B for the ring, tests for the key file
@@ -177,7 +177,7 @@ overwriting it. The tests of `noxa-chatcrypto` are the Go tests of those
 paths, ported, and the scanner's limit of 64 KiB for a line, which is too
 long for a recorded case.
 
-1,244 recorded cases (446 own, 798 generated), all match, gate passed, 366
+1,246 recorded cases (448 own, 798 generated), all match, gate passed, 366
 lines of Rust for 272 lines of Go. The wrapped keys in the inputs are made
 by Go's `secretbox` with fixed nonces, so `Unwrap` opens what Go sealed, and
 `Wrap` with the same nonce must give the same bytes.
@@ -218,6 +218,22 @@ bytes to `NewPreKeyBundle` (Go panics, and the Rust function takes 64 bytes
 by type), and a string that is not valid UTF-8 (JSON replaces the bytes).
 A nil slice is passed as JSON `null` and an empty one as `[]`, for every
 slice of every function, and the port answers `null` where Go answers nil.
+
+### An adapter must not narrow what Go can receive
+
+A value the adapter cannot express is never recorded, and the port can
+differ from Go exactly there while the gate passes. So for each parameter:
+
+- A slice is passed as nil and as empty. The generator must print JSON
+  `null` for nil: a helper that turns a `[]byte` into a list of numbers
+  prints `[]` for both unless it returns nil for nil. The first generators
+  of `framecrypt-rs`, `chatcrypto-rs` and `e2ee-rs` did that; they print
+  `null` now, and each slice has a nil and an empty case.
+- A parameter keeps Go's type and width (`uint64` epochs, `uint32` SSRC,
+  `uint16` key ids, `[32]byte` keys), so every value of it can be written.
+- What stays out is written down per unit in `rust/MAP.md` ("Known
+  differences from Go"): the zero value of a type with a constructor, a nil
+  pointer, a string that is not valid UTF-8, an input on which Go panics.
 
 ### The snapshot of generated inputs
 

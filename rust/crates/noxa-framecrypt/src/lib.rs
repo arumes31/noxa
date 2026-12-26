@@ -93,12 +93,8 @@ pub struct Encryptor {
     random: Random,
 }
 
-impl Default for Encryptor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
+// No `Default`: Go's zero `Encryptor{}` has no maps and fails on first use.
+#[allow(clippy::new_without_default)]
 impl Encryptor {
     /// Returns an Encryptor without keys.
     pub fn new() -> Self {
@@ -275,7 +271,7 @@ impl Encryptor {
             Some(&count) => count,
             None => self.seed(),
         };
-        self.send_counts.insert(ssrc, count + 1);
+        self.send_counts.insert(ssrc, count.wrapping_add(1));
         let mut iv = [0; IV_LENGTH];
         iv[..4].copy_from_slice(&ssrc.to_be_bytes());
         iv[4..8].copy_from_slice(&rtp_timestamp.to_be_bytes());

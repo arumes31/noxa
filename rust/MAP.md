@@ -40,7 +40,13 @@ exports; `rust/BRIDGE.md` names them.
 - `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, Go's `ToNTP`
   gives a fraction of 0 on amd64 and of `0xFFFFFFFF` on arm64. The Rust port
   gives the amd64 answer on every platform.
-- `noxa-chatcrypto`: `KekRing::ids` returns the ids in ascending order; Go
+- `noxa-framecrypt`: there is no `Encryptor` but the one `new` makes. Go's
+  zero `Encryptor{}` and a nil `*Encryptor` panic on first use, and the Rust
+  type has no `Default`. A nil slice and an empty one are the same slice in
+  Rust; Go treats them alike in this unit, and both are recorded.
+- `noxa-chatcrypto`: there is no ring but a loaded one; Go's zero
+  `KEKRing{}` (the only ring for which `Wrap` fails) cannot be made in Rust.
+  `KekRing::ids` returns the ids in ascending order; Go
   returns them in map order, which changes from call to call. `wrap` cannot
   fail: Go's error "chat master key ring is empty" is not reachable, because
   no ring is loaded without a key. Where an error of the key file quotes the
@@ -65,8 +71,8 @@ exports; `rust/BRIDGE.md` names them.
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
-| `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 353 | gated |
-| `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1244 | gated; the key file does not cross |
+| `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 358 | gated |
+| `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
 | `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1881 | gated; `GenerateX25519` does not cross |
 
 ## Units

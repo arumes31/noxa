@@ -26,7 +26,12 @@ type call struct {
 	Timestamp uint32
 }
 
+// ints is a []byte as the bridge takes it: a list of numbers, and null
+// for a nil slice.
 func ints(b []byte) []int {
+	if b == nil {
+		return nil
+	}
 	out := make([]int, len(b))
 	for i, v := range b {
 		out[i] = int(v)
@@ -123,7 +128,7 @@ func main() {
 	// SplitAnnexB: no start code, data or zeros before it, empty units,
 	// trailing zeros, both start code lengths, a start code at the end.
 	for _, b := range [][]byte{
-		nil, {0}, {0, 0}, {1}, {0, 0, 1}, {0, 0, 0, 1}, {0, 0, 2, 5}, {0, 1, 0, 1},
+		nil, {}, {0}, {0, 0}, {1}, {0, 0, 1}, {0, 0, 0, 1}, {0, 0, 2, 5}, {0, 1, 0, 1},
 		join(sc3, p), join(sc4, p), join([]byte{0, 0, 0}, sc4, p), join([]byte{1}, sc4, p),
 		join([]byte{0, 1}, sc3, p), join(sc3, p, []byte{0, 0, 0}), join(sc3, []byte{0, 0}),
 		join(sc3, sc3, p), join(sc3, p, sc3), join(sc3, p, sc4), join(sc4, sps, sc3, pps, sc4, idr),
@@ -164,6 +169,8 @@ func main() {
 	canonical(join(sc4, []byte{0x42}, sc4, []byte{0xc1}), sps, pps)
 	canonical(join(sc4, p, sc4, []byte{0x02}), sps, pps)
 	canonical(nil, sps, pps)
+	canonical([]byte{}, []byte{}, []byte{})
+	canonical(join(sc4, idr), []byte{}, []byte{})
 	canonical(sc4, sps, pps)
 	// Keyframes: parameter sets from the stream win over the given ones;
 	// given ones lose trailing zeros and must have the right type.
@@ -298,4 +305,9 @@ func main() {
 	// What the adapter answers for a call it does not know.
 	encryptor(nil, call{Op: "", Data: []int{}}, call{Op: "setkey", Epoch: 1, Data: ints(key(1))}, active)
 	encryptor(nil)
+
+	// A nil slice and an empty one, for every slice the adapter takes.
+	encryptor([]byte{}, setKey(1, 0, []byte{}), setKey(1, 0, key(1)), activate(1), opus([]byte{}, 1, 1), opus(nil, 1, 1),
+		h264([]byte{}, 1, 1), h264(nil, 1, 1), call{Op: "Active"})
+	emit("Encryptor", nil, []call{})
 }

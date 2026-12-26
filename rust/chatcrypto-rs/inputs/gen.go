@@ -23,7 +23,12 @@ type call struct {
 	Data []int
 }
 
+// ints is a []byte as the bridge takes it: a list of numbers, and null
+// for a nil slice.
 func ints(b []byte) []int {
+	if b == nil {
+		return nil
+	}
 	out := make([]int, len(b))
 	for i, v := range b {
 		out[i] = int(v)
@@ -126,6 +131,7 @@ func main() {
 	// All-zero and all-one keys and nonces, and a nonce that ends early.
 	ring(one, bytes.Repeat([]byte{0xff}, 30), wrap(make([]byte, 32)), wrap(bytes.Repeat([]byte{0xff}, 32)), wrap(scope))
 	ring(one, nil, wrap(scope))
+	ring(one, []byte{}, wrap(scope), unwrap(1, []byte{}))
 	ring(one, make([]byte, 24), wrap(make([]byte, 32)))
 
 	// TestKEKRotationUnwrapsOlderGenerations.
