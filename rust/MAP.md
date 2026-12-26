@@ -43,7 +43,7 @@ other failing check, on any other text for the open check, on a gate that
 does not print each of its 21 checks once and in order or prints another
 line among them, on a gate that reports a difference, on an ADR whose
 heading does not name the unit in backticks, and on a line whose gate
-passes again. So far: `safecast-rs` (ADR-009).
+passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
 
 ## Known differences from Go
 
@@ -109,7 +109,7 @@ passes again. So far: `safecast-rs` (ADR-009).
   A nil slice and an empty one are the same `Vec` in Rust; where Go answers
   nil (an empty file chunk, a bundle made from a key pair without a public
   key) the Rust value is empty.
-- `noxa-olmdir` (not merged, blocked on the gate's `literals` check):
+- `noxa-olmdir`:
   `Bundle::sign` and `Reset::sign` return an error for a signing key whose
   public half is not a curve point; Go signs with it and makes a signature
   that nothing verifies. The time is Unix seconds, which is all Go reads of
@@ -131,7 +131,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 | `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 358 | gated |
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
-| `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | all match; gate fails `literals` |
+| `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | matches; gate open: literals, ADR-011 |
 | `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1881 | gated; `GenerateX25519` does not cross |
 
 ## Units
@@ -145,7 +145,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `internal/chatcrypto/` | 202 | B | gated (`chatcrypto-rs`, through an adapter; the key file by the tests of `noxa-chatcrypto`) |
 | 0 | `internal/defaultavatars/` | 18 | C | todo |
 | 0 | `internal/e2ee/` | 219 | B | gated (`e2ee-rs`, through an adapter; `GenerateX25519` by the tests of `noxa-e2ee`) |
-| 0 | `internal/e2ee/olmdir/` | 309 | B | blocked: ported, all 4,071 cases match, the gate fails `literals` (branch `rust-laneb-2-blocked-olmdir`, see `rust/BRIDGE.md`) |
+| 0 | `internal/e2ee/olmdir/` | 309 | B | matches (`olmdir-rs`, through an adapter); gate open: literals, ADR-011 |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
 | 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
 | 0 | `internal/logging/` | 31 | C | todo |

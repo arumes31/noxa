@@ -409,10 +409,9 @@ differ from Go exactly there while the gate passes. So for each parameter:
   differences from Go"): the zero value of a type with a constructor, a nil
   pointer, a string that is not valid UTF-8, an input on which Go panics.
 
-### `internal/e2ee/olmdir/`: blocked on `literals`
+### `internal/e2ee/olmdir/`: `literals` stays open
 
-Ported on the branch `rust-laneb-2-blocked-olmdir` (`noxa-olmdir`,
-`rust/olmdir-rs`), not merged. 4,071 recorded cases (2,080 own, 1,991
+Ported as `noxa-olmdir` and `rust/olmdir-rs`. 4,071 recorded cases (2,080 own, 1,991
 generated), all match; 719 lines of Rust for 476 lines of Go (1.5x); every
 gate check passes but one:
 
@@ -435,10 +434,13 @@ every valid reset `"version": "noxa-olm-reset-v1"` and a reason of "lost"
 or "restored", and the port must compare with them. Two of the six could
 go ("invalid Olm directory bundle" is a result only of `PackageConstants`,
 "tls-sha256:" alone is one input); four cannot without recording no valid
-bundle. So the check cannot be met by an adapter for this unit. The ways
-out are the owner's: a decision that lets `literals` read the Go unit an
-adapter wraps, or `// recorded-literal:` (at most two, so not enough
-here). Nothing was waived, and the inputs were not thinned.
+bundle. So the check cannot be met by an adapter for this unit. Nothing
+was waived, and the inputs were not thinned. The owner decided (ADR-011):
+the check stays open in `rust/gate-open.txt`, and
+`rust/olmdir-rs/proof/constants.go` prints the constants and these texts
+from the Go package into `proof/constants.txt`, which `parity.sh`
+regenerates and compares and a test of `noxa-olmdir` holds the Rust
+constants against.
 
 ### The snapshot of generated inputs
 

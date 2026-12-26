@@ -87,6 +87,11 @@ for crate in rust/*-rs; do
   if [[ -f "$crate/inputs/gen.go" ]]; then
     go run "$crate/inputs/gen.go" | diff -q - "$crate/inputs/own.jsonl"
   fi
+  # The constants a product crate's test compares with must be what the Go
+  # package defines (ADR-011).
+  if [[ -f "$crate/proof/constants.go" ]]; then
+    go run "$crate/proof/constants.go" | diff -q - "$crate/proof/constants.txt"
+  fi
   git ls-files --error-unmatch "$crate/cases.jsonl" > /dev/null
   # inputs/own.jsonl is hand-picked; inputs/generated.jsonl is a snapshot of
   # the inputs rust-anything generated that Go accepted. Generating them again
@@ -105,7 +110,9 @@ for crate in rust/*-rs; do
   report="$(NO_COLOR=1 rust-anything gate "$crate" 2>&1)" || rc=$?
   printf '%s\n' "$report" >&2
   name="${crate##*/}"
-  checks="$(gate_checks <<<"$report")"
+  # The gate prints some files with the path of this checkout; the text
+  # compared is the same on every machine without it.
+  checks="$(gate_checks <<<"${report//"$PWD/"/}")"
   open="$(awk -F'\t' -v c="$name" '$1 == c' <<<"$open_all")"
   if [[ -z "$open" ]]; then
     if [[ $rc -eq 0 ]] && ! grep -q '^FAIL ' <<<"$report" && grep -q '^Gate passed' <<<"$report"; then
@@ -127,12 +134,18 @@ for crate in rust/*-rs; do
   printed="$(cut -f2 <<<"$checks")"
   listed_count="$(grep -c . <<<"$open")"
   root="$(sed -n 's/^  "root": "\(.*\)",\{0,1\}$/\1/p' "$crate/rust-anything.json")"
+  # An adapter crate stands for the one Go package its adapter imports, and
+  # that is the unit its ADR must name.
+  if [[ "$root" == testdata && -n "$unit" ]]; then
+    unit="$(sed -n 's|^\t"noxa/\(internal/[^"]*\)"$|\1/|p' "$crate/testdata/$unit"*.go | sort -u)"
+    [[ "$unit" != *$'\n'* ]] || unit=""
+  fi
   if [[ $rc -ne 1 || $ended -ne 1 || $answer -ne 1 ]] || grep -q '^Gate passed' <<<"$report"; then
     problem="listed in rust/gate-open.txt but its gate did not end with 'Gate failed.' and no difference (exit $rc); remove a stale entry"
   elif [[ "$printed" != "$GATE_ORDER" ]]; then
     problem="the gate did not print each of its checks once and in order: ${printed//$'\n'/, }"
-  elif [[ "$root" != "../.." || -z "$unit" ]]; then
-    problem="rust/gate-open.txt is only for a crate whose unit is the Go package itself (root '$root', unit '$unit')"
+  elif [[ ( "$root" != "../.." && "$root" != testdata ) || -z "$unit" ]]; then
+    problem="rust/gate-open.txt is only for a crate whose unit is one Go package, itself or through an adapter (root '$root', unit '$unit')"
   fi
   seen=0
   while IFS=$'\t' read -r mark check text; do

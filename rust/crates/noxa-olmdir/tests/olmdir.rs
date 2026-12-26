@@ -403,3 +403,59 @@ fn json_layout_matches_go() {
             .ends_with(r#""reason":"","signature":"+/8="}"#)
     );
 }
+
+/// The constants are the Go package's own: `rust/olmdir-rs/proof/constants.txt`
+/// is what `constants.go` there prints from `internal/e2ee/olmdir`
+/// (ADR-011), and `rust/tools/parity.sh` keeps it current.
+#[test]
+fn constants_are_what_the_go_package_defines() {
+    let proof = include_str!("../../../olmdir-rs/proof/constants.txt");
+    let mut seen = 0;
+    for line in proof.lines() {
+        let (name, value) = line.split_once('=').expect("name=value");
+        let fingerprint = "ab".repeat(32);
+        match name {
+            "Version" => assert_eq!(noxa_olmdir::VERSION, value),
+            "Protocol" => assert_eq!(noxa_olmdir::PROTOCOL, value),
+            "MaxKeys" => assert_eq!(noxa_olmdir::MAX_KEYS.to_string(), value),
+            "MaxBytes" => assert_eq!(noxa_olmdir::MAX_BYTES.to_string(), value),
+            "MaxLifetimeSeconds" => {
+                assert_eq!(noxa_olmdir::MAX_LIFETIME.as_secs().to_string(), value)
+            }
+            "DeliveryGraceSeconds" => {
+                assert_eq!(noxa_olmdir::DELIVERY_GRACE.as_secs().to_string(), value)
+            }
+            "ResetVersion" => assert_eq!(RESET_VERSION, value),
+            "MaxResetChainPages" => assert_eq!(MAX_RESET_CHAIN_PAGES.to_string(), value),
+            "ErrInvalid" => assert_eq!(Error::Invalid.to_string(), value),
+            "ServerBindingPrefix" => assert_eq!(
+                server_binding(&fingerprint).unwrap(),
+                format!("{value}{fingerprint}")
+            ),
+            "ResetReason" => {
+                let (reason, answer) = value.rsplit_once(' ').expect("reason and answer");
+                let reset = Reset {
+                    version: RESET_VERSION.into(),
+                    server: SERVER.into(),
+                    principal: "dave".into(),
+                    device: "dave-phone".into(),
+                    transition_id: "t".into(),
+                    old_epoch: 1,
+                    old_identity: curve(1),
+                    old_signing: signing(1),
+                    new_epoch: 2,
+                    new_identity: curve(2),
+                    new_signing: signing(2),
+                    generation: 2,
+                    publication_digest: fingerprint,
+                    reason: reason.trim_matches('"').into(),
+                    signature: Vec::new(),
+                };
+                assert_eq!(reset.transcript().is_ok(), answer == "accepted", "{line}");
+            }
+            other => panic!("constants.txt names {other}, which this test does not know"),
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 18);
+}

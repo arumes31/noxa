@@ -226,3 +226,62 @@ line to that file.
 
 Revisit with a tool version that reads waivers first, or with a 32-bit
 recording run. Then the line is removed and the unit becomes `gated`.
+
+## ADR-011: `internal/e2ee/olmdir/` stays at matches, with a proof of its constants
+
+Decided 2026-12-26 by the project owner ("Same: open check + constants
+proof", the treatment chosen for `internal/authorization/`), passed on by
+the coordinator of the rewrite. ADR-010 is left for that unit. This is not
+a rust-anything waiver: nothing was written with an `obligations` command
+or into `obligations-decisions.toml`, and no line carries a
+`// recorded-literal:` comment.
+
+Reason: the gate's `literals` check fails for `olmdir-rs`. The unit is
+compared through an adapter (`rust/olmdir-rs/testdata/olmdir/`), and for
+such a crate the check reads only the adapter as "the original", not the
+package it wraps. A text that is a whole value in the recording and a
+literal in the port then counts as a copied answer although
+`internal/e2ee/olmdir` spells it out. The gate names five of six:
+
+| Text | In Go | Why it is in the recording |
+| --- | --- | --- |
+| `noxa-olm-directory-v1` | `const Version` | field `version` of every valid bundle |
+| `noxa-olm-v1` | `const Protocol` | field `protocol` of every valid bundle |
+| `noxa-olm-reset-v1` | `const ResetVersion` | field `version` of every valid reset |
+| `invalid Olm directory bundle` | `ErrInvalid` | `PackageConstants` returns its text |
+| `tls-sha256:` | a literal in `ServerBinding`, `Transcript` | a server that is the prefix alone, as an input |
+| "1 more" | not named by the gate | see below |
+
+The sixth is not printed. The texts that are both a literal of the port
+and a whole value of the recording are these five, the empty string and
+the two reasons of a reset, `lost` and `restored` (a literal in
+`Reset.Transcript`, the field `reason` of every valid reset); the text of
+an error a function returns is not counted (`chatcrypto-rs` passes with
+such texts). So the sixth is one of the reasons, most likely `restored`,
+`lost` being shorter than what the check seems to count. The proof below
+covers both.
+
+In place of the check, the proof: `rust/olmdir-rs/proof/constants.go`
+imports the Go package and prints every exported constant (`Version`,
+`Protocol`, `MaxKeys`, `MaxBytes`, `MaxLifetime`, `DeliveryGrace`,
+`ResetVersion`, `MaxResetChainPages`), the text of `ErrInvalid`, the
+prefix `ServerBinding` puts before a fingerprint, and for eight reasons
+whether a reset that is valid otherwise has a transcript. Its output is
+`rust/olmdir-rs/proof/constants.txt`. `rust/tools/parity.sh` runs the
+program and fails if the file differs, and the test
+`constants_are_what_the_go_package_defines` of `noxa-olmdir` reads the file
+and fails if a Rust constant, the error text, the prefix or the answer for
+a reason differs, or if the file has a line the test does not know.
+
+Still checked on every run of `rust/tools/parity.sh`: the 4,071 recorded
+cases match and every other check of the gate passes. The line for
+`olmdir-rs` in `rust/gate-open.txt` accepts this one failing check with
+exactly the text the gate prints for it, which names the five texts with
+file and line, and nothing else; a change of those lines of the product
+crate changes the text and needs the line written again. For this the
+script takes an adapter crate in that file: its ADR must name the one Go
+package the adapter imports. Only the owner adds a line.
+
+Revisit with a tool version whose `literals` check reads the package an
+adapter wraps, or when the unit is compared without an adapter. Then the
+line is removed and the unit becomes `gated`; the proof can stay.
