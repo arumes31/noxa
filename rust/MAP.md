@@ -98,7 +98,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
 | 0 | `internal/updatepatch/` | 61 | C | todo |
 | 0 | `internal/version/` | 682 | C | todo |
-| 0 | `internal/webrtc/nackgen/` | 289 | C | todo |
+| 0 | `internal/webrtc/nackgen/` | 289 | C | todo; an adapter cannot drive it (`rust/BRIDGE.md`) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
 | 1 | `client/internal/nativecapture/` | 453 | C | todo |
 | 1 | `cmd/mkpatch/` | 49 | C | todo |

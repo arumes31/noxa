@@ -204,6 +204,32 @@ What the recording showed about Go there:
 - Of two header extensions with the same id the first one counts, also when
   it is too short and the second one is not.
 
+### `internal/webrtc/nackgen/` stays in lane C
+
+Checked by reading the unit, not by a run. What decides which packets are
+asked for again is `collect` and `receiveLog`, both unexported, so an
+adapter in `testdata/` cannot call them. The exports reach them one way
+only: `Generator.BindRTCPWriter` starts a goroutine that calls `collect` on
+every tick of a `time.NewTicker` and sends the result with a sender SSRC
+from `rand.Uint32()`. Neither is a parameter, and neither can become one
+without changing `internal/`.
+
+A list of calls cannot make that the same on every run:
+
+- How many ticks pass between two scripted packets is decided by the
+  scheduler. With `MaxNacksPerPacket` the answer of a tick depends on how
+  many ticks came before it.
+- A tick with nothing to ask for writes nothing, so the adapter cannot
+  count ticks, and "nothing was sent" could only be a timeout.
+- Every packet carries the random sender SSRC, and the order of the packets
+  of one tick is the order of a Go map.
+
+Only the size check of `Factory.NewInterceptor` (an error for a history
+that is not a power of two from 64 on) has the same answer every time.
+The unit stays in lane C. A Go program outside the package meets the same
+limit there; `generator_test.go`, inside the package, calls `collect` with
+a fixed sender SSRC.
+
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
