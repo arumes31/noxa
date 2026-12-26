@@ -49,6 +49,14 @@ exports; `rust/BRIDGE.md` names them.
   zone of an address is a second argument of `public_in_zone`; `public` is
   the same without a zone. Go's zero `netip.Addr`, which is not public,
   cannot be passed.
+- `noxa-cc`: `FeedbackAdapter` has no lock of its own: `on_sent` takes
+  `&mut self`. `on_sent` takes the id of the TWCC header extension as
+  `Option<u8>` where Go takes an attribute map; a Go attribute that is not
+  a `uint8` is `None`. The two feedback methods do not take the time that
+  Go ignores. The RTP header and the RTCP packets are structs of the crate
+  with the fields the unit reads, not pion's types; a chunk of a kind the
+  unit does not know is `PacketStatusChunk::Unknown` and a nil delta is
+  `None`.
 
 ## Verification crates
 
@@ -57,6 +65,7 @@ exports; `rust/BRIDGE.md` names them.
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
 | `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 385 | gated |
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 548 | gated |
+| `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 146 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units
@@ -99,7 +108,7 @@ exports; `rust/BRIDGE.md` names them.
 | 1 | `internal/config/` | 1150 | C | todo |
 | 1 | `internal/e2ee/admission/` | 562 | B | todo |
 | 1 | `internal/health/` | 271 | C | todo |
-| 1 | `internal/mediacc/cc/` | 268 | B | todo |
+| 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
 | 1 | `internal/webpush/` | 375 | C | todo |
 | 2 | `internal/e2ee/durable/` | 2149 | C | todo |
 | 2 | `internal/integrationevents/` | 136 | C | todo |

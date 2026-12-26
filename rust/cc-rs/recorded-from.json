@@ -1,0 +1,58 @@
+{
+  "unit": "cc/",
+  "files": 7,
+  "fingerprint": "13999295754fba4c",
+  "file_sha256": {
+    "go.mod": "958a136c47f8250fbecb9cbc8672f6c77f00baa9c3b1e87e9c47580ac2249903",
+    "go.sum": "4e5196ac51b81dcc225bbebd73252d9100cb978d4556325681053b5cbbf06bde",
+    "internal/mediacc/cc/acknowledgment.go": "fddffa46d82ec796566258045063d0abf6af21ed6389f5aac68925e5d4025065",
+    "internal/mediacc/cc/cc.go": "19e0574afb0e3bb3cfc5acd3281bac65dd20421d3bf03922305f0133de7d338c",
+    "internal/mediacc/cc/feedback_adapter.go": "51f4efd3ebaafaa04dd603e5a8b0eace412cfe7cc06a724b141b1fea00836d52",
+    "internal/mediacc/ntp/ntp.go": "2bf044519f396ad78c436af4ae17457414ac094c3c00e242fb8043bbd5892283",
+    "rust/cc-rs/testdata/cc/adapter.go": "a28fb8a8a4f55c2d4df6dd81aba661af1b0700fa2cc3657e3022567656475c7a"
+  },
+  "closure": 2,
+  "producer": {
+    "version": "6.4.0",
+    "sha256": "799ebe9f0ad75d5d98154e92eb0f3e9a900fc13e1b6e5966e1eb204c2266fc22",
+    "target": "x86_64-linux"
+  },
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": "C",
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 146,
+  "cases_hash": "85289e0c54c5ac5a",
+  "generated": 146,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "go",
+    "version": "go version go1.27.5 linux/amd64"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/cc-rs",
+      "--count",
+      "0",
+      "--inputs",
+      "rust/cc-rs/.inputs.jsonl"
+    ],
+    "cwd": "../.."
+  }
+}
