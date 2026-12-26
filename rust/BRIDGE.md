@@ -402,9 +402,18 @@ Tried in a throwaway copy: `Get` crosses, and 211 cases record (2.9 MB,
 each result is a whole picture). A port that includes the 100 pictures
 from `internal/defaultavatars/portraits/` fails the gate: `runtime` says
 "Rust include outside the crate", and then `behavior` is not compared at
-all. Not tried: the pictures copied into the product crate. The unit is
-lane C: the Go program prints the picture number and its SHA-256 for a
-list of ids.
+all. So the unit is lane C and the pictures are copied into the product
+crate (`rust/crates/noxa-defaultavatars/portraits/`, 1.4 MB). `golden.txt`
+(555 lines) has the SHA-256 and the size of every picture of the Go folder
+and, for 455 ids, the number and the SHA-256 of the picture `Get` answers:
+the ids of the Go test, the empty one, one that is not UTF-8, and
+`account-<i>` until every picture was answered once. The Rust test compares
+the files of the crate with the first and what `get` returns with the
+second, and `golden.sh` compares the two folders.
+
+`get` returns `None` where Go returns `fs.ErrNotExist`, and takes bytes as
+well as text, since a Go string need not be UTF-8. The ported test reads
+the size of a picture from its WebP header; Go's test decodes the picture.
 
 ### What a waiver does not do
 

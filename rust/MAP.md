@@ -112,7 +112,7 @@ passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
 | 0 | `internal/authorization/` | 1752 | B | todo |
 | 0 | `internal/chatcrypto/` | 202 | C | todo |
-| 0 | `internal/defaultavatars/` | 18 | C | todo |
+| 0 | `internal/defaultavatars/` | 18 | C | golden (555 lines) |
 | 0 | `internal/e2ee/` | 219 | B | todo |
 | 0 | `internal/e2ee/olmdir/` | 309 | B | todo |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
