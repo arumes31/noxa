@@ -4,7 +4,7 @@
 // strconv.IsPrint is true, so the Rust table follows the Go release in
 // go.mod and not a Unicode version of its own:
 //
-//	go run rust/crates/noxa-gocompat/gen/isprint.go > rust/crates/noxa-gocompat/src/isprint_table.rs
+//	go run rust/crates/noxa-gocompat-strconv/gen/isprint.go > rust/crates/noxa-gocompat-strconv/src/isprint_table.rs
 package main
 
 import (

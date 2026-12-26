@@ -6,82 +6,118 @@ JavaScript units are added when phase 5 starts.
 
 States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`.
 
+Lanes say how a unit is checked against Go. They come from running `bridge`
+on every unit of waves 0 to 2 and from the unit's imports, not from reading
+all of its code, so a lane can change when the unit is ported. `rust/BRIDGE.md`
+has the exports that do not cross and the recipes. Waves 3 and later are not
+sorted yet.
+
+## How each lane is checked
+
+- **A, crosses as is.** `rust-anything bridge` on the Go package. Every
+  export crosses, or the ones that stay in Go are reached through ones that
+  cross. Checked by `rust/tools/parity.sh`: record, build, diff, gate.
+- **B, crosses through an adapter.** The exports use types the bridge cannot
+  carry (`time.Time`, `netip.Addr`, keys, pointers, methods). A Go adapter in
+  the verification crate's `testdata/` repeats every export with plain types
+  and converts types only. For a type with methods the adapter takes a list
+  of calls and returns the list of results. Then the same check as lane A.
+  The unit's own package is fingerprinted and counted with the adapter.
+- **C, stateful or bound to I/O.** Goroutines, sockets, files, a database,
+  clocks, randomness, or a result that is correct without being the same
+  bytes. No bridge. A Go program run against the original prints expected
+  values into a committed file, `rust/tools/parity.sh` prints them again and
+  compares, and Rust tests read the file. The Go tests of the unit are
+  ported as Rust tests. Where both sides produce data for the other
+  (patches, encrypted records), each side reads what the other wrote.
+
+A unit has one lane, the one its main work needs. A lane C unit whose pure
+exports cross as they are can still get a verification crate for those
+exports; `rust/BRIDGE.md` names them.
+
+## Known differences from Go
+
+- `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, Go's `ToNTP`
+  gives a fraction of 0 on amd64 and of `0xFFFFFFFF` on arm64. The Rust port
+  gives the amd64 answer on every platform.
+
 ## Verification crates
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
+| `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units
 
-| Wave | Unit | Lines | State |
-| ---: | --- | ---: | --- |
-| 0 | `client/internal/wintoast/` | 26 | todo |
-| 0 | `client/third_party/go-webview2/pkg/edge/` | 1295 | skip: not needed, no WebView2 (ADR-001) |
-| 0 | `cmd/fuzzdiscover/` | 240 | skip: Go test tooling, dropped with Go |
-| 0 | `internal/authorization/` | 1752 | todo |
-| 0 | `internal/chatcrypto/` | 202 | todo |
-| 0 | `internal/defaultavatars/` | 18 | todo |
-| 0 | `internal/e2ee/` | 219 | todo |
-| 0 | `internal/e2ee/olmdir/` | 309 | todo |
-| 0 | `internal/e2ee/ratchet/` | 174 | todo |
-| 0 | `internal/framecrypt/` | 349 | todo |
-| 0 | `internal/logging/` | 31 | todo |
-| 0 | `internal/mediacc/keyframe/` | 43 | todo |
-| 0 | `internal/mediacc/ntp/` | 24 | todo |
-| 0 | `internal/mediacc/sim/` | 1 | skip: test helper |
-| 0 | `internal/netguard/` | 26 | todo |
-| 0 | `internal/quicconn/` | 60 | todo |
-| 0 | `internal/retention/` | 38 | todo |
-| 0 | `internal/rules/` | 96 | todo |
-| 0 | `internal/safecast/` | 56 | todo |
-| 0 | `internal/speechnames/` | 505 | todo |
-| 0 | `internal/state/` | 855 | todo |
-| 0 | `internal/tlscert/` | 256 | todo |
-| 0 | `internal/traffic/` | 306 | todo |
-| 0 | `internal/updatemanifest/` | 89 | gated (`updatemanifest-rs`) |
-| 0 | `internal/updatepatch/` | 61 | todo |
-| 0 | `internal/version/` | 682 | todo |
-| 0 | `internal/webrtc/nackgen/` | 289 | todo |
-| 0 | `v1/` | 9446 | skip: generated from `proto/`, not ported |
-| 1 | `client/internal/nativecapture/` | 453 | todo |
-| 1 | `cmd/mkpatch/` | 49 | todo |
-| 1 | `cmd/signrelease/` | 171 | todo |
-| 1 | `cmd/version/` | 287 | todo |
-| 1 | `internal/broadcast/` | 466 | todo |
-| 1 | `internal/config/` | 1150 | todo |
-| 1 | `internal/e2ee/admission/` | 562 | todo |
-| 1 | `internal/health/` | 271 | todo |
-| 1 | `internal/mediacc/cc/` | 268 | todo |
-| 1 | `internal/webpush/` | 375 | todo |
-| 2 | `internal/e2ee/durable/` | 2149 | todo |
-| 2 | `internal/integrationevents/` | 136 | todo |
-| 2 | `internal/mediacc/gcc/` | 1513 | todo |
-| 2 | `internal/netproto/` | 4277 | todo |
-| 3 | `cmd/e2e/` | 2538 | todo |
-| 3 | `cmd/loadtest/` | 1064 | todo |
-| 3 | `internal/botvoice/` | 214 | todo |
-| 3 | `internal/connectionbenchmark/` | 627 | todo |
-| 3 | `internal/devicetrust/` | 179 | todo |
-| 3 | `internal/linkpreview/` | 879 | todo |
-| 3 | `internal/metrics/` | 479 | todo |
-| 3 | `internal/nativesender/` | 495 | todo |
-| 3 | `internal/nativesender/sendertest/` | 194 | todo |
-| 3 | `internal/web/` | 427 | todo |
-| 3 | `internal/webrtc/` | 13709 | todo |
-| 4 | `internal/recorder/` | 2672 | todo |
-| 4 | `internal/store/` | 9287 | todo |
-| 5 | `cmd/migrate/` | 94 | todo |
-| 5 | `cmd/role-setup/` | 173 | todo |
-| 5 | `internal/auth/` | 1290 | todo |
-| 5 | `internal/channels/` | 662 | todo |
-| 6 | `cmd/adduser/` | 154 | todo |
-| 6 | `internal/deviceproof/` | 211 | todo |
-| 6 | `internal/eventbus/` | 775 | todo |
-| 6 | `internal/filetransfer/` | 3157 | todo |
-| 6 | `internal/turn/` | 875 | todo |
-| 7 | `client/` | 30658 | todo |
-| 7 | `internal/query/` | 2160 | todo |
-| 7 | `internal/server/` | 23231 | todo |
-| 8 | `internal/grpcserver/` | 2415 | todo |
-| 9 | `cmd/server/` | 1241 | todo |
+| Wave | Unit | Lines | Lane | State |
+| ---: | --- | ---: | :-: | --- |
+| 0 | `client/internal/wintoast/` | 26 | C | todo |
+| 0 | `client/third_party/go-webview2/pkg/edge/` | 1295 | - | skip: not needed, no WebView2 (ADR-001) |
+| 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
+| 0 | `internal/authorization/` | 1752 | B | todo |
+| 0 | `internal/chatcrypto/` | 202 | C | todo |
+| 0 | `internal/defaultavatars/` | 18 | C | todo |
+| 0 | `internal/e2ee/` | 219 | B | todo |
+| 0 | `internal/e2ee/olmdir/` | 309 | B | todo |
+| 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
+| 0 | `internal/framecrypt/` | 349 | B | todo |
+| 0 | `internal/logging/` | 31 | C | todo |
+| 0 | `internal/mediacc/keyframe/` | 43 | B | todo |
+| 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
+| 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
+| 0 | `internal/netguard/` | 26 | B | todo |
+| 0 | `internal/quicconn/` | 60 | C | todo |
+| 0 | `internal/retention/` | 38 | C | todo |
+| 0 | `internal/rules/` | 96 | C | todo |
+| 0 | `internal/safecast/` | 56 | A | todo; the port on branch `rust-wave0-a-blocked-safecast` matches 342 cases and fails the gate's `error cases` check, which a waiver does not lift (`rust/BRIDGE.md`) |
+| 0 | `internal/speechnames/` | 505 | C | todo |
+| 0 | `internal/state/` | 855 | C | todo |
+| 0 | `internal/tlscert/` | 256 | C | todo |
+| 0 | `internal/traffic/` | 306 | C | todo |
+| 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
+| 0 | `internal/updatepatch/` | 61 | C | todo |
+| 0 | `internal/version/` | 682 | C | todo |
+| 0 | `internal/webrtc/nackgen/` | 289 | C | todo |
+| 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
+| 1 | `client/internal/nativecapture/` | 453 | C | todo |
+| 1 | `cmd/mkpatch/` | 49 | C | todo |
+| 1 | `cmd/signrelease/` | 171 | C | todo |
+| 1 | `cmd/version/` | 287 | C | todo |
+| 1 | `internal/broadcast/` | 466 | C | todo |
+| 1 | `internal/config/` | 1150 | C | todo |
+| 1 | `internal/e2ee/admission/` | 562 | B | todo |
+| 1 | `internal/health/` | 271 | C | todo |
+| 1 | `internal/mediacc/cc/` | 268 | B | todo |
+| 1 | `internal/webpush/` | 375 | C | todo |
+| 2 | `internal/e2ee/durable/` | 2149 | C | todo |
+| 2 | `internal/integrationevents/` | 136 | C | todo |
+| 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
+| 2 | `internal/netproto/` | 4277 | B | todo |
+| 3 | `cmd/e2e/` | 2538 | - | todo |
+| 3 | `cmd/loadtest/` | 1064 | - | todo |
+| 3 | `internal/botvoice/` | 214 | - | todo |
+| 3 | `internal/connectionbenchmark/` | 627 | - | todo |
+| 3 | `internal/devicetrust/` | 179 | - | todo |
+| 3 | `internal/linkpreview/` | 879 | - | todo |
+| 3 | `internal/metrics/` | 479 | - | todo |
+| 3 | `internal/nativesender/` | 495 | - | todo |
+| 3 | `internal/nativesender/sendertest/` | 194 | - | todo |
+| 3 | `internal/web/` | 427 | - | todo |
+| 3 | `internal/webrtc/` | 13709 | - | todo |
+| 4 | `internal/recorder/` | 2672 | - | todo |
+| 4 | `internal/store/` | 9287 | - | todo |
+| 5 | `cmd/migrate/` | 94 | - | todo |
+| 5 | `cmd/role-setup/` | 173 | - | todo |
+| 5 | `internal/auth/` | 1290 | - | todo |
+| 5 | `internal/channels/` | 662 | - | todo |
+| 6 | `cmd/adduser/` | 154 | - | todo |
+| 6 | `internal/deviceproof/` | 211 | - | todo |
+| 6 | `internal/eventbus/` | 775 | - | todo |
+| 6 | `internal/filetransfer/` | 3157 | - | todo |
+| 6 | `internal/turn/` | 875 | - | todo |
+| 7 | `client/` | 30658 | - | todo |
+| 7 | `internal/query/` | 2160 | - | todo |
+| 7 | `internal/server/` | 23231 | - | todo |
+| 8 | `internal/grpcserver/` | 2415 | - | todo |
+| 9 | `cmd/server/` | 1241 | - | todo |

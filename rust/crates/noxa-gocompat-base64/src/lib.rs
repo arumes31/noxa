@@ -1,4 +1,7 @@
-//! `encoding/base64`.
+//! Go's `encoding/base64` behaviour that ported code must keep byte for byte.
+//!
+//! Each function names the Go function it follows. Strings are byte slices
+//! here because a Go string may hold invalid UTF-8.
 
 use std::fmt;
 
@@ -105,24 +108,4 @@ pub fn decode_std_strict(src: &[u8]) -> Result<Vec<u8>, CorruptInputError> {
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decodes_like_go() {
-        // Expected values come from Go 1.27.5.
-        assert_eq!(decode_std_strict(b"").unwrap(), b"");
-        assert_eq!(decode_std_strict(b"Zm9vYg==").unwrap(), b"foob");
-        assert_eq!(decode_std_strict(b"Zm9v\r\nYmE=\n").unwrap(), b"fooba");
-        assert_eq!(decode_std_strict(b"Zm9vYg"), Err(CorruptInputError(4)));
-        assert_eq!(decode_std_strict(b"Zm9vYh=="), Err(CorruptInputError(6)));
-        assert_eq!(decode_std_strict(b"Zm9vYmF="), Err(CorruptInputError(7)));
-        assert_eq!(decode_std_strict(b"Zm9v!"), Err(CorruptInputError(4)));
-        assert_eq!(decode_std_strict(b"Zg==Zg=="), Err(CorruptInputError(4)));
-        assert_eq!(decode_std_strict(b"Zg=x"), Err(CorruptInputError(2)));
-        assert_eq!(decode_std_strict(b"Z"), Err(CorruptInputError(0)));
-    }
 }

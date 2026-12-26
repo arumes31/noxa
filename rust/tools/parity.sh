@@ -7,7 +7,7 @@ export LC_ALL=C # the same input file order everywhere
 cd "$(dirname "$0")/../.."
 
 # Tables generated from Go must be what the Go release in go.mod produces.
-go run rust/crates/noxa-gocompat/gen/isprint.go | diff -q - rust/crates/noxa-gocompat/src/isprint_table.rs
+go run rust/crates/noxa-gocompat-strconv/gen/isprint.go | diff -q - rust/crates/noxa-gocompat-strconv/src/isprint_table.rs
 
 failed=0
 checked=0

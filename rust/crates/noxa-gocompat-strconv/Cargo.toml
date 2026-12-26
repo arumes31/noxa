@@ -1,6 +1,6 @@
 [package]
-name = "noxa-gocompat"
-description = "Go standard library behaviour that ported code must keep byte for byte"
+name = "noxa-gocompat-strconv"
+description = "Go's `strconv` behaviour that ported code must keep byte for byte"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

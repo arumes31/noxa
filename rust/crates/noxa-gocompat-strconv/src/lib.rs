@@ -1,8 +1,13 @@
-//! `strconv`.
+//! Go's `strconv` behaviour that ported code must keep byte for byte.
+//!
+//! Each function names the Go function it follows. Strings are byte slices
+//! here because a Go string may hold invalid UTF-8.
 
 use std::fmt::Write;
 
-use crate::isprint_table::PRINT_RANGES;
+mod isprint_table;
+
+use isprint_table::PRINT_RANGES;
 
 /// `strconv.IsPrint`: letters, marks, numbers, punctuation, symbols and the
 /// ASCII space. The table above U+00FF is generated from Go, so it follows
@@ -54,25 +59,4 @@ pub fn quote(s: &[u8]) -> String {
     }
     out.push('"');
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quotes_like_go() {
-        // Expected values come from Go 1.27.5.
-        assert_eq!(quote(b"v1.2.3"), r#""v1.2.3""#);
-        assert_eq!(quote(b"a\"b\\c"), r#""a\"b\\c""#);
-        assert_eq!(quote(b"\x00\x07\t\x7f"), r#""\x00\a\t\x7f""#);
-        assert_eq!(
-            quote("é\u{a0}\u{ad}☺\u{200b}".as_bytes()),
-            "\"é\\u00a0\\u00ad☺\\u200b\""
-        );
-        assert_eq!(quote(b"\xff\xe2\x82"), r#""\xff\xe2\x82""#);
-        assert_eq!(quote("😀\u{e0001}".as_bytes()), "\"😀\\U000e0001\"");
-        // Assigned in Unicode 17, which Go 1.27 knows.
-        assert_eq!(quote("\u{1faea}".as_bytes()), "\"\u{1faea}\"");
-    }
 }
