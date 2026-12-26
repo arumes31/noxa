@@ -211,10 +211,12 @@ reads waivers only after that rule, so no waiver lifts it.
 Still checked on every run of `rust/tools/parity.sh`: the 342 recorded
 cases match and every other check of the gate passes. The Rust branch
 (`u32_to_isize` failing) has a unit test in `noxa-safecast` that is
-compiled only for 32-bit targets; it has not been run. The line
-`safecast-rs error cases ADR-009` in `rust/gate-open.txt` lets the script
-accept this one failing check and nothing else: another failing check, a
-missing ADR or a gate that passes again is an error. Only the owner adds a
+compiled only for 32-bit targets; it has not been run. The line for
+`safecast-rs` in `rust/gate-open.txt` lets the script accept this one
+failing check with this one error path (`Uint32ToInt fails at
+internal/safecast/safecast.go:52`) and nothing else: another failing
+check, another or a second error path, a missing ADR or a gate that passes
+again is an error. Only the owner adds a
 line to that file.
 
 Revisit with a tool version that reads waivers first, or with a 32-bit

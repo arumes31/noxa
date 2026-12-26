@@ -37,8 +37,9 @@ exports; `rust/BRIDGE.md` names them.
 
 A unit stays at `matches` with a failing gate only by a decision of the
 owner: a line in `rust/gate-open.txt` names the crate, the one check that
-may fail and the ADR. `rust/tools/parity.sh` still runs the whole gate for
-it and fails on any other failing check, on a missing ADR and on a line
+may fail, the ADR and what the gate names under that check.
+`rust/tools/parity.sh` still runs the whole gate for it and fails on any
+other failing check, on any other detail, on a missing ADR and on a line
 whose gate passes again. So far: `safecast-rs` (ADR-009).
 
 ## Known differences from Go

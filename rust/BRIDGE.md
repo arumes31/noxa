@@ -175,8 +175,8 @@ call for every function that returns an error.
 
 The owner decided on 2026-12-26 to leave the unit at `matches` (ADR-009).
 The way to do that is not a waiver: a line in `rust/gate-open.txt` names
-the crate, the one check that may fail and the ADR, and
-`rust/tools/parity.sh` accepts exactly that. Only the owner adds such a
+the crate, the one check that may fail, the ADR and what the gate names
+under that check, and `rust/tools/parity.sh` accepts exactly that. Only the owner adds such a
 line; a port that fails a check is otherwise reported, not listed.
 
 ### Lanes that are guesses
