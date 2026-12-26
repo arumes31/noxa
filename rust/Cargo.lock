@@ -132,6 +132,10 @@ name = "noxa-ntp"
 version = "0.7.1"
 
 [[package]]
+name = "noxa-safecast"
+version = "0.7.1"
+
+[[package]]
 name = "noxa-update"
 version = "0.7.1"
 dependencies = [

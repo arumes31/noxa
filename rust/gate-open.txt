@@ -1,0 +1,4 @@
+# Verification crates whose gate may fail exactly the checks named here.
+# Only the project owner adds a line; each needs its ADR in DECISIONS.md.
+# rust/tools/parity.sh reads this. Format: <crate> <check name> <ADR-id>
+safecast-rs error cases ADR-009

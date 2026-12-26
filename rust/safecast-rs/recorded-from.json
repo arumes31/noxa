@@ -1,0 +1,55 @@
+{
+  "unit": "internal/safecast/",
+  "files": 4,
+  "fingerprint": "844d4fb7e246a729",
+  "file_sha256": {
+    "go.mod": "958a136c47f8250fbecb9cbc8672f6c77f00baa9c3b1e87e9c47580ac2249903",
+    "go.sum": "4e5196ac51b81dcc225bbebd73252d9100cb978d4556325681053b5cbbf06bde",
+    "internal/safecast/safecast.go": "36fc78c078416d1cfadf90bcc6d38e8548b003d5d94a34cc1c0f12bc09228ec3",
+    "internal/safecast/safecast_test.go": "05e813cf80da52b24bc2cac649f44da3bd61e0cf2f5a49b0ab4909ee1965a72e"
+  },
+  "closure": 2,
+  "producer": {
+    "version": "6.4.0",
+    "sha256": "799ebe9f0ad75d5d98154e92eb0f3e9a900fc13e1b6e5966e1eb204c2266fc22",
+    "target": "x86_64-linux"
+  },
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": "C",
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 342,
+  "cases_hash": "fcd5ae6ec8fb4ba4",
+  "generated": 342,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "go",
+    "version": "go version go1.27.5 linux/amd64"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/safecast-rs",
+      "--count",
+      "0",
+      "--inputs",
+      "rust/safecast-rs/.inputs.jsonl"
+    ],
+    "cwd": "../.."
+  }
+}

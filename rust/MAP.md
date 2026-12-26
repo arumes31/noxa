@@ -35,6 +35,12 @@ A unit has one lane, the one its main work needs. A lane C unit whose pure
 exports cross as they are can still get a verification crate for those
 exports; `rust/BRIDGE.md` names them.
 
+A unit stays at `matches` with a failing gate only by a decision of the
+owner: a line in `rust/gate-open.txt` names the crate, the one check that
+may fail and the ADR. `rust/tools/parity.sh` still runs the whole gate for
+it and fails on any other failing check, on a missing ADR and on a line
+whose gate passes again. So far: `safecast-rs` (ADR-009).
+
 ## Known differences from Go
 
 - `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, Go's `ToNTP`
@@ -46,6 +52,7 @@ exports; `rust/BRIDGE.md` names them.
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
+| `safecast-rs` | `internal/safecast/` | `noxa-safecast` | 342 | matches; gate open: error cases, ADR-009 |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units
@@ -70,7 +77,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `internal/quicconn/` | 60 | C | todo |
 | 0 | `internal/retention/` | 38 | C | todo |
 | 0 | `internal/rules/` | 96 | C | todo |
-| 0 | `internal/safecast/` | 56 | A | todo; the port on branch `rust-wave0-a-blocked-safecast` matches 342 cases and fails the gate's `error cases` check, which a waiver does not lift (`rust/BRIDGE.md`) |
+| 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | todo |
 | 0 | `internal/state/` | 855 | C | todo |
 | 0 | `internal/tlscert/` | 256 | C | todo |

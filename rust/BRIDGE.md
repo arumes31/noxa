@@ -171,8 +171,13 @@ bits, so no failing call can be recorded on a 64-bit machine. Tried in a
 throwaway copy: `rust-anything obligations waive` accepts the error path of
 that function, and the gate fails as before. In 6.4.0 a waiver is read
 only after `error cases` has passed its first rule, one recorded failing
-call for every function that returns an error. The port stays on the
-branch `rust-wave0-a-blocked-safecast`.
+call for every function that returns an error.
+
+The owner decided on 2026-12-26 to leave the unit at `matches` (ADR-009).
+The way to do that is not a waiver: a line in `rust/gate-open.txt` names
+the crate, the one check that may fail and the ADR, and
+`rust/tools/parity.sh` accepts exactly that. Only the owner adds such a
+line; a port that fails a check is otherwise reported, not listed.
 
 ### Lanes that are guesses
 
