@@ -11,9 +11,12 @@ publish.workspace = true
 base64 = "0.23.1"
 crypto_secretbox = "0.1.1"
 getrandom = "0.4.4"
-noxa-gocompat-filepath = { path = "../noxa-gocompat-filepath" }
 noxa-gocompat-strings = { path = "../noxa-gocompat-strings" }
 sha2 = "0.11.3"
+
+# Go's rules for a path are ported for Unix only.
+[target.'cfg(unix)'.dependencies]
+noxa-gocompat-filepath = { path = "../noxa-gocompat-filepath" }
 
 [features]
 # Lets the caller give the random bytes. Only the comparison with Go

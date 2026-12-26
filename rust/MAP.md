@@ -107,7 +107,8 @@ passes again. So far: `safecast-rs` (ADR-009), `olmdir-rs` (ADR-011).
   (Rust's standard library does not return it; the file is synced before),
   and the directory of the key path is cleaned as Go's `filepath.Dir` does
   on Unix only (on Windows it is the parent as Rust sees it, and a
-  directory is opened as Go opens it but untested there).
+  directory is opened as Go opens it; that code compiles for Windows and
+  has not been run there).
 - `noxa-e2ee`: `new_pre_key_bundle` returns an error for a signing key
   whose public half is not a curve point; Go signs with it and makes a
   signature that nothing verifies. It takes the key as 64 bytes by type; Go
