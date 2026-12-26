@@ -1,0 +1,103 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "testdata",
+  "unit": "ntp/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "ntp-rs",
+  "exports": [
+    {
+      "name": "ToNTP",
+      "file": "ntp/adapter.go",
+      "line": 13,
+      "params": [
+        {
+          "name": "unixNano",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(uint64)",
+      "prototype": "func ToNTP(unixNano int64) uint64"
+    },
+    {
+      "name": "ToNTP32",
+      "file": "ntp/adapter.go",
+      "line": 18,
+      "params": [
+        {
+          "name": "unixNano",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(uint32)",
+      "prototype": "func ToNTP32(unixNano int64) uint32"
+    },
+    {
+      "name": "ToTime",
+      "file": "ntp/adapter.go",
+      "line": 23,
+      "params": [
+        {
+          "name": "t",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "uint64"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int64)",
+      "prototype": "func ToTime(t uint64) int64"
+    },
+    {
+      "name": "ToTime32",
+      "file": "ntp/adapter.go",
+      "line": 28,
+      "params": [
+        {
+          "name": "t",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "uint32"
+        },
+        {
+          "name": "referenceUnixNano",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int64)",
+      "prototype": "func ToTime32(t uint32, referenceUnixNano int64) int64"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

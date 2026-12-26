@@ -162,7 +162,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "noxa-gocompat"
+name = "noxa-gocompat-base64"
+version = "0.7.1"
+
+[[package]]
+name = "noxa-gocompat-strconv"
+version = "0.7.1"
+
+[[package]]
+name = "noxa-gocompat-strings"
 version = "0.7.1"
 
 [[package]]
@@ -170,7 +178,9 @@ name = "noxa-update"
 version = "0.7.1"
 dependencies = [
  "ed25519-dalek",
- "noxa-gocompat",
+ "noxa-gocompat-base64",
+ "noxa-gocompat-strconv",
+ "noxa-gocompat-strings",
 ]
 
 [[package]]

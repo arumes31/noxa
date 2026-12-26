@@ -1,0 +1,11 @@
+[package]
+name = "noxa-ntp"
+description = "NTP timestamps for media timing (port of internal/mediacc/ntp)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

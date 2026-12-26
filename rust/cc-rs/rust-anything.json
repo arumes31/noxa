@@ -1,0 +1,59 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "testdata",
+  "unit": "cc/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "cc-rs",
+  "exports": [
+    {
+      "name": "FeedbackAdapter",
+      "file": "cc/adapter.go",
+      "line": 223,
+      "params": [
+        {
+          "name": "steps",
+          "ts_type": "({ Sent: ({ AtSec: int; AtNsec: int; Header: { SequenceNumber: int; SSRC: int; CSRC: int[]; Extension: boolean; ExtensionProfile: int; Extensions: ({ ID: int; Payload: int[] })[]; PaddingSize: int }; Size: int; AttributeKind: int; AttributeID: int })[]; TWCC: ({ BaseSequenceNumber: int; PacketStatusCount: int; ReferenceTime: int; PacketChunks: ({ Kind: int; Symbol: int; RunLength: int; Symbols: int[] })[]; RecvDeltas: ({ Nil: boolean; Delta: int })[] })[]; RFC8888: ({ ReportTimestamp: int; ReportBlocks: ({ MediaSSRC: int; BeginSequence: int; MetricBlocks: ({ Received: boolean; ECN: int; ArrivalTimeOffset: int })[] })[] })[] })[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]Step"
+        }
+      ],
+      "returns": "({ TWCC: (({ SequenceNumber: int; SSRC: int; Size: int; DepartureSec: int; DepartureNsec: int; DepartureZero: boolean; ArrivalSec: int; ArrivalNsec: int; ArrivalZero: boolean; ECN: int; String: string })[])[]; RFC8888: (({ SequenceNumber: int; SSRC: int; Size: int; DepartureSec: int; DepartureNsec: int; DepartureZero: boolean; ArrivalSec: int; ArrivalNsec: int; ArrivalZero: boolean; ECN: int; String: string })[])[] })[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]Result, error)",
+      "prototype": "func FeedbackAdapter(steps []Step) ([]Result, error)"
+    },
+    {
+      "name": "TwccExtensionAttributesKey",
+      "file": "cc/adapter.go",
+      "line": 250,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int)",
+      "prototype": "func TwccExtensionAttributesKey() int"
+    },
+    {
+      "name": "FeedbackHistorySize",
+      "file": "cc/adapter.go",
+      "line": 253,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int)",
+      "prototype": "func FeedbackHistorySize() int"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

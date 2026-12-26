@@ -32,18 +32,34 @@ Decided 2026-12-25.
   holds the generated bridge, the inputs and the recording, and its
   `src/port.rs` only adapts the bridge types to the product crate. It has its
   own workspace and lockfile and never ships.
-- `rust/crates/noxa-gocompat` holds Go standard library behaviour that ports
-  must keep byte for byte (base64 error offsets, `%q`, `strings.TrimSpace`).
+- `rust/crates/noxa-gocompat-<package>` holds Go standard library behaviour
+  that ports must keep byte for byte, one crate per Go package (`base64`
+  error offsets, `strconv` for `%q`, `strings.TrimSpace`, `time.Time`).
 - `internal/e2ee/ratchet/rust` stays where it is until Go is removed. Its
   WebAssembly build is byte-checked in CI and would change inside a
   workspace.
 - The cgo bridge is for checking only. `rust-anything enable` is never run.
 
+Changed 2026-12-26, decided by the coordinator as the layout that keeps
+per-unit counts stable; it follows from the owner's per-unit size decision
+(ADR-004). The gate's size check counts every file of every crate a
+verification crate depends on by path. So:
+
+- A product crate holds one Go unit (`noxa-ntp`, `noxa-update` for
+  `internal/updatemanifest`).
+- Go standard library behaviour is one crate per Go package:
+  `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
+  `noxa-gocompat-time`.
+- The tests of product crates are in `tests/`.
+- A unit the bridge cannot carry gets a Go adapter in its verification
+  crate's `testdata/` (`rust/BRIDGE.md`).
+
 ## ADR-004: Size exceptions are given per unit
 
 Decided 2026-12-26 by the project owner. rust-anything's gate fails a port
 that is more than three times (plus 50 lines) the size of the original. A
-unit that needs the shared `noxa-gocompat` crate goes over that. The owner
+unit that needs the larger `noxa-gocompat-*` crates (`base64`, `strconv`,
+`strings`; `time` is small) goes over that. The owner
 chose a per-unit exception: each such unit gets its own entry with a `max`,
 written with `rust-anything obligations size`, and its own ADR. The first
 one is ADR-008. An exception is asked for unit by unit; it is never written
@@ -176,3 +192,37 @@ Status: accepted (2026-12-26)
 Context: the Rust port of `internal/updatemanifest/` needs more than 3 times the original's lines, plus the fixed allowance
 Decision: allow up to 13 times the original's lines, because Per-unit size exception decided by the project owner on 2026-12-26: the unit needs the shared Go-compatibility crate (exact Go base64, quoting and a generated Unicode table)
 Consequences: `gate` accepts the unit's `size` check only while the port stays within this limit; a larger port still fails
+
+Note 2026-12-26: the shared crate named above is now three,
+`noxa-gocompat-base64`, `noxa-gocompat-strconv` and `noxa-gocompat-strings`
+(ADR-003). The unit counts 1,062 lines of the 1,207 this decision allows.
+
+## ADR-009: `internal/safecast/` stays at matches
+
+Decided 2026-12-26 by the project owner ("leave safecast at matches"),
+passed on by the coordinator of the rewrite. This is not a rust-anything
+waiver: nothing was written with `obligations waive` or into
+`obligations-decisions.toml`.
+
+Reason: the gate's `error cases` check fails for `Uint32ToInt`. Its
+overflow branch needs a Go `int` of 32 bits and the recorder runs on 64
+bits, so no failing call can be recorded. rust-anything 6.4.0 wants a
+recorded failing call for every bridged function that returns an error and
+reads waivers only after that rule, so no waiver lifts it.
+
+Still checked on every run of `rust/tools/parity.sh`: the 342 recorded
+cases match and every other check of the gate passes. The Rust branch
+(`u32_to_isize` failing) has a unit test in `noxa-safecast` that is
+compiled only for 32-bit targets; it has not been run. The line for
+`safecast-rs` in `rust/gate-open.txt` lets the script accept this one
+failing check with exactly the text the gate prints for it, which names
+the one error path (`Uint32ToInt fails at
+internal/safecast/safecast.go:52`), and nothing else. Another failing
+check, another or a second error path, a check that is missing from the
+gate's output or printed twice, a reported difference, an ADR heading
+that does not name `internal/safecast/` or a gate that passes again is
+an error. Only the owner adds a
+line to that file.
+
+Revisit with a tool version that reads waivers first, or with a 32-bit
+recording run. Then the line is removed and the unit becomes `gated`.

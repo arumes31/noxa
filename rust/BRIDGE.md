@@ -1,0 +1,521 @@
+# What crosses the rust-anything bridge
+
+How each Go unit of waves 0 to 2 can be checked against its Rust port with
+rust-anything 6.4.0, what the tool refuses, and what replaces the bridge
+where it cannot be used. `rust/MAP.md` has the lane of every unit.
+
+The lanes are a first sorting. They come from running `bridge` on each unit
+in a throwaway copy (commit 30aa0fcd) and from the unit's imports, not from
+reading all of its code.
+
+## Lane B: a Go adapter in `testdata/`
+
+The bridge carries plain values only: strings, booleans, integers, floats,
+slices of them, and structs of plain fields declared in the unit. A type of
+another package (`time.Time`, `netip.Addr`, `ed25519.PublicKey`,
+`io.Reader`, `context.Context`), a pointer, a function, an interface, and
+every method keep an export in Go. An adapter repeats such exports with
+plain types.
+
+Rules for an adapter:
+
+- It lives in the verification crate, in `rust/<unit>-rs/testdata/<name>/`.
+  Go's `./...` leaves `testdata` out, so the app's build, tests and linters
+  do not see it. `gofmt -l .` does, so it must be formatted.
+- One adapter function per export of the unit, with the same name. None is
+  left out.
+- It converts types and does nothing else: no clamping, no error
+  rewriting, and no value of its own for anything the unit reads. Two
+  things may stay at Go's zero value, and the adapter's comment names
+  them: a field of another package's struct that the unit never reads
+  (checked in the unit and in the functions of that package it calls, at
+  the version in `go.mod`), and a parameter the unit ignores (`_`). For cc
+  that is the time of the two feedback methods, and of pion's types the
+  header's version, padding and marker bits, payload type and timestamp,
+  and the RTCP headers, sender SSRCs and delta types; `MarshalSize`,
+  `GetExtension` and `TransportCCExtension.Unmarshal` of `pion/rtp`
+  v1.10.6 read none of them.
+- An input that is `null`, a list element that is `null` and a struct
+  without some of its fields are decoded by Go, by the rules of
+  `encoding/json`, before either side is called: the Go original and the
+  Rust port get the same decoded value. The port sees `null` only for a
+  nil slice. Each adapter crate records such inputs.
+- For a type with methods (`keyframe.FeedbackGate`) the adapter takes the
+  list of calls and returns the list of results, so one recorded case is one
+  life of the value.
+- It keeps the `error` result of an export. `gate` asks for a recorded
+  failing case of every bridged function that returns an error, so an
+  adapter does not remove that check, and it is never written to get past
+  it.
+- A clock, random numbers, the environment and files become parameters of
+  the adapter function. `bridge` refuses an export that reads them; it does
+  not look into what an adapter calls.
+- Nothing under `internal/` changes.
+- That no export is left out is checked by review: the tool compares the
+  port with the adapter, not the adapter with the package.
+
+How 6.4.0 supports it (`docs/how-it-works.md`, "A larger port by decision";
+CHANGELOG 6.4.0, #2861; checked on `ntp-rs`):
+
+- `rust-anything.json` has `"root": "testdata"` and `"unit": "<name>/"`. The
+  root is relative to the crate folder.
+- `bridge` cannot write that by itself. From the repository root it does not
+  find a unit under `testdata` ("no unit or source file"), because Go
+  discovery skips that folder. With `testdata` as the root it works, but the
+  crate folder must be empty and it writes the root as an absolute path. So
+  the adapter is bridged from a staging folder and moved in, and `root` is
+  then set by hand. That is the one line of `rust-anything.json` not written
+  by the tool:
+
+  ```sh
+  mkdir -p rust/stage/testdata/ntp      # put adapter.go here
+  rust-anything bridge rust/stage/testdata ntp/ -o rust/ntp-rs
+  mv rust/stage/testdata rust/ntp-rs/ && rmdir rust/stage
+  # in rust/ntp-rs/rust-anything.json: "root": "testdata"
+  ```
+
+- `record` finds the Go module above the root. `recorded-from.json`
+  fingerprints `go.mod`, `go.sum`, the adapter and the package it drives
+  (`internal/mediacc/ntp/ntp.go`), so a change of the original makes the
+  recording stale.
+- `size` counts the adapter and every non-test file of the same-module
+  packages it imports, directly or through others. The adapter's own lines
+  are part of the original's count: for ntp 41 lines, 24 of them the unit.
+- Size decisions are read from `<root>/rust/`, which is
+  `rust/<unit>-rs/testdata/rust/obligations-decisions.toml` and
+  `DECISIONS.md` there, not from `rust/` of the repository. No such file
+  exists. A size exception for an adapter crate would be written there, by
+  the owner's decision.
+
+`ntp-rs` is the model: 4 exports, 4 adapter functions with a time as Unix
+nanoseconds, 341 recorded cases (199 own, 142 generated), all match, gate
+passed, 42 lines of Rust for 41 lines of Go. Nanoseconds are enough here:
+the unit reads a time only through `UnixNano()` and returns times from 1900
+to 2036.
+
+What the recording showed about Go there: `uint32(f)` of a float outside
+the range of `uint32` is not defined by the language, and `ToNTP` reaches it
+for times before 1900 and from 7 February 2036 06:28:16 UTC on (and for
+the last nanoseconds before it, where the seconds as a float are already
+2^32). Measured
+with Go 1.27.5 on linux/amd64 and on linux/arm64 (emulated), 16 times and
+again with `time.Unix(-2208988801, 0)`, a year before it and Go's zero
+time:
+
+| Time | amd64 | arm64 |
+| --- | --- | --- |
+| 1900 to the rollover in 2036 | exact | the same |
+| Before 1900, on a whole second | seconds wrap, fraction 0 | the same |
+| Before 1900, between seconds | the seconds are cut towards 1900 and wrap, the fraction wraps too: half a second before 1900 is `0x80000001` | the same |
+| From the rollover on | seconds wrap, fraction 0 | seconds wrap, fraction `0xFFFFFFFF` |
+
+`ToNTP32` holds the high 16 bits of that fraction, so from the rollover on
+its low 16 bits are 0 on amd64 and `0xFFFF` on arm64. `ToTime32` answers
+the same on both for every reference: it takes the high 16 bits of the
+reference's seconds and nothing of the fraction. One second before 1900
+both give `0xFFFFFFFF00000000`, one nanosecond before it both give 0. arm64 was not measured on real hardware.
+
+For example `ToNTP` of the last nanosecond of `int64` is
+12208127759272116224 on amd64 and 12208127763567083519 on arm64. The server
+image is built for both. The Rust port gives the amd64 answer on every
+platform; `rust/MAP.md` lists that under "Known differences from Go".
+
+### A type with methods: `keyframe-rs`
+
+`internal/mediacc/keyframe/` exports the type `FeedbackGate` with two
+methods and three constants, and no function. Its adapter has one function
+for the type, `FeedbackGate(steps []Step) Life`: it makes the zero value,
+calls `Deferred`, then `Allow` and `Deferred` for every step, and returns
+all answers. A step's time is `time.Unix(NowSec, NowNsec)`, so Go's zero
+time and times outside the years 1678 to 2262 are recorded too. Each
+constant is a function without parameters. 521 recorded cases (328 own,
+193 generated), all match, gate passed, 128 lines of Rust for 73 lines of
+Go. When the adapter's struct changes, `refresh` does not write the new
+shape into `rust-anything.json`; the manifest is taken from a new `bridge`
+of the adapter in a staging folder, and the generated inputs are
+snapshotted again.
+
+What the tool does with such an adapter:
+
+- A slice of a struct declared in the adapter crosses, also inside another
+  struct. In `port.rs` both are `serde_json::Value`, with the Go field names
+  as keys.
+- The generated inputs hold `null` for a slice parameter, which Go takes as
+  the nil slice. The generated `Vec` parameter refuses it, so the port's
+  parameter is `Option<Vec<..>>`, followed by `rust-anything refresh`.
+  `refresh` keeps the hand-set `root`.
+- A function without parameters is recorded once.
+- `gate` skips its held-out step for Go, so the recorded cases are the only
+  inputs compared. `inputs/gen.go` has to reach every branch by itself.
+
+What the recording showed about Go there: `Time.Sub` does not wrap. For two
+times further apart than a `Duration` holds it gives the largest or the
+smallest duration, so a request far after the last forwarded one is
+forwarded, and the other way round it is deferred. And the gate takes Go's
+zero time for "never forwarded": after a request forwarded at the zero
+time, the next backlogged request is forwarded however soon it comes. The
+port keeps both, with `Time::sub` and `Time::is_zero` of
+`noxa-gocompat-time`.
+
+### An address as bytes: `netguard-rs`
+
+`netguard.Public` takes a `netip.Addr`. Its adapter takes the bytes of the
+address and its IPv6 zone and builds the address with
+`netip.AddrFromSlice` and `WithZone`, so there is no text to parse and no
+error to repeat. Any number of bytes other than 4 and 16 is the zero
+`Addr`. A `null` for the bytes is Go's nil slice and the zero `Addr` too;
+the generated code hands the port an empty list for it. 550 recorded cases
+(453 own, 97 generated), all match, gate passed,
+55 lines of Rust for 35 lines of Go.
+
+`record` with generated inputs left out between 1 and 3 of 218 inputs, other
+ones on every run, with "the driver skipped it". That is the loss on a
+loaded machine `rust/tools/parity.sh` names. The snapshot in
+`inputs/generated.jsonl` was taken from a run with `--allow-dropped`, which
+then dropped none: 97 inputs recorded and 121 do not fit Go's types. The
+committed recording is made from the fixed files and drops nothing.
+
+What the recording showed about Go there: an IPv6 address with a zone is
+never public, also a global one such as `2606:2800:220:1:248:1893:25c8:1946%eth0`,
+because `netip.Prefix.Contains` is false for every address with a zone and
+the unit asks whether `2000::/3` contains the address. An IPv4-mapped IPv6
+address loses its zone in `Unmap`, so `::ffff:93.184.216.34%eth0` is public.
+
+### Errors in the life of a value: `cc-rs`
+
+`internal/mediacc/cc/` exports `FeedbackAdapter` with three methods, two of
+them returning an error, the type `Acknowledgment` with `String`, and two
+constants. Its adapter has `FeedbackAdapter(steps []Step) ([]Result, error)`:
+a step is the `OnSent` calls, then the `OnTransportCCFeedback` calls, then
+the `OnRFC8888Feedback` calls, so every generated value is a valid life and
+no method name crosses as text. The pion types are structs of the fields
+the unit reads, times go in as `time.Unix(sec, nsec)` and come out as
+seconds and nanoseconds (the arrivals of TWCC count from Go's zero time,
+which Unix nanoseconds cannot hold), and every acknowledgment carries what
+`String` prints. The port keeps such a time in `noxa-gocompat-time`, whose
+tests hold what Go's `time.Unix`, `Add`, `Sub`, `UnixNano` and `IsZero`
+answer, also at the ends of the range. 149 recorded cases (145 own, 4
+generated), 36 of them failing lives, all match, gate passed, 582 lines of
+Rust for 484 lines of Go.
+
+What the tool does with such an adapter:
+
+- The first error of a call ends the life and is the error of the adapter
+  function. A first version went on after an error and returned its text
+  in the result. All cases matched and `gate` failed `literals`: "4
+  recorded values are written into the port, and the original spells out
+  none of them", among them both error texts. The check reads the adapter,
+  not the package it imports, and a text in a result is a recorded value,
+  which the text of a returned `error` is not. So what a value does after
+  a failed call is not recorded; the Rust tests check it.
+- `literals` passes with a remark about one value, 48862 (`0xBEDE`), the
+  profile of one-byte RTP header extensions. The Go unit takes it from
+  pion's `rtp`; the port has pion's `Header.MarshalSize` and `GetExtension`
+  in its own `Header`. The tool offers a `// recorded-literal:` mark for
+  such a line. That is the owner's decision and is not made.
+- The generator fills such nested structs badly: 4 of 202 generated inputs
+  fit the Go types (the run with `--allow-dropped` dropped none). Past its nesting limit it writes `null` for a field,
+  which Go reads as the zero value; `port.rs` takes such fields out before
+  decoding.
+- A `[]byte` field inside a struct is given as a list of numbers.
+- The keys of a struct result need not be in Go's order: `port.rs` returns
+  them sorted and the cases match.
+
+What the recording showed about Go there:
+
+- `OnSent` tests `hdrExtensionID != 0` on an interface value. That compares
+  a `uint8` with an `int` and is always true, so the extension id 0 is used
+  like any other id.
+- The arrival of a TWCC feedback is Go's zero time plus the reference time
+  and the deltas. A packet received with reference time 0 and delta 0 has
+  the zero time as its arrival, which is also what "not received" looks
+  like.
+- `String` prints `UnixNano` in milliseconds, and `UnixNano` wraps outside
+  the years 1678 to 2262: a packet sent at the zero time prints
+  `DEPARTURE: -6795364578871`.
+- A delta in microseconds that does not fit in nanoseconds wraps, and so
+  does the size of a packet at the ends of `int`.
+- The history has one key space: a packet sent without a transport
+  sequence number on SSRC 0 is found by a TWCC feedback, and a packet with
+  one by an RFC 8888 report for SSRC 0.
+- Of two header extensions with the same id the first one counts, also when
+  it is too short and the second one is not.
+
+### `internal/webrtc/nackgen/` stays in lane C
+
+Checked by reading the unit, not by a run. What decides which packets are
+asked for again is `collect` and `receiveLog`, both unexported, so an
+adapter in `testdata/` cannot call them. The exports reach them one way
+only: `Generator.BindRTCPWriter` starts a goroutine that calls `collect` on
+every tick of a `time.NewTicker` and sends the result with a sender SSRC
+from `rand.Uint32()`. Neither is a parameter, and neither can become one
+without changing `internal/`.
+
+A list of calls cannot make that the same on every run:
+
+- How many ticks pass between two scripted packets is decided by the
+  scheduler. With `MaxNacksPerPacket` the answer of a tick depends on how
+  many ticks came before it.
+- A tick with nothing to ask for writes nothing, so the adapter cannot
+  count ticks, and "nothing was sent" could only be a timeout.
+- Every packet carries the random sender SSRC, and the order of the packets
+  of one tick is the order of a Go map.
+
+Only the size check of `Factory.NewInterceptor` (an error for a history
+that is not a power of two from 64 on) has the same answer every time.
+The unit stays in lane C. A Go program outside the package meets the same
+limit there; `generator_test.go`, inside the package, calls `collect` with
+a fixed sender SSRC.
+
+## Lane C: expected values from Go
+
+For a unit the bridge cannot drive (goroutines, sockets, files, a database,
+clocks, randomness) the check has three parts. None of it is built yet.
+
+1. `rust/crates/<crate>/gen/expected.go` (`//go:build ignore`) calls the
+   original with fixed inputs, a fixed clock and fixed seeds, and prints one
+   JSON line per call with the inputs and the result or the error text.
+2. Its output is committed as `rust/crates/<crate>/tests/expected.jsonl`.
+   `rust/tools/parity.sh` runs the program again and compares, as it does
+   for the `isprint` table, so the file cannot drift from the Go code.
+3. A Rust test in `tests/` reads the file and compares every line. The
+   unit's Go tests are ported as Rust tests next to it.
+
+Where the Go code needs a database, a socket or a real clock, the program
+uses the fakes the Go tests already use (`rules` has an in-memory settings
+table). What still cannot be driven that way (SQL against PostgreSQL, a
+listening socket) is checked by the end-to-end tests of the later phases
+and is named in the unit's row when it is ported.
+
+Where the result is not the same bytes on both sides, the check is that each
+side reads what the other wrote: the Go program writes samples for the Rust
+tests, and a second mode of it reads samples the Rust tests wrote.
+
+### `internal/updatepatch/`
+
+The requirement: a patch made by Go applies in Rust, and a patch made by
+Rust applies in Go, each giving the new file exactly. The patch bytes need
+not be the same, and they are not: the encoders differ.
+
+Tried with the `zstd` crate 0.13.6 (libzstd 1.6.0) on the files of
+`patch_test.go` (3 MiB of random bytes, a change in the middle, a tail):
+
+| Case | Result |
+| --- | --- |
+| Go patch (395 bytes) in Rust, old file as raw dictionary or as prefix | refused: "Dictionary mismatch" |
+| The same after removing the dictionary id from the frame header | applies, output equal |
+| That, with a wrong old file | refused: checksum |
+| That, with one patch byte changed | refused: "Data corruption detected" |
+| Rust patch (326 bytes, level 19, long-distance matching, prefix) in Go | refused: "match offset (3145728) bigger than current history (1)" |
+| The same after writing dictionary id 1 into the frame header | applies, output equal |
+
+The Go code gives its raw dictionary the id 1 and writes that id into the
+frame. libzstd gives a raw dictionary the id 0 and refuses a frame that asks
+for another one; the Go decoder uses its dictionary only for a frame that
+asks for id 1. So the Rust port rewrites one field of the frame header in
+both directions: it removes the id before decoding and adds id 1 after
+encoding. The content checksum does not cover the header.
+
+Not tried: files near the 512 MiB limit, the output limit of `Apply`, and a
+pure Rust decoder (`ruzstd`).
+
+### Pure exports of lane C units
+
+These cross as they are and can keep a verification crate of their own,
+while the rest of the unit is checked as lane C: `rules.Hash`,
+`speechnames.Normalize` and `Key`, `tlscert.FingerprintDER`,
+`config.ValidateHTTPSOrigin`, and `Parse`, `Compare`, `IsPrerelease`,
+`IsRelease` and `ClientRecommended` of `internal/version`.
+
+### `internal/defaultavatars/` is not lane A
+
+Tried in a throwaway copy: `Get` crosses, and 211 cases record (2.9 MB,
+each result is a whole picture). A port that includes the 100 pictures
+from `internal/defaultavatars/portraits/` fails the gate: `runtime` says
+"Rust include outside the crate", and then `behavior` is not compared at
+all. Not tried: the pictures copied into the product crate. The unit is
+lane C: the Go program prints the picture number and its SHA-256 for a
+list of ids.
+
+### What a waiver does not do
+
+`internal/safecast/` matches on 342 cases and fails one check of the gate,
+`error cases`: `Uint32ToInt` returns an error only where Go's `int` has 32
+bits, so no failing call can be recorded on a 64-bit machine. Tried in a
+throwaway copy: `rust-anything obligations waive` accepts the error path of
+that function, and the gate fails as before. In 6.4.0 a waiver is read
+only after `error cases` has passed its first rule, one recorded failing
+call for every function that returns an error.
+
+The owner decided on 2026-12-26 to leave the unit at `matches` (ADR-009).
+The way to do that is not a waiver: a line in `rust/gate-open.txt` names
+the crate, the one check that may fail, the ADR and everything the gate
+prints for that check, and `rust/tools/parity.sh` accepts exactly that
+(`rust/MAP.md`, "How each lane is checked", lists what it fails on). Only the owner adds such a
+line; a port that fails a check is otherwise reported, not listed.
+
+### Lanes that are guesses
+
+Only `ntp`, `keyframe`, `netguard`, `mediacc/cc` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
+and compared, and `defaultavatars` far enough to move it to lane C. The other lane B units (`authorization`, `e2ee`,
+`e2ee/olmdir`, `framecrypt`, `e2ee/admission`,
+`netproto`) are sorted by what they import. `e2ee` and
+`framecrypt` use `crypto/rand`; where a result depends on it, that export
+moves to lane C.
+
+## Size: what one unit's count depends on
+
+`gate` fails a port over 3 times the original's lines plus 50. It counts
+code lines (no blank lines, no comments) of the verification crate's
+`src/port.rs` and of every `.rs` file of every path dependency, whole
+crates, except their `tests/`, `benches/` and `examples/`.
+
+The tool leaves a path dependency out in two cases only, and neither fits a
+product crate: it is itself a rust-anything crate whose own gate passed on
+this machine for the current code (read from the git-ignored
+`.rust-anything/` folder, so it depends on what ran before), or it is a
+rust-anything crate with its own accepted size decision.
+
+So the layout decides what a unit pays for:
+
+- One product crate per Go unit. A second unit in the same crate is counted
+  for the first.
+- Go standard library behaviour is one crate per Go package:
+  `noxa-gocompat-base64`, `noxa-gocompat-strconv`, `noxa-gocompat-strings`,
+  `noxa-gocompat-time`. A unit depends only on the packages it uses.
+- Tests of product crates are in `tests/`, not in `#[cfg(test)]` modules.
+
+A unit's count still moves when a crate it uses grows. `updatemanifest`
+uses all three `gocompat` crates, and 740 of its lines are the generated
+table of `strconv.IsPrint`.
+
+Measured with `gate` on `updatemanifest-rs` (89 lines of Go; ADR-008 allows
+13 x 89 + 50 = 1,207 lines), same 350 cases:
+
+| | Rust lines counted | In the port | In dependencies | Left under the limit |
+| --- | ---: | ---: | ---: | ---: |
+| Before: `noxa-update`, `noxa-gocompat`, tests in the modules | 1,131 | 27 | 1,104 | 76 |
+| After: three `gocompat` crates, tests in `tests/` | 1,062 | 27 | 1,035 | 145 |
+
+The 69 lines are the test modules and the old `lib.rs`. Splitting the crate
+does not make this unit smaller, because it uses all three parts; it keeps a
+later unit that needs only `strings` from paying for the table.
+
+## Exports that do not cross
+
+What `bridge` said for every unit of waves 0 to 2 that is not `skip`. "-" in
+the last two columns means every export crosses. The tool lists exported
+top-level functions only: methods, types, constants and variables are in
+no column, and an export that crosses can still be unusable for a
+recording (it reads the machine, the clock or random numbers).
+
+| Unit | Crosses as is | Stays in Go | The tool's reason |
+| --- | --- | --- | --- |
+| `client/internal/wintoast/` | `Register`, `Show`, `Remove`, `Clear` | `SetCallback` | uses the type `Callback`, a defined type of `func(appID, arguments string, inputs []UserData)`: takes or returns a function |
+| `internal/authorization/` | - | `PreviewChannelAccessInScope` | uses `context.Context` from another package |
+|  |  | `NewAuthority` | uses `context.Context` from another package |
+|  |  | `Capabilities` | uses the type `CapabilityInfo`, which is not a struct of plain fields declared in this file |
+|  |  | `ApplyChannelTreeChange` | uses the type `RolePolicy`, which is not a struct of plain fields declared in this file |
+|  |  | `PreviewChannelTreeInScope` | uses `context.Context` from another package |
+|  |  | `RevokedReadScopes` | takes or returns a pointer (`*RoleEvaluator`) |
+|  |  | `ApplyRoleChange` | uses the type `RolePolicy`, which is not a struct of plain fields declared in this file |
+|  |  | `RoleIconImage` | takes or returns a pointer (`*string`) |
+|  |  | `StarterRoles` | uses the type `Role`, which is not a struct of plain fields declared in this file |
+|  |  | `NewRoleEvaluator` | uses the type `RolePolicy`, which is not a struct of plain fields declared in this file |
+| `internal/chatcrypto/` | - | `LoadKEKRing` | takes or returns a pointer (`*KEKRing`) |
+| `internal/defaultavatars/` | `Get` | - | - |
+| `internal/e2ee/` | `FileChunkCiphertextOverhead`, `VerifyPreKeyBundle`, `DeriveMessageKey`, `EncryptFileChunk`, `DecryptFileChunk`, `EqualFingerprint`, `ParseKeyRecord`, `DecodeKeyRecord`, `FingerprintCertifiesUID` | `GenerateX25519` | takes nothing and reads the clock or randomness (`rand`): one recorded case is one moment |
+|  |  | `NewPreKeyBundle` | uses `ed25519.PrivateKey` from another package |
+|  |  | `SignKeyRecord` | uses `ed25519.PrivateKey` from another package |
+| `internal/e2ee/olmdir/` | `ServerBinding`, `ValidText`, `KeyNumber`, `ValidCurve`, `ValidSigning`, `PublicationDigest` | `VerifyResetChain` | uses `ed25519.PublicKey` from another package |
+| `internal/e2ee/ratchet/` | - | `New` | uses `context.Context` from another package |
+| `internal/framecrypt/` | `SplitAnnexB`, `CanonicalH264` | `NewEncryptor` | takes or returns a pointer (`*Encryptor`) |
+| `internal/logging/` | - | `New` | takes or returns a pointer (`*zap.Logger`) |
+| `internal/mediacc/keyframe/` | - | (no top-level function) | the Go scan lists exported top-level functions only; methods and types are not listed |
+| `internal/mediacc/ntp/` | - | `ToNTP` | uses `time.Time` from another package |
+|  |  | `ToNTP32` | uses `time.Time` from another package |
+|  |  | `ToTime` | uses `time.Time` from another package |
+|  |  | `ToTime32` | uses `time.Time` from another package |
+| `internal/netguard/` | - | `Public` | uses `netip.Addr` from another package |
+| `internal/quicconn/` | - | `New` | takes or returns a pointer (`*quic.Conn`) |
+| `internal/retention/` | - | `Start` | uses `context.Context` from another package |
+| `internal/rules/` | `Hash` | `New` | uses the type `Settings`, an interface type |
+| `internal/safecast/` | `Int64ToUint32`, `Int64ToUint16`, `IntToInt32`, `IntToUint32`, `IntToUint8`, `Uint32ToInt`, `Int64ToUint64`, `Int32ToUint32` | - | - |
+| `internal/speechnames/` | `Normalize`, `Key` | `NewEngine` | takes or returns a pointer (`*Engine`) |
+|  |  | `New` | uses the type `Synthesizer`, an interface type |
+|  |  | `Open` | takes or returns a pointer (`*zap.Logger`) |
+| `internal/state/` | - | `New` | takes or returns a pointer (`*zap.Logger`) |
+| `internal/tlscert/` | `FingerprintDER` | `CurvePreferences` | uses `tls.CurveID` from another package |
+|  |  | `Ensure` | uses `tls.Certificate` from another package |
+|  |  | `Leaf` | takes or returns a pointer (`*tls.Certificate`) |
+|  |  | `NotAfter` | takes or returns a pointer (`*tls.Certificate`) |
+|  |  | `ExpiresBy` | takes or returns a pointer (`*tls.Certificate`) |
+|  |  | `Fingerprint` | takes or returns a pointer (`*tls.Certificate`) |
+| `internal/traffic/` | - | `WrapConn` | uses `net.Conn` from another package |
+|  |  | `WrapListener` | uses `net.Listener` from another package |
+|  |  | `WrapPacketConn` | uses `net.PacketConn` from another package |
+|  |  | `NewRecorder` | uses `context.Context` from another package |
+| `internal/updatemanifest/` | `Verify`, `DecodeSignature`, `VerifyVersion` | `ParsePublicKeys` | uses `ed25519.PublicKey` from another package |
+| `internal/updatepatch/` | `Create` | `Apply` | uses `io.Reader` from another package |
+| `internal/version/` | `ClientRecommended`, `Current`, `NextRelease`, `String`, `Short`, `Parse`, `Compare`, `IsPrerelease`, `IsRelease` | `NewClientMinimum` | uses the type `ClientMinimum`, whose field `required` is unexported, which JSON cannot carry |
+|  |  | `Detect` | reads the environment (`filepath.Abs`): the recording would hold this machine's value |
+| `internal/webrtc/nackgen/` | - | `Size` | uses the type `Option`, a defined type of `func(*Generator) error`: takes or returns a function |
+|  |  | `MaxNacksPerPacket` | uses the type `Option`, a defined type of `func(*Generator) error`: takes or returns a function |
+|  |  | `Interval` | uses `time.Duration` from another package |
+|  |  | `NewFactory` | is variadic |
+| `client/internal/nativecapture/` | `AudioPlan`, `Supported`, `Cameras`, `Monitors`, `ForegroundWindow`, `WindowState` | `StartAudio` | takes or returns a function |
+|  |  | `Start` | uses the type `Config`, which is not a struct of plain fields declared in this file |
+|  |  | `Windows` | uses the type `Window`, whose field `Handle` is tagged `json:",string"`, so JSON carries it as a string |
+|  |  | `Thumbnails` | uses the type `Source`, whose field `Window` is tagged `json:",string"`, so JSON carries it as a string |
+| `cmd/mkpatch/` | - | (no top-level function) | the Go scan lists exported top-level functions only; methods and types are not listed |
+| `cmd/signrelease/` | - | (no top-level function) | the Go scan lists exported top-level functions only; methods and types are not listed |
+| `cmd/version/` | - | (no top-level function) | the Go scan lists exported top-level functions only; methods and types are not listed |
+| `internal/broadcast/` | - | `New` | takes or returns a pointer (`*zap.Logger`) |
+|  |  | `BuildSnapshot` | takes or returns a pointer (`*state.Manager`) |
+| `internal/config/` | `ValidateHTTPSOrigin` | `Load` | takes or returns a pointer (`*Config`) |
+|  |  | `ParseQueryAllowedCIDRs` | uses `netip.Prefix` from another package |
+| `internal/e2ee/admission/` | `ControlTarget`, `Digest`, `AttemptSequence`, `Context` | `ParseControlBody` | uses `json.RawMessage` from another package |
+|  |  | `ControlDisposition` | uses `json.RawMessage` from another package |
+|  |  | `ControlArchiveBody` | uses `json.RawMessage` from another package |
+|  |  | `ValidateControlSend` | uses `json.RawMessage` from another package |
+|  |  | `Freeze` | takes or returns a pointer (`*Manifest`) |
+|  |  | `Open` | uses the type `Copy`, which is not a struct of plain fields declared in this file |
+|  |  | `Decode` | `any`: values of any type |
+|  |  | `SealPayload` | uses `json.RawMessage` from another package |
+|  |  | `OpenPayload` | uses `json.RawMessage` from another package |
+|  |  | `ExpectedBinding` | uses `ratchet.Binding` from another package |
+|  |  | `CheckEnvelope` | uses the type `Copy`, which is not a struct of plain fields declared in this file |
+| `internal/health/` | - | `SchemaVersionHandler` | takes or returns a pointer (`*zap.Logger`) |
+|  |  | `New` | takes or returns a pointer (`*zap.Logger`) |
+|  |  | `DirectLoopback` | takes or returns a pointer (`*http.Request`) |
+|  |  | `RequireSecureCredentials` | uses `http.Handler` from another package |
+| `internal/mediacc/cc/` | - | `NewFeedbackAdapter` | takes or returns a pointer (`*FeedbackAdapter`) |
+| `internal/webpush/` | `Encrypt` | `LoadOrCreateVAPID` | takes or returns a pointer (`*VAPID`) |
+| `internal/e2ee/durable/` | `ProbeUnlocked`, `SessionRef` | `AttemptID` | uses `admission.Manifest` from another package |
+|  |  | `LockForDestroy` | takes or returns a function |
+|  |  | `OpenShared` | uses the type `Protection`, which is not a struct of plain fields declared in this file |
+|  |  | `IdentityProtection` | uses the type `Protection`, which is not a struct of plain fields declared in this file |
+|  |  | `Open` | uses the type `Protection`, which is not a struct of plain fields declared in this file |
+| `internal/integrationevents/` | - | (no top-level function) | the Go scan lists exported top-level functions only; methods and types are not listed |
+| `internal/mediacc/gcc/` | - | `NewLeakyBucketPacer` | takes or returns a pointer (`*LeakyBucketPacer`) |
+|  |  | `SendSideBWEClock` | takes or returns a function |
+|  |  | `SendSideBWEInitialBitrate` | uses the type `Option`, a defined type of `func(*SendSideBWE) error`: takes or returns a function |
+|  |  | `SendSideBWEMaxBitrate` | uses the type `Option`, a defined type of `func(*SendSideBWE) error`: takes or returns a function |
+|  |  | `SendSideBWEMinBitrate` | uses the type `Option`, a defined type of `func(*SendSideBWE) error`: takes or returns a function |
+|  |  | `SendSideBWEPacer` | uses the type `Pacer`, an interface type |
+|  |  | `WithLoggerFactory` | uses `logging.LoggerFactory` from another package |
+|  |  | `NewSendSideBWE` | is variadic |
+| `internal/netproto/` | `ValidInviteToken`, `LoginBindingOrigin`, `DeviceEnvelopeKey`, `ValidConversationName`, `DeviceRevocationTranscript`, `ValidRevocationFields`, `ClockMinutes`, `KeyFingerprint`, `LinkClaimTranscript`, `DeviceKeyClaimTranscript`, `DeviceKeyClaimRef`, `DeviceApprovalTranscript`, `DeviceLinkBindingTranscript`, `ValidServerBinding`, `LinkSAS`, `LinkProof`, `NormalizeDisplayName`, `ValidDMAction`, `ValidFileLeaf`, `DeceptiveNameRune`, `ValidIdentifierText`, `HistoryChunkTranscript`, `DecodeHistoryChunk`, `IsHistoryEnvelope`, `PasskeyDeviceChallenge`, `EncodePoll`, `DecodePoll`, `PowDigest`, `PowLeadingZeroBits`, `PowSolutionValid`, `RestartingReason`, `ParseRestartingReason`, `UDPMsgName`, `ParseUDPHeader`, `ValidClientVersion` | `ControlReadCloseReason` | takes an `error` value |
+|  |  | `ControlWriteCloseReason` | takes an `error` value |
+|  |  | `Encode` | `any`: values of any type |
+|  |  | `Decode` | takes or returns a pointer (`*Frame`) |
+|  |  | `ChangeConversation` | uses the type `ConversationRequest`, whose field `DeviceID` is tagged `json:"-"` |
+|  |  | `ReadFrame` | uses `io.Reader` from another package |
+|  |  | `ReadFrameLimit` | uses `io.Reader` from another package |
+|  |  | `WriteFrame` | uses `io.Writer` from another package |
+|  |  | `SetFramePoisoning` | returns nothing: the recording only compares return values, so a port that does nothing would pass |
+|  |  | `ReadFrameLimitPooled` | uses `io.Reader` from another package |
+|  |  | `EncodeHistoryChunk` | takes or returns a function |
+|  |  | `DecodeOlmAdmissionRequest` | takes or returns a pointer (`*Frame`) |
+|  |  | `DecodeOlmDirectoryRequest` | takes or returns a pointer (`*Frame`) |
+|  |  | `SolvePow` | uses `context.Context` from another package |
