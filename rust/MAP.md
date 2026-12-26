@@ -83,7 +83,7 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
 | 0 | `client/internal/wintoast/` | 26 | C | todo |
 | 0 | `client/third_party/go-webview2/pkg/edge/` | 1295 | - | skip: not needed, no WebView2 (ADR-001) |
 | 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
-| 0 | `internal/authorization/` | 1752 | B | todo |
+| 0 | `internal/authorization/` | 1752 | C | todo; the port on branch `rust-laneb-3-blocked-authorization` matches 10538 cases through an adapter and fails the gate's `literals` check, which an adapter unit that returns the package's constant texts cannot pass (`rust/BRIDGE.md`) |
 | 0 | `internal/chatcrypto/` | 202 | C | todo |
 | 0 | `internal/defaultavatars/` | 18 | C | todo |
 | 0 | `internal/e2ee/` | 219 | B | todo |
@@ -121,7 +121,7 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
 | 2 | `internal/e2ee/durable/` | 2149 | C | todo |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
-| 2 | `internal/netproto/` | 4277 | B | todo |
+| 2 | `internal/netproto/` | 4277 | C | todo; not bridged: constant names and limits (`literals`), `encoding/json` over about 150 structs, and it imports units that are not ported (`rust/BRIDGE.md`) |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
 | 3 | `internal/botvoice/` | 214 | - | todo |

@@ -230,6 +230,115 @@ The unit stays in lane C. A Go program outside the package meets the same
 limit there; `generator_test.go`, inside the package, calls `collect` with
 a fixed sender SSRC.
 
+### `internal/authorization/` matches and cannot pass `literals`
+
+The port is complete and is not on this branch. It is on
+`rust-laneb-3-blocked-authorization`: the product crate
+`noxa-authorization`, the helper `noxa-gocompat-png` and the verification
+crate `authorization-rs`. Through an adapter with one function for each
+export, 10538 recorded cases (8369 own, 2169 generated) all match, error
+texts included, and the gate fails one check:
+
+```
+FAIL  literals     139 recorded values are written into the port, and the original spells out none of them: "administrator" (capabilities.rs:38), "view_channel" (capabilities.rs:39), ...
+```
+
+The 139 values are what the package exists to define: the 37 capability
+keys with their groups and their English and German labels, the reasons
+of a decision (`role_grant`, `member_override`, ...), the names of the
+starter roles and the three limits of a role picture. The Go adapter
+gets all of them from `internal/authorization` and spells out none, and
+`literals` reads the unit's own files, which for an adapter unit is the
+adapter, not the package it imports. (`size` does count the imported
+package: 1869 lines of Go.) Two layouts were tried and fail alike: the
+adapter in `testdata/` with `"root": "testdata"`, and the adapter bridged
+with the repository as root. The check offers a `// recorded-literal:`
+mark for at most two values, which is the owner's decision and would not
+be enough. Returning numbers for keys and reasons instead of their texts
+would pass the check and hide exactly what a client reads, so it was not
+done.
+
+This holds for every adapter unit whose results are constant texts or
+numbers of the package: a catalog, names of kinds, limits. `error` texts
+are not recorded values and do not count (see `cc-rs`).
+
+What the adapter does there:
+
+- A method of `RoleEvaluator` takes the policy its evaluator is made of.
+  `Evaluate` takes lists of users, channels and capabilities and answers
+  every combination; `Evaluator` answers the other methods for a list of
+  queries.
+- `Authority` is one function: the first policy and a list of steps, one
+  for each call of a method. The storage, the reconciliation and the
+  `validate`, `commit`, `effect` and `noLiveSession` callbacks are scripted
+  in the step: what each answers, and with which error. The result lists
+  for each step the error, whether it is `ErrAuthorizationUnavailable`, the
+  policy, and which callbacks ran with which revisions. `TryWithPolicy`
+  inside the effect of `WithExclusivePolicy` gives `ErrAuthorizationBusy`
+  without a second thread. What needs a second thread (a writer that waits
+  behind a reader) is in the Rust tests only.
+- A context is a number: live, cancelled, past its deadline. The storage
+  of a step can cancel the caller's context in the middle of a commit.
+- A nil list goes to Go as nil and an empty one as empty: the inputs hold
+  a real `null` for every list of a policy, of a change and of the users of
+  a preview. A `*string` and a `*int32` are a flag and a value.
+
+What the adapter cannot pass, and why:
+
+- A nil `context.Context`, a nil `effect` or `commit`, a nil
+  `PolicyBackend` or `ReconcilePolicy`, a nil `*RoleEvaluator` and the zero
+  `Authority{}`: Go panics or answers `ErrAuthorizationUnavailable`; the
+  Rust types have no such value. A nil `validate` and a nil
+  `noLiveSession` are passed.
+- A string that is not UTF-8: JSON cannot carry it and a Rust `String`
+  cannot hold it.
+- A list that comes out of Go nil is given as empty.
+- A deadline in the future, and a context cancelled by another thread
+  during a call.
+
+What the recording showed about Go there:
+
+- Nil and empty lists behave the same in every function but one:
+  `Authority.reload` compares the stored policy with `reflect.DeepEqual`,
+  so storage that answers the same policy with a nil list where it had an
+  empty one is reconciled again. Rust compares with `==` and does not.
+- `Revision++` wraps at the largest `int64`, and so does the position of a
+  role that a new role pushes up. The port wraps too.
+- `png.Decode` decides whether a role picture is valid, and what it
+  accepts depends on the 4096-byte buffer zlib puts around the IDAT
+  reader: bytes after the end of the compressed stream are an error only
+  when they are in a chunk the buffer has not read past. `noxa-gocompat-png`
+  repeats that; a corpus of 6208 files with Go's verdicts checks it.
+- Of the generated inputs Go accepts 2169, mostly calls of the
+  functions without a policy and calls with a policy that is not valid.
+  The decisions rest on the own inputs.
+
+### `internal/netproto/` was not bridged
+
+Checked by reading the unit, not by a run. It is 4277 lines of code without tests (5996
+with comments and blank lines), and nothing of it was ported. Three
+things keep it out of lane B:
+
+- Its exports are in good part constants and their names: about 160
+  message types with `MessageType.String`, the UDP message names, limits such as
+  `MaxFrameSize`. An adapter returns them and the port writes them, which
+  is the `literals` failure of `authorization` again.
+- `Encode` and `Decode` are `json.Marshal` and `json.Unmarshal` over about
+  150 structs. The bytes and the error texts are those of `encoding/json`:
+  field order, `omitempty`, HTML escaping, numbers, unknown and repeated
+  fields, the text of a type error. That needs a `noxa-gocompat-json` with
+  values from running Go before the first struct is worth porting, and it
+  is checked better by lane C files than by a bridge that turns every
+  message into a `serde_json::Value` on the way.
+- It imports `authorization` (not on this branch), `e2ee/olmdir`,
+  `e2ee/admission` (not ported) and `safecast`, and `ReadFrameLimitPooled`
+  with `Frame.Release` is a `sync.Pool`.
+
+The pure parts (`frame.go` over a byte list, `pow.go`, `file_name.go`,
+`display_name.go`, the transcripts in `devices.go`, `call.go`,
+`conversation.go`) would cross through an adapter and can get a
+verification crate later, as the pure exports of other lane C units do.
+
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
@@ -319,9 +428,9 @@ line; a port that fails a check is otherwise reported, not listed.
 ### Lanes that are guesses
 
 Only `ntp`, `keyframe`, `netguard`, `mediacc/cc` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
-and compared, and `defaultavatars` far enough to move it to lane C. The other lane B units (`authorization`, `e2ee`,
-`e2ee/olmdir`, `framecrypt`, `e2ee/admission`,
-`netproto`) are sorted by what they import. `e2ee` and
+and compared, `defaultavatars` far enough to move it to lane C, and `authorization` to all cases matching and
+one failing check that moved it to lane C; `netproto` was read and moved there. The other lane B units (`e2ee`,
+`e2ee/olmdir`, `framecrypt`, `e2ee/admission`) are sorted by what they import. `e2ee` and
 `framecrypt` use `crypto/rand`; where a result depends on it, that export
 moves to lane C.
 
