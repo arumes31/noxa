@@ -565,6 +565,11 @@ func main() {
 	life(step{})
 	life(step{}, step{Sent: []sent{{}}}, step{TWCC: []transportCC{{}}}, step{RFC8888: []report{{}}}, step{})
 	life(step{Sent: []sent{{}, {}}, TWCC: []transportCC{{}, {}}, RFC8888: []report{{}, {}}})
+	// What the bridge does with a list element that is null: Go leaves a
+	// struct at zero and a number at 0.
+	fmt.Println(`{"fn":"FeedbackAdapter","args":[[null]]}`)
+	fmt.Println(`{"fn":"FeedbackAdapter","args":[[null,{"Sent":[null,{"Header":{"CSRC":[null,7],"Extensions":[null]},"Size":5}],"TWCC":[null],"RFC8888":[null,{"ReportBlocks":[null,{"MetricBlocks":[null,{"Received":true}]}]}]}]]}`)
+	fmt.Println(`{"fn":"FeedbackAdapter","args":[[{"Sent":[{"Header":{"Extension":true,"ExtensionProfile":48862,"Extensions":[{"ID":1,"Payload":[0,null]}]},"AttributeKind":1,"AttributeID":1}],"TWCC":[{"PacketStatusCount":1,"PacketChunks":[{"Kind":1,"Symbols":[null]},null],"RecvDeltas":[null]}]}]]}`)
 	testsOfTheUnit()
 	onSent()
 	transportFeedback()

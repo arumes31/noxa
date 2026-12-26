@@ -37,21 +37,32 @@ exports; `rust/BRIDGE.md` names them.
 
 A unit stays at `matches` with a failing gate only by a decision of the
 owner: a line in `rust/gate-open.txt` names the crate, the one check that
-may fail, the ADR and what the gate names under that check.
-`rust/tools/parity.sh` still runs the whole gate for it and fails on any
-other failing check, on any other detail, on a missing ADR and on a line
-whose gate passes again. So far: `safecast-rs` (ADR-009).
+may fail, the ADR and everything the gate prints for that check.
+`rust/tools/parity.sh` still runs the whole gate for it. It fails on any
+other failing check, on any other text for the open check, on a gate that
+does not print each of its 21 checks once and in order or prints another
+line among them, on a gate that reports a difference, on an ADR whose
+heading does not name the unit in backticks, and on a line whose gate
+passes again. So far: `safecast-rs` (ADR-009).
 
 ## Known differences from Go
 
 - `noxa-ntp`: for a time from 7 February 2036 06:28:16 UTC on, Go's `ToNTP`
-  gives a fraction of 0 on amd64 and of `0xFFFFFFFF` on arm64. The Rust port
-  gives the amd64 answer on every platform.
-- `noxa-keyframe`: `FeedbackGate::allow` takes the time as Unix nanoseconds.
-  Go's zero `time.Time` and times outside the years 1678 to 2262 cannot be
-  passed. In Go a gate that forwarded a request at the zero time counts as
-  one that never forwarded any; Rust has no such time. The gate has no lock
-  of its own: `allow` takes `&mut self`.
+  gives a fraction of 0 on amd64 and of `0xFFFFFFFF` on arm64, and so the
+  low 16 bits of `ToNTP32` are 0 on amd64 and `0xFFFF` on arm64. `ToTime32`
+  answers the same on both, because it takes only the high 16 bits of the
+  reference's seconds. Before 1900 both answer the same (the seconds wrap).
+  The Rust port gives the amd64 answer on every platform. Measured with Go
+  1.27.5, arm64 under emulation.
+- `noxa-ntp` takes and returns a time as Unix nanoseconds in an `i64`. That
+  loses nothing: Go reads the time only through `UnixNano()`, so for Go's
+  zero time and for a time outside the years 1678 to 2262 the caller passes
+  what `UnixNano()` gives, and Go answers the same for
+  `time.Unix(0, t.UnixNano())` as for `t` (measured). `ToTime` and
+  `ToTime32` only return times from 1900 to 2036.
+- `noxa-keyframe`: the gate has no lock of its own: `allow` takes
+  `&mut self`. The time is `noxa-gocompat-time`'s `Time`, which holds every
+  `time.Time` without a monotonic clock reading, Go's zero time too.
 - `noxa-netguard`: Rust's `IpAddr` has no zone and no invalid value. The
   zone of an address is a second argument of `public_in_zone`; `public` is
   the same without a zone. Go's zero `netip.Addr`, which is not public,
@@ -63,17 +74,23 @@ whose gate passes again. So far: `safecast-rs` (ADR-009).
   Go ignores. The RTP header and the RTCP packets are structs of the crate
   with the fields the unit reads, not pion's types; a chunk of a kind the
   unit does not know is `PacketStatusChunk::Unknown` and a nil delta is
-  `None`.
+  `None`. The size of a packet is an `i64` where Go has `int`: the port
+  answers like Go on a 64-bit platform, where the sum of the sizes wraps at
+  64 bits. `FeedbackAdapter` has
+  `new` and no `Default`, as Go's zero value has no history and panics.
+- `noxa-gocompat-base64`: `decode_std_strict` returns the error alone where
+  Go also returns the bytes decoded before it (`"AAAA!"`: 3 bytes and
+  `CorruptInputError(4)`). No ported caller reads those bytes.
 
 ## Verification crates
 
 | Crate | Go unit | Product crate | Cases | State |
 | --- | --- | --- | ---: | --- |
-| `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
+| `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 339 | gated |
 | `safecast-rs` | `internal/safecast/` | `noxa-safecast` | 342 | matches; gate open: error cases, ADR-009 |
-| `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 385 | gated |
-| `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 548 | gated |
-| `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 146 | gated |
+| `keyframe-rs` | `internal/mediacc/keyframe/` through `rust/keyframe-rs/testdata/keyframe/` | `noxa-keyframe` | 521 | gated |
+| `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 550 | gated |
+| `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 149 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
 
 ## Units

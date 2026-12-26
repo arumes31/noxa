@@ -142,6 +142,9 @@ version = "0.7.1"
 [[package]]
 name = "noxa-keyframe"
 version = "0.7.1"
+dependencies = [
+ "noxa-gocompat-time",
+]
 
 [[package]]
 name = "noxa-netguard"

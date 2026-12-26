@@ -20,15 +20,28 @@ const (
 	start = 100 * second
 )
 
-// step is one Allow call: the time and the backlog, both in nanoseconds.
+// step is one Allow call: the time as Unix nanoseconds and the backlog in
+// nanoseconds.
 type step struct{ now, backlog int64 }
 
-func life(steps ...step) {
+// far is one Allow call at time.Unix(sec, nsec), for the times Unix
+// nanoseconds cannot hold.
+type far struct{ sec, nsec, backlog int64 }
+
+func lifeFar(steps ...far) {
 	parts := make([]string, len(steps))
 	for i, s := range steps {
-		parts[i] = fmt.Sprintf("{\"Now\":%d,\"Backlog\":%d}", s.now, s.backlog)
+		parts[i] = fmt.Sprintf("{\"NowSec\":%d,\"NowNsec\":%d,\"Backlog\":%d}", s.sec, s.nsec, s.backlog)
 	}
 	fmt.Printf("{\"fn\":\"FeedbackGate\",\"args\":[[%s]]}\n", strings.Join(parts, ","))
+}
+
+func life(steps ...step) {
+	fars := make([]far, len(steps))
+	for i, s := range steps {
+		fars[i] = far{0, s.now, s.backlog}
+	}
+	lifeFar(fars...)
 }
 
 // every is a request every 200 ms from start for the given time.
@@ -105,4 +118,45 @@ func main() {
 			life(step{first, limit}, step{next, second}, step{first, second})
 		}
 	}
+
+	// Go's zero time, time.Unix(zeroSec, 0): a request forwarded then counts
+	// as none, so the next backlogged request is forwarded whenever it comes.
+	const zeroSec = -62135596800
+	zero := far{zeroSec, 0, limit}
+	for _, next := range []far{
+		{zeroSec, 0, second}, {zeroSec, 1, second}, {zeroSec, -1, second}, {zeroSec + 1, 0, second},
+		{zeroSec + 2, 0, second}, {100, 0, second}, {zeroSec - 100, 0, second},
+	} {
+		lifeFar(zero, next, next)
+		lifeFar(far{zeroSec, 0, second}, next, next)
+		lifeFar(far{100, 0, limit}, next, next, far{next.sec + 2, next.nsec, second})
+		lifeFar(far{100, 0, second}, next, next, far{next.sec + 2, next.nsec, second})
+		// In the doubling branch the zero time is a time like any other.
+		lifeFar(far{100, 0, second}, far{102, 0, second}, next, far{next.sec + 4, next.nsec, second}, zero, next)
+		lifeFar(far{zeroSec - 5, 0, second}, far{zeroSec - 3, 0, second}, far{zeroSec, 0, second}, next, next)
+	}
+
+	// Across the ends of Unix nanoseconds (the years 1678 and 2262) a
+	// difference is still exact, and across more than 292 years it stops at
+	// the largest and the smallest duration.
+	const lastSec, lastNsec = 9223372036, 854775807 // time.Unix(0, math.MaxInt64)
+	for _, wait := range []int64{0, 1, 2, 3, 4} {
+		lifeFar(far{lastSec - 1, lastNsec, second}, far{lastSec - 1 + wait, lastNsec, second}, far{lastSec + 3 + wait, lastNsec, second})
+		lifeFar(far{-lastSec - 2, 0, second}, far{-lastSec - 2 + wait, 0, second}, far{-lastSec + 2 + wait, 0, second})
+	}
+	ends := []far{
+		{math.MinInt64, 0, second}, {math.MinInt64 + 62135596800, 0, second}, {zeroSec, 0, second}, {-lastSec - 1, 0, second},
+		{0, 0, second}, {lastSec + 1, 0, second}, {1 << 40, 999999999, second}, {math.MaxInt64 - 62135596800, 999999999, second}, {math.MaxInt64, 0, second},
+	}
+	for _, first := range ends {
+		for _, next := range ends {
+			lifeFar(first, next, next, far{next.sec, next.nsec + 2*second, second})
+		}
+	}
+
+	// What the bridge does with no list, with a step that is null and with
+	// one without its fields: Go leaves them at zero.
+	fmt.Println(`{"fn":"FeedbackGate","args":[null]}`)
+	fmt.Println(`{"fn":"FeedbackGate","args":[[null]]}`)
+	fmt.Println(`{"fn":"FeedbackGate","args":[[{},{"Backlog":1000000000},{"NowSec":null,"NowNsec":null,"Backlog":1000000000},null]]}`)
 }

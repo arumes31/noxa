@@ -1,8 +1,9 @@
 // Package keyframe is the rust-anything adapter for internal/mediacc/keyframe.
 // The bridge carries no methods, no time.Time and no time.Duration, so one
 // call is one life of a FeedbackGate: the list of its Allow calls, with the
-// time as Unix nanoseconds and the backlog as nanoseconds. It converts types
-// and does nothing else.
+// time as time.Unix(NowSec, NowNsec), so that every time.Time without a
+// monotonic clock reading can be given, Go's zero time too, and the backlog
+// as nanoseconds. It converts types and does nothing else.
 package keyframe
 
 import (
@@ -13,7 +14,8 @@ import (
 
 // Step is one call of FeedbackGate.Allow.
 type Step struct {
-	Now     int64
+	NowSec  int64
+	NowNsec int64
 	Backlog int64
 }
 
@@ -35,7 +37,7 @@ func FeedbackGate(steps []Step) Life {
 	var g keyframe.FeedbackGate
 	life := Life{Initial: g.Deferred(), Steps: make([]Result, 0, len(steps))}
 	for _, s := range steps {
-		allowed := g.Allow(time.Unix(0, s.Now), time.Duration(s.Backlog))
+		allowed := g.Allow(time.Unix(s.NowSec, s.NowNsec), time.Duration(s.Backlog))
 		life.Steps = append(life.Steps, Result{Allowed: allowed, Deferred: g.Deferred()})
 	}
 	return life

@@ -9,11 +9,11 @@
     {
       "name": "FeedbackGate",
       "file": "keyframe/adapter.go",
-      "line": 34,
+      "line": 36,
       "params": [
         {
           "name": "steps",
-          "ts_type": "({ Now: int; Backlog: int })[]",
+          "ts_type": "({ NowSec: int; NowNsec: int; Backlog: int })[]",
           "optional": false,
           "rest": false,
           "native_type": "[]Step"
@@ -30,7 +30,7 @@
     {
       "name": "BacklogLimit",
       "file": "keyframe/adapter.go",
-      "line": 45,
+      "line": 47,
       "params": [],
       "returns": "int",
       "is_async": false,
@@ -43,7 +43,7 @@
     {
       "name": "MinBackloggedInterval",
       "file": "keyframe/adapter.go",
-      "line": 48,
+      "line": 50,
       "params": [],
       "returns": "int",
       "is_async": false,
@@ -56,7 +56,7 @@
     {
       "name": "MaxBackloggedInterval",
       "file": "keyframe/adapter.go",
-      "line": 51,
+      "line": 53,
       "params": [],
       "returns": "int",
       "is_async": false,

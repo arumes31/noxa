@@ -19,6 +19,14 @@ const (
 	rollover = zero + (1<<32)*second
 )
 
+// half and most are times whose 32-bit NTP form (the low 16 bits of the
+// seconds and the high 16 of the fraction) is 0x80000000 and 0xFFFFFFFF;
+// that of zero is 0.
+const (
+	half = zero + 32768*second
+	most = zero + 65535*second + 999_990_000
+)
+
 func main() {
 	// The times of ntp_test.go (a fixed time stands for time.Now()), then
 	// the edges: the Unix epoch, 1900, the rollover and the limits of int64.
@@ -30,6 +38,7 @@ func main() {
 		rollover - second, rollover - 1, rollover, rollover + 1, rollover + second, rollover + 1_500_000_000,
 		zero + 65535*second, zero + 65536*second, zero + 65537*second,
 		math.MinInt64, math.MinInt64 + 1, math.MaxInt64 - 1, math.MaxInt64,
+		half, most,
 	}
 	for _, t := range times {
 		fmt.Printf("{\"fn\":\"ToNTP\",\"args\":[%d]}\n", t)
@@ -48,6 +57,19 @@ func main() {
 			0, 1766707200123456789, zero, zero - 1, 1651762100 * second,
 			zero + 65535*second, zero + 65536*second, rollover - 1, rollover, math.MinInt64, math.MaxInt64,
 		} {
+			fmt.Printf("{\"fn\":\"ToTime32\",\"args\":[%d,%d]}\n", t, reference)
+		}
+	}
+	// Half a period of the 32-bit form away from the reference, one less and
+	// one more, in both directions. ToTime32 takes the high 16 bits of the
+	// reference as they are; it does not pick the nearer period.
+	for _, t := range []uint32{1<<31 - 1, 1 << 31, 1<<31 + 1} {
+		for _, reference := range []int64{zero, half, most} {
+			fmt.Printf("{\"fn\":\"ToTime32\",\"args\":[%d,%d]}\n", t, reference)
+		}
+	}
+	for _, t := range []uint32{0, math.MaxUint32} {
+		for _, reference := range []int64{half, most} {
 			fmt.Printf("{\"fn\":\"ToTime32\",\"args\":[%d,%d]}\n", t, reference)
 		}
 	}

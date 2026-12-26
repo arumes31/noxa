@@ -1,12 +1,12 @@
 {
   "unit": "keyframe/",
   "files": 4,
-  "fingerprint": "80ddae692c542946",
+  "fingerprint": "00ee2c36a1603ec8",
   "file_sha256": {
     "go.mod": "958a136c47f8250fbecb9cbc8672f6c77f00baa9c3b1e87e9c47580ac2249903",
     "go.sum": "4e5196ac51b81dcc225bbebd73252d9100cb978d4556325681053b5cbbf06bde",
     "internal/mediacc/keyframe/gate.go": "671f4e5e3672c65e7961fda79cc1e45eac400bf9c6c0dd02ccb8c90dfc20153b",
-    "rust/keyframe-rs/testdata/keyframe/adapter.go": "a6819d8ce31d5588e3f884834f98c6b40d78bceb93f61cccd22962b141af512d"
+    "rust/keyframe-rs/testdata/keyframe/adapter.go": "8bc3527dcc927e1aeb65cb53b7da0000a9a56fcfe8e84958aed150f973f22e96"
   },
   "closure": 2,
   "producer": {
@@ -30,9 +30,9 @@
     "LC_MESSAGES": null,
     "LANG": null
   },
-  "cases": 385,
-  "cases_hash": "198d24077ad97aa3",
-  "generated": 385,
+  "cases": 521,
+  "cases_hash": "f095ad4e8bf4be8b",
+  "generated": 521,
   "dropped": 0,
   "inapplicable": 0,
   "explored": [],

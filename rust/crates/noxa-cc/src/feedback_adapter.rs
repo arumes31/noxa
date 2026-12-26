@@ -127,14 +127,18 @@ pub struct CcFeedbackReport {
 /// Converts incoming RTCP packets (TWCC and RFC 8888) into acknowledgments,
 /// the common format of the congestion controllers. Go guards it with a lock
 /// of its own; here the caller does, as [`Self::on_sent`] takes `&mut self`.
-#[derive(Debug, Default)]
+/// There is no `Default`: Go's zero value has no history and panics.
+#[derive(Debug)]
 pub struct FeedbackAdapter {
     history: FeedbackHistory,
 }
 
 impl FeedbackAdapter {
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            history: FeedbackHistory::default(),
+        }
     }
 
     /// Records that and when an outgoing packet was sent, for later mapping

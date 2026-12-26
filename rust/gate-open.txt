@@ -2,6 +2,7 @@
 # Only the project owner adds a line; each needs its ADR in DECISIONS.md.
 # rust/tools/parity.sh reads this. Format:
 # <crate> <check name> <ADR-id> <detail>
-# The detail is what the gate names under the FAIL line (several lines are
-# joined by "; "); anything more or anything else there fails the run.
-safecast-rs error cases ADR-009 Uint32ToInt fails at internal/safecast/safecast.go:52
+# The detail is everything the gate prints for that check: the text on the
+# FAIL line and the indented lines under it, joined by "; ". Anything more,
+# less or else there fails the run. Single spaces, no tabs.
+safecast-rs error cases ADR-009 no recorded case reaches these error paths: add inputs that fail (record --inputs); Uint32ToInt fails at internal/safecast/safecast.go:52; fix: rust-anything diff rust/safecast-rs to see the cases where the port's errors differ

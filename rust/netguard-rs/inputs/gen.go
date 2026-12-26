@@ -98,4 +98,7 @@ func main() {
 		emit(ip, "")
 		emit(ip, "eth0")
 	}
+	// emit prints a nil slice as []. A real null is Go's nil slice too.
+	fmt.Println(`{"fn":"Public","args":[null,""]}`)
+	fmt.Println(`{"fn":"Public","args":[null,"eth0"]}`)
 }

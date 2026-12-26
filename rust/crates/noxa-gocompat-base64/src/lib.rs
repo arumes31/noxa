@@ -37,7 +37,9 @@ fn skip_newlines(src: &[u8], mut si: usize) -> usize {
 
 /// `base64.StdEncoding.Strict().DecodeString`. Like Go it skips `\r` and `\n`
 /// anywhere, requires padding and rejects non-zero trailing bits. The error
-/// offsets follow Go's `decodeQuantum`.
+/// offsets follow Go's `decodeQuantum`. Go also returns the bytes decoded
+/// before the error; this returns the error alone, and no ported caller
+/// reads those bytes.
 pub fn decode_std_strict(src: &[u8]) -> Result<Vec<u8>, CorruptInputError> {
     let mut out = Vec::with_capacity(src.len() / 4 * 3);
     let mut si = 0;

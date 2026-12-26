@@ -53,6 +53,20 @@ impl Time {
         Self { sec, nsec }
     }
 
+    /// `Time.Sub`: the nanoseconds from `earlier` to `self`. A difference
+    /// that does not fit stops at the largest or the smallest `i64`.
+    pub const fn sub(self, earlier: Self) -> i64 {
+        let nanos = (self.sec as i128 - earlier.sec as i128) * NANOS_PER_SECOND as i128
+            + (self.nsec as i128 - earlier.nsec as i128);
+        if nanos > i64::MAX as i128 {
+            i64::MAX
+        } else if nanos < i64::MIN as i128 {
+            i64::MIN
+        } else {
+            nanos as i64
+        }
+    }
+
     /// `Time.IsZero`.
     pub const fn is_zero(self) -> bool {
         self.sec == 0 && self.nsec == 0

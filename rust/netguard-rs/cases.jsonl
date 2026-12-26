@@ -546,3 +546,5 @@
 {"args":[[0,0,0,0,0,0,0,0],"eth0"],"fn":"Public","ok":false,"post":true,"from":{"source":"inputs","line":546,"file":"rust/netguard-rs/.inputs.jsonl"}}
 {"args":[[0,0,0,0,0,0,0,0,0,0,0,0],""],"fn":"Public","ok":false,"post":true,"from":{"source":"inputs","line":547,"file":"rust/netguard-rs/.inputs.jsonl"}}
 {"args":[[0,0,0,0,0,0,0,0,0,0,0,0],"eth0"],"fn":"Public","ok":false,"post":true,"from":{"source":"inputs","line":548,"file":"rust/netguard-rs/.inputs.jsonl"}}
+{"args":[null,""],"fn":"Public","ok":false,"post":true,"from":{"source":"inputs","line":549,"file":"rust/netguard-rs/.inputs.jsonl"}}
+{"args":[null,"eth0"],"fn":"Public","ok":false,"post":true,"from":{"source":"inputs","line":550,"file":"rust/netguard-rs/.inputs.jsonl"}}

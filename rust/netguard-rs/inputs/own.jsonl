@@ -449,3 +449,5 @@
 {"fn":"Public","args":[[0,0,0,0,0,0,0,0],"eth0"]}
 {"fn":"Public","args":[[0,0,0,0,0,0,0,0,0,0,0,0],""]}
 {"fn":"Public","args":[[0,0,0,0,0,0,0,0,0,0,0,0],"eth0"]}
+{"fn":"Public","args":[null,""]}
+{"fn":"Public","args":[null,"eth0"]}

@@ -36,7 +36,8 @@ var _ sync.RWMutex
 var RustAnythingStdout interface{ Write([]byte) (int, error) }
 
 type Step struct {
-	Now     int64
+	NowSec  int64
+	NowNsec int64
 	Backlog int64
 }
 
@@ -438,7 +439,7 @@ func rustAnythingErr(p *C.char) string {
 	return msg
 }
 
-// FeedbackGate is the Rust port of `func FeedbackGate(steps []Step) Life` (`keyframe/adapter.go:34`).
+// FeedbackGate is the Rust port of `func FeedbackGate(steps []Step) Life` (`keyframe/adapter.go:36`).
 func FeedbackGate(raArg0 []Step) Life {
 	raw, err := rustAnythingCall("FeedbackGate", raArg0)
 	rustAnythingMust(err)
@@ -447,7 +448,7 @@ func FeedbackGate(raArg0 []Step) Life {
 	return r0
 }
 
-// BacklogLimit is the Rust port of `func BacklogLimit() int64` (`keyframe/adapter.go:45`): a typed call, no JSON.
+// BacklogLimit is the Rust port of `func BacklogLimit() int64` (`keyframe/adapter.go:47`): a typed call, no JSON.
 func BacklogLimit() int64 {
 	var errp *C.char
 	var out C.int64_t
@@ -458,7 +459,7 @@ func BacklogLimit() int64 {
 	return int64(out)
 }
 
-// MinBackloggedInterval is the Rust port of `func MinBackloggedInterval() int64` (`keyframe/adapter.go:48`): a typed call, no JSON.
+// MinBackloggedInterval is the Rust port of `func MinBackloggedInterval() int64` (`keyframe/adapter.go:50`): a typed call, no JSON.
 func MinBackloggedInterval() int64 {
 	var errp *C.char
 	var out C.int64_t
@@ -469,7 +470,7 @@ func MinBackloggedInterval() int64 {
 	return int64(out)
 }
 
-// MaxBackloggedInterval is the Rust port of `func MaxBackloggedInterval() int64` (`keyframe/adapter.go:51`): a typed call, no JSON.
+// MaxBackloggedInterval is the Rust port of `func MaxBackloggedInterval() int64` (`keyframe/adapter.go:53`): a typed call, no JSON.
 func MaxBackloggedInterval() int64 {
 	var errp *C.char
 	var out C.int64_t

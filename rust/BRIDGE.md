@@ -24,8 +24,22 @@ Rules for an adapter:
   do not see it. `gofmt -l .` does, so it must be formatted.
 - One adapter function per export of the unit, with the same name. None is
   left out.
-- It converts types and does nothing else: no defaults, no clamping, no
-  error rewriting.
+- It converts types and does nothing else: no clamping, no error
+  rewriting, and no value of its own for anything the unit reads. Two
+  things may stay at Go's zero value, and the adapter's comment names
+  them: a field of another package's struct that the unit never reads
+  (checked in the unit and in the functions of that package it calls, at
+  the version in `go.mod`), and a parameter the unit ignores (`_`). For cc
+  that is the time of the two feedback methods, and of pion's types the
+  header's version, padding and marker bits, payload type and timestamp,
+  and the RTCP headers, sender SSRCs and delta types; `MarshalSize`,
+  `GetExtension` and `TransportCCExtension.Unmarshal` of `pion/rtp`
+  v1.10.6 read none of them.
+- An input that is `null`, a list element that is `null` and a struct
+  without some of its fields are decoded by Go, by the rules of
+  `encoding/json`, before either side is called: the Go original and the
+  Rust port get the same decoded value. The port sees `null` only for a
+  nil slice. Each adapter crate records such inputs.
 - For a type with methods (`keyframe.FeedbackGate`) the adapter takes the
   list of calls and returns the list of results, so one recorded case is one
   life of the value.
@@ -74,19 +88,29 @@ CHANGELOG 6.4.0, #2861; checked on `ntp-rs`):
   the owner's decision.
 
 `ntp-rs` is the model: 4 exports, 4 adapter functions with a time as Unix
-nanoseconds, 322 recorded cases (180 own, 142 generated), all match, gate
-passed, 42 lines of Rust for 41 lines of Go.
+nanoseconds, 339 recorded cases (197 own, 142 generated), all match, gate
+passed, 42 lines of Rust for 41 lines of Go. Nanoseconds are enough here:
+the unit reads a time only through `UnixNano()` and returns times from 1900
+to 2036.
 
 What the recording showed about Go there: `uint32(f)` of a float outside
 the range of `uint32` is not defined by the language, and `ToNTP` reaches it
 for times before 1900 and from 7 February 2036 06:28:16 UTC on. Measured
-with Go 1.27.5 on linux/amd64 and on linux/arm64 (emulated), 16 times:
+with Go 1.27.5 on linux/amd64 and on linux/arm64 (emulated), 16 times and
+again with `time.Unix(-2208988801, 0)`, a year before it and Go's zero
+time:
 
 | Time | amd64 | arm64 |
 | --- | --- | --- |
 | 1900 to the rollover in 2036 | exact | the same |
 | Before 1900 | seconds wrap, fraction 0 | the same |
 | From the rollover on | seconds wrap, fraction 0 | seconds wrap, fraction `0xFFFFFFFF` |
+
+`ToNTP32` holds the high 16 bits of that fraction, so from the rollover on
+its low 16 bits are 0 on amd64 and `0xFFFF` on arm64. `ToTime32` answers
+the same on both for every reference: it takes the high 16 bits of the
+reference's seconds and nothing of the fraction. One second before 1900
+both give `0xFFFFFFFF00000000`. arm64 was not measured on real hardware.
 
 For example `ToNTP` of the last nanosecond of `int64` is
 12208127759272116224 on amd64 and 12208127763567083519 on arm64. The server
@@ -99,9 +123,14 @@ platform; `rust/MAP.md` lists that under "Known differences from Go".
 methods and three constants, and no function. Its adapter has one function
 for the type, `FeedbackGate(steps []Step) Life`: it makes the zero value,
 calls `Deferred`, then `Allow` and `Deferred` for every step, and returns
-all answers. Each constant is a function without parameters. 385 recorded
-cases (192 own, 193 generated), all match, gate passed, 67 lines of Rust
-for 72 lines of Go.
+all answers. A step's time is `time.Unix(NowSec, NowNsec)`, so Go's zero
+time and times outside the years 1678 to 2262 are recorded too. Each
+constant is a function without parameters. 521 recorded cases (328 own,
+193 generated), all match, gate passed, 128 lines of Rust for 73 lines of
+Go. When the adapter's struct changes, `refresh` does not write the new
+shape into `rust-anything.json`; the manifest is taken from a new `bridge`
+of the adapter in a staging folder, and the generated inputs are
+snapshotted again.
 
 What the tool does with such an adapter:
 
@@ -118,9 +147,12 @@ What the tool does with such an adapter:
 
 What the recording showed about Go there: `Time.Sub` does not wrap. For two
 times further apart than a `Duration` holds it gives the largest or the
-smallest duration, so a request at the far end of `int64` after one at the
-near end is forwarded, and the other way round it is deferred. The port
-uses a saturating subtraction.
+smallest duration, so a request far after the last forwarded one is
+forwarded, and the other way round it is deferred. And the gate takes Go's
+zero time for "never forwarded": after a request forwarded at the zero
+time, the next backlogged request is forwarded however soon it comes. The
+port keeps both, with `Time::sub` and `Time::is_zero` of
+`noxa-gocompat-time`.
 
 ### An address as bytes: `netguard-rs`
 
@@ -128,7 +160,9 @@ uses a saturating subtraction.
 address and its IPv6 zone and builds the address with
 `netip.AddrFromSlice` and `WithZone`, so there is no text to parse and no
 error to repeat. Any number of bytes other than 4 and 16 is the zero
-`Addr`. 548 recorded cases (451 own, 97 generated), all match, gate passed,
+`Addr`. A `null` for the bytes is Go's nil slice and the zero `Addr` too;
+the generated code hands the port an empty list for it. 550 recorded cases
+(453 own, 97 generated), all match, gate passed,
 55 lines of Rust for 35 lines of Go.
 
 `record` with generated inputs left out between 1 and 3 of 218 inputs, other
@@ -156,10 +190,10 @@ the unit reads, times go in as `time.Unix(sec, nsec)` and come out as
 seconds and nanoseconds (the arrivals of TWCC count from Go's zero time,
 which Unix nanoseconds cannot hold), and every acknowledgment carries what
 `String` prints. The port keeps such a time in `noxa-gocompat-time`, whose
-tests hold what Go's `time.Unix`, `Add`, `UnixNano` and `IsZero` answer,
-also at the ends of the range. 146 recorded cases (142 own, 4 generated), 36 of them
-failing lives, all match, gate passed, 568 lines of Rust for 484 lines of
-Go.
+tests hold what Go's `time.Unix`, `Add`, `Sub`, `UnixNano` and `IsZero`
+answer, also at the ends of the range. 149 recorded cases (145 own, 4
+generated), 36 of them failing lives, all match, gate passed, 582 lines of
+Rust for 484 lines of Go.
 
 What the tool does with such an adapter:
 
@@ -312,8 +346,9 @@ call for every function that returns an error.
 
 The owner decided on 2026-12-26 to leave the unit at `matches` (ADR-009).
 The way to do that is not a waiver: a line in `rust/gate-open.txt` names
-the crate, the one check that may fail, the ADR and what the gate names
-under that check, and `rust/tools/parity.sh` accepts exactly that. Only the owner adds such a
+the crate, the one check that may fail, the ADR and everything the gate
+prints for that check, and `rust/tools/parity.sh` accepts exactly that
+(`rust/MAP.md`, "How each lane is checked", lists what it fails on). Only the owner adds such a
 line; a port that fails a check is otherwise reported, not listed.
 
 ### Lanes that are guesses
