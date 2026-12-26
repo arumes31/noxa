@@ -93,6 +93,68 @@ For example `ToNTP` of the last nanosecond of `int64` is
 image is built for both. The Rust port gives the amd64 answer on every
 platform; `rust/MAP.md` lists that under "Known differences from Go".
 
+### Randomness a unit reads by itself
+
+`framecrypt`, `chatcrypto` and `e2ee` take no reader: they read the global
+`crypto/rand.Reader` (`rand.Int`, `rand.Read`, `io.ReadFull(rand.Reader, ..)`,
+`ecdh.GenerateKey(rand.Reader)`). That variable can be set, so an adapter
+makes the bytes a parameter without a change under `internal/`: it puts a
+reader of the given bytes in place under a mutex and puts the old one back
+when the call returns. Recording the same inputs twice gives the same file.
+
+What the reader does after the given bytes is part of the adapter:
+
+- `rand.Read` and `rand.Int` end the program when the reader fails, so the
+  reader for a unit that uses them (`framecrypt`, `chatcrypto`) yields zeros
+  after the given bytes.
+- A unit that returns the reader's error (`e2ee`) gets a reader that ends
+  with `io.EOF`, so a call with too few bytes is its recorded failing case.
+
+The Rust product crate takes the random source as a value for the same
+reason; its default is the operating system (`getrandom`).
+
+### What the wire does with a `[]byte`
+
+Found on `framecrypt-rs`, and the same in the later adapter crates:
+
+- An argument that is a `[]byte` reaches the port as a list of numbers
+  where the tool gives the call its binary form (`CanonicalH264`), and as
+  base64 text, null for a nil slice, where the call crosses as JSON
+  (`SplitAnnexB`, whose result can be null, and `Encryptor`, which takes
+  structs). The input files write a list of numbers in both cases.
+- A recorded result holds a `[]byte` inside a struct as base64, and a
+  `[][]byte` as lists of numbers.
+- Go's nil slice is recorded as `null` and an empty slice as `[]`, and the
+  comparison tells them apart. `SplitAnnexB` returns nil where there is no
+  NAL unit, so the port returns `null` there.
+- A function with more than one result crosses as a list of the results.
+  A struct crosses with its Go field names, or its `json` tags if it has
+  them.
+
+### A type with methods: `framecrypt.Encryptor`
+
+One adapter function, `Encryptor(random, calls)`, is one life of the value:
+it takes the bytes `crypto/rand` yields and a list of calls (`SetKey`,
+`Activate`, `Retire`, `RetireOne`, `Forget`, `Active`, `EncryptH264`,
+`EncryptOpus`) and returns one result per call. The error of a call is text
+in its result, with a flag for `errors.Is(err, ErrNoKey)`, because a later
+call must still run; the function itself returns no error. The first send
+count of an SSRC is the two random bytes read big-endian, drawn again when
+they are `0xffff`, as `rand.Int(rand.Reader, 0xffff)` does.
+
+353 recorded cases (270 own, 83 generated), all match, gate passed, 486
+lines of Rust for 426 lines of Go (the adapter and the unit).
+
+### The snapshot of generated inputs
+
+`inputs/generated.jsonl` is made once: `rust-anything record` with its
+default count, then the generated cases are copied out of `cases.jsonl`.
+For an adapter with byte slices and structs the recorder drops some
+generated inputs that do not decode into the Go types, and then refuses the
+recording; only that throwaway run is given `--allow-dropped`. The
+committed recording is made from the two input files with `--count 0`,
+drops nothing, and `recorded-from.json` says `"dropped": 0`.
+
 ## Lane C: expected values from Go
 
 For a unit the bridge cannot drive (goroutines, sockets, files, a database,
@@ -177,11 +239,11 @@ branch `rust-wave0-a-blocked-safecast`.
 ### Lanes that are guesses
 
 Only `ntp` (B), `updatemanifest` and `safecast` (A) were bridged, recorded
-and compared, and `defaultavatars` far enough to move it to lane C. The other lane B units (`authorization`, `e2ee`,
-`e2ee/olmdir`, `framecrypt`, `keyframe`, `netguard`, `e2ee/admission`,
+and compared, and `defaultavatars` far enough to move it to lane C. `framecrypt` (B) followed. The other lane B units (`authorization`, `e2ee`,
+`e2ee/olmdir`, `keyframe`, `netguard`, `e2ee/admission`,
 `mediacc/cc`, `netproto`) are sorted by what they import. `e2ee` and
-`framecrypt` use `crypto/rand`; where a result depends on it, that export
-moves to lane C.
+`framecrypt` use `crypto/rand`; an adapter makes its bytes a parameter
+("Randomness a unit reads by itself").
 
 ## Size: what one unit's count depends on
 

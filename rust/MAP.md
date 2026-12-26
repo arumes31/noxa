@@ -47,6 +47,7 @@ exports; `rust/BRIDGE.md` names them.
 | --- | --- | --- | ---: | --- |
 | `ntp-rs` | `internal/mediacc/ntp/` through `rust/ntp-rs/testdata/ntp/` | `noxa-ntp` | 322 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
+| `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 353 | gated |
 
 ## Units
 
@@ -61,7 +62,7 @@ exports; `rust/BRIDGE.md` names them.
 | 0 | `internal/e2ee/` | 219 | B | todo |
 | 0 | `internal/e2ee/olmdir/` | 309 | B | todo |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
-| 0 | `internal/framecrypt/` | 349 | B | todo |
+| 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
 | 0 | `internal/logging/` | 31 | C | todo |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | todo |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
