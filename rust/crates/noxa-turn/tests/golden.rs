@@ -253,7 +253,7 @@ fn golden() {
         msg.push_attr(ATTR_REALM, b"noxa".to_vec());
         msg.push_attr(ATTR_NONCE, b"rust-nonce-456".to_vec());
         let key = generate_auth_key("rust-user", "noxa", "rust-pass");
-        let signed = msg.encode_signed(Some(&key), true);
+        let signed = msg.encode_signed(Some(&key), true).unwrap();
         fs::write(out_dir.join("rust_stun_signed.bin"), signed)
             .expect("write rust_stun_signed.bin");
     }

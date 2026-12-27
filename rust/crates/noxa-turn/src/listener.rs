@@ -161,6 +161,11 @@ pub async fn listen(
         .public_ip
         .parse()
         .map_err(|e| Error::invalid(format!("invalid public_ip: {e}")))?;
+    let proxy_bind = if cfg.tls_proxy_listen_addr.is_empty() {
+        None
+    } else {
+        Some(parse_listen_addr(&cfg.tls_proxy_listen_addr)?)
+    };
 
     let generator = Arc::new(Generator {
         traffic: counter.clone(),
@@ -174,6 +179,12 @@ pub async fn listen(
         allowed_peer: destination_policy(&cfg.allowed_peers, cfg.allow_public_peers, &[public_ip]),
     });
     generator.validate()?;
+
+    let core = TurnCore::new(
+        cfg.realm.clone(),
+        Arc::clone(&manager),
+        Arc::clone(&generator),
+    )?;
 
     let udp_sock = Arc::new(UdpSocket::bind(listen_addr).await?);
     let udp_addr = udp_sock.local_addr()?;
@@ -193,29 +204,24 @@ pub async fn listen(
     let limited_tcp =
         LimitedTcpListener::new(RawTcpListener::Direct(raw_tcp), max_tcp, counter.clone());
 
-    let (close_tx, close_rx) = watch::channel(false);
-    let core = TurnCore::new(
-        cfg.realm.clone(),
-        Arc::clone(&manager),
-        Arc::clone(&generator),
-    );
-
-    let mut tasks = Vec::with_capacity(4);
-    tasks.push(core.spawn_udp(udp_sock, counter.clone(), close_rx.clone()));
-    tasks.push(core.spawn_tcp(Arc::clone(&limited_tcp), close_rx.clone()));
-
-    let (proxy_addr, proxy_listener) = if !cfg.tls_proxy_listen_addr.is_empty() {
-        let proxy_bind = parse_listen_addr(&cfg.tls_proxy_listen_addr)?;
-        let backend = TcpListener::bind(proxy_bind).await?;
+    let (proxy_addr, proxy_listener) = if let Some(bind_addr) = proxy_bind {
+        let backend = TcpListener::bind(bind_addr).await?;
         let proxy = ProxyListener::new(backend, &cfg.tls_proxy_trusted_ips)?;
         let addr = proxy.local_addr();
         let limited_proxy =
-            LimitedTcpListener::new(RawTcpListener::Proxied(proxy), max_tcp, counter);
-        tasks.push(core.spawn_tcp(Arc::clone(&limited_proxy), close_rx.clone()));
+            LimitedTcpListener::new(RawTcpListener::Proxied(proxy), max_tcp, counter.clone());
         (Some(addr), Some(limited_proxy))
     } else {
         (None, None)
     };
+
+    let (close_tx, close_rx) = watch::channel(false);
+    let mut tasks = Vec::with_capacity(4);
+    tasks.push(core.spawn_udp(udp_sock, counter, close_rx.clone()));
+    tasks.push(core.spawn_tcp(Arc::clone(&limited_tcp), close_rx.clone()));
+    if let Some(limited_proxy) = &proxy_listener {
+        tasks.push(core.spawn_tcp(Arc::clone(limited_proxy), close_rx.clone()));
+    }
 
     let sweep_mgr = Arc::clone(&manager);
     let mut sweep_close = close_rx;

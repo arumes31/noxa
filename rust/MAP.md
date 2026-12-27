@@ -730,7 +730,10 @@ feature `deterministic-for-parity` outside a dev-dependency.
   zero `unsafe` and zero `ring`. Uses `argon2 0.5.3` (`m=65536,t=3,p=4`,
   16-byte CSPRNG salt, 32-byte key, `subtle::ConstantTimeEq`, zeroizing
   password/secret buffers, and clamping `memory = max(memory, 8*threads)` on
-  verification to match Go's `golang.org/x/crypto/argon2.IDKey`),
+  verification to match Go's `golang.org/x/crypto/argon2.IDKey`; `argon2 0.5.3`
+  also enforces tighter minimum bounds `MIN_SALT_LEN = 8` and
+  `MIN_OUTPUT_LEN = 4` than Go's `IDKey`, rejecting non-standard hashes with
+  shorter salts or outputs),
   `noxa-gocompat-ed25519` + `noxa-devicetrust` for Ed25519 identity/login
   challenge signatures and small-order key filtering (bidirectional Go↔Rust
   Argon2id + Ed25519 + unique-ID + bound login challenge interop verified via

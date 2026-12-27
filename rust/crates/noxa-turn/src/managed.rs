@@ -4,10 +4,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -143,12 +143,19 @@ pub struct Manager {
     max_allocations: usize,
     bytes_per_second: usize,
     now: ClockFn,
+    high_water: Mutex<Option<SystemTime>>,
     next_socket_id: AtomicU64,
     state: RwLock<ManagerState>,
 }
 
+fn default_monotonic_clock() -> ClockFn {
+    let base_wall = SystemTime::now();
+    let base_instant = Instant::now();
+    Arc::new(move || base_wall + base_instant.elapsed())
+}
+
 impl Manager {
-    /// Creates a new TURN manager using the system clock.
+    /// Creates a new TURN manager using a monotonically anchored system clock.
     #[must_use]
     pub fn new(
         realm: impl Into<String>,
@@ -159,7 +166,7 @@ impl Manager {
             realm,
             max_allocations,
             bytes_per_second,
-            Arc::new(SystemTime::now),
+            default_monotonic_clock(),
         )
     }
 
@@ -176,6 +183,7 @@ impl Manager {
             max_allocations,
             bytes_per_second,
             now,
+            high_water: Mutex::new(None),
             next_socket_id: AtomicU64::new(1),
             state: RwLock::new(ManagerState {
                 closed: false,
@@ -188,6 +196,17 @@ impl Manager {
                 total_allocations: 0,
             }),
         })
+    }
+
+    fn current_time(&self) -> SystemTime {
+        let sample = (self.now)();
+        let mut hw = self.high_water.lock().unwrap_or_else(|e| e.into_inner());
+        let clamped = match *hw {
+            Some(prev) if sample < prev => prev,
+            _ => sample,
+        };
+        *hw = Some(clamped);
+        clamped
     }
 
     #[must_use]
@@ -222,7 +241,7 @@ impl Manager {
     pub fn authorize(&self, session: &str, allowed: bool) {
         let to_close = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            let now = (self.now)();
+            let now = self.current_time();
             if let Some(s) = st.sessions.get_mut(session) {
                 if allowed && !s.blocked {
                     s.valid_until = Some(now + AUTHORIZATION_LEASE);
@@ -243,7 +262,7 @@ impl Manager {
         let mut to_close = Vec::new();
         let res = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            let now = (self.now)();
+            let now = self.current_time();
             let Some(s) = st.sessions.get(session) else {
                 return Err(Error::Denied);
             };
@@ -411,7 +430,7 @@ impl Manager {
         let Some(s) = st.sessions.get(&g.session) else {
             return false;
         };
-        let now = (self.now)();
+        let now = self.current_time();
         !s.blocked && s.valid_until.is_some_and(|until| now < until) && now < g.expires
     }
 
@@ -509,6 +528,43 @@ pub struct PortRangeConfig {
     pub max_port: u16,
 }
 
+struct ReservationGuard {
+    manager: Arc<Manager>,
+    session_id: String,
+    account: String,
+    armed: bool,
+}
+
+impl ReservationGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut st = self
+            .manager
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = st.sessions.get_mut(&self.session_id) {
+            sess.allocs = sess.allocs.saturating_sub(1);
+        }
+        if let Some(count) = st.account_allocs.get_mut(&self.account) {
+            if *count <= 1 {
+                st.account_allocs.remove(&self.account);
+            } else {
+                *count -= 1;
+            }
+        }
+        st.total_allocations = st.total_allocations.saturating_sub(1);
+    }
+}
+
 /// Allocates UDP relay sockets constrained to an explicit port range and
 /// destination SSRF policy.
 pub struct Generator {
@@ -577,43 +633,20 @@ impl Generator {
             (session_id, account, in_lim, out_lim)
         };
 
-        let release_reservation = || {
-            let mut st = self
-                .manager
-                .state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(sess) = st.sessions.get_mut(&session_id) {
-                sess.allocs = sess.allocs.saturating_sub(1);
-            }
-            if let Some(count) = st.account_allocs.get_mut(&account) {
-                if *count <= 1 {
-                    st.account_allocs.remove(&account);
-                } else {
-                    *count -= 1;
-                }
-            }
-            st.total_allocations = st.total_allocations.saturating_sub(1);
+        let mut reservation = ReservationGuard {
+            manager: Arc::clone(&self.manager),
+            session_id: session_id.clone(),
+            account: account.clone(),
+            armed: true,
         };
 
-        let udp = match self.bind_in_range(requested_port).await {
-            Ok(s) => s,
-            Err(err) => {
-                release_reservation();
-                return Err(Error::Io(err));
-            }
-        };
-        let bound_local = match udp.local_addr() {
-            Ok(a) => a,
-            Err(err) => {
-                release_reservation();
-                return Err(Error::Io(err));
-            }
-        };
+        let udp = self.bind_in_range(requested_port).await?;
+        let bound_local = udp.local_addr()?;
         let advertised =
             SocketAddr::new(unmap_ip(self.port_range.relay_address), bound_local.port());
         let local_ip = match unmap_ip(self.port_range.bind_address) {
-            ip if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
             ip => ip,
         };
         let local_endpoint = SocketAddr::new(local_ip, bound_local.port());
@@ -632,8 +665,6 @@ impl Generator {
                     gr.session == session_id && self.manager.valid_locked(&st, gr)
                 }) && st.sessions.contains_key(&session_id);
             if !still_valid {
-                drop(st);
-                release_reservation();
                 return Err(Error::Denied);
             }
             st.endpoints.insert(advertised, socket_id);
@@ -647,14 +678,15 @@ impl Generator {
                 socket_id,
                 SocketHandle {
                     grant_username: user_id.to_owned(),
-                    session_id: session_id.clone(),
-                    account: account.clone(),
+                    session_id,
+                    account,
                     endpoint: advertised,
                     local_endpoint,
                     closed: false,
                     close_tx,
                 },
             );
+            reservation.disarm();
         }
 
         let relay_socket = Arc::new(RelaySocket {
@@ -687,7 +719,7 @@ impl Generator {
         }
         let span = usize::from(self.port_range.max_port - self.port_range.min_port) + 1;
         let mut seed = [0u8; 2];
-        let _ = getrandom::fill(&mut seed);
+        getrandom::fill(&mut seed).map_err(|e| io::Error::other(format!("entropy failed: {e}")))?;
         let start = usize::from(u16::from_be_bytes(seed)) % span;
         for offset in 0..span {
             let port = self.port_range.min_port + ((start + offset) % span) as u16;
@@ -788,7 +820,7 @@ impl RelaySocket {
                     addr = src_handle.endpoint;
                 }
                 let allowed = valid && self.allowed_locked(&st, addr);
-                let now = (self.manager.now)();
+                let now = self.manager.current_time();
                 (valid, addr, allowed, now)
             };
 
@@ -866,7 +898,7 @@ impl RelaySocket {
                 "relay closed",
             )));
         }
-        let now = (self.manager.now)();
+        let now = self.manager.current_time();
         let rate_ok = self
             .out_limiter
             .lock()
@@ -919,14 +951,14 @@ impl Drop for RelaySocket {
     }
 }
 
-fn unmap_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn unmap_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
     }
 }
 
-fn normalize_addr(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn normalize_addr(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(unmap_ip(addr.ip()), addr.port())
 }
 

@@ -32,7 +32,7 @@ const END_OF_LINE: &[u8] = b"-----";
 /// Encodes `bytes` into a Go `encoding/pem.EncodeToMemory` PEM block
 /// (64-character base64 lines, LF endings).
 pub(crate) fn encode_pem(block_type: &str, bytes: &[u8]) -> String {
-    let encoded = BASE64_STANDARD.encode(bytes);
+    let encoded = Zeroizing::new(BASE64_STANDARD.encode(bytes));
     let mut out = String::with_capacity(block_type.len() * 2 + encoded.len() + 40);
     out.push_str("-----BEGIN ");
     out.push_str(block_type);
@@ -81,7 +81,6 @@ pub fn load_private_key(private_key_pem: &str) -> Result<Zeroizing<[u8; PRIVATE_
     let Some((block_type, bytes)) = pem_decode(private_key_pem.as_bytes()) else {
         return Err(Error::message("failed to decode private key PEM block"));
     };
-    let bytes = Zeroizing::new(bytes);
     if block_type != "PRIVATE KEY" {
         return Err(Error::message(format!(
             "unexpected PEM block type {}, want \"PRIVATE KEY\"",
@@ -230,7 +229,7 @@ fn get_line(data: &[u8]) -> (&[u8], &[u8], usize) {
     (line, &data[next..], next)
 }
 
-fn pem_decode(data: &[u8]) -> Option<(String, Vec<u8>)> {
+fn pem_decode(data: &[u8]) -> Option<(String, Zeroizing<Vec<u8>>)> {
     let mut rest = data;
     let mut end_trailer_index: isize = 0;
     loop {
@@ -301,15 +300,17 @@ fn pem_decode(data: &[u8]) -> Option<(String, Vec<u8>)> {
             continue;
         }
 
-        let mut bytes = Vec::new();
+        let mut bytes = Zeroizing::new(Vec::new());
         if end_index > 0 {
-            let b64: Vec<u8> = rest[..end_index as usize]
-                .iter()
-                .copied()
-                .filter(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                .collect();
-            match GO_PEM_BASE64.decode(&b64) {
-                Ok(decoded) => bytes = decoded,
+            let b64 = Zeroizing::new(
+                rest[..end_index as usize]
+                    .iter()
+                    .copied()
+                    .filter(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    .collect::<Vec<u8>>(),
+            );
+            match GO_PEM_BASE64.decode(&*b64) {
+                Ok(decoded) => bytes = Zeroizing::new(decoded),
                 Err(_) => continue,
             }
         }

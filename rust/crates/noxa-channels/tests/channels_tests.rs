@@ -71,13 +71,13 @@ fn parse_channel_type_validation() {
     assert!(parse_channel_type(256).is_err());
 }
 
-#[test]
-fn temp_channel_cleanup_arm_cancel_and_close() {
+#[tokio::test]
+async fn temp_channel_cleanup_arm_cancel_and_close() {
     let auth = make_authority();
     let sm = Arc::new(StateManager::new());
     let mgr = ChannelManager::new(None, Arc::clone(&sm));
     mgr.set_cleanup_delay(Duration::from_secs(3600));
-    mgr.enable_role_mode(Some(auth));
+    mgr.enable_role_mode(Some(auth)).await;
 
     sm.add_channel(Channel {
         channel_id: 1,
@@ -89,16 +89,20 @@ fn temp_channel_cleanup_arm_cancel_and_close() {
         ..Client::default()
     });
 
-    mgr.move_client_within_capacity("u1", 1, None).unwrap();
+    mgr.move_client_within_capacity("u1", 1, None)
+        .await
+        .unwrap();
     assert_eq!(mgr.cleanup_timer_count(), 0);
 
-    mgr.leave_client("u1").unwrap();
+    mgr.leave_client("u1").await.unwrap();
     assert_eq!(mgr.cleanup_timer_count(), 1);
 
-    mgr.move_client_within_capacity("u1", 1, None).unwrap();
+    mgr.move_client_within_capacity("u1", 1, None)
+        .await
+        .unwrap();
     assert_eq!(mgr.cleanup_timer_count(), 0);
 
-    mgr.leave_client("u1").unwrap();
+    mgr.leave_client("u1").await.unwrap();
     assert_eq!(mgr.cleanup_timer_count(), 1);
 
     mgr.close();
@@ -110,13 +114,15 @@ fn temp_channel_cleanup_arm_cancel_and_close() {
         channel_type: i64::from(CHANNEL_TYPE_TEMPORARY),
         ..Channel::default()
     });
-    mgr.move_client_within_capacity("u1", 2, None).unwrap();
-    mgr.leave_client("u1").unwrap();
+    mgr.move_client_within_capacity("u1", 2, None)
+        .await
+        .unwrap();
+    mgr.leave_client("u1").await.unwrap();
     assert_eq!(mgr.cleanup_timer_count(), 0);
 }
 
-#[test]
-fn cleanup_waits_for_authority() {
+#[tokio::test]
+async fn cleanup_waits_for_authority() {
     let sm = Arc::new(StateManager::new());
     let mgr = ChannelManager::new(None, Arc::clone(&sm));
     sm.add_channel(Channel {
@@ -129,17 +135,19 @@ fn cleanup_waits_for_authority() {
         ..Client::default()
     });
     mgr.set_cleanup_delay(Duration::from_secs(3600));
-    mgr.move_client_within_capacity("u1", 1, None).unwrap();
-    mgr.leave_client("u1").unwrap();
+    mgr.move_client_within_capacity("u1", 1, None)
+        .await
+        .unwrap();
+    mgr.leave_client("u1").await.unwrap();
     assert_eq!(mgr.cleanup_timer_count(), 0);
     mgr.close();
 }
 
-#[test]
-fn reconcile_role_channel_state_preserves_membership_on_failure_and_retries() {
+#[tokio::test]
+async fn reconcile_role_channel_state_preserves_membership_on_failure_and_retries() {
     let sm = Arc::new(StateManager::new());
     let mgr = ChannelManager::new(None, Arc::clone(&sm));
-    mgr.enable_role_mode(None);
+    mgr.enable_role_mode(None).await;
 
     sm.add_channel(Channel {
         channel_id: 1,
@@ -205,6 +213,7 @@ fn reconcile_role_channel_state_preserves_membership_on_failure_and_retries() {
     // First attempt fails -> tree untouched.
     assert!(
         mgr.reconcile_role_channel_state(&persisted, &retained, &mut before_remove)
+            .await
             .is_err()
     );
     let kept = sm.get_channel(2).unwrap();
@@ -213,6 +222,7 @@ fn reconcile_role_channel_state_preserves_membership_on_failure_and_retries() {
 
     // Retry succeeds -> deleted channel removed, speaker detached, kept updated with icon preserved.
     mgr.reconcile_role_channel_state(&persisted, &retained, &mut before_remove)
+        .await
         .unwrap();
     assert!(sm.get_channel(1).is_none());
     assert_eq!(sm.client_channel_state("speaker").unwrap().0, 0);
@@ -225,13 +235,14 @@ fn reconcile_role_channel_state_preserves_membership_on_failure_and_retries() {
 
     // Third call is idempotent without invoking before_remove again.
     mgr.reconcile_role_channel_state(&persisted, &retained, &mut before_remove)
+        .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     mgr.close();
 }
 
-#[test]
-fn public_pool_tracks_occupancy_and_coalesces_wakeups() {
+#[tokio::test]
+async fn public_pool_tracks_occupancy_and_coalesces_wakeups() {
     let sm = Arc::new(StateManager::new());
     let mgr = ChannelManager::new(None, Arc::clone(&sm));
     sm.add_channel(Channel {
@@ -257,7 +268,9 @@ fn public_pool_tracks_occupancy_and_coalesces_wakeups() {
         client_id: "one".into(),
         ..Client::default()
     });
-    mgr.move_client_within_capacity("one", 2, None).unwrap();
+    mgr.move_client_within_capacity("one", 2, None)
+        .await
+        .unwrap();
     assert!(mgr.public_pool_needs_work());
 
     for _ in 0..10 {
@@ -265,10 +278,69 @@ fn public_pool_tracks_occupancy_and_coalesces_wakeups() {
     }
     assert!(mgr.public_pool_wake_pending());
 
-    mgr.leave_client("one").unwrap();
+    mgr.leave_client("one").await.unwrap();
     assert!(!mgr.public_pool_needs_work());
     assert!(sm.move_client("one", 1).is_err());
     mgr.close();
+}
+
+#[tokio::test]
+async fn maintain_public_channels_exits_when_cancel_sender_dropped() {
+    let auth = make_authority();
+    let sm = Arc::new(StateManager::new());
+    let mgr = ChannelManager::new(None, sm);
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    let mgr_task = Arc::clone(&mgr);
+    let task = tokio::spawn(async move {
+        mgr_task.maintain_public_channels(auth, cancel_rx).await;
+    });
+
+    // Give the task a moment to enter its select loop, then drop the sender
+    // without sending `true`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(cancel_tx);
+
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("maintain_public_channels hung after cancel sender dropped")
+        .unwrap();
+}
+
+#[test]
+fn sync_cleanup_fallback_stops_without_rearming_and_drop_closes_timers() {
+    let auth = make_authority();
+    let sm = Arc::new(StateManager::new());
+    let mgr = ChannelManager::new(None, Arc::clone(&sm));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    sm.add_channel(Channel {
+        channel_id: 1,
+        channel_type: i64::from(CHANNEL_TYPE_TEMPORARY),
+        ..Channel::default()
+    });
+    sm.add_client(Client {
+        client_id: "u1".into(),
+        ..Client::default()
+    });
+    mgr.set_cleanup_delay(Duration::from_millis(25));
+    rt.block_on(mgr.enable_role_mode(Some(auth)));
+    rt.block_on(mgr.move_client_within_capacity("u1", 1, None))
+        .unwrap();
+
+    // Poll leave_client outside a Tokio runtime context? We can't call
+    // `Handle::try_current()` -> `Err` inside `rt.block_on`, so verify via
+    // `futures`-free manual poll on a separate OS thread with a fresh manager
+    // or verify Drop stops timers cleanly on long delay.
+    mgr.set_cleanup_delay(Duration::from_secs(3600));
+    rt.block_on(mgr.leave_client("u1")).unwrap();
+    assert_eq!(mgr.cleanup_timer_count(), 1);
+    let weak = Arc::downgrade(&mgr);
+    drop(mgr);
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]

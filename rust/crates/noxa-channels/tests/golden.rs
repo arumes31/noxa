@@ -94,29 +94,33 @@ fn golden() {
             }
             "move" => match fields[1] {
                 "missing_client" => {
-                    let e = mgr
-                        .move_client_within_capacity("missing", 2, None)
+                    let e = rt
+                        .block_on(mgr.move_client_within_capacity("missing", 2, None))
                         .unwrap_err();
                     format!("move\tmissing_client\t{e}")
                 }
                 "missing_channel" => {
-                    let e = mgr
-                        .move_client_within_capacity("c1", 999, None)
+                    let e = rt
+                        .block_on(mgr.move_client_within_capacity("c1", 999, None))
                         .unwrap_err();
                     format!("move\tmissing_channel\t{e}")
                 }
                 "home_channel" => {
-                    let e = mgr.move_client_within_capacity("c1", 1, None).unwrap_err();
+                    let e = rt
+                        .block_on(mgr.move_client_within_capacity("c1", 1, None))
+                        .unwrap_err();
                     format!("move\thome_channel\t{e}")
                 }
                 "text_only" => {
-                    let e = mgr.move_client_within_capacity("c1", 3, None).unwrap_err();
+                    let e = rt
+                        .block_on(mgr.move_client_within_capacity("c1", 3, None))
+                        .unwrap_err();
                     format!("move\ttext_only\t{e}")
                 }
                 "c1_to_2" => {
                     let mut hook_old = -1i64;
                     let mut cb = |prev: i64| hook_old = prev;
-                    let res = mgr.move_client_within_capacity("c1", 2, Some(&mut cb));
+                    let res = rt.block_on(mgr.move_client_within_capacity("c1", 2, Some(&mut cb)));
                     let (ok, old) = match res {
                         Ok(o) => (true, o),
                         Err(_) => (false, -1),
@@ -124,13 +128,15 @@ fn golden() {
                     format!("move\tc1_to_2\t{ok}\t{old}\t{hook_old}")
                 }
                 "c2_full_2" => {
-                    let e = mgr.move_client_within_capacity("c2", 2, None).unwrap_err();
+                    let e = rt
+                        .block_on(mgr.move_client_within_capacity("c2", 2, None))
+                        .unwrap_err();
                     format!("move\tc2_full_2\t{e}")
                 }
                 "c1_2_to_4" => {
                     let mut hook_old = -1i64;
                     let mut cb = |prev: i64| hook_old = prev;
-                    let res = mgr.move_client_within_capacity("c1", 4, Some(&mut cb));
+                    let res = rt.block_on(mgr.move_client_within_capacity("c1", 4, Some(&mut cb)));
                     let (ok, old) = match res {
                         Ok(o) => (true, o),
                         Err(_) => (false, -1),
@@ -141,27 +147,28 @@ fn golden() {
             },
             "leave" => match fields[1] {
                 "missing" => {
-                    let e = mgr.leave_client("missing").unwrap_err();
+                    let e = rt.block_on(mgr.leave_client("missing")).unwrap_err();
                     format!("leave\tmissing\t{e}")
                 }
                 "not_in_channel" => {
-                    let e = mgr.leave_client("c2").unwrap_err();
+                    let e = rt.block_on(mgr.leave_client("c2")).unwrap_err();
                     format!("leave\tnot_in_channel\t{e}")
                 }
                 "c1" => {
-                    let ch = mgr.leave_client("c1").unwrap();
+                    let ch = rt.block_on(mgr.leave_client("c1")).unwrap();
                     format!("leave\tc1\ttrue\t{ch}")
                 }
                 other => panic!("line {}: unknown leave {other}", idx + 1),
             },
             "remove" => match fields[1] {
                 "missing" => {
-                    let e = mgr.remove_client("missing").unwrap_err();
+                    let e = rt.block_on(mgr.remove_client("missing")).unwrap_err();
                     format!("remove\tmissing\t{e}")
                 }
                 "c2" => {
-                    mgr.move_client_within_capacity("c2", 2, None).unwrap();
-                    let removed = mgr.remove_client("c2").unwrap();
+                    rt.block_on(mgr.move_client_within_capacity("c2", 2, None))
+                        .unwrap();
+                    let removed = rt.block_on(mgr.remove_client("c2")).unwrap();
                     format!(
                         "remove\tc2\ttrue\t{}\t{}",
                         removed.client_id, removed.channel_id
@@ -171,14 +178,18 @@ fn golden() {
             },
             "lifecycle" => match fields[1] {
                 "nil_op" => {
-                    let err = mgr.with_channel_lifecycle_opt(2, None).unwrap_err();
+                    let err = rt
+                        .block_on(mgr.with_channel_lifecycle_opt(2, None))
+                        .unwrap_err();
                     format!(
                         "lifecycle\tnil_op\t{}\t{err}",
                         matches!(err, Error::InvalidSpec(_))
                     )
                 }
                 "missing_ch" => {
-                    let err = mgr.with_channel_lifecycle(999, || Ok(())).unwrap_err();
+                    let err = rt
+                        .block_on(mgr.with_channel_lifecycle(999, || Ok(())))
+                        .unwrap_err();
                     format!(
                         "lifecycle\tmissing_ch\t{}\t{err}",
                         matches!(err, Error::ChannelNotFound)
@@ -186,10 +197,10 @@ fn golden() {
                 }
                 "ok" => {
                     let mut called = false;
-                    let res = mgr.with_channel_lifecycle(2, || {
+                    let res = rt.block_on(mgr.with_channel_lifecycle(2, || {
                         called = true;
                         Ok(())
-                    });
+                    }));
                     format!("lifecycle\tok\t{}\t{called}", res.is_ok())
                 }
                 other => panic!("line {}: unknown lifecycle {other}", idx + 1),

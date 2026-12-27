@@ -99,14 +99,12 @@ impl ChannelManager {
         revision: i64,
         settings: &RoleChannelSettings,
     ) -> Result<RolePolicy, Error> {
+        let _guard = self.tree_mu.write().await;
         let store = self
             .store
             .as_ref()
             .ok_or_else(|| Error::store("store is not configured"))?
             .clone();
-        // Serialize against concurrent in-memory tree reconciliation.
-        let _guard = self.tree_mu.write().unwrap_or_else(|e| e.into_inner());
-        drop(_guard);
         Ok(store
             .edit_role_channel(actor_id, channel_id, revision, settings)
             .await?)
@@ -114,8 +112,8 @@ impl ChannelManager {
 
     /// Installs the role authority that authorizes pruning empty temporary
     /// channels, canceling any pre-existing timers.
-    pub fn enable_role_mode(&self, authority: Option<Arc<dyn RoleAuthority>>) {
-        let mut slot = self.tree_mu.write().unwrap_or_else(|e| e.into_inner());
+    pub async fn enable_role_mode(&self, authority: Option<Arc<dyn RoleAuthority>>) {
+        let mut slot = self.tree_mu.write().await;
         *slot = authority;
         let mut st = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         cancel_all_cleanup_locked(&mut st);
@@ -129,6 +127,7 @@ impl ChannelManager {
         change: ChannelTreeChange,
         create: Option<&RoleChannelCreate>,
     ) -> Result<(RolePolicy, i64), Error> {
+        let _guard = self.tree_mu.write().await;
         let store = self
             .store
             .as_ref()
@@ -147,6 +146,7 @@ impl ChannelManager {
     where
         F: FnMut(DeleteResult) -> Result<(), Error>,
     {
+        let role_auth = self.tree_mu.write().await;
         let Some(before_remove) = before_remove else {
             return Err(Error::Authorization(AuthError::Unavailable(None)));
         };
@@ -196,15 +196,39 @@ impl ChannelManager {
                 }
             }
         }
-        self.reconcile_role_channel_state(&persisted, &retained, before_remove)
+        self.reconcile_role_channel_state_locked(
+            role_auth.is_some(),
+            &persisted,
+            &retained,
+            before_remove,
+        )
     }
 
     /// In-memory reconciliation core: computes deletions, calls `before_remove`
     /// while old membership is still intact, then atomically mirrors persisted
     /// channels, removes deleted channels, and reconciles cleanup watchers
     /// without resetting existing grace timers.
-    pub fn reconcile_role_channel_state<F>(
+    pub async fn reconcile_role_channel_state<F>(
         &self,
+        persisted: &[Channel],
+        retained: &HashSet<i64>,
+        before_remove: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(DeleteResult) -> Result<(), Error>,
+    {
+        let role_auth = self.tree_mu.write().await;
+        self.reconcile_role_channel_state_locked(
+            role_auth.is_some(),
+            persisted,
+            retained,
+            before_remove,
+        )
+    }
+
+    fn reconcile_role_channel_state_locked<F>(
+        &self,
+        has_authority: bool,
         persisted: &[Channel],
         retained: &HashSet<i64>,
         mut before_remove: F,
@@ -212,7 +236,6 @@ impl ChannelManager {
     where
         F: FnMut(DeleteResult) -> Result<(), Error>,
     {
-        let role_auth = self.tree_mu.write().unwrap_or_else(|e| e.into_inner());
         let mut deleted = DeleteResult::default();
         for ch in self.state.list_channels() {
             if retained.contains(&ch.channel_id) {
@@ -239,7 +262,6 @@ impl ChannelManager {
         for &id in &deleted.channel_ids {
             self.cancel_cleanup_locked(id);
         }
-        let has_authority = role_auth.is_some();
         for ch in persisted {
             self.reconcile_role_cleanup_watcher_locked(ch.channel_id, has_authority);
         }
@@ -310,6 +332,23 @@ impl ChannelManager {
         let Some(mgr) = self.upgrade_self() else {
             return;
         };
+        let Some(handle) = rt_handle else {
+            // Sync fallback has no Tokio runtime to execute Store pruning;
+            // clear the fired timer without re-arming an infinite thread loop.
+            let mut st = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .timers
+                .get(&channel_id)
+                .is_some_and(|t| t.generation == expected_generation)
+            {
+                st.timers.remove(&channel_id);
+            }
+            tracing::warn!(
+                channel_id,
+                "role channel cleanup skipped: no tokio runtime available"
+            );
+            return;
+        };
         let policy_res = authority.role_policy();
         let err = match policy_res {
             Ok(policy) => {
@@ -319,10 +358,7 @@ impl ChannelManager {
                     .change_lifecycle_policy(
                         revision,
                         Box::new(move || {
-                            let _tree = mgr_commit
-                                .tree_mu
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let _tree = mgr_commit.tree_mu.blocking_write();
                             {
                                 let mut st =
                                     mgr_commit.timers.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,9 +383,6 @@ impl ChannelManager {
                                 return Err(CommitError::from(AuthError::LifecycleUnchanged));
                             }
                             let Some(store) = mgr_commit.store.clone() else {
-                                return Err(CommitError::from(AuthError::Unavailable(None)));
-                            };
-                            let Some(handle) = rt_handle else {
                                 return Err(CommitError::from(AuthError::Unavailable(None)));
                             };
                             let res = handle.block_on(async {
@@ -388,7 +421,7 @@ impl ChannelManager {
         tracing::warn!(channel_id, error = %err, "role channel cleanup pending");
 
         // Retry watcher unless shutdown occurred or a newer timer superseded us.
-        let role_auth = self.tree_mu.write().unwrap_or_else(|e| e.into_inner());
+        let role_auth = self.tree_mu.blocking_write();
         let retry = {
             let st = self.timers.lock().unwrap_or_else(|e| e.into_inner());
             !st.cleanup_stopped
@@ -400,5 +433,124 @@ impl ChannelManager {
         if retry {
             self.reconcile_cleanup_watcher_locked(channel_id, role_auth.is_some());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use noxa_authorization::{ChannelPolicy, Role, RoleChange};
+    use noxa_state::{Client, Manager as StateManager};
+
+    struct StaticBackend(RolePolicy);
+
+    impl PolicyBackend for StaticBackend {
+        fn role_policy(&self, _ctx: &dyn AuthContext) -> Result<RolePolicy, AuthError> {
+            Ok(self.0.clone())
+        }
+
+        fn change_role_policy(
+            &self,
+            _ctx: &dyn AuthContext,
+            _actor_id: i64,
+            _change: &RoleChange,
+        ) -> Result<RolePolicy, AuthError> {
+            Err(AuthError::RoleInvalid(None))
+        }
+    }
+
+    fn make_test_authority() -> Arc<dyn RoleAuthority> {
+        let policy = RolePolicy {
+            revision: 1,
+            owner_id: 1,
+            everyone_id: 10,
+            roles: vec![Role {
+                id: 10,
+                name: "@everyone".into(),
+                ..Role::default()
+            }],
+            channels: vec![ChannelPolicy {
+                channel_id: 1,
+                ..ChannelPolicy::default()
+            }],
+            ..RolePolicy::default()
+        };
+        let auth = Arc::new(
+            Authority::new(
+                &noxa_authorization::Background,
+                StaticBackend(policy),
+                |_: &dyn AuthContext, _: &RoleEvaluator, _: &RoleEvaluator| Ok(()),
+            )
+            .unwrap(),
+        );
+        AuthorityAdapter::new(auth)
+    }
+
+    #[tokio::test]
+    async fn tree_mu_serializes_async_write_against_lifecycle_readers() {
+        let sm = Arc::new(StateManager::new());
+        let mgr = ChannelManager::new(None, Arc::clone(&sm));
+        sm.add_channel(Channel {
+            channel_id: 1,
+            channel_type: ChannelType::Permanent.as_i64(),
+            ..Channel::default()
+        });
+        sm.add_client(Client {
+            client_id: "c1".into(),
+            ..Client::default()
+        });
+
+        let write_guard = mgr.tree_mu.write().await;
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_bg = Arc::clone(&completed);
+        let mgr_bg = Arc::clone(&mgr);
+        let task = tokio::spawn(async move {
+            mgr_bg
+                .move_client_within_capacity("c1", 1, None)
+                .await
+                .unwrap();
+            completed_bg.store(true, Ordering::SeqCst);
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "move_client_within_capacity bypassed tree_mu write lock"
+        );
+        drop(write_guard);
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(completed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn sync_fallback_timer_fires_once_without_rearming() {
+        let auth = make_test_authority();
+        let sm = Arc::new(StateManager::new());
+        let mgr = ChannelManager::new(None, Arc::clone(&sm));
+        sm.add_channel(Channel {
+            channel_id: 1,
+            channel_type: ChannelType::Temporary.as_i64(),
+            ..Channel::default()
+        });
+        *mgr.tree_mu.blocking_write() = Some(auth);
+        mgr.set_cleanup_delay(Duration::from_millis(20));
+
+        // Arm outside any Tokio runtime -> uses std::thread fallback.
+        mgr.start_cleanup_watcher_locked(1, true);
+        assert_eq!(mgr.cleanup_timer_count(), 1);
+
+        // Wait for timer to fire; it must clear the timer and NOT re-arm.
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            mgr.cleanup_timer_count(),
+            0,
+            "sync fallback re-armed without tokio runtime"
+        );
     }
 }

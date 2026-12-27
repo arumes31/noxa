@@ -2,9 +2,10 @@
 //! `MESSAGE-INTEGRITY`, CRC-32 `FINGERPRINT`, UDP/TCP embedded TURN relay
 //! server, and lightweight async [`TurnClient`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::error::Error;
-use crate::managed::{Generator, Manager, RelaySocket};
+use crate::managed::{Generator, Manager, RelaySocket, normalize_addr, unmap_ip};
 use crate::tcp_listener::{LimitedTcpListener, LimitedTcpStream};
 use crate::turn::generate_auth_key;
 
@@ -63,6 +64,8 @@ const DEFAULT_ALLOCATION_LIFETIME_SECS: u32 = 600;
 const MAX_ALLOCATION_LIFETIME_SECS: u32 = 3600;
 const PERMISSION_LIFETIME: Duration = Duration::from_secs(300);
 const CHANNEL_BIND_LIFETIME: Duration = Duration::from_secs(600);
+const MAX_PERMISSIONS_PER_ALLOCATION: usize = 1024;
+const NONCE_LIFETIME_SECS: u64 = 600;
 const MAX_STUN_FRAME_LEN: usize = 65536;
 
 /// Single STUN TLV attribute.
@@ -132,45 +135,53 @@ impl StunMessage {
     }
 
     /// Encodes the STUN message without integrity/fingerprint.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut body = Vec::new();
         for attr in &self.attributes {
-            append_attr(&mut body, attr.kind, &attr.value);
+            append_attr(&mut body, attr.kind, &attr.value)?;
         }
+        let body_len = u16::try_from(body.len())
+            .map_err(|_| Error::invalid("STUN message body exceeds 65535 bytes"))?;
         let mut out = Vec::with_capacity(STUN_HEADER_LEN + body.len());
         out.extend_from_slice(&self.msg_type.to_be_bytes());
-        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(&body_len.to_be_bytes());
         out.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
         out.extend_from_slice(&self.tx_id);
         out.extend_from_slice(&body);
-        out
+        Ok(out)
     }
 
     /// Encodes the STUN message, appends RFC 5389 `MESSAGE-INTEGRITY` using
     /// `key` (if provided), and optionally appends `FINGERPRINT`.
-    #[must_use]
-    pub fn encode_signed(&self, integrity_key: Option<&[u8]>, fingerprint: bool) -> Vec<u8> {
-        let mut buf = self.encode();
+    pub fn encode_signed(
+        &self,
+        integrity_key: Option<&[u8]>,
+        fingerprint: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let mut buf = self.encode()?;
         if let Some(key) = integrity_key {
-            let mac = compute_message_integrity(&buf, key);
-            // Update header length to include MESSAGE-INTEGRITY (24 bytes).
-            let new_len = (buf.len() - STUN_HEADER_LEN + 24) as u16;
+            let new_len = u16::try_from(buf.len() - STUN_HEADER_LEN + 24).map_err(|_| {
+                Error::invalid("STUN message with MESSAGE-INTEGRITY exceeds 65535 bytes")
+            })?;
+            let mac = try_compute_message_integrity(&buf, key)?;
             buf[2..4].copy_from_slice(&new_len.to_be_bytes());
-            append_attr(&mut buf, ATTR_MESSAGE_INTEGRITY, &mac);
+            append_attr(&mut buf, ATTR_MESSAGE_INTEGRITY, &mac)?;
         }
         if fingerprint {
-            let new_len = (buf.len() - STUN_HEADER_LEN + 8) as u16;
+            let new_len = u16::try_from(buf.len() - STUN_HEADER_LEN + 8)
+                .map_err(|_| Error::invalid("STUN message with FINGERPRINT exceeds 65535 bytes"))?;
             buf[2..4].copy_from_slice(&new_len.to_be_bytes());
             let mut hasher = Crc32Hasher::new();
             hasher.update(&buf);
             let fp = hasher.finalize() ^ STUN_FINGERPRINT_XOR;
-            append_attr(&mut buf, ATTR_FINGERPRINT, &fp.to_be_bytes());
+            append_attr(&mut buf, ATTR_FINGERPRINT, &fp.to_be_bytes())?;
         }
-        buf
+        Ok(buf)
     }
 
-    /// Parses a STUN message from raw wire bytes.
+    /// Parses a STUN message from raw wire bytes, enforcing RFC 5389 header
+    /// invariants, `MESSAGE-INTEGRITY` placement/uniqueness, and `FINGERPRINT`
+    /// CRC-32 validation when present.
     pub fn decode(raw: &[u8]) -> Result<Self, Error> {
         if raw.len() < STUN_HEADER_LEN {
             return Err(Error::invalid("STUN message shorter than 20 bytes"));
@@ -193,21 +204,56 @@ impl StunMessage {
         let mut attributes = Vec::new();
         let mut pos = STUN_HEADER_LEN;
         let end = STUN_HEADER_LEN + msg_len;
+        let mut seen_mi = false;
+        let mut seen_fp = false;
         while pos < end {
             if pos + 4 > end {
                 return Err(Error::invalid("truncated STUN attribute header"));
             }
+            let attr_start = pos;
             let kind = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
             let len = usize::from(u16::from_be_bytes([raw[pos + 2], raw[pos + 3]]));
-            pos += 4;
-            if pos + len > end {
+            let val_start = pos + 4;
+            if val_start + len > end {
                 return Err(Error::invalid("truncated STUN attribute value"));
+            }
+            if seen_fp {
+                return Err(Error::invalid(
+                    "unexpected STUN attribute after FINGERPRINT",
+                ));
+            }
+            if seen_mi {
+                if kind == ATTR_MESSAGE_INTEGRITY {
+                    return Err(Error::invalid("duplicate STUN MESSAGE-INTEGRITY attribute"));
+                }
+                if kind != ATTR_FINGERPRINT {
+                    return Err(Error::invalid(
+                        "unexpected STUN attribute after MESSAGE-INTEGRITY",
+                    ));
+                }
+            }
+            if kind == ATTR_MESSAGE_INTEGRITY {
+                if len != 20 {
+                    return Err(Error::invalid("invalid STUN MESSAGE-INTEGRITY length"));
+                }
+                seen_mi = true;
+            } else if kind == ATTR_FINGERPRINT {
+                if len != 4 {
+                    return Err(Error::invalid("invalid STUN FINGERPRINT length"));
+                }
+                if !verify_fingerprint(raw, attr_start, val_start) {
+                    return Err(Error::invalid("invalid STUN FINGERPRINT"));
+                }
+                seen_fp = true;
             }
             attributes.push(StunAttribute {
                 kind,
-                value: raw[pos..pos + len].to_vec(),
+                value: raw[val_start..val_start + len].to_vec(),
             });
-            pos += (len + 3) & !3;
+            pos = val_start + ((len + 3) & !3);
+        }
+        if pos != end {
+            return Err(Error::invalid("misaligned STUN attributes"));
         }
         Ok(Self {
             msg_type,
@@ -217,12 +263,43 @@ impl StunMessage {
     }
 }
 
-fn append_attr(buf: &mut Vec<u8>, kind: u16, value: &[u8]) {
+fn verify_fingerprint(raw: &[u8], attr_start: usize, val_start: usize) -> bool {
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(&raw[..attr_start]);
+    let expected = hasher.finalize() ^ STUN_FINGERPRINT_XOR;
+    let got = u32::from_be_bytes([
+        raw[val_start],
+        raw[val_start + 1],
+        raw[val_start + 2],
+        raw[val_start + 3],
+    ]);
+    got == expected
+}
+
+fn append_attr(buf: &mut Vec<u8>, kind: u16, value: &[u8]) -> Result<(), Error> {
+    let len = u16::try_from(value.len())
+        .map_err(|_| Error::invalid("STUN attribute exceeds 65535 bytes"))?;
     buf.extend_from_slice(&kind.to_be_bytes());
-    buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(value);
     let pad = (4 - (value.len() % 4)) % 4;
     buf.extend(std::iter::repeat_n(0u8, pad));
+    Ok(())
+}
+
+fn try_compute_message_integrity(msg_without_mi: &[u8], key: &[u8]) -> Result<[u8; 20], Error> {
+    if msg_without_mi.len() < STUN_HEADER_LEN {
+        return Err(Error::invalid("STUN message shorter than 20 bytes"));
+    }
+    let len_with_mi = u16::try_from(msg_without_mi.len() - STUN_HEADER_LEN + 24)
+        .map_err(|_| Error::invalid("STUN message with MESSAGE-INTEGRITY exceeds 65535 bytes"))?;
+    let mut header_adjusted = msg_without_mi.to_vec();
+    header_adjusted[2..4].copy_from_slice(&len_with_mi.to_be_bytes());
+    let hmac_key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    let tag = hmac::sign(&hmac_key, &header_adjusted);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(tag.as_ref());
+    Ok(out)
 }
 
 /// Computes the 20-byte RFC 5389 HMAC-SHA1 `MESSAGE-INTEGRITY` tag for a STUN
@@ -230,23 +307,24 @@ fn append_attr(buf: &mut Vec<u8>, kind: u16, value: &[u8]) {
 /// preceding `MESSAGE-INTEGRITY`).
 #[must_use]
 pub fn compute_message_integrity(msg_without_mi: &[u8], key: &[u8]) -> [u8; 20] {
-    let mut header_adjusted = msg_without_mi.to_vec();
-    let len_with_mi = (msg_without_mi.len().saturating_sub(STUN_HEADER_LEN) + 24) as u16;
-    if header_adjusted.len() >= 4 {
-        header_adjusted[2..4].copy_from_slice(&len_with_mi.to_be_bytes());
-    }
-    let hmac_key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-    let tag = hmac::sign(&hmac_key, &header_adjusted);
-    let mut out = [0u8; 20];
-    out.copy_from_slice(tag.as_ref());
-    out
+    try_compute_message_integrity(msg_without_mi, key)
+        .expect("STUN message with MESSAGE-INTEGRITY exceeds u16::MAX bytes")
 }
 
 /// Verifies RFC 5389 `MESSAGE-INTEGRITY` on raw STUN wire bytes in constant
-/// time (ignoring any trailing `FINGERPRINT` attribute per RFC 5389 §15.4).
+/// time, rejecting malformed headers, duplicate `MESSAGE-INTEGRITY`, any
+/// attribute after `MESSAGE-INTEGRITY` other than a single valid trailing
+/// `FINGERPRINT`, and invalid `FINGERPRINT` CRC-32 values.
 #[must_use]
 pub fn verify_message_integrity(raw: &[u8], key: &[u8]) -> bool {
     if raw.len() < STUN_HEADER_LEN {
+        return false;
+    }
+    if (raw[0] & 0xC0) != 0 {
+        return false;
+    }
+    let cookie = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if cookie != STUN_MAGIC_COOKIE {
         return false;
     }
     let msg_len = usize::from(u16::from_be_bytes([raw[2], raw[3]]));
@@ -255,23 +333,48 @@ pub fn verify_message_integrity(raw: &[u8], key: &[u8]) -> bool {
     }
     let mut pos = STUN_HEADER_LEN;
     let end = STUN_HEADER_LEN + msg_len;
-    while pos + 4 <= end {
+    let mut mi: Option<(usize, &[u8])> = None;
+    let mut seen_fp = false;
+    while pos < end {
+        if pos + 4 > end {
+            return false;
+        }
+        let attr_start = pos;
         let kind = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
         let len = usize::from(u16::from_be_bytes([raw[pos + 2], raw[pos + 3]]));
         let val_start = pos + 4;
         if val_start + len > end {
             return false;
         }
+        if seen_fp {
+            return false;
+        }
+        if mi.is_some() && kind != ATTR_FINGERPRINT {
+            return false;
+        }
         if kind == ATTR_MESSAGE_INTEGRITY {
             if len != 20 {
                 return false;
             }
-            let expected = compute_message_integrity(&raw[..pos], key);
-            return bool::from(expected.as_slice().ct_eq(&raw[val_start..val_start + 20]));
+            mi = Some((attr_start, &raw[val_start..val_start + 20]));
+        } else if kind == ATTR_FINGERPRINT {
+            if len != 4 || !verify_fingerprint(raw, attr_start, val_start) {
+                return false;
+            }
+            seen_fp = true;
         }
         pos = val_start + ((len + 3) & !3);
     }
-    false
+    if pos != end {
+        return false;
+    }
+    let Some((mi_pos, mi_val)) = mi else {
+        return false;
+    };
+    let Ok(expected) = try_compute_message_integrity(&raw[..mi_pos], key) else {
+        return false;
+    };
+    bool::from(expected.as_slice().ct_eq(mi_val))
 }
 
 /// Encodes an RFC 5766 ChannelData frame (channel `0x4000..=0x7FFF`).
@@ -389,7 +492,7 @@ fn build_error_response(
     realm: Option<&str>,
     nonce: Option<&str>,
     integrity_key: Option<&[u8]>,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let err_type = (req_method & 0xFEFF) | 0x0110;
     let mut msg = StunMessage::new(err_type, tx_id);
     msg.push_attr(ATTR_ERROR_CODE, encode_error_code(code, reason));
@@ -399,14 +502,15 @@ fn build_error_response(
     if let Some(n) = nonce {
         msg.push_attr(ATTR_NONCE, n.as_bytes().to_vec());
     }
-    msg.encode_signed(integrity_key, false)
+    msg.encode_signed(integrity_key, false).ok()
 }
 
 #[derive(Clone)]
 struct Allocation {
+    alloc_id: u64,
     user_id: String,
     relay: Arc<RelaySocket>,
-    expires_at: Arc<Mutex<Instant>>,
+    expiry_tx: Arc<watch::Sender<Instant>>,
     permissions: Arc<Mutex<HashMap<IpAddr, Instant>>>,
     channels_by_num: Arc<Mutex<HashMap<u16, (SocketAddr, Instant)>>>,
     channels_by_peer: Arc<Mutex<HashMap<SocketAddr, (u16, Instant)>>>,
@@ -427,22 +531,48 @@ impl Allocation {
     }
 
     fn is_expired(&self) -> bool {
-        Instant::now() >= *self.expires_at.lock().unwrap_or_else(|e| e.into_inner())
+        Instant::now() >= *self.expiry_tx.borrow()
     }
 
-    fn set_permission(&self, ip: IpAddr) {
+    fn set_expiry(&self, deadline: Instant) {
+        let _ = self.expiry_tx.send(deadline);
+    }
+
+    fn set_permissions(&self, ips: &[IpAddr]) -> bool {
+        let now = Instant::now();
         let mut perms = self.permissions.lock().unwrap_or_else(|e| e.into_inner());
-        perms.insert(ip, Instant::now() + PERMISSION_LIFETIME);
+        perms.retain(|_, exp| *exp > now);
+        let mut new_ips = HashSet::new();
+        for &raw_ip in ips {
+            let ip = unmap_ip(raw_ip);
+            if !perms.contains_key(&ip) {
+                new_ips.insert(ip);
+            }
+        }
+        if perms.len() + new_ips.len() > MAX_PERMISSIONS_PER_ALLOCATION {
+            return false;
+        }
+        let exp = now + PERMISSION_LIFETIME;
+        for &raw_ip in ips {
+            perms.insert(unmap_ip(raw_ip), exp);
+        }
+        true
+    }
+
+    fn set_permission(&self, ip: IpAddr) -> bool {
+        self.set_permissions(&[ip])
     }
 
     fn has_permission(&self, ip: IpAddr) -> bool {
+        let ip = unmap_ip(ip);
         let now = Instant::now();
         let mut perms = self.permissions.lock().unwrap_or_else(|e| e.into_inner());
         perms.retain(|_, exp| *exp > now);
         perms.contains_key(&ip)
     }
 
-    fn bind_channel(&self, channel: u16, peer: SocketAddr) -> bool {
+    fn bind_channel(&self, channel: u16, peer: SocketAddr) -> Result<(), u16> {
+        let peer = normalize_addr(peer);
         let now = Instant::now();
         let mut by_num = self
             .channels_by_num
@@ -458,18 +588,20 @@ impl Allocation {
         if let Some(&(existing_peer, _)) = by_num.get(&channel)
             && existing_peer != peer
         {
-            return false;
+            return Err(400);
         }
         if let Some(&(existing_ch, _)) = by_peer.get(&peer)
             && existing_ch != channel
         {
-            return false;
+            return Err(400);
+        }
+        if !self.set_permission(peer.ip()) {
+            return Err(508);
         }
         let exp = now + CHANNEL_BIND_LIFETIME;
         by_num.insert(channel, (peer, exp));
         by_peer.insert(peer, (channel, exp));
-        self.set_permission(peer.ip());
-        true
+        Ok(())
     }
 
     fn peer_for_channel(&self, channel: u16) -> Option<SocketAddr> {
@@ -485,6 +617,7 @@ impl Allocation {
     }
 
     fn channel_for_peer(&self, peer: SocketAddr) -> Option<u16> {
+        let peer = normalize_addr(peer);
         let now = Instant::now();
         let by_peer = self
             .channels_by_peer
@@ -502,7 +635,9 @@ pub(crate) struct TurnCore {
     pub(crate) realm: String,
     pub(crate) manager: Arc<Manager>,
     pub(crate) generator: Arc<Generator>,
-    nonce: String,
+    nonce_secret: [u8; 32],
+    created_at: Instant,
+    next_alloc_id: AtomicU64,
 }
 
 impl TurnCore {
@@ -510,20 +645,73 @@ impl TurnCore {
         realm: String,
         manager: Arc<Manager>,
         generator: Arc<Generator>,
-    ) -> Arc<Self> {
-        let mut rand_bytes = [0u8; 16];
-        let _ = getrandom::fill(&mut rand_bytes);
-        let mut nonce = String::with_capacity(32);
-        for b in rand_bytes {
-            use std::fmt::Write as _;
-            let _ = write!(nonce, "{b:02x}");
-        }
-        Arc::new(Self {
+    ) -> Result<Arc<Self>, Error> {
+        let mut nonce_secret = [0u8; 32];
+        getrandom::fill(&mut nonce_secret)
+            .map_err(|e| Error::invalid(format!("entropy failed: {e}")))?;
+        Ok(Arc::new(Self {
             realm,
             manager,
             generator,
-            nonce,
-        })
+            nonce_secret,
+            created_at: Instant::now(),
+            next_alloc_id: AtomicU64::new(1),
+        }))
+    }
+
+    fn issue_nonce(&self) -> String {
+        self.issue_nonce_at(self.created_at.elapsed().as_secs())
+    }
+
+    fn issue_nonce_at(&self, now_secs: u64) -> String {
+        let mac = self.nonce_mac(now_secs);
+        let mut out = String::with_capacity(48);
+        use std::fmt::Write as _;
+        let _ = write!(out, "{now_secs:016x}");
+        for b in mac {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    fn verify_nonce(&self, nonce: &str) -> bool {
+        self.verify_nonce_at(nonce, self.created_at.elapsed().as_secs())
+    }
+
+    fn verify_nonce_at(&self, nonce: &str, now_secs: u64) -> bool {
+        if nonce.len() != 48 || !nonce.is_ascii() {
+            return false;
+        }
+        let Ok(issued_secs) = u64::from_str_radix(&nonce[..16], 16) else {
+            return false;
+        };
+        let mut got_mac = [0u8; 16];
+        let mac_hex = &nonce.as_bytes()[16..];
+        for (i, slot) in got_mac.iter_mut().enumerate() {
+            let Some(hi) = (mac_hex[i * 2] as char).to_digit(16) else {
+                return false;
+            };
+            let Some(lo) = (mac_hex[i * 2 + 1] as char).to_digit(16) else {
+                return false;
+            };
+            *slot = ((hi << 4) | lo) as u8;
+        }
+        let expected = self.nonce_mac(issued_secs);
+        if !bool::from(expected.as_slice().ct_eq(&got_mac)) {
+            return false;
+        }
+        now_secs >= issued_secs && now_secs - issued_secs <= NONCE_LIFETIME_SECS
+    }
+
+    fn nonce_mac(&self, issued_secs: u64) -> [u8; 16] {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.nonce_secret);
+        let mut ctx = hmac::Context::with_key(&key);
+        ctx.update(&issued_secs.to_be_bytes());
+        ctx.update(self.realm.as_bytes());
+        let tag = ctx.sign();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&tag.as_ref()[..16]);
+        out
     }
 
     /// Spawns the UDP TURN server loop on `socket`.
@@ -587,14 +775,36 @@ impl TurnCore {
                         false,
                         existing,
                         |new_alloc| {
+                            let alloc_id = new_alloc.alloc_id;
                             let relay = Arc::clone(&new_alloc.relay);
                             let sock_out = Arc::clone(&socket);
                             let counter_out = counter.clone();
                             let alloc_clone = new_alloc.clone();
                             let allocs_drop = Arc::clone(&allocs);
+                            let mut expiry_rx = new_alloc.expiry_tx.subscribe();
                             let task = tokio::spawn(async move {
                                 let mut rbuf = vec![0u8; 65536];
-                                while let Ok((rn, peer_addr)) = relay.recv_from(&mut rbuf).await {
+                                let deadline = *expiry_rx.borrow_and_update();
+                                let sleep = tokio::time::sleep_until(
+                                    tokio::time::Instant::from_std(deadline),
+                                );
+                                tokio::pin!(sleep);
+                                loop {
+                                    let recv = tokio::select! {
+                                        () = &mut sleep => break,
+                                        changed = expiry_rx.changed() => {
+                                            if changed.is_err() {
+                                                break;
+                                            }
+                                            let next_deadline = *expiry_rx.borrow_and_update();
+                                            sleep.as_mut().reset(tokio::time::Instant::from_std(next_deadline));
+                                            continue;
+                                        }
+                                        res = relay.recv_from(&mut rbuf) => res,
+                                    };
+                                    let Ok((rn, peer_addr)) = recv else {
+                                        break;
+                                    };
                                     if alloc_clone.is_expired() {
                                         break;
                                     }
@@ -610,14 +820,19 @@ impl TurnCore {
                                         }
                                     } else {
                                         let mut tx = [0u8; 12];
-                                        let _ = getrandom::fill(&mut tx);
+                                        if getrandom::fill(&mut tx).is_err() {
+                                            continue;
+                                        }
                                         let mut ind = StunMessage::new(METHOD_DATA_INDICATION, tx);
                                         ind.push_attr(
                                             ATTR_XOR_PEER_ADDRESS,
                                             encode_xor_addr(peer_addr, &tx),
                                         );
                                         ind.push_attr(ATTR_DATA, rbuf[..rn].to_vec());
-                                        ind.encode()
+                                        match ind.encode() {
+                                            Ok(f) => f,
+                                            Err(_) => continue,
+                                        }
                                     };
                                     if let Ok(sent) = sock_out.send_to(&frame, client_addr).await
                                         && let Some(c) = &counter_out
@@ -626,27 +841,42 @@ impl TurnCore {
                                         c.record_out(bytes);
                                     }
                                 }
-                                allocs_drop
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&client_addr);
+                                {
+                                    let mut map =
+                                        allocs_drop.lock().unwrap_or_else(|e| e.into_inner());
+                                    if map.get(&client_addr).is_some_and(|a| a.alloc_id == alloc_id)
+                                    {
+                                        map.remove(&client_addr);
+                                    }
+                                }
+                                alloc_clone.shutdown();
                             });
                             *new_alloc
                                 .relay_task
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()) = Some(task.abort_handle());
-                            allocs
+                            let replaced = allocs
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .insert(client_addr, new_alloc);
+                            if let Some(old) = replaced {
+                                old.shutdown();
+                            }
                         },
-                        || {
-                            if let Some(removed) = allocs
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&client_addr)
-                            {
-                                removed.shutdown();
+                        |target_id, _| {
+                            let removed = {
+                                let mut map = allocs.lock().unwrap_or_else(|e| e.into_inner());
+                                if map
+                                    .get(&client_addr)
+                                    .is_some_and(|a| a.alloc_id == target_id)
+                                {
+                                    map.remove(&client_addr)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(old) = removed {
+                                old.shutdown();
                             }
                         },
                     )
@@ -714,9 +944,11 @@ impl TurnCore {
         let mut buf = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
 
-        loop {
+        'conn: loop {
+            if *close_rx.borrow() {
+                break;
+            }
             tokio::select! {
-                biased;
                 _ = wait_closed(&mut close_rx) => break,
                 maybe_out = out_rx.recv() => {
                     let Some(frame) = maybe_out else { break; };
@@ -733,24 +965,28 @@ impl TurnCore {
                     if buf.len() > MAX_STUN_FRAME_LEN * 2 {
                         break;
                     }
-                    while let Some((frame, is_channel_data)) = take_tcp_frame(&mut buf) {
+                    while let Some((frame, is_channel_data)) = match take_tcp_frame(&mut buf) {
+                        Ok(opt) => opt,
+                        Err(_) => break 'conn,
+                    } {
                         if is_channel_data {
-                            if let Ok((ch, payload)) = decode_channel_data(&frame) {
-                                let alloc = alloc_slot
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone();
-                                if let Some(alloc) = alloc
-                                    && !alloc.is_expired()
-                                    && let Some(peer) = alloc.peer_for_channel(ch)
-                                {
-                                    let _ = alloc.relay.send_to(payload, peer).await;
-                                }
+                            let Ok((ch, payload)) = decode_channel_data(&frame) else {
+                                break 'conn;
+                            };
+                            let alloc = alloc_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(alloc) = alloc
+                                && !alloc.is_expired()
+                                && let Some(peer) = alloc.peer_for_channel(ch)
+                            {
+                                let _ = alloc.relay.send_to(payload, peer).await;
                             }
                             continue;
                         }
                         let Ok(msg) = StunMessage::decode(&frame) else {
-                            continue;
+                            break 'conn;
                         };
                         let existing = alloc_slot
                             .lock()
@@ -766,14 +1002,37 @@ impl TurnCore {
                                 existing,
                                 |new_alloc| {
                                     listener.on_allocation_created(client_addr, &new_alloc.user_id);
+                                    let alloc_id = new_alloc.alloc_id;
                                     let relay = Arc::clone(&new_alloc.relay);
                                     let tx_out = out_tx.clone();
                                     let alloc_clone = new_alloc.clone();
+                                    let alloc_slot_drop = Arc::clone(&alloc_slot);
                                     let listener_del = Arc::clone(&listener);
                                     let uid = new_alloc.user_id.clone();
+                                    let mut expiry_rx = new_alloc.expiry_tx.subscribe();
                                     let task = tokio::spawn(async move {
                                         let mut rbuf = vec![0u8; 65536];
-                                        while let Ok((rn, peer_addr)) = relay.recv_from(&mut rbuf).await {
+                                        let deadline = *expiry_rx.borrow_and_update();
+                                        let sleep = tokio::time::sleep_until(
+                                            tokio::time::Instant::from_std(deadline),
+                                        );
+                                        tokio::pin!(sleep);
+                                        loop {
+                                            let recv = tokio::select! {
+                                                () = &mut sleep => break,
+                                                changed = expiry_rx.changed() => {
+                                                    if changed.is_err() {
+                                                        break;
+                                                    }
+                                                    let next_deadline = *expiry_rx.borrow_and_update();
+                                                    sleep.as_mut().reset(tokio::time::Instant::from_std(next_deadline));
+                                                    continue;
+                                                }
+                                                res = relay.recv_from(&mut rbuf) => res,
+                                            };
+                                            let Ok((rn, peer_addr)) = recv else {
+                                                break;
+                                            };
                                             if alloc_clone.is_expired() {
                                                 break;
                                             }
@@ -787,33 +1046,65 @@ impl TurnCore {
                                                 }
                                             } else {
                                                 let mut tx = [0u8; 12];
-                                                let _ = getrandom::fill(&mut tx);
+                                                if getrandom::fill(&mut tx).is_err() {
+                                                    continue;
+                                                }
                                                 let mut ind = StunMessage::new(METHOD_DATA_INDICATION, tx);
                                                 ind.push_attr(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, &tx));
                                                 ind.push_attr(ATTR_DATA, rbuf[..rn].to_vec());
-                                                ind.encode()
+                                                match ind.encode() {
+                                                    Ok(f) => f,
+                                                    Err(_) => continue,
+                                                }
                                             };
                                             if tx_out.send(reply).await.is_err() {
                                                 break;
                                             }
                                         }
-                                        listener_del.on_allocation_deleted(client_addr, &uid);
+                                        let removed_self = {
+                                            let mut slot = alloc_slot_drop
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if slot.as_ref().is_some_and(|a| a.alloc_id == alloc_id) {
+                                                slot.take();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        alloc_clone.shutdown();
+                                        if removed_self {
+                                            listener_del.on_allocation_deleted(client_addr, &uid);
+                                        }
                                     });
                                     *new_alloc
                                         .relay_task
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner()) =
                                         Some(task.abort_handle());
-                                    *alloc_slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(new_alloc);
-                                },
-                                || {
-                                    if let Some(old) = alloc_slot
+                                    let replaced = alloc_slot
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
-                                        .take()
-                                    {
-                                        removed_user = Some(old.user_id.clone());
+                                        .replace(new_alloc);
+                                    if let Some(old) = replaced {
+                                        old.shutdown();
+                                    }
+                                },
+                                |target_id, close_conn| {
+                                    let removed = {
+                                        let mut slot = alloc_slot
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if slot.as_ref().is_some_and(|a| a.alloc_id == target_id) {
+                                            slot.take()
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(old) = removed {
+                                        if close_conn {
+                                            removed_user = Some(old.user_id.clone());
+                                        }
                                         old.shutdown();
                                     }
                                 },
@@ -822,7 +1113,7 @@ impl TurnCore {
                         if let Some(reply) = resp
                             && stream.write_all_bounded(&reply).await.is_err()
                         {
-                            break;
+                            break 'conn;
                         }
                         if let Some(uid) = removed_user {
                             listener.on_allocation_deleted(client_addr, &uid);
@@ -849,7 +1140,7 @@ impl TurnCore {
         _is_tcp: bool,
         existing: Option<Allocation>,
         mut on_created: impl FnMut(Allocation),
-        mut on_deleted: impl FnMut(),
+        mut on_deleted: impl FnMut(u64, bool),
     ) -> Option<Vec<u8>> {
         match msg.msg_type {
             METHOD_BINDING_REQUEST => {
@@ -858,27 +1149,30 @@ impl TurnCore {
                     ATTR_XOR_MAPPED_ADDRESS,
                     encode_xor_addr(client_addr, &msg.tx_id),
                 );
-                Some(reply.encode())
+                reply.encode().ok()
             }
             METHOD_ALLOCATE_REQUEST => {
                 let (user_id, key) = match self.authenticate_request(raw, msg) {
                     Ok(pair) => pair,
-                    Err(err_reply) => return Some(err_reply),
+                    Err(err_reply) => return err_reply,
                 };
-                if existing.is_some() {
-                    return Some(build_error_response(
-                        msg.msg_type,
-                        msg.tx_id,
-                        437,
-                        "Allocation Mismatch",
-                        None,
-                        None,
-                        Some(&key),
-                    ));
+                if let Some(prev) = existing {
+                    if !prev.is_expired() {
+                        return build_error_response(
+                            msg.msg_type,
+                            msg.tx_id,
+                            437,
+                            "Allocation Mismatch",
+                            None,
+                            None,
+                            Some(&key),
+                        );
+                    }
+                    on_deleted(prev.alloc_id, false);
                 }
                 let transport = msg.get_attr(ATTR_REQUESTED_TRANSPORT);
                 if transport.is_none_or(|t| t.len() < 4 || t[0] != 17) {
-                    return Some(build_error_response(
+                    return build_error_response(
                         msg.msg_type,
                         msg.tx_id,
                         442,
@@ -886,7 +1180,7 @@ impl TurnCore {
                         None,
                         None,
                         Some(&key),
-                    ));
+                    );
                 }
                 let lifetime_secs = msg
                     .get_u32(ATTR_LIFETIME)
@@ -896,7 +1190,7 @@ impl TurnCore {
                     match self.generator.allocate_udp(&user_id, &self.realm, 0).await {
                         Ok(pair) => pair,
                         Err(_) => {
-                            return Some(build_error_response(
+                            return build_error_response(
                                 msg.msg_type,
                                 msg.tx_id,
                                 486,
@@ -904,15 +1198,17 @@ impl TurnCore {
                                 None,
                                 None,
                                 Some(&key),
-                            ));
+                            );
                         }
                     };
+                let alloc_id = self.next_alloc_id.fetch_add(1, Ordering::Relaxed);
+                let (expiry_tx, _) =
+                    watch::channel(Instant::now() + Duration::from_secs(u64::from(lifetime_secs)));
                 let alloc = Allocation {
+                    alloc_id,
                     user_id,
                     relay,
-                    expires_at: Arc::new(Mutex::new(
-                        Instant::now() + Duration::from_secs(u64::from(lifetime_secs)),
-                    )),
+                    expiry_tx: Arc::new(expiry_tx),
                     permissions: Arc::new(Mutex::new(HashMap::new())),
                     channels_by_num: Arc::new(Mutex::new(HashMap::new())),
                     channels_by_peer: Arc::new(Mutex::new(HashMap::new())),
@@ -930,15 +1226,15 @@ impl TurnCore {
                     ATTR_XOR_MAPPED_ADDRESS,
                     encode_xor_addr(client_addr, &msg.tx_id),
                 );
-                Some(reply.encode_signed(Some(&key), false))
+                reply.encode_signed(Some(&key), false).ok()
             }
             METHOD_REFRESH_REQUEST => {
                 let (user_id, key) = match self.authenticate_request(raw, msg) {
                     Ok(pair) => pair,
-                    Err(err_reply) => return Some(err_reply),
+                    Err(err_reply) => return err_reply,
                 };
-                let Some(alloc) = existing.filter(|a| a.user_id == user_id) else {
-                    return Some(build_error_response(
+                let Some(alloc) = existing else {
+                    return build_error_response(
                         msg.msg_type,
                         msg.tx_id,
                         437,
@@ -946,32 +1242,54 @@ impl TurnCore {
                         None,
                         None,
                         Some(&key),
-                    ));
+                    );
                 };
+                if alloc.is_expired() {
+                    on_deleted(alloc.alloc_id, false);
+                    return build_error_response(
+                        msg.msg_type,
+                        msg.tx_id,
+                        437,
+                        "Allocation Mismatch",
+                        None,
+                        None,
+                        Some(&key),
+                    );
+                }
+                if alloc.user_id != user_id {
+                    return build_error_response(
+                        msg.msg_type,
+                        msg.tx_id,
+                        437,
+                        "Allocation Mismatch",
+                        None,
+                        None,
+                        Some(&key),
+                    );
+                }
                 let requested = msg
                     .get_u32(ATTR_LIFETIME)
                     .unwrap_or(DEFAULT_ALLOCATION_LIFETIME_SECS);
                 if requested == 0 {
-                    on_deleted();
+                    on_deleted(alloc.alloc_id, true);
                     let mut reply = StunMessage::new(METHOD_REFRESH_SUCCESS, msg.tx_id);
                     reply.push_attr(ATTR_LIFETIME, 0u32.to_be_bytes().to_vec());
-                    return Some(reply.encode_signed(Some(&key), false));
+                    return reply.encode_signed(Some(&key), false).ok();
                 }
                 let lifetime_secs = requested.min(MAX_ALLOCATION_LIFETIME_SECS);
-                *alloc.expires_at.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Instant::now() + Duration::from_secs(u64::from(lifetime_secs));
+                alloc.set_expiry(Instant::now() + Duration::from_secs(u64::from(lifetime_secs)));
                 let mut reply = StunMessage::new(METHOD_REFRESH_SUCCESS, msg.tx_id);
                 reply.push_attr(ATTR_LIFETIME, lifetime_secs.to_be_bytes().to_vec());
-                Some(reply.encode_signed(Some(&key), false))
+                reply.encode_signed(Some(&key), false).ok()
             }
             METHOD_CREATE_PERMISSION_REQUEST => {
                 let (user_id, key) = match self.authenticate_request(raw, msg) {
                     Ok(pair) => pair,
-                    Err(err_reply) => return Some(err_reply),
+                    Err(err_reply) => return err_reply,
                 };
                 let Some(alloc) = existing.filter(|a| a.user_id == user_id && !a.is_expired())
                 else {
-                    return Some(build_error_response(
+                    return build_error_response(
                         msg.msg_type,
                         msg.tx_id,
                         437,
@@ -979,18 +1297,18 @@ impl TurnCore {
                         None,
                         None,
                         Some(&key),
-                    ));
+                    );
                 };
-                let mut peers = Vec::new();
+                let mut peer_ips = Vec::new();
                 for attr in &msg.attributes {
                     if attr.kind == ATTR_XOR_PEER_ADDRESS
                         && let Some(peer) = decode_xor_addr(&attr.value, &msg.tx_id)
                     {
-                        peers.push(peer);
+                        peer_ips.push(normalize_addr(peer).ip());
                     }
                 }
-                if peers.is_empty() {
-                    return Some(build_error_response(
+                if peer_ips.is_empty() {
+                    return build_error_response(
                         msg.msg_type,
                         msg.tx_id,
                         400,
@@ -998,22 +1316,30 @@ impl TurnCore {
                         None,
                         None,
                         Some(&key),
-                    ));
+                    );
                 }
-                for peer in peers {
-                    alloc.set_permission(peer.ip());
+                if !alloc.set_permissions(&peer_ips) {
+                    return build_error_response(
+                        msg.msg_type,
+                        msg.tx_id,
+                        508,
+                        "Insufficient Capacity",
+                        None,
+                        None,
+                        Some(&key),
+                    );
                 }
                 let reply = StunMessage::new(METHOD_CREATE_PERMISSION_SUCCESS, msg.tx_id);
-                Some(reply.encode_signed(Some(&key), false))
+                reply.encode_signed(Some(&key), false).ok()
             }
             METHOD_CHANNEL_BIND_REQUEST => {
                 let (user_id, key) = match self.authenticate_request(raw, msg) {
                     Ok(pair) => pair,
-                    Err(err_reply) => return Some(err_reply),
+                    Err(err_reply) => return err_reply,
                 };
                 let Some(alloc) = existing.filter(|a| a.user_id == user_id && !a.is_expired())
                 else {
-                    return Some(build_error_response(
+                    return build_error_response(
                         msg.msg_type,
                         msg.tx_id,
                         437,
@@ -1021,15 +1347,15 @@ impl TurnCore {
                         None,
                         None,
                         Some(&key),
-                    ));
+                    );
                 };
                 let ch_bytes = msg.get_attr(ATTR_CHANNEL_NUMBER);
                 let channel = ch_bytes
                     .filter(|b| b.len() >= 4)
                     .map(|b| u16::from_be_bytes([b[0], b[1]]));
-                let peer = msg.get_xor_addr(ATTR_XOR_PEER_ADDRESS);
+                let peer = msg.get_xor_addr(ATTR_XOR_PEER_ADDRESS).map(normalize_addr);
                 let (Some(channel), Some(peer)) = (channel, peer) else {
-                    return Some(build_error_response(
+                    return build_error_response(
                         msg.msg_type,
                         msg.tx_id,
                         400,
@@ -1037,10 +1363,10 @@ impl TurnCore {
                         None,
                         None,
                         Some(&key),
-                    ));
+                    );
                 };
-                if !(0x4000..=0x7FFF).contains(&channel) || !alloc.bind_channel(channel, peer) {
-                    return Some(build_error_response(
+                if !(0x4000..=0x7FFF).contains(&channel) {
+                    return build_error_response(
                         msg.msg_type,
                         msg.tx_id,
                         400,
@@ -1048,16 +1374,32 @@ impl TurnCore {
                         None,
                         None,
                         Some(&key),
-                    ));
+                    );
+                }
+                if let Err(code) = alloc.bind_channel(channel, peer) {
+                    let reason = if code == 508 {
+                        "Insufficient Capacity"
+                    } else {
+                        "Bad Request"
+                    };
+                    return build_error_response(
+                        msg.msg_type,
+                        msg.tx_id,
+                        code,
+                        reason,
+                        None,
+                        None,
+                        Some(&key),
+                    );
                 }
                 let reply = StunMessage::new(METHOD_CHANNEL_BIND_SUCCESS, msg.tx_id);
-                Some(reply.encode_signed(Some(&key), false))
+                reply.encode_signed(Some(&key), false).ok()
             }
             METHOD_SEND_INDICATION => {
                 if let Some(alloc) = existing
                     && !alloc.is_expired()
                     && let (Some(peer), Some(data)) = (
-                        msg.get_xor_addr(ATTR_XOR_PEER_ADDRESS),
+                        msg.get_xor_addr(ATTR_XOR_PEER_ADDRESS).map(normalize_addr),
                         msg.get_attr(ATTR_DATA),
                     )
                     && alloc.has_permission(peer.ip())
@@ -1074,7 +1416,8 @@ impl TurnCore {
         &self,
         raw: &[u8],
         msg: &StunMessage,
-    ) -> Result<(String, [u8; 16]), Vec<u8>> {
+    ) -> Result<(String, [u8; 16]), Option<Vec<u8>>> {
+        let fresh_nonce = self.issue_nonce();
         let Some(username) = msg.get_str(ATTR_USERNAME) else {
             return Err(build_error_response(
                 msg.msg_type,
@@ -1082,20 +1425,20 @@ impl TurnCore {
                 401,
                 "Unauthorized",
                 Some(&self.realm),
-                Some(&self.nonce),
+                Some(&fresh_nonce),
                 None,
             ));
         };
         let realm = msg.get_str(ATTR_REALM).unwrap_or("");
         let nonce = msg.get_str(ATTR_NONCE).unwrap_or("");
-        if nonce != self.nonce {
+        if !self.verify_nonce(nonce) {
             return Err(build_error_response(
                 msg.msg_type,
                 msg.tx_id,
                 438,
                 "Stale Nonce",
                 Some(&self.realm),
-                Some(&self.nonce),
+                Some(&fresh_nonce),
                 None,
             ));
         }
@@ -1106,7 +1449,7 @@ impl TurnCore {
                 401,
                 "Unauthorized",
                 Some(&self.realm),
-                Some(&self.nonce),
+                Some(&fresh_nonce),
                 None,
             ));
         };
@@ -1117,7 +1460,7 @@ impl TurnCore {
                 401,
                 "Unauthorized",
                 Some(&self.realm),
-                Some(&self.nonce),
+                Some(&fresh_nonce),
                 None,
             ));
         }
@@ -1125,26 +1468,41 @@ impl TurnCore {
     }
 }
 
-fn take_tcp_frame(buf: &mut Vec<u8>) -> Option<(Vec<u8>, bool)> {
+fn take_tcp_frame(buf: &mut Vec<u8>) -> Result<Option<(Vec<u8>, bool)>, Error> {
     if buf.len() < 4 {
-        return None;
+        return Ok(None);
     }
-    let is_channel_data = (buf[0] & 0xC0) == 0x40;
-    let total_len = if is_channel_data {
-        let len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
-        4 + ((len + 3) & !3)
-    } else {
-        if buf.len() < STUN_HEADER_LEN {
-            return None;
+    let top = buf[0] & 0xC0;
+    let (total_len, is_channel_data) = match top {
+        0x40 => {
+            let len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+            (4 + ((len + 3) & !3), true)
         }
-        let len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
-        STUN_HEADER_LEN + len
+        0x00 => {
+            if buf.len() < STUN_HEADER_LEN {
+                return Ok(None);
+            }
+            let len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+            let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            if cookie != STUN_MAGIC_COOKIE {
+                return Err(Error::invalid("invalid STUN magic cookie on TCP stream"));
+            }
+            if !len.is_multiple_of(4) {
+                return Err(Error::invalid(
+                    "unaligned STUN message length on TCP stream",
+                ));
+            }
+            (STUN_HEADER_LEN + len, false)
+        }
+        _ => {
+            return Err(Error::invalid("invalid TCP STUN/ChannelData framing bits"));
+        }
     };
     if buf.len() < total_len {
-        return None;
+        return Ok(None);
     }
     let frame = buf.drain(..total_len).collect();
-    Some((frame, is_channel_data))
+    Ok(Some((frame, is_channel_data)))
 }
 
 async fn wait_closed(rx: &mut watch::Receiver<bool>) {
@@ -1229,21 +1587,33 @@ impl TurnClient {
     /// Performs the 401 challenge + authenticated TURN Allocate handshake and
     /// returns the server's allocated `XOR-RELAYED-ADDRESS`.
     pub async fn allocate(&mut self) -> Result<SocketAddr, Error> {
-        let tx1 = random_tx_id();
+        self.allocate_with_lifetime(None).await
+    }
+
+    /// Performs the 401 challenge + authenticated TURN Allocate handshake with
+    /// an optional requested lifetime in seconds.
+    pub async fn allocate_with_lifetime(
+        &mut self,
+        lifetime_secs: Option<u32>,
+    ) -> Result<SocketAddr, Error> {
+        let tx1 = random_tx_id()?;
         let mut req1 = StunMessage::new(METHOD_ALLOCATE_REQUEST, tx1);
         req1.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
-        self.send_raw(&req1.encode()).await?;
+        self.send_raw(&req1.encode()?).await?;
         let resp1 = self.recv_stun().await?;
         let Some(nonce) = resp1.get_str(ATTR_NONCE) else {
             return Err(Error::Denied);
         };
         self.nonce = nonce.to_owned();
 
-        let tx2 = random_tx_id();
+        let tx2 = random_tx_id()?;
         let mut req2 = StunMessage::new(METHOD_ALLOCATE_REQUEST, tx2);
         req2.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+        if let Some(lt) = lifetime_secs {
+            req2.push_attr(ATTR_LIFETIME, lt.to_be_bytes().to_vec());
+        }
         self.attach_auth(&mut req2);
-        let wire = req2.encode_signed(Some(&self.key), false);
+        let wire = req2.encode_signed(Some(&self.key), false)?;
         self.send_raw(&wire).await?;
         let resp2 = self.recv_stun().await?;
         if resp2.msg_type != METHOD_ALLOCATE_SUCCESS {
@@ -1258,11 +1628,11 @@ impl TurnClient {
 
     /// Refreshes the allocation with `lifetime_secs` (`0` deletes it).
     pub async fn refresh(&mut self, lifetime_secs: u32) -> Result<u32, Error> {
-        let tx = random_tx_id();
+        let tx = random_tx_id()?;
         let mut req = StunMessage::new(METHOD_REFRESH_REQUEST, tx);
         req.push_attr(ATTR_LIFETIME, lifetime_secs.to_be_bytes().to_vec());
         self.attach_auth(&mut req);
-        let wire = req.encode_signed(Some(&self.key), false);
+        let wire = req.encode_signed(Some(&self.key), false)?;
         self.send_raw(&wire).await?;
         let resp = self.recv_stun().await?;
         if resp.msg_type != METHOD_REFRESH_SUCCESS {
@@ -1273,11 +1643,11 @@ impl TurnClient {
 
     /// Installs a peer permission via `CreatePermission`.
     pub async fn create_permission(&mut self, peer: SocketAddr) -> Result<(), Error> {
-        let tx = random_tx_id();
+        let tx = random_tx_id()?;
         let mut req = StunMessage::new(METHOD_CREATE_PERMISSION_REQUEST, tx);
         req.push_attr(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer, &tx));
         self.attach_auth(&mut req);
-        let wire = req.encode_signed(Some(&self.key), false);
+        let wire = req.encode_signed(Some(&self.key), false)?;
         self.send_raw(&wire).await?;
         let resp = self.recv_stun().await?;
         if resp.msg_type != METHOD_CREATE_PERMISSION_SUCCESS {
@@ -1288,14 +1658,14 @@ impl TurnClient {
 
     /// Binds `channel` (`0x4000..=0x7FFF`) to `peer` via `ChannelBind`.
     pub async fn channel_bind(&mut self, channel: u16, peer: SocketAddr) -> Result<(), Error> {
-        let tx = random_tx_id();
+        let tx = random_tx_id()?;
         let mut req = StunMessage::new(METHOD_CHANNEL_BIND_REQUEST, tx);
         let mut ch_attr = [0u8; 4];
         ch_attr[..2].copy_from_slice(&channel.to_be_bytes());
         req.push_attr(ATTR_CHANNEL_NUMBER, ch_attr.to_vec());
         req.push_attr(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer, &tx));
         self.attach_auth(&mut req);
-        let wire = req.encode_signed(Some(&self.key), false);
+        let wire = req.encode_signed(Some(&self.key), false)?;
         self.send_raw(&wire).await?;
         let resp = self.recv_stun().await?;
         if resp.msg_type != METHOD_CHANNEL_BIND_SUCCESS {
@@ -1306,11 +1676,11 @@ impl TurnClient {
 
     /// Sends data to `peer` using a TURN `Send` indication.
     pub async fn send_indication(&mut self, peer: SocketAddr, data: &[u8]) -> Result<(), Error> {
-        let tx = random_tx_id();
+        let tx = random_tx_id()?;
         let mut ind = StunMessage::new(METHOD_SEND_INDICATION, tx);
         ind.push_attr(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer, &tx));
         ind.push_attr(ATTR_DATA, data.to_vec());
-        self.send_raw(&ind.encode()).await
+        self.send_raw(&ind.encode()?).await
     }
 
     /// Sends data over a bound ChannelData channel.
@@ -1386,7 +1756,7 @@ impl TurnClient {
                 Ok((buf, is_ch))
             }
             ClientTransport::Tcp { stream, buf } => loop {
-                if let Some(frame) = take_tcp_frame(buf) {
+                if let Some(frame) = take_tcp_frame(buf)? {
                     return Ok(frame);
                 }
                 let mut tmp = [0u8; 4096];
@@ -1403,8 +1773,52 @@ impl TurnClient {
     }
 }
 
-fn random_tx_id() -> [u8; 12] {
+fn random_tx_id() -> Result<[u8; 12], Error> {
     let mut tx = [0u8; 12];
-    let _ = getrandom::fill(&mut tx);
-    tx
+    getrandom::fill(&mut tx).map_err(|e| Error::invalid(format!("entropy failed: {e}")))?;
+    Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listener::destination_policy;
+    use crate::managed::PortRangeConfig;
+
+    #[test]
+    fn hmac_nonce_expiry_and_tamper_rejection() {
+        let mgr = Manager::new("realm-a", 8, 1 << 20);
+        let generator = Arc::new(Generator {
+            traffic: None,
+            manager: Arc::clone(&mgr),
+            port_range: PortRangeConfig {
+                relay_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                min_port: 30000,
+                max_port: 30010,
+            },
+            allowed_peer: destination_policy(&[], false, &[]),
+        });
+        let core = TurnCore::new("realm-a".to_owned(), mgr, generator).unwrap();
+
+        let nonce = core.issue_nonce_at(1000);
+        assert!(core.verify_nonce_at(&nonce, 1000));
+        assert!(core.verify_nonce_at(&nonce, 1000 + NONCE_LIFETIME_SECS));
+        // Expired by 1 second -> rejected.
+        assert!(!core.verify_nonce_at(&nonce, 1000 + NONCE_LIFETIME_SECS + 1));
+        // Future-dated nonce -> rejected.
+        assert!(!core.verify_nonce_at(&nonce, 999));
+
+        // Flip a hex char in timestamp and in MAC -> both rejected.
+        let mut tampered_ts = nonce.clone().into_bytes();
+        tampered_ts[15] = if tampered_ts[15] == b'0' { b'1' } else { b'0' };
+        assert!(!core.verify_nonce_at(&String::from_utf8(tampered_ts).unwrap(), 1000));
+
+        let mut tampered_mac = nonce.into_bytes();
+        tampered_mac[47] = if tampered_mac[47] == b'0' { b'1' } else { b'0' };
+        assert!(!core.verify_nonce_at(&String::from_utf8(tampered_mac).unwrap(), 1000));
+
+        assert!(!core.verify_nonce_at("short", 1000));
+        assert!(!core.verify_nonce_at("", 1000));
+    }
 }

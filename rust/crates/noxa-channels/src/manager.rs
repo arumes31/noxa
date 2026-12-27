@@ -10,7 +10,7 @@ use std::time::Duration;
 use noxa_state::{Channel, ChannelUpdate, Client, Error as StateError, Manager as StateManager};
 use noxa_store::Store;
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, RwLock as AsyncRwLock};
 use tokio::task::AbortHandle;
 
 use crate::error::Error;
@@ -155,7 +155,7 @@ pub struct ChannelManager {
     pub(crate) public_pool_pending: AtomicBool,
     pub(crate) public_pool_wake: Notify,
     pub(crate) timers: Mutex<TimerState>,
-    pub(crate) tree_mu: RwLock<Option<Arc<dyn RoleAuthority>>>,
+    pub(crate) tree_mu: AsyncRwLock<Option<Arc<dyn RoleAuthority>>>,
     pub(crate) channel_locks: Arc<SafeKeyedPool<i64>>,
     pub(crate) client_locks: Arc<SafeKeyedPool<String>>,
     self_weak: RwLock<Weak<Self>>,
@@ -176,7 +176,7 @@ impl ChannelManager {
                 cleanup_stopped: false,
                 cleanup_delay: DEFAULT_CLEANUP_DELAY,
             }),
-            tree_mu: RwLock::new(None),
+            tree_mu: AsyncRwLock::new(None),
             channel_locks: Arc::new(SafeKeyedPool::default()),
             client_locks: Arc::new(SafeKeyedPool::default()),
             self_weak: RwLock::new(Weak::new()),
@@ -227,26 +227,25 @@ impl ChannelManager {
     /// arming cleanup watchers for empty temporary leaves (once role mode is
     /// enabled).
     pub async fn load_into_state(&self) -> Result<usize, Error> {
+        let role_auth = self.tree_mu.write().await;
         let persisted = self
             .load_channel_states()
             .await
             .map_err(|e| Error::store(format!("querying channels: {e}")))?;
 
-        let count = {
-            let role_auth = self.tree_mu.write().unwrap_or_else(|e| e.into_inner());
-            let mut temporary_ids = Vec::new();
-            for ch in &persisted {
-                self.state.add_channel(ch.clone());
-                if ch.channel_type == ChannelType::Temporary.as_i64() {
-                    temporary_ids.push(ch.channel_id);
-                }
+        let mut temporary_ids = Vec::new();
+        for ch in &persisted {
+            self.state.add_channel(ch.clone());
+            if ch.channel_type == ChannelType::Temporary.as_i64() {
+                temporary_ids.push(ch.channel_id);
             }
-            for channel_id in temporary_ids {
-                let _guards = self.lock_channels(&[channel_id]);
-                self.reconcile_cleanup_watcher_locked(channel_id, role_auth.is_some());
-            }
-            persisted.len()
-        };
+        }
+        for channel_id in temporary_ids {
+            let _guards = self.lock_channels(&[channel_id]);
+            self.reconcile_cleanup_watcher_locked(channel_id, role_auth.is_some());
+        }
+        let count = persisted.len();
+        drop(role_auth);
 
         tracing::info!(count, "channels loaded into state");
         Ok(count)
@@ -256,14 +255,14 @@ impl ChannelManager {
     /// capacity, updating cleanup watchers for source and target channels.
     /// `after_move` runs before lifecycle locks are released and must not
     /// re-enter [`ChannelManager`].
-    pub fn move_client_within_capacity(
+    pub async fn move_client_within_capacity(
         &self,
         client_id: &str,
         target_channel_id: i64,
-        after_move: Option<&mut dyn FnMut(i64)>,
+        after_move: Option<&mut (dyn FnMut(i64) + Send)>,
     ) -> Result<i64, Error> {
         let _wake = PublicPoolWakeGuard(self);
-        let role_auth = self.tree_mu.read().unwrap_or_else(|e| e.into_inner());
+        let role_auth = self.tree_mu.read().await;
         let _client_guard = self.client_locks.lock(client_id.to_owned());
 
         let (old_channel_id, _) = self
@@ -286,9 +285,9 @@ impl ChannelManager {
 
     /// Atomically removes `client_id` from its current channel and reconciles
     /// temporary-channel cleanup.
-    pub fn leave_client(&self, client_id: &str) -> Result<i64, Error> {
+    pub async fn leave_client(&self, client_id: &str) -> Result<i64, Error> {
         let _wake = PublicPoolWakeGuard(self);
-        let role_auth = self.tree_mu.read().unwrap_or_else(|e| e.into_inner());
+        let role_auth = self.tree_mu.read().await;
         let _client_guard = self.client_locks.lock(client_id.to_owned());
 
         let (old_channel_id, _) = self
@@ -306,9 +305,9 @@ impl ChannelManager {
 
     /// Atomically removes a disconnected client from state and reconciles the
     /// channel it occupied.
-    pub fn remove_client(&self, client_id: &str) -> Result<Client, Error> {
+    pub async fn remove_client(&self, client_id: &str) -> Result<Client, Error> {
         let _wake = PublicPoolWakeGuard(self);
-        let role_auth = self.tree_mu.read().unwrap_or_else(|e| e.into_inner());
+        let role_auth = self.tree_mu.read().await;
         let _client_guard = self.client_locks.lock(client_id.to_owned());
 
         let snapshot = self
@@ -328,11 +327,15 @@ impl ChannelManager {
 
     /// Runs a bounded channel-specific operation while deletion and
     /// same-channel lifecycle mutation are excluded.
-    pub fn with_channel_lifecycle<F>(&self, channel_id: i64, operation: F) -> Result<(), Error>
+    pub async fn with_channel_lifecycle<F>(
+        &self,
+        channel_id: i64,
+        operation: F,
+    ) -> Result<(), Error>
     where
         F: FnOnce() -> Result<(), Error>,
     {
-        let _role_auth = self.tree_mu.read().unwrap_or_else(|e| e.into_inner());
+        let _role_auth = self.tree_mu.read().await;
         let _channel_guards = self.lock_channels(&[channel_id]);
         if self.state.get_channel(channel_id).is_none() {
             return Err(Error::ChannelNotFound);
@@ -342,15 +345,15 @@ impl ChannelManager {
 
     /// Runs a bounded channel-specific optional operation, returning
     /// [`Error::InvalidSpec`] when `None` (mirroring Go's nil callback guard).
-    pub fn with_channel_lifecycle_opt(
+    pub async fn with_channel_lifecycle_opt(
         &self,
         channel_id: i64,
-        operation: Option<Box<dyn FnOnce() -> Result<(), Error>>>,
+        operation: Option<Box<dyn FnOnce() -> Result<(), Error> + Send>>,
     ) -> Result<(), Error> {
         let Some(op) = operation else {
             return Err(Error::invalid_spec("channel lifecycle operation is nil"));
         };
-        self.with_channel_lifecycle(channel_id, op)
+        self.with_channel_lifecycle(channel_id, op).await
     }
 
     /// Permanently stops cleanup and cancels all pending timers.
@@ -454,11 +457,7 @@ impl ChannelManager {
     }
 
     pub(crate) async fn cleanup_callback(&self, channel_id: i64, expected_generation: u64) {
-        let authority = self
-            .tree_mu
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let authority = self.tree_mu.read().await.clone();
         if let Some(authority) = authority {
             self.cleanup_role_channel(authority, channel_id, expected_generation)
                 .await;
@@ -466,11 +465,7 @@ impl ChannelManager {
     }
 
     pub(crate) fn cleanup_callback_sync(&self, channel_id: i64, expected_generation: u64) {
-        let authority = self
-            .tree_mu
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let authority = self.tree_mu.blocking_read().clone();
         if let Some(authority) = authority {
             self.cleanup_role_channel_sync(&authority, channel_id, expected_generation);
         }
@@ -534,6 +529,12 @@ impl ChannelManager {
         ) {
             self.state.add_channel(ch.clone());
         }
+    }
+}
+
+impl Drop for ChannelManager {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

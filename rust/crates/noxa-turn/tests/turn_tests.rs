@@ -5,11 +5,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use noxa_config::TurnConfig;
 use noxa_traffic::Counter;
 use noxa_turn::{
-    ATTR_NONCE, ATTR_REALM, ATTR_USERNAME, AUTHORIZATION_LEASE, CREDENTIAL_LIFETIME, Error,
-    LimitedTcpListener, MAX_PENDING_PER_SOURCE, METHOD_ALLOCATE_REQUEST, Manager, ProxyListener,
-    RawTcpListener, StunMessage, TurnClient, credentials, decode_channel_data, destination_policy,
-    encode_channel_data, generate_auth_key, listen, parse_proxy_header_bytes, verify_credentials,
-    verify_message_integrity,
+    ATTR_DATA, ATTR_LIFETIME, ATTR_MESSAGE_INTEGRITY, ATTR_NONCE, ATTR_REALM,
+    ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, ATTR_XOR_PEER_ADDRESS, AUTHORIZATION_LEASE,
+    CREDENTIAL_LIFETIME, Error, Generator, LimitedTcpListener, MAX_PENDING_PER_SOURCE,
+    METHOD_ALLOCATE_REQUEST, METHOD_CREATE_PERMISSION_REQUEST, METHOD_DATA_INDICATION,
+    METHOD_REFRESH_REQUEST, Manager, PortRangeConfig, ProxyListener, RawTcpListener,
+    STUN_MAGIC_COOKIE, StunMessage, TurnClient, credentials, decode_channel_data,
+    destination_policy, encode_channel_data, generate_auth_key, listen, parse_proxy_header_bytes,
+    verify_credentials, verify_message_integrity,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -107,7 +110,7 @@ fn stun_message_integrity_and_channel_data_roundtrip() {
     msg.push_attr(ATTR_REALM, b"noxa".to_vec());
     msg.push_attr(ATTR_NONCE, b"nonce-1".to_vec());
     let key = generate_auth_key("alice", "noxa", "pw");
-    let wire = msg.encode_signed(Some(&key), true);
+    let wire = msg.encode_signed(Some(&key), true).unwrap();
 
     assert!(verify_message_integrity(&wire, &key));
     let mut tampered = wire.clone();
@@ -474,4 +477,541 @@ async fn live_turn_local_pair_bypasses_nat_hairpin_and_enforces_expiry() {
 
     mgr.sweep();
     srv.close();
+}
+
+fn append_raw_stun_attr(buf: &mut Vec<u8>, kind: u16, value: &[u8]) {
+    buf.extend_from_slice(&kind.to_be_bytes());
+    buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    buf.extend_from_slice(value);
+    let pad = (4 - (value.len() % 4)) % 4;
+    buf.extend(std::iter::repeat_n(0u8, pad));
+    let new_body_len = (buf.len() - 20) as u16;
+    buf[2..4].copy_from_slice(&new_body_len.to_be_bytes());
+}
+
+fn encode_test_xor_v4(ip: Ipv4Addr, port: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(0);
+    out.push(0x01);
+    let xport = port ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+    out.extend_from_slice(&xport.to_be_bytes());
+    let xip = u32::from(ip) ^ STUN_MAGIC_COOKIE;
+    out.extend_from_slice(&xip.to_be_bytes());
+    out
+}
+
+#[test]
+fn critical_1_rejects_post_message_integrity_attributes_duplicates_and_bad_fingerprint() {
+    let key = generate_auth_key("alice", "noxa", "pw");
+
+    // 1. Valid signed CreatePermission + appended unauthenticated XOR-PEER-ADDRESS.
+    let mut cp = StunMessage::new(METHOD_CREATE_PERMISSION_REQUEST, [3u8; 12]);
+    cp.push_attr(
+        ATTR_XOR_PEER_ADDRESS,
+        encode_test_xor_v4(Ipv4Addr::new(198, 51, 100, 1), 5000),
+    );
+    cp.push_attr(ATTR_USERNAME, b"alice".to_vec());
+    cp.push_attr(ATTR_REALM, b"noxa".to_vec());
+    cp.push_attr(ATTR_NONCE, b"nonce".to_vec());
+    let mut smuggled_cp = cp.encode_signed(Some(&key), false).unwrap();
+    append_raw_stun_attr(
+        &mut smuggled_cp,
+        ATTR_XOR_PEER_ADDRESS,
+        &encode_test_xor_v4(Ipv4Addr::new(198, 51, 100, 2), 6000),
+    );
+    assert!(!verify_message_integrity(&smuggled_cp, &key));
+    assert!(StunMessage::decode(&smuggled_cp).is_err());
+
+    // 2. Valid signed Refresh + appended unauthenticated LIFETIME = 0.
+    let mut refresh = StunMessage::new(METHOD_REFRESH_REQUEST, [4u8; 12]);
+    refresh.push_attr(ATTR_USERNAME, b"alice".to_vec());
+    refresh.push_attr(ATTR_REALM, b"noxa".to_vec());
+    refresh.push_attr(ATTR_NONCE, b"nonce".to_vec());
+    let mut smuggled_refresh = refresh.encode_signed(Some(&key), false).unwrap();
+    append_raw_stun_attr(&mut smuggled_refresh, ATTR_LIFETIME, &0u32.to_be_bytes());
+    assert!(!verify_message_integrity(&smuggled_refresh, &key));
+    assert!(StunMessage::decode(&smuggled_refresh).is_err());
+
+    // 3. Duplicate MESSAGE-INTEGRITY rejected.
+    let mut dup_mi = refresh.encode_signed(Some(&key), false).unwrap();
+    append_raw_stun_attr(&mut dup_mi, ATTR_MESSAGE_INTEGRITY, &[0u8; 20]);
+    assert!(!verify_message_integrity(&dup_mi, &key));
+    assert!(StunMessage::decode(&dup_mi).is_err());
+
+    // 4. Invalid FINGERPRINT CRC-32 rejected.
+    let mut bad_fp = refresh.encode_signed(Some(&key), true).unwrap();
+    let last = bad_fp.len() - 1;
+    bad_fp[last] ^= 0xFF;
+    assert!(!verify_message_integrity(&bad_fp, &key));
+    assert!(StunMessage::decode(&bad_fp).is_err());
+
+    // 5. Non-zero top 2 bits and bad magic cookie rejected by verify_message_integrity.
+    let mut bad_top = refresh.encode_signed(Some(&key), false).unwrap();
+    bad_top[0] |= 0x40;
+    assert!(!verify_message_integrity(&bad_top, &key));
+    let mut bad_cookie = refresh.encode_signed(Some(&key), false).unwrap();
+    bad_cookie[4] ^= 0x01;
+    assert!(!verify_message_integrity(&bad_cookie, &key));
+}
+
+#[tokio::test]
+async fn critical_1_live_server_rejects_smuggled_post_mi_create_permission_and_refresh() {
+    let allowed_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let allowed_addr = allowed_peer.local_addr().unwrap();
+    let smuggled_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let smuggled_addr = smuggled_peer.local_addr().unwrap();
+
+    let mgr = Manager::new("c1live", 8, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 34000,
+        relay_max_port: 34999,
+        allowed_peers: vec![allowed_addr.to_string(), smuggled_addr.to_string()],
+        allow_public_peers: false,
+        max_allocations: 8,
+        bytes_per_second: 1 << 20,
+        realm: "c1live".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, Arc::clone(&mgr), None).await.unwrap();
+    mgr.register("u", "a");
+    mgr.authorize("u", true);
+    let lease = mgr.issue("u").unwrap();
+    let key = generate_auth_key(&lease.username, "c1live", &lease.password);
+
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // 1. Unauthenticated Allocate to obtain a valid server nonce.
+    let mut req1 = StunMessage::new(METHOD_ALLOCATE_REQUEST, [10u8; 12]);
+    req1.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+    sock.send_to(&req1.encode().unwrap(), srv.udp_addr())
+        .await
+        .unwrap();
+    let mut rbuf = [0u8; 2048];
+    let (n1, _) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let nonce = StunMessage::decode(&rbuf[..n1])
+        .unwrap()
+        .get_str(ATTR_NONCE)
+        .unwrap()
+        .to_owned();
+
+    // 2. Authenticated Allocate.
+    let mut req2 = StunMessage::new(METHOD_ALLOCATE_REQUEST, [11u8; 12]);
+    req2.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+    req2.push_attr(ATTR_USERNAME, lease.username.as_bytes().to_vec());
+    req2.push_attr(ATTR_REALM, b"c1live".to_vec());
+    req2.push_attr(ATTR_NONCE, nonce.as_bytes().to_vec());
+    sock.send_to(
+        &req2.encode_signed(Some(&key), false).unwrap(),
+        srv.udp_addr(),
+    )
+    .await
+    .unwrap();
+    let (n2, _) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(StunMessage::decode(&rbuf[..n2]).unwrap().msg_type, 0x0103);
+
+    // 3. Smuggled CreatePermission: valid MI covers allowed_addr, then smuggled_addr appended after MI.
+    let mut cp = StunMessage::new(METHOD_CREATE_PERMISSION_REQUEST, [12u8; 12]);
+    cp.push_attr(
+        ATTR_XOR_PEER_ADDRESS,
+        encode_test_xor_v4(Ipv4Addr::LOCALHOST, allowed_addr.port()),
+    );
+    cp.push_attr(ATTR_USERNAME, lease.username.as_bytes().to_vec());
+    cp.push_attr(ATTR_REALM, b"c1live".to_vec());
+    cp.push_attr(ATTR_NONCE, nonce.as_bytes().to_vec());
+    let mut smuggled_cp = cp.encode_signed(Some(&key), false).unwrap();
+    append_raw_stun_attr(
+        &mut smuggled_cp,
+        ATTR_XOR_PEER_ADDRESS,
+        &encode_test_xor_v4(Ipv4Addr::LOCALHOST, smuggled_addr.port()),
+    );
+    sock.send_to(&smuggled_cp, srv.udp_addr()).await.unwrap();
+    // Server must drop/reject the malformed STUN packet (no success response).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), sock.recv_from(&mut rbuf))
+            .await
+            .is_err()
+    );
+
+    // 4. Smuggled Refresh: valid MI covers no LIFETIME, then LIFETIME=0 appended after MI.
+    let mut rf = StunMessage::new(METHOD_REFRESH_REQUEST, [13u8; 12]);
+    rf.push_attr(ATTR_USERNAME, lease.username.as_bytes().to_vec());
+    rf.push_attr(ATTR_REALM, b"c1live".to_vec());
+    rf.push_attr(ATTR_NONCE, nonce.as_bytes().to_vec());
+    let mut smuggled_rf = rf.encode_signed(Some(&key), false).unwrap();
+    append_raw_stun_attr(&mut smuggled_rf, ATTR_LIFETIME, &0u32.to_be_bytes());
+    sock.send_to(&smuggled_rf, srv.udp_addr()).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), sock.recv_from(&mut rbuf))
+            .await
+            .is_err()
+    );
+
+    // Allocation must still be alive (a legitimate Refresh succeeds).
+    let mut valid_rf = StunMessage::new(METHOD_REFRESH_REQUEST, [14u8; 12]);
+    valid_rf.push_attr(ATTR_LIFETIME, 120u32.to_be_bytes().to_vec());
+    valid_rf.push_attr(ATTR_USERNAME, lease.username.as_bytes().to_vec());
+    valid_rf.push_attr(ATTR_REALM, b"c1live".to_vec());
+    valid_rf.push_attr(ATTR_NONCE, nonce.as_bytes().to_vec());
+    sock.send_to(
+        &valid_rf.encode_signed(Some(&key), false).unwrap(),
+        srv.udp_addr(),
+    )
+    .await
+    .unwrap();
+    let (n3, _) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let rf_resp = StunMessage::decode(&rbuf[..n3]).unwrap();
+    assert_eq!(rf_resp.msg_type, 0x0104);
+    assert_eq!(rf_resp.get_u32(ATTR_LIFETIME), Some(120));
+
+    srv.close();
+}
+
+#[test]
+fn high_2_and_low_2_proxy_rejects_ipv4_mapped_special_sources_and_bad_v2_tlvs() {
+    for bad in [
+        &b"PROXY TCP6 ::ffff:0.0.0.0 ::1 1234 12341\r\n"[..],
+        &b"PROXY TCP6 ::ffff:224.0.0.1 ::1 1234 12341\r\n"[..],
+        &b"PROXY TCP6 :: ::1 1234 12341\r\n"[..],
+    ] {
+        assert!(parse_proxy_header_bytes(bad).is_err(), "accepted {bad:?}");
+    }
+
+    // Valid PROXY v2 IPv4 with well-formed NOOP TLV (type=0x04, len=2, val=0x0000).
+    let mut v2_tlv = Vec::new();
+    v2_tlv.extend_from_slice(&[
+        0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+    ]);
+    v2_tlv.push(0x21);
+    v2_tlv.push(0x11);
+    v2_tlv.extend_from_slice(&17u16.to_be_bytes()); // 12 addr + 5 TLV
+    v2_tlv.extend_from_slice(&[192, 0, 2, 7, 127, 0, 0, 1]);
+    v2_tlv.extend_from_slice(&54321u16.to_be_bytes());
+    v2_tlv.extend_from_slice(&12341u16.to_be_bytes());
+    v2_tlv.extend_from_slice(&[0x04, 0x00, 0x02, 0xAA, 0xBB]);
+    assert!(parse_proxy_header_bytes(&v2_tlv).is_ok());
+
+    // Truncated trailing TLV header (only 2 trailing bytes).
+    let mut v2_bad_hdr = v2_tlv[..28].to_vec();
+    v2_bad_hdr[14..16].copy_from_slice(&14u16.to_be_bytes());
+    v2_bad_hdr.extend_from_slice(&[0x04, 0x00]);
+    assert!(parse_proxy_header_bytes(&v2_bad_hdr).is_err());
+
+    // TLV declared length exceeds remaining payload.
+    let mut v2_bad_len = v2_tlv[..28].to_vec();
+    v2_bad_len[14..16].copy_from_slice(&16u16.to_be_bytes());
+    v2_bad_len.extend_from_slice(&[0x04, 0x00, 0x05, 0xAA]);
+    assert!(parse_proxy_header_bytes(&v2_bad_len).is_err());
+}
+
+#[test]
+fn high_4_stun_encode_rejects_oversized_payload_without_u16_truncation() {
+    let mut ind = StunMessage::new(METHOD_DATA_INDICATION, [7u8; 12]);
+    ind.push_attr(
+        ATTR_XOR_PEER_ADDRESS,
+        encode_test_xor_v4(Ipv4Addr::LOCALHOST, 9000),
+    );
+    // 65520-byte DATA payload + 4-byte attr header + 12-byte XOR-PEER-ADDRESS = 65536 > u16::MAX.
+    ind.push_attr(ATTR_DATA, vec![0x42u8; 65520]);
+    assert!(ind.encode().is_err());
+
+    // Single attribute > 65535 bytes also errors cleanly.
+    let mut huge_attr = StunMessage::new(METHOD_DATA_INDICATION, [8u8; 12]);
+    huge_attr.push_attr(ATTR_DATA, vec![0x42u8; 65536]);
+    assert!(huge_attr.encode().is_err());
+}
+
+#[tokio::test]
+async fn high_3_idle_expiry_reallocation_and_expired_refresh_rejection() {
+    let mgr = Manager::new("exp", 1, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 35000,
+        relay_max_port: 35999,
+        allowed_peers: Vec::new(),
+        allow_public_peers: false,
+        max_allocations: 1,
+        bytes_per_second: 1 << 20,
+        realm: "exp".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, Arc::clone(&mgr), None).await.unwrap();
+
+    mgr.register("u1", "acct-1");
+    mgr.authorize("u1", true);
+    let lease = mgr.issue("u1").unwrap();
+
+    let mut client =
+        TurnClient::connect_udp(srv.udp_addr(), &lease.username, &lease.password, "exp")
+            .await
+            .unwrap();
+    let _relayed1 = client.allocate_with_lifetime(Some(1)).await.unwrap();
+
+    // Wait past the 1-second idle lifetime -> relay task must expire and free quota.
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+
+    // Refresh on the expired allocation must be rejected (never resurrected).
+    assert!(client.refresh(300).await.is_err());
+
+    // Re-allocating from the SAME UDP client socket must succeed (max_allocations == 1 proves
+    // the expired allocation's relay socket and quota slot were cleaned up).
+    let relayed2 = client.allocate_with_lifetime(Some(60)).await.unwrap();
+    assert!((35000..=35999).contains(&relayed2.port()));
+
+    srv.close();
+}
+
+#[tokio::test]
+async fn medium_1_invalid_tcp_framing_closes_connection() {
+    let mgr = Manager::new("tcpf", 8, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 36000,
+        relay_max_port: 36999,
+        max_allocations: 8,
+        bytes_per_second: 1 << 20,
+        realm: "tcpf".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, Arc::clone(&mgr), None).await.unwrap();
+
+    // Case 1: top 2 bits = 0xC0 (neither STUN 0x00 nor ChannelData 0x40).
+    let mut s1 = TcpStream::connect(srv.tcp_addr()).await.unwrap();
+    s1.write_all(&[0xC0, 0x01, 0x00, 0x00]).await.unwrap();
+    let mut b = [0u8; 1];
+    let r1 = tokio::time::timeout(Duration::from_secs(1), s1.read(&mut b)).await;
+    assert!(matches!(r1, Ok(Ok(0)) | Ok(Err(_))));
+
+    // Case 2: STUN header with invalid magic cookie.
+    let mut s2 = TcpStream::connect(srv.tcp_addr()).await.unwrap();
+    let mut bad_cookie = [0u8; 20];
+    bad_cookie[0..2].copy_from_slice(&METHOD_ALLOCATE_REQUEST.to_be_bytes());
+    bad_cookie[4..8].copy_from_slice(&0xDEADBEEFu32.to_be_bytes());
+    s2.write_all(&bad_cookie).await.unwrap();
+    let r2 = tokio::time::timeout(Duration::from_secs(1), s2.read(&mut b)).await;
+    assert!(matches!(r2, Ok(Ok(0)) | Ok(Err(_))));
+
+    // Case 3: STUN header with unaligned length (len = 3).
+    let mut s3 = TcpStream::connect(srv.tcp_addr()).await.unwrap();
+    let mut bad_len = [0u8; 20];
+    bad_len[0..2].copy_from_slice(&METHOD_ALLOCATE_REQUEST.to_be_bytes());
+    bad_len[2..4].copy_from_slice(&3u16.to_be_bytes());
+    bad_len[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    s3.write_all(&bad_len).await.unwrap();
+    let r3 = tokio::time::timeout(Duration::from_secs(1), s3.read(&mut b)).await;
+    assert!(matches!(r3, Ok(Ok(0)) | Ok(Err(_))));
+
+    srv.close();
+}
+
+#[tokio::test]
+async fn medium_2_stale_and_tampered_nonce_returns_438() {
+    let mgr = Manager::new("n438", 8, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 37000,
+        relay_max_port: 37999,
+        max_allocations: 8,
+        bytes_per_second: 1 << 20,
+        realm: "n438".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, Arc::clone(&mgr), None).await.unwrap();
+    mgr.register("u", "a");
+    mgr.authorize("u", true);
+    let lease = mgr.issue("u").unwrap();
+    let key = generate_auth_key(&lease.username, "n438", &lease.password);
+
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut req = StunMessage::new(METHOD_ALLOCATE_REQUEST, [5u8; 12]);
+    req.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+    req.push_attr(ATTR_USERNAME, lease.username.as_bytes().to_vec());
+    req.push_attr(ATTR_REALM, b"n438".to_vec());
+    req.push_attr(ATTR_NONCE, b"tampered-forged-nonce".to_vec());
+    let wire = req.encode_signed(Some(&key), false).unwrap();
+    sock.send_to(&wire, srv.udp_addr()).await.unwrap();
+
+    let mut rbuf = [0u8; 1024];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let resp = StunMessage::decode(&rbuf[..n]).unwrap();
+    assert_eq!(resp.get_error_code().map(|(c, _)| c), Some(438));
+    assert!(resp.get_str(ATTR_NONCE).is_some_and(|n| n.len() == 48));
+
+    srv.close();
+}
+
+#[test]
+fn medium_3_manager_high_water_clock_prevents_backwards_jump_resurrection() {
+    let clock = Arc::new(Mutex::new(UNIX_EPOCH + Duration::from_secs(1_750_000_000)));
+    let clock_fn = Arc::clone(&clock);
+    let m = Manager::with_clock(
+        "clk",
+        8,
+        1 << 20,
+        Arc::new(move || *clock_fn.lock().unwrap()),
+    );
+    m.register("s1", "a1");
+    m.authorize("s1", true);
+    let lease = m.issue("s1").unwrap();
+    assert!(m.authenticate(&lease.username, "clk").is_some());
+
+    // Advance past authorization lease -> expires.
+    *clock.lock().unwrap() += AUTHORIZATION_LEASE + Duration::from_secs(1);
+    assert!(m.authenticate(&lease.username, "clk").is_none());
+
+    // Step wall clock backwards by 1 hour -> high-water clamp keeps it expired.
+    *clock.lock().unwrap() -= Duration::from_secs(3600);
+    assert!(m.authenticate(&lease.username, "clk").is_none());
+    m.close();
+}
+
+#[tokio::test]
+async fn medium_4_reservation_guard_releases_quota_on_error_and_cancellation() {
+    let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let busy_port = occupied.local_addr().unwrap().port();
+    let free_port = if busy_port < 65000 {
+        busy_port + 1
+    } else {
+        busy_port - 1
+    };
+
+    let mgr = Manager::new("resv", 1, 1 << 20);
+    mgr.register("s1", "a1");
+    mgr.authorize("s1", true);
+    let lease = mgr.issue("s1").unwrap();
+    let generator = Generator {
+        traffic: None,
+        manager: Arc::clone(&mgr),
+        port_range: PortRangeConfig {
+            relay_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            min_port: busy_port.min(free_port),
+            max_port: busy_port.max(free_port),
+        },
+        allowed_peer: destination_policy(&[], false, &[]),
+    };
+
+    // Binding the already-occupied port fails -> ReservationGuard releases the single quota slot.
+    assert!(
+        generator
+            .allocate_udp(&lease.username, "resv", busy_port)
+            .await
+            .is_err()
+    );
+
+    // Creating and immediately dropping an allocation future must not leak quota either.
+    let dropped_fut = generator.allocate_udp(&lease.username, "resv", free_port);
+    drop(dropped_fut);
+
+    // Quota slot (max_allocations = 1) must still be available.
+    let (sock, _) = generator
+        .allocate_udp(&lease.username, "resv", 0)
+        .await
+        .unwrap();
+    sock.close();
+    mgr.close();
+}
+
+#[tokio::test]
+async fn medium_7_permissions_capped_at_1024_and_ipv4_mapped_peer_normalized() {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+
+    let mgr = Manager::new("cap", 8, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 38000,
+        relay_max_port: 38999,
+        allowed_peers: vec![peer_addr.to_string()],
+        allow_public_peers: false,
+        max_allocations: 8,
+        bytes_per_second: 1 << 20,
+        realm: "cap".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, Arc::clone(&mgr), None).await.unwrap();
+    mgr.register("u", "a");
+    mgr.authorize("u", true);
+    let lease = mgr.issue("u").unwrap();
+
+    let mut client =
+        TurnClient::connect_udp(srv.udp_addr(), &lease.username, &lease.password, "cap")
+            .await
+            .unwrap();
+    let _relayed = client.allocate().await.unwrap();
+
+    // Install permission using IPv4-mapped IPv6 form [::ffff:127.0.0.1]:port,
+    // then send indication using canonical IPv4 127.0.0.1:port -> must match!
+    let mapped_peer = SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        peer_addr.port(),
+    );
+    client.create_permission(mapped_peer).await.unwrap();
+    client
+        .send_indication(peer_addr, b"mapped-ok")
+        .await
+        .unwrap();
+    let mut pbuf = [0u8; 32];
+    let (pn, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut pbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&pbuf[..pn], b"mapped-ok");
+
+    // Fill remaining 1023 distinct permission IPs (total = 1024).
+    for i in 1u32..1024 {
+        let ip = Ipv4Addr::new(198, 51, ((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8);
+        client
+            .create_permission(SocketAddr::new(IpAddr::V4(ip), 4000))
+            .await
+            .unwrap();
+    }
+
+    // Refreshing an existing IP still succeeds.
+    client.create_permission(peer_addr).await.unwrap();
+
+    // 1025th distinct IP must be rejected with 508 Insufficient Capacity.
+    let overflow_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)), 4000);
+    assert!(client.create_permission(overflow_ip).await.is_err());
+
+    srv.close();
+}
+
+#[tokio::test]
+async fn low_3_invalid_tls_proxy_addr_fails_before_binding_sockets() {
+    let mgr = Manager::new("badp", 4, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 39000,
+        relay_max_port: 39010,
+        max_allocations: 4,
+        bytes_per_second: 1 << 20,
+        realm: "badp".to_owned(),
+        tls_proxy_listen_addr: "not-an-address".to_owned(),
+        ..TurnConfig::default()
+    };
+    assert!(listen(cfg, mgr, None).await.is_err());
 }

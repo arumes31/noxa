@@ -31,9 +31,6 @@ pub(crate) fn split_host_port(hostport: &str) -> Option<(&str, &str)> {
         }
         (host, 0, 0)
     };
-    if hostport[j..].contains('[') && j == 0 {
-        return None;
-    }
     if hostport[k..].contains(']') {
         return None;
     }

@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -114,6 +114,7 @@ impl RawTcpListener {
 }
 
 struct ConnRecord {
+    conn_id: u64,
     source_key: String,
     grant: Option<String>,
     close_tx: watch::Sender<bool>,
@@ -149,6 +150,7 @@ pub struct LimitedTcpListener {
     counter: Option<Arc<Counter>>,
     conn_slots: Arc<Semaphore>,
     max_pending: usize,
+    next_conn_id: AtomicU64,
     state: Mutex<ListenerState>,
     close_tx: watch::Sender<bool>,
 }
@@ -166,6 +168,7 @@ impl LimitedTcpListener {
             counter,
             conn_slots: Arc::new(Semaphore::new(cap)),
             max_pending,
+            next_conn_id: AtomicU64::new(1),
             state: Mutex::new(ListenerState {
                 closed: false,
                 conns: HashMap::new(),
@@ -221,7 +224,7 @@ impl LimitedTcpListener {
             let (stream, remote_addr) = accepted?;
             let source_key = source_address_key(&remote_addr.ip().to_string());
 
-            let (conn_close_rx, pre_auth_lifetime) = {
+            let (conn_id, conn_close_rx, pre_auth_lifetime) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.closed {
                     drop(stream);
@@ -236,13 +239,14 @@ impl LimitedTcpListener {
                     drop(permit);
                     continue;
                 }
+                let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
                 let (conn_close_tx, conn_close_rx) = watch::channel(false);
                 let lifetime = st.pre_auth_lifetime;
                 let owner_weak = Arc::downgrade(self);
                 let timer_task = tokio::spawn(async move {
                     tokio::time::sleep(lifetime).await;
                     if let Some(owner) = owner_weak.upgrade() {
-                        owner.expire_if_pending(remote_addr);
+                        owner.expire_if_pending(remote_addr, conn_id);
                     }
                 });
                 st.pending += 1;
@@ -250,13 +254,14 @@ impl LimitedTcpListener {
                 st.conns.insert(
                     remote_addr,
                     ConnRecord {
+                        conn_id,
                         source_key,
                         grant: None,
                         close_tx: conn_close_tx,
                         timer_abort: Some(timer_task.abort_handle()),
                     },
                 );
-                (conn_close_rx, lifetime)
+                (conn_id, conn_close_rx, lifetime)
             };
             let _ = pre_auth_lifetime;
 
@@ -265,6 +270,7 @@ impl LimitedTcpListener {
                 counter: self.counter.clone(),
                 owner: Arc::clone(self),
                 remote: remote_addr,
+                conn_id,
                 close_rx: conn_close_rx,
                 _permit: Some(permit),
                 closed: false,
@@ -272,12 +278,12 @@ impl LimitedTcpListener {
         }
     }
 
-    fn expire_if_pending(&self, remote: SocketAddr) {
+    fn expire_if_pending(&self, remote: SocketAddr, conn_id: u64) {
         let close_tx = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.conns
                 .get(&remote)
-                .filter(|rec| rec.grant.is_none())
+                .filter(|rec| rec.conn_id == conn_id && rec.grant.is_none())
                 .map(|rec| rec.close_tx.clone())
         };
         if let Some(tx) = close_tx {
@@ -321,9 +327,14 @@ impl LimitedTcpListener {
         }
     }
 
-    fn unregister(&self, remote: SocketAddr) {
+    fn unregister(&self, remote: SocketAddr, conn_id: u64) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut rec) = st.conns.remove(&remote) {
+        if st
+            .conns
+            .get(&remote)
+            .is_some_and(|rec| rec.conn_id == conn_id)
+            && let Some(mut rec) = st.conns.remove(&remote)
+        {
             if let Some(abort) = rec.timer_abort.take() {
                 abort.abort();
             }
@@ -370,6 +381,7 @@ pub struct LimitedTcpStream {
     counter: Option<Arc<Counter>>,
     owner: Arc<LimitedTcpListener>,
     remote: SocketAddr,
+    conn_id: u64,
     close_rx: watch::Receiver<bool>,
     _permit: Option<OwnedSemaphorePermit>,
     closed: bool,
@@ -446,7 +458,7 @@ impl LimitedTcpStream {
     pub fn close(&mut self) {
         if !self.closed {
             self.closed = true;
-            self.owner.unregister(self.remote);
+            self.owner.unregister(self.remote, self.conn_id);
             self._permit = None;
         }
     }
@@ -466,5 +478,35 @@ async fn wait_closed(rx: &mut watch::Receiver<bool>) {
         if *rx.borrow() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_conn_id_cannot_expire_or_unregister_newer_connection() {
+        let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw.local_addr().unwrap();
+        let limited = LimitedTcpListener::new(RawTcpListener::Direct(raw), 16, None);
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let mut accepted = limited.accept().await.unwrap();
+        let current_id = accepted.conn_id;
+        let stale_id = current_id.wrapping_add(100);
+
+        // Stale conn_id timer firing or unregistering must not touch current connection.
+        limited.expire_if_pending(accepted.remote_addr(), stale_id);
+        assert!(!*accepted.close_rx.borrow());
+        limited.unregister(accepted.remote_addr(), stale_id);
+        assert_eq!(limited.counts(), (1, 1));
+        assert!(!*accepted.close_rx.borrow());
+
+        // Matching conn_id expires/unregisters cleanly.
+        limited.expire_if_pending(accepted.remote_addr(), current_id);
+        assert!(*accepted.close_rx.borrow());
+        accepted.close();
+        assert_eq!(limited.counts(), (0, 0));
+        limited.close();
     }
 }

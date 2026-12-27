@@ -249,6 +249,7 @@ fn parse_v2_payload(fam_proto: u8, payload: &[u8]) -> io::Result<ProxyHeader> {
             ));
             let src_port = u16::from_be_bytes([payload[8], payload[9]]);
             let dst_port = u16::from_be_bytes([payload[10], payload[11]]);
+            validate_v2_tlvs(&payload[12..])?;
             validate_source(src_ip, src_port)?;
             Ok(ProxyHeader {
                 version: 2,
@@ -272,6 +273,7 @@ fn parse_v2_payload(fam_proto: u8, payload: &[u8]) -> io::Result<ProxyHeader> {
             let dst_ip = IpAddr::V6(Ipv6Addr::from(dst_octets));
             let src_port = u16::from_be_bytes([payload[32], payload[33]]);
             let dst_port = u16::from_be_bytes([payload[34], payload[35]]);
+            validate_v2_tlvs(&payload[36..])?;
             validate_source(src_ip, src_port)?;
             Ok(ProxyHeader {
                 version: 2,
@@ -286,7 +288,29 @@ fn parse_v2_payload(fam_proto: u8, payload: &[u8]) -> io::Result<ProxyHeader> {
     }
 }
 
+fn validate_v2_tlvs(mut tlvs: &[u8]) -> io::Result<()> {
+    while !tlvs.is_empty() {
+        if tlvs.len() < 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated PROXY v2 TLV header",
+            ));
+        }
+        let tlv_len = usize::from(u16::from_be_bytes([tlvs[1], tlvs[2]]));
+        let total = 3 + tlv_len;
+        if tlvs.len() < total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated PROXY v2 TLV value",
+            ));
+        }
+        tlvs = &tlvs[total..];
+    }
+    Ok(())
+}
+
 fn validate_source(ip: IpAddr, port: u16) -> io::Result<()> {
+    let ip = unmap_ip(ip);
     if port == 0 || ip.is_unspecified() || ip.is_multicast() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -356,13 +380,27 @@ impl AsyncWrite for ProxyStream {
     }
 }
 
+struct PendingGuard {
+    pending: Arc<Mutex<HashMap<u64, AbortHandle>>>,
+    id: u64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 /// Bounded, concurrent PROXY protocol listener for a private TLS-terminating
 /// reverse proxy. Public TURN listeners must never use this.
 pub struct ProxyListener {
     local_addr: SocketAddr,
     ready_rx: tokio::sync::Mutex<mpsc::Receiver<ProxyStream>>,
     close_tx: watch::Sender<bool>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     pending: Arc<Mutex<HashMap<u64, AbortHandle>>>,
     accept_task: Mutex<Option<AbortHandle>>,
 }
@@ -392,10 +430,12 @@ impl ProxyListener {
         let (ready_tx, ready_rx) = mpsc::channel::<ProxyStream>(MAX_PROXY_CONCURRENCY);
         let (close_tx, mut close_rx) = watch::channel(false);
         let slots = Arc::new(Semaphore::new(MAX_PROXY_CONCURRENCY));
+        let closed = Arc::new(AtomicBool::new(false));
         let pending: Arc<Mutex<HashMap<u64, AbortHandle>>> = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicU64::new(1));
 
         let pending_accept = Arc::clone(&pending);
+        let closed_accept = Arc::clone(&closed);
         let close_tx_accept = close_tx.clone();
         let accept_task = tokio::spawn(async move {
             loop {
@@ -419,7 +459,7 @@ impl ProxyListener {
                     drop(stream);
                     continue;
                 };
-                if *close_rx.borrow() {
+                if *close_rx.borrow() || closed_accept.load(Ordering::Acquire) {
                     drop(stream);
                     break;
                 }
@@ -427,8 +467,18 @@ impl ProxyListener {
                 let pending_task = Arc::clone(&pending_accept);
                 let ready_tx_task = ready_tx.clone();
                 let mut close_rx_task = close_rx.clone();
+                let mut map = pending_accept.lock().unwrap_or_else(|e| e.into_inner());
+                if closed_accept.load(Ordering::Acquire) {
+                    drop(map);
+                    drop(stream);
+                    break;
+                }
                 let handle = tokio::spawn(async move {
                     let _permit = permit;
+                    let pending_guard = PendingGuard {
+                        pending: pending_task,
+                        id,
+                    };
                     let parse_res = tokio::select! {
                         biased;
                         _ = wait_closed(&mut close_rx_task) => Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")),
@@ -439,10 +489,7 @@ impl ProxyListener {
                             }
                         }
                     };
-                    pending_task
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id);
+                    drop(pending_guard);
                     if let Ok((header, buffered)) = parse_res {
                         let wrapped = ProxyStream {
                             inner: stream,
@@ -457,10 +504,7 @@ impl ProxyListener {
                         }
                     }
                 });
-                pending_accept
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(id, handle.abort_handle());
+                map.insert(id, handle.abort_handle());
             }
         });
 
@@ -468,7 +512,7 @@ impl ProxyListener {
             local_addr,
             ready_rx: tokio::sync::Mutex::new(ready_rx),
             close_tx,
-            closed: AtomicBool::new(false),
+            closed,
             pending,
             accept_task: Mutex::new(Some(accept_task.abort_handle())),
         }))
@@ -530,5 +574,55 @@ async fn wait_closed(rx: &mut watch::Receiver<bool>) {
         if *rx.borrow() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_map_never_leaks_across_fast_and_aborted_headers() {
+        let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy =
+            ProxyListener::with_timeout(raw, &["127.0.0.1".to_owned()], Duration::from_secs(5))
+                .unwrap();
+        let addr = proxy.local_addr();
+
+        // Burst of immediate valid headers + immediate EOFs (fast tasks that
+        // previously raced remove() ahead of insert()).
+        let mut clients = Vec::new();
+        for i in 0..32u16 {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            if i % 2 == 0 {
+                let hdr = format!("PROXY TCP4 192.0.2.10 127.0.0.1 {} 12341\r\n", 40000 + i);
+                c.write_all(hdr.as_bytes()).await.unwrap();
+                clients.push(c);
+            } else {
+                // Immediate close -> parse fails almost instantaneously.
+                drop(c);
+            }
+        }
+        for _ in 0..16 {
+            let _ = tokio::time::timeout(Duration::from_secs(1), proxy.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            proxy.pending.lock().unwrap().is_empty(),
+            "fast proxy tasks leaked entries in pending map"
+        );
+
+        // Slow connection aborted via close() must also leave pending empty.
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"PRO").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        proxy.close();
+        assert!(proxy.pending.lock().unwrap().is_empty());
+        drop(clients);
     }
 }

@@ -132,10 +132,7 @@ impl ChannelManager {
                     auth.change_lifecycle_policy(
                         revision,
                         Box::new(move || {
-                            let _tree = mgr_commit
-                                .tree_mu
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let _tree = mgr_commit.tree_mu.blocking_write();
                             if !mgr_commit.public_pool_needs_work() {
                                 return Err(CommitError::from(AuthError::LifecycleUnchanged));
                             }
@@ -212,5 +209,4 @@ async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
             return;
         }
     }
-    std::future::pending::<()>().await;
 }
