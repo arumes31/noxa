@@ -298,6 +298,36 @@ feature `deterministic-for-parity` outside a dev-dependency.
   (its own `go_json_string`) do not use this crate yet (`rust/BRIDGE.md`,
   "One `encoding/json` for every ported type").
 
+- `noxa-tlscert`: a certificate it makes has the same fields as Go's and
+  its three extensions in another order (names, key usage, extended key
+  usage; Go: key usage, extended key usage, names). The key exchange groups
+  are Go's three in Go's order. A client of rustls sends them in that
+  order; a Go client sends its groups in an order of crypto/tls, whatever
+  its list says (for these three it is the same order). Error
+  texts are Go's where the package or the port's copy of `tls.X509KeyPair`
+  decides; the texts of the system and of the certificate and key parsers
+  are the libraries'. What Go's `x509.ParseCertificate` checks in the version,
+  serial number, signature algorithms, public key and repeated extensions
+  the port checks itself with Go's texts; the rest is x509-parser's (not
+  compared), and its leaf exposes extensions of a version 1 or 2
+  certificate and rejects malformed `[1]`/`[2]`/`[3]` fields on them, which
+  Go skips. `ensure()` loads only keys `aws-lc-rs` signs with (P-256/P-384/P-521,
+  Ed25519, RSA 2048–8192 bits), rejecting matching P-224 or RSA <2048/>8192
+  pairs that Go's `tls.X509KeyPair` accepts. A P-256 coordinate not below p has Go's
+  text of amd64/arm64. Base64 in a PEM file is read strictly, where Go takes
+  a last character with unused bits set. Host names are `&str`.
+- `noxa-speechnames`: a nickname is bytes, the service needs a tokio
+  runtime, a synthesizer is asynchronous and is stopped by dropping its
+  future where Go cancels a context, and Go's nil `*Service` is an
+  `Option` that is `None`. The pronunciation list is read by `serde_json`,
+  which refuses a `\ud800` escape without its other half (Go reads it as
+  U+FFFD); such a list is ignored whole. The mastering multiplies and adds
+  in separate steps on every platform, as Go does on amd64; Go on arm64
+  may fuse them (not measured). An ffmpeg found through a relative entry
+  of `PATH` is refused with the text for "not found". On Windows ffmpeg is
+  looked up with `PATHEXT` as `exec.LookPath` (compiled, not run on
+  Windows), without Go's look into the current folder (`ErrDot`).
+
 ## Verification crates
 
 | Crate | Go unit | Product crate | Cases | State |
@@ -338,9 +368,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only; API provisional (a thread): moves to tokio when the unit is completed (ADR-012) |
 | 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation): moves to tokio and async traits when the unit is completed (ADR-012) |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
-| 0 | `internal/speechnames/` | 505 | C | todo |
+| 0 | `internal/speechnames/` | 505 | C | part (2556 lines): `NewEngine` with the voice of the server image (only there is the blended style checked) and `Open` wait for that image |
 | 0 | `internal/state/` | 855 | C | todo |
-| 0 | `internal/tlscert/` | 256 | C | todo |
+| 0 | `internal/tlscert/` | 256 | C | golden (299 lines) |
 | 0 | `internal/traffic/` | 306 | C | todo |
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
 | 0 | `internal/updatepatch/` | 61 | C | golden (99 lines) |

@@ -3,7 +3,9 @@
 #
 # For every folder rust/golden/<unit>/:
 #   1. gen.go, a Go program that drives the original package, is run and its
-#      output must be golden.txt as committed (a stale file fails).
+#      output must be golden.txt as committed (a stale file fails). It may
+#      leave files for the test in the folder NOXA_GOLDEN_IN: what Go made
+#      on this run and cannot be the same bytes twice (a key pair).
 #   2. The test `golden` of the crate noxa-<unit> is run. It must print how
 #      many lines of golden.txt it repeated, and that must be all of them
 #      and the number in rust/MAP.md.
@@ -14,8 +16,17 @@
 #
 # A lane C unit that rust/MAP.md calls `golden (<n> lines)`, or
 # `part (<n> lines): <what waits>` when only a part of it is ported, must
-# have a folder, and a folder must have such a row. The script starts with
-# a test of itself. Run from anywhere; needs go and cargo.
+# have a folder, and a folder must have such a row.
+#
+# Before the units: the workspace has one TLS crypto provider, aws-lc-rs
+# (ADR-012). The package ring anywhere in `cargo tree` fails, for whatever
+# reason it is there, and so does a rustls without the feature aws_lc_rs.
+#
+# The Unicode tables of noxa-speechnames are the ones Go's unicode package
+# gives: its generator is run and must print the committed file.
+#
+# The script starts with a test of itself. Run from anywhere; needs go and
+# cargo.
 set -euo pipefail
 export LC_ALL=C # the same folder order and file comparison everywhere, as in parity.sh
 unset LANG LC_CTYPE LC_MESSAGES
@@ -67,6 +78,27 @@ repeated() {
   sed -n "s/^\(test golden \.\.\. \)\{0,1\}golden $1: \([0-9]*\) lines\$/\2/p"
 }
 
+# What is wrong with the crypto providers of a workspace, from the lines of
+# `cargo tree -e features --prefix none` on stdin. Nothing when aws-lc-rs
+# is the only one.
+provider_problem() {
+  awk '
+    $1 == "ring" && $2 ~ /^v[0-9]/ { ring = 1 }
+    $1 == "rustls" && $2 ~ /^v[0-9]/ { rustls = 1 }
+    $1 == "rustls" && $2 == "feature" && $3 == "\"aws_lc_rs\"" { aws = 1 }
+    END {
+      if (ring) print "the package ring is in the tree (cargo tree --workspace --target all -i ring shows who asks for it); ADR-012 has aws-lc-rs as the one provider"
+      else if (!rustls) print "no rustls in the tree: the check of the crypto provider reads nothing"
+      else if (!aws) print "rustls is built without its feature aws_lc_rs"
+    }'
+}
+
+# What is wrong with a generated file of a crate, if anything: the
+# generator's output ($1) must be the committed file ($2).
+generated_problem() {
+  cmp -s "$1" "$2" || echo "$2 is not what $3 prints (go run $3 > $2)"
+}
+
 # Self-test: the map is read as meant, and the count of a test is only
 # taken from a line of its own.
 selftest_map=$'| 0 | `internal/a/` | 18 | C | golden (555 lines) |\n| 1 | `internal/b/c/` | 9 | C | todo; later (`x`) |\n| 0 | `cmd/d/` | 1 | C | part (7 lines): the SQL waits |\n| 0 | `internal/e/` | 2 | B | gated |\n| 0 | `internal/f/` | 2 | C | gated |\n text | C | golden (1 lines) |'
@@ -85,7 +117,32 @@ selftest_out=$'running 1 test\ngolden a: 12 lines\ntest x ... ok\n// golden b: 3
 [[ "$(repeated a <<<"$selftest_out")" == 12 && -z "$(repeated b <<<"$selftest_out")" && "$(repeated c <<<"$selftest_out")" == "" ]] &&
   [[ "$(repeated d <<<$'test golden ... golden d: 5 lines\ntest golden ... golden dd: 6 lines\nxtest golden ... golden d: 7 lines')" == 5 ]] ||
   fail "self-test: the count of a test is not read as meant"
+selftest_tree=$'noxa-tlscert v0.7.1 (/x)\nrustls feature "aws_lc_rs"\nrustls v0.23.49\nrustls feature "std"\naws-lc-rs v1.20.0 (*)\nring-compat v0.9.0\nrcgen feature "aws_lc_rs"'
+[[ -z "$(provider_problem <<<"$selftest_tree")" ]] || fail "self-test: a tree with aws-lc-rs alone was refused"
+for tree in "$selftest_tree"$'\nring v0.17.14' "$selftest_tree"$'\nring v0.17.14 (*)' "${selftest_tree/rustls feature \"aws_lc_rs\"/rustls feature \"ring\"}" "${selftest_tree//rustls/rustls-webpki}" 'ring v0.17.14' ''; do
+  [[ -n "$(provider_problem <<<"$tree")" ]] || fail "self-test: a tree with ring, without aws_lc_rs or without rustls was accepted"
+done
+printf 'a\n' >"$work/same" && printf 'a\n' >"$work/same2" && printf 'b\n' >"$work/other" && : >"$work/empty"
+[[ -z "$(generated_problem "$work/same" "$work/same2" gen.go)" ]] || fail "self-test: a generated file that is up to date was refused"
+for other in "$work/other" "$work/empty" "$work/missing"; do
+  [[ -n "$(generated_problem "$work/same" "$other" gen.go)" && -n "$(generated_problem "$other" "$work/same" gen.go)" ]] ||
+    fail "self-test: a generated file that differs, is empty or is missing was accepted"
+done
 [[ $failed -eq 0 ]] || exit 1
+
+tables=rust/crates/noxa-speechnames
+if ! go run "$tables/gen/tables.go" >"$work/tables.rs"; then
+  fail "go run $tables/gen/tables.go failed"
+else
+  problem="$(generated_problem "$work/tables.rs" "$tables/src/tables.rs" "$tables/gen/tables.go")"
+  [[ -z "$problem" ]] || fail "$problem"
+fi
+
+if ! (cd rust && cargo tree --workspace --locked --target all -e features --prefix none) >"$work/tree"; then
+  fail "cargo tree failed"
+fi
+problem="$(provider_problem <"$work/tree")"
+[[ -z "$problem" ]] || fail "$problem"
 
 rows="$(map_rows <rust/MAP.md)"
 [[ -n "$rows" ]] || fail "rust/MAP.md has no lane C rows"
@@ -114,7 +171,8 @@ for dir in rust/golden/*/; do
     fail "$name: $dir needs gen.go and golden.txt"
     continue
   fi
-  if ! go run "$dir/gen.go" >"$work/golden.txt"; then
+  rm -rf "$work/in" "$work/out" && mkdir "$work/in" "$work/out"
+  if ! NOXA_GOLDEN_IN="$work/in" go run "$dir/gen.go" >"$work/golden.txt"; then
     fail "$name: go run $dir/gen.go failed"
     continue
   fi
@@ -133,8 +191,7 @@ for dir in rust/golden/*/; do
     fail "$name: no Rust test reads the golden file ($crate/tests/golden.rs is missing)"
     continue
   fi
-  rm -rf "$work/out" && mkdir "$work/out"
-  if ! (cd rust && NOXA_GOLDEN_OUT="$work/out" cargo test --locked -p "noxa-$name" --test golden -- --nocapture) >"$work/test" 2>&1; then
+  if ! (cd rust && NOXA_GOLDEN_IN="$work/in" NOXA_GOLDEN_OUT="$work/out" cargo test --locked -p "noxa-$name" --test golden -- --nocapture) >"$work/test" 2>&1; then
     tail -n 30 "$work/test"
     fail "$name: the test golden of noxa-$name fails"
     continue

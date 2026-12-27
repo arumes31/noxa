@@ -1,0 +1,33 @@
+[package]
+name = "noxa-speechnames"
+description = "Spoken session names for the client's announcements (port of internal/speechnames)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT OR Apache-2.0.
+sha2 = "0.11"
+# MIT OR Apache-2.0; the pronunciation list.
+serde_json = "1"
+# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (with cap-primitives
+# and rustix); a folder that cannot be left, what Go's os.Root is.
+cap-std = "4"
+# MIT; the background syntheses, their time limit and the child processes.
+tokio = { version = "1.55.0", features = ["rt", "sync", "time", "process"] }
+# MIT.
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+noxa-gocompat-strings = { path = "../noxa-gocompat-strings" }
+
+[target.'cfg(unix)'.dependencies]
+# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; already under cap-std.
+# utimensat for os.Chtimes.
+rustix = { version = "1.1.7", features = ["fs"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util"] }
+
+[lints]
+workspace = true

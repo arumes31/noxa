@@ -1,0 +1,34 @@
+[package]
+name = "noxa-tlscert"
+description = "The self-signed TLS certificate of the control channel (port of internal/tlscert)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Apache-2.0 OR ISC OR MIT. Without the default features, which would add
+# ring: ADR-012 has aws-lc-rs as the one provider. X25519MLKEM768 exists
+# only with the feature aws_lc_rs.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+# MIT OR Apache-2.0; makes the certificate. Its default features have ring.
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs"] }
+# MIT OR Apache-2.0 (nom underneath: MIT); reads a certificate.
+x509-parser = "0.18"
+# MIT OR Apache-2.0; already under x509-parser. The curve arithmetic of strict.rs.
+num-bigint = "0.4"
+# MIT OR Apache-2.0.
+sha2 = "0.11"
+# MIT OR Apache-2.0; the times of a certificate, as x509-parser and rcgen have them.
+time = "0.3"
+# ISC AND (Apache-2.0 OR ISC); aws-lc-sys under it builds the C library
+# AWS-LC (ISC, Apache-2.0, MIT, BSD-3-Clause and others, see ADR-012) and
+# needs a C compiler. Here for the SEC 1 form of the key, which rcgen does
+# not write.
+aws-lc-rs = "1"
+noxa-gocompat-base64 = { path = "../noxa-gocompat-base64" }
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+
+[lints]
+workspace = true
