@@ -794,14 +794,14 @@ Tried by breaking it on purpose (the script must exit 1):
 | The test writes a patch without its last byte | "Go does not take what the port made" |
 | `ring` added to a crate, the lock file updated | "the package ring is in the tree" |
 | The same, the lock file not updated | "cargo tree failed", "no rustls in the tree", and every test fails |
-| The test of `tlscert` is run without `NOXA_GOLDEN_IN` and `NOXA_GOLDEN_OUT` | "golden.txt has 169 lines and the test repeated 'none'" |
+| The test of `tlscert` is run without `NOXA_GOLDEN_IN` and `NOXA_GOLDEN_OUT` | "golden.txt has 299 lines and the test repeated 'none'" |
 | Without `NOXA_GOLDEN_IN` only | the test fails (it writes nothing for Go without Go's files) |
 | `tlscert`: valid one day longer; the key under the label "PRIVATE KEY"; the key file with mode 0644 | the test fails on its own description of the pair |
 | `tlscert`: X25519 before the hybrid group; the provider keeps the default groups of aws-lc-rs | the test fails on the line `curves` |
 | `tlscert`: the test reports another fingerprint than the one of its pair; it does not write `handshakes.txt` | "Go does not take what the port made" |
 | speechnames: one range of `src/tables.rs` changed | "src/tables.rs is not what ... gen/tables.go prints", and the test fails on a `normalize` line |
 | speechnames: the fade divides by 144 and not 143; names compared in lower case and not as `EqualFold`; a timeout is held against the name; `prune` asks `Path::extension` (which has none for a file named `.tmp`); the name of a clip without the language | the test fails, each on a line of its own |
-| speechnames: the last line of `golden.txt` removed; the map says one line less; the row says `golden` | "is stale", "rust/MAP.md says 2221 lines", "lane C has the states ..." |
+| speechnames: the last line of `golden.txt` removed; the map says one line less; the row says `golden` | "is stale", "rust/MAP.md says 2555 lines", "lane C has the states ..." |
 | speechnames: the target level of the mastering one bit off | nothing fails: no 16-bit sample of the clips changes |
 | speechnames: the peak ceiling 0.116 and not 0.115 | the test fails on the clip with the high peak |
 
@@ -1087,7 +1087,7 @@ with `NOXA_GOLDEN_IN` set (`golden.sh` sets it for every unit), leaves them
 in that folder for the test. Without it the test repeats the lines that
 need no file and prints "N of M lines", which `golden.sh` does not take.
 
-`golden.txt` (169 lines):
+`golden.txt` (299 lines):
 
 - 8 lines `fingerprint` and 1 line `curves`.
 - 8 lines `make`: `Ensure` on an empty folder in three layouts (default
@@ -1102,16 +1102,34 @@ need no file and prints "N of M lines", which `golden.sh` does not take.
   CA or not, the names, the extensions sorted with their bytes, the form
   of the key, and that `tls.X509KeyPair` takes the pair. The Rust test
   makes its own pair and must describe it in the same words.
-- 65 lines `load`: files Go made or an operator could bring, loaded by
+- 67 lines `load`: files Go made or an operator could bring, loaded by
   `Ensure`: the key as SEC 1, PKCS #8 and under other labels, RSA,
   Ed25519 and P-384 keys, a chain, text and other blocks around the
   certificate, CRLF, PEM headers, modes, one file of the two missing, a
   folder in the place of a file, a key that is too large or too open, no
   PEM, the files swapped, symbolic links to the files (followed; the mode checked is the target's; a link to nothing is a missing file and no new pair is made), a key of another certificate, an X25519 key,
-  broken DER and broken PEM. An accepted pair has the same description
-  and the fingerprint Go returned; a refused one has the error.
-- 75 lines `expires` and 4 lines `leaf`: `ExpiresBy` one nanosecond
-  before, at and after `NotAfter` for 25 loaded pairs, and what `Leaf`,
+  broken DER and broken PEM (also a block whose END line has a colon,
+  which Go reads as a header and which hides the good block after it),
+  and an RSA key with bytes after its SEQUENCE, which Go ignores. An
+  accepted pair has the same description and the fingerprint Go
+  returned; a refused one has the error.
+- 61 lines `load` `strict-*`, with 46 lines `leaf` for those Go cannot
+  parse: a certificate that is the same bytes on every run (an Ed25519
+  signer of a fixed seed, a P-256 key of a fixed scalar) changed in one
+  place: the version (v1 written, v2, v4), the serial number (negative,
+  zero, not minimal, 20 bytes), different inner and outer signature
+  algorithms, an extension twice, and the public key: EC parameters
+  (another curve, NULL, none, not an OID), unused bits, compressed, empty
+  and infinity points; RSA without NULL, with a modulus or exponent that
+  is zero, negative, not minimal or too large, cut or not a SEQUENCE;
+  Ed25519 short or with parameters; X25519, DSA (valid, zero, without
+  parameters, a key that is not an INTEGER), ML-DSA (valid, short, with
+  parameters) and an unknown algorithm; and on P-224, P-256, P-384 and
+  P-521 a valid point, one off the curve, coordinates not below p and
+  one byte more. What Go checks there, the port checks itself
+  (`src/strict.rs`) with Go's text, and the test wants that text.
+- 96 lines `expires` and 4 other lines `leaf`: `ExpiresBy` one nanosecond
+  before, at and after `NotAfter` for 32 loaded pairs, and what `Leaf`,
   `NotAfter`, `ExpiresBy` and `Fingerprint` say for a chain that is empty
   or not a certificate.
 - 8 lines `handshake`: a TLS 1.3 handshake of two Go endpoints with the
@@ -1124,7 +1142,8 @@ need no file and prints "N of M lines", which `golden.sh` does not take.
   the one of the line: 4588 (X25519MLKEM768) on the two lines where the
   client has it, one of them with X25519 listed first.
 
-`gen.go -verify` reads back the 8 pairs the port made: Go describes each
+`gen.go -verify` reads back the 6 pairs the port made (the last two
+`make` lines are refused and make none): Go describes each
 in the words of its own, with the validity taken from the two times the
 test wrote around its call; `Ensure` loads it and returns the fingerprint
 the port returned; and `handshakes.txt` must have the 16 results.
@@ -1151,12 +1170,23 @@ Differences that stay, each also in the map:
   and sends its key share for another was not tried.
 - Error texts. The text of the package is the same up to the colon. Of
   what follows, the port repeats the texts of `tls.X509KeyPair` it decides
-  itself (not "tls: found unknown private key type in PKCS#8 wrapping" and
-  "tls: unknown public key algorithm", which cannot happen with the key
-  types rustls reads) and the texts for a key file (not a regular file,
-  too open, too large). The texts of the system and of the parsers of
-  certificates and keys are the libraries'; the test wants the same kind
+  itself (not "tls: found unknown private key type in PKCS#8 wrapping",
+  for which rustls has its own reason), "tls: unknown public key
+  algorithm" for a certificate with an X25519, DSA or unknown key, the
+  texts of what `x509.ParseCertificate` refuses and `src/strict.rs`
+  checks, and the texts for a key file (not a regular file,
+  too open, too large). The texts of the system, of the key parsers and
+  of the rest of what x509-parser refuses are the libraries'; the test wants the same kind
   of error there and does not compare the text.
+- `src/strict.rs` checks what Go's `x509.ParseCertificate` checks in the
+  version, the serial number, the two signature algorithms, the public
+  key and extensions written twice. The rest (names, times, the contents
+  of extensions, unique IDs) is x509-parser's, which may take or refuse
+  what Go does not; not compared. The texts for a P-256 coordinate not
+  below p are those of Go on amd64 and arm64 (assembly); elsewhere Go
+  says "invalid P256Element encoding". Go ignores the extensions of a
+  version 1 or 2 certificate; the leaf of the port, from x509-parser, has
+  them (the test reads names of a version 3 leaf only).
 - Base64 in a PEM block is decoded strictly. Go takes a last character
   whose unused bits are set; the port refuses that block.
 - Host names are `&str`; Go takes any bytes. The validity is counted from
@@ -1193,17 +1223,19 @@ with `strings.EqualFold`. Both are tables of the Go release, not of a
 Unicode version a Rust crate picked: `gen/tables.go` prints
 `src/tables.rs` from Go, and `golden.sh` runs it and compares.
 
-`golden.txt` (2224 lines):
+`golden.txt` (2556 lines):
 
-- 1722 lines `normalize` and 12 lines `id` (`Key`): the cases of the Go test;
+- 2021 lines `normalize` and 12 lines `id` (`Key`): the cases of the Go test;
   the duplicate suffix in some 30 forms; spaces, the cut at 32 characters,
   emoji, marks, symbols, digits of other scripts and characters whose
   case folds oddly; some 30 inputs with bytes that are not UTF-8; the two ends
-  of every range of every script Go knows; and the ends, with the
+  of every range of every script Go knows, and for a range with a stride
+  the runes after the first and before the last (not in it) and the
+  second and second to last; and the same, with the
   characters next to them, of every range of what is taken out (Cc, Cf,
   Co, Cs, So, Sk, Me, the variation selectors), of the spaces and of the
   decimal digits.
-- 439 lines `service`: steps on a service with a synthesizer that
+- 472 lines `service`: steps on a service with a synthesizer that
   `gen.go` and the test both have. It answers a triangle wave (no function
   of a math library, so both sides have the same samples) whose shape
   follows the text, fails as the engine or otherwise for texts that start
@@ -1218,10 +1250,15 @@ Unicode version a Rust crate picked: `gen/tables.go` prints
   a name that failed; sixteen syntheses waiting and the seventeenth
   refused; a synthesis that is given up after its 15 seconds (really
   waited, on both sides) and tried again; the pronunciation list in some
-  30 forms, with names that match by case in other scripts; and `Prune` and
+  35 forms (a language twice, which Go replaces and does not merge;
+  bytes that are not UTF-8, one U+FFFD each in Go, also in a cut
+  sequence), with names that match by case in other scripts (the Kelvin
+  sign among them); and `Prune` and
   `Touch` on a folder with old and new clips, leftovers, other files,
   nested folders and links that point out of the folder, to a file in it
-  and nowhere, with the listing of the folder and of the one next to it
+  and nowhere, also links in a language folder that lead with `..` to
+  another file of the clip folder (followed and removed, as Go's
+  `os.Root` does) or out of it (left), with the listing of the folder and of the one next to it
   after each call.
 - 30 lines `engine`: an `Engine` whose tts and ffmpeg are two shell
   scripts that record their arguments: the arguments in order (a text
@@ -1245,6 +1282,9 @@ Differences that stay, each also in the map:
   is asynchronous and is stopped by dropping it.
 - Go's nil `*Service`, which is switched off, is an `Option` that is
   `None`.
+- `ffmpeg` is looked up on Windows with the extensions of `PATHEXT`, as
+  `exec.LookPath`; that code is compiled for Windows and not run, and Go's
+  look into the current folder first (`ErrDot`) is not there.
 - The pronunciation list is read by serde_json. It refuses a string with
   a `\ud800` escape that has no second half, which Go reads as U+FFFD; the
   port then ignores the whole list, as both do for any other error.

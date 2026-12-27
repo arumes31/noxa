@@ -56,6 +56,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -633,6 +634,20 @@ func loads() {
 		data[40] = '!'
 		write(cert(dir), data)
 	})
+	// A block whose END line has a colon is read as a header line.
+	load("pem-colon-end-then-good", func(dir string, der []byte, _ *ecdsa.PrivateKey) {
+		write(cert(dir), append([]byte("-----BEGIN X-----\n-----END A:B-----\n"), block("CERTIFICATE", der)...))
+	})
+	// Go reads an RSA key up to the end of its SEQUENCE and no further.
+	load("rsa-key-then-more", func(dir string, _ []byte, _ *ecdsa.PrivateKey) {
+		k, err := rsa.GenerateKey(rand.Reader, 2048)
+		must(err)
+		outer := children(certificate(&k.PublicKey, k))
+		tbs := children(outer[0])
+		tbs[6] = seq(seq(oid(1, 2, 840, 113549, 1, 1, 1), []byte{5, 0}), bitString(0, append(x509.MarshalPKCS1PublicKey(&k.PublicKey), 0, 0)))
+		write(cert(dir), block("CERTIFICATE", seq(seq(tbs...), outer[1], outer[2])))
+		write(key(dir), block("RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(k)))
+	})
 	load("pem-broken-then-good", func(dir string, der []byte, _ *ecdsa.PrivateKey) {
 		broken := block("CERTIFICATE", der)
 		broken[40] = '!'
@@ -829,6 +844,7 @@ func main() {
 		return
 	}
 	loads()
+	strict()
 	leaves()
 	handshakes()
 }
@@ -866,5 +882,206 @@ func checkHandshakes() {
 	sort.Strings(want)
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		stop("the handshakes of the port with Go:\n%s\nGo with Go:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// --- certificates Go's x509.ParseCertificate or tls.X509KeyPair refuse
+
+// tlv is one DER element.
+func tlv(tag byte, parts ...[]byte) []byte {
+	content := bytes.Join(parts, nil)
+	n := len(content)
+	var length []byte
+	switch {
+	case n < 0x80:
+		length = []byte{byte(n)}
+	case n < 0x100:
+		length = []byte{0x81, byte(n)}
+	default:
+		length = []byte{0x82, byte(n >> 8), byte(n)}
+	}
+	return append(append([]byte{tag}, length...), content...)
+}
+
+func seq(parts ...[]byte) []byte { return tlv(0x30, parts...) }
+
+// children is the elements inside one DER element.
+func children(der []byte) [][]byte {
+	var outer asn1.RawValue
+	_, err := asn1.Unmarshal(der, &outer)
+	must(err)
+	var out [][]byte
+	for rest := outer.Bytes; len(rest) > 0; {
+		var v asn1.RawValue
+		rest, err = asn1.Unmarshal(rest, &v)
+		must(err)
+		out = append(out, v.FullBytes)
+	}
+	return out
+}
+
+func oid(ids ...int) []byte {
+	der, err := asn1.Marshal(asn1.ObjectIdentifier(ids))
+	must(err)
+	return der
+}
+
+func bitString(unused byte, data []byte) []byte { return tlv(3, append([]byte{unused}, data...)) }
+
+func integer(n *big.Int) []byte {
+	der, err := asn1.Marshal(n)
+	must(err)
+	return der
+}
+
+// fixedKey is a key of a curve that is the same on every run.
+func fixedKey(curve elliptic.Curve, size int) *ecdsa.PrivateKey {
+	scalar := bytes.Repeat([]byte{7}, size)
+	scalar[0] = 0 // below the order of P-521 too
+	k, err := ecdsa.ParseRawPrivateKey(curve, scalar)
+	must(err)
+	return k
+}
+
+// variant is a certificate of fixedKey(P256) changed in one place. It is
+// signed with an Ed25519 key of a fixed seed, so it is the same bytes on
+// every run; the changes break the signature, which nobody checks.
+type variant struct {
+	name string
+	der  []byte
+}
+
+func variants() []variant {
+	key := fixedKey(elliptic.P256(), 32)
+	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(7),
+		Subject:      pkix.Name{CommonName: "a fixed certificate"},
+		NotBefore:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:     time.Date(2036, 1, 1, 0, 0, 0, 0, time.UTC),
+		DNSNames:     []string{"noxa.test"},
+	}
+	base, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, signer)
+	must(err)
+	outer := children(base)
+	tbs := children(outer[0])
+	build := func(change func(tbs [][]byte) [][]byte) []byte {
+		return seq(seq(change(append([][]byte(nil), tbs...))...), outer[1], outer[2])
+	}
+	withSPKI := func(spki []byte) []byte {
+		return build(func(t [][]byte) [][]byte { t[6] = spki; return t })
+	}
+	point := func(k *ecdsa.PrivateKey) []byte {
+		data, err := k.PublicKey.Bytes()
+		must(err)
+		return data
+	}
+	ec := oid(1, 2, 840, 10045, 2, 1)
+	ecSPKI := func(curve []byte, data []byte) []byte { return withSPKI(seq(seq(ec, curve), bitString(0, data))) }
+	p256 := point(key)
+	rsaOID := oid(1, 2, 840, 113549, 1, 1, 1)
+	null := []byte{5, 0}
+	rsaKey := func(n, e *big.Int) []byte { return seq(integer(n), integer(e)) }
+	modulus := new(big.Int).Lsh(big.NewInt(1), 1000)
+	modulus.Add(modulus, big.NewInt(1))
+	exts := children(tbs[7])
+	list := children(exts[0])
+
+	out := []variant{
+		{"fixed", base},
+		{"v4", build(func(t [][]byte) [][]byte { t[0] = []byte{0xa0, 3, 2, 1, 3}; return t })},
+		{"v1-written", build(func(t [][]byte) [][]byte { t[0] = []byte{0xa0, 3, 2, 1, 0}; return t })},
+		{"v2", build(func(t [][]byte) [][]byte { t[0] = []byte{0xa0, 3, 2, 1, 1}; return t })},
+		{"serial-negative", build(func(t [][]byte) [][]byte { t[1] = []byte{2, 1, 0xf9}; return t })},
+		{"serial-zero", build(func(t [][]byte) [][]byte { t[1] = []byte{2, 1, 0}; return t })},
+		{"serial-not-minimal", build(func(t [][]byte) [][]byte { t[1] = []byte{2, 2, 0, 7}; return t })},
+		{"serial-20-bytes", build(func(t [][]byte) [][]byte { t[1] = tlv(2, bytes.Repeat([]byte{0x7f}, 20)); return t })},
+		{"signature-algorithms-differ", build(func(t [][]byte) [][]byte { t[2] = seq(oid(1, 2, 840, 10045, 4, 3, 2)); return t })},
+		{"extension-twice", build(func(t [][]byte) [][]byte {
+			t[7] = tlv(0xa3, seq(append(list, list[len(list)-1])...))
+			return t
+		})},
+		{"ec-secp256k1", ecSPKI(oid(1, 3, 132, 0, 10), p256)},
+		{"ec-p384-named", ecSPKI(oid(1, 3, 132, 0, 34), p256)},
+		{"ec-null", ecSPKI(null, p256)},
+		{"ec-no-parameters", withSPKI(seq(seq(ec), bitString(0, p256)))},
+		{"ec-parameters-not-oid", ecSPKI(tlv(6), p256)},
+		{"ec-unused-bits", withSPKI(seq(seq(ec, oid(1, 2, 840, 10045, 3, 1, 7)), bitString(1, p256)))},
+		{"ec-unused-bits-zero", withSPKI(seq(seq(ec, oid(1, 2, 840, 10045, 3, 1, 7)), bitString(1, append(p256, 0))))},
+		{"ec-compressed", ecSPKI(oid(1, 2, 840, 10045, 3, 1, 7), append([]byte{2 + p256[64]&1}, p256[1:33]...))},
+		{"ec-empty", ecSPKI(oid(1, 2, 840, 10045, 3, 1, 7), nil)},
+		{"ec-infinity", ecSPKI(oid(1, 2, 840, 10045, 3, 1, 7), []byte{0})},
+		{"rsa-no-null", withSPKI(seq(seq(rsaOID), bitString(0, rsaKey(modulus, big.NewInt(65537)))))},
+		{"rsa-negative-modulus", withSPKI(seq(seq(rsaOID, null), bitString(0, rsaKey(big.NewInt(-5), big.NewInt(65537)))))},
+		{"rsa-zero-modulus", withSPKI(seq(seq(rsaOID, null), bitString(0, rsaKey(big.NewInt(0), big.NewInt(65537)))))},
+		{"rsa-zero-exponent", withSPKI(seq(seq(rsaOID, null), bitString(0, rsaKey(modulus, big.NewInt(0)))))},
+		{"rsa-huge-exponent", withSPKI(seq(seq(rsaOID, null), bitString(0, rsaKey(modulus, new(big.Int).Lsh(big.NewInt(1), 64)))))},
+		{"rsa-modulus-not-minimal", withSPKI(seq(seq(rsaOID, null), bitString(0, seq([]byte{2, 2, 0, 5}, integer(big.NewInt(3))))))},
+		{"rsa-cut", withSPKI(seq(seq(rsaOID, null), bitString(0, rsaKey(modulus, big.NewInt(3))[:5])))},
+		{"rsa-not-sequence", withSPKI(seq(seq(rsaOID, null), bitString(0, integer(modulus))))},
+		{"ed25519-short", withSPKI(seq(seq(oid(1, 3, 101, 112)), bitString(0, make([]byte, 31))))},
+		{"ed25519-parameters", withSPKI(seq(seq(oid(1, 3, 101, 112), null), bitString(0, make([]byte, 32))))},
+		{"x25519", withSPKI(seq(seq(oid(1, 3, 101, 110)), bitString(0, bytes.Repeat([]byte{5}, 32))))},
+		{"x25519-short", withSPKI(seq(seq(oid(1, 3, 101, 110)), bitString(0, bytes.Repeat([]byte{5}, 31))))},
+		{"x25519-parameters", withSPKI(seq(seq(oid(1, 3, 101, 110), null), bitString(0, bytes.Repeat([]byte{5}, 32))))},
+		{"dsa", withSPKI(seq(seq(oid(1, 2, 840, 10040, 4, 1), seq(integer(big.NewInt(23)), integer(big.NewInt(11)), integer(big.NewInt(4)))), bitString(0, integer(big.NewInt(8)))))},
+		{"dsa-zero", withSPKI(seq(seq(oid(1, 2, 840, 10040, 4, 1), seq(integer(big.NewInt(23)), integer(big.NewInt(0)), integer(big.NewInt(4)))), bitString(0, integer(big.NewInt(8)))))},
+		{"dsa-no-parameters", withSPKI(seq(seq(oid(1, 2, 840, 10040, 4, 1)), bitString(0, integer(big.NewInt(8)))))},
+		{"dsa-key-not-integer", withSPKI(seq(seq(oid(1, 2, 840, 10040, 4, 1), seq(integer(big.NewInt(23)), integer(big.NewInt(11)), integer(big.NewInt(4)))), bitString(0, null)))},
+		{"mldsa44", withSPKI(seq(seq(oid(2, 16, 840, 1, 101, 3, 4, 3, 17)), bitString(0, make([]byte, 1312))))},
+		{"mldsa65-short", withSPKI(seq(seq(oid(2, 16, 840, 1, 101, 3, 4, 3, 18)), bitString(0, make([]byte, 1312))))},
+		{"mldsa87-parameters", withSPKI(seq(seq(oid(2, 16, 840, 1, 101, 3, 4, 3, 19), null), bitString(0, make([]byte, 2592))))},
+		{"unknown-algorithm", withSPKI(seq(seq(oid(1, 2, 3, 4)), bitString(0, p256)))},
+	}
+	for _, curve := range []struct {
+		name  string
+		curve elliptic.Curve
+		size  int
+		oid   []byte
+	}{
+		{"p224", elliptic.P224(), 28, oid(1, 3, 132, 0, 33)},
+		{"p256", elliptic.P256(), 32, oid(1, 2, 840, 10045, 3, 1, 7)},
+		{"p384", elliptic.P384(), 48, oid(1, 3, 132, 0, 34)},
+		{"p521", elliptic.P521(), 66, oid(1, 3, 132, 0, 35)},
+	} {
+		good := point(fixedKey(curve.curve, curve.size))
+		offCurve := append([]byte(nil), good...)
+		offCurve[len(offCurve)-1] ^= 1
+		xTooLarge := append([]byte(nil), good...)
+		copy(xTooLarge[1:1+curve.size], bytes.Repeat([]byte{0xff}, curve.size))
+		yTooLarge := append([]byte(nil), good...)
+		copy(yTooLarge[1+curve.size:], bytes.Repeat([]byte{0xff}, curve.size))
+		out = append(out,
+			variant{curve.name, ecSPKI(curve.oid, good)},
+			variant{curve.name + "-off-curve", ecSPKI(curve.oid, offCurve)},
+			variant{curve.name + "-x-too-large", ecSPKI(curve.oid, xTooLarge)},
+			variant{curve.name + "-y-too-large", ecSPKI(curve.oid, yTooLarge)},
+			variant{curve.name + "-one-byte-more", ecSPKI(curve.oid, append(good, 0))},
+		)
+	}
+	return out
+}
+
+// strict prints, for each variant, what Ensure answers with fixedKey(P256)
+// as the key, and, for each Go cannot parse, what Leaf and the functions
+// on top of it say.
+func strict() {
+	key, err := x509.MarshalECPrivateKey(fixedKey(elliptic.P256(), 32))
+	must(err)
+	for _, v := range variants() {
+		load("strict-"+v.name, func(dir string, _ []byte, _ *ecdsa.PrivateKey) {
+			write(filepath.Join(dir, "cert.pem"), block("CERTIFICATE", v.der))
+			write(filepath.Join(dir, "key.pem"), block("EC PRIVATE KEY", key))
+		})
+		cert := &tls.Certificate{Certificate: [][]byte{v.der}}
+		if _, err := tlscert.Leaf(cert); err != nil {
+			_, err2 := tlscert.NotAfter(cert)
+			_, err3 := tlscert.ExpiresBy(cert, time.Now())
+			_, err4 := tlscert.Fingerprint(cert)
+			if err2 == nil || err3 == nil || err4 == nil || err.Error() != err2.Error() || err.Error() != err3.Error() || err.Error() != err4.Error() {
+				panic("Leaf, NotAfter, ExpiresBy and Fingerprint do not refuse alike")
+			}
+			line("leaf", "strict-"+v.name, hex.EncodeToString(v.der), "=>", failure(err, "\x00"))
+		}
 	}
 }

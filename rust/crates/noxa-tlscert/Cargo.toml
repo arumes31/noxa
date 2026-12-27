@@ -16,6 +16,8 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs"] }
 # MIT OR Apache-2.0 (nom underneath: MIT); reads a certificate.
 x509-parser = "0.18"
+# MIT OR Apache-2.0; already under x509-parser. The curve arithmetic of strict.rs.
+num-bigint = "0.4"
 # MIT OR Apache-2.0.
 sha2 = "0.11"
 # MIT OR Apache-2.0; the times of a certificate, as x509-parser and rcgen have them.

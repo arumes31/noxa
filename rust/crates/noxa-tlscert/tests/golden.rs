@@ -297,6 +297,26 @@ fn describe(base: &Path, cert_file: &Path, key_file: &Path, from: i64, to: i64) 
     out.join(" ")
 }
 
+/// The beginnings of Go's texts for what src/strict.rs checks.
+const OWN_CHECKS: &[&str] = &[
+    "x509: invalid version",
+    "x509: malformed version",
+    "x509: malformed serial number",
+    "x509: negative serial number",
+    "x509: inner and outer",
+    "x509: malformed subjectPublicKey",
+    "x509: certificate contains duplicate extension",
+    "x509: RSA",
+    "x509: invalid RSA",
+    "x509: invalid ECDSA",
+    "x509: unsupported elliptic curve",
+    "x509: Ed25519",
+    "x509: wrong Ed25519",
+    "x509: ML-DSA",
+    "x509: invalid DSA",
+    "x509: zero or negative DSA",
+];
+
 /// Compares an error with the two halves Go printed. The first half is
 /// the text of the package. The second is compared where the port decides
 /// the same thing itself; where a library or the system does, the kind of
@@ -323,11 +343,17 @@ fn same_error(error: &Error, own: &str, inner: &str, dir: &Path, line: usize) {
         | Error::ReadCertificate(error) => system(error),
         Error::ReadKey(KeyFileError::Io(error)) => system(error),
         Error::ReadKey(_) | Error::NoChain => assert_eq!(rest, inner, "line {line}"),
+        // What the port checks itself (src/strict.rs) has Go's text; what
+        // x509-parser refuses has its own after "x509: ".
         Error::Pair(PairError::Certificate(_)) | Error::ParseLeaf(_) => {
-            assert!(
-                inner.starts_with("x509: "),
-                "line {line}: Go says {inner:?}"
-            );
+            if rest != inner {
+                assert!(
+                    inner.starts_with("x509: ")
+                        && rest.starts_with("x509: ")
+                        && !OWN_CHECKS.iter().any(|own| inner.starts_with(own)),
+                    "line {line}: Go says {inner:?}, the port {rest:?}"
+                );
+            }
         }
         // Go names what its ASN.1 reader found, or says that the key is of
         // a kind crypto/tls does not use; the port has one text for a key
@@ -559,6 +585,13 @@ fn every_line_of_the_golden_file() {
                                 _ => None,
                             })
                             .collect();
+                        // Go reads the extensions of a version 3
+                        // certificate only; x509-parser of any (rust/MAP.md).
+                        let names = if leaf.version().0 == 2 {
+                            names
+                        } else {
+                            Vec::new()
+                        };
                         let got = format!(
                             "chain={} subject={} names={} signer={key}",
                             cert.chain.len(),

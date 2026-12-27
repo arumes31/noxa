@@ -226,7 +226,7 @@ impl Run {
     async fn settle(&self, language: &str, nickname: &[u8]) -> String {
         let start = std::time::Instant::now();
         loop {
-            let (key, answer) = self.service.clip(language, nickname, Some(&|| false));
+            let (_, answer) = self.service.clip(language, nickname, Some(&|| false));
             if answer != Err(Error::Pending) {
                 // Once more, as gen.go does: the first answer can still see
                 // the service on while the synthesis that turns it off ends.

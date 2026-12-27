@@ -28,6 +28,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 mod pair;
 mod pem;
+mod strict;
 
 pub use pair::PairError;
 
@@ -97,9 +98,12 @@ impl Certificate {
 pub fn leaf<'a>(chain: &'a [CertificateDer<'_>]) -> Result<X509Certificate<'a>, Error> {
     let first = chain.first().ok_or(Error::NoChain)?;
     match X509Certificate::from_der(first) {
-        Ok(([], leaf)) => Ok(leaf),
-        Ok(_) => Err(Error::ParseLeaf("trailing data".into())),
-        Err(error) => Err(Error::ParseLeaf(error.to_string())),
+        Ok(([], leaf)) => {
+            strict::check(first).map_err(Error::ParseLeaf)?;
+            Ok(leaf)
+        }
+        Ok(_) => Err(Error::ParseLeaf("x509: trailing data".into())),
+        Err(error) => Err(Error::ParseLeaf(format!("x509: {error}"))),
     }
 }
 
@@ -429,15 +433,21 @@ fn stage(path: &Path, data: &[u8], mode: u32) -> io::Result<Staged> {
             Err(error) => return Err(error),
         };
         let staged = Staged(temp);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode; // Windows has no POSIX modes; the file inherits its ACL.
-        file.write_all(data)?;
-        file.sync_all()?;
+        let written = (|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            #[cfg(not(unix))]
+            let _ = mode; // Windows has no POSIX modes; the file inherits its ACL.
+            file.write_all(data)?;
+            file.sync_all()
+        })();
+        // Closed before a failure removes it, as Go does: Windows cannot
+        // remove a file that is open.
+        drop(file);
+        written?;
         return Ok(staged);
     }
 }

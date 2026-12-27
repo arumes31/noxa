@@ -80,17 +80,43 @@ pub struct Engine {
 }
 
 /// The first `ffmpeg` in the search path that is a file and may be run,
-/// as Go's `exec.LookPath` on Unix. One found in a folder that is not
-/// absolute is refused, as in Go.
+/// as Go's `exec.LookPath`: on Unix one with an execute bit, on Windows
+/// `ffmpeg` with each extension of `PATHEXT`. One found in a folder that
+/// is not absolute is refused, as in Go.
 fn find_ffmpeg(search: Option<&OsStr>) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let names = ["ffmpeg"];
+    #[cfg(windows)]
+    let names: Vec<String> = {
+        // Go's pathExt.
+        let exts = std::env::var("PATHEXT").unwrap_or_default().to_lowercase();
+        let mut exts: Vec<String> = exts
+            .split(';')
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| {
+                if ext.starts_with('.') {
+                    ext.to_owned()
+                } else {
+                    format!(".{ext}")
+                }
+            })
+            .collect();
+        if exts.is_empty() {
+            exts = [".com", ".exe", ".bat", ".cmd"].map(str::to_owned).to_vec();
+        }
+        exts.iter().map(|ext| format!("ffmpeg{ext}")).collect()
+    };
     let found = std::env::split_paths(search?)
-        .map(|dir| dir.join("ffmpeg"))
+        // Go skips an empty entry on Windows; on Unix it is the current
+        // folder, which is refused below.
+        .filter(|dir| cfg!(unix) || !dir.as_os_str().is_empty())
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|path| {
             fs::metadata(path).is_ok_and(|found| {
                 #[cfg(unix)]
                 let runs =
                     std::os::unix::fs::PermissionsExt::mode(&found.permissions()) & 0o111 != 0;
-                #[cfg(not(unix))]
+                #[cfg(windows)]
                 let runs = true;
                 !found.is_dir() && runs
             })

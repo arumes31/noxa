@@ -118,12 +118,60 @@ pub fn open(dir: &Path) -> Option<Service<Engine>> {
     }
 }
 
-/// Go's `os.Chtimes(path, now, now)`, errors ignored.
+/// Go's `os.Chtimes(path, now, now)`, errors ignored: `utimensat` on the
+/// path, so a clip that may not be written to is touched too.
+#[cfg(unix)]
 fn touch(path: &Path) {
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+    let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
+        return;
+    };
+    let now = Timespec {
+        tv_sec: i64::try_from(now.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: now.subsec_nanos().into(),
+    };
+    let times = Timestamps {
+        last_access: now,
+        last_modification: now,
+    };
+    let _ = utimensat(CWD, path, &times, AtFlags::empty());
+}
+
+/// Go's `os.Chtimes(path, now, now)`, errors ignored: Go opens the file
+/// for its attributes only.
+#[cfg(windows)]
+fn touch(path: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let now = SystemTime::now();
     let times = fs::FileTimes::new().set_accessed(now).set_modified(now);
-    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+    if let Ok(file) = fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+    {
         let _ = file.set_times(times);
+    }
+}
+
+/// Bytes as Go's JSON decoder reads them inside a string: each byte that
+/// is not part of a UTF-8 character is one U+FFFD, also in a cut sequence.
+fn go_lossy(mut data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len());
+    loop {
+        match std::str::from_utf8(data) {
+            Ok(rest) => {
+                out.push_str(rest);
+                return out;
+            }
+            Err(error) => {
+                let (valid, rest) = data.split_at(error.valid_up_to());
+                out.push_str(std::str::from_utf8(valid).expect("valid"));
+                out.push(char::REPLACEMENT_CHARACTER);
+                data = &rest[1..];
+            }
+        }
     }
 }
 
@@ -166,10 +214,11 @@ impl<S: Synthesizer> Service<S> {
         let Ok(data) = fs::read(self.inner.dir.join(PRONUNCIATIONS_FILE)) else {
             return plain();
         };
-        // Go's decoder reads a byte that is not UTF-8 inside a string as
-        // U+FFFD; `normalize` takes that out again.
+        // Go's decoder reads each byte that is not UTF-8 inside a string
+        // as U+FFFD; `normalize` takes that out again. A language written
+        // twice is replaced, in Go as in serde_json.
         type List = HashMap<String, Option<HashMap<String, Option<String>>>>;
-        let list: Option<List> = match serde_json::from_str(&String::from_utf8_lossy(&data)) {
+        let list: Option<List> = match serde_json::from_str(&go_lossy(&data)) {
             Ok(list) => list,
             Err(error) => {
                 tracing::debug!(%error, "spoken names: pronunciation list ignored");
@@ -313,15 +362,19 @@ impl<S: Synthesizer> Service<S> {
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
             Ok(entries)
         };
-        let mut folders = vec![(sorted(&root)?, root)];
-        while let Some((entries, folder)) = folders.last_mut() {
+        // Each folder with its path in the clip folder: a file is looked at
+        // and removed by that path from the clip folder, as Go's os.Root
+        // does, so a link in a folder may lead to another one.
+        let mut folders = vec![(sorted(&root)?, PathBuf::new())];
+        while let Some((entries, at)) = folders.last_mut() {
             let Some(entry) = entries.pop() else {
                 folders.pop();
                 continue;
             };
+            let path = at.join(entry.file_name());
             if entry.file_type()?.is_dir() {
                 let inner = entry.open_dir()?;
-                folders.push((sorted(&inner)?, inner));
+                folders.push((sorted(&inner)?, path));
                 continue;
             }
             tokio::task::yield_now().await;
@@ -333,13 +386,13 @@ impl<S: Synthesizer> Service<S> {
             let _writing = self.inner.state.write().expect("lock");
             // A fresh look under the lock: a clip used since the folder
             // was listed stays.
-            let used = folder.metadata(&name).and_then(|found| found.modified());
+            let used = root.metadata(&path).and_then(|found| found.modified());
             if let Ok(used) = used
                 && now
                     .duration_since(used.into_std())
                     .is_ok_and(|unused| unused > RETENTION)
             {
-                folder.remove_file(&name)?;
+                root.remove_file(&path)?;
             }
         }
         Ok(())

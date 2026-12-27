@@ -21,6 +21,11 @@ tokio = { version = "1.55.0", features = ["rt", "sync", "time", "process"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 noxa-gocompat-strings = { path = "../noxa-gocompat-strings" }
 
+[target.'cfg(unix)'.dependencies]
+# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; already under cap-std.
+# utimensat for os.Chtimes.
+rustix = { version = "1.1.7", features = ["fs"] }
+
 [dev-dependencies]
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util"] }
 

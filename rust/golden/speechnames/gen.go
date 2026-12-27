@@ -105,17 +105,23 @@ func normalize(nickname string) {
 }
 
 // bounds prints, for every range of a table, a name with its first and
-// last rune and a name with the runes next to them.
+// last rune and a name with the runes next to them. A range with a stride
+// has gaps: the runes after its first and before its last, which are not
+// in it, and its second and second to last, which are.
 func bounds(table *unicode.RangeTable) {
-	each := func(lo, hi rune) {
+	each := func(lo, hi, stride rune) {
 		normalize("x" + string(lo) + "y" + string(hi) + "z")
 		normalize("x" + string(lo-1) + "y" + string(hi+1) + "z")
+		if stride > 1 {
+			normalize("x" + string(lo+1) + "y" + string(hi-1) + "z")
+			normalize("x" + string(lo+stride) + "y" + string(hi-stride) + "z")
+		}
 	}
 	for _, r := range table.R16 {
-		each(rune(r.Lo), rune(r.Hi))
+		each(rune(r.Lo), rune(r.Hi), rune(r.Stride))
 	}
 	for _, r := range table.R32 {
-		each(rune(r.Lo), rune(r.Hi))
+		each(rune(r.Lo), rune(r.Hi), rune(r.Stride))
 	}
 }
 
@@ -162,11 +168,18 @@ func names() {
 	sort.Strings(scripts)
 	for _, name := range scripts {
 		table := unicode.Scripts[name]
+		each := func(lo, hi, stride rune) {
+			normalize(string(lo) + string(hi))
+			if stride > 1 {
+				normalize(string(lo+1) + string(hi-1))
+				normalize(string(lo+stride) + string(hi-stride))
+			}
+		}
 		for _, r := range table.R16 {
-			normalize(string(rune(r.Lo)) + string(rune(r.Hi)))
+			each(rune(r.Lo), rune(r.Hi), rune(r.Stride))
 		}
 		for _, r := range table.R32 {
-			normalize(string(rune(r.Lo)) + string(rune(r.Hi)))
+			each(rune(r.Lo), rune(r.Hi), rune(r.Stride))
 		}
 	}
 	// The ends of every range of what is taken out and of the spaces.
@@ -554,14 +567,18 @@ func service() {
 		`{"de": {"Dave": "D` + "\xff" + `iv"}}`, `{"de": {"Da` + "\xff" + `ve": "Sieben"}}`, `{"de": {"Dave": "Acht\u00e4\ud83d\udd25"}}`, `{"de": {"🔥Dave": "Neun"}}`,
 		`{"de": {"dave": "Zehn"}, "en": {"DAVE": "Ten"}}`, `{"de": {"Dave": "` + strings.Repeat("Elf ", 20) + `"}}`, `{"de": {"Dave": {"a": "b"}}}`, `{"de": ["Dave"]}`,
 		`{"de": {"Dave": "Eins"}, "en": 5}`, `{"de": {"DAVE": "B", "dave": "C", "Dave": "A", "dAVE": "🔥"}}`,
+		// A language twice: merged or replaced. Bytes that are not UTF-8,
+		// one U+FFFD each or one for a cut sequence.
+		`{"de": {"Dave": "Eins"}, "de": {"Other": "Zwei"}}`, `{"de": {"Other": "Zwei"}, "de": {"Dave": "Eins"}}`, `{"de": {"Dave": "Eins"}, "de": null}`,
+		`{"de": {"Dave` + "\xff" + `": "Eins", "Dave` + "\xe2\x82" + `": "Zwei"}}`, `{"de": {"Dave` + "\xe2\x82\xff" + `": "Eins", "Dave` + "\xff\xff\xff" + `": "Zwei"}}`,
 	} {
 		r.list(body)
 		r.make("de", "Dave")
 		r.make("en", "Dave")
 	}
 	// Case in other scripts, as strings.EqualFold has it.
-	r.list(`{"de": {"STRASSE": "eins", "ÄNNA": "zwei", "ſam": "drei", "Kelvin": "vier", "ΣΊΣΥΦΟΣ": "fünf", "İstanbul": "sechs", "ǅemal": "sieben", "ΐ": "acht"}}`)
-	for _, nickname := range []string{"Straße", "strasse", "änna", "Änna", "sam", "Sam", "SAM", "kelvin", "Kelvin", "σίσυφος", "σίσυφοσ", "istanbul", "i\u0307stanbul", "ıstanbul", "ǆemal", "Ǆemal", "ΐ", "ΐ"} {
+	r.list(`{"de": {"STRASSE": "eins", "ÄNNA": "zwei", "ſam": "drei", "\u212aelvin": "vier", "ΣΊΣΥΦΟΣ": "fünf", "İstanbul": "sechs", "ǅemal": "sieben", "ΐ": "acht"}}`)
+	for _, nickname := range []string{"Straße", "strasse", "änna", "Änna", "sam", "Sam", "SAM", "kelvin", "Kelvin", "\u212aelvin", "σίσυφος", "σίσυφοσ", "istanbul", "i\u0307stanbul", "ıstanbul", "ǆemal", "Ǆemal", "ΐ", "\u1fd3"} {
 		r.make("de", nickname)
 	}
 	r.list("")
@@ -600,6 +617,13 @@ func service() {
 	r.link("gone.wav", "nowhere.wav")
 	r.link("in.wav", "old.wav")
 	r.link("in-fresh.wav", "fr/kept.wav")
+	// Links in a folder are followed from the folder, inside the clip folder.
+	r.link("de/up.wav", "../old.wav")
+	r.link("de/up-fresh.wav", "../fr/kept.wav")
+	r.link("de/across.wav", "../en/"+english+".wav")
+	r.link("de/out.wav", "../../outside/old.wav")
+	r.link("fr/deep/er/up.wav", "../../../old.wav")
+	r.link("fr/deep/er/up-fresh.wav", "../../kept.wav")
 	r.touch("Touched#2")
 	r.touch("Listed")
 	r.touch("🔥")

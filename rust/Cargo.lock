@@ -827,6 +827,7 @@ version = "0.7.1"
 dependencies = [
  "cap-std",
  "noxa-gocompat-strings",
+ "rustix",
  "serde_json",
  "sha2",
  "tokio",
@@ -840,6 +841,7 @@ dependencies = [
  "aws-lc-rs",
  "noxa-gocompat-base64",
  "noxa-gocompat-strconv",
+ "num-bigint",
  "rcgen",
  "rustls",
  "sha2",
