@@ -510,6 +510,33 @@ impl QrMatrix {
                 }
             }
         }
+        // Rule 3: finder-like patterns 10111010000 or 00001011101 (+40 each).
+        const PAT_A: [bool; 11] = [
+            true, false, true, true, true, false, true, false, false, false, false,
+        ];
+        const PAT_B: [bool; 11] = [
+            false, false, false, false, true, false, true, true, true, false, true,
+        ];
+        if s >= 11 {
+            for y in 0..s {
+                for x in 0..=(s - 11) {
+                    if (0..11).all(|k| self.get(x + k, y) == PAT_A[k])
+                        || (0..11).all(|k| self.get(x + k, y) == PAT_B[k])
+                    {
+                        penalty += 40;
+                    }
+                }
+            }
+            for x in 0..s {
+                for y in 0..=(s - 11) {
+                    if (0..11).all(|k| self.get(x, y + k) == PAT_A[k])
+                        || (0..11).all(|k| self.get(x, y + k) == PAT_B[k])
+                    {
+                        penalty += 40;
+                    }
+                }
+            }
+        }
         // Rule 4: dark ratio balance.
         let dark = self.modules.iter().filter(|&&m| m).count();
         let total = s * s;

@@ -1715,3 +1715,57 @@ fn secret_types_redact_debug_output() {
     assert!(!prep_dbg.contains("req-account-secret"));
     assert!(!prep_dbg.contains("req-server-secret"));
 }
+
+#[test]
+fn coderabbit_wave7a_regressions_identities_log_redaction_and_hue() {
+    // 1. overlay_blue_color handles i32::MIN without overflow.
+    assert_eq!(overlay_blue_color(i32::MIN), "#36ffe0");
+
+    // 2. list_identities updates active_identity_id() to the resolved identity.
+    let dir = TempDir::new("id-active-sync");
+    let mgr = IdentityManager::new(dir.path(), "", "off", Some(MockProtector::new(false)));
+    assert_eq!(mgr.active_identity_id(), "");
+    let rows = mgr.list_identities();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(mgr.active_identity_id(), rows[0].id);
+
+    // 3. Concurrent create_identity across two separate IdentityManager instances
+    //    produces distinct files instead of overwriting the same stem.
+    let dir2 = TempDir::new("id-concurrent-create");
+    let d1 = dir2.path().to_path_buf();
+    let d2 = dir2.path().to_path_buf();
+    let t1 = std::thread::spawn(move || {
+        let m = IdentityManager::new(&d1, "", "off", Some(MockProtector::new(false)));
+        m.create_identity("Work").unwrap()
+    });
+    let t2 = std::thread::spawn(move || {
+        let m = IdentityManager::new(&d2, "", "off", Some(MockProtector::new(false)));
+        m.create_identity("Work").unwrap()
+    });
+    let s1 = t1.join().unwrap();
+    let s2 = t2.join().unwrap();
+    assert_ne!(
+        s1, s2,
+        "concurrent create_identity across managers must allocate distinct stems"
+    );
+
+    // 4. DailyLogWriter redacts secrets split across two Write::write calls.
+    let log_dir = TempDir::new("log-split-redact");
+    let fixed = OffsetDateTime::from_unix_timestamp(1_785_585_600).unwrap();
+    let mut writer =
+        DailyLogWriter::with_clock(log_dir.path(), "split.log", Arc::new(move || fixed)).unwrap();
+    writer.write_all(b"GET /app?token=").unwrap();
+    writer.write_all(b"opaque_secret_value\n").unwrap();
+    writer.close().unwrap();
+    let persisted = fs::read_to_string(log_dir.path().join("split.log")).unwrap();
+    assert!(
+        !persisted.contains("opaque_secret_value"),
+        "secret split across write boundaries leaked: {persisted}"
+    );
+    assert!(persisted.contains("?token=[redacted]"));
+
+    // 5. Repeated http:// tokens without /link# scan in linear time.
+    let spam = "http://".repeat(10_000);
+    let out = redact_log_secrets(spam.as_bytes());
+    assert_eq!(out, spam.as_bytes());
+}

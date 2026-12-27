@@ -98,9 +98,12 @@ fn redact_link_url_fragments(input: &[u8]) -> Vec<u8> {
                 // Keep everything up to and including `/link#`, replace rest of fragment.
                 out.extend_from_slice(&input[i..link_pos + 6]);
                 out.extend_from_slice(LOG_REDACTED.as_bytes());
-                i = token_end;
-                continue;
+            } else {
+                // No `/link#` anywhere in this URL token: copy the whole token in O(N).
+                out.extend_from_slice(&input[i..token_end]);
             }
+            i = token_end;
+            continue;
         }
         out.push(input[i]);
         i += 1;

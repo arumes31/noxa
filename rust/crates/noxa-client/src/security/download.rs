@@ -162,11 +162,30 @@ impl DownloadHistory {
 }
 
 fn make_absolute(path: &Path) -> std::io::Result<PathBuf> {
-    if path.is_absolute() {
-        Ok(crate::fs_util::clean_path(path))
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        Ok(crate::fs_util::clean_path(
-            &std::env::current_dir()?.join(path),
-        ))
+        std::env::current_dir()?.join(path)
+    };
+    // Resolve symlinks along the longest existing ancestor BEFORE lexical
+    // cleaning so `/tmp/link/../out.bin` and `/srv/out.bin` map to the same
+    // canonical key.
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Ok(canon);
     }
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for comp in tail.into_iter().rev() {
+                canon.push(comp);
+            }
+            return Ok(crate::fs_util::clean_path(&canon));
+        }
+        cur = parent;
+    }
+    Ok(crate::fs_util::clean_path(&abs))
 }

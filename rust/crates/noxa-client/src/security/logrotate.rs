@@ -24,10 +24,14 @@ pub const PRUNE_CHECK_BYTES: i64 = 1 << 20;
 
 type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
+const MAX_PENDING_LOG_LINE_BYTES: usize = 64 * 1024;
+
 struct DailyLogInner {
     base_name: String,
     root: Option<Dir>,
     file: Option<cap_std::fs::File>,
+    explicitly_closed: bool,
+    pending: Vec<u8>,
     day: String,
     max_bytes: i64,
     since_prune: i64,
@@ -62,6 +66,8 @@ impl DailyLogWriter {
             base_name: base_name.to_string(),
             root: Some(root),
             file: None,
+            explicitly_closed: false,
+            pending: Vec::new(),
             day: String::new(),
             max_bytes: MAX_LOG_DIRECTORY_BYTES,
             since_prune: 0,
@@ -88,12 +94,20 @@ impl DailyLogWriter {
         guard.since_prune = bytes;
     }
 
-    /// Closes the active file handle and directory handle.
+    /// Closes the active file handle and directory handle after flushing any
+    /// buffered line tail through the secret redactor.
     pub fn close(&self) -> io::Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let flush_res = if !guard.explicitly_closed && !guard.pending.is_empty() {
+            guard.flush_pending_all()
+        } else {
+            Ok(())
+        };
+        guard.explicitly_closed = true;
         guard.file = None;
         guard.root = None;
-        Ok(())
+        guard.pending.clear();
+        flush_res
     }
 }
 
@@ -112,7 +126,11 @@ impl DailyLogInner {
             if format_day(mod_dt) != self.day {
                 let (stem, ext) = split_stem_ext(&self.base_name);
                 let rotated = format!("{stem}-{}{ext}", format_day_time(mod_dt));
-                let _ = root.rename(&self.base_name, root, &rotated);
+                if let Err(err) = root.rename(&self.base_name, root, &rotated)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(err);
+                }
             }
         }
         let mut opts = OpenOptions::new();
@@ -149,8 +167,48 @@ impl DailyLogInner {
             rotated = format!("{stem}-{}-{seq}{ext}", self.day);
             seq += 1;
         }
-        let _ = root.rename(&self.base_name, root, &rotated);
+        if let Err(err) = root.rename(&self.base_name, root, &rotated)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err);
+        }
         self.open()
+    }
+
+    fn write_redacted_record(&mut self, raw: &[u8]) -> io::Result<()> {
+        if self.file.is_none() {
+            self.open()?;
+        }
+        let current_day = format_day((self.now)());
+        if current_day != self.day || (self.rotate_bytes > 0 && self.size >= self.rotate_bytes) {
+            self.rotate()?;
+        }
+        let redacted = redact_log_secrets(raw);
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("log writer unavailable"))?;
+        file.write_all(&redacted)?;
+        let written = i64::try_from(redacted.len()).unwrap_or(i64::MAX);
+        self.since_prune = self.since_prune.saturating_add(written);
+        self.size = self.size.saturating_add(written);
+        if self.since_prune >= PRUNE_CHECK_BYTES {
+            self.since_prune = 0;
+            let _ = self.prune();
+        }
+        Ok(())
+    }
+
+    fn flush_pending_all(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::take(&mut self.pending);
+        if let Err(err) = self.write_redacted_record(&chunk) {
+            self.pending = chunk;
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn prune(&mut self) -> io::Result<()> {
@@ -211,26 +269,22 @@ impl Write for DailyLogWriter {
 impl Write for &DailyLogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.file.is_none() || guard.root.is_none() {
+        if guard.explicitly_closed || guard.root.is_none() {
             return Err(io::Error::other("file already closed"));
         }
-        let current_day = format_day((guard.now)());
-        if current_day != guard.day || (guard.rotate_bytes > 0 && guard.size >= guard.rotate_bytes)
-        {
-            guard.rotate()?;
-        }
-        let redacted = redact_log_secrets(buf);
-        let file = guard
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("file already closed"))?;
-        file.write_all(&redacted)?;
-        let written = i64::try_from(redacted.len()).unwrap_or(i64::MAX);
-        guard.since_prune = guard.since_prune.saturating_add(written);
-        guard.size = guard.size.saturating_add(written);
-        if guard.since_prune >= PRUNE_CHECK_BYTES {
-            guard.since_prune = 0;
-            let _ = guard.prune();
+        // Buffer partial lines across writes so secret parameters split across
+        // chunk boundaries (e.g. `?token=` + `value\n`) are still redacted.
+        guard.pending.extend_from_slice(buf);
+        if let Some(last_nl) = guard.pending.iter().rposition(|&b| b == b'\n') {
+            let complete: Vec<u8> = guard.pending.drain(..=last_nl).collect();
+            if let Err(err) = guard.write_redacted_record(&complete) {
+                let mut restored = complete;
+                restored.extend_from_slice(&guard.pending);
+                guard.pending = restored;
+                return Err(err);
+            }
+        } else if guard.pending.len() >= MAX_PENDING_LOG_LINE_BYTES {
+            guard.flush_pending_all()?;
         }
         // Report caller's byte count per Go's `io.Writer` contract.
         Ok(buf.len())
@@ -238,6 +292,10 @@ impl Write for &DailyLogWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.explicitly_closed || guard.root.is_none() {
+            return Err(io::Error::other("file already closed"));
+        }
+        guard.flush_pending_all()?;
         if let Some(file) = guard.file.as_mut() {
             file.flush()?;
         }

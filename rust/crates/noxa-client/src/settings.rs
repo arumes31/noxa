@@ -691,7 +691,7 @@ pub fn normalize_overlay_colors(s: &mut Settings) {
 
 /// Computes the interpolated overlay blue hex color for `hue` (`overlayBlueColor`).
 pub fn overlay_blue_color(hue: i32) -> String {
-    let green = ((224.0 - 170.0 * f64::from(hue - 180) / 60.0).round() as i32).clamp(0, 255);
+    let green = ((224.0 - 170.0 * (f64::from(hue) - 180.0) / 60.0).round() as i32).clamp(0, 255);
     format!("#36{green:02x}e0")
 }
 

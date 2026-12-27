@@ -230,8 +230,28 @@ pub fn read_positional_input(
         .ok_or_else(|| "no positional input".to_string())?;
     let root = Dir::open_ambient_dir(parent, ambient_authority())
         .map_err(|_| "no positional input".to_string())?;
+    // Reject non-regular files (such as FIFOs without a writer) before opening,
+    // and open non-blocking on Unix so a concurrent swap to a FIFO cannot block.
+    let pre_meta = root
+        .symlink_metadata(file_name)
+        .map_err(|_| "no positional input".to_string())?;
+    if !pre_meta.is_file() || pre_meta.len() > 4096 {
+        return Err("positional input is stale or invalid".to_string());
+    }
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(0o4000); // O_NONBLOCK on Linux
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004); // O_NONBLOCK on macOS/FreeBSD
+    }
     let mut file = root
-        .open(file_name)
+        .open_with(file_name, &opts)
         .map_err(|_| "no positional input".to_string())?;
     let meta = file
         .metadata()

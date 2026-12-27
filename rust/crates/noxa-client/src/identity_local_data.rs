@@ -230,13 +230,17 @@ impl LocalTomb {
             if !seen.insert(p.clone()) {
                 continue;
             }
-            if fs::symlink_metadata(p).is_ok() {
-                let idx = self.manifest.entries.len() + batch.len();
-                batch.push(LocalTombEntry {
-                    kind: kind.to_string(),
-                    path: p.to_string_lossy().into_owned(),
-                    name: format!("{idx:04}"),
-                });
+            match fs::symlink_metadata(p) {
+                Ok(_) => {
+                    let idx = self.manifest.entries.len() + batch.len();
+                    batch.push(LocalTombEntry {
+                        kind: kind.to_string(),
+                        path: p.to_string_lossy().into_owned(),
+                        name: format!("{idx:04}"),
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
         }
         if batch.is_empty() {
@@ -292,18 +296,49 @@ pub fn restore_local_tomb(dir: &Path) -> Result<(), String> {
     let mut failed: Option<io::Error> = None;
     for entry in &manifest.entries {
         let src = dir.join(&entry.name);
-        if fs::symlink_metadata(&src).is_err() {
-            continue;
-        }
+        let src_meta = match fs::symlink_metadata(&src) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                failed = Some(err);
+                continue;
+            }
+        };
         let dst = Path::new(&entry.path);
-        if fs::symlink_metadata(dst).is_ok() {
-            conflict = true;
-        } else {
-            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-            if let Err(err) = create_dir_all_mode(parent, 0o700) {
+        match fs::symlink_metadata(dst) {
+            Ok(_) => {
+                conflict = true;
+            }
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
                 failed = Some(err);
-            } else if let Err(err) = fs::rename(&src, dst) {
-                failed = Some(err);
+            }
+            Err(_) => {
+                let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+                if let Err(err) = create_dir_all_mode(parent, 0o700) {
+                    failed = Some(err);
+                } else if src_meta.is_file() {
+                    // Use atomic no-replacement link+unlink for regular files so a
+                    // destination recreated concurrently is preserved as a conflict.
+                    match fs::hard_link(&src, dst) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&src);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                            conflict = true;
+                        }
+                        Err(err) => {
+                            if fs::symlink_metadata(dst).is_ok() {
+                                conflict = true;
+                            } else if let Err(ren_err) = fs::rename(&src, dst) {
+                                failed = Some(ren_err);
+                            } else {
+                                let _ = err;
+                            }
+                        }
+                    }
+                } else if let Err(err) = fs::rename(&src, dst) {
+                    failed = Some(err);
+                }
             }
         }
     }
@@ -474,12 +509,35 @@ enum RatchetLiveness {
     Yes,
 }
 
+/// Acquires an OS-level exclusive advisory lock on `<base>/.identity-local.lock`
+/// coordinating tombstoning, sweeping, deletion commit, and rollback across
+/// concurrent `IdentityManager` instances and processes.
+pub(crate) fn lock_local_deletion(base: &Path) -> io::Result<fs::File> {
+    create_dir_all_mode(base, 0o700)?;
+    let lock_path = base.join(".identity-local.lock");
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Sweeps interrupted local-data deletions in `base` against `identities_dir`:
 /// - `.erasing-` is always erased;
 /// - tombstones of deleted identities (`complete && !live`) are erased;
 /// - `.deleted-` tombstones of live identities are restored;
 /// - tombstones with unknown liveness are untouched (returns `false`).
 pub fn sweep_identity_local_tombs(base: &Path, identities_dir: &Path) -> bool {
+    let _lock = lock_local_deletion(base).ok();
+    sweep_identity_local_tombs_locked(base, identities_dir)
+}
+
+pub(crate) fn sweep_identity_local_tombs_locked(base: &Path, identities_dir: &Path) -> bool {
     let tombs = local_tombs(base, None);
     if tombs.is_empty() {
         return true;
@@ -525,6 +583,7 @@ pub fn finish_identity_local_deletion(
     public_key: &str,
     complete: bool,
 ) -> Result<(), String> {
+    let _lock = lock_local_deletion(base).map_err(|e| e.to_string())?;
     let key = ratchet_store_key(public_key);
     let tombs = local_tombs(base, Some(&key));
     if !complete {

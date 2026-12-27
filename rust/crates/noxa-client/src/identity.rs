@@ -298,22 +298,82 @@ pub fn identity_ids(dir: &Path) -> Vec<String> {
 
 /// Copies legacy `<root_dir>/identity.json` into `<identities_dir>/default.json`
 /// when `identities_dir` has no identities yet (leaving legacy intact).
-pub fn migrate_legacy_identity(root_dir: &Path, identities_dir: &Path) {
+///
+/// Propagates read/permission/copy failures when a legacy `identity.json`
+/// exists so callers do not silently mint a replacement identity.
+pub fn migrate_legacy_identity_checked(
+    root_dir: &Path,
+    identities_dir: &Path,
+) -> Result<(), String> {
     if !identity_ids(identities_dir).is_empty() {
-        return;
+        return Ok(());
     }
     let legacy = root_dir.join("identity.json");
-    let Ok(raw) = read_identity_at(&legacy) else {
-        return;
+    let raw = match read_identity_at(&legacy) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "migrating legacy identity {}: {err}",
+                legacy.display()
+            ));
+        }
     };
     if raw.is_empty() {
-        return;
+        return Ok(());
     }
-    if let Err(err) = write_identity_at(
+    write_identity_at(
         &identities_dir.join(format!("{DEFAULT_IDENTITY_ID}.json")),
         &raw,
-    ) {
+    )
+    .map_err(|err| format!("migrating legacy identity failed: {err}"))
+}
+
+/// Copies legacy `<root_dir>/identity.json` into `<identities_dir>/default.json`
+/// when `identities_dir` has no identities yet (leaving legacy intact).
+pub fn migrate_legacy_identity(root_dir: &Path, identities_dir: &Path) {
+    if let Err(err) = migrate_legacy_identity_checked(root_dir, identities_dir) {
         warn!(error = %err, "migrating legacy identity failed");
+    }
+}
+
+/// Atomically reserves an unused `<stem>.json` path inside `dir` via
+/// `create_new(true)` so concurrent `IdentityManager` instances or processes
+/// cannot select and overwrite the same stem.
+fn reserve_unique_identity_stem(dir: &Path, name: &str) -> Result<(String, PathBuf), String> {
+    create_dir_all_mode(dir, 0o700).map_err(|e| e.to_string())?;
+    let mut b = String::new();
+    for ch in name.trim().to_lowercase().chars() {
+        match ch {
+            'a'..='z' | '0'..='9' => b.push(ch),
+            '-' | '_' | ' ' => b.push('-'),
+            _ => {}
+        }
+    }
+    let mut base = b.trim_matches('-');
+    if base.len() > 40 {
+        base = &base[..40];
+    }
+    let base = if base.is_empty() { "identity" } else { base };
+    let mut candidate = base.to_string();
+    let mut i = 2u64;
+    loop {
+        let path = dir.join(format!("{candidate}.json"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(_) => return Ok((candidate, path)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                candidate = format!("{base}-{i}");
+                i += 1;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
     }
 }
 
@@ -730,8 +790,12 @@ impl IdentityManager {
     /// Lists all stored identities, migrating legacy `identity.json` and
     /// materializing the default identity on first run.
     pub fn list_identities(&self) -> Vec<IdentityEntry> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.identities_dir();
+        if let Err(err) = migrate_legacy_identity_checked(&self.root_dir, &dir) {
+            warn!(error = %err, "cannot list identities while legacy migration fails");
+            return Vec::new();
+        }
         let (active_id, active_path) =
             resolve_active_in(&self.root_dir, &dir, &guard.active_identity);
         let mut ids = identity_ids(&dir);
@@ -741,6 +805,9 @@ impl IdentityManager {
                 return Vec::new();
             }
             ids = identity_ids(&dir);
+        }
+        if guard.active_identity != active_id {
+            guard.active_identity = active_id.clone();
         }
         ids.into_iter()
             .map(|id| entry_for(&dir, &id, &active_id, self.protector.as_ref()))
@@ -755,18 +822,16 @@ impl IdentityManager {
             return Err("name is required".to_string());
         }
         let dir = self.identities_dir();
-        migrate_legacy_identity(&self.root_dir, &dir);
-        create_dir_all_mode(&dir, 0o700).map_err(|e| e.to_string())?;
+        migrate_legacy_identity_checked(&self.root_dir, &dir)?;
         let mut id = Identity::generate(name)?;
-        let stem = identity_id_from_name(&dir, name);
+        let (stem, target) = reserve_unique_identity_stem(&dir, name)?;
         let wanted = guard.protection_mode != "off";
-        save_identity_with_protection(
-            &dir.join(format!("{stem}.json")),
-            &mut id,
-            self.protector.as_ref(),
-            wanted,
-            false,
-        )?;
+        if let Err(err) =
+            save_identity_with_protection(&target, &mut id, self.protector.as_ref(), wanted, false)
+        {
+            let _ = fs::remove_file(&target);
+            return Err(err);
+        }
         Ok(stem)
     }
 
@@ -779,7 +844,7 @@ impl IdentityManager {
     ) -> Result<String, String> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.identities_dir();
-        migrate_legacy_identity(&self.root_dir, &dir);
+        migrate_legacy_identity_checked(&self.root_dir, &dir)?;
         if let Ok(import_uid) = id.unique_id() {
             for existing in identity_ids(&dir) {
                 let row = entry_for(&dir, &existing, "", self.protector.as_ref());
@@ -816,15 +881,14 @@ impl IdentityManager {
             id.generate_x25519()?;
         }
         id.security_level = security_level(&id.public_key, id.security_counter);
-        let new_id = identity_id_from_name(&dir, &id.name);
+        let (new_id, target) = reserve_unique_identity_stem(&dir, &id.name)?;
         let wanted = guard.protection_mode != "off";
-        save_identity_with_protection(
-            &dir.join(format!("{new_id}.json")),
-            &mut id,
-            self.protector.as_ref(),
-            wanted,
-            false,
-        )?;
+        if let Err(err) =
+            save_identity_with_protection(&target, &mut id, self.protector.as_ref(), wanted, false)
+        {
+            let _ = fs::remove_file(&target);
+            return Err(err);
+        }
         self.switch_locked(&mut guard, &new_id)?;
         Ok(new_id)
     }
@@ -917,7 +981,9 @@ impl IdentityManager {
         }
 
         let local_base = self.local_deletion_base();
-        sweep_identity_local_tombs(&local_base, &dir);
+        let _local_lock = crate::identity_local_data::lock_local_deletion(&local_base)
+            .map_err(|e| format!("locking identity deletion state: {e}"))?;
+        crate::identity_local_data::sweep_identity_local_tombs_locked(&local_base, &dir);
         self.fence.mark_deleted(&loaded.public_key);
 
         let scopes = self.discover_server_scopes(extra_scopes);
