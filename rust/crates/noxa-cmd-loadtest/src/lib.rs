@@ -664,6 +664,10 @@ pub async fn run(opts: Options, stats: Arc<Stats>) -> Result<(), String> {
         Some(Arc::new(Semaphore::new(1)))
     };
 
+    // Build the verified TLS configuration once per run so simulated clients
+    // do not reload the native system certificate store during the ramp.
+    let shared_tls = control_tls_config(&opts)?.map(Arc::new);
+
     let n_clients = opts.clients.max(0) as usize;
     let mut handles = Vec::with_capacity(n_clients);
     let mut ramp_rx = cancel_rx.clone();
@@ -683,8 +687,17 @@ pub async fn run(opts: Options, stats: Arc<Stats>) -> Result<(), String> {
         let client_stats = Arc::clone(&stats);
         let client_cancel = cancel_rx.clone();
         let client_gate = login_gate.clone();
+        let client_tls = shared_tls.clone();
         handles.push(tokio::spawn(async move {
-            simulate_client(client_cancel, client_opts, client_stats, i, client_gate).await;
+            simulate_client_with_tls(
+                client_cancel,
+                client_opts,
+                client_stats,
+                i,
+                client_gate,
+                client_tls,
+            )
+            .await;
         }));
     }
 
@@ -703,8 +716,18 @@ enum ControlStream {
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
-async fn dial_control(opts: &Options) -> Result<ControlStream, String> {
-    let tls_cfg = control_tls_config(opts)?;
+async fn dial_control(
+    opts: &Options,
+    preloaded_tls: Option<&Arc<ControlTlsConfig>>,
+) -> Result<ControlStream, String> {
+    let owned_tls;
+    let tls_cfg: Option<&ControlTlsConfig> = match preloaded_tls {
+        Some(cfg) => Some(cfg.as_ref()),
+        None => {
+            owned_tls = control_tls_config(opts)?;
+            owned_tls.as_ref()
+        }
+    };
     let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&opts.addr))
         .await
         .map_err(|_| "connect timeout".to_owned())?
@@ -712,10 +735,10 @@ async fn dial_control(opts: &Options) -> Result<ControlStream, String> {
     let Some(tls_cfg) = tls_cfg else {
         return Ok(ControlStream::Plain(tcp));
     };
-    let connector = TlsConnector::from(Arc::new(tls_cfg.config));
+    let connector = TlsConnector::from(Arc::clone(&tls_cfg.config));
     let tls_stream = tokio::time::timeout(
         Duration::from_secs(5),
-        connector.connect(tls_cfg.server_name, tcp),
+        connector.connect(tls_cfg.server_name.clone(), tcp),
     )
     .await
     .map_err(|_| "TLS handshake timeout".to_owned())?
@@ -734,11 +757,22 @@ async fn dial_control(opts: &Options) -> Result<ControlStream, String> {
 
 /// Runs one simulated client connection lifecycle.
 pub async fn simulate_client(
+    cancel_rx: watch::Receiver<bool>,
+    opts: Options,
+    stats: Arc<Stats>,
+    index: usize,
+    login_gate: Option<Arc<Semaphore>>,
+) {
+    simulate_client_with_tls(cancel_rx, opts, stats, index, login_gate, None).await;
+}
+
+async fn simulate_client_with_tls(
     mut cancel_rx: watch::Receiver<bool>,
     opts: Options,
     stats: Arc<Stats>,
     index: usize,
     login_gate: Option<Arc<Semaphore>>,
+    shared_tls: Option<Arc<ControlTlsConfig>>,
 ) {
     if validate_authorization_model(&opts.authorization_model).is_err() {
         stats.record_auth_failure(
@@ -785,7 +819,7 @@ pub async fn simulate_client(
         None
     };
 
-    let stream = match dial_control(&opts).await {
+    let stream = match dial_control(&opts, shared_tls.as_ref()).await {
         Ok(s) => s,
         Err(_) => {
             stats.connects_fail.fetch_add(1, Ordering::Relaxed);
@@ -967,9 +1001,16 @@ async fn run_client_session<R, W>(
             return;
         }
         if let Some(ref c) = chat
-            && await_role_join(&mut reader, &ctrl_writer, c, &resp.client_id, opts.channel)
-                .await
-                .is_err()
+            && role_protocol::await_role_join_with_cancel(
+                &mut reader,
+                &ctrl_writer,
+                c,
+                &resp.client_id,
+                opts.channel,
+                &mut cancel_rx,
+            )
+            .await
+            .is_err()
         {
             stats.session_fail.fetch_add(1, Ordering::Relaxed);
             return;
@@ -1181,8 +1222,11 @@ async fn udp_pinger(addr: String, mut stop_rx: watch::Receiver<bool>) {
     let Ok(resolved) = tokio::net::lookup_host(&addr).await else {
         return;
     };
+    // Prefer IPv4 addresses first, matching Go's `net.ResolveUDPAddr("udp", ...)`.
+    let mut addrs: Vec<std::net::SocketAddr> = resolved.collect();
+    addrs.sort_by_key(|a| a.is_ipv6());
     let mut connected = None;
-    for target in resolved {
+    for target in addrs {
         let bind_addr = if target.is_ipv6() {
             "[::]:0"
         } else {

@@ -256,7 +256,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    await_role_join_with_timeouts(
+    await_role_join_with_timeouts_and_cancel(
         reader,
         writer,
         chat,
@@ -264,6 +264,33 @@ where
         channel_id,
         Duration::from_secs(5),
         Duration::from_secs(1),
+        None,
+    )
+    .await
+}
+
+/// Cancellation-aware variant of [`await_role_join`] used by simulated clients.
+pub async fn await_role_join_with_cancel<R, W>(
+    reader: &mut FrameReader<R>,
+    writer: &ControlWriter<W>,
+    chat: &LoadChat,
+    client_id: &str,
+    channel_id: i64,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), ProtocolError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    await_role_join_with_timeouts_and_cancel(
+        reader,
+        writer,
+        chat,
+        client_id,
+        channel_id,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        Some(cancel_rx),
     )
     .await
 }
@@ -284,9 +311,40 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    await_role_join_with_timeouts_and_cancel(
+        reader,
+        writer,
+        chat,
+        client_id,
+        channel_id,
+        initial_timeout,
+        ack_timeout,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn await_role_join_with_timeouts_and_cancel<R, W>(
+    reader: &mut FrameReader<R>,
+    writer: &ControlWriter<W>,
+    chat: &LoadChat,
+    client_id: &str,
+    channel_id: i64,
+    initial_timeout: Duration,
+    ack_timeout: Duration,
+    mut cancel_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) -> Result<(), ProtocolError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut deadline = tokio::time::Instant::now() + initial_timeout;
     let mut acknowledged = false;
     loop {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(ProtocolError::Timeout);
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             if acknowledged {
@@ -294,16 +352,38 @@ where
             }
             return Err(ProtocolError::Timeout);
         }
-        let frame = match tokio::time::timeout(remaining, reader.read_frame()).await {
-            Ok(Ok(f)) => f,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                if acknowledged {
-                    // The server committed the join but lists no member there:
-                    // the home lobby is an alias of "no channel".
-                    return Ok(());
+        let frame = if let Some(rx) = cancel_rx.as_deref_mut() {
+            tokio::select! {
+                biased;
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        return Err(ProtocolError::Timeout);
+                    }
+                    continue;
                 }
-                return Err(ProtocolError::Timeout);
+                res = tokio::time::timeout(remaining, reader.read_frame()) => match res {
+                    Ok(Ok(f)) => f,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        if acknowledged {
+                            return Ok(());
+                        }
+                        return Err(ProtocolError::Timeout);
+                    }
+                }
+            }
+        } else {
+            match tokio::time::timeout(remaining, reader.read_frame()).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    if acknowledged {
+                        // The server committed the join but lists no member there:
+                        // the home lobby is an alias of "no channel".
+                        return Ok(());
+                    }
+                    return Err(ProtocolError::Timeout);
+                }
             }
         };
         match MessageType(frame.msg_type) {
@@ -311,9 +391,12 @@ where
                 return Err(ProtocolError::Message("channel join rejected".to_owned()));
             }
             MSG_CHANNEL_JOINED => {
-                acknowledged = true;
-                // Keys and the member snapshot of a real channel follow at once.
-                deadline = tokio::time::Instant::now() + ack_timeout;
+                if !acknowledged {
+                    acknowledged = true;
+                    // Arm the post-ack deadline ONLY on the first acknowledgement
+                    // so repeated `MSG_CHANNEL_JOINED` frames cannot extend the wait.
+                    deadline = (tokio::time::Instant::now() + ack_timeout).min(deadline);
+                }
             }
             MSG_PING => {
                 writer.write_msg(MSG_PONG, &Pong).await?;

@@ -12,6 +12,9 @@ use rustls::{ClientConnection, StreamOwned};
 /// deadline ownership.
 pub trait ControlStream: Read + Write + Send {
     fn set_read_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()>;
+    fn set_write_deadline(&mut self, _deadline: Option<Instant>) -> io::Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> io::Result<()>;
 }
 
@@ -35,6 +38,10 @@ impl DeadlineTcpStream {
 
     pub fn read_deadline(&self) -> Option<Instant> {
         self.read_deadline
+    }
+
+    pub fn write_deadline(&self) -> Option<Instant> {
+        self.write_deadline
     }
 
     pub fn set_read_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
@@ -130,6 +137,10 @@ impl ControlStream for TcpControlStream {
         self.inner.set_read_deadline(deadline)
     }
 
+    fn set_write_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+        self.inner.set_write_deadline(deadline)
+    }
+
     fn close(&mut self) -> io::Result<()> {
         let _ = self.inner.shutdown(Shutdown::Both);
         Ok(())
@@ -162,10 +173,20 @@ impl Read for TlsControlStream {
 
 impl Write for TlsControlStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.inner.get_ref().write_deadline()
+            && Instant::now() >= deadline
+        {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"));
+        }
         self.inner.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(deadline) = self.inner.get_ref().write_deadline()
+            && Instant::now() >= deadline
+        {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"));
+        }
         self.inner.flush()
     }
 }
@@ -173,6 +194,10 @@ impl Write for TlsControlStream {
 impl ControlStream for TlsControlStream {
     fn set_read_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         self.inner.get_mut().set_read_deadline(deadline)
+    }
+
+    fn set_write_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+        self.inner.get_mut().set_write_deadline(deadline)
     }
 
     fn close(&mut self) -> io::Result<()> {

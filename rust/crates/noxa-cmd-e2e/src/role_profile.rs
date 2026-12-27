@@ -185,6 +185,9 @@ pub fn http_get(raw_url: &str) -> Result<(u16, String), String> {
                     }
                     let take = data.len().min(remaining);
                     collected.extend_from_slice(&data[..take]);
+                    if collected.len() >= (1usize << 20) {
+                        break;
+                    }
                 }
             }
             Ok((status, String::from_utf8_lossy(&collected).into_owned()))

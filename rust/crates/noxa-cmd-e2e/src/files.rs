@@ -149,6 +149,8 @@ pub fn upload_file(
 ) -> Result<(), String> {
     let mut conn = dial_file_transfer(addr, init)?;
     let res = (|| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let _ = conn.set_write_deadline(Some(deadline));
         write_ft_json(
             conn.as_mut(),
             FT_INIT,
@@ -168,6 +170,7 @@ pub fn upload_file(
                 sha256: sha256_hex(payload),
             },
         )?;
+        let _ = conn.set_write_deadline(None);
         let (ok, err_msg) = read_status_frame(conn.as_mut())?;
         if !ok {
             return Err(format!("status: {err_msg}"));
@@ -182,6 +185,7 @@ pub fn upload_file(
 pub fn download_file(addr: &str, init: &FileTransferInitResponse) -> Result<Vec<u8>, String> {
     let mut conn = dial_file_transfer(addr, init)?;
     let res = (|| {
+        let _ = conn.set_write_deadline(Some(Instant::now() + Duration::from_secs(15)));
         write_ft_json(
             conn.as_mut(),
             FT_INIT,
@@ -190,6 +194,7 @@ pub fn download_file(addr: &str, init: &FileTransferInitResponse) -> Result<Vec<
                 transfer_id: &init.transfer_id,
             },
         )?;
+        let _ = conn.set_write_deadline(None);
         let _ = conn.set_read_deadline(Some(Instant::now() + Duration::from_secs(15)));
         let inner = (|| {
             let mut got = Vec::new();

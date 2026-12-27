@@ -131,8 +131,9 @@ fn loopback_insecure_tls_config() -> ClientConfig {
 }
 
 /// Resolved TLS configuration for the control connection.
+#[derive(Clone)]
 pub struct ControlTlsConfig {
-    pub config: ClientConfig,
+    pub config: Arc<ClientConfig>,
     pub server_name: ServerName<'static>,
     pub insecure_loopback: bool,
 }
@@ -157,7 +158,7 @@ pub fn control_tls_config(opts: &Options) -> Result<Option<ControlTlsConfig>, St
     if !opts.tls_pin.is_empty() {
         let config = fingerprint_verified_tls_config(&opts.tls_pin)?;
         return Ok(Some(ControlTlsConfig {
-            config,
+            config: Arc::new(config),
             server_name: server_name_for_address(&opts.addr)?,
             insecure_loopback: false,
         }));
@@ -170,7 +171,7 @@ pub fn control_tls_config(opts: &Options) -> Result<Option<ControlTlsConfig>, St
             ));
         }
         return Ok(Some(ControlTlsConfig {
-            config: loopback_insecure_tls_config(),
+            config: Arc::new(loopback_insecure_tls_config()),
             server_name: server_name_for_address(&opts.addr)?,
             insecure_loopback: true,
         }));
@@ -189,7 +190,7 @@ pub fn control_tls_config(opts: &Options) -> Result<Option<ControlTlsConfig>, St
             ));
         }
         return Ok(Some(ControlTlsConfig {
-            config: system_verified_tls_config(),
+            config: Arc::new(system_verified_tls_config()),
             server_name: server_name_for_host(host)?,
             insecure_loopback: false,
         }));

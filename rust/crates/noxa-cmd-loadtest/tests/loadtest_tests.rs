@@ -1843,3 +1843,77 @@ async fn test_opus_publisher_waits_for_delayed_connection_and_publishes_rtp() {
     remote.close();
     srv_engine.close();
 }
+
+#[tokio::test]
+async fn test_await_role_join_caps_repeated_acks_and_honors_cancel() {
+    use noxa_cmd_loadtest::role_protocol::await_role_join_with_timeouts_and_cancel;
+
+    // Repeated MSG_CHANNEL_JOINED frames every 20ms must NOT extend a 60ms ack deadline.
+    let (mut server, client) = tokio::io::duplex(4096);
+    let (reader_half, writer_half) = tokio::io::split(client);
+    let mut reader = FrameReader::new(reader_half);
+    let writer = ControlWriter::new(writer_half);
+    let chat = LoadChat::new().expect("chat");
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+    let spam = tokio::spawn(async move {
+        for _ in 0..10 {
+            let f = Frame::new(MSG_CHANNEL_JOINED.0, b"{}".to_vec());
+            if noxa_cmd_loadtest::write_frame_async(&mut server, &f)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let start = Instant::now();
+    let res = await_role_join_with_timeouts_and_cancel(
+        &mut reader,
+        &writer,
+        &chat,
+        "c1",
+        3,
+        Duration::from_secs(2),
+        Duration::from_millis(60),
+        Some(&mut cancel_rx),
+    )
+    .await;
+    spam.abort();
+    assert!(
+        res.is_ok(),
+        "acknowledged home-lobby join must return Ok: {res:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "repeated MSG_CHANNEL_JOINED extended ack wait to {:?}",
+        start.elapsed()
+    );
+
+    // Cancellation exits immediately even before initial_timeout expires.
+    let (_server2, client2) = tokio::io::duplex(1024);
+    let (r2, w2) = tokio::io::split(client2);
+    let mut reader2 = FrameReader::new(r2);
+    let writer2 = ControlWriter::new(w2);
+    let (cancel_tx2, mut cancel_rx2) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = cancel_tx2.send(true);
+    });
+    let start2 = Instant::now();
+    let res2 = await_role_join_with_timeouts_and_cancel(
+        &mut reader2,
+        &writer2,
+        &chat,
+        "c1",
+        3,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        Some(&mut cancel_rx2),
+    )
+    .await;
+    assert!(matches!(res2, Err(ProtocolError::Timeout)));
+    assert!(start2.elapsed() < Duration::from_millis(500));
+}
