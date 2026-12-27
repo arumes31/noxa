@@ -60,10 +60,10 @@ func (*goldenBackend) WithIntegrationSnapshot(ctx context.Context, _ auth.Integr
 		RootChannels: []*broadcast.ChannelNode{
 			{
 				Channel: state.Channel{
-					ChannelID: 2,
-					ParentID:  0,
-					Name:      "visible child",
-					Topic:     "safe | topic\nline2",
+					ChannelID:   2,
+					ParentID:    0,
+					Name:        "visible child",
+					Topic:       "safe | topic\nline2",
 					ClientCount: 1,
 					OpusBitrate: 32000,
 					OpusFEC:     true,

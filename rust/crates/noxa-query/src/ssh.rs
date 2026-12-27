@@ -158,13 +158,28 @@ pub fn load_or_create_host_key(path: &Path) -> io::Result<HostKey> {
     let encoded = key.to_pkcs8_pem();
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+        let mut dir_builder = fs::DirBuilder::new();
+        dir_builder.recursive(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt as _;
+            dir_builder.mode(0o700);
         }
+        dir_builder.create(parent)?;
     }
+
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|e| io::Error::other(e.to_string()))?;
+    let hex_suffix: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("host_key");
+    let tmp_name = format!(".{base_name}.tmp.{hex_suffix}");
+    let tmp_path = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(tmp_name),
+        None => Path::new(&tmp_name).to_path_buf(),
+    };
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -174,12 +189,21 @@ pub fn load_or_create_host_key(path: &Path) -> io::Result<HostKey> {
         opts.mode(0o600);
     }
 
-    match opts.open(path) {
-        Ok(mut f) => {
-            f.write_all(encoded.as_bytes())?;
-            f.sync_all()?;
-            Ok(key)
-        }
+    let mut tmp_file = opts.open(&tmp_path)?;
+    if let Err(err) = tmp_file
+        .write_all(encoded.as_bytes())
+        .and_then(|()| tmp_file.sync_all())
+    {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+
+    let link_res = fs::hard_link(&tmp_path, path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(key),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let raw = read_private_key_file(path, "SSH host key")?;
             HostKey::from_pkcs8_pem(&raw)
@@ -230,6 +254,9 @@ impl SshQuotaTracker {
     pub fn begin_handshake(&self, conn_id: u64, remote: &str) -> bool {
         let source = source_address_key(host_only(remote));
         let mut st = self.mu.lock().expect("handshake lock");
+        if st.handshaking.contains_key(&conn_id) {
+            return false;
+        }
         let per = st.pending_by_source.get(&source).copied().unwrap_or(0);
         if st.handshaking.len() >= MAX_SSH_HANDSHAKES || per >= MAX_SSH_HANDSHAKES_PER_SOURCE {
             return false;
@@ -293,4 +320,61 @@ pub fn apply_ssh_env(sess: &mut Session, name: &str, value: &str) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_conn_id_rejected_without_leaking_quota() {
+        let tracker = SshQuotaTracker::new();
+        assert!(tracker.begin_handshake(1, "198.51.100.10:1111"));
+        assert!(!tracker.begin_handshake(1, "198.51.100.10:1111"));
+        assert!(!tracker.begin_handshake(1, "198.51.100.11:2222"));
+        // Second distinct conn_id from same source still fits (limit = 2).
+        assert!(tracker.begin_handshake(2, "198.51.100.10:1112"));
+        assert!(!tracker.begin_handshake(3, "198.51.100.10:1113"));
+        tracker.end_handshake(1);
+        tracker.end_handshake(2);
+        // Both slots cleanly freed.
+        assert!(tracker.begin_handshake(4, "198.51.100.10:1114"));
+        assert!(tracker.begin_handshake(5, "198.51.100.10:1115"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_or_create_host_key_preserves_existing_parent_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut rand_bytes = [0u8; 8];
+        getrandom::fill(&mut rand_bytes).unwrap();
+        let hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!("noxa-ssh-perm-test-{hex}"));
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key_path = base.join("host_key");
+        let k1 = load_or_create_host_key(&key_path).unwrap();
+        let parent_mode = fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            parent_mode, 0o755,
+            "existing parent directory permissions must not be overwritten"
+        );
+        let key_mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(key_mode, 0o600);
+
+        // Nested newly created directory gets 0o700 (modulo umask).
+        let nested_dir = base.join("newly-created");
+        let nested_key = nested_dir.join("host_key");
+        let _k2 = load_or_create_host_key(&nested_key).unwrap();
+        let nested_mode = fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(nested_mode & 0o077, 0, "new parent dir must be private");
+
+        // Reload returns identical key.
+        let k1_again = load_or_create_host_key(&key_path).unwrap();
+        assert_eq!(k1.fingerprint_sha256(), k1_again.fingerprint_sha256());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -817,8 +817,8 @@ fn basic_header(user: &str, pass: &str) -> String {
     format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{pass}")))
 }
 
-async fn start_grpc(
-    backend: Arc<MockBackend>,
+async fn start_grpc<B: QueryBackend + 'static>(
+    backend: Arc<B>,
     opts: ServerOptions,
 ) -> (
     SocketAddr,
@@ -1865,4 +1865,498 @@ async fn login_limiter_principal_isolation_and_shared_account_budget() {
             .code,
         Code::ResourceExhausted
     );
+}
+
+#[test]
+fn validate_loopback_addr_port_bounds_and_ipv4_mapped_loopback() {
+    assert!(validate_loopback_addr("127.0.0.1:70000").is_err());
+    assert!(validate_loopback_addr("localhost:65536").is_err());
+    assert!(validate_loopback_addr("127.0.0.1:65535").is_ok());
+    assert!(validate_loopback_addr("[::ffff:127.0.0.1]:12338").is_ok());
+    assert!(validate_loopback_addr("[::ffff:192.0.2.1]:12338").is_err());
+}
+
+#[tokio::test]
+async fn idle_subscription_client_rst_stream_immediately_frees_stream_quota() {
+    let backend = Arc::new(MockBackend::default());
+    let opts = ServerOptions {
+        max_role_streams: 1,
+        max_role_streams_per_account: 1,
+        stream_lifetime: Duration::from_secs(3600),
+        ..ServerOptions::default()
+    };
+    let (addr, srv, bus, _limiter, handle) = start_grpc(Arc::clone(&backend), opts).await;
+    let mut client = dial_h2(addr).await;
+    let auth = basic_header("admin-uid", "pw");
+
+    let open_stream = |c: &mut h2::client::SendRequest<bytes::Bytes>| {
+        let frame = encode_grpc_frame(
+            &SubscribeEventsRequest::default(),
+            MAX_RECEIVE_MESSAGE_BYTES,
+        )
+        .unwrap();
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(format!("http://127.0.0.1{EVENTS_SUBSCRIBE}"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header(MODEL_HEADER, "roles-v1")
+            .header("authorization", auth.as_str())
+            .body(())
+            .unwrap();
+        let (resp_fut, mut send_s) = c.send_request(request, false).unwrap();
+        send_s.send_data(frame, true).unwrap();
+        resp_fut
+    };
+
+    // Open stream 1 and read initial snapshot so the stream is idle.
+    let resp1 = open_stream(&mut client).await.unwrap();
+    let mut body1 = resp1.into_body();
+    let first_chunk = body1.data().await.unwrap().unwrap();
+    let _ = body1.flow_control().release_capacity(first_chunk.len());
+
+    // Dropping the RecvStream sends RST_STREAM(CANCEL) to the server.
+    drop(body1);
+
+    // Retry briefly until RST_STREAM is processed on the server; must succeed
+    // well under 1s (not wait 1 hour for stream_lifetime).
+    let mut reopened = false;
+    for _ in 0..40 {
+        let resp2 = open_stream(&mut client).await.unwrap();
+        let rh2 = resp2.headers().clone();
+        let mut body2 = resp2.into_body();
+        if let Some(Ok(chunk)) = body2.data().await {
+            let _ = body2.flow_control().release_capacity(chunk.len());
+            drop(body2);
+            reopened = true;
+            break;
+        }
+        let tr2 = body2.trailers().await.unwrap();
+        assert_eq!(
+            parse_status_from_headers(&rh2, tr2.as_ref()).code,
+            Code::ResourceExhausted
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        reopened,
+        "client RST_STREAM must promptly free global and per-account stream quota"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), srv.shutdown(Duration::from_secs(1)))
+        .await
+        .expect("shutdown should drain cleanly after RST_STREAM")
+        .unwrap();
+    bus.close();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn panicking_backend_returns_grpc_internal_status_13() {
+    struct PanickingBackend {
+        panic_on_auth: AtomicBool,
+        panic_on_read: AtomicBool,
+    }
+
+    #[async_trait]
+    impl RoleIntegrationBackend for PanickingBackend {
+        fn role_integrations_enabled(&self) -> bool {
+            true
+        }
+
+        async fn authenticate_integration(
+            &self,
+            _identifier: &str,
+            _password: &str,
+            _remote_ip: &str,
+        ) -> Result<IntegrationPrincipal, BackendError> {
+            if self.panic_on_auth.load(Ordering::SeqCst) {
+                panic!("secret-auth-panic-value");
+            }
+            Ok(IntegrationPrincipal::default())
+        }
+
+        async fn with_integration_snapshot<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            deliver: DeliverFn<'a, TreeSnapshot>,
+        ) -> Result<(), BackendError> {
+            if self.panic_on_read.load(Ordering::SeqCst) {
+                panic!("secret-read-panic-value");
+            }
+            deliver(TreeSnapshot::default()).await
+        }
+    }
+
+    impl QueryBackend for PanickingBackend {}
+
+    let backend = Arc::new(PanickingBackend {
+        panic_on_auth: AtomicBool::new(true),
+        panic_on_read: AtomicBool::new(false),
+    });
+    let (addr, srv, bus, _limiter, handle) =
+        start_grpc(Arc::clone(&backend), ServerOptions::default()).await;
+    let mut client = dial_h2(addr).await;
+    let auth = basic_header("admin-uid", "pw");
+
+    // 1. Panic during authentication -> gRPC status 13 (Internal) / "internal error".
+    let (_, _, st_auth) = call_grpc_unary(
+        &mut client,
+        CONTROL_LIST_CHANNELS,
+        &[(MODEL_HEADER, "roles-v1"), ("authorization", auth.as_str())],
+        &ListChannelsRequest::default(),
+    )
+    .await
+    .expect("panic must return gRPC response instead of RST_STREAM");
+    assert_eq!(st_auth.code, Code::Internal);
+    assert_eq!(st_auth.message, "internal error");
+
+    // 2. Panic during unary handler -> gRPC status 13 (Internal) / "internal error".
+    backend.panic_on_auth.store(false, Ordering::SeqCst);
+    backend.panic_on_read.store(true, Ordering::SeqCst);
+    let (_, _, st_read) = call_grpc_unary(
+        &mut client,
+        CONTROL_LIST_CHANNELS,
+        &[(MODEL_HEADER, "roles-v1"), ("authorization", auth.as_str())],
+        &ListChannelsRequest::default(),
+    )
+    .await
+    .expect("handler panic must return gRPC response instead of RST_STREAM");
+    assert_eq!(st_read.code, Code::Internal);
+    assert_eq!(st_read.message, "internal error");
+
+    // 3. Server remains healthy after panics.
+    backend.panic_on_read.store(false, Ordering::SeqCst);
+    let (_, _, st_ok) = call_grpc_unary(
+        &mut client,
+        CONTROL_LIST_CHANNELS,
+        &[(MODEL_HEADER, "roles-v1"), ("authorization", auth.as_str())],
+        &ListChannelsRequest::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_ok.code, Code::Ok);
+
+    srv.shutdown(Duration::from_secs(1)).await.unwrap();
+    bus.close();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn slowloris_body_timeout_and_grpc_timeout_propagation() {
+    struct SlowAuthBackend {
+        auth_delay: Mutex<Duration>,
+        read_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RoleIntegrationBackend for SlowAuthBackend {
+        fn role_integrations_enabled(&self) -> bool {
+            true
+        }
+
+        async fn authenticate_integration(
+            &self,
+            _identifier: &str,
+            _password: &str,
+            _remote_ip: &str,
+        ) -> Result<IntegrationPrincipal, BackendError> {
+            let d = *self.auth_delay.lock().unwrap();
+            if !d.is_zero() {
+                tokio::time::sleep(d).await;
+            }
+            Ok(IntegrationPrincipal::default())
+        }
+
+        async fn with_integration_snapshot<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            deliver: DeliverFn<'a, TreeSnapshot>,
+        ) -> Result<(), BackendError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            deliver(TreeSnapshot::default()).await
+        }
+    }
+
+    #[async_trait]
+    impl RoleEventBackend for SlowAuthBackend {
+        async fn with_integration_event<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            _event: noxa_eventbus::Event,
+            deliver: DeliverFn<'a, IntegrationEvent>,
+        ) -> Result<(), BackendError> {
+            deliver(IntegrationEvent::default()).await
+        }
+    }
+
+    impl QueryBackend for SlowAuthBackend {
+        fn role_events(&self) -> Option<&dyn RoleEventBackend> {
+            Some(self)
+        }
+    }
+
+    let backend = Arc::new(SlowAuthBackend {
+        auth_delay: Mutex::new(Duration::ZERO),
+        read_calls: AtomicUsize::new(0),
+    });
+    let opts = ServerOptions {
+        body_read_timeout: Duration::from_millis(150),
+        stream_lifetime: Duration::from_secs(3600),
+        ..ServerOptions::default()
+    };
+    let (addr, srv, bus, _limiter, handle) = start_grpc(Arc::clone(&backend), opts).await;
+    let mut client = dial_h2(addr).await;
+    let auth = basic_header("admin-uid", "pw");
+
+    // 1. Slowloris body without grpc-timeout: send headers with end_of_stream=false and stall.
+    let slow_req = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://127.0.0.1{CONTROL_LIST_CHANNELS}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header(MODEL_HEADER, "roles-v1")
+        .header("authorization", auth.as_str())
+        .body(())
+        .unwrap();
+    let (slow_resp_fut, _stalled_send) = client.send_request(slow_req, false).unwrap();
+    let slow_resp = tokio::time::timeout(Duration::from_secs(2), slow_resp_fut)
+        .await
+        .expect("Slowloris request must time out")
+        .unwrap();
+    let slow_headers = slow_resp.headers().clone();
+    let mut slow_body = slow_resp.into_body();
+    while slow_body.data().await.is_some() {}
+    let slow_trailers = slow_body.trailers().await.unwrap();
+    assert_eq!(
+        parse_status_from_headers(&slow_headers, slow_trailers.as_ref()).code,
+        Code::DeadlineExceeded
+    );
+
+    // 2. Slow auth + tight grpc-timeout expires before handler starts.
+    *backend.auth_delay.lock().unwrap() = Duration::from_millis(300);
+    let (_, _, st_auth_timeout) = call_grpc_unary(
+        &mut client,
+        CONTROL_LIST_CHANNELS,
+        &[
+            (MODEL_HEADER, "roles-v1"),
+            ("authorization", auth.as_str()),
+            ("grpc-timeout", "100m"),
+        ],
+        &ListChannelsRequest::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_auth_timeout.code, Code::DeadlineExceeded);
+    assert_eq!(
+        backend.read_calls.load(Ordering::SeqCst),
+        0,
+        "expired grpc-timeout during auth must not invoke handler"
+    );
+
+    // 3. Events/Subscribe honors grpc-timeout < stream_lifetime (1 hour).
+    *backend.auth_delay.lock().unwrap() = Duration::ZERO;
+    let frame = encode_grpc_frame(
+        &SubscribeEventsRequest::default(),
+        MAX_RECEIVE_MESSAGE_BYTES,
+    )
+    .unwrap();
+    let sub_req = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://127.0.0.1{EVENTS_SUBSCRIBE}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header(MODEL_HEADER, "roles-v1")
+        .header("authorization", auth.as_str())
+        .header("grpc-timeout", "200m")
+        .body(())
+        .unwrap();
+    let (sub_resp_fut, mut sub_send) = client.send_request(sub_req, false).unwrap();
+    sub_send.send_data(frame, true).unwrap();
+    let sub_resp = sub_resp_fut.await.unwrap();
+    let mut sub_body = sub_resp.into_body();
+    let ended_status = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(chunk)) = sub_body.data().await {
+            let _ = sub_body.flow_control().release_capacity(chunk.len());
+        }
+        let tr = sub_body.trailers().await.unwrap();
+        parse_status_from_headers(&http::HeaderMap::new(), tr.as_ref())
+    })
+    .await
+    .expect("Events/Subscribe must respect grpc-timeout");
+    assert_eq!(ended_status.code, Code::DeadlineExceeded);
+
+    srv.shutdown(Duration::from_secs(1)).await.unwrap();
+    bus.close();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn protected_unary_read_holds_lease_through_http2_delivery() {
+    struct LargeSnapshotBackend {
+        lease_released: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl RoleIntegrationBackend for LargeSnapshotBackend {
+        fn role_integrations_enabled(&self) -> bool {
+            true
+        }
+
+        async fn authenticate_integration(
+            &self,
+            _identifier: &str,
+            _password: &str,
+            _remote_ip: &str,
+        ) -> Result<IntegrationPrincipal, BackendError> {
+            Ok(IntegrationPrincipal::default())
+        }
+
+        async fn with_integration_snapshot<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            deliver: DeliverFn<'a, TreeSnapshot>,
+        ) -> Result<(), BackendError> {
+            // Produce >100 KiB response so HTTP/2's 65535-byte default initial
+            // stream flow-control window pauses send_data until the client reads
+            // and sends WINDOW_UPDATE.
+            let name = "x".repeat(1024);
+            let channels = (1..=120)
+                .map(|id| ChannelNode {
+                    channel: Channel {
+                        channel_id: id,
+                        name: format!("{name}-{id}"),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .collect();
+            let res = deliver(TreeSnapshot {
+                root_channels: channels,
+                ..Default::default()
+            })
+            .await;
+            self.lease_released.store(true, Ordering::SeqCst);
+            res
+        }
+    }
+
+    impl QueryBackend for LargeSnapshotBackend {}
+
+    let lease_released = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(LargeSnapshotBackend {
+        lease_released: Arc::clone(&lease_released),
+    });
+    let (addr, srv, bus, _limiter, handle) =
+        start_grpc(Arc::clone(&backend), ServerOptions::default()).await;
+    let mut client = dial_h2(addr).await;
+    let auth = basic_header("admin-uid", "pw");
+
+    let frame =
+        encode_grpc_frame(&ListChannelsRequest::default(), MAX_RECEIVE_MESSAGE_BYTES).unwrap();
+    let req = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://127.0.0.1{CONTROL_LIST_CHANNELS}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header(MODEL_HEADER, "roles-v1")
+        .header("authorization", auth.as_str())
+        .body(())
+        .unwrap();
+    let (resp_fut, mut send_s) = client.send_request(req, false).unwrap();
+    send_s.send_data(frame, true).unwrap();
+
+    let resp = resp_fut.await.unwrap();
+    let mut body = resp.into_body();
+    let first = body.data().await.unwrap().unwrap();
+    assert!(!first.is_empty());
+    // Before we release HTTP/2 flow-control window for the >100 KiB payload,
+    // the server's deliver callback MUST still be holding the policy lease!
+    assert!(
+        !lease_released.load(Ordering::SeqCst),
+        "backend policy lease must stay held while HTTP/2 response delivery is in progress"
+    );
+
+    let mut total_bytes = first.len();
+    body.flow_control().release_capacity(first.len()).unwrap();
+    while let Some(chunk) = body.data().await {
+        let c = chunk.unwrap();
+        total_bytes += c.len();
+        body.flow_control().release_capacity(c.len()).unwrap();
+    }
+    let tr = body.trailers().await.unwrap();
+    assert_eq!(
+        parse_status_from_headers(&http::HeaderMap::new(), tr.as_ref()).code,
+        Code::Ok
+    );
+    assert!(total_bytes > 100_000);
+    // Give the server task a moment to finish after trailers flush.
+    for _ in 0..40 {
+        if lease_released.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(lease_released.load(Ordering::SeqCst));
+
+    srv.shutdown(Duration::from_secs(1)).await.unwrap();
+    bus.close();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_shutdown_callers_drain_cleanly_without_hanging() {
+    let backend = Arc::new(MockBackend::default());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut st = backend.mu.lock().unwrap();
+        st.read_entered = Some(Arc::clone(&entered));
+        st.block_read = Some(Arc::clone(&release));
+    }
+    let (addr, srv, bus, _limiter, handle) =
+        start_grpc(Arc::clone(&backend), ServerOptions::default()).await;
+    let mut client = dial_h2(addr).await;
+    let auth = basic_header("admin-uid", "pw");
+
+    let wait_entered = entered.notified();
+    tokio::pin!(wait_entered);
+    wait_entered.as_mut().enable();
+    let call_task = tokio::spawn(async move {
+        call_grpc_unary(
+            &mut client,
+            CONTROL_LIST_CHANNELS,
+            &[(MODEL_HEADER, "roles-v1"), ("authorization", auth.as_str())],
+            &ListChannelsRequest::default(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), wait_entered)
+        .await
+        .expect("backend entered");
+
+    // Launch 6 concurrent shutdown() callers, then release the active RPC so
+    // graceful drain succeeds cleanly for every caller.
+    let mut shut_tasks = Vec::new();
+    for _ in 0..6 {
+        let s = Arc::clone(&srv);
+        shut_tasks.push(tokio::spawn(async move {
+            s.shutdown(Duration::from_secs(2)).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    release.notify_waiters();
+
+    for t in shut_tasks {
+        let res = tokio::time::timeout(Duration::from_secs(2), t)
+            .await
+            .expect("concurrent shutdown must not hang")
+            .unwrap();
+        assert_eq!(res, Ok(()));
+    }
+    let (_, _, st) = call_task.await.unwrap().unwrap();
+    assert_eq!(st.code, Code::Ok);
+
+    bus.close();
+    let _ = handle.await;
 }

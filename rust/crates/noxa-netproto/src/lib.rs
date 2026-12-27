@@ -29,7 +29,10 @@ pub use roles::*;
 pub use session::*;
 pub use text::*;
 pub use udp::*;
-pub use wire_json::{CodecError, WireDecode, WireEncode, WireObject, decode, decode_into, encode};
+pub use wire_json::{
+    CodecError, WireDecode, WireEncode, WireObject, decode, decode_into, decode_object_strict,
+    encode,
+};
 
 /// Numeric identifier carried in `Frame::msg_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]

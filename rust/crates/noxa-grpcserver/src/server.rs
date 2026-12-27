@@ -19,8 +19,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::{Bytes, BytesMut};
-use h2::RecvStream;
 use h2::server::SendResponse;
+use h2::{RecvStream, SendStream};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use noxa_auth::{
     IntegrationPrincipal, LoginAttempt, account_password_scope, host_only, login_failure_scope,
@@ -28,15 +28,14 @@ use noxa_auth::{
 use noxa_eventbus::Bus;
 use noxa_netproto::AUTHORIZATION_MODEL_ROLES_V1;
 use noxa_query::{BackendError, QueryBackend};
-use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, Semaphore, broadcast};
-use tokio::time::timeout;
+use tokio::sync::{Notify, Semaphore, watch};
+use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
-use crate::control::dispatch_control_unary;
+use crate::control::{MAX_PROTECTED_GRPC_RESPONSE_BYTES, dispatch_control_unary};
 use crate::events::subscribe_role_events;
 use crate::framing::{
     GRPC_FRAME_HEADER_LEN, decode_grpc_frame, encode_grpc_frame, parse_grpc_timeout,
@@ -51,6 +50,7 @@ pub const MAX_RECEIVE_MESSAGE_BYTES: usize = 1 << 20;
 pub const MAX_CONCURRENT_STREAMS: u32 = 128;
 pub const DEFAULT_STREAM_LIFETIME: Duration = Duration::from_secs(3600);
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_ROLE_STREAM_SLOTS: usize = 64;
 pub const MAX_ROLE_STREAMS_PER_ACCOUNT: usize = 8;
 
@@ -73,12 +73,16 @@ impl LoginLimiter for noxa_query::Server {
     }
 }
 
-/// Validates that `addr` is loopback-only (`localhost`, `127.0.0.0/8`, `::1`),
-/// matching Go's `validateLoopbackAddr`.
+/// Validates that `addr` is loopback-only (`localhost`, `127.0.0.0/8`, `::1`,
+/// or IPv4-mapped loopback `::ffff:127.0.0.0/8`), matching Go's
+/// `validateLoopbackAddr`.
 pub fn validate_loopback_addr(addr: &str) -> Result<(), String> {
     let (host, port_str) = split_host_port(addr)
         .ok_or_else(|| format!("invalid grpc address {addr:?}: missing host or port"))?;
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || port_str.parse::<u16>().is_err()
+    {
         return Err(format!("invalid grpc address {addr:?}: invalid port"));
     }
     if host.eq_ignore_ascii_case("localhost") {
@@ -87,7 +91,13 @@ pub fn validate_loopback_addr(addr: &str) -> Result<(), String> {
     let ip: IpAddr = host.parse().map_err(|_| {
         format!("grpc address {addr:?} must be loopback-only because the listener is plaintext")
     })?;
-    if !ip.is_loopback() {
+    let is_loopback = match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    };
+    if !is_loopback {
         return Err(format!(
             "grpc address {addr:?} must be loopback-only because the listener is plaintext"
         ));
@@ -155,6 +165,7 @@ pub struct ServerOptions {
     pub addr: String,
     pub stream_lifetime: Duration,
     pub shutdown_timeout: Duration,
+    pub body_read_timeout: Duration,
     pub max_role_streams: usize,
     pub max_role_streams_per_account: usize,
     /// When `true` (TLS listener), non-loopback bind addresses are permitted.
@@ -167,9 +178,201 @@ impl Default for ServerOptions {
             addr: "127.0.0.1:12338".into(),
             stream_lifetime: DEFAULT_STREAM_LIFETIME,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             max_role_streams: DEFAULT_ROLE_STREAM_SLOTS,
             max_role_streams_per_account: MAX_ROLE_STREAMS_PER_ACCOUNT,
             allow_non_loopback: false,
+        }
+    }
+}
+
+pub(crate) async fn wait_flag(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
+}
+
+pub(crate) fn remaining_budget(
+    deadline: Option<Instant>,
+    cap: Duration,
+) -> Result<Duration, Status> {
+    match deadline {
+        None => Ok(cap),
+        Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
+                Err(Status::deadline_exceeded("context deadline exceeded"))
+            } else {
+                Ok((dl - now).min(cap))
+            }
+        }
+    }
+}
+
+enum ResponderState {
+    Pending(SendResponse<Bytes>),
+    Streaming(Arc<tokio::sync::Mutex<SendStream<Bytes>>>),
+    Done,
+}
+
+/// Shared HTTP/2 response handle owned outside the panic recovery boundary so
+/// panics return `INTERNAL` (`grpc-status: 13`) and protected reads can stream
+/// their response inside the backend's policy lease callback.
+#[derive(Clone)]
+pub struct RpcResponder {
+    inner: Arc<tokio::sync::Mutex<ResponderState>>,
+    deadline: Option<Instant>,
+    force_stop_rx: watch::Receiver<bool>,
+}
+
+impl RpcResponder {
+    pub(crate) fn new(
+        respond: SendResponse<Bytes>,
+        deadline: Option<Instant>,
+        force_stop_rx: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(tokio::sync::Mutex::new(ResponderState::Pending(respond))),
+            deadline,
+            force_stop_rx,
+        }
+    }
+
+    pub(crate) async fn is_done(&self) -> bool {
+        matches!(*self.inner.lock().await, ResponderState::Done)
+    }
+
+    pub(crate) async fn send_error_if_pending(&self, status: &Status, include_model: bool) {
+        let mut guard = self.inner.lock().await;
+        if !matches!(*guard, ResponderState::Pending(_)) {
+            return;
+        }
+        if let ResponderState::Pending(mut respond) =
+            std::mem::replace(&mut *guard, ResponderState::Done)
+        {
+            send_grpc_error(&mut respond, status, include_model);
+        }
+    }
+
+    pub(crate) async fn send_internal_panic_error(&self) {
+        let state = {
+            let mut guard = self.inner.lock().await;
+            std::mem::replace(&mut *guard, ResponderState::Done)
+        };
+        let st = Status::internal("internal error");
+        match state {
+            ResponderState::Pending(mut respond) => {
+                send_grpc_error(&mut respond, &st, true);
+            }
+            ResponderState::Streaming(shared) => {
+                let _ = shared.lock().await.send_trailers(build_grpc_trailers(&st));
+            }
+            ResponderState::Done => {}
+        }
+    }
+
+    pub(crate) async fn start_stream(
+        &self,
+        include_model: bool,
+    ) -> Option<Arc<tokio::sync::Mutex<SendStream<Bytes>>>> {
+        let mut guard = self.inner.lock().await;
+        let ResponderState::Pending(mut respond) =
+            std::mem::replace(&mut *guard, ResponderState::Done)
+        else {
+            return None;
+        };
+        let response = build_grpc_headers(include_model);
+        let Ok(send_stream) = respond.send_response(response, false) else {
+            return None;
+        };
+        let shared = Arc::new(tokio::sync::Mutex::new(send_stream));
+        *guard = ResponderState::Streaming(Arc::clone(&shared));
+        Some(shared)
+    }
+
+    pub(crate) async fn finish_stream(&self, status: &Status) {
+        let state = {
+            let mut guard = self.inner.lock().await;
+            std::mem::replace(&mut *guard, ResponderState::Done)
+        };
+        if let ResponderState::Streaming(shared) = state {
+            let _ = shared
+                .lock()
+                .await
+                .send_trailers(build_grpc_trailers(status));
+        }
+    }
+
+    /// Encodes and writes one unary protobuf response onto the HTTP/2 stream,
+    /// respecting `MAX_PROTECTED_GRPC_RESPONSE_BYTES`, HTTP/2 flow control,
+    /// request deadline, and forced shutdown. Designed to run inside a
+    /// protected `DeliverFn` callback so the backend policy lease is held
+    /// through transport delivery.
+    pub async fn deliver_proto<M: prost::Message>(&self, msg: &M) -> Result<(), BackendError> {
+        if msg.encoded_len() > MAX_PROTECTED_GRPC_RESPONSE_BYTES {
+            return Err(BackendError::ResponseTooLarge);
+        }
+        if *self.force_stop_rx.borrow() {
+            return Err(BackendError::Canceled);
+        }
+        let write_dur = remaining_budget(self.deadline, Duration::from_secs(10))
+            .map_err(|_| BackendError::DeadlineExceeded)?;
+        let frame = encode_grpc_frame(msg, MAX_PROTECTED_GRPC_RESPONSE_BYTES)
+            .map_err(|_| BackendError::ResponseTooLarge)?;
+        self.deliver_frame(frame, write_dur).await
+    }
+
+    async fn deliver_frame(
+        &self,
+        mut data: Bytes,
+        write_dur: Duration,
+    ) -> Result<(), BackendError> {
+        let Some(shared) = self.start_stream(true).await else {
+            return Err(BackendError::Canceled);
+        };
+        let mut force_rx = self.force_stop_rx.clone();
+        let write_result = tokio::select! {
+            biased;
+            _ = wait_flag(&mut force_rx) => Err(BackendError::Canceled),
+            res = timeout(write_dur, async {
+                let mut send_stream = shared.lock().await;
+                while !data.is_empty() {
+                    send_stream.reserve_capacity(data.len());
+                    let cap = std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await;
+                    match cap {
+                        Some(Ok(n)) if n > 0 => {
+                            let chunk = data.split_to(n.min(data.len()));
+                            send_stream
+                                .send_data(chunk, false)
+                                .map_err(|_| BackendError::Canceled)?;
+                        }
+                        _ => return Err(BackendError::Canceled),
+                    }
+                }
+                Ok(())
+            }) => match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(BackendError::DeadlineExceeded),
+            }
+        };
+
+        let state = {
+            let mut guard = self.inner.lock().await;
+            std::mem::replace(&mut *guard, ResponderState::Done)
+        };
+        match (write_result, state) {
+            (Ok(()), ResponderState::Streaming(s)) => {
+                let _ = s
+                    .lock()
+                    .await
+                    .send_trailers(build_grpc_trailers(&Status::ok()));
+                Ok(())
+            }
+            (Err(err), ResponderState::Streaming(s)) => {
+                s.lock().await.send_reset(h2::Reason::CANCEL);
+                Err(err)
+            }
+            (Ok(()), _) => Ok(()),
+            (Err(err), _) => Err(err),
         }
     }
 }
@@ -188,11 +391,10 @@ pub struct Server {
     active_rpcs: AtomicUsize,
     drain_notify: Notify,
 
-    stop_accept_tx: broadcast::Sender<()>,
-    force_stop_tx: broadcast::Sender<()>,
+    stop_accept_tx: watch::Sender<bool>,
+    force_stop_tx: watch::Sender<bool>,
     shutdown_started: AtomicBool,
-    shutdown_done: AtomicBool,
-    shutdown_done_notify: Notify,
+    shutdown_done_tx: watch::Sender<bool>,
     shutdown_err: Mutex<Option<ShutdownError>>,
 }
 
@@ -216,8 +418,9 @@ impl Server {
         bus: Option<Arc<Bus>>,
         limiter: Option<Arc<dyn LoginLimiter>>,
     ) -> Arc<Self> {
-        let (stop_accept_tx, _) = broadcast::channel(1);
-        let (force_stop_tx, _) = broadcast::channel(1);
+        let (stop_accept_tx, _) = watch::channel(false);
+        let (force_stop_tx, _) = watch::channel(false);
+        let (shutdown_done_tx, _) = watch::channel(false);
         let slots = if opts.max_role_streams == 0 {
             DEFAULT_ROLE_STREAM_SLOTS
         } else {
@@ -236,8 +439,7 @@ impl Server {
             stop_accept_tx,
             force_stop_tx,
             shutdown_started: AtomicBool::new(false),
-            shutdown_done: AtomicBool::new(false),
-            shutdown_done_notify: Notify::new(),
+            shutdown_done_tx,
             shutdown_err: Mutex::new(None),
         })
     }
@@ -259,6 +461,30 @@ impl Server {
             DEFAULT_SHUTDOWN_TIMEOUT
         } else {
             self.opts.shutdown_timeout
+        }
+    }
+
+    pub fn body_read_timeout(&self) -> Duration {
+        if self.opts.body_read_timeout.is_zero() {
+            DEFAULT_BODY_READ_TIMEOUT
+        } else {
+            self.opts.body_read_timeout
+        }
+    }
+
+    fn is_shutdown_done(&self) -> bool {
+        *self.shutdown_done_tx.borrow()
+    }
+
+    async fn wait_rpcs_zero(&self) {
+        loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_rpcs.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -311,7 +537,7 @@ impl Server {
     /// Validates loopback address, binds `self.addr()`, and serves HTTP/2
     /// cleartext (h2c) gRPC connections until [`Self::shutdown`] completes.
     pub async fn start(self: &Arc<Self>) -> Result<(), ShutdownError> {
-        if self.shutdown_done.load(Ordering::SeqCst) {
+        if self.is_shutdown_done() {
             return match self.shutdown_err.lock().expect("shutdown_err").clone() {
                 Some(e) => Err(e),
                 None => Ok(()),
@@ -351,7 +577,7 @@ impl Server {
         listener: TcpListener,
         tls: Option<TlsAcceptor>,
     ) -> Result<(), ShutdownError> {
-        if self.shutdown_done.load(Ordering::SeqCst) {
+        if self.is_shutdown_done() {
             return match self.shutdown_err.lock().expect("shutdown_err").clone() {
                 Some(e) => Err(e),
                 None => Ok(()),
@@ -360,7 +586,8 @@ impl Server {
         let mut stop_rx = self.stop_accept_tx.subscribe();
         loop {
             let accept_res = tokio::select! {
-                _ = stop_rx.recv() => break,
+                biased;
+                _ = wait_flag(&mut stop_rx) => break,
                 res = listener.accept() => res,
             };
             let (stream, peer) = match accept_res {
@@ -378,7 +605,13 @@ impl Server {
             let tls_clone = tls.clone();
             tokio::spawn(async move {
                 if let Some(acceptor) = tls_clone {
-                    match timeout(Duration::from_secs(15), acceptor.accept(stream)).await {
+                    let mut force_rx = srv.force_stop_tx.subscribe();
+                    let hs = tokio::select! {
+                        biased;
+                        _ = wait_flag(&mut force_rx) => return,
+                        res = timeout(Duration::from_secs(15), acceptor.accept(stream)) => res,
+                    };
+                    match hs {
                         Ok(Ok(tls_stream)) => srv.serve_h2_conn(tls_stream, peer).await,
                         Ok(Err(e)) => {
                             debug!(remote = %peer, error = %e, "grpc TLS handshake failed")
@@ -400,38 +633,21 @@ impl Server {
     pub async fn shutdown(&self, grace: Duration) -> Result<(), ShutdownError> {
         if !self.shutdown_started.swap(true, Ordering::SeqCst) {
             self.draining.store(true, Ordering::SeqCst);
-            let _ = self.stop_accept_tx.send(());
+            self.stop_accept_tx.send_replace(true);
 
-            let drain_ok = if self.active_rpcs.load(Ordering::SeqCst) == 0 {
-                true
-            } else {
-                timeout(grace, async {
-                    while self.active_rpcs.load(Ordering::SeqCst) > 0 {
-                        self.drain_notify.notified().await;
-                    }
-                })
-                .await
-                .is_ok()
-            };
+            let drain_ok = timeout(grace, self.wait_rpcs_zero()).await.is_ok();
 
             if !drain_ok && self.active_rpcs.load(Ordering::SeqCst) > 0 {
                 warn!("gRPC graceful shutdown timed out; forcing stop");
                 *self.shutdown_err.lock().expect("shutdown_err") =
                     Some(ShutdownError::DeadlineExceeded);
-                let _ = self.force_stop_tx.send(());
-                let _ = timeout(Duration::from_secs(2), async {
-                    while self.active_rpcs.load(Ordering::SeqCst) > 0 {
-                        self.drain_notify.notified().await;
-                    }
-                })
-                .await;
+                self.force_stop_tx.send_replace(true);
+                let _ = timeout(Duration::from_secs(2), self.wait_rpcs_zero()).await;
             }
-            self.shutdown_done.store(true, Ordering::SeqCst);
-            self.shutdown_done_notify.notify_waiters();
+            self.shutdown_done_tx.send_replace(true);
         } else {
-            while !self.shutdown_done.load(Ordering::SeqCst) {
-                self.shutdown_done_notify.notified().await;
-            }
+            let mut done_rx = self.shutdown_done_tx.subscribe();
+            wait_flag(&mut done_rx).await;
         }
 
         match self.shutdown_err.lock().expect("shutdown_err").clone() {
@@ -449,21 +665,30 @@ impl Server {
             .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
             .max_header_list_size(MAX_HEADER_LIST_BYTES);
 
-        let Ok(mut conn) = builder.handshake(io).await else {
+        let mut force_rx = self.force_stop_tx.subscribe();
+        let Ok(mut conn) = (tokio::select! {
+            biased;
+            _ = wait_flag(&mut force_rx) => return,
+            res = builder.handshake(io) => res,
+        }) else {
             return;
         };
 
         let mut stop_rx = self.stop_accept_tx.subscribe();
-        let mut force_rx = self.force_stop_tx.subscribe();
         let mut goaway_sent = false;
+        if *stop_rx.borrow() {
+            goaway_sent = true;
+            conn.graceful_shutdown();
+        }
 
         loop {
             let next = tokio::select! {
-                _ = force_rx.recv() => {
+                biased;
+                _ = wait_flag(&mut force_rx) => {
                     conn.abrupt_shutdown(h2::Reason::NO_ERROR);
                     return;
                 }
-                _ = stop_rx.recv(), if !goaway_sent => {
+                _ = wait_flag(&mut stop_rx), if !goaway_sent => {
                     goaway_sent = true;
                     conn.graceful_shutdown();
                     continue;
@@ -491,33 +716,45 @@ impl Server {
     async fn handle_h2_request(
         self: &Arc<Self>,
         req: Request<RecvStream>,
-        mut respond: SendResponse<Bytes>,
+        respond: SendResponse<Bytes>,
         peer: SocketAddr,
     ) {
+        let arrived_at = Instant::now();
         let full_method = req.uri().path().to_string();
         let headers = req.headers().clone();
         let rpc_timeout = headers
             .get("grpc-timeout")
             .and_then(|v| v.to_str().ok())
             .and_then(parse_grpc_timeout);
+        let req_deadline = rpc_timeout.map(|d| arrived_at + d);
         let remote_ip = host_only(&peer.to_string()).to_string();
 
-        // Catch any panic inside auth or handlers without exposing panic values.
+        // Keep responder outside CatchUnwind so any panic still emits
+        // gRPC status 13 (`INTERNAL` / "internal error") cleanly.
+        let responder = RpcResponder::new(respond, req_deadline, self.force_stop_tx.subscribe());
+        let responder_for_task = responder.clone();
         let srv = Arc::clone(self);
         let body = req.into_body();
         let method_for_log = full_method.clone();
         let panic_res = CatchUnwind(Box::pin(async move {
             if full_method == EVENTS_SUBSCRIBE {
-                srv.handle_stream_rpc(&full_method, &headers, body, &mut respond, &remote_ip)
-                    .await;
+                srv.handle_stream_rpc(
+                    &full_method,
+                    &headers,
+                    body,
+                    &responder_for_task,
+                    &remote_ip,
+                    req_deadline,
+                )
+                .await;
             } else {
                 srv.handle_unary_rpc(
                     &full_method,
                     &headers,
                     body,
-                    &mut respond,
+                    &responder_for_task,
                     &remote_ip,
-                    rpc_timeout,
+                    req_deadline,
                 )
                 .await;
             }
@@ -526,6 +763,7 @@ impl Server {
 
         if panic_res.is_err() {
             error!(full_method = %method_for_log, "grpc handler panic");
+            responder.send_internal_panic_error().await;
         }
     }
 
@@ -534,29 +772,41 @@ impl Server {
         full_method: &str,
         headers: &HeaderMap,
         body: RecvStream,
-        respond: &mut SendResponse<Bytes>,
+        responder: &RpcResponder,
         remote_ip: &str,
-        rpc_timeout: Option<Duration>,
+        req_deadline: Option<Instant>,
     ) {
         if self.draining.load(Ordering::SeqCst) {
-            send_grpc_error(respond, &Status::unavailable("server shutting down"), false);
+            responder
+                .send_error_if_pending(&Status::unavailable("server shutting down"), false)
+                .await;
             return;
         }
         let Some(backend) = self.role_backend() else {
-            send_grpc_error(
-                respond,
-                &Status::failed_precondition("roles-v1 integration backend unavailable"),
-                false,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::failed_precondition("roles-v1 integration backend unavailable"),
+                    false,
+                )
+                .await;
             return;
         };
 
         // Read bounded gRPC request frame first (so oversized requests fail
-        // with ResourceExhausted before backend auth, matching grpc-go).
-        let raw_frame = match collect_bounded_grpc_body(body, MAX_RECEIVE_MESSAGE_BYTES).await {
+        // with ResourceExhausted before backend auth, matching grpc-go),
+        // bounded by req_deadline, body_read_timeout, and forced shutdown.
+        let raw_frame = match collect_bounded_grpc_body(
+            body,
+            MAX_RECEIVE_MESSAGE_BYTES,
+            req_deadline,
+            self.body_read_timeout(),
+            self.force_stop_tx.subscribe(),
+        )
+        .await
+        {
             Ok(b) => b,
             Err(st) => {
-                send_grpc_error(respond, &st, true);
+                responder.send_error_if_pending(&st, true).await;
                 return;
             }
         };
@@ -564,13 +814,14 @@ impl Server {
         // Enforce single `noxa-authorization-model: roles-v1` header on every RPC,
         // and always echo `noxa-authorization-model: roles-v1` in response headers.
         if !has_valid_model_header(headers) {
-            send_grpc_error(
-                respond,
-                &Status::failed_precondition(
-                    "roles-v1 authorization required; upgrade your integration and send noxa-authorization-model: roles-v1",
-                ),
-                true,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::failed_precondition(
+                        "roles-v1 authorization required; upgrade your integration and send noxa-authorization-model: roles-v1",
+                    ),
+                    true,
+                )
+                .await;
             return;
         }
 
@@ -581,7 +832,7 @@ impl Server {
                 match decode_grpc_frame(&raw_frame, MAX_RECEIVE_MESSAGE_BYTES) {
                     Ok(r) => r,
                     Err(st) => {
-                        send_grpc_error(respond, &st, true);
+                        responder.send_error_if_pending(&st, true).await;
                         return;
                     }
                 };
@@ -590,34 +841,41 @@ impl Server {
             let (u, p) = match self.extract_basic_credentials(headers) {
                 Ok(creds) => creds,
                 Err(st) => {
-                    send_grpc_error(respond, &st, true);
+                    responder.send_error_if_pending(&st, true).await;
                     return;
                 }
             };
             let msg_bytes = match extract_raw_grpc_payload(&raw_frame, MAX_RECEIVE_MESSAGE_BYTES) {
                 Ok(b) => b,
                 Err(st) => {
-                    send_grpc_error(respond, &st, true);
+                    responder.send_error_if_pending(&st, true).await;
                     return;
                 }
             };
             (u, p, false, msg_bytes)
         } else {
-            send_grpc_error(
-                respond,
-                &Status::failed_precondition("RPC unavailable with roles-v1 authorization"),
-                true,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::failed_precondition("RPC unavailable with roles-v1 authorization"),
+                    true,
+                )
+                .await;
             return;
         };
 
         let principal = match self
-            .authenticate_role_integration(backend, &identifier, &password, remote_ip)
+            .authenticate_role_integration_with_deadline(
+                backend,
+                &identifier,
+                &password,
+                remote_ip,
+                req_deadline,
+            )
             .await
         {
             Ok(p) => p,
             Err(st) => {
-                send_grpc_error(respond, &st, true);
+                responder.send_error_if_pending(&st, true).await;
                 return;
             }
         };
@@ -628,30 +886,36 @@ impl Server {
                 user_id: principal.unique_id().to_string(),
                 ..Default::default()
             };
-            send_grpc_unary_ok(respond, &resp.encode_to_vec()).await;
+            if let Err(err) = responder.deliver_proto(&resp).await {
+                responder
+                    .send_error_if_pending(&role_status(err), true)
+                    .await;
+            }
             return;
         }
 
         if !method_allowed_by_scope(&principal, full_method) {
-            send_grpc_error(
-                respond,
-                &Status::permission_denied("RPC outside this integration's scopes"),
-                true,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::permission_denied("RPC outside this integration's scopes"),
+                    true,
+                )
+                .await;
             return;
         }
 
-        match dispatch_control_unary(
+        if let Err(st) = dispatch_control_unary(
             full_method,
             &decoded_payload,
             &principal,
             backend,
-            rpc_timeout,
+            req_deadline,
+            self.force_stop_tx.subscribe(),
+            responder,
         )
         .await
         {
-            Ok(resp_bytes) => send_grpc_unary_ok(respond, &resp_bytes).await,
-            Err(st) => send_grpc_error(respond, &st, true),
+            responder.send_error_if_pending(&st, true).await;
         }
     }
 
@@ -660,97 +924,132 @@ impl Server {
         full_method: &str,
         headers: &HeaderMap,
         body: RecvStream,
-        respond: &mut SendResponse<Bytes>,
+        responder: &RpcResponder,
         remote_ip: &str,
+        req_deadline: Option<Instant>,
     ) {
         if self.draining.load(Ordering::SeqCst) {
-            send_grpc_error(respond, &Status::unavailable("server shutting down"), false);
+            responder
+                .send_error_if_pending(&Status::unavailable("server shutting down"), false)
+                .await;
             return;
         }
         let Some(backend) = self.role_backend() else {
-            send_grpc_error(
-                respond,
-                &Status::failed_precondition("roles-v1 integration backend unavailable"),
-                false,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::failed_precondition("roles-v1 integration backend unavailable"),
+                    false,
+                )
+                .await;
             return;
         };
         if backend.role_events().is_none() {
-            send_grpc_error(
-                respond,
-                &Status::failed_precondition("role-aware event streaming is unavailable"),
-                false,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::failed_precondition("role-aware event streaming is unavailable"),
+                    false,
+                )
+                .await;
             return;
         }
-        let raw_frame = match collect_bounded_grpc_body(body, MAX_RECEIVE_MESSAGE_BYTES).await {
+        let raw_frame = match collect_bounded_grpc_body(
+            body,
+            MAX_RECEIVE_MESSAGE_BYTES,
+            req_deadline,
+            self.body_read_timeout(),
+            self.force_stop_tx.subscribe(),
+        )
+        .await
+        {
             Ok(b) => b,
             Err(st) => {
-                send_grpc_error(respond, &st, true);
+                responder.send_error_if_pending(&st, true).await;
                 return;
             }
         };
         if !has_valid_model_header(headers) {
-            send_grpc_error(
-                respond,
-                &Status::failed_precondition(
-                    "roles-v1 authorization required; send noxa-authorization-model: roles-v1",
-                ),
-                true,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::failed_precondition(
+                        "roles-v1 authorization required; send noxa-authorization-model: roles-v1",
+                    ),
+                    true,
+                )
+                .await;
             return;
         }
         let (identifier, password) = match self.extract_basic_credentials(headers) {
             Ok(c) => c,
             Err(st) => {
-                send_grpc_error(respond, &st, true);
+                responder.send_error_if_pending(&st, true).await;
                 return;
             }
         };
         let principal = match self
-            .authenticate_role_integration(backend, &identifier, &password, remote_ip)
+            .authenticate_role_integration_with_deadline(
+                backend,
+                &identifier,
+                &password,
+                remote_ip,
+                req_deadline,
+            )
             .await
         {
             Ok(p) => p,
             Err(st) => {
-                send_grpc_error(respond, &st, true);
+                responder.send_error_if_pending(&st, true).await;
                 return;
             }
         };
         if !method_allowed_by_scope(&principal, full_method) {
-            send_grpc_error(
-                respond,
-                &Status::permission_denied("RPC outside this integration's scopes"),
-                true,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::permission_denied("RPC outside this integration's scopes"),
+                    true,
+                )
+                .await;
             return;
         }
         let req: SubscribeEventsRequest =
             match decode_grpc_frame(&raw_frame, MAX_RECEIVE_MESSAGE_BYTES) {
                 Ok(r) => r,
                 Err(st) => {
-                    send_grpc_error(respond, &st, true);
+                    responder.send_error_if_pending(&st, true).await;
                     return;
                 }
             };
         let Some(bus) = self.bus.as_ref() else {
-            send_grpc_error(
-                respond,
-                &Status::unavailable("role event stream unavailable"),
-                true,
-            );
+            responder
+                .send_error_if_pending(&Status::unavailable("role event stream unavailable"), true)
+                .await;
             return;
         };
 
+        let lifetime_deadline = Instant::now() + self.stream_lifetime();
+        let effective_deadline = match req_deadline {
+            Some(dl) => dl.min(lifetime_deadline),
+            None => lifetime_deadline,
+        };
+        if Instant::now() >= effective_deadline {
+            responder
+                .send_error_if_pending(
+                    &Status::deadline_exceeded("context deadline exceeded"),
+                    true,
+                )
+                .await;
+            return;
+        }
+
         let account = principal.unique_id().to_string();
         if !self.reserve_role_stream(&account) {
-            send_grpc_error(
-                respond,
-                &Status::resource_exhausted(
-                    "role event subscription limit reached for this account",
-                ),
-                true,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::resource_exhausted(
+                        "role event subscription limit reached for this account",
+                    ),
+                    true,
+                )
+                .await;
             return;
         }
         struct AccountGuard<'a> {
@@ -765,26 +1064,25 @@ impl Server {
         let _acct_guard = AccountGuard { srv: self, account };
 
         let Ok(_slot_permit) = self.role_stream_slots.clone().try_acquire_owned() else {
-            send_grpc_error(
-                respond,
-                &Status::resource_exhausted("role event subscription limit reached"),
-                true,
-            );
+            responder
+                .send_error_if_pending(
+                    &Status::resource_exhausted("role event subscription limit reached"),
+                    true,
+                )
+                .await;
             return;
         };
 
         // Validate event_types before sending 200 OK headers so invalid filter
         // requests return clean immediate status trailers without reading snapshots.
         if let Err(st) = crate::events::role_event_types(&req) {
-            send_grpc_error(respond, &st, true);
+            responder.send_error_if_pending(&st, true).await;
             return;
         }
 
-        let response = build_grpc_headers(true);
-        let Ok(send_stream) = respond.send_response(response, false) else {
+        let Some(shared_stream) = responder.start_stream(true).await else {
             return;
         };
-        let shared_stream = Arc::new(tokio::sync::Mutex::new(send_stream));
         let force_rx = self.force_stop_tx.subscribe();
         let end_status = subscribe_role_events(
             &req,
@@ -792,13 +1090,12 @@ impl Server {
             backend,
             bus,
             Arc::clone(&shared_stream),
-            self.stream_lifetime(),
+            effective_deadline,
             force_rx,
         )
         .await;
 
-        let trailers = build_grpc_trailers(&end_status);
-        let _ = shared_stream.lock().await.send_trailers(trailers);
+        responder.finish_stream(&end_status).await;
     }
 
     pub fn extract_basic_credentials(
@@ -836,9 +1133,29 @@ impl Server {
         password: &str,
         remote_ip: &str,
     ) -> Result<IntegrationPrincipal, Status> {
+        self.authenticate_role_integration_with_deadline(
+            backend, identifier, password, remote_ip, None,
+        )
+        .await
+    }
+
+    async fn authenticate_role_integration_with_deadline(
+        &self,
+        backend: &Arc<dyn QueryBackend>,
+        identifier: &str,
+        password: &str,
+        remote_ip: &str,
+        req_deadline: Option<Instant>,
+    ) -> Result<IntegrationPrincipal, Status> {
         let Some(limiter) = &self.limiter else {
             return Err(Status::unavailable("integration authorization unavailable"));
         };
+        let auth_dur = remaining_budget(req_deadline, Duration::from_secs(10))?;
+        let mut force_rx = self.force_stop_tx.subscribe();
+        if *force_rx.borrow() {
+            return Err(Status::unavailable("server shutting down"));
+        }
+
         let scope = login_failure_scope("grpc", identifier);
         let account_scope = account_password_scope(identifier);
         let Some(attempt) = limiter.reserve_login_attempt(&[&scope, &account_scope]) else {
@@ -848,11 +1165,17 @@ impl Server {
             ));
         };
 
-        let res = timeout(
-            Duration::from_secs(10),
-            backend.authenticate_integration(identifier, password, remote_ip),
-        )
-        .await;
+        let res = tokio::select! {
+            biased;
+            _ = wait_flag(&mut force_rx) => {
+                attempt.cancel();
+                return Err(Status::unavailable("server shutting down"));
+            }
+            r = timeout(
+                auth_dur,
+                backend.authenticate_integration(identifier, password, remote_ip),
+            ) => r,
+        };
 
         match res {
             Ok(Ok(p)) => {
@@ -992,69 +1315,40 @@ fn send_grpc_error(respond: &mut SendResponse<Bytes>, status: &Status, include_m
     let _ = respond.send_response(resp, true);
 }
 
-async fn send_grpc_unary_ok(respond: &mut SendResponse<Bytes>, msg_bytes: &[u8]) {
-    let header = build_grpc_headers(true);
-    let Ok(mut send_stream) = respond.send_response(header, false) else {
-        return;
-    };
-    let len_u32 = match u32::try_from(msg_bytes.len()) {
-        Ok(n) => n,
-        Err(_) => {
-            let _ = send_stream.send_trailers(build_grpc_trailers(&Status::resource_exhausted(
-                "protected response exceeds limit",
-            )));
-            return;
-        }
-    };
-    let mut frame = BytesMut::with_capacity(GRPC_FRAME_HEADER_LEN + msg_bytes.len());
-    frame.extend_from_slice(&[0u8]);
-    frame.extend_from_slice(&len_u32.to_be_bytes());
-    frame.extend_from_slice(msg_bytes);
-    let mut data = frame.freeze();
-
-    let send_ok = timeout(Duration::from_secs(10), async {
-        while !data.is_empty() {
-            send_stream.reserve_capacity(data.len());
-            let cap = std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await;
-            match cap {
-                Some(Ok(n)) if n > 0 => {
-                    let chunk = data.split_to(n.min(data.len()));
-                    if send_stream.send_data(chunk, false).is_err() {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-        true
-    })
-    .await;
-
-    if matches!(send_ok, Ok(true)) {
-        let _ = send_stream.send_trailers(build_grpc_trailers(&Status::ok()));
-    } else {
-        send_stream.send_reset(h2::Reason::CANCEL);
-    }
-}
-
 async fn collect_bounded_grpc_body(
     mut body: RecvStream,
     max_msg_bytes: usize,
+    req_deadline: Option<Instant>,
+    body_read_timeout: Duration,
+    mut force_stop_rx: watch::Receiver<bool>,
 ) -> Result<Bytes, Status> {
-    let limit = max_msg_bytes + GRPC_FRAME_HEADER_LEN;
-    let mut out = BytesMut::new();
-    while let Some(chunk_res) = body.data().await {
-        let chunk = chunk_res.map_err(|e| Status::canceled(format!("stream read error: {e}")))?;
-        let _ = body.flow_control().release_capacity(chunk.len());
-        if out.len() + chunk.len() > limit {
-            return Err(Status::resource_exhausted(format!(
-                "grpc: received message larger than max ({} vs. {max_msg_bytes})",
-                out.len() + chunk.len()
-            )));
-        }
-        out.extend_from_slice(&chunk);
+    if *force_stop_rx.borrow() {
+        return Err(Status::unavailable("server shutting down"));
     }
-    Ok(out.freeze())
+    let read_dur = remaining_budget(req_deadline, body_read_timeout)?;
+    let limit = max_msg_bytes + GRPC_FRAME_HEADER_LEN;
+    tokio::select! {
+        biased;
+        _ = wait_flag(&mut force_stop_rx) => Err(Status::unavailable("server shutting down")),
+        res = timeout(read_dur, async {
+            let mut out = BytesMut::new();
+            while let Some(chunk_res) = body.data().await {
+                let chunk = chunk_res.map_err(|e| Status::canceled(format!("stream read error: {e}")))?;
+                let _ = body.flow_control().release_capacity(chunk.len());
+                if out.len() + chunk.len() > limit {
+                    return Err(Status::resource_exhausted(format!(
+                        "grpc: received message larger than max ({} vs. {max_msg_bytes})",
+                        out.len() + chunk.len()
+                    )));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out.freeze())
+        }) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
+        }
+    }
 }
 
 fn extract_raw_grpc_payload(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, Status> {

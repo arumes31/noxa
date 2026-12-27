@@ -2095,3 +2095,239 @@ fn login_failure_state_expires_resets_and_evicts() {
     srv.clear_login_failures(&locked);
     assert!(srv.login_allowed(&locked));
 }
+
+#[test]
+fn with_options_normalizes_zero_max_conns_to_ten() {
+    let cfg = ServerConfigOptions {
+        max_conns: 0,
+        ..ServerConfigOptions::default()
+    };
+    let srv = Server::with_options(cfg, None);
+    assert_eq!(srv.max_conns(), 10);
+}
+
+#[tokio::test]
+async fn protected_reads_deliver_transport_write_before_deliver_callback_returns() {
+    struct LeaseCheckBackend {
+        lease_held: Arc<std::sync::atomic::AtomicBool>,
+        deliver_returned: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl RoleIntegrationBackend for LeaseCheckBackend {
+        fn role_integrations_enabled(&self) -> bool {
+            true
+        }
+
+        async fn authenticate_integration(
+            &self,
+            _identifier: &str,
+            _password: &str,
+            _remote_ip: &str,
+        ) -> Result<IntegrationPrincipal, BackendError> {
+            Ok(IntegrationPrincipal::default())
+        }
+
+        async fn with_integration_snapshot<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            deliver: DeliverFn<'a, TreeSnapshot>,
+        ) -> Result<(), BackendError> {
+            self.lease_held.store(true, Ordering::SeqCst);
+            let snap = TreeSnapshot {
+                root_channels: vec![ChannelNode {
+                    channel: Channel {
+                        channel_id: 7,
+                        name: "Vault".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let res = deliver(snap).await;
+            self.lease_held.store(false, Ordering::SeqCst);
+            self.deliver_returned.store(true, Ordering::SeqCst);
+            res
+        }
+    }
+
+    impl QueryBackend for LeaseCheckBackend {}
+
+    struct ObservingWriter {
+        buf: Vec<u8>,
+        lease_held: Arc<std::sync::atomic::AtomicBool>,
+        wrote_inside_lease: Arc<std::sync::atomic::AtomicBool>,
+        fail_after_first: bool,
+        writes: usize,
+    }
+
+    impl AsyncWrite for ObservingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.lease_held.load(Ordering::SeqCst) {
+                self.wrote_inside_lease.store(true, Ordering::SeqCst);
+            }
+            self.writes += 1;
+            if self.fail_after_first && self.writes > 1 {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken")));
+            }
+            let take = if self.fail_after_first {
+                data.len().min(4)
+            } else {
+                data.len()
+            };
+            self.buf.extend_from_slice(&data[..take]);
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let lease_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wrote_inside_lease = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deliver_returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let backend = Arc::new(LeaseCheckBackend {
+        lease_held: Arc::clone(&lease_held),
+        deliver_returned: Arc::clone(&deliver_returned),
+    });
+    let srv = Server::new("127.0.0.1:0", Some(backend));
+    let mut sess = Session::new("127.0.0.1");
+    sess.authed = true;
+    sess.authorization_model = "roles-v1".into();
+
+    // 1. Successful read writes to transport BEFORE deliver returns.
+    let mut writer = ObservingWriter {
+        buf: Vec::new(),
+        lease_held: Arc::clone(&lease_held),
+        wrote_inside_lease: Arc::clone(&wrote_inside_lease),
+        fail_after_first: false,
+        writes: 0,
+    };
+    assert!(srv.execute(&mut sess, &mut writer, "channellist").await);
+    assert!(
+        wrote_inside_lease.load(Ordering::SeqCst),
+        "transport write must happen inside deliver callback while lease is held"
+    );
+    assert!(deliver_returned.load(Ordering::SeqCst));
+    assert!(String::from_utf8_lossy(&writer.buf).contains("channel_name=Vault"));
+
+    // 2. Partial write failure inside deliver closes connection cleanly with NO duplicate error line.
+    let mut failing_writer = ObservingWriter {
+        buf: Vec::new(),
+        lease_held: Arc::clone(&lease_held),
+        wrote_inside_lease: Arc::clone(&wrote_inside_lease),
+        fail_after_first: true,
+        writes: 0,
+    };
+    assert!(
+        !srv.execute(&mut sess, &mut failing_writer, "channellist")
+            .await
+    );
+    assert!(
+        !String::from_utf8_lossy(&failing_writer.buf).contains("error id="),
+        "partial write failure must not append a duplicate error line"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_close_cancels_inflight_command_and_drains_without_hanging() {
+    struct HangingReadBackend {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RoleIntegrationBackend for HangingReadBackend {
+        fn role_integrations_enabled(&self) -> bool {
+            true
+        }
+
+        async fn authenticate_integration(
+            &self,
+            _identifier: &str,
+            _password: &str,
+            _remote_ip: &str,
+        ) -> Result<IntegrationPrincipal, BackendError> {
+            Ok(IntegrationPrincipal::default())
+        }
+
+        async fn with_integration_snapshot<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            _deliver: DeliverFn<'a, TreeSnapshot>,
+        ) -> Result<(), BackendError> {
+            self.entered.notify_waiters();
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    impl QueryBackend for HangingReadBackend {}
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(HangingReadBackend {
+        entered: Arc::clone(&entered),
+    });
+    let srv = Server::new("127.0.0.1:0", Some(backend));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_serve = Arc::clone(&srv);
+    let serve_task = tokio::spawn(async move { srv_serve.serve_listener(listener).await });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut reader = BufReader::new(&mut client);
+    let mut line = String::new();
+    // Consume greeting (2 lines).
+    reader.read_line(&mut line).await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    line.clear();
+    reader
+        .get_mut()
+        .write_all(b"login integration pw authorization_model=roles-v1\n")
+        .await
+        .unwrap();
+    // Read authorization_model + error id=0.
+    reader.read_line(&mut line).await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+
+    // Trigger hanging backend command.
+    let wait_entered = entered.notified();
+    tokio::pin!(wait_entered);
+    wait_entered.as_mut().enable();
+    reader.get_mut().write_all(b"channellist\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), wait_entered)
+        .await
+        .expect("backend entered");
+
+    // Fire 4 concurrent close() callers — all must return promptly without hanging.
+    let mut close_tasks = Vec::new();
+    for _ in 0..4 {
+        let s = Arc::clone(&srv);
+        close_tasks.push(tokio::spawn(async move {
+            s.close().await;
+        }));
+    }
+    for task in close_tasks {
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("close must not hang")
+            .unwrap();
+    }
+    assert_eq!(srv.active_connections(), 0);
+    tokio::time::timeout(Duration::from_secs(2), serve_task)
+        .await
+        .expect("serve_listener exited")
+        .unwrap()
+        .unwrap();
+}

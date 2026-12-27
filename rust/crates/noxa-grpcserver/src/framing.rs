@@ -61,7 +61,7 @@ pub fn decode_grpc_frame<M: Message + Default>(raw: &[u8], max_bytes: usize) -> 
 /// Parses a gRPC `grpc-timeout` header value (e.g. `"5S"`, `"250m"`, `"1H"`).
 pub fn parse_grpc_timeout(header: &str) -> Option<Duration> {
     let header = header.trim();
-    if header.len() < 2 {
+    if !header.is_ascii() || header.len() < 2 {
         return None;
     }
     let (digits, unit) = header.split_at(header.len() - 1);
@@ -77,5 +77,17 @@ pub fn parse_grpc_timeout(header: &str) -> Option<Duration> {
         "u" => Some(Duration::from_micros(value)),
         "n" => Some(Duration::from_nanos(value)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_grpc_timeout_rejects_non_ascii_without_panic() {
+        assert_eq!(parse_grpc_timeout("1é"), None);
+        assert_eq!(parse_grpc_timeout("éS"), None);
+        assert_eq!(parse_grpc_timeout("5S"), Some(Duration::from_secs(5)));
     }
 }

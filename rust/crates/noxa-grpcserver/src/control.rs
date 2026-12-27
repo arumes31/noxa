@@ -7,6 +7,7 @@
 //! `role_complaints.go`, `role_rules.go`, `role_bots.go`).
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,10 +28,12 @@ use noxa_netproto::{
 };
 use noxa_query::{BackendError, ChannelInfo, QueryBackend};
 use prost::Message as _;
-use tokio::time::timeout;
+use tokio::sync::watch;
+use tokio::time::{Instant, timeout};
 use tracing::warn;
 
 use crate::proto::*;
+use crate::server::{RpcResponder, remaining_budget, wait_flag};
 use crate::status::{Status, role_status};
 
 /// Maximum encoded size of a single protected gRPC response (8 MiB).
@@ -357,31 +360,66 @@ pub fn role_state_to_proto(state: &RoleState) -> Result<GetRoleStateResponse, St
     })
 }
 
-fn check_response_size<M: prost::Message>(msg: &M) -> Result<(), BackendError> {
-    if msg.encoded_len() > MAX_PROTECTED_GRPC_RESPONSE_BYTES {
-        return Err(BackendError::ResponseTooLarge);
+async fn run_bounded_op<T, F>(
+    dur: Duration,
+    force_stop_rx: &mut watch::Receiver<bool>,
+    fut: F,
+) -> Result<T, Status>
+where
+    F: Future<Output = Result<T, BackendError>>,
+{
+    if *force_stop_rx.borrow() {
+        return Err(Status::unavailable("server shutting down"));
+    }
+    tokio::select! {
+        biased;
+        _ = wait_flag(force_stop_rx) => Err(Status::unavailable("server shutting down")),
+        res = timeout(dur, fut) => match res {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(e)) => Err(role_status(e)),
+            Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
+        }
+    }
+}
+
+async fn finish_delivered_read(
+    res: Result<(), Status>,
+    responder: &RpcResponder,
+) -> Result<(), Status> {
+    res?;
+    if !responder.is_done().await {
+        return Err(Status::unavailable("protected response unavailable"));
     }
     Ok(())
 }
 
-/// Dispatches an authenticated, scope-checked `Control` unary RPC and returns
-/// the encoded protobuf payload bytes (not yet 5-byte gRPC framed).
+async fn finish_delivered_read_with_err(
+    res: Result<(), Status>,
+    responder: &RpcResponder,
+    err_slot: Arc<Mutex<Option<Status>>>,
+) -> Result<(), Status> {
+    if let Some(st) = err_slot.lock().expect("err_slot").take() {
+        return Err(st);
+    }
+    finish_delivered_read(res, responder).await
+}
+
+/// Dispatches an authenticated, scope-checked `Control` unary RPC, delivering
+/// protected read responses directly inside their `DeliverFn` callbacks while
+/// holding the backend policy lease and enforcing `req_deadline` + forced
+/// shutdown.
 pub async fn dispatch_control_unary(
     full_method: &str,
     payload: &[u8],
     principal: &IntegrationPrincipal,
     backend: &Arc<dyn QueryBackend>,
-    rpc_timeout: Option<Duration>,
-) -> Result<Vec<u8>, Status> {
-    let read_dur = rpc_timeout
-        .map(|d| d.min(Duration::from_secs(10)))
-        .unwrap_or(Duration::from_secs(10));
-    let mut_dur_10 = rpc_timeout
-        .map(|d| d.min(Duration::from_secs(10)))
-        .unwrap_or(Duration::from_secs(10));
-    let mut_dur_30 = rpc_timeout
-        .map(|d| d.min(Duration::from_secs(30)))
-        .unwrap_or(Duration::from_secs(30));
+    req_deadline: Option<Instant>,
+    mut force_stop_rx: watch::Receiver<bool>,
+    responder: &RpcResponder,
+) -> Result<(), Status> {
+    let read_dur = remaining_budget(req_deadline, Duration::from_secs(10))?;
+    let mut_dur_10 = remaining_budget(req_deadline, Duration::from_secs(10))?;
+    let mut_dur_30 = remaining_budget(req_deadline, Duration::from_secs(30))?;
 
     match full_method {
         CONTROL_LIST_CHANNELS => {
@@ -399,10 +437,10 @@ pub async fn dispatch_control_unary(
                     "root_channel_id must be nonnegative",
                 ));
             }
-            let slot = Arc::new(Mutex::new(None::<ListChannelsResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 backend.with_integration_snapshot(
                     principal,
                     Box::new(move |snap: TreeSnapshot| {
@@ -429,23 +467,21 @@ pub async fn dispatch_control_unary(
                             }
                             visit(&snap.root_channels, &mut channels);
                             let resp = channel_list_response(&channels, root);
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_LIST_CLIENTS => {
             let _req = ListClientsRequest::decode(payload)
                 .map_err(|e| Status::invalid_argument(format!("invalid protobuf: {e}")))?;
-            let slot = Arc::new(Mutex::new(None::<ListClientsResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 backend.with_integration_snapshot(
                     principal,
                     Box::new(move |snap: TreeSnapshot| {
@@ -476,15 +512,13 @@ pub async fn dispatch_control_unary(
                                 }
                             }
                             visit(&snap.root_channels, &mut resp.clients);
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_GET_CHANNEL_INFO => {
             let req = GetChannelInfoRequest::decode(payload)
@@ -493,10 +527,10 @@ pub async fn dispatch_control_unary(
                 return Err(Status::invalid_argument("channel_id must be positive"));
             }
             let target_id = req.channel_id;
-            let slot = Arc::new(Mutex::new(None::<GetChannelInfoResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 backend.with_integration_snapshot(
                     principal,
                     Box::new(move |snap: TreeSnapshot| {
@@ -518,9 +552,7 @@ pub async fn dispatch_control_unary(
                                         opus_stereo: node.channel.opus_stereo,
                                         slow_mode_seconds: node.channel.slow_mode_seconds,
                                     };
-                                    check_response_size(&resp)?;
-                                    *slot_cb.lock().expect("slot") = Some(resp);
-                                    return Ok(());
+                                    return resp_sender.deliver_proto(&resp).await;
                                 }
                                 stack.extend(node.children.iter());
                             }
@@ -530,7 +562,7 @@ pub async fn dispatch_control_unary(
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_CHANGE_ROLES => {
             let b = backend
@@ -544,15 +576,20 @@ pub async fn dispatch_control_unary(
                 ));
             }
             let change = role_change_from_proto(&req);
-            let result = timeout(mut_dur_30, b.change_integration_roles(principal, change))
+            let result = run_bounded_op(
+                mut_dur_30,
+                &mut force_stop_rx,
+                b.change_integration_roles(principal, change),
+            )
+            .await?;
+            responder
+                .deliver_proto(&ChangeRolesResponse {
+                    revision: result.revision,
+                    created_role_id: result.created_role_id,
+                    enforcement_pending: result.enforcement_pending,
+                })
                 .await
-                .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-                .map_err(role_status)?;
-            encode_checked(&ChangeRolesResponse {
-                revision: result.revision,
-                created_role_id: result.created_role_id,
-                enforcement_pending: result.enforcement_pending,
-            })
+                .map_err(role_status)
         }
         CONTROL_GET_ROLE_STATE => {
             let b = backend
@@ -563,23 +600,21 @@ pub async fn dispatch_control_unary(
             if req.channel_id < 0 {
                 return Err(Status::invalid_argument("channel_id must be nonnegative"));
             }
-            let slot = Arc::new(Mutex::new(None::<Result<GetRoleStateResponse, Status>>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let err_slot = Arc::new(Mutex::new(None::<Status>));
+            let err_cb = Arc::clone(&err_slot);
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_role_state(
                     principal,
                     req.channel_id,
                     Box::new(move |state: RoleState| {
                         Box::pin(async move {
                             match role_state_to_proto(&state) {
-                                Ok(resp) => {
-                                    check_response_size(&resp)?;
-                                    *slot_cb.lock().expect("slot") = Some(Ok(resp));
-                                    Ok(())
-                                }
+                                Ok(resp) => resp_sender.deliver_proto(&resp).await,
                                 Err(status) => {
-                                    *slot_cb.lock().expect("slot") = Some(Err(status));
+                                    *err_cb.lock().expect("err_slot") = Some(status);
                                     Ok(())
                                 }
                             }
@@ -588,15 +623,7 @@ pub async fn dispatch_control_unary(
                 ),
             )
             .await;
-            match res {
-                Ok(Ok(())) => match slot.lock().expect("slot").take() {
-                    Some(Ok(resp)) => encode_checked(&resp),
-                    Some(Err(st)) => Err(st),
-                    None => Err(Status::unavailable("protected response unavailable")),
-                },
-                Ok(Err(e)) => Err(role_status(e)),
-                Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
-            }
+            finish_delivered_read_with_err(res, responder, err_slot).await
         }
         CONTROL_LIST_ROLE_MEMBERS => {
             let b = backend
@@ -617,10 +644,10 @@ pub async fn dispatch_control_unary(
                 search: req.search,
                 after_id: req.after_id,
             };
-            let slot = Arc::new(Mutex::new(None::<ListRoleMembersResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_role_members(
                     principal,
                     q,
@@ -641,15 +668,13 @@ pub async fn dispatch_control_unary(
                                     })
                                     .collect(),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_CHECK_ACCESS => {
             let b = backend
@@ -670,10 +695,10 @@ pub async fn dispatch_control_unary(
                 capability: Capability::from(req.capability),
                 expected_revision: req.expected_revision,
             };
-            let slot = Arc::new(Mutex::new(None::<CheckAccessResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_access_check(
                     principal,
                     check,
@@ -694,15 +719,13 @@ pub async fn dispatch_control_unary(
                                     revision: d.revision,
                                 }),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_GET_CHANNEL_OPTIONS => {
             let b = backend
@@ -717,12 +740,12 @@ pub async fn dispatch_control_unary(
                 kind: ChannelChangeKind::from(req.kind),
                 channel_id: req.channel_id,
             };
-            let slot = Arc::new(Mutex::new(
-                None::<Result<GetChannelOptionsResponse, Status>>,
-            ));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let err_slot = Arc::new(Mutex::new(None::<Status>));
+            let err_cb = Arc::clone(&err_slot);
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_channel_state(
                     principal,
                     q,
@@ -738,9 +761,9 @@ pub async fn dispatch_control_unary(
                                 || s.opus_bitrate < 0
                                 || s.opus_bitrate > i64::from(i32::MAX)
                             {
-                                *slot_cb.lock().expect("slot") = Some(Err(Status::internal(
+                                *err_cb.lock().expect("err_slot") = Some(Status::internal(
                                     "channel settings exceed protobuf range",
-                                )));
+                                ));
                                 return Ok(());
                             }
                             let resp = GetChannelOptionsResponse {
@@ -770,23 +793,13 @@ pub async fn dispatch_control_unary(
                                     opus_stereo: s.opus_stereo,
                                 }),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(Ok(resp));
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            match res {
-                Ok(Ok(())) => match slot.lock().expect("slot").take() {
-                    Some(Ok(resp)) => encode_checked(&resp),
-                    Some(Err(st)) => Err(st),
-                    None => Err(Status::unavailable("protected response unavailable")),
-                },
-                Ok(Err(e)) => Err(role_status(e)),
-                Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
-            }
+            finish_delivered_read_with_err(res, responder, err_slot).await
         }
         CONTROL_CHANGE_CHANNEL => {
             let b = backend
@@ -800,15 +813,20 @@ pub async fn dispatch_control_unary(
                 ));
             }
             let change = channel_change_from_proto(&req);
-            let result = timeout(mut_dur_30, b.change_integration_channel(principal, change))
+            let result = run_bounded_op(
+                mut_dur_30,
+                &mut force_stop_rx,
+                b.change_integration_channel(principal, change),
+            )
+            .await?;
+            responder
+                .deliver_proto(&ChangeChannelResponse {
+                    revision: result.revision,
+                    channel_id: result.channel_id,
+                    enforcement_pending: result.enforcement_pending,
+                })
                 .await
-                .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-                .map_err(role_status)?;
-            encode_checked(&ChangeChannelResponse {
-                revision: result.revision,
-                channel_id: result.channel_id,
-                enforcement_pending: result.enforcement_pending,
-            })
+                .map_err(role_status)
         }
         CONTROL_SET_MEMBER_VOICE => {
             let b = backend
@@ -824,8 +842,9 @@ pub async fn dispatch_control_unary(
                     "client_id, channel_id and at least one voice flag are required",
                 ));
             }
-            let result = timeout(
+            let result = run_bounded_op(
                 mut_dur_10,
+                &mut force_stop_rx,
                 b.set_integration_member_voice(
                     principal,
                     MemberVoiceSet {
@@ -836,16 +855,17 @@ pub async fn dispatch_control_unary(
                     },
                 ),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
-            encode_checked(&SetMemberVoiceResponse {
-                revision: result.revision,
-                client_id: result.client_id,
-                channel_id: result.channel_id,
-                muted: result.muted,
-                deafened: result.deafened,
-            })
+            .await?;
+            responder
+                .deliver_proto(&SetMemberVoiceResponse {
+                    revision: result.revision,
+                    client_id: result.client_id,
+                    channel_id: result.channel_id,
+                    muted: result.muted,
+                    deafened: result.deafened,
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_MOVE_MEMBER => {
             let b = backend
@@ -858,8 +878,9 @@ pub async fn dispatch_control_unary(
                     "client_id and destination channel_id are required",
                 ));
             }
-            timeout(
+            run_bounded_op(
                 mut_dur_10,
+                &mut force_stop_rx,
                 b.move_integration_member(
                     principal,
                     MoveClient {
@@ -869,13 +890,14 @@ pub async fn dispatch_control_unary(
                     },
                 ),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
-            encode_checked(&MoveMemberResponse {
-                client_id: req.client_id,
-                channel_id: req.channel_id,
-            })
+            .await?;
+            responder
+                .deliver_proto(&MoveMemberResponse {
+                    client_id: req.client_id,
+                    channel_id: req.channel_id,
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_DISCONNECT_MEMBER => {
             let b = backend
@@ -888,8 +910,9 @@ pub async fn dispatch_control_unary(
                     "client_id, current channel_id and a reason of at most 4096 bytes are required",
                 ));
             }
-            let result = timeout(
+            let result = run_bounded_op(
                 mut_dur_10,
+                &mut force_stop_rx,
                 b.disconnect_integration_member(
                     principal,
                     MemberDisconnect {
@@ -899,13 +922,14 @@ pub async fn dispatch_control_unary(
                     },
                 ),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
-            encode_checked(&DisconnectMemberResponse {
-                client_id: result.client_id,
-                channel_id: result.channel_id,
-            })
+            .await?;
+            responder
+                .deliver_proto(&DisconnectMemberResponse {
+                    client_id: result.client_id,
+                    channel_id: result.channel_id,
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_KICK_MEMBER => {
             let b = backend
@@ -918,8 +942,9 @@ pub async fn dispatch_control_unary(
                     "client_id and a reason of at most 4096 bytes are required",
                 ));
             }
-            let result = timeout(
+            let result = run_bounded_op(
                 mut_dur_30,
+                &mut force_stop_rx,
                 b.kick_integration_member(
                     principal,
                     MemberKick {
@@ -928,13 +953,14 @@ pub async fn dispatch_control_unary(
                     },
                 ),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
-            encode_checked(&KickMemberResponse {
-                client_id: result.client_id,
-                cleanup_pending: result.cleanup_pending,
-            })
+            .await?;
+            responder
+                .deliver_proto(&KickMemberResponse {
+                    client_id: result.client_id,
+                    cleanup_pending: result.cleanup_pending,
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_BAN_MEMBER => {
             let b = backend
@@ -951,8 +977,9 @@ pub async fn dispatch_control_unary(
                     "client_id, valid duration_seconds and a reason of at most 4096 bytes are required",
                 ));
             }
-            let result = timeout(
+            let result = run_bounded_op(
                 mut_dur_30,
+                &mut force_stop_rx,
                 b.ban_integration_member(
                     principal,
                     MemberBan {
@@ -962,20 +989,21 @@ pub async fn dispatch_control_unary(
                     },
                 ),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
+            .await?;
             let persistence = if result.persistence == BAN_SAVED {
                 BanPersistenceProto::Saved as i32
             } else {
                 BanPersistenceProto::Unconfirmed as i32
             };
-            encode_checked(&BanMemberResponse {
-                unique_id: result.unique_id,
-                persistence,
-                expires_at: result.expires_at,
-                cleanup_pending: result.cleanup_pending,
-            })
+            responder
+                .deliver_proto(&BanMemberResponse {
+                    unique_id: result.unique_id,
+                    persistence,
+                    expires_at: result.expires_at,
+                    cleanup_pending: result.cleanup_pending,
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_GET_SERVER_INFO => {
             let b = backend
@@ -983,10 +1011,10 @@ pub async fn dispatch_control_unary(
                 .ok_or_else(|| Status::failed_precondition("role integration required"))?;
             let _req = GetServerInfoRequest::decode(payload)
                 .map_err(|e| Status::invalid_argument(format!("invalid protobuf: {e}")))?;
-            let slot = Arc::new(Mutex::new(None::<GetServerInfoResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_server_info(
                     principal,
                     Box::new(move |info| {
@@ -1001,15 +1029,13 @@ pub async fn dispatch_control_unary(
                                 max_clients: info.max_clients,
                                 motd: info.motd,
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_GET_CLIENT_INFO => {
             let b = backend
@@ -1020,10 +1046,10 @@ pub async fn dispatch_control_unary(
             if req.client_id.is_empty() {
                 return Err(Status::invalid_argument("client_id required"));
             }
-            let slot = Arc::new(Mutex::new(None::<GetClientInfoResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_client_info(
                     principal,
                     &req.client_id,
@@ -1042,15 +1068,13 @@ pub async fn dispatch_control_unary(
                                 bytes_in: info.bytes_in,
                                 bytes_out: info.bytes_out,
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_GET_SERVER_CONFIG => {
             let b = backend
@@ -1058,10 +1082,10 @@ pub async fn dispatch_control_unary(
                 .ok_or_else(|| Status::failed_precondition("role integration required"))?;
             let _req = GetServerConfigRequest::decode(payload)
                 .map_err(|e| Status::invalid_argument(format!("invalid protobuf: {e}")))?;
-            let slot = Arc::new(Mutex::new(None::<GetServerConfigResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_server_config(
                     principal,
                     Box::new(move |info| {
@@ -1074,15 +1098,13 @@ pub async fn dispatch_control_unary(
                                 opus_dtx: info.opus_dtx,
                                 opus_stereo: info.opus_stereo,
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_SET_SERVER_CONFIG => {
             let b = backend
@@ -1109,18 +1131,23 @@ pub async fn dispatch_control_unary(
                     "invalid server configuration limits",
                 ));
             }
-            let saved = timeout(mut_dur_10, b.set_integration_server_config(principal, cfg))
+            let saved = run_bounded_op(
+                mut_dur_10,
+                &mut force_stop_rx,
+                b.set_integration_server_config(principal, cfg),
+            )
+            .await?;
+            responder
+                .deliver_proto(&SetServerConfigResponse {
+                    max_clients: saved.max_clients,
+                    client_timeout_seconds: saved.client_timeout_seconds,
+                    opus_bitrate: saved.opus_bitrate,
+                    opus_fec: saved.opus_fec,
+                    opus_dtx: saved.opus_dtx,
+                    opus_stereo: saved.opus_stereo,
+                })
                 .await
-                .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-                .map_err(role_status)?;
-            encode_checked(&SetServerConfigResponse {
-                max_clients: saved.max_clients,
-                client_timeout_seconds: saved.client_timeout_seconds,
-                opus_bitrate: saved.opus_bitrate,
-                opus_fec: saved.opus_fec,
-                opus_dtx: saved.opus_dtx,
-                opus_stereo: saved.opus_stereo,
-            })
+                .map_err(role_status)
         }
         CONTROL_GET_MEDIA_LIMITS => {
             let b = backend
@@ -1128,10 +1155,10 @@ pub async fn dispatch_control_unary(
                 .ok_or_else(|| Status::failed_precondition("role integration required"))?;
             let _req = GetMediaLimitsRequest::decode(payload)
                 .map_err(|e| Status::invalid_argument(format!("invalid protobuf: {e}")))?;
-            let slot = Arc::new(Mutex::new(None::<GetMediaLimitsResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_media_limits(
                     principal,
                     Box::new(move |ml| {
@@ -1142,15 +1169,13 @@ pub async fn dispatch_control_unary(
                                 video_max_height: ml.limits.video_max_height,
                                 revision: ml.revision.to_string(),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_SET_MEDIA_LIMITS => {
             let b = backend
@@ -1175,19 +1200,21 @@ pub async fn dispatch_control_unary(
             if !limits.valid() {
                 return Err(Status::invalid_argument("invalid media limits"));
             }
-            let saved = timeout(
+            let saved = run_bounded_op(
                 mut_dur_10,
+                &mut force_stop_rx,
                 b.set_integration_media_limits(principal, limits),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
-            encode_checked(&SetMediaLimitsResponse {
-                video_max_bitrate: saved.limits.video_max_bitrate,
-                video_max_width: saved.limits.video_max_width,
-                video_max_height: saved.limits.video_max_height,
-                revision: saved.revision.to_string(),
-            })
+            .await?;
+            responder
+                .deliver_proto(&SetMediaLimitsResponse {
+                    video_max_bitrate: saved.limits.video_max_bitrate,
+                    video_max_width: saved.limits.video_max_width,
+                    video_max_height: saved.limits.video_max_height,
+                    revision: saved.revision.to_string(),
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_GET_CHAT_FILTERS => {
             let b = backend
@@ -1195,10 +1222,10 @@ pub async fn dispatch_control_unary(
                 .ok_or_else(|| Status::failed_precondition("role integration required"))?;
             let _req = GetChatFiltersRequest::decode(payload)
                 .map_err(|e| Status::invalid_argument(format!("invalid protobuf: {e}")))?;
-            let slot = Arc::new(Mutex::new(None::<GetChatFiltersResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_chat_filters(
                     principal,
                     Box::new(move |f| {
@@ -1209,15 +1236,13 @@ pub async fn dispatch_control_unary(
                                 link_whitelist: f.link_whitelist,
                                 from_config: f.from_config,
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_SET_CHAT_FILTERS => {
             let b = backend
@@ -1239,16 +1264,21 @@ pub async fn dispatch_control_unary(
                     "at least one filter list required, each at most 4096 bytes",
                 ));
             }
-            let saved = timeout(mut_dur_10, b.set_integration_chat_filters(principal, patch))
+            let saved = run_bounded_op(
+                mut_dur_10,
+                &mut force_stop_rx,
+                b.set_integration_chat_filters(principal, patch),
+            )
+            .await?;
+            responder
+                .deliver_proto(&SetChatFiltersResponse {
+                    word_filter: saved.word_filter,
+                    link_blacklist: saved.link_blacklist,
+                    link_whitelist: saved.link_whitelist,
+                    from_config: saved.from_config,
+                })
                 .await
-                .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-                .map_err(role_status)?;
-            encode_checked(&SetChatFiltersResponse {
-                word_filter: saved.word_filter,
-                link_blacklist: saved.link_blacklist,
-                link_whitelist: saved.link_whitelist,
-                from_config: saved.from_config,
-            })
+                .map_err(role_status)
         }
         CONTROL_SET_SERVER_TEXT => {
             let b = backend
@@ -1265,17 +1295,19 @@ pub async fn dispatch_control_unary(
                     "supported key and valid text required",
                 ));
             }
-            let result = timeout(
+            let result = run_bounded_op(
                 mut_dur_10,
+                &mut force_stop_rx,
                 b.set_integration_server_text(principal, request),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
-            encode_checked(&SetServerTextResponse {
-                key: result.key,
-                content_hash: result.content_hash,
-            })
+            .await?;
+            responder
+                .deliver_proto(&SetServerTextResponse {
+                    key: result.key,
+                    content_hash: result.content_hash,
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_LIST_CUSTOM_METADATA => {
             let b = backend
@@ -1294,10 +1326,10 @@ pub async fn dispatch_control_unary(
             if !q.valid() {
                 return Err(Status::invalid_argument("invalid custom metadata page"));
             }
-            let slot = Arc::new(Mutex::new(None::<ListCustomMetadataResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_custom_metadata(
                     principal,
                     q,
@@ -1315,15 +1347,13 @@ pub async fn dispatch_control_unary(
                                     })
                                     .collect(),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_CHANGE_CUSTOM_METADATA => {
             let b = backend
@@ -1342,18 +1372,20 @@ pub async fn dispatch_control_unary(
                     "exact subject/key and one metadata action required",
                 ));
             }
-            let result = timeout(
+            let result = run_bounded_op(
                 mut_dur_10,
+                &mut force_stop_rx,
                 b.change_integration_custom_metadata(principal, change),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
-            encode_checked(&ChangeCustomMetadataResponse {
-                unique_id: result.unique_id,
-                key: result.key,
-                deleted: result.deleted,
-            })
+            .await?;
+            responder
+                .deliver_proto(&ChangeCustomMetadataResponse {
+                    unique_id: result.unique_id,
+                    key: result.key,
+                    deleted: result.deleted,
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_LIST_BANS => {
             let b = backend
@@ -1370,10 +1402,10 @@ pub async fn dispatch_control_unary(
                 before_id: req.before_id,
                 limit: i64::from(req.limit),
             };
-            let slot = Arc::new(Mutex::new(None::<ListBansResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_bans(
                     principal,
                     q,
@@ -1395,15 +1427,13 @@ pub async fn dispatch_control_unary(
                                     })
                                     .collect(),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_LIST_DEVICES => {
             let b = backend
@@ -1422,10 +1452,10 @@ pub async fn dispatch_control_unary(
                     "unique_id is required; revoke also requires device_id",
                 ));
             }
-            let slot = Arc::new(Mutex::new(None::<ListDevicesResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_devices(
                     principal,
                     dev_req,
@@ -1435,15 +1465,13 @@ pub async fn dispatch_control_unary(
                                 unique_id: result.unique_id,
                                 devices: result.devices.iter().map(device_record).collect(),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_REVOKE_DEVICE => {
             let b = backend
@@ -1462,10 +1490,10 @@ pub async fn dispatch_control_unary(
                     "unique_id is required; revoke also requires device_id",
                 ));
             }
-            let slot = Arc::new(Mutex::new(None::<RevokeDeviceResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_devices(
                     principal,
                     dev_req,
@@ -1476,15 +1504,13 @@ pub async fn dispatch_control_unary(
                                 devices: result.devices.iter().map(device_record).collect(),
                                 revoked: result.revoked.iter().map(device_record).collect(),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_RESET_DEVICES => {
             let b = backend
@@ -1503,10 +1529,10 @@ pub async fn dispatch_control_unary(
                     "unique_id is required; revoke also requires device_id",
                 ));
             }
-            let slot = Arc::new(Mutex::new(None::<ResetDevicesResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_devices(
                     principal,
                     dev_req,
@@ -1517,15 +1543,13 @@ pub async fn dispatch_control_unary(
                                 devices: result.devices.iter().map(device_record).collect(),
                                 revoked: result.revoked.iter().map(device_record).collect(),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_LIST_AUDIT_LOG => {
             let b = backend
@@ -1542,10 +1566,10 @@ pub async fn dispatch_control_unary(
                 before_id: req.before_id,
                 limit: i64::from(req.limit),
             };
-            let slot = Arc::new(Mutex::new(None::<ListAuditLogResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_audit(
                     principal,
                     q,
@@ -1579,15 +1603,13 @@ pub async fn dispatch_control_unary(
                                     })
                                     .collect(),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_LIST_COMPLAINTS => {
             let b = backend
@@ -1602,10 +1624,10 @@ pub async fn dispatch_control_unary(
                 after_id: req.after_id,
                 limit: i64::from(req.limit),
             };
-            let slot = Arc::new(Mutex::new(None::<ListComplaintsResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_complaints(
                     principal,
                     q,
@@ -1627,15 +1649,13 @@ pub async fn dispatch_control_unary(
                                     })
                                     .collect(),
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_CLEAR_COMPLAINTS => {
             let b = backend
@@ -1646,8 +1666,9 @@ pub async fn dispatch_control_unary(
             if req.target_unique_id.is_empty() {
                 return Err(Status::invalid_argument("target_unique_id required"));
             }
-            let result = timeout(
+            let result = run_bounded_op(
                 mut_dur_10,
+                &mut force_stop_rx,
                 b.clear_integration_complaints(
                     principal,
                     ComplaintClear {
@@ -1656,12 +1677,13 @@ pub async fn dispatch_control_unary(
                     },
                 ),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
-            encode_checked(&ClearComplaintsResponse {
-                deleted: result.deleted,
-            })
+            .await?;
+            responder
+                .deliver_proto(&ClearComplaintsResponse {
+                    deleted: result.deleted,
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_GET_SERVER_RULES => {
             let b = backend
@@ -1669,10 +1691,10 @@ pub async fn dispatch_control_unary(
                 .ok_or_else(|| Status::failed_precondition("role integration required"))?;
             let _req = GetServerRulesRequest::decode(payload)
                 .map_err(|e| Status::invalid_argument(format!("invalid protobuf: {e}")))?;
-            let slot = Arc::new(Mutex::new(None::<GetServerRulesResponse>));
-            let slot_cb = Arc::clone(&slot);
-            let res = timeout(
+            let resp_sender = responder.clone();
+            let res = run_bounded_op(
                 read_dur,
+                &mut force_stop_rx,
                 b.with_integration_rules(
                     principal,
                     Box::new(move |rules| {
@@ -1682,15 +1704,13 @@ pub async fn dispatch_control_unary(
                                 hash: rules.hash,
                                 accepted_clients: rules.accepted_clients,
                             };
-                            check_response_size(&resp)?;
-                            *slot_cb.lock().expect("slot") = Some(resp);
-                            Ok(())
+                            resp_sender.deliver_proto(&resp).await
                         })
                     }),
                 ),
             )
             .await;
-            finish_read_proto(res, slot)
+            finish_delivered_read(res, responder).await
         }
         CONTROL_BULK_DELETE_MESSAGES => {
             let b = backend
@@ -1707,17 +1727,19 @@ pub async fn dispatch_control_unary(
                     "channel_id and 1-100 unique positive message_ids required",
                 ));
             }
-            let result = timeout(
+            let result = run_bounded_op(
                 mut_dur_30,
+                &mut force_stop_rx,
                 b.bulk_delete_integration_messages(principal, request),
             )
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            .map_err(role_status)?;
-            encode_checked(&BulkDeleteMessagesResponse {
-                deleted_ids: result.deleted,
-                not_found_ids: result.not_found,
-            })
+            .await?;
+            responder
+                .deliver_proto(&BulkDeleteMessagesResponse {
+                    deleted_ids: result.deleted,
+                    not_found_ids: result.not_found,
+                })
+                .await
+                .map_err(role_status)
         }
         CONTROL_GET_INTEGRATION_SCOPES => {
             let b = backend
@@ -1731,15 +1753,20 @@ pub async fn dispatch_control_unary(
             if !request.valid() {
                 return Err(Status::invalid_argument("unique_id required"));
             }
-            let result = timeout(mut_dur_10, b.get_integration_scopes(principal, request))
+            let result = run_bounded_op(
+                mut_dur_10,
+                &mut force_stop_rx,
+                b.get_integration_scopes(principal, request),
+            )
+            .await?;
+            responder
+                .deliver_proto(&GetIntegrationScopesResponse {
+                    unique_id: result.unique_id,
+                    full: result.full,
+                    scopes: result.scopes,
+                })
                 .await
-                .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-                .map_err(role_status)?;
-            encode_checked(&GetIntegrationScopesResponse {
-                unique_id: result.unique_id,
-                full: result.full,
-                scopes: result.scopes,
-            })
+                .map_err(role_status)
         }
         CONTROL_SET_INTEGRATION_SCOPES => {
             let b = backend
@@ -1762,43 +1789,23 @@ pub async fn dispatch_control_unary(
                     "unique_id and either scopes or full required",
                 ));
             }
-            let result = timeout(mut_dur_10, b.set_integration_scopes(principal, request))
+            let result = run_bounded_op(
+                mut_dur_10,
+                &mut force_stop_rx,
+                b.set_integration_scopes(principal, request),
+            )
+            .await?;
+            responder
+                .deliver_proto(&SetIntegrationScopesResponse {
+                    unique_id: result.unique_id,
+                    full: result.full,
+                    scopes: result.scopes,
+                })
                 .await
-                .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-                .map_err(role_status)?;
-            encode_checked(&SetIntegrationScopesResponse {
-                unique_id: result.unique_id,
-                full: result.full,
-                scopes: result.scopes,
-            })
+                .map_err(role_status)
         }
         _ => Err(Status::failed_precondition(
             "RPC unavailable with roles-v1 authorization",
         )),
     }
-}
-
-fn finish_read_proto<M: prost::Message>(
-    res: Result<Result<(), BackendError>, tokio::time::error::Elapsed>,
-    slot: Arc<Mutex<Option<M>>>,
-) -> Result<Vec<u8>, Status> {
-    match res {
-        Ok(Ok(())) => {
-            let Some(msg) = slot.lock().expect("slot").take() else {
-                return Err(Status::unavailable("protected response unavailable"));
-            };
-            encode_checked(&msg)
-        }
-        Ok(Err(e)) => Err(role_status(e)),
-        Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
-    }
-}
-
-fn encode_checked<M: prost::Message>(msg: &M) -> Result<Vec<u8>, Status> {
-    if msg.encoded_len() > MAX_PROTECTED_GRPC_RESPONSE_BYTES {
-        return Err(Status::resource_exhausted(
-            "protected response exceeds limit",
-        ));
-    }
-    Ok(msg.encode_to_vec())
 }

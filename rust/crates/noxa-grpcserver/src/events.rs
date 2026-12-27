@@ -1,7 +1,9 @@
 //! `voicx.v1.Events/Subscribe` roles-v1 server-streaming implementation
 //! (port of `internal/grpcserver/events.go` and `role_events.go`).
 
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,13 +13,16 @@ use noxa_broadcast::IntegrationEvent;
 use noxa_eventbus::{Bus, DEVICE_CHANGED_TYPE};
 use noxa_integrationevents::DeliveryState;
 use noxa_query::{BackendError, QueryBackend};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, watch};
 use tokio::time::{Instant, interval, timeout};
 
 use crate::control::MAX_PROTECTED_GRPC_RESPONSE_BYTES;
 use crate::framing::encode_grpc_frame;
 use crate::proto::{Event, EventType, SubscribeEventsRequest};
+use crate::server::wait_flag;
 use crate::status::{Status, role_status};
+
+const STREAM_BACKEND_BUDGET: Duration = Duration::from_secs(10);
 
 /// Structural eventbus types that trigger roles-v1 snapshot reconciliation.
 pub const ROLE_STRUCTURAL_BUS_TYPES: &[&str] = &[
@@ -62,48 +67,106 @@ pub fn role_event_types(req: &SubscribeEventsRequest) -> Result<(bool, bool, boo
 }
 
 /// Writes one length-prefixed protobuf [`Event`] frame onto an HTTP/2
-/// [`SendStream`], respecting HTTP/2 flow-control capacity with a 10-second
-/// delivery deadline.
+/// [`SendStream`], respecting HTTP/2 flow-control capacity, `deadline`,
+/// `force_stop_rx`, and a 10-second per-frame delivery budget.
 async fn write_h2_event_frame(
     stream: &Arc<Mutex<SendStream<Bytes>>>,
     event: &Event,
+    deadline: Instant,
+    force_stop_rx: &mut watch::Receiver<bool>,
+    canceled: &AtomicBool,
 ) -> Result<(), BackendError> {
+    if canceled.load(Ordering::SeqCst) || *force_stop_rx.borrow() {
+        return Err(BackendError::Canceled);
+    }
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(BackendError::DeadlineExceeded);
+    }
+    let write_budget = (deadline - now).min(STREAM_BACKEND_BUDGET);
     let mut frame = encode_grpc_frame(event, MAX_PROTECTED_GRPC_RESPONSE_BYTES)
         .map_err(|_| BackendError::ResponseTooLarge)?;
-    let write_res = timeout(Duration::from_secs(10), async {
-        let mut s = stream.lock().await;
-        while !frame.is_empty() {
-            s.reserve_capacity(frame.len());
-            let cap = std::future::poll_fn(|cx| s.poll_capacity(cx)).await;
-            match cap {
-                Some(Ok(n)) if n > 0 => {
-                    let chunk = frame.split_to(n.min(frame.len()));
-                    s.send_data(chunk, false)
-                        .map_err(|_| BackendError::Canceled)?;
+    tokio::select! {
+        biased;
+        _ = wait_flag(force_stop_rx) => {
+            canceled.store(true, Ordering::SeqCst);
+            Err(BackendError::Canceled)
+        }
+        write_res = timeout(write_budget, async {
+            let mut s = stream.lock().await;
+            while !frame.is_empty() {
+                if canceled.load(Ordering::SeqCst) {
+                    return Err(BackendError::Canceled);
                 }
-                _ => return Err(BackendError::Canceled),
+                s.reserve_capacity(frame.len());
+                let cap = std::future::poll_fn(|cx| s.poll_capacity(cx)).await;
+                match cap {
+                    Some(Ok(n)) if n > 0 => {
+                        let chunk = frame.split_to(n.min(frame.len()));
+                        s.send_data(chunk, false)
+                            .map_err(|_| BackendError::Canceled)?;
+                    }
+                    _ => return Err(BackendError::Canceled),
+                }
+            }
+            Ok(())
+        }) => match write_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(BackendError::DeadlineExceeded),
+        }
+    }
+}
+
+async fn run_bounded_stream_call<F>(
+    fut: F,
+    deadline: Instant,
+    force_stop_rx: &mut watch::Receiver<bool>,
+    canceled: &AtomicBool,
+) -> Result<(), Status>
+where
+    F: Future<Output = Result<(), BackendError>>,
+{
+    if *force_stop_rx.borrow() {
+        canceled.store(true, Ordering::SeqCst);
+        return Err(Status::unavailable("server shutting down"));
+    }
+    let now = Instant::now();
+    if now >= deadline {
+        canceled.store(true, Ordering::SeqCst);
+        return Err(Status::deadline_exceeded(
+            "stream lifetime expired; reconnect",
+        ));
+    }
+    let backend_deadline = deadline.min(now + STREAM_BACKEND_BUDGET);
+    tokio::select! {
+        biased;
+        _ = wait_flag(force_stop_rx) => {
+            canceled.store(true, Ordering::SeqCst);
+            Err(Status::unavailable("server shutting down"))
+        }
+        _ = tokio::time::sleep_until(backend_deadline) => {
+            canceled.store(true, Ordering::SeqCst);
+            if Instant::now() >= deadline {
+                Err(Status::deadline_exceeded("stream lifetime expired; reconnect"))
+            } else {
+                Err(Status::deadline_exceeded("context deadline exceeded"))
             }
         }
-        Ok(())
-    })
-    .await;
-    match write_res {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(BackendError::DeadlineExceeded),
+        res = fut => res.map_err(role_status),
     }
 }
 
 /// Runs the roles-v1 server-streaming event loop for one authenticated
-/// `Events/Subscribe` RPC.
+/// `Events/Subscribe` RPC until `deadline`, client reset, or forced shutdown.
 pub async fn subscribe_role_events(
     req: &SubscribeEventsRequest,
     principal: &IntegrationPrincipal,
     backend: &Arc<dyn QueryBackend>,
     bus: &Arc<Bus>,
     send_stream: Arc<Mutex<SendStream<Bytes>>>,
-    stream_lifetime: Duration,
-    mut force_stop_rx: broadcast::Receiver<()>,
+    deadline: Instant,
+    mut force_stop_rx: watch::Receiver<bool>,
 ) -> Status {
     let Some(event_backend) = backend.role_events() else {
         return Status::unavailable("role event stream unavailable");
@@ -133,16 +196,21 @@ pub async fn subscribe_role_events(
     };
 
     let delivery_state = Arc::new(Mutex::new(DeliveryState::new()));
-    let deadline = Instant::now() + stream_lifetime;
+    let canceled = Arc::new(AtomicBool::new(false));
 
     // Helper: transmit a projected IntegrationEvent inside the backend's
     // bounded-delivery callback while holding the backend's policy lease.
     let deliver_projection = |projection: IntegrationEvent,
                               state: Arc<Mutex<DeliveryState>>,
-                              stream: Arc<Mutex<SendStream<Bytes>>>| async move {
+                              stream: Arc<Mutex<SendStream<Bytes>>>,
+                              mut force_rx: watch::Receiver<bool>,
+                              canceled_flag: Arc<AtomicBool>| async move {
         let prepared = {
             let st = state.lock().await;
-            match st.prepare(&projection, want_speaking, || false) {
+            let cancel_ref = &canceled_flag;
+            match st.prepare(&projection, want_speaking, || {
+                cancel_ref.load(Ordering::SeqCst)
+            }) {
                 Ok(Some(p)) => p,
                 Ok(None) => return Ok(()),
                 Err(noxa_integrationevents::Error::ResponseTooLarge) => {
@@ -156,16 +224,25 @@ pub async fn subscribe_role_events(
                 }
             }
         };
-        write_h2_event_frame(&stream, prepared.event()).await?;
+        write_h2_event_frame(
+            &stream,
+            prepared.event(),
+            deadline,
+            &mut force_rx,
+            &canceled_flag,
+        )
+        .await?;
         state.lock().await.commit(prepared);
         Ok(())
     };
 
-    // Initial snapshot push.
+    // Initial snapshot push (bounded by force_stop, deadline, and 10s backend budget).
     let init_state = Arc::clone(&delivery_state);
     let init_stream = Arc::clone(&send_stream);
-    let init_res = backend
-        .with_integration_snapshot(
+    let init_force = force_stop_rx.clone();
+    let init_canceled = Arc::clone(&canceled);
+    if let Err(st) = run_bounded_stream_call(
+        backend.with_integration_snapshot(
             principal,
             Box::new(move |snapshot| {
                 Box::pin(async move {
@@ -176,14 +253,20 @@ pub async fn subscribe_role_events(
                         },
                         init_state,
                         init_stream,
+                        init_force,
+                        init_canceled,
                     )
                     .await
                 })
             }),
-        )
-        .await;
-    if let Err(err) = init_res {
-        return role_status(err);
+        ),
+        deadline,
+        &mut force_stop_rx,
+        &canceled,
+    )
+    .await
+    {
+        return st;
     }
 
     // 1-second reconciliation ticker so policy revocations take effect even
@@ -193,26 +276,41 @@ pub async fn subscribe_role_events(
 
     loop {
         if sub.dropped() != 0 {
+            canceled.store(true, Ordering::SeqCst);
             return Status::resource_exhausted("event stream fell behind; resync required");
         }
         let now = Instant::now();
         if now >= deadline {
+            canceled.store(true, Ordering::SeqCst);
             return Status::deadline_exceeded("stream lifetime expired; reconnect");
         }
         let sleep_until_deadline = tokio::time::sleep_until(deadline);
+        let reset_fut = async {
+            let mut s = send_stream.lock().await;
+            std::future::poll_fn(|cx| s.poll_reset(cx)).await
+        };
 
         tokio::select! {
-            _ = force_stop_rx.recv() => {
+            biased;
+            _ = wait_flag(&mut force_stop_rx) => {
+                canceled.store(true, Ordering::SeqCst);
                 return Status::unavailable("server shutting down");
             }
+            _ = reset_fut => {
+                canceled.store(true, Ordering::SeqCst);
+                return Status::canceled("client disconnected");
+            }
             _ = sleep_until_deadline => {
+                canceled.store(true, Ordering::SeqCst);
                 return Status::deadline_exceeded("stream lifetime expired; reconnect");
             }
             _ = tick.tick() => {
                 let st = Arc::clone(&delivery_state);
                 let ss = Arc::clone(&send_stream);
-                let res = backend
-                    .with_integration_snapshot(
+                let frx = force_stop_rx.clone();
+                let cflag = Arc::clone(&canceled);
+                if let Err(status) = run_bounded_stream_call(
+                    backend.with_integration_snapshot(
                         principal,
                         Box::new(move |snapshot| {
                             Box::pin(async move {
@@ -223,35 +321,48 @@ pub async fn subscribe_role_events(
                                     },
                                     st,
                                     ss,
+                                    frx,
+                                    cflag,
                                 )
                                 .await
                             })
                         }),
-                    )
-                    .await;
-                if let Err(err) = res {
-                    return role_status(err);
+                    ),
+                    deadline,
+                    &mut force_stop_rx,
+                    &canceled,
+                )
+                .await
+                {
+                    return status;
                 }
             }
             maybe_ev = sub.recv() => {
                 let Some(event) = maybe_ev else {
+                    canceled.store(true, Ordering::SeqCst);
                     return Status::unavailable("event stream unavailable; reconnect and resync");
                 };
                 let st = Arc::clone(&delivery_state);
                 let ss = Arc::clone(&send_stream);
-                let res = event_backend
-                    .with_integration_event(
+                let frx = force_stop_rx.clone();
+                let cflag = Arc::clone(&canceled);
+                if let Err(status) = run_bounded_stream_call(
+                    event_backend.with_integration_event(
                         principal,
                         event,
                         Box::new(move |projection| {
                             Box::pin(async move {
-                                deliver_projection(projection, st, ss).await
+                                deliver_projection(projection, st, ss, frx, cflag).await
                             })
                         }),
-                    )
-                    .await;
-                if let Err(err) = res {
-                    return role_status(err);
+                    ),
+                    deadline,
+                    &mut force_stop_rx,
+                    &canceled,
+                )
+                .await
+                {
+                    return status;
                 }
             }
         }

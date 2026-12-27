@@ -107,6 +107,12 @@ pub trait WireEncode {
 /// Decodes a value from Go-compatible JSON bytes.
 pub trait WireDecode {
     fn wire_decode(&mut self, src: &[u8]) -> Result<(), String>;
+
+    /// Decodes a value from Go-compatible JSON bytes, rejecting unknown fields
+    /// recursively at every struct depth (matching Go `DisallowUnknownFields`).
+    fn wire_decode_strict(&mut self, src: &[u8]) -> Result<(), String> {
+        self.wire_decode(src)
+    }
 }
 
 /// Object-level field encoder/decoder supporting Go embedded struct flattening.
@@ -124,6 +130,15 @@ pub trait WireObject {
         name: &str,
         value: &[u8],
     ) -> Option<Result<(), String>>;
+
+    fn wire_decode_field_strict(
+        &mut self,
+        exact: bool,
+        name: &str,
+        value: &[u8],
+    ) -> Option<Result<(), String>> {
+        self.wire_decode_field(exact, name, value)
+    }
 }
 
 pub(crate) fn write_field_key(out: &mut Vec<u8>, first: &mut bool, name: &str) {
@@ -160,6 +175,27 @@ pub(crate) fn decode_object<T: WireObject + ?Sized>(obj: &mut T, src: &[u8]) -> 
                     res?;
                 } else if let Some(res) = obj.wire_decode_field(false, &name, val) {
                     res?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err("json: cannot unmarshal non-object into Go struct".into()),
+    }
+}
+
+/// Decodes a JSON object into `obj`, rejecting unknown fields recursively at
+/// all struct depths (matching Go `Decoder.DisallowUnknownFields`).
+pub fn decode_object_strict<T: WireObject + ?Sized>(obj: &mut T, src: &[u8]) -> Result<(), String> {
+    match json::shape(src).map_err(|e| e.to_string())? {
+        Shape::Null => Ok(()),
+        Shape::Object(members) => {
+            for (name, val) in members {
+                if let Some(res) = obj.wire_decode_field_strict(true, &name, val) {
+                    res?;
+                } else if let Some(res) = obj.wire_decode_field_strict(false, &name, val) {
+                    res?;
+                } else {
+                    return Err(format!("json: unknown field {name:?}"));
                 }
             }
             Ok(())
@@ -474,6 +510,24 @@ impl<T: WireDecode + Default> WireDecode for Option<T> {
             },
         }
     }
+
+    fn wire_decode_strict(&mut self, src: &[u8]) -> Result<(), String> {
+        match json::shape(src).map_err(|e| e.to_string())? {
+            Shape::Null => {
+                *self = None;
+                Ok(())
+            }
+            _ => match self {
+                Some(existing) => existing.wire_decode_strict(src),
+                None => {
+                    let mut val = T::default();
+                    val.wire_decode_strict(src)?;
+                    *self = Some(val);
+                    Ok(())
+                }
+            },
+        }
+    }
 }
 
 impl<T: WireEncode> WireEncode for Vec<T> {
@@ -521,6 +575,26 @@ impl<T: WireDecode + Default> WireDecode for Vec<T> {
                     self[i].wire_decode(elem)?;
                 }
                 self.truncate(len);
+                Ok(())
+            }
+            _ => Err("json: cannot unmarshal into slice".into()),
+        }
+    }
+
+    fn wire_decode_strict(&mut self, src: &[u8]) -> Result<(), String> {
+        match json::shape(src).map_err(|e| e.to_string())? {
+            Shape::Null => {
+                self.clear();
+                Ok(())
+            }
+            Shape::Array(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    let mut item = T::default();
+                    item.wire_decode_strict(elem)?;
+                    out.push(item);
+                }
+                *self = out;
                 Ok(())
             }
             _ => Err("json: cannot unmarshal into slice".into()),
@@ -617,6 +691,24 @@ impl<V: WireDecode + Default> WireDecode for BTreeMap<String, V> {
             _ => Err("json: cannot unmarshal into map".into()),
         }
     }
+
+    fn wire_decode_strict(&mut self, src: &[u8]) -> Result<(), String> {
+        match json::shape(src).map_err(|e| e.to_string())? {
+            Shape::Null => {
+                self.clear();
+                Ok(())
+            }
+            Shape::Object(members) => {
+                for (k, val) in members {
+                    let mut v = V::default();
+                    v.wire_decode_strict(val)?;
+                    self.insert(k, v);
+                }
+                Ok(())
+            }
+            _ => Err("json: cannot unmarshal into map".into()),
+        }
+    }
 }
 
 impl<V: WireEncode> WireEncode for HashMap<String, V> {
@@ -663,6 +755,24 @@ impl<V: WireDecode + Default> WireDecode for HashMap<String, V> {
                 for (k, val) in members {
                     let mut v = V::default();
                     v.wire_decode(val)?;
+                    self.insert(k, v);
+                }
+                Ok(())
+            }
+            _ => Err("json: cannot unmarshal into map".into()),
+        }
+    }
+
+    fn wire_decode_strict(&mut self, src: &[u8]) -> Result<(), String> {
+        match json::shape(src).map_err(|e| e.to_string())? {
+            Shape::Null => {
+                self.clear();
+                Ok(())
+            }
+            Shape::Object(members) => {
+                for (k, val) in members {
+                    let mut v = V::default();
+                    v.wire_decode_strict(val)?;
                     self.insert(k, v);
                 }
                 Ok(())
@@ -986,6 +1096,48 @@ macro_rules! __wire_decode_field {
     };
 }
 
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __wire_decode_field_strict {
+    ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : embed) => {
+        if let Some(res) = $crate::wire_json::WireObject::wire_decode_field_strict(
+            &mut $self.$field,
+            $exact,
+            $name,
+            $val,
+        ) {
+            return Some(res);
+        }
+    };
+    ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal) => {
+        if $crate::wire_json::field_matches($exact, $name, $tag) {
+            return Some($crate::wire_json::WireDecode::wire_decode_strict(
+                &mut $self.$field,
+                $val,
+            ));
+        }
+    };
+    ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal (omit)) => {
+        if $crate::wire_json::field_matches($exact, $name, $tag) {
+            return Some($crate::wire_json::WireDecode::wire_decode_strict(
+                &mut $self.$field,
+                $val,
+            ));
+        }
+    };
+    ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal (opt_slice)) => {
+        if $crate::wire_json::field_matches($exact, $name, $tag) {
+            return Some($crate::wire_json::WireDecode::wire_decode_strict(
+                &mut $self.$field,
+                $val,
+            ));
+        }
+    };
+    ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal ($mode:ident)) => {
+        $crate::__wire_decode_field!($self, $exact, $name, $val, $field : $tag ($mode));
+    };
+}
+
 macro_rules! wire_struct {
     ($ty:ty {}) => {
         impl $crate::wire_json::WireObject for $ty {
@@ -1000,6 +1152,9 @@ macro_rules! wire_struct {
             fn wire_decode_field(&mut self, _exact: bool, _name: &str, _value: &[u8]) -> Option<Result<(), String>> {
                 None
             }
+            fn wire_decode_field_strict(&mut self, _exact: bool, _name: &str, _value: &[u8]) -> Option<Result<(), String>> {
+                None
+            }
         }
         impl $crate::wire_json::WireEncode for $ty {
             fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
@@ -1012,6 +1167,9 @@ macro_rules! wire_struct {
         impl $crate::wire_json::WireDecode for $ty {
             fn wire_decode(&mut self, src: &[u8]) -> Result<(), String> {
                 $crate::wire_json::decode_object(self, src)
+            }
+            fn wire_decode_strict(&mut self, src: &[u8]) -> Result<(), String> {
+                $crate::wire_json::decode_object_strict(self, src)
             }
         }
     };
@@ -1034,6 +1192,12 @@ macro_rules! wire_struct {
                 )+
                 None
             }
+            fn wire_decode_field_strict(&mut self, exact: bool, name: &str, value: &[u8]) -> Option<Result<(), String>> {
+                $(
+                    $crate::__wire_decode_field_strict!(self, exact, name, value, $field : $spec $(($mode))?);
+                )+
+                None
+            }
         }
         impl $crate::wire_json::WireEncode for $ty {
             fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
@@ -1046,6 +1210,9 @@ macro_rules! wire_struct {
         impl $crate::wire_json::WireDecode for $ty {
             fn wire_decode(&mut self, src: &[u8]) -> Result<(), String> {
                 $crate::wire_json::decode_object(self, src)
+            }
+            fn wire_decode_strict(&mut self, src: &[u8]) -> Result<(), String> {
+                $crate::wire_json::decode_object_strict(self, src)
             }
         }
     };

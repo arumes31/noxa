@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ use noxa_netproto::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
@@ -140,11 +140,20 @@ pub struct Server {
     registry: Mutex<ConnRegistry>,
     active_tasks: AtomicU64,
     drain_notify: Notify,
-    stop_tx: broadcast::Sender<()>,
-    stopped: AtomicBool,
+    stop_tx: watch::Sender<bool>,
 
     limiter_mu: Mutex<Option<Arc<LoginFailureLimiter>>>,
     metrics_mu: Mutex<Arc<dyn Sink>>,
+}
+
+#[derive(Default)]
+struct DeliveryOutcome {
+    write_started: bool,
+    delivered: bool,
+}
+
+async fn wait_stopped(stop_rx: &mut watch::Receiver<bool>) {
+    let _ = stop_rx.wait_for(|&stopped| stopped).await;
 }
 
 impl Server {
@@ -159,10 +168,13 @@ impl Server {
 
     /// Constructs a new ServerQuery [`Server`] with custom options.
     pub fn with_options(
-        cfg: ServerConfigOptions,
+        mut cfg: ServerConfigOptions,
         backend: Option<Arc<dyn QueryBackend>>,
     ) -> Arc<Self> {
-        let (stop_tx, _) = broadcast::channel(1);
+        if cfg.max_conns == 0 {
+            cfg.max_conns = 10;
+        }
+        let (stop_tx, _) = watch::channel(false);
         Arc::new(Self {
             backend,
             cfg,
@@ -175,10 +187,13 @@ impl Server {
             active_tasks: AtomicU64::new(0),
             drain_notify: Notify::new(),
             stop_tx,
-            stopped: AtomicBool::new(false),
             limiter_mu: Mutex::new(None),
             metrics_mu: Mutex::new(Arc::new(Noop)),
         })
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stop_tx.borrow()
     }
 
     pub fn addr(&self) -> &str {
@@ -296,19 +311,30 @@ impl Server {
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         reg.active.insert(id, source.clone());
         *reg.by_source.entry(source).or_insert(0) += 1;
+        // Increment active_tasks under registry lock so close() cannot observe
+        // active_tasks == 0 after admitting a connection.
+        self.active_tasks.fetch_add(1, Ordering::SeqCst);
         Ok(Some(id))
     }
 
     pub(crate) fn unregister_conn(&self, id: u64) {
-        let mut reg = self.registry.lock().expect("registry lock");
-        if let Some(source) = reg.active.remove(&id)
-            && let Some(count) = reg.by_source.get_mut(&source)
-        {
-            if *count <= 1 {
-                reg.by_source.remove(&source);
+        let removed = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            if let Some(source) = reg.active.remove(&id) {
+                if let Some(count) = reg.by_source.get_mut(&source) {
+                    if *count <= 1 {
+                        reg.by_source.remove(&source);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+                true
             } else {
-                *count -= 1;
+                false
             }
+        };
+        if removed && self.active_tasks.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drain_notify.notify_waiters();
         }
     }
 
@@ -346,18 +372,19 @@ impl Server {
         tls: Option<TlsAcceptor>,
     ) -> io::Result<()> {
         let mut stop_rx = self.stop_tx.subscribe();
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.is_stopped() {
             return Ok(());
         }
         loop {
             let accept_res = tokio::select! {
-                _ = stop_rx.recv() => return Ok(()),
+                biased;
+                _ = wait_stopped(&mut stop_rx) => return Ok(()),
                 res = listener.accept() => res,
             };
             let (mut stream, peer) = match accept_res {
                 Ok(v) => v,
                 Err(e) => {
-                    if self.stopped.load(Ordering::SeqCst) {
+                    if self.is_stopped() {
                         return Ok(());
                     }
                     return Err(e);
@@ -392,7 +419,6 @@ impl Server {
 
             let srv = Arc::clone(self);
             let tls_clone = tls.clone();
-            srv.active_tasks.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let _guard = TaskGuard {
                     srv: Arc::clone(&srv),
@@ -401,7 +427,13 @@ impl Server {
                 debug!(remote = %peer, "query connection accepted");
                 let remote_ip = host_only(&peer.to_string()).to_string();
                 if let Some(acceptor) = tls_clone {
-                    match timeout(PRE_AUTH_TIMEOUT, acceptor.accept(stream)).await {
+                    let mut task_stop_rx = srv.stop_tx.subscribe();
+                    let hs = tokio::select! {
+                        biased;
+                        _ = wait_stopped(&mut task_stop_rx) => return,
+                        res = timeout(PRE_AUTH_TIMEOUT, acceptor.accept(stream)) => res,
+                    };
+                    match hs {
                         Ok(Ok(tls_stream)) => {
                             srv.serve_stream(tls_stream, remote_ip).await;
                         }
@@ -422,15 +454,19 @@ impl Server {
     /// Stops accepting new connections, cancels all active sessions, and waits
     /// for them to exit. Safe to call multiple times.
     pub async fn close(&self) {
-        if !self.stopped.swap(true, Ordering::SeqCst) {
-            {
-                let mut reg = self.registry.lock().expect("registry lock");
-                reg.closed = true;
-            }
-            let _ = self.stop_tx.send(());
+        {
+            let mut reg = self.registry.lock().expect("registry lock");
+            reg.closed = true;
         }
-        while self.active_tasks.load(Ordering::SeqCst) > 0 {
-            self.drain_notify.notified().await;
+        self.stop_tx.send_replace(true);
+        loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_tasks.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
         }
     }
 
@@ -492,7 +528,8 @@ impl Server {
 
             let read_res = if let Some(dur) = read_timeout {
                 tokio::select! {
-                    _ = stop_rx.recv() => return,
+                    biased;
+                    _ = wait_stopped(&mut stop_rx) => return,
                     res = timeout(dur, read_query_line(reader, self.cfg.max_line_length)) => {
                         match res {
                             Ok(inner) => inner,
@@ -502,7 +539,8 @@ impl Server {
                 }
             } else {
                 tokio::select! {
-                    _ = stop_rx.recv() => return,
+                    biased;
+                    _ = wait_stopped(&mut stop_rx) => return,
                     inner = read_query_line(reader, self.cfg.max_line_length) => inner,
                 }
             };
@@ -526,10 +564,15 @@ impl Server {
             if line.is_empty() {
                 continue;
             }
-            if self.stopped.load(Ordering::SeqCst) {
+            if self.is_stopped() {
                 return;
             }
-            if !self.execute(sess, writer, line).await {
+            let keep_open = tokio::select! {
+                biased;
+                _ = wait_stopped(&mut stop_rx) => false,
+                keep = self.execute(sess, writer, line) => keep,
+            };
+            if !keep_open {
                 return;
             }
         }
@@ -609,19 +652,49 @@ impl Server {
         writer: &mut W,
         text: &str,
     ) -> bool {
+        let mut stop_rx = self.stop_tx.subscribe();
         let dur = if self.cfg.response_write_timeout.is_zero() {
             DEFAULT_RESPONSE_WRITE_TIMEOUT
         } else {
             self.cfg.response_write_timeout
         };
-        matches!(
-            timeout(dur, async {
+        tokio::select! {
+            biased;
+            _ = wait_stopped(&mut stop_rx) => false,
+            res = timeout(dur, async {
                 writer.write_all(text.as_bytes()).await?;
                 writer.flush().await
-            })
-            .await,
-            Ok(Ok(()))
-        )
+            }) => matches!(res, Ok(Ok(()))),
+        }
+    }
+
+    async fn deliver_bounded_payload<W: AsyncWrite + Unpin + Send>(
+        &self,
+        writer: &mut W,
+        payload: &str,
+        outcome: &mut DeliveryOutcome,
+    ) -> Result<(), BackendError> {
+        if payload.len() > MAX_INTEGRATION_RESPONSE_BYTES {
+            return Err(BackendError::ResponseTooLarge);
+        }
+        outcome.write_started = true;
+        if self.write_bounded(writer, payload).await {
+            outcome.delivered = true;
+            Ok(())
+        } else {
+            Err(BackendError::Canceled)
+        }
+    }
+
+    async fn deliver_json_payload<W: AsyncWrite + Unpin + Send>(
+        &self,
+        writer: &mut W,
+        json_text: &str,
+        outcome: &mut DeliveryOutcome,
+    ) -> Result<(), BackendError> {
+        let response = format_json_response(json_text)?;
+        self.deliver_bounded_payload(writer, &response, outcome)
+            .await
     }
 
     async fn cmd_login<W: AsyncWrite + Unpin + Send>(
@@ -872,9 +945,10 @@ impl Server {
         }
 
         let cmd_name = cmd.name.clone();
-        let response_slot = Arc::new(Mutex::new(None::<String>));
-        let slot_for_cb = Arc::clone(&response_slot);
         let principal = sess.principal.clone();
+        let mut outcome = DeliveryOutcome::default();
+        let outcome_ref = &mut outcome;
+        let writer_ref = &mut *writer;
 
         let op = timeout(
             Duration::from_secs(10),
@@ -883,33 +957,15 @@ impl Server {
                 Box::new(move |snapshot: TreeSnapshot| {
                     Box::pin(async move {
                         let rendered = render_snapshot_command(&cmd_name, channel_id, &snapshot)?;
-                        *slot_for_cb.lock().expect("slot lock") = Some(rendered);
-                        Ok(())
+                        self.deliver_bounded_payload(writer_ref, &rendered, outcome_ref)
+                            .await
                     })
                 }),
             ),
         )
         .await;
 
-        match op {
-            Ok(Ok(())) => {
-                let Some(text) = response_slot.lock().expect("slot lock").take() else {
-                    return self
-                        .integration_error(
-                            sess,
-                            writer,
-                            BackendError::Unavailable("empty snapshot response".into()),
-                        )
-                        .await;
-                };
-                self.write_bounded(writer, &text).await
-            }
-            Ok(Err(err)) => self.integration_error(sess, writer, err).await,
-            Err(_) => {
-                self.integration_error(sess, writer, BackendError::DeadlineExceeded)
-                    .await
-            }
-        }
+        self.finish_delivered_read(sess, writer, op, outcome).await
     }
 
     async fn deliver_json<W: AsyncWrite + Unpin + Send>(
@@ -958,8 +1014,9 @@ impl Server {
                     }
                 }
             }
-            let out = Arc::new(Mutex::new(None::<String>));
-            let out_cb = Arc::clone(&out);
+            let mut outcome = DeliveryOutcome::default();
+            let outcome_ref = &mut outcome;
+            let writer_ref = &mut *writer;
             let res = timeout(
                 Duration::from_secs(10),
                 b.with_integration_role_state(
@@ -968,14 +1025,14 @@ impl Server {
                     Box::new(move |state| {
                         Box::pin(async move {
                             let encoded = encode_wire_json(&state).map_err(BackendError::Other)?;
-                            *out_cb.lock().expect("slot lock") = Some(encoded);
-                            Ok(())
+                            self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                .await
                         })
                     }),
                 ),
             )
             .await;
-            return self.finish_read_json(sess, writer, res, out).await;
+            return self.finish_delivered_read(sess, writer, res, outcome).await;
         }
 
         let Some(data) = cmd.args.get("data") else {
@@ -1064,8 +1121,9 @@ impl Server {
                     )
                     .await;
             }
-            let out = Arc::new(Mutex::new(None::<String>));
-            let out_cb = Arc::clone(&out);
+            let mut outcome = DeliveryOutcome::default();
+            let outcome_ref = &mut outcome;
+            let writer_ref = &mut *writer;
             let res = timeout(
                 Duration::from_secs(10),
                 b.with_integration_role_members(
@@ -1075,14 +1133,14 @@ impl Server {
                         Box::pin(async move {
                             let encoded = serde_json::to_string(&page)
                                 .map_err(|e| BackendError::Other(e.to_string()))?;
-                            *out_cb.lock().expect("slot lock") = Some(encoded);
-                            Ok(())
+                            self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                .await
                         })
                     }),
                 ),
             )
             .await;
-            return self.finish_read_json(sess, writer, res, out).await;
+            return self.finish_delivered_read(sess, writer, res, outcome).await;
         }
 
         let Ok(check) = decode_role_request::<AccessCheck>(data) else {
@@ -1111,8 +1169,9 @@ impl Server {
                 )
                 .await;
         }
-        let out = Arc::new(Mutex::new(None::<String>));
-        let out_cb = Arc::clone(&out);
+        let mut outcome = DeliveryOutcome::default();
+        let outcome_ref = &mut outcome;
+        let writer_ref = &mut *writer;
         let res = timeout(
             Duration::from_secs(10),
             b.with_integration_access_check(
@@ -1121,14 +1180,14 @@ impl Server {
                 Box::new(move |result| {
                     Box::pin(async move {
                         let encoded = encode_wire_json(&result).map_err(BackendError::Other)?;
-                        *out_cb.lock().expect("slot lock") = Some(encoded);
-                        Ok(())
+                        self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                            .await
                     })
                 }),
             ),
         )
         .await;
-        self.finish_read_json(sess, writer, res, out).await
+        self.finish_delivered_read(sess, writer, res, outcome).await
     }
 
     async fn execute_role_channel<W: AsyncWrite + Unpin + Send>(
@@ -1174,8 +1233,9 @@ impl Server {
                     )
                     .await;
             }
-            let out = Arc::new(Mutex::new(None::<String>));
-            let out_cb = Arc::clone(&out);
+            let mut outcome = DeliveryOutcome::default();
+            let outcome_ref = &mut outcome;
+            let writer_ref = &mut *writer;
             let res = timeout(
                 Duration::from_secs(10),
                 b.with_integration_channel_state(
@@ -1184,14 +1244,14 @@ impl Server {
                     Box::new(move |state| {
                         Box::pin(async move {
                             let encoded = encode_wire_json(&state).map_err(BackendError::Other)?;
-                            *out_cb.lock().expect("slot lock") = Some(encoded);
-                            Ok(())
+                            self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                .await
                         })
                     }),
                 ),
             )
             .await;
-            return self.finish_read_json(sess, writer, res, out).await;
+            return self.finish_delivered_read(sess, writer, res, outcome).await;
         }
 
         let Ok(req) = decode_role_request::<RoleChannelChange>(data) else {
@@ -1510,8 +1570,9 @@ impl Server {
                 .await;
         }
         let principal = sess.principal.clone();
-        let out = Arc::new(Mutex::new(None::<String>));
-        let out_cb = Arc::clone(&out);
+        let mut outcome = DeliveryOutcome::default();
+        let outcome_ref = &mut outcome;
+        let writer_ref = &mut *writer;
         let res = timeout(
             Duration::from_secs(10),
             b.with_integration_bans(
@@ -1520,14 +1581,14 @@ impl Server {
                 Box::new(move |page| {
                     Box::pin(async move {
                         let encoded = encode_wire_json(&page).map_err(BackendError::Other)?;
-                        *out_cb.lock().expect("slot lock") = Some(encoded);
-                        Ok(())
+                        self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                            .await
                     })
                 }),
             ),
         )
         .await;
-        self.finish_read_json(sess, writer, res, out).await
+        self.finish_delivered_read(sess, writer, res, outcome).await
     }
 
     async fn execute_role_devices<W: AsyncWrite + Unpin + Send>(
@@ -1572,8 +1633,9 @@ impl Server {
                 .await;
         }
         let principal = sess.principal.clone();
-        let out = Arc::new(Mutex::new(None::<String>));
-        let out_cb = Arc::clone(&out);
+        let mut outcome = DeliveryOutcome::default();
+        let outcome_ref = &mut outcome;
+        let writer_ref = &mut *writer;
         let res = timeout(
             Duration::from_secs(10),
             b.with_integration_devices(
@@ -1582,14 +1644,14 @@ impl Server {
                 Box::new(move |result| {
                     Box::pin(async move {
                         let encoded = encode_wire_json(&result).map_err(BackendError::Other)?;
-                        *out_cb.lock().expect("slot lock") = Some(encoded);
-                        Ok(())
+                        self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                            .await
                     })
                 }),
             ),
         )
         .await;
-        self.finish_read_json(sess, writer, res, out).await
+        self.finish_delivered_read(sess, writer, res, outcome).await
     }
 
     async fn execute_role_audit<W: AsyncWrite + Unpin + Send>(
@@ -1625,8 +1687,9 @@ impl Server {
                 .await;
         }
         let principal = sess.principal.clone();
-        let out = Arc::new(Mutex::new(None::<String>));
-        let out_cb = Arc::clone(&out);
+        let mut outcome = DeliveryOutcome::default();
+        let outcome_ref = &mut outcome;
+        let writer_ref = &mut *writer;
         let res = timeout(
             Duration::from_secs(10),
             b.with_integration_audit(
@@ -1635,14 +1698,14 @@ impl Server {
                 Box::new(move |page| {
                     Box::pin(async move {
                         let encoded = encode_wire_json(&page).map_err(BackendError::Other)?;
-                        *out_cb.lock().expect("slot lock") = Some(encoded);
-                        Ok(())
+                        self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                            .await
                     })
                 }),
             ),
         )
         .await;
-        self.finish_read_json(sess, writer, res, out).await
+        self.finish_delivered_read(sess, writer, res, outcome).await
     }
 
     async fn execute_role_complaints<W: AsyncWrite + Unpin + Send>(
@@ -1690,8 +1753,9 @@ impl Server {
                     )
                     .await;
             }
-            let out = Arc::new(Mutex::new(None::<String>));
-            let out_cb = Arc::clone(&out);
+            let mut outcome = DeliveryOutcome::default();
+            let outcome_ref = &mut outcome;
+            let writer_ref = &mut *writer;
             let res = timeout(
                 Duration::from_secs(10),
                 b.with_integration_complaints(
@@ -1700,14 +1764,14 @@ impl Server {
                     Box::new(move |page| {
                         Box::pin(async move {
                             let encoded = encode_wire_json(&page).map_err(BackendError::Other)?;
-                            *out_cb.lock().expect("slot lock") = Some(encoded);
-                            Ok(())
+                            self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                .await
                         })
                     }),
                 ),
             )
             .await;
-            return self.finish_read_json(sess, writer, res, out).await;
+            return self.finish_delivered_read(sess, writer, res, outcome).await;
         }
 
         let Ok(req) = decode_role_request::<ComplaintClear>(data) else {
@@ -1769,8 +1833,9 @@ impl Server {
                 .await;
         }
         let principal = sess.principal.clone();
-        let out = Arc::new(Mutex::new(None::<String>));
-        let out_cb = Arc::clone(&out);
+        let mut outcome = DeliveryOutcome::default();
+        let outcome_ref = &mut outcome;
+        let writer_ref = &mut *writer;
         let res = match cmd.name.as_str() {
             "serverinfo" => {
                 timeout(
@@ -1781,8 +1846,8 @@ impl Server {
                             Box::pin(async move {
                                 let encoded =
                                     encode_wire_json(&info).map_err(BackendError::Other)?;
-                                *out_cb.lock().expect("slot lock") = Some(encoded);
-                                Ok(())
+                                self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                    .await
                             })
                         }),
                     ),
@@ -1799,8 +1864,8 @@ impl Server {
                             Box::pin(async move {
                                 let encoded =
                                     encode_wire_json(&info).map_err(BackendError::Other)?;
-                                *out_cb.lock().expect("slot lock") = Some(encoded);
-                                Ok(())
+                                self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                    .await
                             })
                         }),
                     ),
@@ -1816,8 +1881,8 @@ impl Server {
                             Box::pin(async move {
                                 let encoded =
                                     encode_wire_json(&cfg).map_err(BackendError::Other)?;
-                                *out_cb.lock().expect("slot lock") = Some(encoded);
-                                Ok(())
+                                self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                    .await
                             })
                         }),
                     ),
@@ -1825,7 +1890,7 @@ impl Server {
                 .await
             }
         };
-        self.finish_read_json(sess, writer, res, out).await
+        self.finish_delivered_read(sess, writer, res, outcome).await
     }
 
     async fn execute_role_rules<W: AsyncWrite + Unpin + Send>(
@@ -1855,8 +1920,9 @@ impl Server {
                 .await;
         }
         let principal = sess.principal.clone();
-        let out = Arc::new(Mutex::new(None::<String>));
-        let out_cb = Arc::clone(&out);
+        let mut outcome = DeliveryOutcome::default();
+        let outcome_ref = &mut outcome;
+        let writer_ref = &mut *writer;
         let res = timeout(
             Duration::from_secs(10),
             b.with_integration_rules(
@@ -1864,14 +1930,14 @@ impl Server {
                 Box::new(move |rules| {
                     Box::pin(async move {
                         let encoded = encode_wire_json(&rules).map_err(BackendError::Other)?;
-                        *out_cb.lock().expect("slot lock") = Some(encoded);
-                        Ok(())
+                        self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                            .await
                     })
                 }),
             ),
         )
         .await;
-        self.finish_read_json(sess, writer, res, out).await
+        self.finish_delivered_read(sess, writer, res, outcome).await
     }
 
     async fn execute_role_config<W: AsyncWrite + Unpin + Send>(
@@ -1950,8 +2016,9 @@ impl Server {
                     )
                     .await;
             }
-            let out = Arc::new(Mutex::new(None::<String>));
-            let out_cb = Arc::clone(&out);
+            let mut outcome = DeliveryOutcome::default();
+            let outcome_ref = &mut outcome;
+            let writer_ref = &mut *writer;
             let res = timeout(
                 Duration::from_secs(10),
                 b.with_integration_chat_filters(
@@ -1960,14 +2027,14 @@ impl Server {
                         Box::pin(async move {
                             let encoded =
                                 encode_wire_json(&filters).map_err(BackendError::Other)?;
-                            *out_cb.lock().expect("slot lock") = Some(encoded);
-                            Ok(())
+                            self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                .await
                         })
                     }),
                 ),
             )
             .await;
-            return self.finish_read_json(sess, writer, res, out).await;
+            return self.finish_delivered_read(sess, writer, res, outcome).await;
         }
 
         let invalid_msg = "expected data=<escaped JSON with at least one filter list>";
@@ -2176,8 +2243,9 @@ impl Server {
                     )
                     .await;
             }
-            let out = Arc::new(Mutex::new(None::<String>));
-            let out_cb = Arc::clone(&out);
+            let mut outcome = DeliveryOutcome::default();
+            let outcome_ref = &mut outcome;
+            let writer_ref = &mut *writer;
             let res = timeout(
                 Duration::from_secs(10),
                 b.with_integration_media_limits(
@@ -2185,14 +2253,14 @@ impl Server {
                     Box::new(move |limits| {
                         Box::pin(async move {
                             let encoded = encode_wire_json(&limits).map_err(BackendError::Other)?;
-                            *out_cb.lock().expect("slot lock") = Some(encoded);
-                            Ok(())
+                            self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                .await
                         })
                     }),
                 ),
             )
             .await;
-            return self.finish_read_json(sess, writer, res, out).await;
+            return self.finish_delivered_read(sess, writer, res, outcome).await;
         }
 
         let invalid_msg = "expected data=<escaped_complete_media_limits>";
@@ -2264,8 +2332,9 @@ impl Server {
                     )
                     .await;
             }
-            let out = Arc::new(Mutex::new(None::<String>));
-            let out_cb = Arc::clone(&out);
+            let mut outcome = DeliveryOutcome::default();
+            let outcome_ref = &mut outcome;
+            let writer_ref = &mut *writer;
             let res = timeout(
                 Duration::from_secs(10),
                 b.with_integration_custom_metadata(
@@ -2274,14 +2343,14 @@ impl Server {
                     Box::new(move |page| {
                         Box::pin(async move {
                             let encoded = encode_wire_json(&page).map_err(BackendError::Other)?;
-                            *out_cb.lock().expect("slot lock") = Some(encoded);
-                            Ok(())
+                            self.deliver_json_payload(writer_ref, &encoded, outcome_ref)
+                                .await
                         })
                     }),
                 ),
             )
             .await;
-            return self.finish_read_json(sess, writer, res, out).await;
+            return self.finish_delivered_read(sess, writer, res, outcome).await;
         }
 
         let invalid_msg =
@@ -2399,25 +2468,24 @@ impl Server {
         }
     }
 
-    async fn finish_read_json<W: AsyncWrite + Unpin + Send>(
+    async fn finish_delivered_read<W: AsyncWrite + Unpin + Send>(
         &self,
         sess: &mut Session,
         writer: &mut W,
         res: Result<Result<(), BackendError>, tokio::time::error::Elapsed>,
-        slot: Arc<Mutex<Option<String>>>,
+        outcome: DeliveryOutcome,
     ) -> bool {
+        if outcome.write_started {
+            return outcome.delivered && matches!(res, Ok(Ok(())));
+        }
         match res {
             Ok(Ok(())) => {
-                let Some(json_text) = slot.lock().expect("slot lock").take() else {
-                    return self
-                        .integration_error(
-                            sess,
-                            writer,
-                            BackendError::Unavailable("missing response payload".into()),
-                        )
-                        .await;
-                };
-                self.deliver_json(sess, writer, json_text).await
+                self.integration_error(
+                    sess,
+                    writer,
+                    BackendError::Unavailable("missing response payload".into()),
+                )
+                .await
             }
             Ok(Err(err)) => self.integration_error(sess, writer, err).await,
             Err(_) => {
@@ -2525,9 +2593,6 @@ struct TaskGuard {
 impl Drop for TaskGuard {
     fn drop(&mut self) {
         self.srv.unregister_conn(self.conn_id);
-        if self.srv.active_tasks.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.srv.drain_notify.notify_waiters();
-        }
     }
 }
 

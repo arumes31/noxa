@@ -95,7 +95,7 @@ fn valid_x25519_public(encoded: &str) -> bool {
 ///  origin.Path == "" && origin.RawQuery == "" && origin.Fragment == ""`.
 /// Returns the lowercased hostname.
 fn parse_https_origin_hostname(origin: &str) -> Option<String> {
-    if origin.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if origin.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
     }
     let rest = origin.strip_prefix("https://").or_else(|| {
@@ -252,6 +252,13 @@ struct WebAuthnAssertionResponse {
     signature: String,
 }
 
+fn deserialize_nullable_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
 #[derive(Deserialize)]
 struct WebAuthnClientData {
     #[serde(default, rename = "type")]
@@ -260,7 +267,11 @@ struct WebAuthnClientData {
     challenge: String,
     #[serde(default)]
     origin: String,
-    #[serde(default, rename = "crossOrigin")]
+    #[serde(
+        default,
+        rename = "crossOrigin",
+        deserialize_with = "deserialize_nullable_bool"
+    )]
     cross_origin: bool,
 }
 
@@ -835,5 +846,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn origin_with_space_rejected_and_null_cross_origin_accepted() {
+        assert_eq!(parse_https_origin_hostname("https://example.test "), None);
+        assert_eq!(parse_https_origin_hostname(" https://example.test"), None);
+        assert_eq!(parse_https_origin_hostname("https://example .test"), None);
+
+        let mut f = make_fixture();
+        f.proof.certificate.origin = "https://example.test ".into();
+        f.proof.certificate.signature =
+            noxa_auth::sign_challenge(&f.issuer_private, &f.proof.certificate.transcript())
+                .unwrap()
+                .to_vec();
+        assert!(f.verify().is_err(), "origin with trailing space must fail");
+
+        // Go encoding/json treats `"crossOrigin": null` as false.
+        let mut f = make_fixture();
+        let challenge = URL_SAFE_NO_PAD.encode(passkey_device_challenge(
+            &f.proof.nonce,
+            &f.device_ed,
+            &f.device_x,
+        ));
+        let data = serde_json::to_vec(&serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": "https://example.test",
+            "crossOrigin": null,
+        }))
+        .unwrap();
+        let rp = Sha256::digest(b"example.test");
+        let mut ad = Vec::with_capacity(37);
+        ad.extend_from_slice(&rp);
+        ad.extend_from_slice(&[5, 0, 0, 0, 1]);
+        let hash = Sha256::digest(&data);
+        let mut signed = Vec::with_capacity(ad.len() + hash.len());
+        signed.extend_from_slice(&ad);
+        signed.extend_from_slice(&hash);
+        let rng = SystemRandom::new();
+        let sig = f.ec_key.sign(&rng, &signed).unwrap();
+        f.proof.assertion = Some(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "public-key",
+                "rawId": "Y3JlZA",
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&data),
+                    "authenticatorData": URL_SAFE_NO_PAD.encode(&ad),
+                    "signature": URL_SAFE_NO_PAD.encode(sig.as_ref()),
+                }
+            }))
+            .unwrap(),
+        );
+        assert!(f.verify().is_ok(), "crossOrigin: null must decode as false");
     }
 }
