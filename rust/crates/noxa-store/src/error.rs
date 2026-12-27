@@ -61,12 +61,13 @@ pub enum Error {
     RoleSetupSchemaUnavailable,
     RoleSetupAlreadyActive,
     RoleSetupNotReady,
-    StoredRolePolicyInvalid(String),
+    StoredRolePolicyInvalid(AuthError),
     ChannelInviteUnavailable,
     ComplaintLimit,
     FileNotFound,
     FileExists(String),
     Authorization(AuthError),
+    DeadlineExceeded(String),
     InvalidConfig(String),
     Tls(String),
     Message(String),
@@ -264,9 +265,22 @@ impl Error {
     }
 
     #[must_use]
+    pub fn is_deadline_exceeded(&self) -> bool {
+        match self {
+            Self::DeadlineExceeded(_) => true,
+            Self::Pool {
+                source: deadpool_postgres::PoolError::Timeout(_),
+                ..
+            } => true,
+            Self::Joined(errs) => errs.iter().any(Self::is_deadline_exceeded),
+            _ => false,
+        }
+    }
+
+    #[must_use]
     pub fn as_authorization(&self) -> Option<&AuthError> {
         match self {
-            Self::Authorization(err) => Some(err),
+            Self::Authorization(err) | Self::StoredRolePolicyInvalid(err) => Some(err),
             Self::Joined(errs) => errs.iter().find_map(Self::as_authorization),
             _ => None,
         }
@@ -320,16 +334,10 @@ impl fmt::Display for Error {
             Self::RoleSetupSchemaUnavailable => f.write_str(ERR_ROLE_SETUP_SCHEMA_UNAVAILABLE),
             Self::RoleSetupAlreadyActive => f.write_str(ERR_ROLE_SETUP_ALREADY_ACTIVE),
             Self::RoleSetupNotReady => f.write_str(ERR_ROLE_SETUP_NOT_READY),
-            Self::StoredRolePolicyInvalid(detail) => {
-                if detail.is_empty() {
-                    f.write_str(ERR_STORED_ROLE_POLICY_INVALID)
-                } else {
-                    write!(
-                        f,
-                        "reading authorization policy: {ERR_STORED_ROLE_POLICY_INVALID}: {detail}"
-                    )
-                }
-            }
+            Self::StoredRolePolicyInvalid(source) => write!(
+                f,
+                "reading authorization policy: {ERR_STORED_ROLE_POLICY_INVALID}: {source}"
+            ),
             Self::ChannelInviteUnavailable => f.write_str(ERR_CHANNEL_INVITE_UNAVAILABLE),
             Self::ComplaintLimit => f.write_str(ERR_COMPLAINT_LIMIT),
             Self::FileNotFound => f.write_str(ERR_FILE_NOT_FOUND),
@@ -341,7 +349,10 @@ impl fmt::Display for Error {
                 }
             }
             Self::Authorization(err) => err.fmt(f),
-            Self::InvalidConfig(msg) | Self::Tls(msg) | Self::Message(msg) => f.write_str(msg),
+            Self::DeadlineExceeded(msg)
+            | Self::InvalidConfig(msg)
+            | Self::Tls(msg)
+            | Self::Message(msg) => f.write_str(msg),
             Self::Database { context, source } => {
                 if context.is_empty() {
                     write!(f, "{source}")
@@ -379,11 +390,46 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Authorization(source) => Some(source),
+            Self::Authorization(source) | Self::StoredRolePolicyInvalid(source) => Some(source),
             Self::Database { source, .. } => Some(source),
             Self::Pool { source, .. } => Some(source),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use super::*;
+
+    #[test]
+    fn stored_role_policy_invalid_surfaces_auth_error_and_source() {
+        let err = Error::StoredRolePolicyInvalid(AuthError::RoleInvalid(None));
+        assert!(err.is_stored_role_policy_invalid());
+        assert_eq!(err.as_authorization(), Some(&AuthError::RoleInvalid(None)));
+        assert!(err.source().is_some());
+        assert!(err.to_string().contains(ERR_STORED_ROLE_POLICY_INVALID));
+    }
+
+    #[test]
+    fn deadline_exceeded_detection_covers_variant_pool_timeout_and_joined() {
+        let direct = Error::DeadlineExceeded("pinging database: context deadline exceeded".into());
+        assert!(direct.is_deadline_exceeded());
+        assert_eq!(
+            direct.to_string(),
+            "pinging database: context deadline exceeded"
+        );
+
+        let pool_timeout = Error::pool(
+            "pinging database",
+            deadpool_postgres::PoolError::Timeout(deadpool_postgres::TimeoutType::Create),
+        );
+        assert!(pool_timeout.is_deadline_exceeded());
+
+        let joined = Error::join(Some(Error::message("other")), Some(direct)).unwrap();
+        assert!(joined.is_deadline_exceeded());
     }
 }

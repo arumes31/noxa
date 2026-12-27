@@ -1400,6 +1400,14 @@ async fn bans_complaints_custom_audit_traffic_retention_and_files() {
         .await
         .unwrap();
     }
+    let zero_err = store
+        .prune_expired_data_with_budget(now, Some(Duration::ZERO))
+        .await
+        .unwrap_err();
+    assert!(
+        zero_err.is_deadline_exceeded(),
+        "zero budget must return deadline exceeded: {zero_err}"
+    );
     store.prune_expired_data(now).await.unwrap();
     {
         let c = store.pool().get().await.unwrap();

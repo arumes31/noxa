@@ -98,18 +98,15 @@ pub fn parse_dsn(database_url: &str) -> Result<ParsedDsn, Error> {
     if trimmed.is_empty() {
         return Err(Error::InvalidConfig("database_url is empty".to_owned()));
     }
-    let (sanitized, ssl_mode, ssl_root_cert, ssl_cert, ssl_key, options) =
+    let (sanitized, ssl_mode, ssl_root_cert, ssl_cert, ssl_key) =
         if let Some((scheme, rest)) = strip_postgres_scheme(trimmed) {
             extract_uri_tls_params(scheme, rest)?
         } else {
             extract_kv_tls_params(trimmed)?
         };
 
-    let mut pg_config = PgConfig::from_str(&sanitized)
+    let pg_config = PgConfig::from_str(&sanitized)
         .map_err(|_| Error::InvalidConfig("invalid PostgreSQL connection string".to_owned()))?;
-    if let Some(ref opts) = options {
-        pg_config.options(opts);
-    }
 
     Ok(ParsedDsn {
         pg_config,
@@ -123,7 +120,6 @@ pub fn parse_dsn(database_url: &str) -> Result<ParsedDsn, Error> {
 type ExtractedDsn = (
     String,
     SslMode,
-    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -167,37 +163,6 @@ fn percent_decode_utf8(input: &str) -> Result<String, Error> {
         .map_err(|_| Error::InvalidConfig("invalid UTF-8 in PostgreSQL URL parameter".to_owned()))
 }
 
-fn query_unescape_utf8(input: &str) -> Result<String, Error> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(Error::InvalidConfig(
-                    "invalid percent-encoding in PostgreSQL URL".to_owned(),
-                ));
-            }
-            let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
-                Error::InvalidConfig("invalid percent-encoding in PostgreSQL URL".to_owned())
-            })?;
-            let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
-                Error::InvalidConfig("invalid percent-encoding in PostgreSQL URL".to_owned())
-            })?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|_| Error::InvalidConfig("invalid UTF-8 in PostgreSQL URL parameter".to_owned()))
-}
-
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -218,7 +183,6 @@ fn extract_uri_tls_params(scheme: &str, rest: &str) -> Result<ExtractedDsn, Erro
     let mut ssl_root_cert = None;
     let mut ssl_cert = None;
     let mut ssl_key = None;
-    let mut options = None;
     let mut kept: Vec<&str> = Vec::new();
 
     if let Some(query) = query_opt {
@@ -248,10 +212,6 @@ fn extract_uri_tls_params(scheme: &str, rest: &str) -> Result<ExtractedDsn, Erro
                     let v = percent_decode_utf8(raw_val)?;
                     ssl_key = (!v.is_empty()).then_some(v);
                 }
-                "options" => {
-                    let v = query_unescape_utf8(raw_val)?;
-                    options = (!v.is_empty()).then_some(v);
-                }
                 _ => kept.push(pair),
             }
         }
@@ -268,14 +228,7 @@ fn extract_uri_tls_params(scheme: &str, rest: &str) -> Result<ExtractedDsn, Erro
     sanitized.push_str("sslmode=");
     sanitized.push_str(ssl_mode.to_tokio_postgres());
 
-    Ok((
-        sanitized,
-        ssl_mode,
-        ssl_root_cert,
-        ssl_cert,
-        ssl_key,
-        options,
-    ))
+    Ok((sanitized, ssl_mode, ssl_root_cert, ssl_cert, ssl_key))
 }
 
 fn extract_kv_tls_params(raw: &str) -> Result<ExtractedDsn, Error> {
@@ -284,7 +237,6 @@ fn extract_kv_tls_params(raw: &str) -> Result<ExtractedDsn, Error> {
     let mut ssl_root_cert = None;
     let mut ssl_cert = None;
     let mut ssl_key = None;
-    let mut options = None;
     let mut rebuilt = String::with_capacity(raw.len() + 16);
 
     for (k, v) in pairs {
@@ -293,7 +245,6 @@ fn extract_kv_tls_params(raw: &str) -> Result<ExtractedDsn, Error> {
             "sslrootcert" => ssl_root_cert = (!v.is_empty()).then_some(v),
             "sslcert" => ssl_cert = (!v.is_empty()).then_some(v),
             "sslkey" => ssl_key = (!v.is_empty()).then_some(v),
-            "options" => options = (!v.is_empty()).then_some(v),
             _ => {
                 if !rebuilt.is_empty() {
                     rebuilt.push(' ');
@@ -311,7 +262,7 @@ fn extract_kv_tls_params(raw: &str) -> Result<ExtractedDsn, Error> {
     rebuilt.push_str("sslmode=");
     rebuilt.push_str(ssl_mode.to_tokio_postgres());
 
-    Ok((rebuilt, ssl_mode, ssl_root_cert, ssl_cert, ssl_key, options))
+    Ok((rebuilt, ssl_mode, ssl_root_cert, ssl_cert, ssl_key))
 }
 
 fn parse_libpq_kv(raw: &str) -> Result<Vec<(String, String)>, Error> {
@@ -677,7 +628,9 @@ impl DedicatedClient {
             let (client, connection) = match timeout {
                 Some(limit) => tokio::time::timeout(limit, connect_fut)
                     .await
-                    .map_err(|_| Error::message(format!("{context}: context deadline exceeded")))?,
+                    .map_err(|_| {
+                        Error::DeadlineExceeded(format!("{context}: context deadline exceeded"))
+                    })?,
                 None => connect_fut.await,
             }
             .map_err(|e| Error::database(context, e))?;
@@ -691,7 +644,9 @@ impl DedicatedClient {
             let (client, connection) = match timeout {
                 Some(limit) => tokio::time::timeout(limit, connect_fut)
                     .await
-                    .map_err(|_| Error::message(format!("{context}: context deadline exceeded")))?,
+                    .map_err(|_| {
+                        Error::DeadlineExceeded(format!("{context}: context deadline exceeded"))
+                    })?,
                 None => connect_fut.await,
             }
             .map_err(|e| Error::database(context, e))?;
@@ -735,6 +690,21 @@ mod tests {
         assert_eq!(multi.pg_config.get_password(), Some(b"p word".as_slice()));
         assert_eq!(multi.pg_config.get_application_name(), Some("my app"));
         assert_eq!(multi.pg_config.get_options(), Some("-c search_path=public"));
+
+        let tz_uri = parse_dsn(
+            "postgres://app@db.example/noxa?options=-c%20TimeZone%3DGMT+2&sslmode=disable",
+        )
+        .expect("options with literal plus");
+        assert_eq!(
+            tz_uri.pg_config.get_options(),
+            Some("-c TimeZone=GMT+2"),
+            "RFC 3986 options must preserve literal '+' verbatim"
+        );
+
+        let tz_kv =
+            parse_dsn("host=db.example dbname=noxa options='-c TimeZone=GMT+2' sslmode=disable")
+                .expect("kv options with literal plus");
+        assert_eq!(tz_kv.pg_config.get_options(), Some("-c TimeZone=GMT+2"));
 
         #[cfg(unix)]
         {

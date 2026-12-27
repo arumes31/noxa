@@ -87,6 +87,8 @@ impl CommandError {
             Self::NotReady
         } else if err.is_role_process_busy() {
             Self::ProcessBusy
+        } else if err.is_deadline_exceeded() {
+            Self::DeadlineExceeded
         } else {
             Self::Other(err.to_string())
         }
@@ -216,7 +218,7 @@ pub async fn run_with_hooks<InspectF, InspectFut, ActivateF, ActivateFut>(
 where
     InspectF: FnOnce(String, String, Duration) -> InspectFut,
     InspectFut: Future<Output = Result<RoleSetupReport, CommandError>>,
-    ActivateF: FnOnce(String, String, String, String, Duration) -> ActivateFut,
+    ActivateF: FnOnce(String, String, String, Zeroizing<String>, Duration) -> ActivateFut,
     ActivateFut: Future<Output = Result<RoleSetupReport, CommandError>>,
 {
     let parsed = match parse_args(args, &env) {
@@ -278,7 +280,7 @@ where
     }
 
     let result = if activate_roles {
-        let env_key = env("NOXA_CHAT_MASTER_KEY");
+        let env_key = Zeroizing::new(env("NOXA_CHAT_MASTER_KEY"));
         activate(dsn, owner_uid, key_file, env_key, timeout_std).await
     } else {
         inspect(dsn, owner_uid, timeout_std).await
@@ -370,7 +372,7 @@ pub async fn activate_database(
     dsn: String,
     owner_uid: String,
     key_file: String,
-    env_key: String,
+    env_key: Zeroizing<String>,
     timeout: Duration,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<RoleSetupReport, CommandError> {
@@ -517,11 +519,20 @@ mod tests {
             "dsn".into(),
             "uid".into(),
             "key".into(),
-            String::new(),
+            Zeroizing::new(String::new()),
             Duration::from_secs(5),
             rx,
         );
         assert_send(&f2);
+    }
+
+    #[test]
+    fn maps_store_deadline_exceeded_to_command_deadline_exceeded() {
+        let err = CommandError::from_store(StoreError::DeadlineExceeded(
+            "pinging database: context deadline exceeded".to_owned(),
+        ));
+        assert_eq!(err, CommandError::DeadlineExceeded);
+        assert_eq!(err.diagnostic(), "inspection query deadline exceeded");
     }
 
     #[tokio::test]

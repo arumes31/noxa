@@ -418,7 +418,7 @@ pub(crate) async fn read_role_policy(
     }
 
     if let Err(err) = RoleEvaluator::new(policy.clone()) {
-        return Err(Error::StoredRolePolicyInvalid(err.to_string()));
+        return Err(Error::StoredRolePolicyInvalid(AuthError::from(err)));
     }
     Ok(policy)
 }

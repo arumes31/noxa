@@ -112,9 +112,13 @@ async fn inspection_against_readonly_postgres_and_no_secret_leak() {
     let before = database_digests(&store).await;
 
     let mut ro_url = Url::parse(&dsn).unwrap();
-    ro_url
-        .query_pairs_mut()
-        .append_pair("options", "-c default_transaction_read_only=on");
+    let next_query = match ro_url.query() {
+        Some(existing) if !existing.is_empty() => {
+            format!("{existing}&options=-c%20default_transaction_read_only%3Don")
+        }
+        _ => "options=-c%20default_transaction_read_only%3Don".to_owned(),
+    };
+    ro_url.set_query(Some(&next_query));
     let ro_dsn: String = ro_url.into();
 
     let (_tx, rx) = watch::channel(false);

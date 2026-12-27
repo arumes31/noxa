@@ -224,12 +224,18 @@ impl Store {
             Ok(Ok(())) => Ok(store),
             Ok(Err(err)) => {
                 store.close();
-                Err(err)
+                if err.is_deadline_exceeded() {
+                    Err(Error::DeadlineExceeded(
+                        "pinging database: context deadline exceeded".to_owned(),
+                    ))
+                } else {
+                    Err(err)
+                }
             }
             Err(_) => {
                 store.close();
-                Err(Error::message(
-                    "pinging database: context deadline exceeded",
+                Err(Error::DeadlineExceeded(
+                    "pinging database: context deadline exceeded".to_owned(),
                 ))
             }
         }
@@ -328,7 +334,9 @@ impl Store {
     pub async fn migrate_context(&self, timeout: Duration) -> Result<(), Error> {
         tokio::time::timeout(timeout, self.migrate_inner(Some(timeout), None::<fn()>))
             .await
-            .map_err(|_| Error::message("migrating schema: context deadline exceeded"))?
+            .map_err(|_| {
+                Error::DeadlineExceeded("migrating schema: context deadline exceeded".to_owned())
+            })?
     }
 
     /// Runs migrations with an optional callback invoked whenever the advisory
@@ -999,7 +1007,11 @@ async fn release_migration_lock(client: &Client) -> Result<(), Error> {
         ),
     )
     .await
-    .map_err(|_| Error::message("releasing migration advisory lock: context deadline exceeded"))?
+    .map_err(|_| {
+        Error::DeadlineExceeded(
+            "releasing migration advisory lock: context deadline exceeded".to_owned(),
+        )
+    })?
     .map_err(|e| Error::database("releasing migration advisory lock", e))?;
 
     let unlocked: bool = row.get(0);

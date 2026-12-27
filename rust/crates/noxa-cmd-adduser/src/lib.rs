@@ -234,10 +234,10 @@ pub fn read_password(input: impl Read) -> Result<Zeroizing<String>, String> {
         .take((MAX_PASSWORD_BYTES + 3) as u64)
         .read_to_end(&mut raw)
         .map_err(|_| "reading password from stdin failed".to_owned())?;
-    let s = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|_| {
+    let s = std::str::from_utf8(&raw).map_err(|_| {
         "password must be one non-empty line within the supported length".to_owned()
-    })?);
-    let trimmed = s.strip_suffix('\n').unwrap_or(&s);
+    })?;
+    let trimmed = s.strip_suffix('\n').unwrap_or(s);
     let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
     if trimmed.is_empty() || trimmed.len() > MAX_PASSWORD_BYTES || trimmed.contains(['\r', '\n']) {
         return Err("password must be one non-empty line within the supported length".to_owned());
@@ -635,6 +635,7 @@ mod tests {
         for bad in ["", "\n", "first\nsecond", too_long.as_str()] {
             assert!(read_password(bad.as_bytes()).is_err(), "accepted {bad:?}");
         }
+        assert!(read_password(&b"bad\xffpass\n"[..]).is_err());
         let exact = format!("{}\r\n", "x".repeat(MAX_PASSWORD_BYTES));
         assert!(read_password(exact.as_bytes()).is_ok());
     }

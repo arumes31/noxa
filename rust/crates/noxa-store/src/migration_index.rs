@@ -259,7 +259,9 @@ async fn cleanup_probe_table(client: &Client) -> Result<(), Error> {
     tokio::time::timeout(Duration::from_secs(5), client.batch_execute(&stmt))
         .await
         .map_err(|_| {
-            Error::message("dropping concurrent-index probe table: context deadline exceeded")
+            Error::DeadlineExceeded(
+                "dropping concurrent-index probe table: context deadline exceeded".to_owned(),
+            )
         })?
         .map_err(|e| Error::database("dropping concurrent-index probe table", e))
 }

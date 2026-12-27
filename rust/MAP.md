@@ -645,7 +645,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   unique IDs; Go↔Rust cryptographic interop is verified via
   `golden.sh -verify` (`auth.VerifyPassword` and
   `auth.UniqueIDFromPublicKey` accept Rust outputs). Logger sync is handled
-  by `tracing` directly without a separate `logger.Sync()` fallback.
+  by `tracing` directly without a separate `logger.Sync()` fallback. Failing
+  to release `RoleProcessLease` after `UserExists` exits `1` rather than
+  masking the lease-release failure with exit `0`.
 
 - `noxa-webrtc`: Part 1 ports the deterministic and stateful RTP media-pipeline
   modules (`h264_forward`, `h265_forward`, `codec` admission/bounds/VP8+H.264+H.265+audio
