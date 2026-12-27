@@ -1,0 +1,60 @@
+counts	0	0	0	0	0	0	0	0	{"in_bytes":0,"out_bytes":0}
+counts	10	20	3	5	13	25	7	15	{"in_bytes":10,"out_bytes":20}
+counts	3	5	10	20	13	25	0	0	{"in_bytes":3,"out_bytes":5}
+counts	-5	0	2	-3	-3	-3	0	3	{"in_bytes":-5,"out_bytes":0}
+counts	1152921504606846976	576460752303423488	288230376151711744	144115188075855872	1441151880758558720	720575940379279360	864691128455135232	432345564227567616	{"in_bytes":1152921504606846976,"out_bytes":576460752303423488}
+counts	9223372036854775807	0	0	9223372036854775807	9223372036854775807	9223372036854775807	9223372036854775807	0	{"in_bytes":9223372036854775807,"out_bytes":0}
+counter		0	0
+counter	in:0,out:0,in:-5,out:-1	0	0
+counter	in:10,out:20,in:5,in:-3,out:1	15	21
+counter	in:1000000,out:2000000,in:3	1000003	2000000
+reset	1700000100	false
+snapshot	{"since_start":{"in_bytes":0,"out_bytes":0},"days_7":{"in_bytes":0,"out_bytes":0},"days_30":{"in_bytes":0,"out_bytes":0},"all_time":{"in_bytes":0,"out_bytes":0},"recording_since":1700000100,"persisted_at":0,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+traffic	100	200
+snapshot	{"since_start":{"in_bytes":100,"out_bytes":200},"days_7":{"in_bytes":100,"out_bytes":200},"days_30":{"in_bytes":100,"out_bytes":200},"all_time":{"in_bytes":100,"out_bytes":200},"recording_since":1700000100,"persisted_at":0,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+fail	save	true
+flush	err:save down	1	1
+snapshot	{"since_start":{"in_bytes":100,"out_bytes":200},"days_7":{"in_bytes":100,"out_bytes":200},"days_30":{"in_bytes":100,"out_bytes":200},"all_time":{"in_bytes":100,"out_bytes":200},"recording_since":1700000100,"persisted_at":0,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":false}
+fail	save	false
+flush	ok	2	2
+snapshot	{"since_start":{"in_bytes":100,"out_bytes":200},"days_7":{"in_bytes":100,"out_bytes":200},"days_30":{"in_bytes":100,"out_bytes":200},"all_time":{"in_bytes":100,"out_bytes":200},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+flush	ok	2	2
+flush	ok	2	2
+traffic	5	0
+snapshot	{"since_start":{"in_bytes":105,"out_bytes":200},"days_7":{"in_bytes":105,"out_bytes":200},"days_30":{"in_bytes":105,"out_bytes":200},"all_time":{"in_bytes":105,"out_bytes":200},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+flush	ok	3	3
+snapshot	{"since_start":{"in_bytes":105,"out_bytes":200},"days_7":{"in_bytes":105,"out_bytes":200},"days_30":{"in_bytes":105,"out_bytes":200},"all_time":{"in_bytes":105,"out_bytes":200},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+new_instance	1700000700
+traffic	7	13
+snapshot	{"since_start":{"in_bytes":7,"out_bytes":13},"days_7":{"in_bytes":112,"out_bytes":213},"days_30":{"in_bytes":112,"out_bytes":213},"all_time":{"in_bytes":112,"out_bytes":213},"recording_since":1700000100,"persisted_at":0,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+flush	ok	4	5
+snapshot	{"since_start":{"in_bytes":7,"out_bytes":13},"days_7":{"in_bytes":112,"out_bytes":213},"days_30":{"in_bytes":112,"out_bytes":213},"all_time":{"in_bytes":112,"out_bytes":213},"recording_since":1700000100,"persisted_at":1700000700,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+reset	1700000100	false
+traffic	10	5
+flush	ok	1	2
+snapshot	{"since_start":{"in_bytes":10,"out_bytes":5},"days_7":{"in_bytes":10,"out_bytes":5},"days_30":{"in_bytes":10,"out_bytes":5},"all_time":{"in_bytes":10,"out_bytes":5},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+clock	1700604899
+snapshot	{"since_start":{"in_bytes":10,"out_bytes":5},"days_7":{"in_bytes":10,"out_bytes":5},"days_30":{"in_bytes":10,"out_bytes":5},"all_time":{"in_bytes":10,"out_bytes":5},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+clock	1700604901
+snapshot	{"since_start":{"in_bytes":10,"out_bytes":5},"days_7":{"in_bytes":0,"out_bytes":0},"days_30":{"in_bytes":10,"out_bytes":5},"all_time":{"in_bytes":10,"out_bytes":5},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+clock	1700691300
+traffic	20	30
+snapshot	{"since_start":{"in_bytes":30,"out_bytes":35},"days_7":{"in_bytes":20,"out_bytes":30},"days_30":{"in_bytes":30,"out_bytes":35},"all_time":{"in_bytes":30,"out_bytes":35},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+clock	1702764900
+traffic	40	50
+snapshot	{"since_start":{"in_bytes":70,"out_bytes":85},"days_7":{"in_bytes":40,"out_bytes":50},"days_30":{"in_bytes":60,"out_bytes":80},"all_time":{"in_bytes":70,"out_bytes":85},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+flush	ok	2	3
+snapshot	{"since_start":{"in_bytes":70,"out_bytes":85},"days_7":{"in_bytes":40,"out_bytes":50},"days_30":{"in_bytes":60,"out_bytes":80},"all_time":{"in_bytes":70,"out_bytes":85},"recording_since":1700000100,"persisted_at":1702764900,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+reset	1700000100	true
+traffic	9	11
+snapshot	{"since_start":{"in_bytes":9,"out_bytes":11},"days_7":null,"days_30":null,"all_time":null,"recording_since":1700000100,"persisted_at":0,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":false}
+fail	load	false
+flush	ok	1	2
+snapshot	{"since_start":{"in_bytes":9,"out_bytes":11},"days_7":{"in_bytes":9,"out_bytes":11},"days_30":{"in_bytes":9,"out_bytes":11},"all_time":{"in_bytes":9,"out_bytes":11},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}
+fail	load	true
+traffic	3	4
+flush	err:load down	2	3
+snapshot	{"since_start":{"in_bytes":12,"out_bytes":15},"days_7":{"in_bytes":12,"out_bytes":15},"days_30":{"in_bytes":12,"out_bytes":15},"all_time":{"in_bytes":12,"out_bytes":15},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":false}
+fail	load	false
+flush	ok	3	4
+snapshot	{"since_start":{"in_bytes":12,"out_bytes":15},"days_7":{"in_bytes":12,"out_bytes":15},"days_30":{"in_bytes":12,"out_bytes":15},"all_time":{"in_bytes":12,"out_bytes":15},"recording_since":1700000100,"persisted_at":1700000100,"checkpoint_seconds":300,"bucket_seconds":300,"storage_ok":true}

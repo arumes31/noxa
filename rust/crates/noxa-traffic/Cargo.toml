@@ -1,0 +1,23 @@
+[package]
+name = "noxa-traffic"
+description = "In-memory byte counters and rolling traffic recorder (port of internal/traffic)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT OR Apache-2.0; instance identifier entropy.
+getrandom = "0.4"
+# MIT OR Apache-2.0; JSON wire shape for Counts and Summary.
+serde = { version = "1", features = ["derive"] }
+# MIT; background checkpoint loop, flush gate and async I/O wrappers.
+tokio = { version = "1.55.0", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util"] }
+
+[lints]
+workspace = true

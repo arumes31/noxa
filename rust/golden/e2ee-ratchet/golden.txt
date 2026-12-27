@@ -1,0 +1,18 @@
+const	noxa-olm-v1	1048576	2097152	65536	100	new_account	prekeys	retire_prekey	outbound	inbound	encrypt	decrypt
+err	short_key	invalid ratchet request
+err	plaintext_too_large	invalid ratchet request
+err	request_too_large	ratchet request too large
+err	unsupported_op	ratchet: unsupported operation
+err	count_zero	ratchet: invalid prekey count
+err	count_101	ratchet: invalid prekey count
+err	bad_account	ratchet: invalid protected account
+err	bad_session	ratchet: invalid protected session
+err	missing_envelope_inbound	ratchet: missing envelope
+err	bad_binding_purpose	ratchet: invalid message binding
+err	bad_binding_ctrl	ratchet: invalid message binding
+err	bad_binding_len	ratchet: invalid message binding
+err	bad_envelope_msg_json	ratchet: invalid request
+err	bad_envelope_version	ratchet: envelope binding mismatch
+err	expected_prekey_message	ratchet: expected prekey message
+interop_vector	1pPIUOifH6RDUh5OjmvwXZyonT5f5P+C7eO3Ttxvcrg	deterministic native/browser vector	1pPIUOifH6RDUh5OjmvwXZyonT5f5P+C7eO3Ttxvcrg	deterministic browser/native reply
+go_handoff	hello from go	reply from go	ok
