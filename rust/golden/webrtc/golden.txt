@@ -176,3 +176,29 @@ voice_lost24	ffffff	-1
 voice_lost24	800000	-8388608
 stream_route	true:true:false	true	1f84eed14dc3f0940771d1e76c5c88c47a0b5d35550edb771742d2a7e9c4e410
 rtp_wire	92ef002a0000bb80000023290000000a00000014bede000131123400deadbeef	81cb000600002329117265636f7264696e672073746f707065640000
+stab_ext	true	v=0|o=- 2 2 IN IP4 127.0.0.1|s=-|t=0 0|m=audio 9 UDP/TLS/RTP/SAVPF 111|a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level|a=extmap:246 urn:ietf:params:rtp-hdrext:sdes:mid|a=extmap:245 http://www.ietf.org/experiments/rtp-hdrext/abs-send-time|
+sdp_budget	true	true	true	true	true
+desc_cands	2	candidate:1 1 udp 10 127.0.0.1 5000 typ host|candidate:2 1 udp 20 127.0.0.1 5001 typ host
+ice_restart	false	true	false
+remote_fp	true:sha-256 aa:bb:cc	true	true
+pub_vid_cnt	true	2
+pub_vid_sec	0	1	track-cam	sendonly	96 VP8/90000,102 H264/90000 [profile-level-id=42001f]	9	recvonly	96 VP8/90000	false
+pub_vid_sec	1	2	track-scr	sendrecv	96 VP8/90000	0	inactive	96 VP8/90000	true
+native_offer	true	true	true
+ice_iface	eth0	true
+ice_iface	lo	true
+ice_iface	wg0	true
+ice_iface	docker0	false
+ice_iface	veth123	false
+ice_iface	virbr0	false
+ice_iface	br-abc	false
+ice_iface	VMNET1	false
+is_voice_rtp	true	false	false
+slot_id	mic	u1	noxa-u1	true
+slot_id	cam	u1|cam	noxa-u1|cam	true
+slot_id	screen	u1|screen	noxa-u1|screen	false
+slot_id	screenaudio	u1|screenaudio	noxa-u1|screenaudio	false
+slot_diff	screenaudio	screen	u1|native
+vad	false:false	true:true	true:false	false:true
+audio_level	true:33	false
+repair_rtt	45000000	0

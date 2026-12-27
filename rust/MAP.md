@@ -658,30 +658,44 @@ feature `deterministic-for-parity` outside a dev-dependency.
   to release `RoleProcessLease` after `UserExists` exits `1` rather than
   masking the lease-release failure with exit `0`.
 
-- `noxa-webrtc`: Parts 1 and 2A port the deterministic and stateful RTP media-pipeline
-  and SFU-supporting modules (`h264_forward`, `h265_forward`, `codec` admission/bounds/VP8+H.264+H.265+audio
+- `noxa-webrtc`: ports the complete `internal/webrtc/` SFU media pipeline,
+  live `rtc` 0.21.5 `PeerConnection` (`default-features = false`,
+  `crypto-aws-lc-rs`, zero `ring`, ADR-012), `Engine`, `Router`, and `Voice`
+  signaling facade (`h264_forward`, `h265_forward`, `codec` admission/bounds/VP8+H.264+H.265+audio
   continuity, `video_reorder`, `video_gop_cache`, `media_timing`,
   `upstream_timing_diagnostic`, `media_egress`, `media_pacer`, `video_watch` + startup
   sequencing, `media_delivery`, `scopes` echo/whisper/publisher-access/video-audience,
   `remote_ice_policy`, `opus` SDP fmtp rewriting, `video_limits`, `video_preview`,
   `video_startup` + receiver recovery, `video_ingress_dispatch`, `media_feedback`
   TWCC bounding + NACK receipt filter + metered UDP, `diagnostics` keyframe/video/operator/voice/route/timing,
-  and wire RTP/RTCP BYE marshaling) with zero `unsafe` and zero `ring`, using
-  wire-compatible crate-owned RTP/RTCP structs without `rtc` or Pion
-  interceptor dependencies. Times use `noxa-gocompat-time::Time` (nanosecond
-  precision without monotonic clock readings; `claim_keyframe_request`
-  intentionally guards backwards clock steps by bypassing throttling and
-  evicting future entries); `SourceTimingTable` identifies
-  bound owners with an opaque non-zero `u64` token in place of Go's `any`;
-  `MediaPacer` and `VideoIngressDispatch` support both deterministic manual
-  stepping (`new_manual`) and background `std::thread` + `Condvar` workers
-  (`new`) cleanly joined on `close`/`finish`/`Drop`; `VideoWatchManager` keeps
+  wire RTP/RTCP BYE marshaling, `context_rwmutex`, `media_socket` voice-priority gate/fault/shape,
+  `sdp_helpers` budget/extension-stabilization/published-video-log/native-offer/STUN,
+  `peer_video_repair_rtt`, `peer`, `engine`, `router`, and `voice`) with zero
+  `unsafe` and zero `ring`. Uses `rtc` 0.21.5 sans-IO `RTCPeerConnection` with
+  ephemeral ECDSA P-256 DTLS certificates from `aws-lc-rs`, shared IPv4 UDP
+  demultiplexing (validating both local and remote STUN ufrags + `RemoteIcePolicy`
+  and refusing to hijack connected peer addresses) or per-peer UDP sockets,
+  `noxa-mediacc-gcc` `SendSideBwe`, `noxa-keyframe` `FeedbackGate`,
+  `noxa-traffic::Counter` metering, and `noxa-recorder` `TapRouter`-compatible
+  tap methods (`add_tap`/`remove_tap`/`request_source_keyframe`). Per-packet
+  Linux `IP_TOS` DSCP `sendmsg` cmsg marking and `SO_RCVBUF`/`SO_SNDBUF` raw
+  `setsockopt` are omitted under `unsafe_code = "forbid"` (voice priority is
+  enforced in `SocketWriteGate`). Times use `noxa-gocompat-time::Time`
+  (nanosecond precision without monotonic clock readings;
+  `claim_keyframe_request` guards backwards clock steps by bypassing throttling
+  and evicting future entries); `SourceTimingTable` identifies bound owners
+  with an opaque non-zero `u64` token in place of Go's `any`; `MediaPacer` and
+  `VideoIngressDispatch` support both deterministic manual stepping
+  (`new_manual`) and background `std::thread` + `Condvar` workers (`new`)
+  cleanly joined on `close`/`finish`/`Drop`; `VideoWatchManager` keeps
   publications and watches in `BTreeMap` for deterministic ordering; JPEG
   preview validation uses `image` (`zune-jpeg`) instead of Go's `image/jpeg`;
-  and diagnostic structs serialize via `serde_json` with Go's JSON tags
-  (without Go's `\u003c`/`\u003e`/`\u0026` HTML escaping).
-  Live `rtc` `PeerConnection`, `Engine`, `Router` fanout, and `Voice` peer
-  wiring wait for Wave 4D.
+  diagnostic structs serialize via `serde_json` with Go's JSON tags (without
+  Go's `\u003c`/`\u003e`/`\u0026` HTML escaping); and logging routes through
+  `tracing` rather than `*zap.Logger`. Live end-to-end loopback tests verify
+  multi-peer ICE/DTLS/SRTP audio & video fanout, VAD, video publish/watch/revoke,
+  echo & whisper isolation, glare collision, native peer slots, video limits,
+  and UDP recorder taps.
 - `noxa-recorder`: ports all 8 Go files of `internal/recorder/` (`recording_root`,
   `recording_owner_{unix,windows,other}`, `tap`, `recorder`, `channel`,
   `retention`) with zero `unsafe` and zero `ring`. Capability-confined
@@ -770,7 +784,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `internal/nativesender/` | 495 | C | part (34 lines): live rtc WebRTC PeerConnection, GCC bandwidth estimator and ICE/DTLS transport wait for internal/webrtc/ |
 | 3 | `internal/nativesender/sendertest/` | 194 | C | part (11 lines): live rtc loopback PeerConnection waits for internal/webrtc/ |
 | 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
-| 3 | `internal/webrtc/` | 13709 | C | part (178 lines): live rtc PeerConnection, Engine, Router fanout, and Voice peer wiring wait for Wave 4D |
+| 3 | `internal/webrtc/` | 13709 | C | golden (204 lines) |
 | 4 | `internal/recorder/` | 2672 | C | golden (36 lines) |
 | 4 | `internal/store/` | 9287 | C | golden (268 lines) |
 | 5 | `cmd/migrate/` | 94 | C | golden (13 lines) |

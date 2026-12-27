@@ -9,23 +9,29 @@ use noxa_cc::{PacketStatusChunk, TransportLayerCc};
 use noxa_webrtc::{
     AudioContinuity, AudioIngressDiagnostic, ChannelAudio, EchoScope, GOP_CACHE_LIVENESS, GopCache,
     GopUnit, H264_FORWARD_IDLE_WAIT, H264BoundsInspector, H264ForwardFrame, H265ForwardFrame,
-    KeyframeRequestOutcome, KeyframeRequestReason, MEDIA_INPUT_BIN, MILLISECOND, MIME_TYPE_H264,
-    MIME_TYPE_H265, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaDelivery, MediaEgressRegistry,
-    MediaEgressStream, MediaPacer, MediaPacketKind, MediaTicket, PacedStreamConfig,
-    ReceptionReport, RemoteIcePolicy, RepairNackFilter, RtcpGoodbye, RtpCodecCapability, RtpHeader,
-    RtpPacket, SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, SelectedStreamRoute,
-    SenderReport, SourceTimingTable, StreamRouteRequest, StreamTimingRequest,
-    TIMING_GENERATION_HOLDOFF, TIMING_TRANSPORT_URI, Time, TwccChunk, TwccFeedback, TwccRecvDelta,
-    UpstreamTimingSession, VideoBounds, VideoContinuity, VideoIngressDiagnostic, VideoLimitsState,
-    VideoReorder, VideoWatchError, VideoWatchManager, Vp8BoundsInspector, WhisperConfig,
-    WhisperScopeTable, adaptive_video_repair_wait, admitted_h264_codec, admitted_h265_level,
-    bounded_transport_feedback, copy_timing_feedback, evaluate_stream_route, h265_unit_vcl_type,
-    inject_gop, layer_fallback, ntp_add, ntp_duration, observe_repair_receipt, parse_h264_pps,
-    parse_h264_sps, preflight_h264_sps, queued_repair_key, repair_format_payload,
-    rewrite_opus_fmtp, rtp_sequence_delta, rtp_ticks, sanitize_offer, server_ntp,
-    timing_extension_id, unannounced_outputs, valid_h264_temporal_prefix,
+    IceCandidatePairSample, KeyframeRequestOutcome, KeyframeRequestReason,
+    MAX_REMOTE_ICE_CANDIDATES, MAX_REMOTE_MEDIA_SECTIONS, MAX_REMOTE_RIDS,
+    MAX_REMOTE_SSRC_ATTRIBUTES, MEDIA_INPUT_BIN, MEDIA_OPUS_PAYLOAD_TYPE, MILLISECOND,
+    MIME_TYPE_H264, MIME_TYPE_H265, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaDelivery,
+    MediaEgressRegistry, MediaEgressStream, MediaPacer, MediaPacketKind, MediaTicket,
+    PacedStreamConfig, PeerError, ReceptionReport, RemoteIcePolicy, RepairNackFilter, RtcpGoodbye,
+    RtpCodecCapability, RtpHeader, RtpPacket, SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN,
+    SLOT_SCREEN_AUDIO, SelectedStreamRoute, SenderReport, SourceTimingTable, StreamRouteRequest,
+    StreamTimingRequest, TIMING_GENERATION_HOLDOFF, TIMING_TRANSPORT_URI, Time, TwccChunk,
+    TwccFeedback, TwccRecvDelta, UpstreamTimingSession, Vad, VideoBounds, VideoContinuity,
+    VideoIngressDiagnostic, VideoLimitsState, VideoReorder, VideoWatchError, VideoWatchManager,
+    Vp8BoundsInspector, WhisperConfig, WhisperScopeTable, adaptive_video_repair_wait,
+    admitted_h264_codec, admitted_h265_level, audio_level, bounded_transport_feedback,
+    check_native_offer, check_remote_sdp_budget, copy_timing_feedback, description_candidates,
+    evaluate_stream_route, h265_unit_vcl_type, inject_gop, is_default_slot, is_voice_rtp,
+    layer_fallback, native_peer_id, ntp_add, ntp_duration, observe_repair_receipt,
+    offer_restarts_ice, parse_h264_pps, parse_h264_sps, preflight_h264_sps,
+    published_video_sections, queued_repair_key, remote_fingerprint, repair_format_payload,
+    rewrite_opus_fmtp, rtp_sequence_delta, rtp_ticks, sanitize_offer, server_ntp, slot_diff,
+    slot_stream_id, slot_track_id, stabilize_offer_extensions, timing_extension_id,
+    unannounced_outputs, usable_ice_interface, valid_h264_temporal_prefix,
     validate_stream_route_candidate, validate_video_limits, video_format_capabilities,
-    voice_server_track_from_report, watch_slot,
+    video_repair_rtt_from_stats, voice_server_track_from_report, watch_slot,
 };
 use noxa_webrtc_nackgen::{NackPair, TransportLayerNack};
 
@@ -2130,6 +2136,240 @@ fn run_rust_golden() -> Vec<String> {
             hex_lower(&raw_p),
             hex_lower(&bye)
         ));
+    }
+
+    // 20. SDP extension stabilization, budget checks, ICE restart & DTLS fingerprint
+    {
+        let remote_sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:ufrag1\r\na=fingerprint:sha-256 AA:BB:CC\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n";
+        let offer_sdp = "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=extmap:2 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=extmap:3 http://www.ietf.org/experiments/rtp-hdrext/abs-send-time\r\n";
+        let stab = stabilize_offer_extensions(offer_sdp, remote_sdp);
+        out.push(format!(
+            "stab_ext\t{}\t{}",
+            stab.is_ok(),
+            stab.unwrap_or_default().replace("\r\n", "|")
+        ));
+
+        let b_ssrc = "a=ssrc:1 cname:x\r\n".repeat(MAX_REMOTE_SSRC_ATTRIBUTES + 1);
+        let b_sec = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".repeat(MAX_REMOTE_MEDIA_SECTIONS + 1);
+        let b_cand =
+            "a=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n".repeat(MAX_REMOTE_ICE_CANDIDATES + 1);
+        let b_rid = "a=rid:f send\r\n".repeat(MAX_REMOTE_RIDS + 1);
+        out.push(format!(
+            "sdp_budget\t{}\t{}\t{}\t{}\t{}",
+            check_remote_sdp_budget(remote_sdp).is_ok(),
+            check_remote_sdp_budget(&b_ssrc) == Err(PeerError::SdpTooManySsrcs),
+            check_remote_sdp_budget(&b_sec) == Err(PeerError::SdpTooManyMediaSections),
+            check_remote_sdp_budget(&b_cand) == Err(PeerError::TooManyIceCandidates),
+            check_remote_sdp_budget(&b_rid) == Err(PeerError::SdpTooManyRids),
+        ));
+
+        let cands = description_candidates(
+            "a=candidate:1 1 udp 10 127.0.0.1 5000 typ host\r\na=candidate:2 1 udp 20 127.0.0.1 5001 typ host\n",
+        );
+        out.push(format!("desc_cands\t{}\t{}", cands.len(), cands.join("|")));
+
+        let restart_same = offer_restarts_ice(remote_sdp, "ufrag1");
+        let restart_diff = offer_restarts_ice(remote_sdp, "old-ufrag");
+        let restart_empty = offer_restarts_ice(remote_sdp, "");
+        out.push(format!(
+            "ice_restart\t{restart_same}\t{restart_diff}\t{restart_empty}"
+        ));
+
+        let fp_ok = remote_fingerprint(remote_sdp);
+        let fp_missing = remote_fingerprint("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n");
+        let fp_conflict = remote_fingerprint(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 AA:BB\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 CC:DD\r\n",
+        );
+        out.push(format!(
+            "remote_fp\t{}:{}\t{}\t{}",
+            fp_ok.is_ok(),
+            fp_ok.unwrap_or_default(),
+            fp_missing.is_err(),
+            fp_conflict.is_err()
+        ));
+    }
+
+    // 21. Published video SDP inspection
+    {
+        let pub_offer = [
+            "v=0",
+            "o=- 1 1 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 102",
+            "a=mid:1",
+            "a=sendonly",
+            "a=msid:noxa-pub track-cam",
+            "a=rtpmap:96 VP8/90000",
+            "a=rtpmap:102 H264/90000",
+            "a=fmtp:102 profile-level-id=42001f",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96",
+            "a=mid:2",
+            "a=sendrecv",
+            "a=ssrc:99 msid:noxa-pub track-scr",
+            "a=rtpmap:96 VP8/90000",
+            "",
+        ]
+        .join("\r\n");
+        let pub_answer = [
+            "v=0",
+            "o=- 2 2 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96",
+            "a=mid:1",
+            "a=recvonly",
+            "a=rtpmap:96 VP8/90000",
+            "m=video 0 UDP/TLS/RTP/SAVPF 96",
+            "a=mid:2",
+            "a=inactive",
+            "a=rtpmap:96 VP8/90000",
+            "",
+        ]
+        .join("\r\n");
+        let secs = published_video_sections(&pub_offer, &pub_answer);
+        let ok = secs.is_ok();
+        let list = secs.unwrap_or_default();
+        out.push(format!("pub_vid_cnt\t{ok}\t{}", list.len()));
+        for (i, s) in list.iter().enumerate() {
+            out.push(format!(
+                "pub_vid_sec\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                s.mid,
+                s.track_id,
+                s.offer_direction,
+                s.offer_formats.join(","),
+                s.answer_port,
+                s.answer_direction,
+                s.answer_formats.join(","),
+                s.rejected()
+            ));
+        }
+    }
+
+    // 22. Native offer validation, usable ICE interface & isVoiceRTP
+    {
+        let nat_offer = [
+            "v=0",
+            "o=- 1 1 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96",
+            "a=sendonly",
+            "a=msid:s1 scr-vid",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+            "a=sendonly",
+            "a=msid:s2 scr-aud",
+            "",
+        ]
+        .join("\r\n");
+        let mut s_ok = HashMap::new();
+        s_ok.insert("scr-vid".to_owned(), SLOT_SCREEN.to_owned());
+        s_ok.insert("scr-aud".to_owned(), SLOT_SCREEN_AUDIO.to_owned());
+        let mut s_bad = HashMap::new();
+        s_bad.insert("scr-vid".to_owned(), SLOT_CAM.to_owned());
+        s_bad.insert("scr-aud".to_owned(), SLOT_SCREEN_AUDIO.to_owned());
+        let mut s_wrong = HashMap::new();
+        s_wrong.insert("scr-vid".to_owned(), SLOT_SCREEN_AUDIO.to_owned());
+        s_wrong.insert("scr-aud".to_owned(), SLOT_SCREEN.to_owned());
+        out.push(format!(
+            "native_offer\t{}\t{}\t{}",
+            check_native_offer(&nat_offer, &s_ok).is_ok(),
+            check_native_offer(&nat_offer, &s_bad) == Err(PeerError::NativeSlot),
+            check_native_offer(&nat_offer, &s_wrong) == Err(PeerError::NativeSlot),
+        ));
+
+        for iface in [
+            "eth0", "lo", "wg0", "docker0", "veth123", "virbr0", "br-abc", "VMNET1",
+        ] {
+            out.push(format!(
+                "ice_iface\t{iface}\t{}",
+                usable_ice_interface(iface)
+            ));
+        }
+
+        let mut opus_pkt = [0u8; 12];
+        opus_pkt[0] = 0x80;
+        opus_pkt[1] = 0x80 | MEDIA_OPUS_PAYLOAD_TYPE;
+        let mut vp8_pkt = [0u8; 12];
+        vp8_pkt[0] = 0x80;
+        vp8_pkt[1] = 96;
+        out.push(format!(
+            "is_voice_rtp\t{}\t{}\t{}",
+            is_voice_rtp(&opus_pkt),
+            is_voice_rtp(&vp8_pkt),
+            is_voice_rtp(&opus_pkt[..11])
+        ));
+    }
+
+    // 23. Slot naming, diffing & nativePeerID
+    {
+        for slot in [SLOT_MIC, SLOT_CAM, SLOT_SCREEN, SLOT_SCREEN_AUDIO] {
+            out.push(format!(
+                "slot_id\t{slot}\t{}\t{}\t{}",
+                slot_track_id("u1", slot),
+                slot_stream_id("u1", slot),
+                is_default_slot(slot)
+            ));
+        }
+        let (added, removed) = slot_diff(
+            &[
+                SLOT_MIC.to_owned(),
+                SLOT_CAM.to_owned(),
+                SLOT_SCREEN.to_owned(),
+            ],
+            &[
+                SLOT_MIC.to_owned(),
+                SLOT_CAM.to_owned(),
+                SLOT_SCREEN_AUDIO.to_owned(),
+            ],
+        );
+        out.push(format!(
+            "slot_diff\t{}\t{}\t{}",
+            added.join(","),
+            removed.join(","),
+            native_peer_id("u1")
+        ));
+    }
+
+    // 24. VAD + audioLevel + videoRepairRTTFromStats
+    {
+        let mut v = Vad::new();
+        let (s1, c1) = v.update(60, base);
+        let (s2, c2) = v.update(40, base.add(20 * MILLISECOND));
+        let (s3, c3) = v.update(80, base.add(200 * MILLISECOND));
+        let (s4, c4) = v.update(80, base.add(320 * MILLISECOND));
+        out.push(format!("vad\t{s1}:{c1}\t{s2}:{c2}\t{s3}:{c3}\t{s4}:{c4}"));
+
+        let mut p = mk_pkt(1, 1, 0, false, &[1]);
+        p.header.set_extension(5, vec![0x80 | 33]).unwrap();
+        let lvl = audio_level(&p, 5);
+        let no_lvl = audio_level(&p, 6);
+        out.push(format!(
+            "audio_level\t{}:{}\t{}",
+            lvl.is_some(),
+            lvl.unwrap_or(0),
+            no_lvl.is_some()
+        ));
+
+        let now_ms = (base.unix_nano() as f64) / (MILLISECOND as f64);
+        let pair = IceCandidatePairSample {
+            local_candidate_id: "lc1".to_owned(),
+            remote_candidate_id: "rc1".to_owned(),
+            succeeded: true,
+            responses_received: 3,
+            current_rtt_seconds: 0.045,
+            last_response_ms: now_ms - 500.0,
+        };
+        let (rtt, _) = video_repair_rtt_from_stats(&pair, &pair, std::slice::from_ref(&pair), base);
+        let mut stale_pair = pair;
+        stale_pair.last_response_ms = now_ms - 15_000.0;
+        let (rtt_stale, _) = video_repair_rtt_from_stats(
+            &stale_pair,
+            &stale_pair,
+            std::slice::from_ref(&stale_pair),
+            base,
+        );
+        out.push(format!("repair_rtt\t{rtt}\t{rtt_stale}"));
     }
 
     out
