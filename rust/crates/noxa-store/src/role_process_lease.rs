@@ -52,8 +52,8 @@ pub async fn acquire_role_process_lease(database_url: &str) -> Result<RoleProces
         }
         Err(_) => {
             dedicated.close();
-            return Err(Error::message(
-                "acquiring role process lease: context deadline exceeded",
+            return Err(Error::DeadlineExceeded(
+                "acquiring role process lease: context deadline exceeded".to_owned(),
             ));
         }
     };
@@ -140,8 +140,8 @@ impl RoleProcessLease {
                 Ok(())
             }
             Ok(Err(err)) => Err(Error::database("releasing role process lease", err)),
-            Err(_) => Err(Error::message(
-                "releasing role process lease: context deadline exceeded",
+            Err(_) => Err(Error::DeadlineExceeded(
+                "releasing role process lease: context deadline exceeded".to_owned(),
             )),
         }
     }

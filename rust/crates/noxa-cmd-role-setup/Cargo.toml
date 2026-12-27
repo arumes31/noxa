@@ -1,0 +1,28 @@
+[package]
+name = "noxa-cmd-role-setup"
+description = "Read-only inspection and explicit offline activation CLI for roles-v1 (port of cmd/role-setup)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "noxa-role-setup"
+path = "src/main.rs"
+
+[dependencies]
+getrandom = "0.4.4"
+noxa-chatcrypto = { path = "../noxa-chatcrypto" }
+noxa-config = { path = "../noxa-config" }
+noxa-store = { path = "../noxa-store" }
+serde_json = "1"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+zeroize = "1"
+
+[dev-dependencies]
+sha2 = "0.11.3"
+url = "2"
+
+[lints]
+workspace = true

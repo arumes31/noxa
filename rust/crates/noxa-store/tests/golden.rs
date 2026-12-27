@@ -2,11 +2,15 @@ use std::fs;
 use std::path::PathBuf;
 
 use noxa_store::{
-    AUDIT_PARTITION_MONTHS_AHEAD, ERR_FRESH_DATABASE_REQUIRED, ERR_NO_PII, ERR_ROLE_PROCESS_BUSY,
-    ERR_SPOOL_FULL, IndexFingerprint, PIICipher, add_months, audit_partition_for,
-    audit_quote_ident, audit_quote_literal, canonical_migration_sql, compare_index_fingerprints,
-    load_embedded_migrations, month_start, no_transaction_migration, parse_audit_partition,
-    parse_non_transactional_migration, pii_aad, quote_identifier, split_postgresql_statements,
+    AUDIT_DETAIL_VERSION, AUDIT_PARTITION_MONTHS_AHEAD, ERR_CHANNEL_INVITE_UNAVAILABLE,
+    ERR_COMPLAINT_LIMIT, ERR_FILE_EXISTS, ERR_FILE_NOT_FOUND, ERR_FRESH_DATABASE_REQUIRED,
+    ERR_NO_PII, ERR_ROLE_PROCESS_BUSY, ERR_ROLE_SETUP_ALREADY_ACTIVE, ERR_ROLE_SETUP_NOT_READY,
+    ERR_ROLE_SETUP_OWNER_NOT_FOUND, ERR_ROLE_SETUP_SCHEMA_UNAVAILABLE, ERR_SPOOL_FULL,
+    IndexFingerprint, MAX_LISTED_COMPLAINTS, MAX_OPEN_COMPLAINTS, PIICipher, RoleChannelSettings,
+    add_months, audit_partition_for, audit_quote_ident, audit_quote_literal,
+    canonical_migration_sql, compare_index_fingerprints, load_embedded_migrations, month_start,
+    no_transaction_migration, parse_audit_partition, parse_non_transactional_migration, pii_aad,
+    quote_identifier, split_postgresql_statements,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -79,6 +83,15 @@ fn golden() {
                 "AuditPartitionMonthsAhead" => {
                     format!("const\tAuditPartitionMonthsAhead\t{AUDIT_PARTITION_MONTHS_AHEAD}")
                 }
+                "MaxOpenComplaints" => {
+                    format!("const\tMaxOpenComplaints\t{MAX_OPEN_COMPLAINTS}")
+                }
+                "MaxListedComplaints" => {
+                    format!("const\tMaxListedComplaints\t{MAX_LISTED_COMPLAINTS}")
+                }
+                "AuditDetailVersion" => {
+                    format!("const\tAuditDetailVersion\t{AUDIT_DETAIL_VERSION}")
+                }
                 other => panic!("line {}: unknown const {other}", index + 1),
             },
             "sentinel" => {
@@ -87,6 +100,14 @@ fn golden() {
                     "ErrRoleProcessBusy" => ERR_ROLE_PROCESS_BUSY,
                     "ErrNoPII" => ERR_NO_PII,
                     "ErrSpoolFull" => ERR_SPOOL_FULL,
+                    "ErrRoleSetupOwnerNotFound" => ERR_ROLE_SETUP_OWNER_NOT_FOUND,
+                    "ErrRoleSetupSchemaUnavailable" => ERR_ROLE_SETUP_SCHEMA_UNAVAILABLE,
+                    "ErrRoleSetupAlreadyActive" => ERR_ROLE_SETUP_ALREADY_ACTIVE,
+                    "ErrRoleSetupNotReady" => ERR_ROLE_SETUP_NOT_READY,
+                    "ErrChannelInviteUnavailable" => ERR_CHANNEL_INVITE_UNAVAILABLE,
+                    "ErrComplaintLimit" => ERR_COMPLAINT_LIMIT,
+                    "ErrFileNotFound" => ERR_FILE_NOT_FOUND,
+                    "ErrFileExists" => ERR_FILE_EXISTS,
                     other => panic!("line {}: unknown sentinel {other}", index + 1),
                 };
                 format!("sentinel\t{}\t{val}", fields[1])
@@ -302,6 +323,56 @@ fn golden() {
                     fields[4],
                     local_blob.len()
                 )
+            }
+            "role_channel_settings_valid" => {
+                let s = match fields[1] {
+                    "valid_basic" => RoleChannelSettings {
+                        name: "General".to_owned(),
+                        topic: "Welcome".to_owned(),
+                        description: "Desc".to_owned(),
+                        order_index: 1,
+                        max_clients: 10,
+                        slow_mode_seconds: 5,
+                        opus_bitrate: 48_000,
+                        ..RoleChannelSettings::default()
+                    },
+                    "empty_name" => RoleChannelSettings {
+                        name: "   ".to_owned(),
+                        ..RoleChannelSettings::default()
+                    },
+                    "nul_topic" => RoleChannelSettings {
+                        name: "General".to_owned(),
+                        topic: "bad\0topic".to_owned(),
+                        ..RoleChannelSettings::default()
+                    },
+                    "nul_desc" => RoleChannelSettings {
+                        name: "General".to_owned(),
+                        description: "bad\0desc".to_owned(),
+                        ..RoleChannelSettings::default()
+                    },
+                    "neg_slowmode" => RoleChannelSettings {
+                        name: "General".to_owned(),
+                        slow_mode_seconds: -1,
+                        ..RoleChannelSettings::default()
+                    },
+                    "neg_max_clients" => RoleChannelSettings {
+                        name: "General".to_owned(),
+                        max_clients: -1,
+                        ..RoleChannelSettings::default()
+                    },
+                    "excess_bitrate" => RoleChannelSettings {
+                        name: "General".to_owned(),
+                        opus_bitrate: 510_001,
+                        ..RoleChannelSettings::default()
+                    },
+                    "max_bitrate" => RoleChannelSettings {
+                        name: "General".to_owned(),
+                        opus_bitrate: 510_000,
+                        ..RoleChannelSettings::default()
+                    },
+                    other => panic!("line {}: unknown settings case {other}", index + 1),
+                };
+                format!("role_channel_settings_valid\t{}\t{}", fields[1], s.valid())
             }
             other => panic!("line {}: unknown kind {other}", index + 1),
         };

@@ -342,6 +342,17 @@ func main() {
 	line("sentinel", "ErrRoleProcessBusy", store.ErrRoleProcessBusy.Error())
 	line("sentinel", "ErrNoPII", store.ErrNoPII.Error())
 	line("sentinel", "ErrSpoolFull", store.ErrSpoolFull.Error())
+	line("sentinel", "ErrRoleSetupOwnerNotFound", store.ErrRoleSetupOwnerNotFound.Error())
+	line("sentinel", "ErrRoleSetupSchemaUnavailable", store.ErrRoleSetupSchemaUnavailable.Error())
+	line("sentinel", "ErrRoleSetupAlreadyActive", store.ErrRoleSetupAlreadyActive.Error())
+	line("sentinel", "ErrRoleSetupNotReady", store.ErrRoleSetupNotReady.Error())
+	line("sentinel", "ErrChannelInviteUnavailable", store.ErrChannelInviteUnavailable.Error())
+	line("sentinel", "ErrComplaintLimit", store.ErrComplaintLimit.Error())
+	line("sentinel", "ErrFileNotFound", store.ErrFileNotFound.Error())
+	line("sentinel", "ErrFileExists", store.ErrFileExists.Error())
+	line("const", "MaxOpenComplaints", strconv.Itoa(store.MaxOpenComplaints))
+	line("const", "MaxListedComplaints", strconv.Itoa(store.MaxListedComplaints))
+	line("const", "AuditDetailVersion", strconv.Itoa(store.AuditDetailVersion))
 
 	// 2. canonicalMigrationSQL & noTransactionMigration.
 	canonCases := []struct {
@@ -553,5 +564,23 @@ func main() {
 			must(os.WriteFile(filepath.Join(inDir, "go_pii_"+tc.id+".bin"), blob, 0o600))
 		}
 		line("pii_interop", tc.id, strconv.FormatInt(tc.uid, 10), tc.field, hs(tc.plain), strconv.Itoa(len(blob)))
+	}
+
+	// 9. RoleChannelSettings.Valid() parity.
+	settingsCases := []struct {
+		name string
+		s    store.RoleChannelSettings
+	}{
+		{"valid_basic", store.RoleChannelSettings{Name: "General", Topic: "Welcome", Description: "Desc", OrderIndex: 1, MaxClients: 10, SlowModeSeconds: 5, OpusBitrate: 48000}},
+		{"empty_name", store.RoleChannelSettings{Name: "   "}},
+		{"nul_topic", store.RoleChannelSettings{Name: "General", Topic: "bad\x00topic"}},
+		{"nul_desc", store.RoleChannelSettings{Name: "General", Description: "bad\x00desc"}},
+		{"neg_slowmode", store.RoleChannelSettings{Name: "General", SlowModeSeconds: -1}},
+		{"neg_max_clients", store.RoleChannelSettings{Name: "General", MaxClients: -1}},
+		{"excess_bitrate", store.RoleChannelSettings{Name: "General", OpusBitrate: 510001}},
+		{"max_bitrate", store.RoleChannelSettings{Name: "General", OpusBitrate: 510000}},
+	}
+	for _, tc := range settingsCases {
+		line("role_channel_settings_valid", tc.name, strconv.FormatBool(tc.s.Valid()))
 	}
 }

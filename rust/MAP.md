@@ -628,6 +628,26 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `rust/golden/cmd-migrate/`). Logger sync is handled by `tracing` directly
   without a separate `logger.Sync()` stderr fallback, and `Store::close`
   does not return an error.
+- `noxa-cmd-role-setup`: CLI flag parsing (`-owner-uid`, `-query-timeout`,
+  `-activate`, `-confirm`, `-chat-master-key-file`, `-h`/`-help`), usage
+  text, exit codes, and narrow secret-free diagnostics match Go's
+  `cmd/role-setup` (verified against the compiled Go binary in
+  `rust/golden/cmd-role-setup/`). JSON report output uses `serde_json`
+  2-space pretty printing with `BTreeMap`-ordered counts; `Store::close`
+  does not return an error.
+- `noxa-cmd-adduser`: CLI flag parsing (`-nickname`, `-password-stdin`,
+  `-bot`, `-integration`, `-integration-scopes`, `-db`,
+  `-migration-timeout`, `-h`/`-help`), usage text, exit codes, stdin
+  password reading, and scope normalization match Go's `cmd/adduser`
+  (verified against the compiled Go binary in `rust/golden/cmd-adduser/`).
+  Uses pure-Rust `argon2` (`m=65536,t=3,p=4`, 16-byte salt, 32-byte key)
+  and `ed25519-dalek` for identity key generation and double-base64 SHA-256
+  unique IDs; Go↔Rust cryptographic interop is verified via
+  `golden.sh -verify` (`auth.VerifyPassword` and
+  `auth.UniqueIDFromPublicKey` accept Rust outputs). Logger sync is handled
+  by `tracing` directly without a separate `logger.Sync()` fallback. Failing
+  to release `RoleProcessLease` after `UserExists` exits `1` rather than
+  masking the lease-release failure with exit `0`.
 
 - `noxa-webrtc`: Part 1 ports the deterministic and stateful RTP media-pipeline
   modules (`h264_forward`, `h265_forward`, `codec` admission/bounds/VP8+H.264+H.265+audio
@@ -724,12 +744,12 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
 | 3 | `internal/webrtc/` | 13709 | C | part (129 lines): live rtc PeerConnection, Engine, Router fanout, and Voice peer wiring wait for Wave 3E-2 |
 | 4 | `internal/recorder/` | 2672 | - | todo |
-| 4 | `internal/store/` | 9287 | C | part (181 lines): domain repository queries (users, channels, chat, chatkeys, conversations, devices, device_messages, device_trust, discussions, files, bans, complaints, custom, echo_channel, home_channels, olm_*, passkeys, polls, prekeys, push, retention, role_*, traffic, webhooks, audit reads/writes, and spool methods) wait for Wave 3D-2 |
+| 4 | `internal/store/` | 9287 | C | part (200 lines): ported foundation, migrations, PII, role process lease, audit partitions, users, spool/E2E keys, full roles RBAC (`roles`, `role_activation`, `role_audit`, `role_channels`, `role_guest`, `role_members`, `role_setup`), `home_channels`, `echo_channel`, `channel_invite`, `bans`/`ban_page`, `complaints`/`complaint_page`, `custom`/`custom_page`, `audit`/`audit_detail`, `traffic`, `retention`, `files`, and `CountScopeKeys`; remaining repositories (`chat`, `chatkeys`, `conversation*`, `discussion`, `devices`, `device_*`, `prekeys`, `passkeys`, `push`, `webhook`, `poll`, `call`, `olm_*`) wait for Wave 4C |
 | 5 | `cmd/migrate/` | 94 | C | golden (13 lines) |
-| 5 | `cmd/role-setup/` | 173 | - | todo |
+| 5 | `cmd/role-setup/` | 173 | C | golden (18 lines) |
 | 5 | `internal/auth/` | 1290 | - | todo |
 | 5 | `internal/channels/` | 662 | - | todo |
-| 6 | `cmd/adduser/` | 154 | - | todo |
+| 6 | `cmd/adduser/` | 154 | C | golden (18 lines) |
 | 6 | `internal/deviceproof/` | 211 | - | todo |
 | 6 | `internal/eventbus/` | 775 | - | todo |
 | 6 | `internal/filetransfer/` | 3157 | - | todo |

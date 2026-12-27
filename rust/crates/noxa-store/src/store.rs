@@ -2,13 +2,14 @@
 //! `internal/store/store.go`).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::{Hook, HookError, Object, Pool, Runtime, Timeouts};
 use noxa_gocompat_strconv::quote;
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use tokio_postgres::{Client, GenericClient};
 
 use crate::dsn::{DedicatedClient, ParsedDsn, build_pool_manager, parse_dsn};
@@ -31,6 +32,55 @@ const MIGRATION_CHECKSUM_CONSTRAINT: &str = "schema_migrations_checksum_sha256";
 const CHECKSUM_CONSTRAINT_PROBE: &str = "noxa_migration_checksum_probe_check";
 const DEFAULT_POOL_MAX_OPEN: usize = 25;
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default offline mailbox cap per recipient mailbox (account-wide or one
+/// recipient device).
+pub const DEFAULT_MAX_PENDING_PER_MAILBOX: i64 = 10_000;
+
+/// Default offline mailbox share cap per non-self sender.
+pub const DEFAULT_MAX_PENDING_PER_SENDER: i64 = 2_000;
+
+/// An offline chat message awaiting delivery to a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpooledMessage {
+    pub id: i64,
+    pub from_user_id: i64,
+    pub from_unique_id: String,
+    pub from_name: String,
+    pub message: String,
+    pub sent_at: OffsetDateTime,
+    pub sender_public_key: String,
+    pub recipient_public_key: String,
+    pub client_msg_id: String,
+    pub sender_device_id: String,
+    pub recipient_device_id: String,
+    pub dm_action: String,
+    pub ref_client_msg_id: String,
+    pub peer_unique_id: String,
+}
+
+/// Device/key binding attached to an encrypted offline direct message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DMKeyBinding {
+    pub sender_public_key: String,
+    pub recipient_public_key: String,
+    pub client_msg_id: String,
+    pub sender_device_id: String,
+    pub recipient_device_id: String,
+    pub dm_action: String,
+    pub ref_client_msg_id: String,
+    pub peer_unique_id: String,
+}
+
+/// Filter selecting offline messages eligible for one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingFilter {
+    pub device_id: String,
+    pub web: bool,
+    pub recipient_key: String,
+    pub after_id: i64,
+    pub limit: i64,
+}
 
 /// Embedded SQL migration normalized to LF line endings with its SHA-256
 /// checksum and transaction mode.
@@ -104,6 +154,8 @@ pub struct Store {
     max_lifetime_closed: Arc<AtomicU64>,
     conn_max_lifetime: Duration,
     max_idle: usize,
+    max_pending_per_mailbox: AtomicI64,
+    max_pending_per_sender: AtomicI64,
 }
 
 impl Store {
@@ -164,18 +216,26 @@ impl Store {
             max_lifetime_closed,
             conn_max_lifetime,
             max_idle,
+            max_pending_per_mailbox: AtomicI64::new(DEFAULT_MAX_PENDING_PER_MAILBOX),
+            max_pending_per_sender: AtomicI64::new(DEFAULT_MAX_PENDING_PER_SENDER),
         };
 
         match tokio::time::timeout(PING_TIMEOUT, store.ping()).await {
             Ok(Ok(())) => Ok(store),
             Ok(Err(err)) => {
                 store.close();
-                Err(err)
+                if err.is_deadline_exceeded() {
+                    Err(Error::DeadlineExceeded(
+                        "pinging database: context deadline exceeded".to_owned(),
+                    ))
+                } else {
+                    Err(err)
+                }
             }
             Err(_) => {
                 store.close();
-                Err(Error::message(
-                    "pinging database: context deadline exceeded",
+                Err(Error::DeadlineExceeded(
+                    "pinging database: context deadline exceeded".to_owned(),
                 ))
             }
         }
@@ -274,7 +334,9 @@ impl Store {
     pub async fn migrate_context(&self, timeout: Duration) -> Result<(), Error> {
         tokio::time::timeout(timeout, self.migrate_inner(Some(timeout), None::<fn()>))
             .await
-            .map_err(|_| Error::message("migrating schema: context deadline exceeded"))?
+            .map_err(|_| {
+                Error::DeadlineExceeded("migrating schema: context deadline exceeded".to_owned())
+            })?
     }
 
     /// Runs migrations with an optional callback invoked whenever the advisory
@@ -328,6 +390,243 @@ impl Store {
                 .fetch_add(elapsed_ns, Ordering::Relaxed);
         }
         res.map_err(|e| Error::pool(context, e))
+    }
+
+    /// Overrides the per-mailbox and per-sender offline spool quotas on this
+    /// store instance (mirroring Go's mutable `MaxPendingPerMailbox` /
+    /// `MaxPendingPerSender` variables used in tests).
+    pub fn set_spool_quotas(&self, max_per_mailbox: i64, max_per_sender: i64) {
+        self.max_pending_per_mailbox
+            .store(max_per_mailbox, Ordering::Relaxed);
+        self.max_pending_per_sender
+            .store(max_per_sender, Ordering::Relaxed);
+    }
+
+    /// Stores an offline message for later delivery, enforcing per-mailbox and
+    /// per-sender quotas under a transaction-scoped advisory lock.
+    pub async fn spool_message(
+        &self,
+        from_user_id: i64,
+        to_user_id: i64,
+        from_unique_id: &str,
+        message: &str,
+        binding: Option<&DMKeyBinding>,
+    ) -> Result<(), Error> {
+        let default_binding = DMKeyBinding::default();
+        let binding = binding.unwrap_or(&default_binding);
+        let max_mailbox = self.max_pending_per_mailbox.load(Ordering::Relaxed);
+        let max_sender = self.max_pending_per_sender.load(Ordering::Relaxed);
+
+        let mut client = self.get_client("spooling offline message").await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| Error::database("spooling offline message", e))?;
+
+        let body_res: Result<(), Error> = async {
+            let lock_key = format!(
+                "offline-spool:{to_user_id}:{}",
+                quote(binding.recipient_device_id.as_bytes())
+            );
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                &[&lock_key],
+            )
+            .await
+            .map_err(|e| Error::database("spooling offline message", e))?;
+
+            let row = tx
+                .query_one(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE from_user_id = $3) FROM ( \
+                        SELECT from_user_id FROM offline_messages \
+                        WHERE to_user_id = $1 AND to_device_id = $2 AND delivered_at IS NULL \
+                        LIMIT $4) pending",
+                    &[
+                        &to_user_id,
+                        &binding.recipient_device_id,
+                        &from_user_id,
+                        &max_mailbox,
+                    ],
+                )
+                .await
+                .map_err(|e| Error::database("counting offline messages", e))?;
+
+            let mailbox: i64 = row.get(0);
+            let from_sender: i64 = row.get(1);
+            if mailbox >= max_mailbox || (from_user_id != to_user_id && from_sender >= max_sender) {
+                return Err(Error::SpoolFull);
+            }
+
+            tx.execute(
+                "INSERT INTO offline_messages \
+                 (from_user_id, to_user_id, from_unique_id, message, sender_public_key, \
+                  recipient_public_key, client_msg_id, from_device_id, to_device_id, \
+                  dm_action, ref_client_msg_id, peer_unique_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                &[
+                    &from_user_id,
+                    &to_user_id,
+                    &from_unique_id,
+                    &message,
+                    &binding.sender_public_key,
+                    &binding.recipient_public_key,
+                    &binding.client_msg_id,
+                    &binding.sender_device_id,
+                    &binding.recipient_device_id,
+                    &binding.dm_action,
+                    &binding.ref_client_msg_id,
+                    &binding.peer_unique_id,
+                ],
+            )
+            .await
+            .map_err(|e| Error::database("spooling offline message", e))?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = body_res {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+        tx.commit()
+            .await
+            .map_err(|e| Error::database("spooling offline message", e))?;
+        Ok(())
+    }
+
+    /// Returns all undelivered offline messages for a user, oldest first.
+    pub async fn pending_messages(&self, to_user_id: i64) -> Result<Vec<SpooledMessage>, Error> {
+        let client = self.get_client("querying offline messages").await?;
+        let rows = client
+            .query(
+                "SELECT om.id, om.from_user_id, om.from_unique_id, COALESCE(u.nickname, ''), \
+                        om.message, om.sent_at, om.sender_public_key, om.recipient_public_key, \
+                        om.client_msg_id, om.from_device_id, om.to_device_id, om.dm_action, \
+                        om.ref_client_msg_id, om.peer_unique_id \
+                 FROM offline_messages om \
+                 LEFT JOIN users u ON u.id = om.from_user_id \
+                 WHERE om.to_user_id = $1 AND om.delivered_at IS NULL \
+                 ORDER BY om.sent_at, om.id",
+                &[&to_user_id],
+            )
+            .await
+            .map_err(|e| Error::database("querying offline messages", e))?;
+        Ok(rows.into_iter().map(scan_spooled_message).collect())
+    }
+
+    /// Returns one page of undelivered offline messages eligible for the
+    /// session described by `filter`, in id order after `filter.after_id`.
+    pub async fn pending_messages_for(
+        &self,
+        to_user_id: i64,
+        filter: &PendingFilter,
+    ) -> Result<Vec<SpooledMessage>, Error> {
+        if filter.limit <= 0 {
+            return Err(Error::message(
+                "querying offline messages: invalid page size",
+            ));
+        }
+        let client = self.get_client("querying offline messages").await?;
+        let rows = client
+            .query(
+                "SELECT om.id, om.from_user_id, om.from_unique_id, COALESCE(u.nickname, ''), \
+                        om.message, om.sent_at, om.sender_public_key, om.recipient_public_key, \
+                        om.client_msg_id, om.from_device_id, om.to_device_id, om.dm_action, \
+                        om.ref_client_msg_id, om.peer_unique_id \
+                 FROM offline_messages om \
+                 LEFT JOIN users u ON u.id = om.from_user_id \
+                 WHERE om.to_user_id = $1 AND om.delivered_at IS NULL AND om.id > $2 \
+                   AND ((om.to_device_id <> '' AND om.to_device_id = $3) \
+                     OR (om.to_device_id = '' AND NOT $4 AND ((om.sender_public_key = '' AND om.recipient_public_key = '') \
+                         OR ($6 <> '' AND om.recipient_public_key = $6)))) \
+                 ORDER BY om.id \
+                 LIMIT $5",
+                &[
+                    &to_user_id,
+                    &filter.after_id,
+                    &filter.device_id,
+                    &filter.web,
+                    &filter.limit,
+                    &filter.recipient_key,
+                ],
+            )
+            .await
+            .map_err(|e| Error::database("querying offline messages", e))?;
+        Ok(rows.into_iter().map(scan_spooled_message).collect())
+    }
+
+    /// Stores a user's X25519 public key (base64) for E2EE.
+    pub async fn set_e2e_public_key(&self, user_id: i64, public_key: &str) -> Result<(), Error> {
+        let client = self.get_client("storing e2e public key").await?;
+        client
+            .execute(
+                "UPDATE users SET e2e_public_key = $1 WHERE id = $2",
+                &[&public_key, &user_id],
+            )
+            .await
+            .map_err(|e| Error::database("storing e2e public key", e))?;
+        Ok(())
+    }
+
+    /// Returns a user's X25519 public key (`""` when never published).
+    pub async fn get_e2e_public_key(&self, unique_id: &str) -> Result<String, Error> {
+        let client = self.get_client("loading e2e public key").await?;
+        let row = client
+            .query_one(
+                "SELECT COALESCE(e2e_public_key, '') FROM users WHERE unique_id = $1",
+                &[&unique_id],
+            )
+            .await
+            .map_err(|e| Error::database("loading e2e public key", e))?;
+        Ok(row.get(0))
+    }
+
+    /// Marks the given offline messages as delivered. No-op for an empty slice.
+    pub async fn mark_messages_delivered(&self, ids: &[i64]) -> Result<(), Error> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let client = self
+            .get_client("marking offline messages delivered")
+            .await?;
+        client
+            .execute(
+                "UPDATE offline_messages SET delivered_at = NOW() WHERE id = ANY($1)",
+                &[&ids],
+            )
+            .await
+            .map_err(|e| Error::database("marking offline messages delivered", e))?;
+        Ok(())
+    }
+
+    /// Reports how many chat scope key generations exist across all scopes
+    /// (from `chatkeys.go`, used by `role-setup` activation).
+    pub async fn count_scope_keys(&self) -> Result<i64, Error> {
+        let client = self.get_client("counting scope keys").await?;
+        let row = client
+            .query_one("SELECT count(*) FROM chat_scope_keys", &[])
+            .await
+            .map_err(|e| Error::database("counting scope keys", e))?;
+        Ok(row.get(0))
+    }
+}
+
+fn scan_spooled_message(row: tokio_postgres::Row) -> SpooledMessage {
+    SpooledMessage {
+        id: row.get(0),
+        from_user_id: row.get(1),
+        from_unique_id: row.get(2),
+        from_name: row.get(3),
+        message: row.get(4),
+        sent_at: row.get(5),
+        sender_public_key: row.get(6),
+        recipient_public_key: row.get(7),
+        client_msg_id: row.get(8),
+        sender_device_id: row.get(9),
+        recipient_device_id: row.get(10),
+        dm_action: row.get(11),
+        ref_client_msg_id: row.get(12),
+        peer_unique_id: row.get(13),
     }
 }
 
@@ -708,7 +1007,11 @@ async fn release_migration_lock(client: &Client) -> Result<(), Error> {
         ),
     )
     .await
-    .map_err(|_| Error::message("releasing migration advisory lock: context deadline exceeded"))?
+    .map_err(|_| {
+        Error::DeadlineExceeded(
+            "releasing migration advisory lock: context deadline exceeded".to_owned(),
+        )
+    })?
     .map_err(|e| Error::database("releasing migration advisory lock", e))?;
 
     let unlocked: bool = row.get(0);

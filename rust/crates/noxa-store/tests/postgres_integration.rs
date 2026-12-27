@@ -2,14 +2,22 @@
 //!
 //! Skipped unless `NOXA_TEST_DATABASE_URL` is set in the environment.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use noxa_authorization::{
+    Capability, ChannelChangeKind, ChannelPolicy, ChannelTreeChange, Error as AuthError,
+    MemberQuery, OverrideEffect, Role, RoleChange, RoleChangeKind, RoleOverride,
+};
+use noxa_netproto::ChannelInviteRequest;
 use noxa_store::{
-    LEGACY_CHAT_CONSISTENCY_CHECKSUM, LEGACY_CHAT_CONSISTENCY_FILENAME, PIICipher, Store,
+    DMKeyBinding, FileRecord, LEGACY_CHAT_CONSISTENCY_CHECKSUM, LEGACY_CHAT_CONSISTENCY_FILENAME,
+    MAX_OPEN_COMPLAINTS, PIICipher, PendingFilter, RoleChannelCreate, RoleChannelSettings, Store,
     acquire_role_process_lease, add_months, audit_partition_for, load_embedded_migrations,
     month_start, parse_audit_partition, quote_identifier,
 };
+use noxa_traffic::{Bucket, Counter, Counts, Recorder};
 use time::OffsetDateTime;
 use url::Url;
 
@@ -564,4 +572,966 @@ async fn tls_sslmodes_require_verify_ca_and_verify_full_against_postgres() {
             "sslmode=verify-full must reject hostname mismatch"
         );
     }
+}
+
+#[tokio::test]
+async fn users_spool_e2e_keys_and_default_role_assignment() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_users_spool").await;
+    let store = Store::new(&dsn, 4, 1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    store.ensure_fresh_install().await.unwrap();
+    store.migrate().await.unwrap();
+
+    // Register users before roles-v1 is configured.
+    let u1 = store
+        .register_user_with_default_role("u1-uid", "Alice", "hash1", "pem1")
+        .await
+        .expect("register u1");
+    let u2 = store
+        .register_user_with_flags(
+            "u2-uid",
+            "BotBob",
+            "hash2",
+            "pem2",
+            true,
+            true,
+            Some(&["events:read".to_owned()]),
+        )
+        .await
+        .expect("register u2");
+    assert_ne!(u1, u2);
+
+    // Duplicate unique_id triggers unique violation.
+    let dup_err = store
+        .register_user_with_default_role("u1-uid", "Alice2", "h", "p")
+        .await
+        .unwrap_err();
+    assert!(dup_err.is_unique_violation());
+
+    // E2E public key roundtrip.
+    assert_eq!(store.get_e2e_public_key("u1-uid").await.unwrap(), "");
+    store
+        .set_e2e_public_key(u1, "x25519-pub-b64")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_e2e_public_key("u1-uid").await.unwrap(),
+        "x25519-pub-b64"
+    );
+
+    // Offline spool + filtering + delivery + quotas.
+    store.set_spool_quotas(3, 2);
+    let dev_binding = DMKeyBinding {
+        sender_public_key: "sk1".to_owned(),
+        recipient_public_key: "rk1".to_owned(),
+        client_msg_id: "c1".to_owned(),
+        sender_device_id: "sd1".to_owned(),
+        recipient_device_id: "dev-a".to_owned(),
+        dm_action: String::new(),
+        ref_client_msg_id: String::new(),
+        peer_unique_id: "u2-uid".to_owned(),
+    };
+    store
+        .spool_message(u1, u2, "u1-uid", "cipher-1", Some(&dev_binding))
+        .await
+        .unwrap();
+    store
+        .spool_message(u1, u2, "u1-uid", "cipher-2", Some(&dev_binding))
+        .await
+        .unwrap();
+    // Per-sender cap (2) triggers SpoolFull for another sender.
+    let full = store
+        .spool_message(u1, u2, "u1-uid", "cipher-3", Some(&dev_binding))
+        .await
+        .unwrap_err();
+    assert!(full.is_spool_full());
+    // Self-spool bypasses per-sender cap up to mailbox cap (3).
+    store
+        .spool_message(u2, u2, "u2-uid", "self-msg", Some(&dev_binding))
+        .await
+        .unwrap();
+    // Mailbox cap (3) now blocks even self-spool.
+    assert!(
+        store
+            .spool_message(u2, u2, "u2-uid", "self-overflow", Some(&dev_binding))
+            .await
+            .unwrap_err()
+            .is_spool_full()
+    );
+
+    // PendingMessages returns all 3 in order.
+    let all = store.pending_messages(u2).await.unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].from_name, "Alice");
+    assert_eq!(all[0].client_msg_id, "c1");
+
+    // PendingMessagesFor filters by device and paginates by after_id.
+    let page1 = store
+        .pending_messages_for(
+            u2,
+            &PendingFilter {
+                device_id: "dev-a".to_owned(),
+                web: true,
+                recipient_key: String::new(),
+                after_id: 0,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.len(), 2);
+    let wrong_dev = store
+        .pending_messages_for(
+            u2,
+            &PendingFilter {
+                device_id: "dev-b".to_owned(),
+                web: true,
+                recipient_key: String::new(),
+                after_id: 0,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(wrong_dev.is_empty());
+
+    // Mark delivered clears delivered rows from pending.
+    store.mark_messages_delivered(&[]).await.unwrap();
+    store
+        .mark_messages_delivered(&[all[0].id, all[1].id])
+        .await
+        .unwrap();
+    let remaining = store.pending_messages(u2).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, all[2].id);
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+#[tokio::test]
+async fn full_roles_rbac_lifecycle_channels_home_echo_and_invites() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_rbac").await;
+    let store = Store::new(&dsn, 4, 1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    store.ensure_fresh_install().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let owner_id = store
+        .register_user_with_default_role("owner-uid", "Owner", "hash-o", "pem-o")
+        .await
+        .unwrap();
+    let member_id = store
+        .register_user_with_default_role("member-uid", "Member", "hash-m", "pem-m")
+        .await
+        .unwrap();
+
+    // Unprepared inspection + owner not found.
+    assert!(
+        store
+            .inspect_role_setup("missing-uid")
+            .await
+            .unwrap_err()
+            .is_role_setup_owner_not_found()
+    );
+    let report = store.inspect_role_setup("owner-uid").await.unwrap();
+    assert_eq!(report.state, "unprepared");
+    assert!(!report.configured);
+    assert_eq!(report.counts.get("users"), Some(&2));
+
+    // Active policy refuses before prepare/activate.
+    assert!(matches!(
+        store
+            .active_role_policy()
+            .await
+            .unwrap_err()
+            .as_authorization(),
+        Some(AuthError::RolesNotConfigured)
+    ));
+
+    // Prepare role policy.
+    let prepared = store.prepare_role_policy(owner_id).await.unwrap();
+    assert_eq!(prepared.revision, 1);
+    assert_eq!(prepared.owner_id, owner_id);
+    assert_eq!(prepared.roles.len(), 4);
+    assert!(matches!(
+        store
+            .active_role_policy()
+            .await
+            .unwrap_err()
+            .as_authorization(),
+        Some(AuthError::RolesInactive)
+    ));
+    let prep_report = store.inspect_role_setup("owner-uid").await.unwrap();
+    assert_eq!(prep_report.state, "prepared_inactive");
+
+    // Activate prepared policy (rotates global scope 0).
+    let act = store
+        .activate_prepared_role_policy("owner-uid", || Ok((1, vec![0xAA; 72])))
+        .await
+        .unwrap();
+    assert_eq!(act.rotated_scopes, 1);
+    assert_eq!(store.count_scope_keys().await.unwrap(), 1);
+    assert!(
+        store
+            .activate_prepared_role_policy("owner-uid", || Ok((1, vec![0xBB; 72])))
+            .await
+            .unwrap_err()
+            .is_role_setup_already_active()
+    );
+
+    let mut policy = store.active_role_policy().await.unwrap();
+    assert_eq!(policy.revision, 1);
+
+    // Create a custom role, update it, set default member role, and verify new user auto-gets it.
+    policy = store
+        .change_role_policy(
+            owner_id,
+            RoleChange {
+                kind: RoleChangeKind::ROLE_CREATE,
+                expected_revision: policy.revision,
+                role: Role {
+                    name: "Helper".to_owned(),
+                    color: "#336699".to_owned(),
+                    hoist: true,
+                    mentionable: true,
+                    permissions: vec![Capability::VIEW_CHANNEL, Capability::SEND_MESSAGES],
+                    ..Role::default()
+                },
+                ..RoleChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    let helper = policy
+        .roles
+        .iter()
+        .find(|r| r.name == "Helper")
+        .unwrap()
+        .clone();
+
+    policy = store
+        .change_role_policy(
+            owner_id,
+            RoleChange {
+                kind: RoleChangeKind::DEFAULT_MEMBER_ROLE_SET,
+                expected_revision: policy.revision,
+                role_id: helper.id,
+                ..RoleChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(policy.default_member_role_id, helper.id);
+
+    // Register a new user while active with default role configured.
+    let newcomer_id = store
+        .register_user_with_default_role("new-uid", "Newcomer", "h-n", "p-n")
+        .await
+        .unwrap();
+    policy = store.role_policy().await.unwrap();
+    let newcomer_entry = policy
+        .members
+        .iter()
+        .find(|m| m.user_id == newcomer_id)
+        .expect("newcomer auto-assigned default role");
+    assert_eq!(newcomer_entry.role_ids, vec![helper.id]);
+
+    // Assign role to an existing member + enroll a guest atomically.
+    policy = store
+        .change_role_policy(
+            owner_id,
+            RoleChange {
+                kind: RoleChangeKind::MEMBER_ROLES_SET,
+                expected_revision: policy.revision,
+                user_id: member_id,
+                role_ids: vec![helper.id],
+                ..RoleChange::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (guest_policy, guest_id) = store
+        .assign_guest_roles(
+            owner_id,
+            "guest-uid-1",
+            "guest-pem-1",
+            "GuestOne",
+            RoleChange {
+                kind: RoleChangeKind::MEMBER_ROLES_SET,
+                expected_revision: policy.revision,
+                member_unique_id: "guest-uid-1".to_owned(),
+                role_ids: vec![helper.id],
+                ..RoleChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(guest_id > 0);
+    policy = guest_policy;
+
+    // Duplicate public key on another guest enroll is rejected as RoleInvalid.
+    let dup_guest = store
+        .assign_guest_roles(
+            owner_id,
+            "guest-uid-2",
+            "guest-pem-1",
+            "GuestTwo",
+            RoleChange {
+                kind: RoleChangeKind::MEMBER_ROLES_SET,
+                expected_revision: policy.revision,
+                member_unique_id: "guest-uid-2".to_owned(),
+                role_ids: vec![helper.id],
+                ..RoleChange::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        dup_guest.as_authorization(),
+        Some(AuthError::RoleInvalid(_))
+    ));
+
+    // RoleMembers pagination & search.
+    let members_page = store
+        .role_members(
+            owner_id,
+            &MemberQuery {
+                channel_id: 0,
+                expected_revision: policy.revision,
+                search: "Guest".to_owned(),
+                after_id: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(members_page.entries.len(), 1);
+    assert_eq!(members_page.entries[0].user_id, guest_id);
+    assert_eq!(members_page.entries[0].role_ids, vec![helper.id]);
+
+    // Home channels & Public pool reconciliation.
+    policy = store.ensure_home_channels().await.unwrap();
+    let home_id = policy
+        .channels
+        .iter()
+        .find(|c| c.system_kind == "home")
+        .expect("home Lobby")
+        .channel_id;
+    let public_ids: Vec<i64> = policy
+        .channels
+        .iter()
+        .filter(|c| c.system_kind == "public")
+        .map(|c| c.channel_id)
+        .collect();
+    assert_eq!(public_ids.len(), 2);
+
+    // Occupying one public room causes ReconcilePublicChannels to create a 3rd.
+    let occupied = HashSet::from([public_ids[0]]);
+    policy = store
+        .reconcile_public_channels(policy.revision, &occupied)
+        .await
+        .unwrap();
+    assert_eq!(
+        policy
+            .channels
+            .iter()
+            .filter(|c| c.system_kind == "public")
+            .count(),
+        3
+    );
+
+    // EnsureEchoChannel creates loopback channel and is idempotent.
+    let echo_id = store.ensure_echo_channel("Echo Test").await.unwrap();
+    assert_eq!(
+        store.ensure_echo_channel("Echo Test").await.unwrap(),
+        echo_id
+    );
+    policy = store.role_policy().await.unwrap();
+
+    // Channel CRUD via ChangeRoleChannel / EditRoleChannel / PruneTemporaryRoleChannel.
+    let (p_after_create, custom_ch_id) = store
+        .change_role_channel(
+            owner_id,
+            ChannelTreeChange {
+                kind: ChannelChangeKind::CREATE,
+                expected_revision: policy.revision,
+                parent_id: home_id,
+                temporary: false,
+                access: ChannelPolicy {
+                    parent_id: home_id,
+                    synced: false,
+                    overrides: vec![RoleOverride {
+                        role_id: policy.everyone_id,
+                        user_id: 0,
+                        capability: Capability::VIEW_CHANNEL,
+                        effect: OverrideEffect::ALLOW,
+                    }],
+                    ..ChannelPolicy::default()
+                },
+                ..ChannelTreeChange::default()
+            },
+            Some(&RoleChannelCreate {
+                name: "General".to_owned(),
+                topic: "Welcome".to_owned(),
+                channel_type: 2,
+                opus_bitrate: 48_000,
+                opus_fec: true,
+                ..RoleChannelCreate::default()
+            }),
+        )
+        .await
+        .unwrap();
+    policy = p_after_create;
+
+    policy = store
+        .edit_role_channel(
+            owner_id,
+            custom_ch_id,
+            policy.revision,
+            &RoleChannelSettings {
+                password_hash: Some("secret-ch-hash".to_owned()),
+                name: "General Chat".to_owned(),
+                topic: "Updated".to_owned(),
+                description: "Desc".to_owned(),
+                order_index: 5,
+                max_clients: 20,
+                slow_mode_seconds: 2,
+                opus_bitrate: 64_000,
+                opus_fec: true,
+                opus_dtx: false,
+                opus_stereo: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Create temporary channel and prune it.
+    let (p_temp, temp_ch_id) = store
+        .change_role_channel(
+            owner_id,
+            ChannelTreeChange {
+                kind: ChannelChangeKind::CREATE,
+                expected_revision: policy.revision,
+                parent_id: custom_ch_id,
+                temporary: true,
+                access: ChannelPolicy {
+                    parent_id: custom_ch_id,
+                    synced: true,
+                    ..ChannelPolicy::default()
+                },
+                ..ChannelTreeChange::default()
+            },
+            Some(&RoleChannelCreate {
+                name: "TempRoom".to_owned(),
+                channel_type: 0,
+                ..RoleChannelCreate::default()
+            }),
+        )
+        .await
+        .unwrap();
+    policy = store
+        .prune_temporary_role_channel(temp_ch_id, p_temp.revision)
+        .await
+        .unwrap();
+    assert!(!policy.channels.iter().any(|c| c.channel_id == temp_ch_id));
+
+    // Move custom channel to root with explicit order_index, then move it back under home.
+    let (p_moved, _) = store
+        .change_role_channel(
+            owner_id,
+            ChannelTreeChange {
+                kind: ChannelChangeKind::MOVE,
+                expected_revision: policy.revision,
+                channel_id: custom_ch_id,
+                parent_id: 0,
+                sync_to_parent: false,
+                order_index: Some(9),
+                ..ChannelTreeChange::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        p_moved
+            .channels
+            .iter()
+            .find(|c| c.channel_id == custom_ch_id)
+            .unwrap()
+            .parent_id,
+        0
+    );
+    let policy = p_moved;
+
+    // Channel invites: get (inactive) -> regenerate -> resolve (ok & wrong hash) -> revoke.
+    let token_hash = [0x5Au8; 32];
+    let valid_token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 43 raw base64url chars = 32 zero bytes
+    let got_empty = store
+        .channel_invite(
+            &ChannelInviteRequest {
+                action: "get".to_owned(),
+                channel_id: custom_ch_id,
+                ..ChannelInviteRequest::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!got_empty.active);
+
+    let regen = store
+        .channel_invite(
+            &ChannelInviteRequest {
+                action: "regenerate".to_owned(),
+                channel_id: custom_ch_id,
+                access: "member".to_owned(),
+                token: String::new(),
+            },
+            &token_hash,
+        )
+        .await
+        .unwrap();
+    assert!(regen.active);
+    assert_eq!(regen.access, "member");
+
+    let resolved = store
+        .channel_invite(
+            &ChannelInviteRequest {
+                action: "resolve".to_owned(),
+                channel_id: custom_ch_id,
+                access: String::new(),
+                token: valid_token.to_owned(),
+            },
+            &token_hash,
+        )
+        .await
+        .unwrap();
+    assert!(resolved.active);
+    assert_eq!(resolved.access, "member");
+
+    assert!(
+        store
+            .channel_invite(
+                &ChannelInviteRequest {
+                    action: "resolve".to_owned(),
+                    channel_id: custom_ch_id,
+                    access: String::new(),
+                    token: valid_token.to_owned(),
+                },
+                &[0x99u8; 32],
+            )
+            .await
+            .unwrap_err()
+            .is_channel_invite_unavailable()
+    );
+
+    let revoked = store
+        .channel_invite(
+            &ChannelInviteRequest {
+                action: "revoke".to_owned(),
+                channel_id: custom_ch_id,
+                ..ChannelInviteRequest::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!revoked.active);
+
+    // Delete custom channel atomically via ChangeRoleChannel.
+    let (p_deleted, _) = store
+        .change_role_channel(
+            owner_id,
+            ChannelTreeChange {
+                kind: ChannelChangeKind::DELETE,
+                expected_revision: policy.revision,
+                channel_id: custom_ch_id,
+                ..ChannelTreeChange::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !p_deleted
+            .channels
+            .iter()
+            .any(|c| c.channel_id == custom_ch_id)
+    );
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+#[tokio::test]
+async fn bans_complaints_custom_audit_traffic_retention_and_files() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_ops").await;
+    let store = Store::new(&dsn, 4, 1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    store.ensure_fresh_install().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let u1 = store
+        .register_user_with_default_role("ops-u1", "OpsUser1", "h1", "p1")
+        .await
+        .unwrap();
+    let ch1: i64 = store
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "INSERT INTO channels(name, channel_type) VALUES('FilesCh', 2) RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let ch2: i64 = store
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "INSERT INTO channels(name, channel_type) VALUES('FilesCh2', 2) RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // 1. Bans: list, pagination, issuer, and companion IP lift.
+    let (ban_uid_id, ban_solo_id): (i64, i64) = {
+        let c = store.pool().get().await.unwrap();
+        let rows = c
+            .query(
+                "INSERT INTO bans(ban_type, value, reason, banned_by) \
+                 VALUES (1, 'bad-uid', 'spam', $1), (0, '198.51.100.7', 'spam', $1) \
+                 RETURNING id",
+                &[&u1],
+            )
+            .await
+            .unwrap();
+        let uid_id: i64 = rows[0].get(0);
+        let solo_id: i64 = c
+            .query_one(
+                "INSERT INTO bans(ban_type, value, reason) VALUES (2, 'bad-nick', 'abuse') RETURNING id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        (uid_id, solo_id)
+    };
+    assert_eq!(store.ban_issuer(ban_uid_id).await.unwrap(), Some(u1));
+    assert_eq!(store.ban_issuer(ban_solo_id).await.unwrap(), Some(0));
+    assert_eq!(store.ban_issuer(999_999).await.unwrap(), None);
+
+    let bans = store.list_bans().await.unwrap();
+    assert_eq!(bans.len(), 3);
+    let ban_page = store.list_ban_page(0, 2).await.unwrap();
+    assert_eq!(ban_page.len(), 3); // limit + 1 detects next page
+    assert!(store.list_ban_page(-1, 10).await.is_err());
+
+    // Deleting the unique-ID ban also deletes its companion IP ban.
+    store.delete_ban(ban_uid_id).await.unwrap();
+    let remaining_bans = store.list_bans().await.unwrap();
+    assert_eq!(remaining_bans.len(), 1);
+    assert_eq!(remaining_bans[0].id, ban_solo_id);
+
+    // 2. Complaints: cap at MAX_OPEN_COMPLAINTS, list, page, delete.
+    for i in 0..MAX_OPEN_COMPLAINTS {
+        store
+            .add_complaint("rep-1", "tgt-1", &format!("reason-{i}"))
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .add_complaint("rep-1", "tgt-1", "overflow")
+            .await
+            .unwrap_err()
+            .is_complaint_limit()
+    );
+    store
+        .add_complaint("rep-2", "tgt-1", "from-rep-2")
+        .await
+        .unwrap();
+    let all_complaints = store.list_complaints().await.unwrap();
+    assert_eq!(all_complaints.len(), 6);
+    let cpage = store.list_complaint_page(0, 2).await.unwrap();
+    assert_eq!(cpage.len(), 3);
+    assert_eq!(
+        store
+            .delete_complaints_against("tgt-1", "rep-2")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.delete_complaints_against("tgt-1", "").await.unwrap(),
+        5
+    );
+
+    // 3. Custom metadata: set, info, page, delete.
+    store.custom_set("ops-u1", "a_key", "val1").await.unwrap();
+    store.custom_set("ops-u1", "b_key", "val2").await.unwrap();
+    store
+        .custom_set("ops-u1", "a_key", "val1-updated")
+        .await
+        .unwrap();
+    let info = store.custom_info("ops-u1").await.unwrap();
+    assert_eq!(info.len(), 2);
+    assert_eq!(info[0].value, "val1-updated");
+    let custom_page = store.list_custom_page("ops-u1", "", 1).await.unwrap();
+    assert_eq!(custom_page.len(), 2);
+    store.custom_del("ops-u1", "a_key").await.unwrap();
+    assert_eq!(store.custom_info("ops-u1").await.unwrap().len(), 1);
+
+    // 4. Audit scoped & audit list.
+    store
+        .audit_scoped("ops-u1", "test.null", "t1", "d1", None)
+        .await;
+    store
+        .audit_scoped("ops-u1", "test.server", "t2", "d2", Some(&[]))
+        .await;
+    store
+        .audit_scoped("ops-u1", "test.channel", "t3", "d3", Some(&[ch1]))
+        .await;
+    let audits = store.audit_list(0, 10).await.unwrap();
+    assert_eq!(audits.len(), 3);
+    assert_eq!(audits[0].channel_ids, Some(vec![ch1]));
+    assert_eq!(audits[1].channel_ids, Some(vec![]));
+    assert_eq!(audits[2].channel_ids, None);
+    let older = store.audit_list(audits[0].id, 10).await.unwrap();
+    assert_eq!(older.len(), 2);
+
+    // 5. Traffic checkpoint + history + Recorder integration.
+    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+    let bucket_start = (now_unix / 300) * 300;
+    let instance_a = "0123456789abcdef0123456789abcdef";
+    store
+        .save_traffic_checkpoint(
+            instance_a,
+            now_unix - 600,
+            Counts::new(1000, 2000),
+            &[Bucket {
+                start: bucket_start,
+                counts: Counts::new(100, 200),
+            }],
+        )
+        .await
+        .unwrap();
+    // Retry with lower count keeps GREATEST.
+    store
+        .save_traffic_checkpoint(
+            instance_a,
+            now_unix - 600,
+            Counts::new(500, 3000),
+            &[Bucket {
+                start: bucket_start,
+                counts: Counts::new(50, 250),
+            }],
+        )
+        .await
+        .unwrap();
+    let hist = store.load_traffic_history(now_unix).await.unwrap();
+    assert_eq!(hist.total, Counts::new(1000, 3000));
+    assert_eq!(hist.buckets.len(), 1);
+    assert_eq!(hist.buckets[0].counts, Counts::new(100, 250));
+
+    // Also verify noxa_traffic::Store trait impl with Recorder<Store>.
+    let store_arc = Arc::new(
+        Store::new(&dsn, 2, 1, Duration::from_secs(60))
+            .await
+            .unwrap(),
+    );
+    let counter = Arc::new(Counter::new());
+    counter.record_in(42);
+    counter.record_out(84);
+    let recorder = Recorder::new(counter, Arc::clone(&store_arc))
+        .await
+        .unwrap();
+    recorder.flush().await.unwrap();
+    let summary = recorder.snapshot();
+    assert!(summary.storage_ok);
+    assert_eq!(summary.all_time, Some(Counts::new(1042, 3084)));
+    store_arc.close();
+
+    // 6. Retention pruning (offline_messages >30d delivered, audit_log >180d, audit_log_daily >180d).
+    let now = OffsetDateTime::now_utc();
+    let old_35d = now - time::Duration::days(35);
+    let old_200d = now - time::Duration::days(200);
+    {
+        let c = store.pool().get().await.unwrap();
+        c.execute(
+            "INSERT INTO offline_messages(from_user_id, to_user_id, from_unique_id, message, delivered_at) \
+             VALUES ($1, $1, 'ops-u1', 'old-delivered', $2), ($1, $1, 'ops-u1', 'still-pending', NULL)",
+            &[&u1, &old_35d],
+        )
+        .await
+        .unwrap();
+        c.execute(
+            "INSERT INTO audit_log(action, created_at) VALUES ('old.audit', $1)",
+            &[&old_200d],
+        )
+        .await
+        .unwrap();
+        let old_day = old_200d.date();
+        let fresh_day = now.date();
+        c.execute(
+            "INSERT INTO audit_log_daily(day, action, target, event_count) \
+             VALUES ($1, 'a', 't', 1), ($2, 'a', 't', 2)",
+            &[&old_day, &fresh_day],
+        )
+        .await
+        .unwrap();
+    }
+    let zero_err = store
+        .prune_expired_data_with_budget(now, Some(Duration::ZERO))
+        .await
+        .unwrap_err();
+    assert!(
+        zero_err.is_deadline_exceeded(),
+        "zero budget must return deadline exceeded: {zero_err}"
+    );
+    store.prune_expired_data(now).await.unwrap();
+    {
+        let c = store.pool().get().await.unwrap();
+        let remaining_offline: i64 = c
+            .query_one("SELECT count(*) FROM offline_messages", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(remaining_offline, 1, "pending offline message must survive");
+        let remaining_old_audit: i64 = c
+            .query_one(
+                "SELECT count(*) FROM audit_log WHERE action = 'old.audit'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(remaining_old_audit, 0);
+        let remaining_daily: i64 = c
+            .query_one("SELECT count(*) FROM audit_log_daily", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(remaining_daily, 1);
+    }
+
+    // 7. Files: add, get, list, folders, versions, dedup usage, rename, move, collision, delete.
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let rec = |channel_id: i64, folder: &str, name: &str, size: i64, sha: &str, uploader: &str| {
+        FileRecord {
+            id: 0,
+            channel_id,
+            folder: folder.to_owned(),
+            name: name.to_owned(),
+            size,
+            sha256: sha.to_owned(),
+            uploader: uploader.to_owned(),
+            encrypted: false,
+            uploaded_at: now,
+        }
+    };
+    store
+        .add_file(&rec(ch1, "", "doc.txt", 100, sha_a, "ops-u1"))
+        .await
+        .unwrap();
+    store
+        .add_file(&rec(ch1, "", "doc.txt.v1", 100, sha_a, "ops-u1"))
+        .await
+        .unwrap();
+    store
+        .add_file(&rec(ch1, "", "doc.txt.vfoo", 50, sha_b, "ops-u1"))
+        .await
+        .unwrap();
+    store
+        .add_file(&rec(ch1, "docs", "copy.txt", 100, sha_a, "ops-u2"))
+        .await
+        .unwrap();
+    store
+        .add_file(&rec(ch2, "", "other.txt", 100, sha_a, "ops-u1"))
+        .await
+        .unwrap();
+
+    let fetched = store.get_file(ch1, "", "doc.txt").await.unwrap();
+    assert_eq!(fetched.size, 100);
+    assert_eq!(store.list_files(ch1, "").await.unwrap().len(), 3);
+    assert_eq!(
+        store.list_file_folders(ch1).await.unwrap(),
+        vec!["docs".to_owned()]
+    );
+    let versions = store.list_file_versions(ch1, "", "doc.txt").await.unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].name, "doc.txt.v1");
+
+    // Dedup usage: ch1 has sha_a (100) + sha_b (50) = 150.
+    assert_eq!(store.channel_file_usage(ch1).await.unwrap(), 150);
+    // ops-u1 has sha_a (100) + sha_b (50) in ch1 and sha_a (100) in ch2 = 250.
+    assert_eq!(store.uploader_file_usage("ops-u1").await.unwrap(), 250);
+    assert_eq!(
+        store
+            .file_content_usage(ch1, sha_a, "ops-u2")
+            .await
+            .unwrap(),
+        (100, 100)
+    );
+    assert_eq!(
+        store
+            .uploader_content_usage_except(ch1, sha_a, "ops-u1", "", "doc.txt")
+            .await
+            .unwrap(),
+        100
+    );
+    assert!(
+        store
+            .find_file_by_sha(ch1, sha_a, "", "doc.txt")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Rename, move collision, and delete.
+    store
+        .rename_file(ch1, "docs", "copy.txt", "archive", "copy2.txt")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .move_file(ch1, "archive", "copy2.txt", ch2, "", "other.txt")
+            .await
+            .unwrap_err()
+            .is_file_exists()
+    );
+    store
+        .delete_file(ch1, "archive", "copy2.txt")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .delete_file(ch1, "archive", "copy2.txt")
+            .await
+            .unwrap_err()
+            .is_file_not_found()
+    );
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
 }

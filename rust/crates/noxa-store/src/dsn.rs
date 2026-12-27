@@ -628,7 +628,9 @@ impl DedicatedClient {
             let (client, connection) = match timeout {
                 Some(limit) => tokio::time::timeout(limit, connect_fut)
                     .await
-                    .map_err(|_| Error::message(format!("{context}: context deadline exceeded")))?,
+                    .map_err(|_| {
+                        Error::DeadlineExceeded(format!("{context}: context deadline exceeded"))
+                    })?,
                 None => connect_fut.await,
             }
             .map_err(|e| Error::database(context, e))?;
@@ -642,7 +644,9 @@ impl DedicatedClient {
             let (client, connection) = match timeout {
                 Some(limit) => tokio::time::timeout(limit, connect_fut)
                     .await
-                    .map_err(|_| Error::message(format!("{context}: context deadline exceeded")))?,
+                    .map_err(|_| {
+                        Error::DeadlineExceeded(format!("{context}: context deadline exceeded"))
+                    })?,
                 None => connect_fut.await,
             }
             .map_err(|e| Error::database(context, e))?;
@@ -686,6 +690,21 @@ mod tests {
         assert_eq!(multi.pg_config.get_password(), Some(b"p word".as_slice()));
         assert_eq!(multi.pg_config.get_application_name(), Some("my app"));
         assert_eq!(multi.pg_config.get_options(), Some("-c search_path=public"));
+
+        let tz_uri = parse_dsn(
+            "postgres://app@db.example/noxa?options=-c%20TimeZone%3DGMT+2&sslmode=disable",
+        )
+        .expect("options with literal plus");
+        assert_eq!(
+            tz_uri.pg_config.get_options(),
+            Some("-c TimeZone=GMT+2"),
+            "RFC 3986 options must preserve literal '+' verbatim"
+        );
+
+        let tz_kv =
+            parse_dsn("host=db.example dbname=noxa options='-c TimeZone=GMT+2' sslmode=disable")
+                .expect("kv options with literal plus");
+        assert_eq!(tz_kv.pg_config.get_options(), Some("-c TimeZone=GMT+2"));
 
         #[cfg(unix)]
         {
