@@ -974,6 +974,20 @@ name = "noxa-netguard"
 version = "0.7.1"
 
 [[package]]
+name = "noxa-netproto"
+version = "0.7.1"
+dependencies = [
+ "base64",
+ "noxa-admission",
+ "noxa-gocompat-base64",
+ "noxa-gocompat-ed25519",
+ "noxa-gocompat-json",
+ "noxa-olmdir",
+ "noxa-safecast",
+ "sha2",
+]
+
+[[package]]
 name = "noxa-ntp"
 version = "0.7.1"
 

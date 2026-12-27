@@ -1,0 +1,23 @@
+[package]
+name = "noxa-netproto"
+description = "Control-channel wire framing, validation, transcripts and protocol codecs (port of internal/netproto)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+noxa-admission = { path = "../noxa-admission" }
+noxa-gocompat-base64 = { path = "../noxa-gocompat-base64" }
+noxa-gocompat-json = { path = "../noxa-gocompat-json" }
+noxa-olmdir = { path = "../noxa-olmdir" }
+noxa-safecast = { path = "../noxa-safecast" }
+sha2 = "0.11.3"
+
+[dev-dependencies]
+noxa-gocompat-ed25519 = { path = "../noxa-gocompat-ed25519" }
+
+[lints]
+workspace = true
