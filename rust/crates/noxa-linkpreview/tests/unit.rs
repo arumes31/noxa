@@ -1109,3 +1109,82 @@ async fn test_safe_https_transport_blocks_insecure_targets() {
         );
     }
 }
+
+#[test]
+fn test_x_post_text_deeply_nested_no_stack_overflow() {
+    let depth = 8_000usize;
+    let mut html = String::with_capacity(depth * 11 + 32);
+    for _ in 0..depth {
+        html.push_str("<div>");
+    }
+    html.push_str("<p>deep<br>ok</p>");
+    for _ in 0..depth {
+        html.push_str("</div>");
+    }
+    assert_eq!(x_post_text(&html), "deep\nok");
+}
+
+#[tokio::test]
+async fn test_redirect_relative_query_and_protocol_relative_hardening() {
+    // 1. Relative Location with "://" in query must still resolve against current URL.
+    let transport = Arc::new(FnTransport(|req: HttpRequest| {
+        Box::pin(async move {
+            if req.url.path() == "/start" {
+                Ok(HttpResponse {
+                    status: 302,
+                    content_type: None,
+                    location: Some("/final?next=https://example.com/ok".to_owned()),
+                    body: Vec::new(),
+                    final_url: req.url,
+                })
+            } else {
+                Ok(ok_resp(
+                    &req,
+                    "text/html",
+                    b"<title>Followed</title>".to_vec(),
+                ))
+            }
+        })
+    }));
+    let svc = Service::with_transport(transport);
+    let res = svc
+        .preview(LinkPreviewRequest {
+            provider: "web".to_owned(),
+            resource: "https://example.com/start".to_owned(),
+        })
+        .await
+        .expect("relative redirect with :// in query should succeed");
+    assert_eq!(res.title, "Followed");
+
+    // 2. Protocol-relative redirect with empty userinfo or explicit :443 or backslash must be rejected.
+    for bad_loc in [
+        "//@example.com/bad",
+        "//example.com:443/bad",
+        r"\\example.com/bad",
+        r"/\example.com/bad",
+    ] {
+        let loc = bad_loc.to_owned();
+        let transport = Arc::new(FnTransport(move |req: HttpRequest| {
+            let loc = loc.clone();
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 302,
+                    content_type: None,
+                    location: Some(loc),
+                    body: Vec::new(),
+                    final_url: req.url,
+                })
+            })
+        }));
+        let svc = Service::with_transport(transport);
+        assert!(
+            svc.preview(LinkPreviewRequest {
+                provider: "web".to_owned(),
+                resource: "https://example.com/start".to_owned(),
+            })
+            .await
+            .is_err(),
+            "bad Location {bad_loc:?} should be rejected"
+        );
+    }
+}

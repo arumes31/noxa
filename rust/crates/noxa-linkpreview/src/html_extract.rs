@@ -389,32 +389,50 @@ impl DomNode {
     }
 }
 
-fn find_first_element(node: &Rc<DomNode>, target: &str) -> Option<Rc<DomNode>> {
-    if let NodeKind::Element { ref name } = node.kind
-        && &*name.local == target
-    {
-        return Some(Rc::clone(node));
+impl Drop for DomNode {
+    fn drop(&mut self) {
+        let mut stack: Vec<Rc<DomNode>> = std::mem::take(self.children.get_mut());
+        while let Some(node) = stack.pop() {
+            if let Ok(inner) = Rc::try_unwrap(node) {
+                let mut inner = inner;
+                stack.extend(std::mem::take(inner.children.get_mut()));
+            }
+        }
     }
-    for child in node.children.borrow().iter() {
-        if let Some(found) = find_first_element(child, target) {
-            return Some(found);
+}
+
+fn find_first_element(root: &Rc<DomNode>, target: &str) -> Option<Rc<DomNode>> {
+    let mut stack = vec![Rc::clone(root)];
+    while let Some(node) = stack.pop() {
+        if let NodeKind::Element { ref name } = node.kind
+            && &*name.local == target
+        {
+            return Some(node);
+        }
+        let children = node.children.borrow();
+        for child in children.iter().rev() {
+            stack.push(Rc::clone(child));
         }
     }
     None
 }
 
-fn collect_text(node: &Rc<DomNode>, out: &mut String) {
-    match &node.kind {
-        NodeKind::Text(t) => out.push_str(&t.borrow()),
-        NodeKind::Element { name } => match name.local.as_ref() {
-            "script" | "style" | "iframe" | "object" => return,
-            "br" => out.push('\n'),
-            _ => {}
-        },
-        NodeKind::Document | NodeKind::Other => {}
-    }
-    for child in node.children.borrow().iter() {
-        collect_text(child, out);
+fn collect_text(root: &Rc<DomNode>, out: &mut String) {
+    let mut stack = vec![Rc::clone(root)];
+    while let Some(node) = stack.pop() {
+        match &node.kind {
+            NodeKind::Text(t) => out.push_str(&t.borrow()),
+            NodeKind::Element { name } => match name.local.as_ref() {
+                "script" | "style" | "iframe" | "object" => continue,
+                "br" => out.push('\n'),
+                _ => {}
+            },
+            NodeKind::Document | NodeKind::Other => {}
+        }
+        let children = node.children.borrow();
+        for child in children.iter().rev() {
+            stack.push(Rc::clone(child));
+        }
     }
 }
 

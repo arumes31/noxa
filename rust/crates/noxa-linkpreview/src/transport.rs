@@ -20,11 +20,19 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-use crate::{Error, MAX_RESPONSE_HEADER_BYTES};
+use crate::{Error, MAX_RESPONSE_HEADER_BYTES, PREVIEW_TIMEOUT};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(4);
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// A boxed transport future.
 pub type TransportFuture<'a> =
@@ -194,9 +202,9 @@ impl SafeHttpsTransport {
             .await
             .map_err(|_| Error::Unavailable)?;
 
-        let conn_task = tokio::spawn(async move {
+        let _conn_guard = AbortOnDrop(tokio::spawn(async move {
             let _ = conn.await;
-        });
+        }));
 
         let path_and_query = match req.url.query() {
             Some(q) => format!("{}?{q}", req.url.path()),
@@ -235,24 +243,28 @@ impl SafeHttpsTransport {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
-        let cap = req.max_body_bytes.saturating_add(1);
-        let mut body_stream = response.into_body();
+        let is_redirect_with_location =
+            matches!(status, 301 | 302 | 303 | 307 | 308) && location.is_some();
         let mut body = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = frame_res.map_err(|_| Error::Unavailable)?;
-            if let Ok(chunk) = frame.into_data() {
-                let remaining = cap.saturating_sub(body.len());
-                if chunk.len() > remaining {
-                    body.extend_from_slice(&chunk[..remaining]);
-                    break;
-                }
-                body.extend_from_slice(&chunk);
-                if body.len() >= cap {
-                    break;
+        if !is_redirect_with_location {
+            let cap = req.max_body_bytes.saturating_add(1);
+            let mut body_stream = response.into_body();
+            while let Some(frame_res) = body_stream.frame().await {
+                let frame = frame_res.map_err(|_| Error::Unavailable)?;
+                if let Ok(chunk) = frame.into_data() {
+                    let remaining = cap.saturating_sub(body.len());
+                    if chunk.len() > remaining {
+                        body.extend_from_slice(&chunk[..remaining]);
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                    if body.len() >= cap {
+                        break;
+                    }
                 }
             }
         }
-        conn_task.abort();
+        drop(_conn_guard);
 
         Ok(HttpResponse {
             status,
@@ -266,7 +278,11 @@ impl SafeHttpsTransport {
 
 impl Transport for SafeHttpsTransport {
     fn round_trip<'a>(&'a self, req: HttpRequest) -> TransportFuture<'a> {
-        Box::pin(async move { self.fetch_once(req).await })
+        Box::pin(async move {
+            tokio::time::timeout(PREVIEW_TIMEOUT, self.fetch_once(req))
+                .await
+                .map_err(|_| Error::Unavailable)?
+        })
     }
 }
 
@@ -275,9 +291,11 @@ async fn safe_dial_tcp(host: &str, port: u16) -> Result<TcpStream, Error> {
         host,
         port,
         |h| async move {
-            let iter = tokio::net::lookup_host((h.as_str(), port))
-                .await
-                .map_err(|_| Error::Unavailable)?;
+            let iter =
+                tokio::time::timeout(DIAL_TIMEOUT, tokio::net::lookup_host((h.as_str(), port)))
+                    .await
+                    .map_err(|_| Error::Unavailable)?
+                    .map_err(|_| Error::Unavailable)?;
             let mut out = Vec::new();
             for sa in iter {
                 let zone = match sa {
@@ -322,17 +340,17 @@ where
         if loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(Error::Unavailable);
         }
-        if !loc.contains("://")
-            && loc
-                .get(..6)
-                .is_some_and(|p| p.eq_ignore_ascii_case("https:"))
-        {
+        // Reject backslash-prefixed locations that WHATWG Url::join would
+        // normalize into protocol-relative authority references.
+        if loc.starts_with('\\') || loc.starts_with("/\\") {
             return Err(Error::Unavailable);
         }
-        // Resolve relative Location against the current URL, preserving the raw
-        // target string when it is already absolute so port/host casing checks
-        // match Go's net/url behavior.
-        let resolved_raw = if loc.contains("://") {
+        // Resolve Location against the current URL while preserving raw
+        // authority syntax (explicit `:443`, host casing, `@` userinfo) for
+        // absolute and protocol-relative targets to match Go's net/url.
+        let resolved_raw = if loc.starts_with("//") {
+            format!("{}:{loc}", current_url.scheme())
+        } else if has_rfc3986_scheme(loc) {
             loc.clone()
         } else {
             match current_url.join(loc) {
@@ -349,6 +367,28 @@ where
             RedirectDecision::Reject(err) => return Err(err),
         }
     }
+}
+
+fn has_rfc3986_scheme(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for &b in &bytes[1..] {
+        if b == b':' {
+            return true;
+        }
+        if b == b'/' || b == b'?' || b == b'#' {
+            return false;
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.') {
+            return false;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

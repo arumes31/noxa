@@ -161,8 +161,32 @@ impl Service {
         // permits/sites or abort coalesced waiters.
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
-            let _permit = permit;
-            let _hold_guard = hold.clone();
+            struct InflightGuard {
+                inner: Arc<ServiceInner>,
+                key: CacheKey,
+                tx: Option<watch::Sender<Option<InflightResult>>>,
+            }
+            impl InflightGuard {
+                fn complete(mut self, outcome: InflightResult) {
+                    if let Some(tx) = self.tx.take() {
+                        self.inner.finish_inflight(&self.key, &tx, outcome);
+                    }
+                }
+            }
+            impl Drop for InflightGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.tx.take() {
+                        self.inner
+                            .finish_inflight(&self.key, &tx, Err(Error::Unavailable));
+                    }
+                }
+            }
+
+            let guard = InflightGuard {
+                inner: Arc::clone(&inner),
+                key: key.clone(),
+                tx: Some(tx),
+            };
             let outcome = match tokio::time::timeout(
                 PREVIEW_TIMEOUT,
                 inner.fetch(&req, hold.clone()),
@@ -189,9 +213,11 @@ impl Service {
                 }
                 Ok(Err(_)) | Err(_) => Err(Error::Unavailable),
             };
-            drop(_hold_guard);
-            drop(_permit);
-            inner.finish_inflight(&key, &tx, outcome);
+            // Drop site hold and slot permit BEFORE waking waiters so an
+            // immediate back-to-back request for the same site does not race.
+            drop(hold);
+            drop(permit);
+            guard.complete(outcome);
         });
 
         await_inflight(&mut rx).await
@@ -422,7 +448,10 @@ impl ServiceInner {
         if resp.body.len() > MAX_IMAGE_BYTES {
             return Err(Error::Unavailable);
         }
-        raster(&resp.body)
+        let body = resp.body;
+        tokio::task::spawn_blocking(move || raster(&body))
+            .await
+            .map_err(|_| Error::Unavailable)?
     }
 }
 
