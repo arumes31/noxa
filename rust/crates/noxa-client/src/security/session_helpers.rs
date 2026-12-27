@@ -88,6 +88,7 @@ pub fn validate_display_name_ack(
 
 /// Maximum WAV spoken-name clip length: 44-byte RIFF header + 4s of 24 kHz PCM16.
 pub const MAX_SPOKEN_NAME_BYTES: usize = 44 + 4 * 24000 * 2;
+const MAX_SPOKEN_NAME_BASE64_LEN: usize = MAX_SPOKEN_NAME_BYTES.div_ceil(3) * 4;
 
 /// Validates the requested spoken-name language (`"en"` or `"de"`).
 pub fn validate_spoken_name_language(language: &str) -> Result<(), String> {
@@ -117,6 +118,9 @@ pub fn validate_spoken_name_response(
             data_base64: String::new(),
             pending: true,
         });
+    }
+    if data.data_base64.len() > MAX_SPOKEN_NAME_BASE64_LEN {
+        return Err("invalid spoken name".to_string());
     }
     let raw = BASE64_STD
         .decode(data.data_base64.as_bytes())

@@ -1,8 +1,12 @@
 //! Strict external URL allowlist validation (port of `client/external_url.go`).
 
-/// Accepts only absolute `http` or `https` URLs with a non-empty host and no
-/// opaque body or control bytes, returning the normalized form matching Go's
-/// `net/url.Parse` + `u.String()`.
+use std::fmt::Write as _;
+use std::net::Ipv6Addr;
+
+/// Accepts only absolute `http` or `https` URLs with a valid non-empty host
+/// and no opaque body or control bytes, returning the normalized form matching
+/// Go's `net/url.Parse` + `u.String()` (strict RFC 3986 authority validation
+/// plus percent-encoding of unsafe bytes in path and fragment).
 pub fn external_url(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
@@ -12,39 +16,125 @@ pub fn external_url(raw: &str) -> Option<String> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
+
+    // Split optional fragment (`#...`) first, matching Go `url.Parse`.
+    let (before_frag, frag) = match raw.split_once('#') {
+        Some((head, f)) => (head, Some(f)),
+        None => (raw, None),
+    };
+
     // Extract scheme before ':'.
-    let colon = raw.find(':')?;
-    let scheme_raw = &raw[..colon];
+    let colon = before_frag.find(':')?;
+    let scheme_raw = &before_frag[..colon];
     if !scheme_raw.eq_ignore_ascii_case("http") && !scheme_raw.eq_ignore_ascii_case("https") {
         return None;
     }
     let scheme = scheme_raw.to_ascii_lowercase();
-    let rest = &raw[colon + 1..];
+    let rest = &before_frag[colon + 1..];
+
     // Must start with "//" (rejects opaque forms like "https:example.com").
     let after_slashes = rest.strip_prefix("//")?;
-    // Split authority from path/query/fragment.
-    let auth_end = after_slashes
-        .find(['/', '?', '#'])
-        .unwrap_or(after_slashes.len());
-    let authority = &after_slashes[..auth_end];
-    let suffix = &after_slashes[auth_end..];
 
-    // Strip optional userinfo (`user@host`).
-    let hostport = match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
+    // Split optional query (`?...`).
+    let (before_query, query) = match after_slashes.split_once('?') {
+        Some((head, q)) => (head, Some(q)),
+        None => (after_slashes, None),
+    };
+
+    // Split authority from path.
+    let (authority, path) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx..]),
+        None => (before_query, ""),
+    };
+
+    // Validate optional userinfo (`user[:pass]@host`).
+    let (userinfo, hostport) = match authority.rfind('@') {
+        Some(at) => {
+            let ui = &authority[..at];
+            if !valid_userinfo(ui) {
+                return None;
+            }
+            (Some(ui), &authority[at + 1..])
+        }
+        None => (None, authority),
     };
     if hostport.is_empty() {
         return None;
     }
 
-    // Validate host and optional port matching Go's `url.Parse` + `u.Hostname()`.
+    // Validate host and optional port strictly (RFC 3986 + Go `net/url.parseHost`).
+    validate_hostport(hostport)?;
+
+    // Validate percent-escapes in path and fragment (Go rejects malformed `%XX`).
+    if !valid_percent_escapes(path) {
+        return None;
+    }
+    if let Some(f) = frag
+        && !valid_percent_escapes(f)
+    {
+        return None;
+    }
+
+    // Reconstruct normalized URL matching Go's `u.String()`:
+    // lowercased scheme, validated authority, percent-encoded path & fragment,
+    // verbatim query.
+    let mut out = String::with_capacity(raw.len() + 16);
+    out.push_str(&scheme);
+    out.push_str("://");
+    if let Some(ui) = userinfo {
+        out.push_str(ui);
+        out.push('@');
+    }
+    out.push_str(hostport);
+    if !path.is_empty() {
+        escape_preserving_pct(&mut out, path, false);
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        escape_preserving_pct(&mut out, f, true);
+    }
+    Some(out)
+}
+
+/// Validates RFC 3986 / Go `net/url.validUserinfo` characters and `%XX` escapes.
+fn valid_userinfo(s: &str) -> bool {
+    if !valid_percent_escapes(s) {
+        return false;
+    }
+    s.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b':'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'%'
+            )
+    })
+}
+
+/// Validates a host[:port] authority component against RFC 3986 and Go's
+/// `net/url.parseHost`.
+fn validate_hostport(hostport: &str) -> Option<()> {
     if let Some(bracketed) = hostport.strip_prefix('[') {
         let end = bracketed.find(']')?;
-        let host = &bracketed[..end];
-        if host.is_empty() || host.contains('[') || host.contains(']') {
-            return None;
-        }
+        let inner = &bracketed[..end];
         let after_bracket = &bracketed[end + 1..];
         if !after_bracket.is_empty() {
             let port = after_bracket.strip_prefix(':')?;
@@ -52,6 +142,7 @@ pub fn external_url(raw: &str) -> Option<String> {
                 return None;
             }
         }
+        validate_bracketed_ipv6(inner)
     } else {
         if hostport.contains('[') || hostport.contains(']') {
             return None;
@@ -69,27 +160,95 @@ pub fn external_url(raw: &str) -> Option<String> {
         if host.is_empty() || host.contains(':') {
             return None;
         }
-        // Reject invalid percent-escapes in host (Go `net/url.parseHost`).
-        if !valid_percent_escapes(host) {
+        validate_reg_name(host)
+    }
+}
+
+/// Validates an IPv6 literal inside `[...]`, with optional RFC 6874 `%25<zone>`.
+fn validate_bracketed_ipv6(inner: &str) -> Option<()> {
+    if inner.is_empty() {
+        return None;
+    }
+    let ip_part = if let Some(pct_idx) = inner.find('%') {
+        let after_pct = &inner[pct_idx..];
+        let zone = after_pct.strip_prefix("%25")?;
+        if zone.is_empty() || !valid_percent_escapes(zone) {
             return None;
         }
-    }
+        if !zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%'))
+        {
+            return None;
+        }
+        &inner[..pct_idx]
+    } else {
+        inner
+    };
+    ip_part.parse::<Ipv6Addr>().ok()?;
+    Some(())
+}
 
-    // Validate percent-escapes in userinfo / path / query? Go's `url.Parse`
-    // rejects malformed `%` escapes in userinfo and path.
-    if let Some(at) = authority.rfind('@')
-        && !valid_percent_escapes(&authority[..at])
-    {
+/// Validates a non-bracketed hostname (`reg-name`), rejecting whitespace,
+/// backslashes, quotes, brackets, control bytes, and disallowed RFC 3986
+/// delimiters while preserving IDN non-ASCII UTF-8 and valid percent-escapes.
+fn validate_reg_name(host: &str) -> Option<()> {
+    if !valid_percent_escapes(host) {
         return None;
     }
-    let path_end = suffix.find(['?', '#']).unwrap_or(suffix.len());
-    if !valid_percent_escapes(&suffix[..path_end]) {
-        return None;
+    let bytes = host.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            let decoded = (hex_val(bytes[i + 1])? << 4) | hex_val(bytes[i + 2])?;
+            if decoded <= 0x20
+                || decoded == 0x7f
+                || matches!(
+                    decoded,
+                    b'"' | b'\\' | b'<' | b'>' | b'/' | b'?' | b'#' | b'@' | b'[' | b']'
+                )
+            {
+                return None;
+            }
+            i += 3;
+            continue;
+        }
+        if b.is_ascii() {
+            let ok = b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                );
+            if !ok {
+                return None;
+            }
+        }
+        i += 1;
     }
+    Some(())
+}
 
-    // Go's `url.URL.String()` lowercases only the scheme and preserves the
-    // authority/path/query/fragment without inventing a trailing `/`.
-    Some(format!("{scheme}://{after_slashes}"))
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn valid_percent_escapes(s: &str) -> bool {
@@ -109,4 +268,53 @@ fn valid_percent_escapes(s: &str) -> bool {
         }
     }
     true
+}
+
+/// Appends `s` to `out`, preserving valid `%XX` escapes and percent-encoding
+/// unsafe/non-ASCII bytes matching Go's `url.URL.String()` path/fragment rules.
+fn escape_preserving_pct(out: &mut String, s: &str, is_fragment: bool) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        let unescaped = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_'
+                    | b'.'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+            )
+            || (is_fragment && b == b'?');
+        if unescaped {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        i += 1;
+    }
 }

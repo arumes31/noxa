@@ -669,10 +669,7 @@ pub fn format_auto_away_message(raw: &str) -> String {
 
 /// Validates a `#rrggbb` overlay hex color (`gaming_overlay_colors.go`).
 pub fn valid_overlay_color(value: &str) -> bool {
-    if value.len() != 7 || !value.starts_with('#') {
-        return false;
-    }
-    u32::from_str_radix(&value[1..], 16).is_ok()
+    value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Clamps and normalizes gaming overlay colors on `s`.
@@ -694,7 +691,7 @@ pub fn normalize_overlay_colors(s: &mut Settings) {
 
 /// Computes the interpolated overlay blue hex color for `hue` (`overlayBlueColor`).
 pub fn overlay_blue_color(hue: i32) -> String {
-    let green = (224.0 - 170.0 * f64::from(hue - 180) / 60.0).round() as i32;
+    let green = ((224.0 - 170.0 * f64::from(hue - 180) / 60.0).round() as i32).clamp(0, 255);
     format!("#36{green:02x}e0")
 }
 
@@ -1103,6 +1100,9 @@ pub fn validate_settings(s: &Settings) -> Result<(), String> {
     }
     if s.chat_max_lines < 1 {
         return Err("chat max lines must be >= 1".to_string());
+    }
+    if !s.vad_threshold.is_finite() {
+        return Err("invalid VAD threshold".to_string());
     }
     if !(0..=200).contains(&s.volume) {
         return Err("volume must be 0..200".to_string());

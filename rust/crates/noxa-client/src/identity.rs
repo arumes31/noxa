@@ -3,6 +3,7 @@
 //! (port of `client/identity.go` and `client/identity_settings.go`).
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,10 +18,20 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::macros::format_description;
 use tracing::warn;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::fs_util::{clean_path, create_dir_all_mode, write_private_file_atomic};
+use crate::fs_util::{
+    clean_path, create_dir_all_mode, open_parent_root, write_private_file_atomic,
+};
+use crate::identity_local_data::{
+    DeletionFence, IDENTITY_LOCAL_BASE_NAME, RATCHET_CONFLICT, ServerScope, collect_server_scopes,
+    erase_committed_tombstone, finish_identity_local_deletion, live_ratchet_keys, local_tombs,
+    ratchet_store_key, restore_local_tomb, sweep_identity_local_tombs,
+    tombstone_identity_local_data,
+};
 use crate::keyprotect::{KeyProtector, default_key_protector};
+use crate::settings::decode_settings_json;
+use crate::tofu::decode_known_servers;
 
 /// Prefix marking a protected private-key field on disk (`dpapiPrefix`).
 pub const DPAPI_PREFIX: &str = "dpapi:v1:";
@@ -47,7 +58,7 @@ fn is_false(b: &bool) -> bool {
 
 /// Client identity keypair (Ed25519 PEM + X25519 base64) and metadata.
 /// Private keys are always plaintext in memory and zeroized on drop.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Identity {
     #[serde(default)]
     pub public_key: String,
@@ -73,6 +84,27 @@ pub struct Identity {
     #[serde(skip)]
     #[zeroize(skip)]
     pub needs_encryption_protection: bool,
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Identity")
+            .field("public_key", &self.public_key)
+            .field("private_key", &"[REDACTED]")
+            .field("x25519_public", &self.x25519_public)
+            .field("x25519_private", &"[REDACTED]")
+            .field("name", &self.name)
+            .field("created_at", &self.created_at)
+            .field("exported_at", &self.exported_at)
+            .field("security_counter", &self.security_counter)
+            .field("security_level", &self.security_level)
+            .field("protection", &self.protection)
+            .field(
+                "needs_encryption_protection",
+                &self.needs_encryption_protection,
+            )
+            .finish()
+    }
 }
 
 impl Identity {
@@ -114,9 +146,11 @@ impl Identity {
         if pub_raw.len() != 32 {
             return Err("invalid x25519 public key in identity".to_string());
         }
-        let priv_raw = BASE64_STD
-            .decode(self.x25519_private.as_bytes())
-            .map_err(|_| "invalid x25519 private key in identity".to_string())?;
+        let priv_raw = Zeroizing::new(
+            BASE64_STD
+                .decode(self.x25519_private.as_bytes())
+                .map_err(|_| "invalid x25519 private key in identity".to_string())?,
+        );
         if priv_raw.len() != 32 {
             return Err("invalid x25519 private key in identity".to_string());
         }
@@ -353,9 +387,9 @@ pub fn decode_identity(raw: &[u8], protector: &dyn KeyProtector) -> Result<Ident
         let plain = protector
             .unprotect(&blob)
             .map_err(|e| protected_unreadable_error(protector, &e.to_string()))?;
-        let plain_str = String::from_utf8(plain.to_vec())
+        let plain_str = std::str::from_utf8(&plain)
             .map_err(|e| protected_unreadable_error(protector, &e.to_string()))?;
-        *field = plain_str;
+        *field = plain_str.to_string();
         id.protection = PROTECTION_DPAPI.to_string();
     }
     if id.x25519_public.is_empty() != id.x25519_private.is_empty() {
@@ -453,7 +487,7 @@ pub fn save_identity_with_protection(
             out.protection.clear();
         }
     }
-    let raw = serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?;
+    let raw = Zeroizing::new(serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?);
     write_identity_at(path, &raw).map_err(|e| e.to_string())?;
     id.protection = out.protection.clone();
     id.needs_encryption_protection = false;
@@ -472,7 +506,7 @@ pub fn export_identity_to(
     let mut out = id.clone();
     out.protection.clear();
     out.exported_at = unix_now();
-    let raw = serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?;
+    let raw = Zeroizing::new(serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?);
     write_private_file_atomic(dest, &raw).map_err(|e| e.to_string())?;
     stamp_identity_exported(src, id, out.exported_at, protector, protection_wanted)
 }
@@ -609,6 +643,7 @@ pub fn entry_for(
 pub struct IdentityManager {
     root_dir: PathBuf,
     protector: Arc<dyn KeyProtector>,
+    fence: Arc<DeletionFence>,
     state: Mutex<IdentityManagerState>,
     level_job: Mutex<Option<(String, Arc<AtomicBool>)>>,
 }
@@ -631,6 +666,7 @@ impl IdentityManager {
         Self {
             root_dir: root_dir.into(),
             protector: protector.unwrap_or_else(default_key_protector),
+            fence: Arc::new(DeletionFence::new()),
             state: Mutex::new(IdentityManagerState {
                 active_identity: active_identity.into(),
                 protection_mode: protection_mode.into(),
@@ -643,6 +679,22 @@ impl IdentityManager {
     /// Returns `<root_dir>/identities`.
     pub fn identities_dir(&self) -> PathBuf {
         self.root_dir.join("identities")
+    }
+
+    /// Returns `<root_dir>/identity-deletion`.
+    pub fn local_deletion_base(&self) -> PathBuf {
+        self.root_dir.join(IDENTITY_LOCAL_BASE_NAME)
+    }
+
+    /// Returns the shared in-process deletion fence for this manager.
+    pub fn deletion_fence(&self) -> Arc<DeletionFence> {
+        Arc::clone(&self.fence)
+    }
+
+    /// Sweeps interrupted local-data deletions under the manager's mutation lock.
+    pub fn sweep_local_tombs(&self) -> bool {
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_identity_local_tombs(&self.local_deletion_base(), &self.identities_dir())
     }
 
     /// Returns the currently selected active identity ID.
@@ -732,12 +784,22 @@ impl IdentityManager {
             for existing in identity_ids(&dir) {
                 let row = entry_for(&dir, &existing, "", self.protector.as_ref());
                 if !row.unique_id.is_empty() && row.unique_id == import_uid {
+                    self.fence.restore(&id.public_key);
                     self.switch_locked(&mut guard, &existing)?;
                     return Ok(existing);
                 }
             }
         }
         create_dir_all_mode(&dir, 0o700).map_err(|e| e.to_string())?;
+        // Complete any pending deletion tombstones of this key before adopting
+        // it again, so re-importing never resurrects previously deleted local
+        // data (matching Go `adoptImportedIdentityLocked`).
+        let (live, complete) = live_ratchet_keys(&dir);
+        let store_key = ratchet_store_key(&id.public_key);
+        if !live.contains(&store_key) {
+            finish_identity_local_deletion(&self.local_deletion_base(), &id.public_key, complete)?;
+        }
+        self.fence.restore(&id.public_key);
         if id.name.is_empty() {
             id.name = fallback_name
                 .strip_suffix(".json")
@@ -795,9 +857,48 @@ impl IdentityManager {
         save_identity_with_protection(&path, &mut loaded, self.protector.as_ref(), wanted, false)
     }
 
-    /// Deletes an identity file; refuses to delete the last identity or an
-    /// unexported identity without `confirm_unexported == true`.
+    /// Deletes an identity file and its owned local data via resumable
+    /// tombstones (matching Go `deleteIdentityWithStores`). Refuses to delete
+    /// the last identity or an unexported identity without
+    /// `confirm_unexported == true`.
     pub fn delete_identity(&self, id: &str, confirm_unexported: bool) -> Result<(), String> {
+        self.delete_identity_with_local_data(id, confirm_unexported, &[], &[], &[])
+    }
+
+    /// Same as [`Self::delete_identity`], additionally tombstoning caller-known
+    /// server scopes, explicit DM log paths, and DM peers alongside any server
+    /// scopes discovered from `known_servers.json` / `settings.json` under
+    /// `root_dir`.
+    pub fn delete_identity_with_local_data(
+        &self,
+        id: &str,
+        confirm_unexported: bool,
+        extra_scopes: &[ServerScope],
+        dm_log_paths: &[PathBuf],
+        dm_peers: &[String],
+    ) -> Result<(), String> {
+        self.delete_identity_with_commit(
+            id,
+            confirm_unexported,
+            extra_scopes,
+            dm_log_paths,
+            dm_peers,
+            |path| open_parent_root(path).and_then(|(root, name)| root.remove_file(&name)),
+        )
+    }
+
+    pub(crate) fn delete_identity_with_commit<F>(
+        &self,
+        id: &str,
+        confirm_unexported: bool,
+        extra_scopes: &[ServerScope],
+        dm_log_paths: &[PathBuf],
+        dm_peers: &[String],
+        remove_identity_file: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&Path) -> io::Result<()>,
+    {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.path_for(id)?;
         let dir = self.identities_dir();
@@ -814,13 +915,124 @@ impl IdentityManager {
                 "identity has never been exported; explicit confirmation is required".to_string(),
             );
         }
-        fs::remove_file(&path).map_err(|e| e.to_string())?;
+
+        let local_base = self.local_deletion_base();
+        sweep_identity_local_tombs(&local_base, &dir);
+        self.fence.mark_deleted(&loaded.public_key);
+
+        let scopes = self.discover_server_scopes(extra_scopes);
+        let tomb_dir = match tombstone_identity_local_data(
+            &self.root_dir,
+            &self.root_dir,
+            &loaded,
+            &scopes,
+            dm_log_paths,
+            dm_peers,
+        ) {
+            Ok(tomb) => tomb,
+            Err(err) => {
+                self.fence.restore(&loaded.public_key);
+                return Err(format!(
+                    "local data of this identity could not be moved for deletion: {err}"
+                ));
+            }
+        };
+
+        if let Some(ref tomb) = tomb_dir
+            && fs::symlink_metadata(tomb).is_err()
+        {
+            self.fence.restore(&loaded.public_key);
+            return Err(
+                "local data of this identity was restored by another noxa window or process; close it and try again"
+                    .to_string(),
+            );
+        }
+
+        // Commit point: remove the identity key file via confined parent root.
+        if let Err(err) = remove_identity_file(&path) {
+            if let Some(ref tomb) = tomb_dir
+                && let Err(restore_err) = restore_local_tomb(tomb)
+            {
+                self.fence.restore(&loaded.public_key);
+                return Err(format!(
+                    "{err}; local data could not be restored yet: {restore_err}"
+                ));
+            }
+            self.fence.restore(&loaded.public_key);
+            return Err(err.to_string());
+        }
+
+        if let Some(ref tomb) = tomb_dir {
+            let _ = erase_committed_tombstone(tomb);
+        }
+        let store_key = ratchet_store_key(&loaded.public_key);
+        for tomb in local_tombs(&local_base, Some(&store_key)) {
+            if tomb.marker == RATCHET_CONFLICT {
+                let _ = fs::remove_dir_all(&tomb.path);
+            }
+        }
+
         if guard.active_identity == id || guard.active_identity.is_empty() {
             let (new_active, _) = resolve_active_in(&self.root_dir, &dir, "");
             guard.active_identity = new_active;
             guard.generation += 1;
         }
         Ok(())
+    }
+
+    fn discover_server_scopes(&self, extra: &[ServerScope]) -> Vec<ServerScope> {
+        let mut pins = Vec::new();
+        if let Ok(raw) = fs::read(self.root_dir.join("known_servers.json"))
+            && let Ok(map) = decode_known_servers(&raw)
+        {
+            pins.extend(map);
+        }
+        let mut plain_addrs = Vec::new();
+        if let Ok(raw) = fs::read(self.root_dir.join("settings.json")) {
+            let s = decode_settings_json(&raw);
+            for b in s.bookmarks {
+                plain_addrs.push(b.addr);
+            }
+            for r in s.recents {
+                plain_addrs.push(r.addr);
+            }
+        }
+        let extra_pairs: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|s| (s.canonical.as_str(), s.fingerprint.as_str()))
+            .collect();
+        collect_server_scopes(&pins, extra_pairs, plain_addrs.iter().map(String::as_str))
+    }
+
+    /// Exports identity `id` to `dest` as a portable plaintext backup and
+    /// stamps `exported_at` on the live file under the manager's mutation lock.
+    pub fn export_identity(&self, id: &str, dest: &Path) -> Result<(), String> {
+        let (path, loaded) = {
+            let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let path = self.path_for(id)?;
+            let loaded = load_identity_at_strict(&path, self.protector.as_ref())?;
+            (path, loaded)
+        };
+        let mut out = loaded.clone();
+        out.protection.clear();
+        out.exported_at = unix_now();
+        let raw = Zeroizing::new(serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?);
+        write_private_file_atomic(dest, &raw).map_err(|e| e.to_string())?;
+        self.stamp_identity_exported(&path, &loaded, out.exported_at)
+    }
+
+    /// Serializes `exported_at` read, UID comparison, and write under the
+    /// manager's mutation lock so a concurrent reset or delete cannot be
+    /// overwritten or recreated.
+    pub fn stamp_identity_exported(
+        &self,
+        src: &Path,
+        exported: &Identity,
+        at: i64,
+    ) -> Result<(), String> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let wanted = guard.protection_mode != "off";
+        stamp_identity_exported(src, exported, at, self.protector.as_ref(), wanted)
     }
 
     /// Reports whether the active identity has never been exported (`exported_at == 0`).
@@ -1028,4 +1240,67 @@ fn format_unix_timestamp(secs: i64) -> String {
     let fmt = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
     dt.format(&fmt)
         .unwrap_or_else(|_| "1970-01-01 00:00:00".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity_local_data::{
+        dm_pin_owner_tag, dm_pin_path_for, local_server_owner, local_tombs,
+    };
+
+    #[test]
+    fn delete_identity_rollback_restores_local_data_on_commit_failure() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let root = std::env::temp_dir().join(format!("noxa-id-rollback-{}", hex::encode(rnd)));
+        fs::create_dir_all(&root).unwrap();
+
+        let mgr = IdentityManager::new(&root, "", "off", None);
+        let _ = mgr.list_identities();
+        let work_id = mgr.create_identity("Work").unwrap();
+        let work_path = mgr.identities_dir().join(format!("{work_id}.json"));
+        let loaded =
+            load_identity_at_strict(&work_path, &crate::keyprotect::NoopKeyProtector).unwrap();
+        let (x_pub, _) = loaded.x25519().unwrap();
+        let ed_pub = noxa_auth::load_public_key(&loaded.public_key).unwrap();
+
+        let scope = ServerScope {
+            canonical: "noxa.example:7700".to_string(),
+            fingerprint: "aa11".to_string(),
+        };
+        let owner = hex::encode(local_server_owner(
+            x_pub,
+            &scope.canonical,
+            &scope.fingerprint,
+        ));
+        let outbox_file = root.join("outbox").join(format!("{owner}.sealed"));
+        let pin_file = dm_pin_path_for(&root, &ed_pub, &scope.canonical, "peer-a");
+        for p in [&outbox_file, &pin_file] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, format!(r#"{{"owner":"{}"}}"#, dm_pin_owner_tag(&ed_pub))).unwrap();
+        }
+
+        let err = mgr
+            .delete_identity_with_commit(
+                &work_id,
+                true,
+                &[scope],
+                &[],
+                &["peer-a".to_string()],
+                |_| Err(io::Error::other("injected remove failure")),
+            )
+            .unwrap_err();
+        assert!(err.contains("injected remove failure"), "{err}");
+        assert!(outbox_file.exists(), "outbox must be restored on rollback");
+        assert!(pin_file.exists(), "pin must be restored on rollback");
+        assert!(
+            work_path.exists(),
+            "identity file must remain on commit failure"
+        );
+        assert!(local_tombs(&mgr.local_deletion_base(), None).is_empty());
+        assert!(!mgr.deletion_fence().is_deleted(&loaded.public_key));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

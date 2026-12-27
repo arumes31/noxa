@@ -150,22 +150,40 @@ pub(crate) fn is_local_file_name(name: &Path) -> bool {
 /// Lexically cleans a path like Go's `filepath.Clean` (collapsing `.` and `..`
 /// where possible without touching the filesystem).
 pub(crate) fn clean_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    let mut has_root = false;
     for comp in path.components() {
         match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
+            Component::Prefix(_) => {
+                stack.push(comp);
             }
-            other => out.push(other),
+            Component::RootDir => {
+                has_root = true;
+                stack.push(comp);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir) => {
+                    // Ignore `..` immediately after root (`/..` -> `/`, `C:\..` -> `C:\`).
+                }
+                _ if !has_root => {
+                    // Relative path: preserve leading/unresolved `..` segments.
+                    stack.push(Component::ParentDir);
+                }
+                _ => {}
+            },
+            Component::Normal(_) => {
+                stack.push(comp);
+            }
         }
     }
-    if out.as_os_str().is_empty() {
+    if stack.is_empty() {
         PathBuf::from(".")
     } else {
-        out
+        stack.into_iter().collect()
     }
 }
 
@@ -212,5 +230,30 @@ pub fn user_config_dir() -> io::Result<PathBuf> {
             io::ErrorKind::NotFound,
             "neither $XDG_CONFIG_HOME nor $HOME are defined",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_path_matches_filepath_clean() {
+        assert_eq!(clean_path(Path::new("../../a")), PathBuf::from("../../a"));
+        assert_eq!(
+            clean_path(Path::new("../../../a")),
+            PathBuf::from("../../../a")
+        );
+        assert_eq!(
+            clean_path(Path::new("../../secret.json")),
+            PathBuf::from("../../secret.json")
+        );
+        assert_eq!(clean_path(Path::new("/a/../../b")), PathBuf::from("/b"));
+        assert_eq!(clean_path(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(clean_path(Path::new("a/../b")), PathBuf::from("b"));
+        assert_eq!(clean_path(Path::new("a/..")), PathBuf::from("."));
+        assert_eq!(clean_path(Path::new(".")), PathBuf::from("."));
+        assert_eq!(clean_path(Path::new("")), PathBuf::from("."));
+        assert_eq!(clean_path(Path::new("a/../../b")), PathBuf::from("../b"));
     }
 }

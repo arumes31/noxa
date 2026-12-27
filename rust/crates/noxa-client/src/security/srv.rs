@@ -113,6 +113,12 @@ where
             return Err(format!("invalid noxa SRV record for {host}"));
         }
         let target = rec.target.strip_suffix('.').unwrap_or(&rec.target);
+        if target.is_empty()
+            || target == "."
+            || target.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!("invalid noxa SRV record for {host}"));
+        }
         addresses.push(join_host_port(target, &rec.port.to_string()));
     }
     Ok((addresses, trust_addr))

@@ -77,10 +77,17 @@ pub struct HotkeySpec {
 }
 
 /// Parses a canonical hotkey spec such as `"Space"`, `"Ctrl+M"`, or
-/// `"Ctrl+Shift+F5"` matching Go's `parseHotkeySpec` on non-Windows targets.
+/// `"Ctrl+Shift+F5"` using the current target OS key table (matching Go's
+/// `parseHotkeySpec`: includes Windows physical punctuation keys on Windows).
 /// Empty specs return an error; see [`validate_hotkey_spec`] to accept empty
 /// specs as an explicit unbind.
 pub fn parse_hotkey_spec(spec: &str) -> Result<HotkeySpec, String> {
+    parse_hotkey_spec_with_mode(spec, cfg!(target_os = "windows"))
+}
+
+/// Parses a canonical hotkey spec using the non-Windows (POSIX) key table
+/// (`hotkeyspec_other.go`).
+pub fn parse_hotkey_spec_posix(spec: &str) -> Result<HotkeySpec, String> {
     parse_hotkey_spec_with_mode(spec, false)
 }
 

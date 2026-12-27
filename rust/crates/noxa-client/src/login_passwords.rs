@@ -2,25 +2,35 @@
 //! (port of `client/login_passwords.go` and `client/login_memory.go`).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::fs_util::{open_parent_root, write_private_file_atomic};
 use crate::keyprotect::KeyProtector;
 
 /// Account and optional server password pair. Never serialized into `Settings`
 /// or returned to a frontend.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct LoginPasswords {
     #[serde(default)]
     pub password: String,
     #[serde(default)]
     pub server_password: String,
+}
+
+impl fmt::Debug for LoginPasswords {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginPasswords")
+            .field("password", &"[REDACTED]")
+            .field("server_password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl LoginPasswords {
@@ -168,15 +178,17 @@ impl LoginPasswordStore {
         if passwords.is_empty() {
             return self.remove(addr, nickname);
         }
-        let mut raw = serde_json::to_vec(&LoginPasswordEnvelope {
-            addr: addr.to_string(),
-            nickname: nickname.to_string(),
-            passwords: passwords.clone(),
-        })
-        .map_err(|e| e.to_string())?;
-        let protect_res = self.protector.protect(&raw);
-        raw.zeroize();
-        let blob = protect_res
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&LoginPasswordEnvelope {
+                addr: addr.to_string(),
+                nickname: nickname.to_string(),
+                passwords: passwords.clone(),
+            })
+            .map_err(|e| e.to_string())?,
+        );
+        let blob = self
+            .protector
+            .protect(&raw)
             .map_err(|_| "OS password protection failed; passwords were not saved".to_string())?;
         write_private_file_atomic(&self.path(addr, nickname), &blob).map_err(|e| e.to_string())
     }
@@ -212,7 +224,7 @@ pub struct LoginPasswordStatus {
 }
 
 /// Login parameters passed from the frontend (`client/login_memory.go`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct LoginRequest {
     #[serde(default)]
     pub bookmark: String,
@@ -234,8 +246,24 @@ pub struct LoginRequest {
     pub use_saved_server: bool,
 }
 
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("bookmark", &self.bookmark)
+            .field("addr", &self.addr)
+            .field("nickname", &self.nickname)
+            .field("display_name", &self.display_name)
+            .field("password", &"[REDACTED]")
+            .field("server_password", &"[REDACTED]")
+            .field("remember_passwords", &self.remember_passwords)
+            .field("use_saved_account", &self.use_saved_account)
+            .field("use_saved_server", &self.use_saved_server)
+            .finish()
+    }
+}
+
 /// Resolved credentials + revision token produced before dialing a login.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PreparedLogin {
     pub addr: String,
     pub nickname: String,
@@ -245,6 +273,21 @@ pub struct PreparedLogin {
     pub remember_passwords: bool,
     scope_key: String,
     revision: u64,
+}
+
+impl fmt::Debug for PreparedLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedLogin")
+            .field("addr", &self.addr)
+            .field("nickname", &self.nickname)
+            .field("display_name", &self.display_name)
+            .field("bookmark", &self.bookmark)
+            .field("passwords", &"[REDACTED]")
+            .field("remember_passwords", &self.remember_passwords)
+            .field("scope_key", &self.scope_key)
+            .field("revision", &self.revision)
+            .finish()
+    }
 }
 
 /// Coordinates saved login password lookup, forget-while-connecting revision
@@ -309,15 +352,15 @@ impl LoginCredentialManager {
 
     /// Validates a [`LoginRequest`] and resolves any `use_saved_*` flags from
     /// the OS-protected store without exposing secrets to the frontend.
-    pub fn prepare_login(&self, request: LoginRequest) -> Result<PreparedLogin, String> {
+    pub fn prepare_login(&self, mut request: LoginRequest) -> Result<PreparedLogin, String> {
         let addr = request.addr.trim().to_string();
         let nickname = request.nickname.trim().to_string();
         if addr.is_empty() || nickname.is_empty() || addr.len() > 2048 || nickname.len() > 256 {
             return Err("server address and account / guest name are required".to_string());
         }
         let mut passwords = LoginPasswords {
-            password: request.password,
-            server_password: request.server_password,
+            password: std::mem::take(&mut request.password),
+            server_password: std::mem::take(&mut request.server_password),
         };
         let scope_key = login_password_key(&addr, &nickname);
         let guard = self.revisions.lock().unwrap_or_else(|e| e.into_inner());
@@ -340,8 +383,8 @@ impl LoginCredentialManager {
         Ok(PreparedLogin {
             addr,
             nickname,
-            display_name: request.display_name,
-            bookmark: request.bookmark,
+            display_name: std::mem::take(&mut request.display_name),
+            bookmark: std::mem::take(&mut request.bookmark),
             passwords,
             remember_passwords: request.remember_passwords,
             scope_key,

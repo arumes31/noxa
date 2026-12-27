@@ -3,6 +3,7 @@
 //! and tombstone helpers from `client/ratchet_tombstone.go`).
 
 use std::collections::{BTreeSet, HashSet};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -213,12 +214,19 @@ impl LocalTomb {
         }
     }
 
-    /// Moves existing `paths` of `kind` into the tombstone, writing the updated
-    /// manifest atomically before moving files.
+    /// Moves existing `paths` of `kind` into the tombstone, validating that
+    /// every path is absolute and writing the updated manifest atomically
+    /// before moving files.
     pub fn move_files(&mut self, kind: &str, paths: &[PathBuf]) -> io::Result<()> {
         let mut batch = Vec::new();
         let mut seen = HashSet::new();
         for p in paths {
+            if !p.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("tombstone path must be absolute: {}", p.display()),
+                ));
+            }
             if !seen.insert(p.clone()) {
                 continue;
             }
@@ -417,7 +425,11 @@ pub fn live_ratchet_keys(identities_dir: &Path) -> (HashSet<String>, bool) {
         return (keys, false);
     };
     let mut complete = true;
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            complete = false;
+            continue;
+        };
         let Ok(ft) = entry.file_type() else {
             complete = false;
             continue;
@@ -560,7 +572,7 @@ pub fn owned_dm_pins(root: &Path, local: &[u8]) -> Vec<PathBuf> {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_dir() {
+        if !ft.is_file() {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -580,11 +592,50 @@ pub fn owned_dm_pins(root: &Path, local: &[u8]) -> Vec<PathBuf> {
     out
 }
 
+/// Structured error from [`tombstone_identity_local_data`].
+/// If partial moves occurred and automatic rollback failed, `tomb_dir` holds
+/// the tombstone directory path so callers or a startup sweep can finish
+/// restoring it; otherwise `tomb_dir` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TombstoneError {
+    pub tomb_dir: Option<PathBuf>,
+    pub message: String,
+}
+
+impl fmt::Display for TombstoneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TombstoneError {}
+
+fn rollback_partial_tombstone(tomb: &LocalTomb, cause: String) -> TombstoneError {
+    if tomb.manifest.entries.is_empty() {
+        let _ = fs::remove_dir_all(&tomb.dir);
+        return TombstoneError {
+            tomb_dir: None,
+            message: cause,
+        };
+    }
+    match restore_local_tomb(&tomb.dir) {
+        Ok(()) => TombstoneError {
+            tomb_dir: None,
+            message: cause,
+        },
+        Err(restore_err) => TombstoneError {
+            tomb_dir: Some(tomb.dir.clone()),
+            message: format!("{cause}; rollback failed: {restore_err}"),
+        },
+    }
+}
+
 /// Moves an identity's per-server local files (outbox, saved-messages,
 /// chat-tab-layout), explicit DM history files, and contact pins into a fresh
 /// `.deleted-<nonce>` tombstone directory under `<data_root>/identity-deletion/`.
 /// Returns `Ok(Some(tomb_dir))` when at least one file was moved, or `Ok(None)`
-/// when nothing existed.
+/// when nothing existed. On partial failure, already-moved files are rolled
+/// back via [`restore_local_tomb`] so partial moves are never stranded.
 pub fn tombstone_identity_local_data(
     data_root: &Path,
     pin_root: &Path,
@@ -592,10 +643,13 @@ pub fn tombstone_identity_local_data(
     scopes: &[ServerScope],
     dm_log_paths: &[PathBuf],
     dm_peers: &[String],
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, TombstoneError> {
     let base = data_root.join(IDENTITY_LOCAL_BASE_NAME);
     let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    getrandom::fill(&mut nonce).map_err(|e| TombstoneError {
+        tomb_dir: None,
+        message: e.to_string(),
+    })?;
     let tomb_dir = base.join(format!(
         "{}{}{}",
         ratchet_store_key(&id.public_key),
@@ -604,9 +658,10 @@ pub fn tombstone_identity_local_data(
     ));
     let mut tomb = LocalTomb::new(tomb_dir);
 
-    if !dm_log_paths.is_empty() {
-        tomb.move_files(LOCAL_KIND_DM_HISTORY, dm_log_paths)
-            .map_err(|e| e.to_string())?;
+    if !dm_log_paths.is_empty()
+        && let Err(e) = tomb.move_files(LOCAL_KIND_DM_HISTORY, dm_log_paths)
+    {
+        return Err(rollback_partial_tombstone(&tomb, e.to_string()));
     }
 
     if let Ok((x_pub, _)) = id.x25519() {
@@ -628,12 +683,15 @@ pub fn tombstone_identity_local_data(
                     .join(format!("{layout}.sealed")),
             );
         }
-        tomb.move_files(LOCAL_KIND_OUTBOX, &outbox)
-            .map_err(|e| e.to_string())?;
-        tomb.move_files(LOCAL_KIND_SAVED, &saved)
-            .map_err(|e| e.to_string())?;
-        tomb.move_files(LOCAL_KIND_TAB_LAYOUT, &layouts)
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = tomb.move_files(LOCAL_KIND_OUTBOX, &outbox) {
+            return Err(rollback_partial_tombstone(&tomb, e.to_string()));
+        }
+        if let Err(e) = tomb.move_files(LOCAL_KIND_SAVED, &saved) {
+            return Err(rollback_partial_tombstone(&tomb, e.to_string()));
+        }
+        if let Err(e) = tomb.move_files(LOCAL_KIND_TAB_LAYOUT, &layouts) {
+            return Err(rollback_partial_tombstone(&tomb, e.to_string()));
+        }
     }
 
     if let Ok(local_pub) = noxa_auth::load_public_key(&id.public_key) {
@@ -645,8 +703,9 @@ pub fn tombstone_identity_local_data(
             }
         }
         pins.extend(owned_dm_pins(pin_root, &local_pub));
-        tomb.move_files(LOCAL_KIND_CONTACT_PIN, &pins)
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = tomb.move_files(LOCAL_KIND_CONTACT_PIN, &pins) {
+            return Err(rollback_partial_tombstone(&tomb, e.to_string()));
+        }
     }
 
     if tomb.manifest.entries.is_empty() {

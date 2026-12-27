@@ -23,7 +23,7 @@ use noxa_client::identity::{
     stamp_identity_exported, validate_identity_id,
 };
 use noxa_client::identity_local_data::{
-    DeletionFence, LocalTomb, RATCHET_CONFLICT, RATCHET_ERASING, RATCHET_TOMBSTONE,
+    DeletionFence, LocalTomb, RATCHET_CONFLICT, RATCHET_ERASING, RATCHET_TOMBSTONE, ServerScope,
     chat_tab_layout_name, collect_server_scopes, dm_pin_owner_tag, dm_pin_path_for,
     erase_committed_tombstone, finish_identity_local_deletion, live_ratchet_keys,
     local_server_owner, local_tombs, owned_dm_pins, ratchet_store_key, read_local_tomb,
@@ -38,8 +38,8 @@ use noxa_client::security::download::{
 };
 use noxa_client::security::external_url::external_url;
 use noxa_client::security::hotkeyspec::{
-    Key, Modifier, parse_hotkey_spec, parse_hotkey_spec_windows, scanned_character_key,
-    validate_hotkey_spec,
+    Key, Modifier, parse_hotkey_spec, parse_hotkey_spec_posix, parse_hotkey_spec_windows,
+    scanned_character_key, validate_hotkey_spec,
 };
 use noxa_client::security::log_redaction::redact_log_secrets;
 use noxa_client::security::logrotate::{
@@ -369,7 +369,11 @@ fn settings_defaults_migrations_normalization_and_validation() {
     assert_eq!(bounded_emoji_list(&["a".into(), "b".into()], 1), vec!["a"]);
     assert!(valid_overlay_color("#43C798"));
     assert!(!valid_overlay_color("43c798"));
+    assert!(!valid_overlay_color("#+12345"));
+    assert!(!valid_overlay_color("#-12345"));
     assert_eq!(overlay_blue_color(180), "#36e0e0");
+    assert_eq!(overlay_blue_color(-1000), "#36ffe0");
+    assert_eq!(overlay_blue_color(1000), "#3600e0");
 
     // Validation errors.
     let mut bad = default_settings();
@@ -379,6 +383,11 @@ fn settings_defaults_migrations_normalization_and_validation() {
         "volume must be 0..200"
     );
     bad.volume = 100;
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        bad.vad_threshold = non_finite;
+        assert!(validate_settings(&bad).is_err(), "vad={non_finite}");
+    }
+    bad.vad_threshold = 50.0;
     bad.hotkey_ptt = "Hyper+X".to_string();
     assert!(
         validate_settings(&bad)
@@ -500,7 +509,7 @@ fn bookmark_export_strips_secrets_and_attaches_only_with_opt_in() {
     assert!(!is_credential_key("color"));
     assert!(!is_credential_key("password123"));
 
-    let input = r##"{"format":"noxa-bookmarks","version":1,"bookmarks":[{"name":"Home","addr":"voice.example:12333","nickname":"dan","password":"hunter2","server_password":"x","token":"abc","nested":{"api_key":"k","color":"#fff"},"pw":"p","spw":"s"}]}"##;
+    let input = r##"{"format":"noxa-bookmarks","version":1,"api_key":"top-secret","meta":{"token":"nested-secret","version":2},"bookmarks":[{"name":"Home","addr":"voice.example:12333","nickname":"dan","password":"hunter2","server_password":"x","token":"abc","nested":{"api_key":"k","color":"#fff"},"pw":"p","spw":"s"}]}"##;
     let raw = prepare_bookmark_export::<fn(&str, &str) -> Result<LoginPasswords, String>>(
         input,
         false,
@@ -510,6 +519,8 @@ fn bookmark_export_strips_secrets_and_attaches_only_with_opt_in() {
     let text = String::from_utf8(raw).unwrap();
     for forbidden in [
         "hunter2",
+        "top-secret",
+        "nested-secret",
         "\"password\"",
         "server_password",
         "\"token\"",
@@ -521,6 +532,7 @@ fn bookmark_export_strips_secrets_and_attaches_only_with_opt_in() {
     }
     assert!(text.contains("\"include_credentials\": false"));
     assert!(text.contains("#fff"));
+    assert!(text.contains("\"version\": 2"));
 
     let input2 = r#"{"format":"noxa-bookmarks","version":1,"bookmarks":[{"name":"A","addr":"a.example","nickname":"dan"},{"name":"B","addr":"b.example","nickname":"dan"},{"name":"guest","addr":"c.example"}]}"#;
     let raw2 = prepare_bookmark_export(
@@ -654,12 +666,15 @@ fn login_passwords_protection_scoping_and_forget_race() {
 
     let prepared = mgr
         .prepare_login(LoginRequest {
+            bookmark: String::new(),
             addr: "one:12333".to_string(),
             nickname: "Alice".to_string(),
+            display_name: String::new(),
+            password: String::new(),
+            server_password: String::new(),
+            remember_passwords: true,
             use_saved_account: true,
             use_saved_server: true,
-            remember_passwords: true,
-            ..Default::default()
         })
         .unwrap();
     assert_eq!(prepared.passwords, first);
@@ -933,6 +948,35 @@ fn external_url_allowlist() {
         ),
         ("HTTP://example.com", Some("http://example.com")),
         ("http://[::1]:8080/", Some("http://[::1]:8080/")),
+        (
+            "http://[fe80::1%25eth0]:8080/",
+            Some("http://[fe80::1%25eth0]:8080/"),
+        ),
+        (
+            "https://example.com/hello world?q=a b#frag \"x\"",
+            Some("https://example.com/hello%20world?q=a b#frag%20%22x%22"),
+        ),
+        (
+            "https://example.com/café?a=1#héllo",
+            Some("https://example.com/caf%C3%A9?a=1#h%C3%A9llo"),
+        ),
+        (
+            "https://example.com/%2Ffoo",
+            Some("https://example.com/%2Ffoo"),
+        ),
+        (
+            r#"https://example.com/a"b<c>d\e"#,
+            Some("https://example.com/a%22b%3Cc%3Ed%5Ce"),
+        ),
+        ("https://   /path", None),
+        (r"https://evil.com\@trusted.com", None),
+        ("https://bad host.example/", None),
+        ("https://example.com foo", None),
+        ("https://example.com\"foo/", None),
+        ("https://[not an ip]/", None),
+        ("https://[notanip]/", None),
+        ("https://user name@example.com/path", None),
+        ("https://example.com/path#bad%ZZ", None),
         ("file:///C:/Windows/calc.exe", None),
         (r"\\host\share\x.exe", None),
         ("ms-settings:", None),
@@ -1025,6 +1069,7 @@ fn log_redaction_and_daily_log_rotation() {
         "client",
         ".log"
     ));
+    assert!(!is_rotated_log_name("a-b", "a", "-b"));
 
     let dir = TempDir::new("logrot");
     let clock = Arc::new(Mutex::new(
@@ -1182,6 +1227,20 @@ fn srv_and_hotkeyspec_and_session_helpers() {
         })
         .is_err()
     );
+    for bad_target in ["..", "bad host.example.", "bad\nhost.example."] {
+        assert!(
+            resolve_server_addresses("voice.example", |_, _, _| {
+                Ok(vec![Some(SrvRecord {
+                    target: bad_target.to_string(),
+                    port: 12333,
+                    priority: 0,
+                    weight: 0,
+                })])
+            })
+            .is_err(),
+            "target={bad_target:?}"
+        );
+    }
 
     // Hotkeys
     let parsed = parse_hotkey_spec("Ctrl+M").unwrap();
@@ -1190,9 +1249,18 @@ fn srv_and_hotkeyspec_and_session_helpers() {
     assert!(validate_hotkey_spec("").is_ok());
     assert!(validate_hotkey_spec("Ctrl+Shift+F24").is_ok());
     assert!(validate_hotkey_spec("Ctrl+Banana").is_err());
+    assert!(parse_hotkey_spec_posix("Backquote").is_err());
     assert_eq!(
         parse_hotkey_spec_windows("Backquote").unwrap().key,
         Key::PhysicalScan(0x29)
+    );
+    assert_eq!(
+        parse_hotkey_spec_windows("Minus").unwrap().key,
+        Key::PhysicalScan(0x0C)
+    );
+    assert_eq!(
+        validate_hotkey_spec("Backquote").is_ok(),
+        cfg!(target_os = "windows")
     );
     assert_eq!(
         scanned_character_key((1 << 8) | 0x31),
@@ -1269,9 +1337,13 @@ fn srv_and_hotkeyspec_and_session_helpers() {
         pending: false,
     };
     assert!(validate_spoken_name_response("c7", "de", valid_clip.clone()).is_ok());
-    let mut bad_clip = valid_clip;
+    let mut bad_clip = valid_clip.clone();
     bad_clip.data_base64 = BASE64_STD.encode(b"<html>");
     assert!(validate_spoken_name_response("c7", "de", bad_clip).is_err());
+    let mut oversized_clip = valid_clip;
+    oversized_clip.data_base64 = "A"
+        .repeat(noxa_client::security::session_helpers::MAX_SPOKEN_NAME_BYTES.div_ceil(3) * 4 + 4);
+    assert!(validate_spoken_name_response("c7", "de", oversized_clip).is_err());
     let pending = validate_spoken_name_response(
         "c7",
         "de",
@@ -1322,4 +1394,324 @@ fn srv_and_hotkeyspec_and_session_helpers() {
         BTreeMap::<String, String>::new(),
         UNIX_EPOCH,
     );
+}
+
+#[test]
+fn delete_identity_erases_local_data_and_reimport_stays_empty() {
+    let dir = TempDir::new("id-delete-local");
+    let root = dir.path();
+    let mock = MockProtector::new(true);
+
+    // Pin a server in known_servers.json so IdentityManager discovers it too.
+    let ks = KnownServers::load_at(root.join("known_servers.json"));
+    ks.trust("noxa.example:7700", "aa11").unwrap();
+
+    let mgr = IdentityManager::new(root, "", "off", Some(mock.clone()));
+    let initial = mgr.list_identities();
+    assert_eq!(initial.len(), 1);
+    let other_id = mgr.create_identity("Other").unwrap();
+
+    let mine_path = mgr.identities_dir().join("default.json");
+    let other_path = mgr.identities_dir().join(format!("{other_id}.json"));
+    let mine = load_identity_at_strict(&mine_path, mock.as_ref()).unwrap();
+    let theirs = load_identity_at_strict(&other_path, mock.as_ref()).unwrap();
+
+    let create_local_files = |id: &Identity| -> (Vec<PathBuf>, PathBuf) {
+        let (x_pub, _) = id.x25519().unwrap();
+        let ed_pub = noxa_auth::load_public_key(&id.public_key).unwrap();
+        let owner = hex::encode(local_server_owner(x_pub, "noxa.example:7700", "aa11"));
+        let layout = hex::encode(chat_tab_layout_name(x_pub, "noxa.example:7700", "aa11"));
+        let dm_log = root.join("dmhistory").join(format!("{owner}.vcxdm"));
+        let outbox = root.join("outbox").join(format!("{owner}.sealed"));
+        let saved = root.join("saved-messages").join(format!("{owner}.json"));
+        let tab = root
+            .join("chat-tab-layout")
+            .join(format!("{layout}.sealed"));
+        let pin = dm_pin_path_for(root, &ed_pub, "noxa.example:7700", "peer-a");
+        let all = vec![dm_log.clone(), outbox, saved, tab, pin];
+        for p in &all {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, format!(r#"{{"owner":"{}"}}"#, dm_pin_owner_tag(&ed_pub))).unwrap();
+        }
+        (all, dm_log)
+    };
+
+    let (mine_files, mine_dm) = create_local_files(&mine);
+    let (their_files, _) = create_local_files(&theirs);
+
+    // Delete `default`: erases its local data, leaves `other`'s intact, sets deletion fence.
+    mgr.delete_identity_with_local_data("default", true, &[], &[mine_dm], &["peer-a".to_string()])
+        .unwrap();
+    for p in &mine_files {
+        assert!(
+            !p.exists(),
+            "deleted identity file must be gone: {}",
+            p.display()
+        );
+    }
+    for p in &their_files {
+        assert!(
+            p.exists(),
+            "other identity file must survive: {}",
+            p.display()
+        );
+    }
+    assert!(local_tombs(&mgr.local_deletion_base(), None).is_empty());
+    assert!(mgr.deletion_fence().is_deleted(&mine.public_key));
+
+    // Simulate a crash-after-commit leftover tombstone for `mine` before re-import.
+    let leftover = mgr.local_deletion_base().join(format!(
+        "{}{}leftover",
+        ratchet_store_key(&mine.public_key),
+        RATCHET_TOMBSTONE
+    ));
+    fs::create_dir_all(&leftover).unwrap();
+
+    // Corrupting another identity file makes liveness incomplete -> re-import must refuse.
+    let corrupt_path = mgr.identities_dir().join("corrupt.json");
+    fs::write(&corrupt_path, b"{broken").unwrap();
+    assert!(
+        mgr.adopt_imported_identity(mine.clone(), "default.json")
+            .is_err()
+    );
+    assert!(
+        leftover.exists(),
+        "tombstone must be preserved when liveness is incomplete"
+    );
+    fs::remove_file(&corrupt_path).unwrap();
+
+    // With complete liveness, re-importing `mine` finishes/erases the leftover tombstone
+    // and lifts the fence without resurrecting old local data.
+    let reimported_id = mgr
+        .adopt_imported_identity(mine.clone(), "default.json")
+        .unwrap();
+    assert!(!reimported_id.is_empty());
+    assert!(
+        !leftover.exists(),
+        "re-import must erase leftover tombstone"
+    );
+    assert!(!mgr.deletion_fence().is_deleted(&mine.public_key));
+    for p in &mine_files {
+        assert!(
+            !p.exists(),
+            "re-import must not resurrect deleted local data: {}",
+            p.display()
+        );
+    }
+    for p in &their_files {
+        assert!(
+            p.exists(),
+            "other identity data must remain intact: {}",
+            p.display()
+        );
+    }
+}
+
+#[test]
+fn tombstone_rejects_relative_paths_rolls_back_and_skips_pin_symlinks() {
+    let dir = TempDir::new("tomb-safety");
+    let root = dir.path();
+
+    // 1. LocalTomb::move_files rejects relative paths before moving anything.
+    let abs_file = root.join("keep.sealed");
+    fs::write(&abs_file, b"important").unwrap();
+    let tomb_dir = root.join("identity-deletion").join("key.deleted-rel");
+    let mut tomb = LocalTomb::new(&tomb_dir);
+    let err = tomb
+        .move_files(
+            "outbox",
+            &[abs_file.clone(), PathBuf::from("relative.sealed")],
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        abs_file.exists(),
+        "existing absolute file must not be moved on validation error"
+    );
+    assert!(!tomb_dir.exists());
+
+    // 2. Partial failure in tombstone_identity_local_data rolls back earlier batches.
+    let id = Identity::generate("partial").unwrap();
+    let dm_log = root.join("dmhistory").join("chat.vcxdm");
+    fs::create_dir_all(dm_log.parent().unwrap()).unwrap();
+    fs::write(&dm_log, b"history").unwrap();
+    let relative_pin_root = PathBuf::from("relative-pin-root");
+    let scopes = vec![ServerScope {
+        canonical: "noxa.example:7700".to_string(),
+        fingerprint: "aa11".to_string(),
+    }];
+    let err = tombstone_identity_local_data(
+        root,
+        &relative_pin_root,
+        &id,
+        &scopes,
+        std::slice::from_ref(&dm_log),
+        &["peer-a".to_string()],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.tomb_dir, None,
+        "rollback should leave no stranded tombstone"
+    );
+    assert!(
+        dm_log.exists(),
+        "dm_log moved in step 1 must be restored on step 2 failure"
+    );
+    assert!(local_tombs(&root.join("identity-deletion"), None).is_empty());
+
+    // 3. owned_dm_pins ignores symlinks inside dm-identities/ (Unix).
+    #[cfg(unix)]
+    {
+        let ed_pub = noxa_auth::load_public_key(&id.public_key).unwrap();
+        let outside = root.join("outside-secret.json");
+        fs::write(
+            &outside,
+            format!(r#"{{"owner":"{}"}}"#, dm_pin_owner_tag(&ed_pub)),
+        )
+        .unwrap();
+        let pins_dir = root.join("dm-identities");
+        fs::create_dir_all(&pins_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, pins_dir.join("escape.json")).unwrap();
+        assert!(
+            owned_dm_pins(root, &ed_pub).is_empty(),
+            "symlinks inside dm-identities/ must never be followed"
+        );
+    }
+
+    // 4. live_ratchet_keys marks complete=false when an identity file is corrupt.
+    let ids_dir = root.join("identities");
+    fs::create_dir_all(&ids_dir).unwrap();
+    fs::write(ids_dir.join("broken.json"), b"{not-json").unwrap();
+    let (keys, complete) = live_ratchet_keys(&ids_dir);
+    assert!(keys.is_empty());
+    assert!(!complete);
+}
+
+#[test]
+fn stamp_identity_exported_serialized_against_concurrent_reset_and_delete() {
+    let dir = TempDir::new("id-stamp-race");
+    let mock = MockProtector::new(true);
+    let mgr = Arc::new(IdentityManager::new(
+        dir.path(),
+        "",
+        "off",
+        Some(mock.clone()),
+    ));
+    let _ = mgr.list_identities();
+
+    // Race stamp_identity_exported against reset_identity across iterations.
+    for round in 0..8 {
+        let path = mgr.identities_dir().join("default.json");
+        let before = load_identity_at_strict(&path, mock.as_ref()).unwrap();
+        let old_uid = before.unique_id().unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let m1 = Arc::clone(&mgr);
+        let b1 = Arc::clone(&barrier);
+        let p1 = path.clone();
+        let exp1 = before.clone();
+        let t_stamp = std::thread::spawn(move || {
+            b1.wait();
+            let _ = m1.stamp_identity_exported(&p1, &exp1, 1_700_000_000 + round);
+        });
+
+        let m2 = Arc::clone(&mgr);
+        let b2 = Arc::clone(&barrier);
+        let uid2 = old_uid.clone();
+        let t_reset = std::thread::spawn(move || {
+            b2.wait();
+            m2.reset_identity("default", &uid2).unwrap();
+        });
+
+        t_stamp.join().unwrap();
+        t_reset.join().unwrap();
+
+        let after = load_identity_at_strict(&path, mock.as_ref()).unwrap();
+        assert_ne!(
+            after.unique_id().unwrap(),
+            old_uid,
+            "stale export stamp must never overwrite reset key"
+        );
+        assert_eq!(
+            after.exported_at, 0,
+            "stale export stamp must never mark the replacement key as exported"
+        );
+    }
+
+    // Race stamp_identity_exported against delete_identity: deleted file must never be recreated.
+    for round in 0..8 {
+        let name = format!("Temp{round}");
+        let id_stem = mgr.create_identity(&name).unwrap();
+        let path = mgr.identities_dir().join(format!("{id_stem}.json"));
+        let loaded = load_identity_at_strict(&path, mock.as_ref()).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let m1 = Arc::clone(&mgr);
+        let b1 = Arc::clone(&barrier);
+        let p1 = path.clone();
+        let exp1 = loaded.clone();
+        let t_stamp = std::thread::spawn(move || {
+            b1.wait();
+            let _ = m1.stamp_identity_exported(&p1, &exp1, 1_700_000_100 + round);
+        });
+
+        let m2 = Arc::clone(&mgr);
+        let b2 = Arc::clone(&barrier);
+        let stem2 = id_stem.clone();
+        let t_delete = std::thread::spawn(move || {
+            b2.wait();
+            m2.delete_identity(&stem2, true).unwrap();
+        });
+
+        t_stamp.join().unwrap();
+        t_delete.join().unwrap();
+
+        assert!(
+            !path.exists(),
+            "stale export stamp must never recreate a deleted identity file"
+        );
+    }
+}
+
+#[test]
+fn secret_types_redact_debug_output() {
+    let id = Identity::generate("debug-test").unwrap();
+    let id_dbg = format!("{id:?}");
+    assert!(id_dbg.contains("[REDACTED]"));
+    assert!(!id_dbg.contains(&id.private_key));
+    assert!(!id_dbg.contains(&id.x25519_private));
+
+    let pw = LoginPasswords {
+        password: "super-secret-account-pw".to_string(),
+        server_password: "super-secret-server-pw".to_string(),
+    };
+    let pw_dbg = format!("{pw:?}");
+    assert!(pw_dbg.contains("[REDACTED]"));
+    assert!(!pw_dbg.contains("super-secret-account-pw"));
+    assert!(!pw_dbg.contains("super-secret-server-pw"));
+
+    let req = LoginRequest {
+        bookmark: String::new(),
+        addr: "voice.example:12333".to_string(),
+        nickname: "alice".to_string(),
+        display_name: String::new(),
+        password: "req-account-secret".to_string(),
+        server_password: "req-server-secret".to_string(),
+        remember_passwords: false,
+        use_saved_account: false,
+        use_saved_server: false,
+    };
+    let req_dbg = format!("{req:?}");
+    assert!(req_dbg.contains("[REDACTED]"));
+    assert!(!req_dbg.contains("req-account-secret"));
+    assert!(!req_dbg.contains("req-server-secret"));
+
+    let dir = TempDir::new("dbg-prepared");
+    let store = LoginPasswordStore::new(dir.path(), MockProtector::new(true));
+    let mgr = LoginCredentialManager::new(store);
+    let prepared = mgr.prepare_login(req).unwrap();
+    let prep_dbg = format!("{prepared:?}");
+    assert!(prep_dbg.contains("[REDACTED]"));
+    assert!(!prep_dbg.contains("req-account-secret"));
+    assert!(!prep_dbg.contains("req-server-secret"));
 }

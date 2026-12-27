@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{Map, Value};
+use zeroize::Zeroizing;
 
 use crate::login_passwords::LoginPasswords;
 
@@ -104,15 +105,17 @@ where
     let Some(Value::Array(raw_list)) = payload.remove("bookmarks") else {
         return Err("bookmark export has no bookmark list".to_string());
     };
-    payload.insert(
-        "include_credentials".to_string(),
-        Value::Bool(include_credentials),
-    );
     if !include_credentials {
-        let stripped = strip_credential_fields(Value::Array(raw_list));
-        payload.insert("bookmarks".to_string(), stripped);
-        return serde_json::to_vec_pretty(&Value::Object(payload)).map_err(|e| e.to_string());
+        payload.insert("bookmarks".to_string(), Value::Array(raw_list));
+        let Value::Object(mut stripped_payload) = strip_credential_fields(Value::Object(payload))
+        else {
+            return Err("invalid bookmark export".to_string());
+        };
+        stripped_payload.insert("include_credentials".to_string(), Value::Bool(false));
+        return serde_json::to_vec_pretty(&Value::Object(stripped_payload))
+            .map_err(|e| e.to_string());
     }
+    payload.insert("include_credentials".to_string(), Value::Bool(true));
 
     let mut enriched = Vec::with_capacity(raw_list.len());
     for mut item in raw_list {
@@ -188,7 +191,9 @@ where
     D: FnOnce(&str) -> Result<Option<PathBuf>, String>,
     W: FnOnce(&Path, &[u8]) -> Result<(), String>,
 {
-    let Ok(raw) = prepare_bookmark_export(contents, include_credentials, lookup) else {
+    let Ok(raw) =
+        prepare_bookmark_export(contents, include_credentials, lookup).map(Zeroizing::new)
+    else {
         return BookmarkExportOutcome::Error;
     };
     let Ok(chosen) = dialog(DEFAULT_BOOKMARK_EXPORT_FILENAME) else {

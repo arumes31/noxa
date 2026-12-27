@@ -33,11 +33,11 @@ pub use identity_local_data::{
     IDENTITY_LOCAL_BASE_NAME, IDENTITY_LOCAL_MANIFEST, LOCAL_KIND_CONTACT_PIN,
     LOCAL_KIND_DM_HISTORY, LOCAL_KIND_OUTBOX, LOCAL_KIND_SAVED, LOCAL_KIND_TAB_LAYOUT, LocalTomb,
     LocalTombEntry, LocalTombManifest, RATCHET_CONFLICT, RATCHET_ERASING, RATCHET_TOMBSTONE,
-    ServerScope, chat_tab_layout_name, collect_server_scopes, dm_pin_owner_tag, dm_pin_path_for,
-    erase_committed_tombstone, erasing_name, finish_identity_local_deletion, live_ratchet_keys,
-    local_server_owner, local_server_scope, local_tombs, owned_dm_pins, ratchet_store_key,
-    read_local_tomb, restore_local_tomb, split_ratchet_tombstone, sweep_identity_local_tombs,
-    tombstone_identity_local_data,
+    ServerScope, TombstoneError, chat_tab_layout_name, collect_server_scopes, dm_pin_owner_tag,
+    dm_pin_path_for, erase_committed_tombstone, erasing_name, finish_identity_local_deletion,
+    live_ratchet_keys, local_server_owner, local_server_scope, local_tombs, owned_dm_pins,
+    ratchet_store_key, read_local_tomb, restore_local_tomb, split_ratchet_tombstone,
+    sweep_identity_local_tombs, tombstone_identity_local_data,
 };
 pub use keyprotect::{KeyProtectError, KeyProtector, NoopKeyProtector, default_key_protector};
 pub use login_passwords::{

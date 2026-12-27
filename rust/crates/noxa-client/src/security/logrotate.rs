@@ -249,10 +249,9 @@ impl Write for &DailyLogWriter {
 /// (e.g. `client-20260801.log` or `client-20260801-120000.log`).
 pub fn is_rotated_log_name(name: &str, stem: &str, ext: &str) -> bool {
     let prefix = format!("{stem}-");
-    if !name.starts_with(&prefix) || !name.ends_with(ext) {
+    let Some(suffix) = name.strip_prefix(&prefix).and_then(|s| s.strip_suffix(ext)) else {
         return false;
-    }
-    let suffix = &name[prefix.len()..name.len() - ext.len()];
+    };
     let parts: Vec<&str> = suffix.split('-').collect();
     if parts.is_empty() || parts.len() > 2 || parts[0].len() != 8 || !all_digits(parts[0]) {
         return false;
