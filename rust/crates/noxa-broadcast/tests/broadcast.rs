@@ -417,3 +417,114 @@ fn snapshot_visibility_ranks_wire_fields_and_lobby_privacy() {
     sm.move_client("c3", 2).unwrap();
     assert_eq!(build_snapshot(Some(&sm), false, "u1").total_clients, 2);
 }
+
+#[test]
+fn snapshot_json_preserves_go_rfc3339_timestamps() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let fixed_connected = UNIX_EPOCH + Duration::new(1_735_260_000, 123_456_000);
+    let fixed_generated = UNIX_EPOCH + Duration::new(1_735_260_005, 0);
+
+    let sm = Manager::new();
+    sm.add_channel(Channel {
+        channel_id: 1,
+        name: "Lobby".into(),
+        ..Channel::default()
+    });
+    sm.add_client(Client {
+        client_id: "c1".into(),
+        unique_id: "u1".into(),
+        nickname: "Alice".into(),
+        connected_at: Some(fixed_connected),
+        ..Client::default()
+    });
+    sm.add_client(Client {
+        client_id: "c2".into(),
+        unique_id: "u2".into(),
+        nickname: "Bob".into(),
+        connected_at: None,
+        ..Client::default()
+    });
+    sm.move_client("c1", 1).unwrap();
+    sm.move_client("c2", 1).unwrap();
+
+    let mut snap = build_snapshot(Some(&sm), true, "admin");
+    snap.generated_at = Some(fixed_generated);
+
+    let raw = serde_json::to_string(&snap).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["generated_at"], "2024-12-27T00:40:05Z");
+    let clients = v["root_channels"][0]["clients"].as_array().unwrap();
+    let by_id: BTreeMap<&str, &str> = clients
+        .iter()
+        .map(|c| {
+            (
+                c["client_id"].as_str().unwrap(),
+                c["connected_at"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(by_id["c1"], "2024-12-27T00:40:00.123456Z");
+    assert_eq!(by_id["c2"], "0001-01-01T00:00:00Z");
+
+    let roundtrip: noxa_broadcast::TreeSnapshot = serde_json::from_str(&raw).unwrap();
+    assert_eq!(roundtrip.generated_at, Some(fixed_generated));
+    let rt_by_id: BTreeMap<&str, Option<std::time::SystemTime>> = roundtrip.root_channels[0]
+        .clients
+        .iter()
+        .map(|c| (c.client_id.as_str(), c.connected_at))
+        .collect();
+    assert_eq!(rt_by_id["c1"], Some(fixed_connected));
+    assert_eq!(rt_by_id["c2"], None);
+}
+
+#[test]
+fn unrecoverable_drop_without_runtime_still_marks_lossy() {
+    let b = Broadcaster::new(None, Observers::default());
+    b.set_overflow_grace(Duration::from_millis(20));
+
+    let overflowed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let resynced = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ov_clone = Arc::clone(&overflowed);
+    let rs_clone = Arc::clone(&resynced);
+    b.set_overflow_handler(Some(Arc::new(move |id| {
+        ov_clone.lock().unwrap().push(id.to_owned());
+    })));
+    b.set_resync_handler(
+        Some(Arc::new(move |id| {
+            rs_clone.lock().unwrap().push(id.to_owned());
+        })),
+        Some(Arc::new(|_, payload| payload == b"snapshot")),
+    );
+
+    let mut rx = b.register("c1").unwrap();
+    for _ in 0..CLIENT_BUFFER_SIZE {
+        b.broadcast_to_client("c1", b"fill").unwrap();
+    }
+    // Drop a non-recoverable event while outside any tokio runtime.
+    assert_eq!(
+        b.broadcast_to_client("c1", b"critical-event"),
+        Err(Error::ChannelFull)
+    );
+
+    // Later inside a tokio runtime, a recoverable drop starts the watcher;
+    // draining the queue must still invoke overflow (never resync).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        assert_eq!(
+            b.broadcast_to_client("c1", b"snapshot"),
+            Err(Error::ChannelFull)
+        );
+        for _ in 0..CLIENT_BUFFER_SIZE {
+            let _ = rx.try_recv();
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    });
+
+    assert_eq!(*overflowed.lock().unwrap(), vec!["c1".to_owned()]);
+    assert!(resynced.lock().unwrap().is_empty());
+}

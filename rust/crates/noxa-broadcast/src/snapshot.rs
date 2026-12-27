@@ -45,6 +45,138 @@ fn is_zero_i64(n: &i64) -> bool {
     *n == 0
 }
 
+mod go_time_rfc3339 {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const GO_ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<SystemTime>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let Some(ts) = value else {
+            return serializer.serialize_str(GO_ZERO_TIME);
+        };
+        let (secs, nanos) = match ts.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i128, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                let s = d.as_secs() as i128;
+                let ns = d.subsec_nanos();
+                if ns == 0 {
+                    (-s, 0)
+                } else {
+                    (-s - 1, 1_000_000_000 - ns)
+                }
+            }
+        };
+        let days = secs.div_euclid(86_400);
+        let sod = secs.rem_euclid(86_400) as u32;
+        let hour = sod / 3600;
+        let min = (sod % 3600) / 60;
+        let sec = sod % 60;
+        let (year, month, day) = civil_from_days(days);
+        let formatted = if nanos == 0 {
+            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+        } else {
+            let frac = format!("{nanos:09}");
+            let trimmed = frac.trim_end_matches('0');
+            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{trimmed}Z")
+        };
+        serializer.serialize_str(&formatted)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SystemTime>, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        let Some(s) = opt else {
+            return Ok(None);
+        };
+        if s.is_empty() || s == GO_ZERO_TIME {
+            return Ok(None);
+        }
+        parse_rfc3339_utc(&s)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid RFC3339 timestamp: {s}")))
+    }
+
+    fn civil_from_days(days_since_epoch: i128) -> (i128, u32, u32) {
+        let z = days_since_epoch + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i128) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let year = y + i128::from(m <= 2);
+        (year, m, d)
+    }
+
+    fn days_from_civil(year: i128, month: u32, day: u32) -> i128 {
+        let y = year - i128::from(month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = (y - era * 400) as u64;
+        let m = u64::from(month);
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + (doe as i128) - 719_468
+    }
+
+    fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
+        let s = s.strip_suffix('Z')?;
+        let (date, time) = s.split_once('T')?;
+        let mut dp = date.split('-');
+        let year: i128 = dp.next()?.parse().ok()?;
+        let month: u32 = dp.next()?.parse().ok()?;
+        let day: u32 = dp.next()?.parse().ok()?;
+        if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        let (hms, frac) = match time.split_once('.') {
+            Some((h, f)) => (h, Some(f)),
+            None => (time, None),
+        };
+        let mut tp = hms.split(':');
+        let hour: u64 = tp.next()?.parse().ok()?;
+        let min: u64 = tp.next()?.parse().ok()?;
+        let sec: u64 = tp.next()?.parse().ok()?;
+        if tp.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+            return None;
+        }
+        let nanos: u32 = match frac {
+            None => 0,
+            Some(f) if f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()) => {
+                return None;
+            }
+            Some(f) => {
+                let mut padded = [b'0'; 9];
+                padded[..f.len()].copy_from_slice(f.as_bytes());
+                std::str::from_utf8(&padded).ok()?.parse().ok()?
+            }
+        };
+        let total_secs =
+            days_from_civil(year, month, day) * 86_400 + i128::from(hour * 3600 + min * 60 + sec);
+        if total_secs >= 0 {
+            UNIX_EPOCH.checked_add(Duration::new(u64::try_from(total_secs).ok()?, nanos))
+        } else {
+            let neg = -total_secs;
+            if nanos == 0 {
+                UNIX_EPOCH.checked_sub(Duration::new(u64::try_from(neg).ok()?, 0))
+            } else {
+                UNIX_EPOCH.checked_sub(Duration::new(
+                    u64::try_from(neg - 1).ok()?,
+                    1_000_000_000 - nanos,
+                ))
+            }
+        }
+    }
+}
+
 /// JSON-serializable subset of [`noxa_state::Client`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientInfo {
@@ -58,7 +190,7 @@ pub struct ClientInfo {
     pub nickname: String,
     pub channel_id: i64,
     pub is_speaking: bool,
-    #[serde(skip)]
+    #[serde(default, with = "go_time_rfc3339")]
     pub connected_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub presence_token: String,
@@ -149,7 +281,7 @@ pub struct TreeSnapshot {
     pub unassigned_clients: Vec<ClientInfo>,
     pub total_clients: usize,
     pub total_channels: usize,
-    #[serde(skip)]
+    #[serde(default, with = "go_time_rfc3339")]
     pub generated_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub departures: BTreeMap<String, String>,
