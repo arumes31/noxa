@@ -272,6 +272,8 @@ struct InteropArtifact {
     bob_otk_id: String,
     bob_otk_key: String,
     alice_identity: String,
+    #[serde(default)]
+    alice_signing: String,
     manifest: WireManifest,
     parts: Vec<String>,
     envelope: String,
@@ -680,6 +682,7 @@ fn write_rust_interop(out_dir: &Path, core: &Engine) {
         bob_otk_id: r_bob_b.one_time_keys[0].id.clone(),
         bob_otk_key: r_bob_b.one_time_keys[0].key.clone(),
         alice_identity: r_alice_b.identity.clone(),
+        alice_signing: r_alice_b.signing.clone(),
         manifest: WireManifest::from(&m),
         parts: r_parts.iter().map(|p| STANDARD.encode(p)).collect(),
         envelope: STANDARD.encode(&r_env),

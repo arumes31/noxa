@@ -41,6 +41,7 @@ type interopArtifact struct {
 	BobOTKID         string              `json:"bob_otk_id"`
 	BobOTKKey        string              `json:"bob_otk_key"`
 	AliceIdentity    string              `json:"alice_identity"`
+	AliceSigning     string              `json:"alice_signing,omitempty"`
 	Manifest         admission.Manifest  `json:"manifest"`
 	Parts            [][]byte            `json:"parts"`
 	Envelope         []byte              `json:"envelope"`
@@ -240,7 +241,14 @@ func verifyRustArtifact(dir string) {
 	if err := aliceStore.ApplyAttemptResult(sn, aid, art.Receipt); err != nil {
 		panic("Go ApplyAttemptResult on Rust Receipt failed: " + err.Error())
 	}
-	// Verify Rust's signed Bundle + Reset + ResetReceipt.
+	// Verify Rust's signed Bundle + Reset + ResetReceipt signatures before committing.
+	fixturePub := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{43}, 32)).Public().(ed25519.PublicKey)
+	if err := art.TransitionBundle.VerifyEvidence(fixturePub, art.Server, art.Principal, art.Device); err != nil {
+		panic("Go Bundle.VerifyEvidence on Rust TransitionBundle failed: " + err.Error())
+	}
+	if err := art.TransitionReset.Verify(fixturePub, art.Server, art.Principal, art.Device, 1, art.AliceIdentity, art.AliceSigning); err != nil {
+		panic("Go Reset.Verify on Rust TransitionReset failed: " + err.Error())
+	}
 	sn, _ = aliceStore.Read()
 	tk := art.TransitionBundle.OneTimeKeys[0]
 	if err := aliceStore.PrepareAccountTransition(sn, "epoch-2", []byte(art.FreshAccount), art.TransitionReset, art.TransitionBundle, map[string]durable.OTKObligation{
@@ -765,6 +773,7 @@ func main() {
 			BobOTKID:         gBob.Bundle.OneTimeKeys[0].ID,
 			BobOTKKey:        gBob.Bundle.OneTimeKeys[0].Key,
 			AliceIdentity:    gAlice.Bundle.Identity,
+			AliceSigning:     gAlice.Bundle.Signing,
 			Manifest:         m,
 			Parts:            gParts,
 			Envelope:         gEnv,
