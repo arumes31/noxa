@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
@@ -26,7 +26,9 @@ const STAP_A_HEADER_SIZE: usize = 1;
 const STAP_A_NALU_LENGTH_SIZE: usize = 2;
 const NALU_TYPE_BITMASK: u8 = 0x1F;
 const NALU_REF_IDC_BITMASK: u8 = 0x60;
+const FU_START_BITMASK: u8 = 0x80;
 const FU_END_BITMASK: u8 = 0x40;
+const MAX_FUA_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Errors returned by decryption or H.264 depacketization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,13 +159,15 @@ pub struct H264Depacketizer {
 }
 
 impl H264Depacketizer {
-    fn package(&self, out: &mut Vec<u8>, nalu: &[u8]) {
+    fn package(&self, out: &mut Vec<u8>, nalu: &[u8]) -> Result<(), Error> {
         if self.is_avc {
-            out.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+            let len = u32::try_from(nalu.len()).map_err(|_| Error::ShortPacket)?;
+            out.extend_from_slice(&len.to_be_bytes());
         } else {
             out.extend_from_slice(&ANNEX_B_START);
         }
         out.extend_from_slice(nalu);
+        Ok(())
     }
 
     /// Parses one H.264 RTP payload into Annex-B (or AVC) bytes.
@@ -174,7 +178,7 @@ impl H264Depacketizer {
         let nalu_type = payload[0] & NALU_TYPE_BITMASK;
         if nalu_type > 0 && nalu_type < 24 {
             let mut out = Vec::with_capacity(4 + payload.len());
-            self.package(&mut out, payload);
+            self.package(&mut out, payload)?;
             return Ok(out);
         }
         if nalu_type == STAP_A_NALU_TYPE {
@@ -190,7 +194,7 @@ impl H264Depacketizer {
                 if payload.len() < offset + nalu_size {
                     return Err(Error::ShortPacket);
                 }
-                self.package(&mut result, &payload[offset..offset + nalu_size]);
+                self.package(&mut result, &payload[offset..offset + nalu_size])?;
                 offset += nalu_size;
             }
             return Ok(result);
@@ -199,8 +203,16 @@ impl H264Depacketizer {
             if payload.len() < FU_A_HEADER_SIZE {
                 return Err(Error::ShortPacket);
             }
+            if payload[1] & FU_START_BITMASK != 0 {
+                self.fua_buffer = Some(Vec::new());
+            }
+            let chunk = &payload[FU_A_HEADER_SIZE..];
             let buf = self.fua_buffer.get_or_insert_with(Vec::new);
-            buf.extend_from_slice(&payload[FU_A_HEADER_SIZE..]);
+            if buf.len().saturating_add(chunk.len()) > MAX_FUA_BUFFER_BYTES {
+                self.fua_buffer = None;
+                return Err(Error::ShortPacket);
+            }
+            buf.extend_from_slice(chunk);
             if payload[1] & FU_END_BITMASK != 0 {
                 let nalu_ref_idc = payload[0] & NALU_REF_IDC_BITMASK;
                 let fragmented_type = payload[1] & NALU_TYPE_BITMASK;
@@ -209,7 +221,7 @@ impl H264Depacketizer {
                 nalu.push(nalu_ref_idc | fragmented_type);
                 nalu.extend_from_slice(&frag);
                 let mut out = Vec::with_capacity(4 + nalu.len());
-                self.package(&mut out, &nalu);
+                self.package(&mut out, &nalu)?;
                 return Ok(out);
             }
             return Ok(Vec::new());
@@ -218,13 +230,17 @@ impl H264Depacketizer {
     }
 }
 
+type LocalCandidateHandler = Arc<dyn Fn(IceCandidate) + Send + Sync>;
+
 struct ReceiverState {
     offers: Vec<WebRtcOffer>,
     remote_description_set: bool,
     candidate_before_offer: Vec<String>,
     remote_candidates: Vec<IceCandidate>,
     unsent_server_candidates: Vec<IceCandidate>,
-    sender: Option<Arc<Sender>>,
+    offer_local_candidates: Vec<IceCandidate>,
+    local_candidate_handler: Option<LocalCandidateHandler>,
+    sender: Option<Weak<Sender>>,
     state: PeerConnectionState,
     depacketizer: H264Depacketizer,
     current_frame: Vec<u8>,
@@ -260,6 +276,8 @@ impl Receiver {
                 candidate_before_offer: Vec::new(),
                 remote_candidates: Vec::new(),
                 unsent_server_candidates: Vec::new(),
+                offer_local_candidates: Vec::new(),
+                local_candidate_handler: None,
                 sender: None,
                 state: PeerConnectionState::New,
                 depacketizer: H264Depacketizer::default(),
@@ -273,11 +291,31 @@ impl Receiver {
         }
     }
 
-    /// Connects the receiver's buffered server ICE candidates to `sender`.
-    pub fn set_sender(&self, sender: Arc<Sender>) {
+    /// Queues a local ICE candidate to be emitted during [`PeerTransport::create_offer_sdp`]
+    /// so callers can test candidate staging prior to receiving the remote answer.
+    pub fn queue_offer_local_candidate(&self, candidate: IceCandidate) {
+        self.inner
+            .lock()
+            .expect("receiver mutex")
+            .offer_local_candidates
+            .push(candidate);
+    }
+
+    /// Returns all remote ICE candidates received via signaling or `add_ice_candidate`.
+    pub fn remote_candidates(&self) -> Vec<IceCandidate> {
+        self.inner
+            .lock()
+            .expect("receiver mutex")
+            .remote_candidates
+            .clone()
+    }
+
+    /// Connects the receiver's buffered server ICE candidates to `sender`
+    /// using a weak reference so `Sender <-> Receiver` cannot form an `Arc` cycle.
+    pub fn set_sender(&self, sender: &Arc<Sender>) {
         let unsent = {
             let mut st = self.inner.lock().expect("receiver mutex");
-            st.sender = Some(Arc::clone(&sender));
+            st.sender = Some(Arc::downgrade(sender));
             std::mem::take(&mut st.unsent_server_candidates)
         };
         for c in unsent {
@@ -289,8 +327,8 @@ impl Receiver {
     pub fn emit_server_candidate(&self, candidate: IceCandidate) {
         let sender = {
             let mut st = self.inner.lock().expect("receiver mutex");
-            match &st.sender {
-                Some(s) => Some(Arc::clone(s)),
+            match st.sender.as_ref().and_then(Weak::upgrade) {
+                Some(s) => Some(s),
                 None => {
                     st.unsent_server_candidates.push(candidate.clone());
                     None
@@ -304,7 +342,13 @@ impl Receiver {
 
     /// Sends RTCP feedback packets (e.g. PLI) back to the connected [`Sender`].
     pub fn write_rtcp(&self, packets: &[RtcpFeedbackPacket]) {
-        let sender = self.inner.lock().expect("receiver mutex").sender.clone();
+        let sender = self
+            .inner
+            .lock()
+            .expect("receiver mutex")
+            .sender
+            .as_ref()
+            .and_then(Weak::upgrade);
         if let Some(s) = sender {
             s.handle_rtcp(packets);
         }
@@ -385,7 +429,26 @@ impl PeerTransport for Receiver {
         self.audio_ssrc
     }
 
+    fn set_local_candidate_handler(&self, handler: Arc<dyn Fn(IceCandidate) + Send + Sync>) {
+        self.inner
+            .lock()
+            .expect("receiver mutex")
+            .local_candidate_handler = Some(handler);
+    }
+
     fn create_offer_sdp(&self, _has_audio: bool) -> Result<String, SenderError> {
+        let (handler, candidates) = {
+            let mut st = self.inner.lock().expect("receiver mutex");
+            (
+                st.local_candidate_handler.clone(),
+                std::mem::take(&mut st.offer_local_candidates),
+            )
+        };
+        if let Some(cb) = handler {
+            for c in candidates {
+                cb(c);
+            }
+        }
         Ok("v=0\r\n".to_owned())
     }
 
@@ -442,6 +505,8 @@ impl PeerTransport for Receiver {
     fn close(&self) -> Result<(), SenderError> {
         let mut st = self.inner.lock().expect("receiver mutex");
         st.state = PeerConnectionState::Closed;
+        st.sender = None;
+        st.local_candidate_handler = None;
         Ok(())
     }
 }

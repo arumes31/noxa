@@ -3,8 +3,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use noxa_metrics::{
-    DbPoolStats, HistogramValue, MetricFamily, MetricType, MetricValue, Metrics, Noop, Sink,
-    auth_failure_reason_label,
+    DbPoolStats, HistogramBucket, HistogramValue, METRICS_MAX_REQUESTS_IN_FLIGHT, MetricFamily,
+    MetricSample, MetricType, MetricValue, Metrics, Noop, OPENMETRICS_1_0_0_CONTENT_TYPE,
+    OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, Sink, accepts_openmetrics,
+    auth_failure_reason_label, negotiate_openmetrics, render_openmetrics, render_prometheus,
 };
 
 fn metric_family<'a>(families: &'a [MetricFamily], name: &str) -> &'a MetricFamily {
@@ -384,4 +386,136 @@ fn noop_sink_discards_everything() {
     s.inc_push_delivery("ok");
     s.add_file_reconcile("orphan_blob", 1);
     s.inc_ingress_shield("raised");
+}
+
+#[test]
+fn openmetrics_negotiation_and_rendering_edge_cases() {
+    assert_eq!(
+        negotiate_openmetrics("application/openmetrics-text; version=1.0.0"),
+        Some(OPENMETRICS_1_0_0_CONTENT_TYPE)
+    );
+    assert_eq!(
+        negotiate_openmetrics("application/openmetrics-text; version=0.0.1"),
+        Some(OPENMETRICS_CONTENT_TYPE)
+    );
+    assert_eq!(
+        negotiate_openmetrics("application/openmetrics-text; version=9.9.9"),
+        None
+    );
+    assert_eq!(
+        negotiate_openmetrics("text/plain;q=1.0, application/openmetrics-text;q=0.5"),
+        None
+    );
+    assert_eq!(
+        negotiate_openmetrics("text/plain;q=0.5, application/openmetrics-text;q=0.8"),
+        Some(OPENMETRICS_CONTENT_TYPE)
+    );
+    assert!(!accepts_openmetrics("application/openmetrics-text; q=0"));
+    assert!(!accepts_openmetrics("application/openmetrics-text; q=-0.5"));
+    assert!(!accepts_openmetrics("application/openmetrics-text; q=NaN"));
+    assert!(!accepts_openmetrics("application/openmetrics-text; q=2.0"));
+
+    // OpenMetrics escapes quotes in HELP, maps non-_total counters to unknown,
+    // deduplicates explicit +Inf buckets, and formats NaN/±Inf cleanly.
+    let families = vec![
+        MetricFamily {
+            name: "custom_counter_without_suffix".to_owned(),
+            help: "Help with \"quotes\" and \\slash\nline2".to_owned(),
+            metric_type: MetricType::Counter,
+            metrics: vec![MetricSample {
+                labels: vec![],
+                value: MetricValue::Counter(f64::NAN),
+            }],
+        },
+        MetricFamily {
+            name: "custom_hist".to_owned(),
+            help: "Histogram".to_owned(),
+            metric_type: MetricType::Histogram,
+            metrics: vec![MetricSample {
+                labels: vec![("k".to_owned(), "v\"\\n".to_owned())],
+                value: MetricValue::Histogram(HistogramValue {
+                    buckets: vec![
+                        HistogramBucket {
+                            upper_bound: 1.0,
+                            cumulative_count: 1,
+                        },
+                        HistogramBucket {
+                            upper_bound: f64::INFINITY,
+                            cumulative_count: 2,
+                        },
+                    ],
+                    sample_count: 2,
+                    sample_sum: f64::INFINITY,
+                }),
+            }],
+        },
+    ];
+    let om = render_openmetrics(&families);
+    assert!(om.contains(
+        "# HELP custom_counter_without_suffix Help with \\\"quotes\\\" and \\\\slash\\nline2\n"
+    ));
+    assert!(om.contains("# TYPE custom_counter_without_suffix unknown\n"));
+    assert!(om.contains("custom_counter_without_suffix NaN\n"));
+    assert_eq!(om.matches("le=\"+Inf\"").count(), 1);
+    assert!(om.ends_with("# EOF\n"));
+
+    let prom = render_prometheus(&families);
+    assert!(prom.contains(
+        "# HELP custom_counter_without_suffix Help with \"quotes\" and \\\\slash\\nline2\n"
+    ));
+    assert!(prom.contains("# TYPE custom_counter_without_suffix counter\n"));
+    assert_eq!(prom.matches("le=\"+Inf\"").count(), 1);
+
+    let m = Metrics::new();
+    let r = m.handle_scrape(Some("application/openmetrics-text; version=1.0.0"));
+    assert_eq!(r.status, 200);
+    assert_eq!(r.content_type, OPENMETRICS_1_0_0_CONTENT_TYPE);
+    let r2 = m.handle_scrape(Some("text/plain;q=1.0, application/openmetrics-text;q=0.5"));
+    assert_eq!(r2.content_type, PROMETHEUS_CONTENT_TYPE);
+}
+
+#[test]
+fn counter_saturating_add_and_in_flight_limit() {
+    let m = Arc::new(Metrics::new());
+    m.inc_rtp_forwarded("audio", i64::MAX);
+    m.inc_rtp_forwarded("audio", i64::MAX);
+    m.add_file_reconcile("orphan_blob", i64::MAX);
+    m.add_file_reconcile("orphan_blob", i64::MAX);
+    let families = m.gather();
+    assert!(
+        metric_family(&families, "noxa_rtp_packets_forwarded_total")
+            .metrics
+            .len()
+            == 1
+    );
+
+    // Block METRICS_MAX_REQUESTS_IN_FLIGHT scrapes inside a gauge callback so the next gets 503.
+    let entered = Arc::new(std::sync::Barrier::new(METRICS_MAX_REQUESTS_IN_FLIGHT + 1));
+    let release = Arc::new(std::sync::Barrier::new(METRICS_MAX_REQUESTS_IN_FLIGHT + 1));
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    let active = Arc::new(AtomicI64::new(0));
+    let active_cb = Arc::clone(&active);
+    m.register_webrtc_peer_count(move || {
+        if active_cb.fetch_add(1, Ordering::SeqCst) < METRICS_MAX_REQUESTS_IN_FLIGHT as i64 {
+            entered_cb.wait();
+            release_cb.wait();
+        }
+        1
+    });
+
+    let mut handles = Vec::new();
+    for _ in 0..METRICS_MAX_REQUESTS_IN_FLIGHT {
+        let mc = Arc::clone(&m);
+        handles.push(std::thread::spawn(move || mc.handle_scrape(None)));
+    }
+    entered.wait();
+    let over = m.handle_scrape(None);
+    assert_eq!(over.status, 503);
+    release.wait();
+    for h in handles {
+        assert_eq!(h.join().unwrap().status, 200);
+    }
+    // Guard released: subsequent scrapes succeed again.
+    assert_eq!(m.handle_scrape(None).status, 200);
 }

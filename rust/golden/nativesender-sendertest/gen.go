@@ -65,21 +65,41 @@ func verifyDir(dir string) {
 		fmt.Fprintln(os.Stderr, "no verify cases written by Rust")
 		os.Exit(1)
 	}
-	t := &testing.T{}
 	for idx, c := range cases {
-		material, _ := hex.DecodeString(c.MaterialHex)
-		sealed, _ := hex.DecodeString(c.SealedHex)
-		want, _ := hex.DecodeString(c.WantHex)
+		material, err := hex.DecodeString(c.MaterialHex)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "case %d material hex: %v\n", idx, err)
+			os.Exit(1)
+		}
+		sealed, err := hex.DecodeString(c.SealedHex)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "case %d sealed hex: %v\n", idx, err)
+			os.Exit(1)
+		}
+		want, err := hex.DecodeString(c.WantHex)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "case %d want hex: %v\n", idx, err)
+			os.Exit(1)
+		}
+		t := &testing.T{}
 		var got []byte
+		done := make(chan struct{})
 		switch c.Kind {
 		case "h264":
-			got = sendertest.Decrypt(t, material, sealed)
+			go func() {
+				defer close(done)
+				got = sendertest.Decrypt(t, material, sealed)
+			}()
 		case "opus":
-			got = sendertest.DecryptOpus(t, material, sealed)
+			go func() {
+				defer close(done)
+				got = sendertest.DecryptOpus(t, material, sealed)
+			}()
 		default:
 			fmt.Fprintf(os.Stderr, "case %d unknown kind %q\n", idx, c.Kind)
 			os.Exit(1)
 		}
+		<-done
 		if t.Failed() || !bytes.Equal(got, want) {
 			fmt.Fprintf(os.Stderr, "case %d (%s) mismatch\n", idx, c.Kind)
 			os.Exit(1)

@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use noxa_framecrypt::{Encryptor, canonical_h264};
 use noxa_gocompat_time::Time;
 use noxa_nativesender::{
-    AUDIO_TRACK_ID, Config, PEER_NATIVE, PeerConnectionState, RtcpFeedbackPacket, Sender, TRACK_ID,
-    TrackSlot, next_audio_timestamp,
+    AUDIO_TRACK_ID, Config, Error, IceCandidate, PEER_NATIVE, PeerConnectionState,
+    RtcpFeedbackPacket, Sender, TRACK_ID, TrackSlot, next_audio_timestamp,
 };
 use noxa_nativesender_sendertest::{Receiver, decrypt, decrypt_opus};
 use noxa_netproto::MEDIA_E2EE_VERSION;
@@ -59,7 +59,7 @@ fn sender_streams_encrypted_frames_to_receiver() {
         })
         .expect("new sender"),
     );
-    server.set_sender(Arc::clone(&sender));
+    server.set_sender(&sender);
 
     let offer = server.offer0().expect("offer");
     assert_eq!(offer.peer, PEER_NATIVE);
@@ -136,8 +136,15 @@ fn sender_streams_encrypted_frames_to_receiver() {
     assert_eq!(st.frames_dropped, 3);
     assert!(st.packets_sent >= 30);
     assert!(st.bytes_sent > 0);
+    assert!(server.candidates_before_offer().is_empty());
     sender.close().expect("close");
     assert_eq!(sender.connection_state(), PeerConnectionState::Closed);
+    assert_eq!(
+        sender
+            .write_frame(&encoder_au(true, &[1]), true, &[], start)
+            .unwrap_err(),
+        Error::Closed
+    );
 }
 
 #[test]
@@ -181,7 +188,7 @@ fn sender_streams_encrypted_audio() {
         })
         .expect("new sender"),
     );
-    server.set_sender(Arc::clone(&sender));
+    server.set_sender(&sender);
 
     let offer = server.offer0().expect("offer");
     assert_eq!(offer.tracks.len(), 2);
@@ -232,4 +239,81 @@ fn sender_streams_encrypted_audio() {
     let st = sender.stats();
     assert_eq!(st.audio_frames_sent, 20);
     assert_eq!(st.audio_frames_dropped, 1);
+    sender.close().expect("close");
+    assert_eq!(
+        sender.write_audio(&[0xfc, 1, 2], start).unwrap_err(),
+        Error::Closed
+    );
+}
+
+#[test]
+fn ice_candidate_staging_seq_header_and_no_arc_cycle() {
+    let server = Arc::new(Receiver::new(0x2222_3333, 0x4444_5555));
+    // Queue a local ICE candidate emitted during create_offer_sdp (before answer).
+    server.queue_offer_local_candidate(IceCandidate {
+        candidate: "candidate:1 1 udp 2122260223 192.0.2.1 54321 typ host".to_owned(),
+        sdp_mid: "0".to_owned(),
+        sdp_mline_index: 0,
+        peer: String::new(),
+    });
+    // Buffer a server candidate before set_sender.
+    server.emit_server_candidate(IceCandidate {
+        candidate: "candidate:2 1 udp 2122260223 198.51.100.1 12345 typ host".to_owned(),
+        sdp_mid: "0".to_owned(),
+        sdp_mline_index: 0,
+        peer: PEER_NATIVE.to_owned(),
+    });
+
+    let keys = Arc::new(Mutex::new(Encryptor::new()));
+    let material = [0x77u8; 32];
+    {
+        let mut enc = keys.lock().unwrap();
+        enc.set_key(1, 2, &material).unwrap();
+        enc.activate(1).unwrap();
+    }
+
+    let sender = Arc::new(
+        Sender::new(Config {
+            signaling: Some(server.clone()),
+            transport: Some(server.clone()),
+            keys: Some(keys),
+            audio_keys: None,
+            on_keyframe_request: None,
+            on_estimate: None,
+            initial_bitrate: 0,
+            max_bitrate: 0,
+            start_time: None, // verifies default wall-clock start_time
+        })
+        .expect("new sender"),
+    );
+    server.set_sender(&sender);
+
+    // Pre-offer local candidate must have been held until after answer.
+    assert!(server.candidates_before_offer().is_empty());
+    let remote = server.remote_candidates();
+    assert_eq!(remote.len(), 2);
+    assert_eq!(remote[0].peer, PEER_NATIVE);
+    assert!(remote[0].candidate.contains("192.0.2.1"));
+    assert!(remote[1].candidate.contains("198.51.100.1"));
+
+    // Verify out-of-band seq_header feeds SPS/PPS for bare IDR slice.
+    let mut seq_hdr = Vec::new();
+    seq_hdr.extend_from_slice(&[0, 0, 0, 1]);
+    seq_hdr.extend_from_slice(TEST_SPS);
+    seq_hdr.extend_from_slice(&[0, 0, 0, 1]);
+    seq_hdr.extend_from_slice(TEST_PPS);
+    let bare_idr = vec![0, 0, 0, 1, 0x65, 0x88, 1, 2, 3, 4];
+    let now = Time::from_unix(1_700_000_000, 0);
+    sender
+        .write_frame(&bare_idr, true, &seq_hdr, now)
+        .expect("bare IDR with seq_header");
+    let frame = server.next_frame().expect("frame");
+    let plain = decrypt(&material, &frame).expect("decrypt");
+    let (want, _) = canonical_h264(&bare_idr, TEST_SPS, TEST_PPS).unwrap();
+    assert_eq!(plain, want);
+
+    // Dropping Sender must actually release it (no Receiver <-> Sender Arc cycle).
+    let weak = Arc::downgrade(&sender);
+    drop(sender);
+    assert!(weak.upgrade().is_none(), "Sender leaked in Arc cycle");
 }

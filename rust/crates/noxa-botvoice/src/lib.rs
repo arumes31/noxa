@@ -127,7 +127,7 @@ pub struct OggOpusReader<R: Read> {
     pending: VecDeque<Vec<u8>>,
     partial: Vec<u8>,
     serial: u32,
-    pages: usize,
+    has_serial: bool,
     pre_skip: u32,
 }
 
@@ -139,7 +139,7 @@ impl<R: Read> OggOpusReader<R> {
             pending: VecDeque::new(),
             partial: Vec::new(),
             serial: 0,
-            pages: 0,
+            has_serial: false,
             pre_skip: 0,
         };
         let head = o
@@ -201,12 +201,12 @@ impl<R: Read> OggOpusReader<R> {
             return Err(Error::InvalidOggPage);
         }
         let serial = u32::from_le_bytes([header[14], header[15], header[16], header[17]]);
-        if self.pages == 0 {
+        if !self.has_serial {
             self.serial = serial;
+            self.has_serial = true;
         } else if serial != self.serial {
             return Err(Error::MultiplexedOgg);
         }
-        self.pages += 1;
         let continued = header[5] & 0x01 != 0;
         if continued != !self.partial.is_empty() {
             return Err(Error::BrokenContinuation);
@@ -349,7 +349,7 @@ where
         let Some(packet) = src.next_packet()? else {
             return Ok(());
         };
-        let offset = samples_to_duration(elapsed - epoch_samples);
+        let offset = samples_to_duration(elapsed.wrapping_sub(epoch_samples));
         let mut due = start + offset;
         let now = Instant::now();
         if now.saturating_duration_since(due) > MAX_PACING_LAG {

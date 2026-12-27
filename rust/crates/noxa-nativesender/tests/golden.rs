@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use noxa_framecrypt::{Encryptor, canonical_h264};
 use noxa_gocompat_time::Time;
 use noxa_nativesender::{
-    AUDIO_TRACK_ID, Config, Error, H264Payloader, Ladder, Level, MTU, Sender, TRACK_ID,
+    AUDIO_TRACK_ID, Config, Error, H264Payloader, IceCandidate, Ladder, Level, PEER_NATIVE,
+    PeerConnectionState, PeerTransport, RtpPacket, Sender, Signaling, TRACK_ID, WebRtcAnswer,
+    WebRtcOffer,
 };
 
 fn decode_hex(s: &str) -> Vec<u8> {
@@ -40,11 +43,95 @@ fn fmt_level(l: Level) -> String {
     format!("{},{},{},{}", l.max_width, l.max_height, l.fps, l.bitrate)
 }
 
+struct CaptureTransport {
+    video_packets: Mutex<Vec<RtpPacket>>,
+    audio_packets: Mutex<Vec<RtpPacket>>,
+}
+
+impl Signaling for CaptureTransport {
+    fn offer(&self, _offer: WebRtcOffer) -> Result<WebRtcAnswer, Error> {
+        Ok(WebRtcAnswer {
+            sdp: "v=0\r\n".to_owned(),
+            peer: PEER_NATIVE.to_owned(),
+        })
+    }
+
+    fn candidate(&self, _candidate: IceCandidate) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl PeerTransport for CaptureTransport {
+    fn video_ssrc(&self) -> u32 {
+        0x1020_3040
+    }
+
+    fn audio_ssrc(&self) -> u32 {
+        0x5060_7080
+    }
+
+    fn create_offer_sdp(&self, _has_audio: bool) -> Result<String, Error> {
+        Ok("v=0\r\n".to_owned())
+    }
+
+    fn set_remote_answer_sdp(&self, _sdp: &str) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn add_ice_candidate(&self, _candidate: IceCandidate) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn connection_state(&self) -> PeerConnectionState {
+        PeerConnectionState::Connected
+    }
+
+    fn write_video_rtp(&self, packet: &RtpPacket) -> Result<(), Error> {
+        self.video_packets.lock().unwrap().push(packet.clone());
+        Ok(())
+    }
+
+    fn write_audio_rtp(&self, packet: &RtpPacket) -> Result<(), Error> {
+        self.audio_packets.lock().unwrap().push(packet.clone());
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 fn write_verify_frames(dir: PathBuf) {
     let material = [0x33u8; 32];
-    let mut enc = Encryptor::new();
-    enc.set_key(1, 5, &material).unwrap();
-    enc.activate(1).unwrap();
+    let video_keys = Arc::new(Mutex::new(Encryptor::new()));
+    let audio_keys = Arc::new(Mutex::new(Encryptor::new()));
+    {
+        let mut enc = video_keys.lock().unwrap();
+        enc.set_key(1, 5, &material).unwrap();
+        enc.activate(1).unwrap();
+    }
+    {
+        let mut enc = audio_keys.lock().unwrap();
+        enc.set_key(1, 5, &material).unwrap();
+        enc.activate(1).unwrap();
+    }
+    let capture = Arc::new(CaptureTransport {
+        video_packets: Mutex::new(Vec::new()),
+        audio_packets: Mutex::new(Vec::new()),
+    });
+    let start = Time::from_unix(1_700_000_000, 0);
+    let sender = Sender::new(Config {
+        signaling: Some(capture.clone()),
+        transport: Some(capture.clone()),
+        keys: Some(video_keys),
+        audio_keys: Some(audio_keys),
+        on_keyframe_request: None,
+        on_estimate: None,
+        initial_bitrate: 0,
+        max_bitrate: 0,
+        start_time: Some(start),
+    })
+    .expect("new sender");
 
     let sps = [0x67u8, 0x42, 0xc0, 0x1f, 0x0f, 0xd9];
     let pps = [0x68u8, 0x87, 0xcb, 0x83];
@@ -62,34 +149,38 @@ fn write_verify_frames(dir: PathBuf) {
     au1.extend_from_slice(&big_slice);
 
     let au2 = vec![0u8, 0, 0, 1, 0x41, 0x9a, 11, 22, 33, 44, 55, 66];
-    let mut payloader = H264Payloader::default();
 
     let mut json_entries = Vec::new();
-    for (idx, (au, opus)) in [
-        (&au1[..], &[0xfc, 1, 2, 3, 4, 5][..]),
-        (&au2[..], &[0xf8, 9, 8, 7][..]),
+    for (idx, (au, is_key, opus)) in [
+        (&au1[..], true, &[0xfc, 1, 2, 3, 4, 5][..]),
+        (&au2[..], false, &[0xf8, 9, 8, 7][..]),
     ]
     .into_iter()
     .enumerate()
     {
         let (canonical, _) = canonical_h264(au, &sps, &pps).unwrap();
-        let sealed_video = enc
-            .encrypt_h264(&canonical, 0x1020_3040, 90_000 + (idx as u32) * 3000)
-            .unwrap();
-        let rtp_pkts = payloader.payload(MTU, &sealed_video);
-        let pkts_json = rtp_pkts
+        let ts = start.add((idx as i64) * 33_000_000);
+        capture.video_packets.lock().unwrap().clear();
+        capture.audio_packets.lock().unwrap().clear();
+        sender.write_frame(au, is_key, &[], ts).unwrap();
+        sender.write_audio(opus, ts).unwrap();
+
+        let video_pkts: Vec<RtpPacket> = capture.video_packets.lock().unwrap().clone();
+        let audio_pkts: Vec<RtpPacket> = capture.audio_packets.lock().unwrap().clone();
+        assert!(!video_pkts.is_empty());
+        assert!(video_pkts.last().unwrap().header.marker);
+        assert_eq!(audio_pkts.len(), 1);
+
+        let pkts_json = video_pkts
             .iter()
-            .map(|p| format!("\"{}\"", encode_hex(p)))
+            .map(|p| format!("\"{}\"", encode_hex(&p.payload)))
             .collect::<Vec<_>>()
             .join(",");
-        let sealed_opus = enc
-            .encrypt_opus(opus, 0x5060_7080, 48_000 + (idx as u32) * 960)
-            .unwrap();
         json_entries.push(format!(
             "{{\"material_hex\":\"{}\",\"video_packets_hex\":[{pkts_json}],\"video_want_hex\":\"{}\",\"opus_sealed_hex\":\"{}\",\"opus_want_hex\":\"{}\"}}",
             encode_hex(&material),
             encode_hex(&canonical),
-            encode_hex(&sealed_opus),
+            encode_hex(&audio_pkts[0].payload),
             encode_hex(opus),
         ));
     }

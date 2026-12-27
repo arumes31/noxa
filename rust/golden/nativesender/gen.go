@@ -49,11 +49,25 @@ func verifyDir(dir string) {
 		fmt.Fprintln(os.Stderr, "no verify cases written by Rust")
 		os.Exit(1)
 	}
-	t := &testing.T{}
 	for idx, c := range cases {
 		material, err := hex.DecodeString(c.MaterialHex)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "case %d material hex: %v\n", idx, err)
+			os.Exit(1)
+		}
+		wantVideo, err := hex.DecodeString(c.VideoWantHex)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "case %d video_want hex: %v\n", idx, err)
+			os.Exit(1)
+		}
+		opusSealed, err := hex.DecodeString(c.OpusSealedHex)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "case %d opus_sealed hex: %v\n", idx, err)
+			os.Exit(1)
+		}
+		wantOpus, err := hex.DecodeString(c.OpusWantHex)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "case %d opus_want hex: %v\n", idx, err)
 			os.Exit(1)
 		}
 		depkt := &codecs.H264Packet{}
@@ -71,20 +85,25 @@ func verifyDir(dir string) {
 			}
 			frame = append(frame, part...)
 		}
-		gotVideo := sendertest.Decrypt(t, material, frame)
-		wantVideo, _ := hex.DecodeString(c.VideoWantHex)
+		t := &testing.T{}
+		var gotVideo, gotOpus []byte
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			gotVideo = sendertest.Decrypt(t, material, frame)
+			gotOpus = sendertest.DecryptOpus(t, material, opusSealed)
+		}()
+		<-done
+		if t.Failed() {
+			fmt.Fprintf(os.Stderr, "case %d sendertest decrypt failed\n", idx)
+			os.Exit(1)
+		}
 		if !bytes.Equal(gotVideo, wantVideo) {
 			fmt.Fprintf(os.Stderr, "case %d video mismatch: got %d bytes, want %d\n", idx, len(gotVideo), len(wantVideo))
 			os.Exit(1)
 		}
-		opusSealed, _ := hex.DecodeString(c.OpusSealedHex)
-		gotOpus := sendertest.DecryptOpus(t, material, opusSealed)
-		wantOpus, _ := hex.DecodeString(c.OpusWantHex)
 		if !bytes.Equal(gotOpus, wantOpus) {
 			fmt.Fprintf(os.Stderr, "case %d opus mismatch: got %x, want %x\n", idx, gotOpus, wantOpus)
-			os.Exit(1)
-		}
-		if t.Failed() {
 			os.Exit(1)
 		}
 	}

@@ -12,7 +12,7 @@ pub mod ladder;
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_framecrypt::{Encryptor, Error as FrameCryptError, canonical_h264, split_annex_b};
 use noxa_gocompat_time::Time;
@@ -139,6 +139,10 @@ pub trait Signaling: Send + Sync {
 }
 
 /// Transport-layer statistics snapshot read by [`Sender::stats`].
+///
+/// `packets_sent` and `bytes_sent` report original (non-retransmitted) media
+/// packets/bytes; [`Sender::stats`] adds `retransmitted_packets` and
+/// `retransmitted_bytes` to compute totals matching Go's `Sender.Stats`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TransportStats {
     pub packets_sent: u64,
@@ -160,6 +164,9 @@ pub trait PeerTransport: Send + Sync {
     fn audio_ssrc(&self) -> u32 {
         0
     }
+    /// Registers the callback invoked whenever the transport gathers a local
+    /// ICE candidate (including during [`Self::create_offer_sdp`]).
+    fn set_local_candidate_handler(&self, _handler: Arc<dyn Fn(IceCandidate) + Send + Sync>) {}
     fn create_offer_sdp(&self, has_audio: bool) -> Result<String, Error>;
     fn set_remote_answer_sdp(&self, sdp: &str) -> Result<(), Error>;
     fn add_ice_candidate(&self, candidate: IceCandidate) -> Result<(), Error>;
@@ -234,13 +241,17 @@ pub struct Config {
     /// Optional `"self|screenaudio"` encryptor; `None` = video only.
     pub audio_keys: Option<Arc<Mutex<Encryptor>>>,
     /// Called on PLI/FIR from the SFU and after a key gap (throttled to 500 ms).
+    ///
+    /// Runs synchronously after [`Sender`] releases its internal lock; callers
+    /// must not hold an encoder lock across [`Sender::write_frame`] that this
+    /// callback also acquires.
     pub on_keyframe_request: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called on bandwidth estimate updates (bits/s).
     pub on_estimate: Option<Arc<dyn Fn(i64) + Send + Sync>>,
     pub initial_bitrate: i64,
     pub max_bitrate: i64,
-    /// Starting capture clock anchor. Defaults to Unix epoch zero if unset;
-    /// callers can pass the capture start [`Time`].
+    /// Starting capture clock anchor. Defaults to the current wall clock
+    /// (`SystemTime::now()`) if unset, matching Go's `time.Now()`.
     pub start_time: Option<Time>,
 }
 
@@ -297,7 +308,39 @@ pub struct Sender {
     max_bitrate: i64,
     ssrc: u32,
     audio_ssrc: u32,
-    state: Mutex<SenderState>,
+    state: Arc<Mutex<SenderState>>,
+}
+
+fn current_wall_time() -> Time {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => Time::from_unix(d.as_secs() as i64, d.subsec_nanos() as i64),
+        Err(e) => {
+            let d = e.duration();
+            let secs = -(d.as_secs() as i64);
+            let nanos = -(d.subsec_nanos() as i64);
+            Time::from_unix(secs, nanos)
+        }
+    }
+}
+
+fn stage_or_send_candidate(
+    state_lock: &Mutex<SenderState>,
+    signaling: &Arc<dyn Signaling>,
+    mut candidate: IceCandidate,
+) {
+    candidate.peer = PEER_NATIVE.to_owned();
+    let answered = {
+        let mut state = state_lock.lock().expect("sender mutex");
+        if !state.answered {
+            state.held.push(candidate.clone());
+            false
+        } else {
+            true
+        }
+    };
+    if answered {
+        let _ = signaling.candidate(candidate);
+    }
 }
 
 impl Sender {
@@ -341,10 +384,10 @@ impl Sender {
             max_bitrate,
             ssrc,
             audio_ssrc,
-            state: Mutex::new(SenderState {
+            state: Arc::new(Mutex::new(SenderState {
                 payloader: H264Payloader::default(),
                 seq: 0,
-                start: cfg.start_time.unwrap_or_else(|| Time::from_unix(0, 0)),
+                start: cfg.start_time.unwrap_or_else(current_wall_time),
                 last_ts: 0,
                 sent_any: false,
                 sps: Vec::new(),
@@ -359,8 +402,16 @@ impl Sender {
                 audio_seq: 0,
                 audio_last_ts: 0,
                 audio_sent_any: false,
-            }),
+            })),
         };
+
+        let state_ref = Arc::clone(&sender.state);
+        let sig_ref = Arc::clone(&sender.signaling);
+        sender
+            .transport
+            .set_local_candidate_handler(Arc::new(move |candidate| {
+                stage_or_send_candidate(&state_ref, &sig_ref, candidate);
+            }));
 
         if let Err(err) = sender.negotiate() {
             let _ = sender.transport.close();
@@ -412,20 +463,8 @@ impl Sender {
 
     /// Queues a locally gathered ICE candidate until the remote answer arrives,
     /// or forwards it immediately once answered.
-    pub fn on_local_ice_candidate(&self, mut candidate: IceCandidate) {
-        candidate.peer = PEER_NATIVE.to_owned();
-        let answered = {
-            let mut state = self.state.lock().expect("sender mutex");
-            if !state.answered {
-                state.held.push(candidate.clone());
-                false
-            } else {
-                true
-            }
-        };
-        if answered {
-            let _ = self.signaling.candidate(candidate);
-        }
+    pub fn on_local_ice_candidate(&self, candidate: IceCandidate) {
+        stage_or_send_candidate(&self.state, &self.signaling, candidate);
     }
 
     /// Adds a remote (server) ICE candidate.
@@ -641,8 +680,8 @@ impl Sender {
         let mut out = self.state.lock().expect("sender mutex").stats;
         let ts = self.transport.transport_stats();
         out.estimate_bps = ts.estimate_bps;
-        out.packets_sent = ts.packets_sent + ts.retransmitted_packets;
-        out.bytes_sent = ts.bytes_sent + ts.retransmitted_bytes;
+        out.packets_sent = ts.packets_sent.saturating_add(ts.retransmitted_packets);
+        out.bytes_sent = ts.bytes_sent.saturating_add(ts.retransmitted_bytes);
         out.retransmitted_packets = ts.retransmitted_packets;
         out.retransmitted_bytes = ts.retransmitted_bytes;
         if ts.has_remote {

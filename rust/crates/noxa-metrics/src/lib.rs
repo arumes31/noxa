@@ -12,8 +12,9 @@ use noxa_netproto::CONTROL_CLOSE_REASONS;
 use noxa_version::Metadata;
 
 pub use render::{
-    OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, ScrapeResponse, accepts_openmetrics,
-    render_openmetrics, render_prometheus,
+    OPENMETRICS_1_0_0_CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE,
+    ScrapeResponse, accepts_openmetrics, negotiate_openmetrics, render_openmetrics,
+    render_prometheus,
 };
 
 /// Maximum concurrent scrape requests served by [`Metrics::handle_scrape`].
@@ -706,10 +707,10 @@ impl Metrics {
         let _guard = Guard(&self.in_flight);
 
         let families = self.gather();
-        if accept_header.is_some_and(accepts_openmetrics) {
+        if let Some(content_type) = accept_header.and_then(negotiate_openmetrics) {
             ScrapeResponse {
                 status: 200,
-                content_type: OPENMETRICS_CONTENT_TYPE,
+                content_type,
                 body: render_openmetrics(&families),
             }
         } else {
@@ -760,12 +761,9 @@ impl Sink for Metrics {
             return;
         }
         let label = media_label(media);
-        *self
-            .rtp_forwarded
-            .lock()
-            .expect("metrics mutex")
-            .entry(label)
-            .or_insert(0) += n as u64;
+        let mut map = self.rtp_forwarded.lock().expect("metrics mutex");
+        let entry = map.entry(label).or_insert(0);
+        *entry = entry.saturating_add(n as u64);
     }
 
     fn inc_file_transfer(&self, direction: &str, result: &str) {
@@ -840,12 +838,9 @@ impl Sink for Metrics {
     fn add_file_reconcile(&self, action: &str, n: i64) {
         let label = file_reconcile_action_label(action);
         if n > 0 {
-            *self
-                .file_reconcile
-                .lock()
-                .expect("metrics mutex")
-                .entry(label)
-                .or_insert(0) += n as u64;
+            let mut map = self.file_reconcile.lock().expect("metrics mutex");
+            let entry = map.entry(label).or_insert(0);
+            *entry = entry.saturating_add(n as u64);
         }
     }
 

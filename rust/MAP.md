@@ -523,7 +523,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   histogram buckets, scrape-time gauge callbacks, DB pool stats
   (`DbPoolStats` callback in place of Go's `*sql.DB`), Prometheus 0.0.4 and
   OpenMetrics 0.0.1 text rendering, and `METRICS_MAX_REQUESTS_IN_FLIGHT = 5`
-  scrape handler (`handle_scrape(accept)` in place of `http.Handler`). Go's
+  scrape handler (`handle_scrape(accept)` in place of `http.Handler`;
+  `METRICS_HANDLER_TIMEOUT` is exported for HTTP server wiring rather than
+  enforced inside the synchronous renderer). Go's
   runtime/process collectors (`go_*`, `process_*`) are not emitted;
   `Metrics::new()` populates `noxa_build_info` from `noxa_version::Metadata::default()`
   and an empty commit string until build metadata is wired via `with_build_info`.
@@ -539,9 +541,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   machine (offer metadata, ICE candidate staging, SPS/PPS caching,
   `CanonicalH264`, key-gap withholding with throttled PLI/FIR callbacks,
   monotonic RTP timestamps, `framecrypt` encryption, fail-closed `ErrDropped`,
-  `Stats`, `Close`) over a `PeerTransport` trait. Live `rtc` WebRTC
-  `PeerConnection`, GCC bandwidth estimator, and ICE/DTLS transport wiring
-  wait for `internal/webrtc/`. Signaling wire structs (`TrackSlot`,
+  `Stats`, `Close`) over a `PeerTransport` trait. `on_keyframe_request` runs
+  synchronously after releasing `Sender`'s internal lock (rather than spawning
+  a goroutine), and `OnConnectionStateChange` registration waits for the live
+  `rtc` WebRTC `PeerConnection`, GCC bandwidth estimator, and ICE/DTLS
+  transport wiring (`internal/webrtc/`). Signaling wire structs (`TrackSlot`,
   `WebRtcOffer`, `WebRtcAnswer`, `IceCandidate`, `PEER_NATIVE`) live in this
   crate until added to `noxa-netproto`.
 - `noxa-nativesender-sendertest`: ports `decrypt` (H.264 LiveKit AES-128-GCM
