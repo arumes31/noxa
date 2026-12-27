@@ -69,6 +69,8 @@ pub struct UpdateHandoverConfig {
     pub version: i32,
     pub previous: String,
     pub old_hash: String,
+    #[serde(default)]
+    pub new_hash: String,
     pub browser_args: String,
 }
 
@@ -77,6 +79,13 @@ impl UpdateHandoverConfig {
     #[must_use]
     pub fn old_hash_bytes(&self) -> Option<[u8; 32]> {
         let raw = hex::decode(&self.old_hash).ok()?;
+        raw.try_into().ok()
+    }
+
+    /// Decodes the 32-byte SHA-256 hash of the verified replacement executable.
+    #[must_use]
+    pub fn new_hash_bytes(&self) -> Option<[u8; 32]> {
+        let raw = hex::decode(&self.new_hash).ok()?;
         raw.try_into().ok()
     }
 }
@@ -263,6 +272,7 @@ where
         version: 1,
         previous: pending.previous.to_string_lossy().into_owned(),
         old_hash: hex::encode(pending.old_hash),
+        new_hash: hex::encode(pending.new_hash),
         browser_args: platform.browser_arguments(),
     };
     let cfg_json = match serde_json::to_string(&cfg) {
@@ -601,6 +611,7 @@ pub struct IncomingUpdateHandover {
     finalized: AtomicBool,
     shown: AtomicBool,
     confirmed: AtomicBool,
+    hotkeys_registered: AtomicBool,
     parent_gone_tx: watch::Sender<bool>,
     parent_gone_rx: watch::Receiver<bool>,
     cleanup_timeout: Duration,
@@ -661,6 +672,7 @@ impl IncomingUpdateHandover {
             finalized: AtomicBool::new(false),
             shown: AtomicBool::new(false),
             confirmed: AtomicBool::new(false),
+            hotkeys_registered: AtomicBool::new(false),
             parent_gone_tx,
             parent_gone_rx,
             cleanup_timeout: DEFAULT_HANDOVER_CLEANUP_TIMEOUT,
@@ -726,6 +738,15 @@ impl IncomingUpdateHandover {
         if let Err(err) = self.signal(HandoverSignal::Abandoned).await {
             tracing::warn!(error = %err, "update handover: abandon signal failed");
         }
+        // If A exited while Abandoned was in flight, stay open instead of leaving
+        // both processes closed.
+        if *self.parent_gone_rx.borrow() {
+            tracing::info!(
+                "update handover: previous process exited during abandon; continuing normally"
+            );
+            self.show_once(hooks);
+            return;
+        }
         hooks.quit();
     }
 
@@ -760,7 +781,7 @@ impl IncomingUpdateHandover {
                             return true;
                         }
                     }
-                    true
+                    false
                 })
                 .await
                 .unwrap_or(false)
@@ -771,14 +792,14 @@ impl IncomingUpdateHandover {
                 );
                 return;
             }
-            hooks.register_hotkeys();
+            this.register_hotkeys_once(&*hooks);
             this.remove_previous(&*hooks);
         });
     }
 
     /// Watches parent process A in the background and shows B's window whenever
     /// A exits (unless B is quitting), ensuring a handover process is never left
-    /// hidden.
+    /// hidden. Only a confirmed `Ok(())` exit marks parent gone.
     pub fn watch_parent<Fut>(
         self: &Arc<Self>,
         parent_wait: Fut,
@@ -788,20 +809,28 @@ impl IncomingUpdateHandover {
     {
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(err) = parent_wait.await {
-                tracing::warn!(
-                    error = %err,
-                    "update handover: cannot watch the previous process"
-                );
-            }
-            this.mark_parent_gone();
-            if !hooks.is_quitting() {
-                this.show_once(&*hooks);
+            match parent_wait.await {
+                Ok(()) => {
+                    this.mark_parent_gone();
+                    if !hooks.is_quitting() {
+                        this.show_once(&*hooks);
+                        if this.confirmed.load(Ordering::Acquire) {
+                            this.register_hotkeys_once(&*hooks);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "update handover: cannot watch the previous process; retaining unknown parent state"
+                    );
+                }
             }
         });
     }
 
-    /// Removes A's backup executable using verified ownership checks.
+    /// Removes A's backup executable using verified ownership checks against
+    /// the authenticated replacement hash supplied by A in `UpdateHandoverConfig`.
     pub fn remove_previous(&self, hooks: &dyn IncomingHandoverHooks) {
         let Some(exe) = hooks
             .current_executable()
@@ -810,8 +839,10 @@ impl IncomingUpdateHandover {
             tracing::warn!("update handover: previous executable retained (unknown current exe)");
             return;
         };
-        let Ok(new_hash) = hash_update_executable(&exe) else {
-            tracing::warn!("update handover: previous executable retained (hash error)");
+        let Some(new_hash) = self.config.new_hash_bytes() else {
+            tracing::warn!(
+                "update handover: previous executable retained (missing authenticated replacement hash)"
+            );
             return;
         };
         let Some(old_hash) = self.config.old_hash_bytes() else {
@@ -824,6 +855,12 @@ impl IncomingUpdateHandover {
     fn show_once(&self, hooks: &dyn IncomingHandoverHooks) {
         if !self.shown.swap(true, Ordering::AcqRel) {
             hooks.show_window();
+        }
+    }
+
+    fn register_hotkeys_once(&self, hooks: &dyn IncomingHandoverHooks) {
+        if !self.hotkeys_registered.swap(true, Ordering::AcqRel) {
+            hooks.register_hotkeys();
         }
     }
 }

@@ -241,6 +241,7 @@ async fn incoming_handover_parent_watch_settled_gate_and_abandon_after_parent_ex
         version: 1,
         previous: "/tmp/.noxa-previous-1.exe".into(),
         old_hash: "a".repeat(64),
+        new_hash: "b".repeat(64),
         browser_args: String::new(),
     };
 
@@ -675,6 +676,7 @@ async fn reconnect_coordinator_consumes_once_respects_privacy_and_handover_drops
             version: 1,
             previous: "/tmp/.noxa-previous-1.exe".into(),
             old_hash: "a".repeat(64),
+            new_hash: "b".repeat(64),
             browser_args: String::new(),
         },
         addr,
@@ -1104,6 +1106,7 @@ async fn handover_commits_on_activation_failure_and_rechecks_live_connectivity()
             version: 1,
             previous: "/tmp/.noxa-previous-1.exe".into(),
             old_hash: "a".repeat(64),
+            new_hash: "b".repeat(64),
             browser_args: String::new(),
         },
         addr,
@@ -1166,6 +1169,7 @@ async fn handover_commits_on_activation_failure_and_rechecks_live_connectivity()
             version: 1,
             previous: "/tmp/.noxa-previous-1.exe".into(),
             old_hash: "a".repeat(64),
+            new_hash: "b".repeat(64),
             browser_args: String::new(),
         },
         addr2,
@@ -1336,4 +1340,136 @@ async fn launch_handover_returns_no_fallback_when_recovery_is_busy() {
     assert!(matches!(busy.error, Some(Error::OperationBusy(_))));
 
     let _ = first.await.unwrap();
+}
+
+#[tokio::test]
+async fn coderabbit_wave7b_regressions_handover_env_watch_hash_and_startup_lock() {
+    // 1. update_child_environment strips stale NOXA_UPDATE_HANDOVER.
+    let base = vec![
+        ("PATH".to_owned(), "/usr/bin".to_owned()),
+        (
+            UPDATE_HANDOVER_ENV.to_owned(),
+            r#"{"version":1}"#.to_owned(),
+        ),
+    ];
+    let clean =
+        noxa_client_updater::update_child_environment(&base, "127.0.0.1:9999", &"aa".repeat(32));
+    assert!(
+        !clean
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(UPDATE_HANDOVER_ENV)),
+        "update_child_environment must strip stale NOXA_UPDATE_HANDOVER"
+    );
+
+    // 2. watch_parent returning Err does NOT mark parent gone or settle handover.
+    let cfg = UpdateHandoverConfig {
+        version: 1,
+        previous: "/tmp/.noxa-previous-err.exe".into(),
+        old_hash: "a".repeat(64),
+        new_hash: "b".repeat(64),
+        browser_args: String::new(),
+    };
+    let h = Arc::new(IncomingUpdateHandover::new(
+        cfg,
+        "127.0.0.1:1".into(),
+        "00".repeat(32),
+        101,
+    ));
+    let hooks = Arc::new(MockIncomingHooks {
+        shown: AtomicU32::new(0),
+        quits: AtomicU32::new(0),
+        quitting: AtomicBool::new(false),
+    });
+    h.watch_parent(
+        async { Err(Error::msg("cannot open parent handle")) },
+        hooks.clone(),
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !h.settled(),
+        "failed parent watch must not mark parent gone"
+    );
+    assert_eq!(hooks.shown.load(Ordering::SeqCst), 0);
+
+    // 3. remove_previous retains backup when installed exe hash mismatches authenticated new_hash.
+    let tmp_dir = std::env::temp_dir().join(format!("noxa-w7b-cr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cur = tmp_dir.join("noxa.exe");
+    let prev = tmp_dir.join(".noxa-previous-99.exe");
+    std::fs::write(&cur, b"tampered-replacement").unwrap();
+    std::fs::write(&prev, b"verified-old-binary").unwrap();
+    let old_hash = hex::encode(noxa_client_updater::hash_update_executable(&prev).unwrap());
+    let wrong_new_hash = "c".repeat(64);
+    struct PathHooks(std::path::PathBuf);
+    impl IncomingHandoverHooks for PathHooks {
+        fn show_window(&self) {}
+        fn quit(&self) {}
+        fn is_quitting(&self) -> bool {
+            false
+        }
+        fn current_executable(&self) -> Option<std::path::PathBuf> {
+            Some(self.0.clone())
+        }
+    }
+    let h_hash = IncomingUpdateHandover::new(
+        UpdateHandoverConfig {
+            version: 1,
+            previous: prev.to_string_lossy().into_owned(),
+            old_hash,
+            new_hash: wrong_new_hash,
+            browser_args: String::new(),
+        },
+        "127.0.0.1:1".into(),
+        "00".repeat(32),
+        102,
+    );
+    h_hash.remove_previous(&PathHooks(cur));
+    assert!(
+        prev.exists(),
+        "backup must be retained when current exe disagrees with authenticated new_hash"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 4. Concurrent StartupConfirmation::confirm waits for first handshake to finish.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let nonce = "11".repeat(32);
+    let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0u8; 40];
+            let _ = s.read_exact(&mut buf).await;
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            let _ = s.write_all(&[1u8]).await;
+        }
+    });
+    let sc = Arc::new(noxa_client_updater::StartupConfirmation::from_env(
+        |k| match k {
+            "NOXA_UPDATE_READY_ADDRESS" => Some(addr.clone()),
+            "NOXA_UPDATE_READY_NONCE" => Some(nonce.clone()),
+            _ => None,
+        },
+    ));
+    let sc1 = Arc::clone(&sc);
+    let c1 = tokio::spawn(async move { sc1.confirm(777).await });
+    accepted_rx.await.unwrap();
+    let sc2 = Arc::clone(&sc);
+    let mut c2 = tokio::spawn(async move { sc2.confirm(777).await });
+    // Second caller MUST still be pending while first handshake has not received ack.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut c2)
+            .await
+            .is_err(),
+        "second confirm() must wait for first handshake completion"
+    );
+    let _ = release_tx.send(());
+    c1.await.unwrap().expect("first confirm succeeds");
+    c2.await
+        .unwrap()
+        .expect("second confirm succeeds after first");
+    let _ = srv.await;
 }

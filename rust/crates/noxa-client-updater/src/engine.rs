@@ -214,6 +214,63 @@ impl UpdaterEngine {
         self
     }
 
+    /// Overrides the exclusive no-replace rename adapter used during automatic
+    /// rollback (required on Windows hosts where `DefaultExclusiveRename` fails
+    /// closed with `Unsupported`).
+    #[must_use]
+    pub fn with_exclusive_rename(
+        mut self,
+        renamer: Arc<dyn crate::restore_rename::ExclusiveRename>,
+    ) -> Self {
+        self.recovery = self.recovery.with_exclusive_rename(renamer);
+        self
+    }
+
+    /// Overrides the recovery manager directly.
+    #[must_use]
+    pub fn with_recovery_manager(mut self, recovery: RecoveryManager) -> Self {
+        self.recovery = recovery;
+        self
+    }
+
+    /// Atomically captures the active connection for restart while checking
+    /// `self.operation.is_running()` under `reconnect`'s lock.
+    pub fn prepare_update_reconnect(
+        &self,
+        reconnect: &ReconnectCoordinator,
+        muted: bool,
+        deafened: bool,
+        muted_before_deafen: bool,
+        backend: &dyn crate::reconnect::ReconnectBackend,
+        protector: &dyn crate::reconnect::SecretProtector,
+    ) -> Result<(), Error> {
+        reconnect.prepare_update_reconnect_with_operation(
+            &self.operation,
+            muted,
+            deafened,
+            muted_before_deafen,
+            backend,
+            protector,
+        )
+    }
+
+    /// Atomically attaches screen-share resume preferences while checking
+    /// `self.operation.is_running()` under `reconnect`'s lock.
+    pub fn prepare_update_stream_resume(
+        &self,
+        reconnect: &ReconnectCoordinator,
+        raw_json: &str,
+        backend: &dyn crate::reconnect::ReconnectBackend,
+        protector: &dyn crate::reconnect::SecretProtector,
+    ) -> Result<(), Error> {
+        reconnect.prepare_update_stream_resume_with_operation(
+            &self.operation,
+            raw_json,
+            backend,
+            protector,
+        )
+    }
+
     /// Returns a reference to the engine's configuration.
     #[must_use]
     pub fn config(&self) -> &UpdaterConfig {
@@ -660,12 +717,15 @@ impl UpdaterEngine {
         let (resume, session_id, token) = reconnect.take_prepared();
 
         // Build successor-only child environment without mutating parent process env.
+        // Strip stale window, reconnect, and handover variables so a normal restart
+        // never inherits a previous live-handover configuration.
         let mut child_env: Vec<(String, String)> = hooks
             .base_env()
             .into_iter()
             .filter(|(k, _)| {
                 !k.eq_ignore_ascii_case(UPDATE_WINDOW_ENV)
                     && !k.eq_ignore_ascii_case(UPDATE_RECONNECT_ENV)
+                    && !k.eq_ignore_ascii_case(crate::handover::UPDATE_HANDOVER_ENV)
             })
             .collect();
         if let Some(window_raw) = WindowHandoff::prepare_for_child(&*self.window_backend) {

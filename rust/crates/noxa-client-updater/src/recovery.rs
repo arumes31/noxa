@@ -400,13 +400,20 @@ async fn await_updated_client(
 
         tokio::select! {
             exit_res = &mut wait_exit => {
-                let detail = match exit_res {
-                    Ok(code) => format!("exit status {code}"),
-                    Err(e) => e.to_string(),
-                };
-                return Err(AwaitChildError::Exited(Error::msg(format!(
-                    "updated app exited before startup completed: {detail}"
-                ))));
+                match exit_res {
+                    Ok(code) => {
+                        return Err(AwaitChildError::Exited(Error::msg(format!(
+                            "updated app exited before startup completed: exit status {code}"
+                        ))));
+                    }
+                    Err(e) => {
+                        // A wait error does not confirm process termination;
+                        // caller must still run stop_updated_client before rollback.
+                        return Err(AwaitChildError::StillRunning(Error::msg(format!(
+                            "updated app wait failed before startup completed: {e}"
+                        ))));
+                    }
+                }
             }
             ready_res = &mut wait_ready => {
                 if let Err(err) = ready_res {
@@ -431,13 +438,18 @@ async fn await_updated_client(
                 )));
             }
             exit_res = &mut wait_exit => {
-                let detail = match exit_res {
-                    Ok(code) => format!("exit status {code}"),
-                    Err(e) => e.to_string(),
-                };
-                return Err(AwaitChildError::Exited(Error::msg(format!(
-                    "updated app exited during startup: {detail}"
-                ))));
+                match exit_res {
+                    Ok(code) => {
+                        return Err(AwaitChildError::Exited(Error::msg(format!(
+                            "updated app exited during startup: exit status {code}"
+                        ))));
+                    }
+                    Err(e) => {
+                        return Err(AwaitChildError::StillRunning(Error::msg(format!(
+                            "updated app wait failed during startup: {e}"
+                        ))));
+                    }
+                }
             }
             () = &mut stability => {}
         }
@@ -611,9 +623,16 @@ pub(crate) fn spawn_child_exit_watcher(mut child: Box<dyn ChildProcess>) -> Chil
         let mut stop_rx = stop_rx;
         tokio::select! {
             res = child.wait() => {
+                let confirmed_exit = res.is_ok();
                 let _ = exit_tx.send(res);
                 if let Ok(reply) = stop_rx.await {
-                    let _ = reply.send(Ok(()));
+                    if confirmed_exit {
+                        let _ = reply.send(Ok(()));
+                    } else {
+                        let stop_res =
+                            stop_updated_client(&mut *child, STOP_CHILD_TIMEOUT).await;
+                        let _ = reply.send(stop_res);
+                    }
                 }
             }
             Ok(reply) = &mut stop_rx => {

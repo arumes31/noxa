@@ -3,12 +3,12 @@
 //! `client/updater_startup.go`).
 
 use std::net::SocketAddr;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 
 use crate::Error;
 use crate::operation::CancelToken;
@@ -138,6 +138,7 @@ pub fn update_child_environment(
             !k.eq_ignore_ascii_case(UPDATE_READY_ADDRESS_ENV)
                 && !k.eq_ignore_ascii_case(UPDATE_READY_NONCE_ENV)
                 && !k.eq_ignore_ascii_case(UPDATE_RESTORED_ENV)
+                && !k.eq_ignore_ascii_case(crate::handover::UPDATE_HANDOVER_ENV)
         })
         .cloned()
         .collect();
@@ -278,14 +279,12 @@ impl StartupConfirmation {
     }
 
     /// Consumes the captured readiness challenge at most once and sends the
-    /// loopback confirmation for `process_id`. Subsequent or concurrent calls
-    /// after consumption succeed as no-ops.
+    /// loopback confirmation for `process_id`. Concurrent callers wait for the
+    /// in-flight handshake to finish before returning `Ok(())` so handover
+    /// `Committing` cannot race ahead of readiness acknowledgement.
     pub async fn confirm(&self, process_id: u64) -> Result<(), Error> {
-        let taken = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        let Some((addr, nonce)) = taken else {
+        let mut guard = self.state.lock().await;
+        let Some((addr, nonce)) = guard.take() else {
             return Ok(());
         };
         confirm_update_readiness(&addr, &nonce, process_id).await

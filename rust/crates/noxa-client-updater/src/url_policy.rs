@@ -231,6 +231,7 @@ pub(crate) fn has_raw_userinfo(raw: &str) -> bool {
     } else {
         return false;
     };
+    let authority_start = authority_start.trim_start_matches(['/', '\\']);
     let authority_end = authority_start
         .find(['/', '?', '#', '\\'])
         .unwrap_or(authority_start.len());

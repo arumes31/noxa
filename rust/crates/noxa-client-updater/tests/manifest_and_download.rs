@@ -1047,8 +1047,10 @@ fn url_host_normalization_and_dot_validation() {
 async fn redirect_rejects_raw_userinfo_in_scheme_and_scheme_relative_locations() {
     for loc in [
         "https://@github.com/o/r/asset.exe",
+        "https:////@github.com/o/r/asset.exe",
         "https://user:pass@github.com/o/r/asset.exe",
         "//@github.com/o/r/asset.exe",
+        "////@github.com/o/r/asset.exe",
         "//user@github.com/o/r/asset.exe",
     ] {
         let transport = Arc::new(RedirectMockTransport {
@@ -1145,16 +1147,29 @@ async fn metadata_timeout_bounds_stalled_response_body_and_closes_socket_on_drop
 
     let srv = tokio::spawn(async move {
         if let Ok((mut stream, _)) = listener.accept().await {
-            let mut req_buf = [0u8; 1024];
-            let _ = stream.read(&mut req_buf).await;
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => req.extend_from_slice(&chunk[..n]),
+                }
+            }
             // Send 200 OK headers with Content-Length: 1000, then stall the body.
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{\"tag_name\":")
                 .await;
-            // Wait for client to close the socket when metadata_timeout drops ResponseBody.
+            // Wait for actual EOF or socket close error when metadata_timeout drops ResponseBody.
             let mut eof_buf = [0u8; 16];
-            let _ = stream.read(&mut eof_buf).await;
-            let _ = closed_tx.send(());
+            loop {
+                match stream.read(&mut eof_buf).await {
+                    Ok(0) | Err(_) => {
+                        let _ = closed_tx.send(());
+                        break;
+                    }
+                    Ok(_) => continue,
+                }
+            }
         }
     });
 

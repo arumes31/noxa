@@ -309,16 +309,24 @@ pub fn apply_staged_binary(
             opts.mode(0o755);
         }
         let mut f = parent_dir.open_with(staged_name, &opts)?.into_std();
-        let id = FileIdentity::from_file(&f)?;
-        created_id = Some(id);
-        f.write_all(&payload)?;
-        if let Some(perms) = target_perms {
-            let _ = f.set_permissions(perms);
+        created_id = FileIdentity::from_file(&f).ok();
+        let write_result = (|| -> io::Result<()> {
+            f.write_all(&payload)?;
+            if let Some(perms) = target_perms {
+                let _ = f.set_permissions(perms);
+            }
+            f.sync_all()?;
+            Ok(())
+        })();
+        // Refresh identity after any writes so non-Unix (len, mtime, ctime)
+        // snapshots match the written or partially written staged file.
+        if let Ok(id) = FileIdentity::from_file(&f) {
+            created_id = Some(id);
         }
-        f.sync_all()?;
         // Drop handle before commit renames (required on Windows).
         drop(f);
-        Ok(id)
+        write_result?;
+        created_id.ok_or_else(|| io::Error::other("could not capture staged file identity"))
     })();
     let staged_id = match write_res {
         Ok(id) => id,

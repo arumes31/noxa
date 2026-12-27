@@ -434,6 +434,10 @@ pub trait ReconnectBackend: Send + Sync {
     fn is_connected(&self, tab_id: &str) -> bool;
     /// Reports whether `tab_id` is still the sole, non-suppressed, unactivated tab.
     fn can_activate_restored_tab(&self, tab_id: &str) -> bool;
+    /// Records credentials, bookmark, and saved channel metadata on `tab_id`
+    /// before activation ownership is checked so a kept moved handover tab
+    /// retains reconnect metadata even when activation fails (matches Go).
+    fn record_restored_tab_metadata(&self, _tab_id: &str, _saved: &UpdateReconnectEnvelope) {}
     /// Activates `tab_id` as the selected tab and records its metadata.
     fn activate_restored_tab(
         &self,
@@ -482,7 +486,33 @@ impl ReconnectCoordinator {
     }
 
     /// Captures the currently connected active tab into an OS-protected
+    /// reconnect envelope while checking `operation.is_running()` under the
+    /// reconnect state lock, preventing races with `apply_and_restart`.
+    pub fn prepare_update_reconnect_with_operation(
+        &self,
+        operation: &crate::operation::UpdateOperation,
+        muted: bool,
+        deafened: bool,
+        muted_before_deafen: bool,
+        backend: &dyn ReconnectBackend,
+        protector: &dyn SecretProtector,
+    ) -> Result<(), Error> {
+        self.prepare_update_reconnect_checked(
+            || operation.is_running(),
+            muted,
+            deafened,
+            muted_before_deafen,
+            backend,
+            protector,
+        )
+    }
+
+    /// Captures the currently connected active tab into an OS-protected
     /// reconnect envelope for the next restart/handover.
+    ///
+    /// Prefer [`Self::prepare_update_reconnect_with_operation`] (or
+    /// `UpdaterEngine::prepare_update_reconnect`) when concurrent restart calls
+    /// are possible.
     pub fn prepare_update_reconnect(
         &self,
         is_update_running: bool,
@@ -492,12 +522,31 @@ impl ReconnectCoordinator {
         backend: &dyn ReconnectBackend,
         protector: &dyn SecretProtector,
     ) -> Result<(), Error> {
-        if is_update_running {
+        self.prepare_update_reconnect_checked(
+            || is_update_running,
+            muted,
+            deafened,
+            muted_before_deafen,
+            backend,
+            protector,
+        )
+    }
+
+    fn prepare_update_reconnect_checked(
+        &self,
+        is_update_running: impl FnOnce() -> bool,
+        muted: bool,
+        deafened: bool,
+        muted_before_deafen: bool,
+        backend: &dyn ReconnectBackend,
+        protector: &dyn SecretProtector,
+    ) -> Result<(), Error> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if is_update_running() {
             return Err(Error::OperationBusy(
                 "an update is already processing".into(),
             ));
         }
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.prepared_envelope = None;
         guard.prepared_session_id = None;
         guard.prepared_resume_token = None;
@@ -527,10 +576,42 @@ impl ReconnectCoordinator {
         Ok(())
     }
 
+    /// Attaches validated screen-share resume preferences to a prepared envelope
+    /// while checking `operation.is_running()` under the reconnect state lock.
+    pub fn prepare_update_stream_resume_with_operation(
+        &self,
+        operation: &crate::operation::UpdateOperation,
+        raw_json: &str,
+        backend: &dyn ReconnectBackend,
+        protector: &dyn SecretProtector,
+    ) -> Result<(), Error> {
+        self.prepare_update_stream_resume_checked(
+            || operation.is_running(),
+            raw_json,
+            backend,
+            protector,
+        )
+    }
+
     /// Attaches validated screen-share resume preferences to a prepared envelope.
     pub fn prepare_update_stream_resume(
         &self,
         is_update_running: bool,
+        raw_json: &str,
+        backend: &dyn ReconnectBackend,
+        protector: &dyn SecretProtector,
+    ) -> Result<(), Error> {
+        self.prepare_update_stream_resume_checked(
+            || is_update_running,
+            raw_json,
+            backend,
+            protector,
+        )
+    }
+
+    fn prepare_update_stream_resume_checked(
+        &self,
+        is_update_running: impl FnOnce() -> bool,
         raw_json: &str,
         backend: &dyn ReconnectBackend,
         protector: &dyn SecretProtector,
@@ -544,12 +625,12 @@ impl ReconnectCoordinator {
             return Err(Error::msg("invalid stream settings"));
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if is_update_running() {
+            return Ok(());
+        }
         let Some(existing) = guard.prepared_envelope.as_deref() else {
             return Ok(());
         };
-        if is_update_running {
-            return Ok(());
-        }
         let mut saved = decode_update_reconnect(existing, unix_now(), protector)
             .map_err(|_| Error::msg("cannot preserve stream settings"))?;
         let Some((current, _)) = backend.snapshot_active_connection() else {
@@ -714,6 +795,10 @@ pub async fn restore_connection_from_envelope(
         result.error = Some(failure.clone());
         return result;
     }
+
+    // Record saved credentials, bookmark, and channel metadata before checking
+    // activation ownership so kept moved handover tabs retain reconnect metadata.
+    backend.record_restored_tab_metadata(&outcome.tab_id, saved);
 
     if !backend.can_activate_restored_tab(&outcome.tab_id) {
         if moved {
