@@ -764,6 +764,40 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `noxa-traffic::Counter`, enforce `DestinationPolicy` SSRF filtering,
   per-source `/64` pre-auth TCP quotas, fixed pre-auth deadlines, and
   same-process NAT-hairpin local endpoint translation.
+- `noxa-eventbus`: ports all 3 Go source files of `internal/eventbus/`
+  (`bus`, `ws`, `role_ws`) with zero `unsafe` and zero `ring`. Uses bounded
+  `tokio::sync::mpsc` subscriber queues (auto-unsubscribing on `Drop` without
+  overwriting an existing terminal `CloseReason`), serialized publish ordering,
+  consecutive-drop slow-consumer eviction, IPv6 `/64`-grouped auth rate
+  limiting (`WsAuthLimiter`) + shared `noxa-auth::LoginFailureLimiter` KDF
+  reservation, and hyper 1 + RFC 6455 WebSocket upgrade (`aws-lc-rs` SHA-1
+  `Sec-WebSocket-Accept`, 4 KiB incoming frame cap, RAII semaphore connection
+  permits, 1 s reconciliation ticker, and dropped-event resync). Roles-v1
+  events serialize via `event_to_protojson` matching Go's
+  `protojson.MarshalOptions{EmitUnpopulated: true}` (verified via Go's
+  `protojson.Unmarshal` in `rust/golden/eventbus/gen.go -verify`). Logging
+  goes through `tracing` rather than `*zap.Logger`.
+- `noxa-filetransfer`: ports all 11 Go source files of `internal/filetransfer/`
+  (`server`, `transfer`, `protocol`, `authorization`, `links`,
+  `link_authorization`, `quota`, `ratelimit`, `resume`, `orphan_sweep`,
+  `reconciliation`) with zero `unsafe` and zero `ring`. Filesystem confinement
+  uses `cap-std::fs::Dir` + `same-file` generation identity + `O_NOFOLLOW` on
+  Unix + `noxa-netproto::valid_file_leaf` + DOS device name filtering +
+  case-insensitive alias detection (`blob_alias`), and atomic `.v1..v3`
+  version rotation with full DB & disk rollback plus SHA-256 hard-link
+  deduplication. Network transport runs async on tokio over TLS 1.3 via
+  `noxa-tlscert::provider()` (`aws-lc-rs`, zero `ring`) or external
+  `AsyncRead + AsyncWrite` streams (`serve_external_conn`), metered with
+  `noxa-traffic::CountedIo`, with RAII `Drop` guards for global connection
+  slots, per-source `/64` pre-auth budgets, per-principal active transfer
+  slots, resumable partial ownership, and link serving counters. Wire framing
+  interoperability with Go's `netproto.ReadFrame` is verified via
+  `rust/golden/filetransfer/gen.go -verify`, and live PostgreSQL 17
+  persistence + orphan sweep are verified against `noxa-store::Store`.
+  `LinkRegistry::serve_http_request` handles single byte ranges (`Range:
+  bytes=start-end`) and per-32 KiB-chunk `AccessGuard` re-authorization
+  directly; OS filesystem error details use Rust's `io::Error` wording, and
+  logging goes through `tracing` rather than `*zap.Logger`.
 
 ## Verification crates
 
@@ -847,8 +881,8 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 5 | `internal/channels/` | 662 | C | golden (30 lines) |
 | 6 | `cmd/adduser/` | 154 | C | golden (18 lines) |
 | 6 | `internal/deviceproof/` | 211 | - | todo |
-| 6 | `internal/eventbus/` | 775 | - | todo |
-| 6 | `internal/filetransfer/` | 3157 | - | todo |
+| 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
+| 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
 | 7 | `client/` | 30658 | - | todo |
 | 7 | `internal/query/` | 2160 | - | todo |

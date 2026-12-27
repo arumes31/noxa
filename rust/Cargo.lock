@@ -1909,6 +1909,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-eventbus"
+version = "0.7.1"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "noxa-auth",
+ "noxa-broadcast",
+ "noxa-integrationevents",
+ "noxa-state",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "noxa-filetransfer"
+version = "0.7.1"
+dependencies = [
+ "bytes",
+ "cap-std",
+ "getrandom 0.4.4",
+ "http",
+ "noxa-auth",
+ "noxa-netproto",
+ "noxa-store",
+ "noxa-tlscert",
+ "noxa-traffic",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "same-file",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "noxa-framecrypt"
 version = "0.7.1"
 dependencies = [

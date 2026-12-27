@@ -1,0 +1,65 @@
+const	LinkTTLSecs	900
+const	DefaultOrphanGraceSecs	86400
+const	MinOrphanGraceSecs	3600
+sentinel	ErrAccessRevoked	file transfer access revoked
+sentinel	ErrTooManyPendingTransfers	filetransfer: too many pending transfers
+sentinel	ErrTooManyActiveTransfers	filetransfer: too many active transfers
+sentinel	ErrQuotaExceeded	filetransfer: channel quota exceeded
+sentinel	ErrUploaderQuotaExceeded	filetransfer: upload quota exceeded
+sentinel	ErrTooLarge	filetransfer: file too large
+sentinel	ErrInvalidName	filetransfer: invalid file name
+sentinel	ErrChannelDeleted	filetransfer: channel deleted
+sentinel	ErrEncryptedAttachment	encrypted chat attachment — open it in the client
+sentinel	ErrTooManyLinks	too many active download links
+sentinel	ErrUploadInProgress	this upload is already in progress
+sentinel	ErrNameAliasesExistingFile	name conflicts with an existing file
+sentinel	ErrConnectionRejected	file transfer connection rejected
+quota	unlimited	false
+quota	exact_fit	false
+quota	one_over	true
+quota	already_over	true
+quota	overflow_safe	true
+server	port	12336
+server	fingerprint_plain	""
+name	report.pdf	invalid=false	ok=true
+name	notes.part-review.txt	invalid=false	ok=true
+name	spec.v4	invalid=false	ok=true
+name	spec.v1	invalid=true	ok=false
+name	spec.v3	invalid=true	ok=false
+name	len_44	invalid=true	ok=false
+name	a.txt.part-cdcdcdcdcdcdcdcd	invalid=true	ok=false
+name	CON	invalid=true	ok=false
+name	nul.txt	invalid=true	ok=false
+name	COM1	invalid=true	ok=false
+name	LPT².doc	invalid=true	ok=false
+name	bad.	invalid=true	ok=false
+name	bad 	invalid=true	ok=false
+name	../escape	invalid=true	ok=false
+name	a/b	invalid=true	ok=false
+name	a\b	invalid=true	ok=false
+name	len_216	invalid=false	ok=true
+name	len_217	invalid=true	ok=false
+folder	""	invalid=false	ok=true
+folder	"docs"	invalid=false	ok=true
+folder	"docs/2026"	invalid=false	ok=true
+folder	".."	invalid=true	ok=false
+folder	"../etc"	invalid=true	ok=false
+folder	"a//b"	invalid=true	ok=false
+folder	"/abs"	invalid=true	ok=false
+folder	"a/"	invalid=true	ok=false
+folder	"a\\b"	invalid=true	ok=false
+folder	"docs/CON"	invalid=true	ok=false
+init	zero_size	too_large=true
+init	over_max	too_large=true
+init	over_channel_quota	quota=true
+init	over_server_user_quota	uploader_quota=true
+resume	bad_sha	off=0	resumable=false	ok=true
+resume	within_ch_quota	off=0	resumable=true	ok=true
+resume	over_ch_quota_fallback	off=0	resumable=false	ok=true
+link	vcx_refused	true
+link	ok	200	private, no-store	abcdef
+link	range	206	private, no-store	bcd
+link	post	405	private, no-store	method not allowed
+link	empty_tok	404	private, no-store	unknown or expired link
+link	upper_tok	404	private, no-store	unknown or expired link
+link	extra_path	404	private, no-store	unknown or expired link

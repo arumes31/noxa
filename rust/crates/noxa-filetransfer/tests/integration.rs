@@ -1,0 +1,1612 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use http::{Method, Request, StatusCode};
+use noxa_filetransfer::*;
+use noxa_store::FileRecord;
+use noxa_traffic::Counter;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use same_file::Handle;
+use time::OffsetDateTime;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, oneshot};
+use tokio_rustls::TlsConnector;
+
+// ---------------------------------------------------------------------------
+// In-memory FileStore fake matching Go's fakeFileStore
+// ---------------------------------------------------------------------------
+
+struct FakeFileStore {
+    mu: Mutex<FakeStoreInner>,
+}
+
+#[derive(Default)]
+struct FakeStoreInner {
+    files: HashMap<(i64, String, String), FileRecord>,
+    add_err: Option<String>,
+    added_count: usize,
+}
+
+impl FakeFileStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mu: Mutex::new(FakeStoreInner::default()),
+        })
+    }
+
+    fn added_count(&self) -> usize {
+        self.mu.lock().unwrap().added_count
+    }
+
+    fn set_add_err(&self, err: Option<&str>) {
+        self.mu.lock().unwrap().add_err = err.map(str::to_owned);
+    }
+}
+
+impl FileStore for FakeFileStore {
+    fn add_file<'a>(&'a self, rec: FileRecord) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let mut st = self.mu.lock().unwrap();
+            if let Some(ref e) = st.add_err {
+                return Err(Error::other(e.clone()));
+            }
+            st.added_count += 1;
+            st.files
+                .insert((rec.channel_id, rec.folder.clone(), rec.name.clone()), rec);
+            Ok(())
+        })
+    }
+
+    fn get_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<FileRecord, Error>> {
+        Box::pin(async move {
+            self.mu
+                .lock()
+                .unwrap()
+                .files
+                .get(&(channel_id, folder.to_owned(), name.to_owned()))
+                .cloned()
+                .ok_or(Error::FileNotFound)
+        })
+    }
+
+    fn list_files<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<FileRecord>, Error>> {
+        Box::pin(async move {
+            let mut out: Vec<FileRecord> = self
+                .mu
+                .lock()
+                .unwrap()
+                .files
+                .values()
+                .filter(|r| r.channel_id == channel_id && r.folder == folder)
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(out)
+        })
+    }
+
+    fn list_file_folders<'a>(
+        &'a self,
+        channel_id: i64,
+    ) -> BoxFuture<'a, Result<Vec<String>, Error>> {
+        Box::pin(async move {
+            let mut set: Vec<String> = self
+                .mu
+                .lock()
+                .unwrap()
+                .files
+                .values()
+                .filter(|r| r.channel_id == channel_id && !r.folder.is_empty())
+                .map(|r| r.folder.clone())
+                .collect();
+            set.sort();
+            set.dedup();
+            Ok(set)
+        })
+    }
+
+    fn list_file_versions<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        base_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<FileRecord>, Error>> {
+        Box::pin(async move {
+            let prefix = format!("{base_name}.v");
+            let mut out: Vec<FileRecord> = self
+                .mu
+                .lock()
+                .unwrap()
+                .files
+                .values()
+                .filter(|r| {
+                    r.channel_id == channel_id
+                        && r.folder == folder
+                        && r.name.strip_prefix(&prefix).is_some_and(|rest| {
+                            rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9')
+                        })
+                })
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(out)
+        })
+    }
+
+    fn rename_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+        new_folder: &'a str,
+        new_name: &'a str,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        self.move_file(channel_id, folder, name, channel_id, new_folder, new_name)
+    }
+
+    fn move_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+        new_channel_id: i64,
+        new_folder: &'a str,
+        new_name: &'a str,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let mut st = self.mu.lock().unwrap();
+            let dst_key = (new_channel_id, new_folder.to_owned(), new_name.to_owned());
+            if st.files.contains_key(&dst_key) {
+                return Err(Error::FileExists(new_name.to_owned()));
+            }
+            let src_key = (channel_id, folder.to_owned(), name.to_owned());
+            let mut rec = st.files.remove(&src_key).ok_or(Error::FileNotFound)?;
+            rec.channel_id = new_channel_id;
+            rec.folder = new_folder.to_owned();
+            rec.name = new_name.to_owned();
+            st.files.insert(dst_key, rec);
+            Ok(())
+        })
+    }
+
+    fn delete_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.mu
+                .lock()
+                .unwrap()
+                .files
+                .remove(&(channel_id, folder.to_owned(), name.to_owned()))
+                .map(|_| ())
+                .ok_or(Error::FileNotFound)
+        })
+    }
+
+    fn find_file_by_sha<'a>(
+        &'a self,
+        channel_id: i64,
+        sha256: &'a str,
+        excl_folder: &'a str,
+        excl_name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<FileRecord>, Error>> {
+        Box::pin(async move {
+            let found = self
+                .mu
+                .lock()
+                .unwrap()
+                .files
+                .values()
+                .find(|r| {
+                    r.channel_id == channel_id
+                        && r.sha256 == sha256
+                        && !(r.folder == excl_folder && r.name == excl_name)
+                })
+                .cloned();
+            Ok(found)
+        })
+    }
+
+    fn channel_file_usage<'a>(&'a self, channel_id: i64) -> BoxFuture<'a, Result<i64, Error>> {
+        Box::pin(async move {
+            let mut by_sha: HashMap<String, i64> = HashMap::new();
+            for r in self.mu.lock().unwrap().files.values() {
+                if r.channel_id == channel_id {
+                    let entry = by_sha.entry(r.sha256.clone()).or_insert(0);
+                    *entry = (*entry).max(r.size);
+                }
+            }
+            Ok(by_sha.values().sum())
+        })
+    }
+
+    fn uploader_file_usage<'a>(&'a self, uploader: &'a str) -> BoxFuture<'a, Result<i64, Error>> {
+        Box::pin(async move {
+            if uploader.is_empty() {
+                return Ok(0);
+            }
+            let mut by_key: HashMap<(i64, String), i64> = HashMap::new();
+            for r in self.mu.lock().unwrap().files.values() {
+                if r.uploader == uploader {
+                    let entry = by_key.entry((r.channel_id, r.sha256.clone())).or_insert(0);
+                    *entry = (*entry).max(r.size);
+                }
+            }
+            Ok(by_key.values().sum())
+        })
+    }
+
+    fn file_content_usage<'a>(
+        &'a self,
+        channel_id: i64,
+        sha256: &'a str,
+        uploader: &'a str,
+    ) -> BoxFuture<'a, Result<(i64, i64), Error>> {
+        Box::pin(async move {
+            let mut ch = 0i64;
+            let mut up = 0i64;
+            for r in self.mu.lock().unwrap().files.values() {
+                if r.channel_id == channel_id && r.sha256 == sha256 {
+                    ch = ch.max(r.size);
+                    if r.uploader == uploader {
+                        up = up.max(r.size);
+                    }
+                }
+            }
+            Ok((ch, up))
+        })
+    }
+
+    fn uploader_content_usage_except<'a>(
+        &'a self,
+        channel_id: i64,
+        sha256: &'a str,
+        uploader: &'a str,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<i64, Error>> {
+        Box::pin(async move {
+            let mut max_sz = 0i64;
+            for r in self.mu.lock().unwrap().files.values() {
+                if r.channel_id == channel_id
+                    && r.sha256 == sha256
+                    && r.uploader == uploader
+                    && !(r.folder == folder && r.name == name)
+                {
+                    max_sz = max_sz.max(r.size);
+                }
+            }
+            Ok(max_sz)
+        })
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "noxa-ft-{label}-{}",
+            random_hex(6).expect("random hex")
+        ));
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn start_plain_server(
+    store: Arc<FakeFileStore>,
+    mut cfg: Config,
+) -> (
+    SocketAddr,
+    Arc<Server<FakeFileStore>>,
+    tokio::task::JoinHandle<()>,
+) {
+    cfg.addr = "127.0.0.1:0".into();
+    let srv = Server::new(cfg, store);
+    let (tx, rx) = oneshot::channel();
+    let s2 = Arc::clone(&srv);
+    let handle = tokio::spawn(async move {
+        s2.start(Some(tx)).await.unwrap();
+    });
+    let addr = rx.await.unwrap();
+    (addr, srv, handle)
+}
+
+async fn send_chunks<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) {
+    for chunk in data.chunks(CHUNK_SIZE) {
+        write_frame_async(w, FRAME_CHUNK, chunk).await.unwrap();
+    }
+}
+
+async fn read_status<R: AsyncRead + Unpin>(r: &mut R) -> StatusMsg {
+    let f = read_frame_async(r).await.unwrap();
+    assert_eq!(f.msg_type, FRAME_STATUS);
+    decode_json(&f).unwrap()
+}
+
+async fn upload_one(
+    addr: SocketAddr,
+    srv: &Server<FakeFileStore>,
+    folder: &str,
+    name: &str,
+    content: &[u8],
+) -> StatusMsg {
+    let (id, token) = srv
+        .init_upload(
+            &RequestContext::new(),
+            7,
+            folder,
+            name,
+            content.len() as i64,
+            "uid-1",
+            0,
+        )
+        .await
+        .unwrap();
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    write_json_async(
+        &mut conn,
+        FRAME_INIT,
+        &InitMsg {
+            token,
+            transfer_id: id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    send_chunks(&mut conn, content).await;
+    write_json_async(
+        &mut conn,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: sha256_hex(content),
+        },
+    )
+    .await
+    .unwrap();
+    read_status(&mut conn).await
+}
+
+// ---------------------------------------------------------------------------
+// Pinned TLS 1.3 verifier (aws-lc-rs, zero ring)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct PinnedFingerprintVerifier {
+    want_fp: String,
+}
+
+impl ServerCertVerifier for PinnedFingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let got = noxa_tlscert::fingerprint_der(end_entity.as_ref());
+        if got == self.want_fp {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(format!(
+                "fingerprint mismatch: {got} != {}",
+                self.want_fp
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        noxa_tlscert::provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Live loopback TLS 1.3 + traffic metering + .vcx encrypted attachments
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tls13_loopback_roundtrip_pinning_tls12_rejection_and_metering() {
+    let cert_dir = TempDir::new("tls-cert");
+    let root_dir = TempDir::new("tls-root");
+    let (cert, fp) = noxa_tlscert::ensure(cert_dir.path(), None, None, &[]).unwrap();
+    let counter = Arc::new(Counter::new());
+    let store = FakeFileStore::new();
+
+    let srv = Server::new(
+        Config {
+            traffic: Some(Arc::clone(&counter)),
+            addr: "127.0.0.1:0".into(),
+            root_dir: root_dir.path().clone(),
+            tls_enabled: true,
+            cert: Some(Arc::new(cert)),
+            fingerprint: fp.clone(),
+            ..Config::default()
+        },
+        Arc::clone(&store),
+    );
+    assert_eq!(srv.fingerprint(), fp);
+
+    let (tx, rx) = oneshot::channel();
+    let s2 = Arc::clone(&srv);
+    let handle = tokio::spawn(async move { s2.start(Some(tx)).await.unwrap() });
+    let addr = rx.await.unwrap();
+
+    // 1. Plaintext peer fails against TLS listener
+    let content = b"sealed in transit over TLS 1.3";
+    let (id_p, tok_p) = srv
+        .init_upload(
+            &RequestContext::new(),
+            7,
+            "",
+            "nope.txt",
+            content.len() as i64,
+            "uid-1",
+            0,
+        )
+        .await
+        .unwrap();
+    let mut plain = TcpStream::connect(addr).await.unwrap();
+    let _ = write_json_async(
+        &mut plain,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok_p,
+            transfer_id: id_p,
+            offset: 0,
+        },
+    )
+    .await;
+    assert!(read_frame_async(&mut plain).await.is_err());
+    assert_eq!(store.added_count(), 0);
+
+    // 2. TLS 1.2 client is rejected (server enforces TLS 1.3 only)
+    let tls12_cfg = ClientConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedFingerprintVerifier {
+            want_fp: fp.clone(),
+        }))
+        .with_no_client_auth();
+    let tcp12 = TcpStream::connect(addr).await.unwrap();
+    assert!(
+        TlsConnector::from(Arc::new(tls12_cfg))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp12)
+            .await
+            .is_err()
+    );
+
+    // 3. Mismatched fingerprint is rejected
+    let other_cert_dir = TempDir::new("tls-other");
+    let (_, other_fp) = noxa_tlscert::ensure(other_cert_dir.path(), None, None, &[]).unwrap();
+    assert_ne!(other_fp, fp);
+    let bad_pin_cfg = ClientConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedFingerprintVerifier { want_fp: other_fp }))
+        .with_no_client_auth();
+    let tcp_bad = TcpStream::connect(addr).await.unwrap();
+    assert!(
+        TlsConnector::from(Arc::new(bad_pin_cfg))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp_bad)
+            .await
+            .is_err()
+    );
+
+    // 4. Pinned TLS 1.3 upload + resumed download roundtrip
+    let good_cfg = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedFingerprintVerifier {
+                want_fp: fp.clone(),
+            }))
+            .with_no_client_auth(),
+    );
+    let connector = TlsConnector::from(good_cfg);
+
+    let (id, tok) = srv
+        .init_upload(
+            &RequestContext::new(),
+            7,
+            "",
+            "tls.txt",
+            content.len() as i64,
+            "uid-1",
+            0,
+        )
+        .await
+        .unwrap();
+    let tcp_up = TcpStream::connect(addr).await.unwrap();
+    let mut up = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp_up)
+        .await
+        .unwrap();
+    write_json_async(
+        &mut up,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok,
+            transfer_id: id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    send_chunks(&mut up, content).await;
+    write_json_async(
+        &mut up,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: sha256_hex(content),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(read_status(&mut up).await.ok);
+    assert_eq!(fs::read(srv.file_path(7, "", "tls.txt")).unwrap(), content);
+
+    // Resumed download starting at offset 7: server sends tail and FULL-file SHA-256
+    let (dl_id, dl_tok) = srv
+        .init_download(&RequestContext::new(), 7, "", "tls.txt")
+        .await
+        .unwrap();
+    let tcp_dl = TcpStream::connect(addr).await.unwrap();
+    let mut dl = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp_dl)
+        .await
+        .unwrap();
+    write_json_async(
+        &mut dl,
+        FRAME_INIT,
+        &InitMsg {
+            token: dl_tok,
+            transfer_id: dl_id,
+            offset: 7,
+        },
+    )
+    .await
+    .unwrap();
+    let mut received = Vec::new();
+    let mut digest = DigestMsg::default();
+    while digest.sha256.is_empty() {
+        let f = read_frame_async(&mut dl).await.unwrap();
+        match f.msg_type {
+            FRAME_CHUNK => received.extend_from_slice(&f.payload),
+            FRAME_DIGEST => digest = decode_json(&f).unwrap(),
+            other => panic!("unexpected frame {other}"),
+        }
+    }
+    assert_eq!(received, &content[7..]);
+    assert_eq!(digest.sha256, sha256_hex(content));
+    assert!(read_status(&mut dl).await.ok);
+
+    // Verify traffic counter recorded both ingress and egress bytes
+    let counts = counter.snapshot();
+    assert!(counts.in_bytes > 0 && counts.out_bytes > 0);
+
+    // 5. Encrypted .vcx attachment rules
+    let cipher = b"opaque-ciphertext-bytes";
+    let good_vcx = format!("{}{ENCRYPTED_SUFFIX}", &sha256_hex(cipher)[..32]);
+    let (v_id, v_tok) = srv
+        .init_upload(
+            &RequestContext::new(),
+            7,
+            "",
+            &good_vcx,
+            cipher.len() as i64,
+            "uid-1",
+            0,
+        )
+        .await
+        .unwrap();
+    let mut v_up = connector
+        .connect(
+            ServerName::try_from("localhost").unwrap(),
+            TcpStream::connect(addr).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    write_json_async(
+        &mut v_up,
+        FRAME_INIT,
+        &InitMsg {
+            token: v_tok,
+            transfer_id: v_id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    send_chunks(&mut v_up, cipher).await;
+    write_json_async(
+        &mut v_up,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: sha256_hex(cipher),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(read_status(&mut v_up).await.ok);
+    let rec = store.get_file(7, "", &good_vcx).await.unwrap();
+    assert!(rec.encrypted);
+    assert!(
+        srv.create_link(&RequestContext::new(), 7, "", &good_vcx)
+            .await
+            .unwrap_err()
+            .is_encrypted_attachment()
+    );
+
+    // Forged .vcx name rejected
+    let (f_id, f_tok) = srv
+        .init_upload(
+            &RequestContext::new(),
+            7,
+            "",
+            "forged.vcx",
+            cipher.len() as i64,
+            "uid-1",
+            0,
+        )
+        .await
+        .unwrap();
+    let mut f_up = connector
+        .connect(
+            ServerName::try_from("localhost").unwrap(),
+            TcpStream::connect(addr).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    write_json_async(
+        &mut f_up,
+        FRAME_INIT,
+        &InitMsg {
+            token: f_tok,
+            transfer_id: f_id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    send_chunks(&mut f_up, cipher).await;
+    write_json_async(
+        &mut f_up,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: sha256_hex(cipher),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!read_status(&mut f_up).await.ok);
+    assert!(store.get_file(7, "", "forged.vcx").await.is_err());
+
+    srv.close().await;
+    handle.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 2. Resumable uploads & TestResumablePartialsStayWithinChannelQuota
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn resumable_upload_interruption_takeover_and_channel_quota() {
+    let dir = TempDir::new("resume");
+    let store = FakeFileStore::new();
+    let (addr, srv, handle) = start_plain_server(
+        Arc::clone(&store),
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+    )
+    .await;
+
+    let content: Vec<u8> = b"0123456789abcdef".repeat(8192); // 128 KiB
+    let sum = sha256_hex(&content);
+    let ctx = RequestContext::new();
+
+    let (id, tok, offset, resumable) = srv
+        .init_resumable_upload(
+            &ctx,
+            7,
+            "docs",
+            "big.bin",
+            content.len() as i64,
+            "uid-1",
+            0,
+            &sum,
+        )
+        .await
+        .unwrap();
+    assert!(resumable && offset == 0);
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    write_json_async(
+        &mut c1,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok,
+            transfer_id: id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let half = &content[..2 * CHUNK_SIZE];
+    send_chunks(&mut c1, half).await;
+    drop(c1);
+
+    let rel = resumable_partial_path(7, "docs", "big.bin", "uid-1", content.len() as i64, &sum);
+    let partial_abs = dir.path().join(&rel);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if fs::metadata(&partial_abs).is_ok_and(|m| m.len() == half.len() as u64)
+            && !srv.partial_in_use(&rel)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fs::metadata(&partial_abs).unwrap().len(), half.len() as u64);
+    assert_eq!(store.added_count(), 0);
+
+    // Resume with uppercase SHA-256
+    let (id2, tok2, off2, res2) = srv
+        .init_resumable_upload(
+            &ctx,
+            7,
+            "docs",
+            "big.bin",
+            content.len() as i64,
+            "uid-1",
+            0,
+            &sum.to_ascii_uppercase(),
+        )
+        .await
+        .unwrap();
+    assert!(res2);
+    assert_eq!(off2, half.len() as i64);
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    write_json_async(
+        &mut c2,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok2,
+            transfer_id: id2,
+            offset: off2,
+        },
+    )
+    .await
+    .unwrap();
+    send_chunks(&mut c2, &content[off2 as usize..]).await;
+    write_json_async(
+        &mut c2,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: sum.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(read_status(&mut c2).await.ok);
+    assert_eq!(
+        fs::read(srv.file_path(7, "docs", "big.bin")).unwrap(),
+        content
+    );
+    assert!(!partial_abs.exists());
+    assert_eq!(srv.partial_count(), 0);
+
+    // Channel quota enforcement for resumable partials across multiple uploaders
+    let dir_q = TempDir::new("resume-quota");
+    let (addr_q, srv_q, h_q) = start_plain_server(
+        FakeFileStore::new(),
+        Config {
+            root_dir: dir_q.path().clone(),
+            channel_quota_mb: 1,
+            ..Config::default()
+        },
+    )
+    .await;
+    const SIZE: usize = 1 << 20;
+    for i in 0..4usize {
+        let uploader = format!("uid-{i}");
+        let name = format!("f{i}.bin");
+        let data = vec![b'a' + (i as u8); SIZE];
+        let (id, tok, _, resumable) = srv_q
+            .init_resumable_upload(
+                &ctx,
+                7,
+                "",
+                &name,
+                SIZE as i64,
+                &uploader,
+                0,
+                &sha256_hex(&data),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumable, i == 0, "uploader {i} resumable={resumable}");
+        let mut c = TcpStream::connect(addr_q).await.unwrap();
+        write_json_async(
+            &mut c,
+            FRAME_INIT,
+            &InitMsg {
+                token: tok,
+                transfer_id: id,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        send_chunks(&mut c, &data[..SIZE - CHUNK_SIZE]).await;
+        drop(c);
+    }
+    let ch7_dir = dir_q.path().join("7");
+    let total_bytes = || -> u64 {
+        fs::read_dir(&ch7_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum()
+    };
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (total_bytes() > SIZE as u64 || total_bytes() == 0) && tokio::time::Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let bytes = total_bytes();
+    assert!(bytes > 0 && bytes <= SIZE as u64, "bytes={bytes}");
+
+    // Another channel has its own budget
+    let (_, _, _, res_ch8) = srv_q
+        .init_resumable_upload(
+            &ctx,
+            8,
+            "",
+            "other.bin",
+            SIZE as i64,
+            "uid-9",
+            0,
+            &sha256_hex(b"other"),
+        )
+        .await
+        .unwrap();
+    assert!(res_ch8);
+
+    srv.close().await;
+    handle.await.unwrap();
+    srv_q.close().await;
+    h_q.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 3. Version rotation, rollback, dedup, links, AccessGuard, quotas, external WS
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn version_rotation_rollback_dedup_and_external_conn() {
+    let dir = TempDir::new("wave7");
+    let store = FakeFileStore::new();
+    let (addr, srv, handle) = start_plain_server(
+        Arc::clone(&store),
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+    )
+    .await;
+
+    // 4 versions -> current + .v1..v3
+    for i in 1..=4 {
+        let st = upload_one(addr, &srv, "", "log.txt", format!("version-{i}").as_bytes()).await;
+        assert!(st.ok, "{st:?}");
+    }
+    for (name, want) in [
+        ("log.txt", "version-4"),
+        ("log.txt.v1", "version-3"),
+        ("log.txt.v2", "version-2"),
+        ("log.txt.v3", "version-1"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(srv.file_path(7, "", name)).unwrap(),
+            want
+        );
+    }
+
+    // 5th upload drops version-1
+    assert!(upload_one(addr, &srv, "", "log.txt", b"version-5").await.ok);
+    assert_eq!(
+        fs::read_to_string(srv.file_path(7, "", "log.txt.v3")).unwrap(),
+        "version-2"
+    );
+    assert_eq!(
+        srv.list_file_versions(7, "", "log.txt")
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Failed rotation on last step restores EVERY version including .v3!
+    srv.set_rotate_rename_hook(Some(Arc::new(|root, old_path, new_path| {
+        if rel_base(old_path) == "log.txt" {
+            return Err(io::Error::other("file in use"));
+        }
+        root.rename(old_path, new_path)
+    })));
+    assert!(!upload_one(addr, &srv, "", "log.txt", b"version-6").await.ok);
+    srv.set_rotate_rename_hook(None);
+    for (name, want) in [
+        ("log.txt", "version-5"),
+        ("log.txt.v1", "version-4"),
+        ("log.txt.v2", "version-3"),
+        ("log.txt.v3", "version-2"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(srv.file_path(7, "", name)).unwrap(),
+            want
+        );
+        assert!(store.get_file(7, "", name).await.is_ok());
+    }
+
+    // Failed DB add_file rolls back rotation
+    store.set_add_err(Some("database unavailable"));
+    assert!(!upload_one(addr, &srv, "", "log.txt", b"version-7").await.ok);
+    store.set_add_err(None);
+    assert_eq!(
+        fs::read_to_string(srv.file_path(7, "", "log.txt")).unwrap(),
+        "version-5"
+    );
+
+    // Content dedup via hard links
+    let dup = b"identical dedup payload";
+    assert!(upload_one(addr, &srv, "", "a.bin", dup).await.ok);
+    assert!(upload_one(addr, &srv, "docs", "b.bin", dup).await.ok);
+    let h_a = Handle::from_path(srv.file_path(7, "", "a.bin")).unwrap();
+    let h_b = Handle::from_path(srv.file_path(7, "docs", "b.bin")).unwrap();
+    assert_eq!(h_a, h_b);
+
+    // External byte stream (WebSocket / duplex pipe) via serve_external_conn
+    let ext_data = b"external-websocket-upload";
+    let (id, tok) = srv
+        .init_upload(
+            &RequestContext::new(),
+            7,
+            "web",
+            "ext.txt",
+            ext_data.len() as i64,
+            "uid-web",
+            0,
+        )
+        .await
+        .unwrap();
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(65536);
+    let s_ext = Arc::clone(&srv);
+    let ext_task = tokio::spawn(async move {
+        s_ext
+            .serve_external_conn(server_pipe, "127.0.0.1:4321")
+            .await
+            .unwrap();
+    });
+    write_json_async(
+        &mut client_pipe,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok,
+            transfer_id: id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    send_chunks(&mut client_pipe, ext_data).await;
+    write_json_async(
+        &mut client_pipe,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: sha256_hex(ext_data),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(read_status(&mut client_pipe).await.ok);
+    ext_task.await.unwrap();
+    assert_eq!(
+        fs::read(srv.file_path(7, "web", "ext.txt")).unwrap(),
+        ext_data
+    );
+
+    srv.close().await;
+    handle.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 4. Download link security, symlink swap, Range, AccessGuard & expiry
+// ---------------------------------------------------------------------------
+
+struct CountingLinkGuard {
+    allow: Arc<AtomicBool>,
+    max_calls: usize,
+    calls: Arc<AtomicUsize>,
+    seen_folder: Arc<Mutex<Vec<String>>>,
+}
+
+impl AccessGuard for CountingLinkGuard {
+    fn authorize<'a>(
+        &'a self,
+        ctx: RequestContext,
+        _principal: Principal,
+        _scope: i64,
+        _direction: &'a str,
+        effect: GuardEffect<'a>,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(f) = ctx.transfer_folder() {
+                self.seen_folder.lock().unwrap().push(f.to_owned());
+            }
+            if !self.allow.load(Ordering::SeqCst) || (self.max_calls > 0 && n > self.max_calls) {
+                return Err(Error::AccessRevoked);
+            }
+            effect(ctx).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn links_security_range_symlink_generation_and_access_guard() {
+    let dir = TempDir::new("links");
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    let data = b"0123456789abcdef".repeat(8192); // 128 KiB (4 chunks)
+    fs::write(dir.path().join("7/shared.txt"), &data).unwrap();
+
+    let reg = Arc::new(LinkRegistry::new(dir.path()));
+    let (tok, _) = reg.create("7/shared.txt", "résumé \"2026\".txt").unwrap();
+
+    // Range request (bytes=1-3)
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/dl/{tok}"))
+        .header("Range", "bytes=1-3")
+        .body(())
+        .unwrap();
+    let res = reg.serve_http_request(&req).await;
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(res.body().as_ref(), b"123");
+    assert_eq!(
+        res.headers().get("cache-control").unwrap(),
+        "private, no-store"
+    );
+    assert_eq!(
+        res.headers().get("content-security-policy").unwrap(),
+        "default-src 'none'; sandbox"
+    );
+    assert!(
+        res.headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+
+    // Malformed / uppercase / POST rejected
+    for bad in [
+        "/dl/",
+        "/dl/not-hex",
+        &format!("/dl/{}", tok.to_ascii_uppercase()),
+        &format!("/dl/{tok}/extra"),
+    ] {
+        let r = Request::builder()
+            .method(Method::GET)
+            .uri(bad)
+            .body(())
+            .unwrap();
+        assert_eq!(
+            reg.serve_http_request(&r).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let post = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/dl/{tok}"))
+        .body(())
+        .unwrap();
+    assert_eq!(
+        reg.serve_http_request(&post).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    // AccessGuard hides metadata on denial and rechecks per chunk & sees folder
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let allow = Arc::new(AtomicBool::new(false));
+    reg.set_access_guard(Some(Arc::new(CountingLinkGuard {
+        allow: Arc::clone(&allow),
+        max_calls: 0,
+        calls: Arc::clone(&calls),
+        seen_folder: Arc::clone(&seen),
+    })));
+    let (bound_tok, _) = reg
+        .create_bound(
+            "7/shared.txt",
+            "private.txt",
+            Some(Principal {
+                user_id: 2,
+                session_id: "s".into(),
+            }),
+            7,
+            "docs/sub",
+        )
+        .unwrap();
+    let req_bound = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/dl/{bound_tok}"))
+        .body(())
+        .unwrap();
+    let denied = reg.serve_http_request(&req_bound).await;
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    assert!(denied.headers().get("content-disposition").is_none());
+    assert!(denied.headers().get("last-modified").is_none());
+    assert_eq!(seen.lock().unwrap().as_slice(), &["docs/sub"]);
+
+    // Allow first 2 guard calls (header + 1 chunk), deny 3rd -> truncated body
+    allow.store(true, Ordering::SeqCst);
+    calls.store(0, Ordering::SeqCst);
+    reg.set_access_guard(Some(Arc::new(CountingLinkGuard {
+        allow: Arc::clone(&allow),
+        max_calls: 2,
+        calls: Arc::clone(&calls),
+        seen_folder: Arc::clone(&seen),
+    })));
+    let partial = reg.serve_http_request(&req_bound).await;
+    assert_eq!(partial.status(), StatusCode::OK);
+    assert_eq!(partial.body().len(), 32 * 1024);
+
+    // Replaced file at same path is retired and returns 404
+    reg.set_access_guard(None);
+    let (tok_rep, _) = reg.create("7/shared.txt", "shared.txt").unwrap();
+    fs::remove_file(dir.path().join("7/shared.txt")).unwrap();
+    fs::write(dir.path().join("7/shared.txt"), b"replacement secret").unwrap();
+    let req_rep = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/dl/{tok_rep}"))
+        .body(())
+        .unwrap();
+    assert_eq!(
+        reg.serve_http_request(&req_rep).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(!reg.contains_token(&tok_rep));
+}
+
+// ---------------------------------------------------------------------------
+// 5. Cross-channel move quotas, reconciliation, orphan sweep, connection cap
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cross_channel_move_quotas_reconciliation_and_orphan_sweep() {
+    // Move quota: channel_full vs channel_dedup
+    let dir = TempDir::new("move-quota");
+    let store = FakeFileStore::new();
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            channel_quota_mb: 1,
+            user_quota_mb: 1,
+            ..Config::default()
+        },
+        Arc::clone(&store),
+    );
+    let payload = vec![b'a'; 700 * 1024];
+    let other = vec![b'b'; 700 * 1024];
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    fs::create_dir_all(dir.path().join("8")).unwrap();
+    fs::write(dir.path().join("7/move.bin"), &payload).unwrap();
+    fs::write(dir.path().join("8/other.bin"), &other).unwrap();
+    store
+        .add_file(FileRecord {
+            id: 0,
+            channel_id: 7,
+            folder: String::new(),
+            name: "move.bin".into(),
+            size: payload.len() as i64,
+            sha256: sha256_hex(&payload),
+            uploader: "u1".into(),
+            encrypted: false,
+            uploaded_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    store
+        .add_file(FileRecord {
+            id: 0,
+            channel_id: 8,
+            folder: String::new(),
+            name: "other.bin".into(),
+            size: other.len() as i64,
+            sha256: sha256_hex(&other),
+            uploader: "u2".into(),
+            encrypted: false,
+            uploaded_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let err = srv
+        .move_file(
+            &RequestContext::new(),
+            7,
+            "",
+            "move.bin",
+            8,
+            "",
+            "moved.bin",
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is_quota_exceeded(), "got {err}");
+
+    // ReconcileChannelData removes only canonical positive-decimal orphans
+    let rec_dir = TempDir::new("reconcile");
+    for name in ["7", "8", "70", "007", "avatars", "icons"] {
+        fs::create_dir_all(rec_dir.path().join(name)).unwrap();
+    }
+    fs::write(rec_dir.path().join("9"), b"not a dir").unwrap();
+    let srv_rec = Server::new(
+        Config {
+            root_dir: rec_dir.path().clone(),
+            ..Config::default()
+        },
+        FakeFileStore::new(),
+    );
+    let removed = srv_rec.reconcile_channel_data(&[7, 70]).await.unwrap();
+    assert_eq!(removed, 1);
+    assert!(!rec_dir.path().join("8").exists());
+    for keep in ["7", "70", "007", "avatars", "icons", "9"] {
+        assert!(rec_dir.path().join(keep).exists(), "missing {keep}");
+    }
+
+    // Orphan sweep removes old orphans and stale partials while preserving referenced blobs
+    let sw_dir = TempDir::new("sweep");
+    let sw_store = FakeFileStore::new();
+    let srv_sw = Server::new(
+        Config {
+            root_dir: sw_dir.path().clone(),
+            ..Config::default()
+        },
+        Arc::clone(&sw_store),
+    );
+    fs::create_dir_all(sw_dir.path().join("7/docs")).unwrap();
+    fs::write(sw_dir.path().join("7/keep.txt"), b"keep").unwrap();
+    fs::write(sw_dir.path().join("7/docs/orphan.txt"), b"orphan").unwrap();
+    fs::write(
+        sw_dir.path().join("7/x.bin.part-0123456789abcdef"),
+        b"legacy-part",
+    )
+    .unwrap();
+    sw_store
+        .add_file(FileRecord {
+            id: 0,
+            channel_id: 7,
+            folder: String::new(),
+            name: "keep.txt".into(),
+            size: 4,
+            sha256: sha256_hex(b"keep"),
+            uploader: "u".into(),
+            encrypted: false,
+            uploaded_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    // Advance `now` by 48h so mtime age exceeds grace & TTL!
+    let future = SystemTime::now() + Duration::from_secs(48 * 3600);
+    srv_sw.prune_orphaned_files(future, None).await.unwrap();
+    let res = srv_sw.last_orphan_sweep();
+    assert!(res.pass_completed);
+    assert_eq!(res.orphan_blobs, 1);
+    assert_eq!(res.stale_partials, 1);
+    assert!(sw_dir.path().join("7/keep.txt").exists());
+    assert!(!sw_dir.path().join("7/docs/orphan.txt").exists());
+    assert!(!sw_dir.path().join("7/docs").exists()); // empty dir pruned!
+}
+
+#[tokio::test]
+async fn connection_cap_preauth_and_close_drain() {
+    let dir = TempDir::new("cap");
+    let (addr, srv, handle) = start_plain_server(
+        FakeFileStore::new(),
+        Config {
+            root_dir: dir.path().clone(),
+            max_connections: 1,
+            ..Config::default()
+        },
+    )
+    .await;
+
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while srv.accepted_count() != 1 && tokio::time::Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(srv.accepted_count(), 1);
+
+    // Overflow connection is closed promptly
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    let mut b = [0u8; 1];
+    let r = tokio::time::timeout(Duration::from_secs(1), second.read(&mut b)).await;
+    assert!(matches!(r, Ok(Ok(0)) | Ok(Err(_))));
+
+    // Close cancels accepted connection and drains cleanly
+    let s_close = Arc::clone(&srv);
+    let close_task = tokio::spawn(async move { s_close.close().await });
+    let r1 = tokio::time::timeout(Duration::from_secs(2), first.read(&mut b)).await;
+    assert!(matches!(r1, Ok(Ok(0)) | Ok(Err(_))));
+    close_task.await.unwrap();
+    handle.await.unwrap();
+    assert_eq!(srv.accepted_count(), 0);
+}
+
+#[tokio::test]
+async fn access_guard_revocation_cancels_idle_upload_and_checks_ownership() {
+    struct SignalGuard(Arc<Notify>);
+    impl AccessGuard for SignalGuard {
+        fn authorize<'a>(
+            &'a self,
+            ctx: RequestContext,
+            _p: Principal,
+            _s: i64,
+            _d: &'a str,
+            effect: GuardEffect<'a>,
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async move {
+                let res = effect(ctx).await;
+                self.0.notify_one();
+                res
+            })
+        }
+    }
+
+    let dir = TempDir::new("auth");
+    let store = FakeFileStore::new();
+    let (addr, srv, handle) = start_plain_server(
+        Arc::clone(&store),
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+    )
+    .await;
+    let activated = Arc::new(Notify::new());
+    srv.set_access_guard(Some(Arc::new(SignalGuard(Arc::clone(&activated)))));
+
+    // Unbound token rejected
+    let (id_u, tok_u) = srv
+        .init_upload(&RequestContext::new(), 7, "", "unbound.txt", 10, "u", 0)
+        .await
+        .unwrap();
+    let mut cu = TcpStream::connect(addr).await.unwrap();
+    write_json_async(
+        &mut cu,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok_u,
+            transfer_id: id_u,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!read_status(&mut cu).await.ok);
+
+    // Bound idle upload is cancelled on RevokeTransfers
+    let ctx = RequestContext::new().with_principal(Principal {
+        user_id: 2,
+        session_id: "sess".into(),
+    });
+    let (id, tok) = srv
+        .init_upload(&ctx, 7, "", "idle.txt", 10, "u", 0)
+        .await
+        .unwrap();
+    let mut c = TcpStream::connect(addr).await.unwrap();
+    write_json_async(
+        &mut c,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok,
+            transfer_id: id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), activated.notified())
+        .await
+        .unwrap();
+
+    srv.revoke_transfers(|_, _, _| false).await;
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut buf)).await;
+    // Wait briefly for cleanup
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let entries: Vec<_> = fs::read_dir(dir.path().join("7"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(entries.is_empty(), "idle upload left partial files");
+
+    // Ownership checks for delete/move/link
+    store
+        .add_file(FileRecord {
+            id: 0,
+            channel_id: 7,
+            folder: String::new(),
+            name: "owned.txt".into(),
+            size: 8,
+            sha256: sha256_hex(b"original"),
+            uploader: "owner".into(),
+            encrypted: false,
+            uploaded_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    fs::write(dir.path().join("7/owned.txt"), b"original").unwrap();
+
+    let other_ctx = RequestContext::new().with_mutation_rights(7, "other", false);
+    assert!(
+        srv.delete_file(&other_ctx, 7, "", "owned.txt")
+            .await
+            .unwrap_err()
+            .is_access_revoked()
+    );
+    let wrong_scope_ctx = RequestContext::new().with_mutation_rights(8, "owner", true);
+    assert!(
+        srv.delete_file(&wrong_scope_ctx, 7, "", "owned.txt")
+            .await
+            .unwrap_err()
+            .is_access_revoked()
+    );
+    let owner_ctx = RequestContext::new().with_mutation_rights(7, "owner", false);
+    srv.delete_file(&owner_ctx, 7, "", "owned.txt")
+        .await
+        .unwrap();
+
+    srv.close().await;
+    handle.await.unwrap();
+}
+
+#[test]
+fn quota_overflow_and_link_expiry_and_per_principal_cap() {
+    assert!(
+        Quota {
+            used: 1,
+            limit: 1 << 20
+        }
+        .exceeded(i64::MAX)
+    );
+
+    let dir = TempDir::new("link-cap");
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    fs::write(dir.path().join("7/f.txt"), b"x").unwrap();
+    let reg = LinkRegistry::new(dir.path());
+    for i in 0..MAX_LINKS_PER_PRINCIPAL {
+        reg.create_bound(
+            "7/f.txt",
+            "f.txt",
+            Some(Principal {
+                user_id: 2,
+                session_id: format!("s-{i}"),
+            }),
+            7,
+            "",
+        )
+        .unwrap();
+    }
+    assert!(
+        reg.create_bound(
+            "7/f.txt",
+            "f.txt",
+            Some(Principal {
+                user_id: 2,
+                session_id: "over".into()
+            }),
+            7,
+            "",
+        )
+        .unwrap_err()
+        .is_too_many_links()
+    );
+    // Different user succeeds
+    reg.create_bound(
+        "7/f.txt",
+        "f.txt",
+        Some(Principal {
+            user_id: 3,
+            session_id: "c".into(),
+        }),
+        7,
+        "",
+    )
+    .unwrap();
+
+    // Expiry clock test
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_786_104_000));
+    let c = Arc::clone(&clock);
+    let reg2 = LinkRegistry::new(dir.path());
+    reg2.set_max_links(1);
+    reg2.set_clock(Arc::new(move || {
+        UNIX_EPOCH + Duration::from_secs(c.load(Ordering::SeqCst))
+    }));
+    let (t1, _) = reg2.create("7/f.txt", "f.txt").unwrap();
+    assert!(
+        reg2.create("7/f.txt", "f.txt")
+            .unwrap_err()
+            .is_too_many_links()
+    );
+    clock.fetch_add(LINK_TTL.as_secs(), Ordering::SeqCst);
+    let (t2, _) = reg2.create("7/f.txt", "f.txt").unwrap();
+    assert_ne!(t1, t2);
+    assert_eq!(reg2.len(), 1);
+}
