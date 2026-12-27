@@ -10,10 +10,13 @@ publish.workspace = true
 [dependencies]
 base64 = "0.23.1"
 noxa-admission = { path = "../noxa-admission" }
+noxa-authorization = { path = "../noxa-authorization" }
 noxa-gocompat-base64 = { path = "../noxa-gocompat-base64" }
 noxa-gocompat-json = { path = "../noxa-gocompat-json" }
+noxa-gocompat-time = { path = "../noxa-gocompat-time" }
 noxa-olmdir = { path = "../noxa-olmdir" }
 noxa-safecast = { path = "../noxa-safecast" }
+noxa-traffic = { path = "../noxa-traffic" }
 sha2 = "0.11.3"
 
 [dev-dependencies]

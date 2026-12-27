@@ -2,7 +2,8 @@
 //! original (`rust/golden/netproto/gen.go`). Any unknown line fails the test.
 
 use std::collections::HashMap;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Write as _};
+use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -62,6 +63,7 @@ fn fmt_conv_members(c: &Conversation) -> String {
 fn every_line_of_the_golden_file() {
     let golden = std::fs::read_to_string(GOLDEN).expect("golden file");
     let mut read = 0usize;
+    let mut verify_rows: Vec<String> = Vec::new();
 
     let base_call = CallSession {
         id: "call".into(),
@@ -358,18 +360,15 @@ fn every_line_of_the_golden_file() {
                 };
                 r.matches(&k).to_string()
             }
-            ["position", ctx, x, y, z] => {
-                let ctx_s = text(ctx);
-                PositionUpdate {
-                    channel_id: 1,
-                    context: &ctx_s,
-                    x: parse_opt_f64(x).expect("x"),
-                    y: parse_opt_f64(y).expect("y"),
-                    z: parse_opt_f64(z).expect("z"),
-                }
-                .valid_position()
-                .to_string()
+            ["position", ctx, x, y, z] => PositionUpdate {
+                channel_id: 1,
+                context: text(ctx),
+                x: parse_opt_f64(x).expect("x"),
+                y: parse_opt_f64(y).expect("y"),
+                z: parse_opt_f64(z).expect("z"),
             }
+            .valid_position()
+            .to_string(),
             ["server_config_limits", max_clients, timeout_secs, bitrate] => ServerConfig {
                 max_clients: max_clients.parse().expect("i64"),
                 client_timeout_seconds: timeout_secs.parse().expect("i64"),
@@ -942,12 +941,152 @@ fn every_line_of_the_golden_file() {
                 .valid()
                 .to_string()
             }
+            ["wire_codec", name, mt_str] => {
+                let mt = MessageType(mt_str.parse().expect("u16"));
+                let go_bytes = unhex(want);
+                let frame = Frame::new(mt.raw(), go_bytes);
+                let reencoded = roundtrip_wire_codec(name, mt, &frame);
+                verify_rows.push(format!(
+                    "{name}\t{}\t{}",
+                    reencoded.msg_type,
+                    hx(&reencoded.payload)
+                ));
+                hx(&reencoded.payload)
+            }
+            ["wire_decode_nil"] => match decode::<Ping>(None) {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("err\t{}", hs(&e.to_string())),
+            },
+            ["wire_decode_empty"] => {
+                let f = Frame::new(MSG_AUTHENTICATE.raw(), Vec::new());
+                let m: Authenticate = decode(Some(&f)).expect("empty decode");
+                format!("ok\t{}", hs(&m.username))
+            }
+            ["wire_decode_edge", name, mt_str, raw_hex] => {
+                let mt = MessageType(mt_str.parse().expect("u16"));
+                let f = Frame::new(mt.raw(), unhex(raw_hex));
+                run_wire_decode_edge(name, &f)
+            }
+            ["wire_encode_nan"] => {
+                let m = PositionUpdate {
+                    channel_id: 1,
+                    context: "c".into(),
+                    x: f64::NAN,
+                    y: 0.0,
+                    z: 0.0,
+                };
+                match encode(MSG_POSITION_UPDATE, &m) {
+                    Ok(_) => "ok".to_string(),
+                    Err(_) => "err".to_string(),
+                }
+            }
             _ => panic!("line {line_no}: not a line this test knows: {call}"),
         };
         assert_eq!(got, want, "line {line_no}: {call}");
         read += 1;
     }
 
+    if let Ok(out_dir) = std::env::var("NOXA_GOLDEN_OUT")
+        && !out_dir.is_empty()
+    {
+        let path = PathBuf::from(out_dir).join("netproto_rust_frames.tsv");
+        let mut f = std::fs::File::create(&path).expect("create verify tsv");
+        for row in &verify_rows {
+            writeln!(f, "{row}").expect("write verify row");
+        }
+    }
+
     assert_eq!(read, golden.bytes().filter(|&b| b == b'\n').count());
     println!("golden netproto: {read} lines");
+}
+
+fn roundtrip<T: WireDecode + WireEncode + Default>(mt: MessageType, f: &Frame) -> Frame {
+    let val: T = decode(Some(f)).expect("rust wire decode");
+    encode(mt, &val).expect("rust wire encode")
+}
+
+fn roundtrip_wire_codec(name: &str, mt: MessageType, f: &Frame) -> Frame {
+    match name {
+        "authenticate" => roundtrip::<Authenticate>(mt, f),
+        "auth_response" => roundtrip::<AuthResponse>(mt, f),
+        "auth_challenge" => roundtrip::<AuthChallenge>(mt, f),
+        "auth_signature" => roundtrip::<AuthSignature>(mt, f),
+        "error" => roundtrip::<Error>(mt, f),
+        "ping" => roundtrip::<Ping>(mt, f),
+        "pong" => roundtrip::<Pong>(mt, f),
+        "join_and_channel_joined" => roundtrip::<JoinChannel>(mt, f),
+        "channel_joined" => roundtrip::<ChannelJoined>(mt, f),
+        "move_and_kick" => roundtrip::<KickClient>(mt, f),
+        "client_removed" => roundtrip::<ClientRemoved>(mt, f),
+        "webrtc_offer" => roundtrip::<WebRTCOffer>(mt, f),
+        "webrtc_answer" => roundtrip::<WebRTCAnswer>(mt, f),
+        "ice_candidate" => roundtrip::<IceCandidate>(mt, f),
+        "whisper_set" => roundtrip::<WhisperSet>(mt, f),
+        "position_update" => roundtrip::<PositionUpdate>(mt, f),
+        "video_quality" => roundtrip::<VideoQuality>(mt, f),
+        "chat_send" => roundtrip::<ChatSend>(mt, f),
+        "chat_broadcast" => roundtrip::<ChatBroadcast>(mt, f),
+        "chat_history_response" => roundtrip::<ChatHistoryResponse>(mt, f),
+        "chat_pins_response" => roundtrip::<ChatPinsResponse>(mt, f),
+        "file_list_response" => roundtrip::<FileListResponse>(mt, f),
+        "file_transfer_and_link" => roundtrip::<FileLinkResponse>(mt, f),
+        "avatar_and_server_icon_embedded" => roundtrip::<AvatarData>(mt, f),
+        "complaint_page_embedded" => roundtrip::<ComplaintPage>(mt, f),
+        "server_info_with_overview" => roundtrip::<ServerInfoResponse>(mt, f),
+        "audit_log_response" => roundtrip::<AuditLogResponse>(mt, f),
+        "role_state" => roundtrip::<RoleState>(mt, f),
+        "role_channel_change" => roundtrip::<RoleChannelChange>(mt, f),
+        "access_check_result" => roundtrip::<AccessCheckResult>(mt, f),
+        "channel_access_preview" => roundtrip::<ChannelAccessPreview>(mt, f),
+        "device_result" => roundtrip::<DeviceResult>(mt, f),
+        "conversation_request_skips_device_id" => {
+            let mut val: ConversationRequest = decode(Some(f)).expect("decode conv req");
+            assert!(val.device_id.is_empty());
+            val.device_id = "MUST_NOT_APPEAR".into();
+            encode(mt, &val).expect("encode conv req")
+        }
+        "call_and_discussion_and_poll" => roundtrip::<PollState>(mt, f),
+        "video_stream_result" => roundtrip::<VideoStreamResult>(mt, f),
+        "video_operator_diagnostics" => roundtrip::<VideoOperatorDiagnostics>(mt, f),
+        "client_info_with_voice_diagnostics" => roundtrip::<ClientInfoResponse>(mt, f),
+        "olm_admission_request_and_result" => roundtrip::<OlmAdmissionRequest>(mt, f),
+        "olm_admission_result" => roundtrip::<OlmAdmissionResult>(mt, f),
+        "olm_directory_result" => roundtrip::<OlmDirectoryResult>(mt, f),
+        "webhook_and_relay_and_pow_and_spoken" => roundtrip::<RelayResponse>(mt, f),
+        "spoken_name_and_pow" => roundtrip::<SpokenNameData>(mt, f),
+        "pow_challenge" => roundtrip::<PowChallenge>(mt, f),
+        "webhook_result" => roundtrip::<WebhookResult>(mt, f),
+        "discussion_result" => roundtrip::<DiscussionResult>(mt, f),
+        other => panic!("unknown wire_codec case {other}"),
+    }
+}
+
+fn run_wire_decode_edge(name: &str, f: &Frame) -> String {
+    fn re<T: WireDecode + WireEncode + Default>(mt: MessageType, f: &Frame) -> String {
+        match decode::<T>(Some(f)) {
+            Ok(v) => {
+                let out = encode(mt, &v).expect("re-encode");
+                format!("ok\t{}", hx(&out.payload))
+            }
+            Err(_) => "err".to_string(),
+        }
+    }
+    match name {
+        "equal_fold_and_dup_keys" => re::<Authenticate>(MSG_AUTHENTICATE, f),
+        "unicode_long_s_fold" => re::<Poke>(MSG_POKE, f),
+        "bytes_b64_crlf_trailing_and_array" => re::<AuthSignature>(MSG_AUTH_SIGNATURE, f),
+        "bytes_array_of_ints" => re::<AuthChallenge>(MSG_AUTH_CHALLENGE, f),
+        "string_u64_bare_number_rejected" => match decode::<VideoQuality>(Some(f)) {
+            Ok(v) => format!("ok\t{}", hs(&v.quality)),
+            Err(_) => "err".to_string(),
+        },
+        "array_as_struct_rejected" => match decode::<JoinChannel>(Some(f)) {
+            Ok(_) => "ok".to_string(),
+            Err(_) => "err".to_string(),
+        },
+        "null_document_is_zero" => re::<JoinChannel>(MSG_JOIN_CHANNEL, f),
+        "lone_surrogate_becomes_fffd" => re::<DisplayNameSet>(MSG_DISPLAY_NAME_SET, f),
+        "embedded_server_icon_data" => re::<ServerIconData>(MSG_SERVER_ICON_DATA, f),
+        other => panic!("unknown wire_decode_edge case {other}"),
+    }
 }

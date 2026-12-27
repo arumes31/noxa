@@ -11,7 +11,9 @@ use noxa_gocompat_base64::decode_std_strict;
 use noxa_gocompat_json::{self as json, Decode, Reader, Shape, TypeError};
 
 use crate::DmDevice;
+use crate::codec_types::{ChannelKey, ChatHistoryEntry};
 use crate::text::go_equal_fold_ascii;
+use crate::wire_json::wire_struct;
 
 // --- call.go ---
 
@@ -854,3 +856,293 @@ pub struct PollState {
     pub closes_at: i64,
     pub version: u64,
 }
+
+// --- Remaining conversation.go & discussion.go structs ---
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConversationResult {
+    pub action: String,
+    pub conversations: Vec<Conversation>,
+    pub messages: Vec<ConversationMessage>,
+    pub message_id: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscussionThread {
+    pub id: i64,
+    pub channel_id: i64,
+    pub root_message_id: i64,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub author: String,
+    pub archived: bool,
+    pub pinned: bool,
+    pub resolved: bool,
+    pub joined: bool,
+    pub subscribed: bool,
+    pub unread: bool,
+    pub message_count: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscussionResult {
+    pub action: String,
+    pub channel_id: i64,
+    pub thread_id: i64,
+    pub message_id: i64,
+    pub forum: bool,
+    pub auto_archive_hours: i64,
+    pub tags: Vec<String>,
+    pub threads: Vec<DiscussionThread>,
+    pub messages: Vec<ChatHistoryEntry>,
+    pub keys: Vec<ChannelKey>,
+    pub refused: Vec<u32>,
+    pub has_more: bool,
+    pub can_manage: bool,
+    pub can_moderate: bool,
+}
+
+// --- WireEncode / WireDecode ---
+
+wire_struct!(CallParticipant {
+    unique_id: "unique_id",
+    client_id: "client_id",
+    state: "state",
+    public_key: "public_key"(omit),
+    device_id: "device_id"(omit),
+});
+
+wire_struct!(CallSession {
+    id: "id",
+    conversation_id: "conversation_id"(omit),
+    caller: "caller",
+    created_at: "created_at",
+    ring_until: "ring_until",
+    ended_at: "ended_at"(omit),
+    revision: "revision",
+    key_binding: "key_binding"(omit),
+    participants: "participants",
+});
+
+wire_struct!(CallRequest {
+    before_id: "before_id"(omit),
+    action: "action",
+    id: "id",
+    target: "target"(omit),
+    conversation_id: "conversation_id"(omit),
+    signal: "signal"(omit),
+});
+
+wire_struct!(CallResult {
+    next_before_id: "next_before_id"(omit),
+    action: "action",
+    call: "call"(omit),
+    history: "history"(omit),
+});
+
+wire_struct!(CallSignal {
+    call_id: "call_id",
+    from: "from",
+    to: "to",
+    body: "body",
+});
+
+wire_struct!(ChannelInviteRequest {
+    action: "action",
+    channel_id: "channel_id",
+    access: "access"(omit),
+    token: "token"(omit),
+});
+
+wire_struct!(ChannelInviteResult {
+    action: "action",
+    channel_id: "channel_id",
+    access: "access"(omit),
+    active: "active",
+    token: "token"(omit),
+});
+
+wire_struct!(ConversationTypingEvent {
+    conversation_id: "conversation_id",
+    client_id: "client_id",
+    unique_id: "unique_id",
+    nickname: "nickname",
+});
+
+wire_struct!(ConversationReadEvent {
+    client_id: "client_id"(omit),
+    conversation_id: "conversation_id",
+    unique_id: "unique_id",
+    message_id: "message_id",
+});
+
+wire_struct!(ConversationMember {
+    unique_id: "unique_id",
+    pending: "pending",
+    joined_epoch: "joined_epoch",
+    seen_message_id: "seen_message_id"(omit),
+});
+
+wire_struct!(Conversation {
+    id: "id",
+    name: "name",
+    owner: "owner",
+    revision: "revision",
+    epoch: "epoch",
+    members: "members",
+    read_message_id: "read_message_id",
+    latest_message_id: "latest_message_id",
+    unread_count: "unread_count",
+    active_call_count: "active_call_count",
+    call_participant_count: "call_participant_count",
+});
+
+// DeviceID has json:"-" in Go, so it is omitted from wire_struct!.
+wire_struct!(ConversationRequest {
+    action: "action",
+    id: "id",
+    revision: "revision",
+    name: "name",
+    target: "target",
+    before_id: "before_id",
+    message_id: "message_id"(omit),
+    read_message_id: "read_message_id",
+    share_read: "share_read"(omit),
+    message: "message"(omit),
+});
+
+wire_struct!(ConversationSend {
+    epoch: "epoch",
+    reference: "reference",
+    envelopes: "envelopes",
+    device_envelopes: "device_envelopes"(omit),
+});
+
+wire_struct!(ConversationMessage {
+    id: "id",
+    conversation_id: "conversation_id",
+    epoch: "epoch",
+    from_unique_id: "from_unique_id",
+    reference: "reference",
+    body: "body",
+    created_at: "created_at",
+    enc_verified: "enc_verified"(omit),
+    sender_device_id: "sender_device_id"(omit),
+    sender_device_key: "sender_device_key"(omit),
+    device_envelope: "device_envelope"(omit),
+    sender_device_chain: "sender_device_chain"(omit),
+});
+
+wire_struct!(ConversationResult {
+    action: "action",
+    conversations: "conversations",
+    messages: "messages",
+    message_id: "message_id"(omit),
+});
+
+wire_struct!(DiscussionRequest {
+    action: "action",
+    channel_id: "channel_id",
+    thread_id: "thread_id"(omit),
+    message_id: "message_id"(omit),
+    root_message_id: "root_message_id"(omit),
+    before_id: "before_id"(omit),
+    before_pinned: "before_pinned"(omit),
+    title: "title"(omit),
+    tags: "tags"(omit),
+    text: "text"(omit),
+    body_enc: "body_enc"(omit),
+    key_id: "key_id"(omit),
+    request_id: "request_id"(omit),
+    archived: "archived"(omit),
+    subscribed: "subscribed"(omit),
+    forum: "forum"(omit),
+    pinned: "pinned"(omit),
+    resolved: "resolved"(omit),
+    auto_archive_hours: "auto_archive_hours"(omit),
+});
+
+wire_struct!(DiscussionThread {
+    id: "id",
+    channel_id: "channel_id",
+    root_message_id: "root_message_id"(omit),
+    title: "title",
+    tags: "tags",
+    author: "author",
+    archived: "archived",
+    pinned: "pinned",
+    resolved: "resolved",
+    joined: "joined",
+    subscribed: "subscribed",
+    unread: "unread",
+    message_count: "message_count",
+    updated_at: "updated_at",
+});
+
+wire_struct!(DiscussionResult {
+    action: "action",
+    channel_id: "channel_id",
+    thread_id: "thread_id"(omit),
+    message_id: "message_id"(omit),
+    forum: "forum",
+    auto_archive_hours: "auto_archive_hours",
+    tags: "tags",
+    threads: "threads",
+    messages: "messages",
+    keys: "keys"(omit),
+    refused: "refused"(omit),
+    has_more: "has_more",
+    can_manage: "can_manage",
+    can_moderate: "can_moderate",
+});
+
+wire_struct!(MessageBulkDelete {
+    channel_id: "channel_id",
+    message_ids: "message_ids",
+});
+
+wire_struct!(MessageBulkDeleteResult {
+    deleted: "deleted",
+    not_found: "not_found",
+});
+
+wire_struct!(IntegrationScopesQuery {
+    unique_id: "unique_id",
+});
+
+wire_struct!(IntegrationScopesSet {
+    unique_id: "unique_id",
+    full: "full"(omit),
+    scopes: "scopes"(opt_slice),
+});
+
+wire_struct!(IntegrationScopes {
+    unique_id: "unique_id",
+    full: "full",
+    scopes: "scopes",
+});
+
+wire_struct!(PollDefinition {
+    question: "question",
+    options: "options",
+    multiple: "multiple",
+    closes_at: "closes_at",
+});
+
+wire_struct!(PollRequest {
+    message_id: "message_id",
+    action: "action",
+    choices: "choices",
+});
+
+wire_struct!(PollState {
+    action: "action",
+    message_id: "message_id",
+    counts: "counts",
+    choices: "choices",
+    total_voters: "total_voters",
+    closed: "closed",
+    closes_at: "closes_at",
+    version: "version",
+});

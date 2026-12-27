@@ -1339,3 +1339,270 @@ fn device_link_binding_transcript_vector() {
         &sig
     ));
 }
+
+#[test]
+fn wire_json_codec_edge_cases() {
+    // Embedded MediaLimitsChanged / MediaLimitsSaved flatten fields to the top level.
+    let changed = MediaLimitsChanged {
+        revision: 9,
+        limits: MediaLimits {
+            video_max_bitrate: 2_500_000,
+            video_max_width: 1920,
+            video_max_height: 1080,
+        },
+    };
+    let f = encode(MSG_MEDIA_LIMITS_CHANGED, &changed).expect("encode");
+    assert_eq!(
+        std::str::from_utf8(&f.payload).unwrap(),
+        r#"{"revision":"9","video_max_bitrate":2500000,"video_max_width":1920,"video_max_height":1080}"#
+    );
+    let back: MediaLimitsChanged = decode(Some(&f)).expect("decode");
+    assert_eq!(back, changed);
+
+    // IntegrationScopesSet preserves None (null) vs Some(vec![]) ([]).
+    let f_nil = encode(
+        MSG_EVENT,
+        &IntegrationScopesSet {
+            unique_id: "u".into(),
+            full: true,
+            scopes: None,
+        },
+    )
+    .expect("encode nil scopes");
+    assert_eq!(
+        std::str::from_utf8(&f_nil.payload).unwrap(),
+        r#"{"unique_id":"u","full":true,"scopes":null}"#
+    );
+    let f_empty = encode(
+        MSG_EVENT,
+        &IntegrationScopesSet {
+            unique_id: "u".into(),
+            full: false,
+            scopes: Some(Vec::new()),
+        },
+    )
+    .expect("encode empty scopes");
+    assert_eq!(
+        std::str::from_utf8(&f_empty.payload).unwrap(),
+        r#"{"unique_id":"u","scopes":[]}"#
+    );
+    assert_eq!(
+        decode::<IntegrationScopesSet>(Some(&f_empty))
+            .unwrap()
+            .scopes,
+        Some(Vec::new())
+    );
+    assert_eq!(
+        decode::<IntegrationScopesSet>(Some(&f_nil)).unwrap().scopes,
+        None
+    );
+
+    // HistoryMessage uses JSON key "self" for is_self.
+    let hm = HistoryMessage {
+        peer: "bob".into(),
+        from: "alice".into(),
+        body: "hi".into(),
+        sent_at: 5,
+        is_self: true,
+        ..Default::default()
+    };
+    let f_hm = encode(MSG_EVENT, &hm).expect("encode history msg");
+    assert!(
+        std::str::from_utf8(&f_hm.payload)
+            .unwrap()
+            .contains(r#""self":true"#)
+    );
+    assert_eq!(decode::<HistoryMessage>(Some(&f_hm)).unwrap(), hm);
+
+    // FileEntry parses non-UTC RFC3339 offsets and normalizes to UTC on encode.
+    let raw_fe =
+        br#"{"name":"a.txt","size":1,"sha256":"00","uploaded_at":"2026-12-27T08:53:42.5+02:00"}"#;
+    let fe: FileEntry = decode(Some(&Frame::new(
+        MSG_FILE_LIST_RESPONSE.raw(),
+        raw_fe.to_vec(),
+    )))
+    .expect("decode file entry with offset");
+    let re = encode(MSG_FILE_LIST_RESPONSE, &fe).expect("re-encode file entry");
+    assert!(
+        std::str::from_utf8(&re.payload)
+            .unwrap()
+            .contains(r#""uploaded_at":"2026-12-27T06:53:42.5Z""#)
+    );
+
+    // decode_into preserves existing fields when payload is empty.
+    let mut existing = Ping;
+    decode_into(Some(&Frame::new(MSG_PING.raw(), Vec::new())), &mut existing).unwrap();
+    let mut jc = JoinChannel {
+        ack_requested: true,
+        channel_id: 99,
+        password: "pw".into(),
+    };
+    decode_into(
+        Some(&Frame::new(MSG_JOIN_CHANNEL.raw(), Vec::new())),
+        &mut jc,
+    )
+    .unwrap();
+    assert_eq!(jc.channel_id, 99);
+
+    // 1. Non-ASCII UTF-8 timestamps must return an error cleanly (no char-boundary panic).
+    for bad_ts in [
+        "{\"name\":\"a.txt\",\"size\":1,\"sha256\":\"00\",\"uploaded_at\":\"2026-01-01T00:00:\u{2028}Z\"}",
+        "{\"name\":\"a.txt\",\"size\":1,\"sha256\":\"00\",\"uploaded_at\":\"2026-01-01T00:00:0\u{00e9}Z\"}",
+    ] {
+        let frame = Frame::new(MSG_FILE_LIST_RESPONSE.raw(), bad_ts.as_bytes().to_vec());
+        assert!(
+            decode::<FileEntry>(Some(&frame)).is_err(),
+            "expected error for non-ASCII timestamp {bad_ts:?}"
+        );
+    }
+
+    // 2. []byte JSON arrays reject -0, negatives, floats, and >255, while accepting null as 0.
+    for bad_bytes in [
+        &br#"{"challenge":[-0,1]}"#[..],
+        br#"{"challenge":[-1]}"#,
+        br#"{"challenge":[1.0]}"#,
+        br#"{"challenge":[256]}"#,
+    ] {
+        let frame = Frame::new(MSG_AUTH_CHALLENGE.raw(), bad_bytes.to_vec());
+        assert!(
+            decode::<AuthChallenge>(Some(&frame)).is_err(),
+            "expected error for {:?}",
+            String::from_utf8_lossy(bad_bytes)
+        );
+    }
+    let ok_bytes_frame = Frame::new(
+        MSG_AUTH_CHALLENGE.raw(),
+        br#"{"challenge":[null,1,255]}"#.to_vec(),
+    );
+    let ch: AuthChallenge = decode(Some(&ok_bytes_frame)).expect("decode byte array with null");
+    assert_eq!(ch.challenge, vec![0, 1, 255]);
+
+    // 3. ,string uint64 fields accept quoted "null" as a no-op (matching Go 1.27.5).
+    let mut vsd = VideoSenderDiagnostics {
+        generation: 42,
+        ..Default::default()
+    };
+    decode_into(
+        Some(&Frame::new(
+            MSG_VOICE_TELEMETRY.raw(),
+            br#"{"generation":"null"}"#.to_vec(),
+        )),
+        &mut vsd,
+    )
+    .expect("quoted null on ,string u64");
+    assert_eq!(vsd.generation, 42);
+    let vsd_fresh: VideoSenderDiagnostics = decode(Some(&Frame::new(
+        MSG_VOICE_TELEMETRY.raw(),
+        br#"{"generation":"null"}"#.to_vec(),
+    )))
+    .expect("fresh quoted null on ,string u64");
+    assert_eq!(vsd_fresh.generation, 0);
+
+    // 4. Option<T> merges into existing Some(...) on duplicate keys and decode_into,
+    //    while explicit null still resets to None.
+    let dup_opt_frame = Frame::new(
+        MSG_VOICE_TELEMETRY.raw(),
+        br#"{"transport":{"protocol":"udp"},"transport":{"local_candidate":"relay"}}"#.to_vec(),
+    );
+    let vt: VoiceTelemetry = decode(Some(&dup_opt_frame)).expect("decode duplicate Option<T>");
+    assert_eq!(
+        vt.transport,
+        Some(VoiceIceTransport {
+            protocol: "udp".into(),
+            local_candidate: "relay".into(),
+            ..Default::default()
+        })
+    );
+    let mut vt_into = VoiceTelemetry {
+        transport: Some(VoiceIceTransport {
+            protocol: "tcp".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    decode_into(
+        Some(&Frame::new(
+            MSG_VOICE_TELEMETRY.raw(),
+            br#"{"transport":{"remote_candidate":"host"}}"#.to_vec(),
+        )),
+        &mut vt_into,
+    )
+    .expect("decode_into merges Option<T>");
+    assert_eq!(
+        vt_into.transport,
+        Some(VoiceIceTransport {
+            protocol: "tcp".into(),
+            remote_candidate: "host".into(),
+            ..Default::default()
+        })
+    );
+    decode_into(
+        Some(&Frame::new(
+            MSG_VOICE_TELEMETRY.raw(),
+            br#"{"transport":null}"#.to_vec(),
+        )),
+        &mut vt_into,
+    )
+    .expect("decode_into null resets Option<T>");
+    assert_eq!(vt_into.transport, None);
+
+    // 5. parse_rfc3339_nano accepts >9 fractional second digits and truncates to nanoseconds.
+    let long_frac = br#"{"name":"a.txt","size":1,"sha256":"00","uploaded_at":"2026-01-01T00:00:00.1234567899Z"}"#;
+    let fe_frac: FileEntry = decode(Some(&Frame::new(
+        MSG_FILE_LIST_RESPONSE.raw(),
+        long_frac.to_vec(),
+    )))
+    .expect("decode >9 fractional digits");
+    let re_frac = encode(MSG_FILE_LIST_RESPONSE, &fe_frac).expect("re-encode >9 fractional digits");
+    assert!(
+        std::str::from_utf8(&re_frac.payload)
+            .unwrap()
+            .contains(r#""uploaded_at":"2026-01-01T00:00:00.123456789Z""#)
+    );
+
+    // 6. OlmAdmissionResult.data maps JSON null to None and omits "data" on re-encode (Go `any`).
+    let adm_null_frame = Frame::new(
+        MSG_OLM_ADMISSION_RESULT.raw(),
+        br#"{"request_id":"r","action":"begin","data":null}"#.to_vec(),
+    );
+    let mut adm: OlmAdmissionResult =
+        decode(Some(&adm_null_frame)).expect("decode OlmAdmissionResult null data");
+    assert_eq!(adm.data, None);
+    let adm_re = encode(MSG_OLM_ADMISSION_RESULT, &adm).expect("encode OlmAdmissionResult");
+    assert_eq!(
+        std::str::from_utf8(&adm_re.payload).unwrap(),
+        r#"{"request_id":"r","action":"begin"}"#
+    );
+    adm.data = Some(br#"{"ok":true}"#.to_vec());
+    decode_into(Some(&adm_null_frame), &mut adm).expect("decode_into null clears any data");
+    assert_eq!(adm.data, None);
+
+    // 7. decode_opt_capability leaves existing capability intact on null, clears on "".
+    let mut acr = AccessCheckResult::default();
+    acr.decision.requirement = Some(noxa_authorization::Capability::from(
+        "channel.speak".to_string(),
+    ));
+    decode_into(
+        Some(&Frame::new(
+            MSG_ACCESS_CHECK_RESULT.raw(),
+            br#"{"decision":{"requirement":null}}"#.to_vec(),
+        )),
+        &mut acr,
+    )
+    .expect("null requirement is no-op");
+    assert_eq!(
+        acr.decision.requirement,
+        Some(noxa_authorization::Capability::from(
+            "channel.speak".to_string()
+        ))
+    );
+    decode_into(
+        Some(&Frame::new(
+            MSG_ACCESS_CHECK_RESULT.raw(),
+            br#"{"decision":{"requirement":""}}"#.to_vec(),
+        )),
+        &mut acr,
+    )
+    .expect("empty string requirement clears to None");
+    assert_eq!(acr.decision.requirement, None);
+}

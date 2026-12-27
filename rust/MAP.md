@@ -200,28 +200,29 @@ feature `deterministic-for-parity` outside a dev-dependency.
   on the error and reads neither. No export has an `int`,
   so a 32-bit Go answers the same.
   The JSON form (`Key`, `Bundle`, `Reset`, `ResetReceipt`, `ResetPin`) is
-  serde's, made to read and write like `encoding/json` of Go 1.27.5 where
-  that was measured: a null is the zero value, for a field and for an
-  element of a list; a signature is base64 in which `\r` and `\n` are
-  skipped and bits left over in the last character are dropped, or a list
-  of numbers; a zero list and a zero signature are written as null. The
-  package itself reads and writes no JSON, so this does not cross the
-  bridge: `rust/olmdir-rs/proof/constants.go` prints what Go answers for 75
-  texts, and a test of the crate compares. For 14 of them the crate
-  answers otherwise, and the test holds its answer for each:
-  it refuses a document that is `null` (Go: the zero value), `-0` for a
-  number (Go: 0), a text with half of a surrogate pair (Go: U+FFFD) and a
-  name given twice (Go: the last one that is not null);
-  it reads a name only as it is written, so `"Identity"` is not `identity`
-  and the field stays at its zero value (Go ignores case);
-  it reads a list as the struct, field after field (Go refuses);
+  serde's with a custom Go-compatible object visitor, made to read and write
+  like `encoding/json` of Go 1.27.5 where that was measured: top-level `null`
+  produces the zero value; JSON arrays (`[]`) are refused as structs; field
+  names match case-insensitively (Go `EqualFold`); duplicate keys apply in
+  order with `null` leaving scalar fields intact; a signature is base64 in
+  which `\r` and `\n` are skipped and bits left over in the last character
+  are dropped, or a list of numbers; a zero list and a zero signature are
+  written as null. The package itself reads and writes no JSON, so this does
+  not cross the bridge: `rust/olmdir-rs/proof/constants.go` prints what Go
+  answers for 75 texts, and a test of the crate compares. For 7 of them the
+  crate answers otherwise (all strictly narrower than or equal in safety to
+  Go; none looser), and the test holds its answer for each:
+  it refuses `-0` for an integer (Go: 0) and a text with half of a surrogate
+  pair (Go: U+FFFD);
   it writes an empty list and an empty signature as null, where Go writes
   `[]` and `""` for one that is empty and not nil, which Go has after
   reading `[]`, `""` or a list without numbers;
   and it writes `<`, `>`, `&`, U+2028 and U+2029 as they are, where Go
   writes `\u003c` and so on. Nothing is signed over this JSON: the
-  transcript does not depend on it. Reading and writing exactly like Go
-  needs a JSON reader of its own, which is not written.
+  transcript does not depend on it. Moving `noxa-olmdir` onto
+  `noxa-gocompat-json` directly requires an owner `ADR-004` size exception
+  for `olmdir-rs` (currently 812/1478 lines; `noxa-gocompat-json` +
+  `noxa-gocompat-strconv` add ~1,680 counted lines).
 - `noxa-authorization`: a list is never nil. Go's `Authority` compares the
   policy of the storage with `reflect.DeepEqual`, so the same policy with
   a nil list in place of an empty one, or the other way round, is
@@ -303,9 +304,12 @@ feature `deterministic-for-parity` outside a dev-dependency.
   that version's (measured, and recorded through `SealPayload` and
   `Freeze`). Floats, maps, interfaces, the options of a `Decoder` and
   `Marshal` of a whole value are not there.
-  Open: `noxa-olmdir` (serde, the 14 differences above) and `noxa-e2ee`
-  (its own `go_json_string`) do not use this crate yet (`rust/BRIDGE.md`,
-  "One `encoding/json` for every ported type").
+  Open: `noxa-olmdir` (serde with Go-compatible object visitor: 7 strictly
+  narrower/serialization differences remain, down from 14, with JSON arrays
+  now refused as structs) and `noxa-e2ee` (its own `go_json_string`) cannot
+  depend on `noxa-gocompat-json` until `olmdir-rs` and `e2ee-rs` receive
+  owner `ADR-004` size exceptions (`rust/BRIDGE.md`, "One `encoding/json`
+  for every ported type").
 - `noxa-logging`: no stack trace from warn (development) or error
   (production) on; the caller is the Rust source position; no events above
   error (`dpanic`, `panic`, `fatal`); only the field kinds of `tracing`;
@@ -431,7 +435,18 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `OlmDirectoryError::Json` rather than Go's `encoding/json` error text.
   `IntegrationScopesSet::scopes` is `Option<Vec<String>>` so omitted (`None`)
   stays distinct from an explicit empty ceiling (`Some(vec![])`). Go's `int`
-  fields and arguments are `i64` (matching 64-bit Go).
+  fields and arguments are `i64` (matching 64-bit Go). All 263 wire message
+  structs implement Go-compatible `WireEncode`/`WireDecode` via
+  `noxa-gocompat-json` (`encode`, `decode`, `decode_into`), matching Go's HTML
+  escaping, `omitempty`, `,string` `uint64` quoting, sorted map keys, RFC 3339
+  Nano timestamps (`noxa-gocompat-time`), embedded struct flattening, and
+  `EqualFold` decode matching; empty `Vec<T>` slices serialize as `null`
+  (Go's zero nil slice, except `IntegrationScopesSet.scopes` which preserves
+  `Some(vec![])` as `[]`), `encode_raw` passes fixed nesting `depth = 2` to
+  `noxa_gocompat_json::marshal_raw` (matching all current top-level wire
+  `RawMessage` fields), and `AccessCheckResult.decision` uses
+  `noxa_authorization::RoleDecision` (valid `Reason` variants only). Go↔Rust
+  byte-for-byte wire parity is checked both ways by `golden.sh -verify`.
 - `noxa-health`: the HTTP server runs on tokio, hyper 1, and `tokio-rustls`
   with `noxa-tlscert::provider()` (`aws-lc-rs`, ADR-012) rather than
   `net/http` and `crypto/tls`, and logs through `tracing` rather than a
@@ -773,7 +788,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 2 | `internal/e2ee/durable/` | 2149 | C | golden (17 lines) |
 | 2 | `internal/integrationevents/` | 136 | C | golden (16 lines) |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | golden (338 lines) |
-| 2 | `internal/netproto/` | 4277 | C | part (789 lines): JSON Encode/Decode and the wire-only message structs (remaining codec.go types and the authorization/diagnostics/media struct-only files) wait for JSON support in noxa-authorization and full Marshal/Unmarshal in noxa-gocompat-json |
+| 2 | `internal/netproto/` | 4277 | C | golden (846 lines) |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
 | 3 | `internal/botvoice/` | 214 | C | golden (159 lines) |

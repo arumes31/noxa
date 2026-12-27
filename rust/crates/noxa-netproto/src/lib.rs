@@ -2,28 +2,34 @@
 //! codecs (port of `internal/netproto`).
 
 pub mod close_reason;
+pub mod codec_types;
 pub mod devices;
 pub mod diagnostics;
 pub mod frame;
 pub mod messaging;
 pub mod olm;
 pub mod pow;
+pub mod roles;
 pub mod session;
 pub mod text;
 pub mod udp;
+pub mod wire_json;
 
 use std::fmt;
 
 pub use close_reason::*;
+pub use codec_types::*;
 pub use devices::*;
 pub use diagnostics::*;
 pub use frame::*;
 pub use messaging::*;
 pub use olm::*;
 pub use pow::*;
+pub use roles::*;
 pub use session::*;
 pub use text::*;
 pub use udp::*;
+pub use wire_json::{CodecError, WireDecode, WireEncode, WireObject, decode, decode_into, encode};
 
 /// Numeric identifier carried in `Frame::msg_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]

@@ -2042,11 +2042,14 @@ version = "0.7.1"
 dependencies = [
  "base64 0.23.1",
  "noxa-admission",
+ "noxa-authorization",
  "noxa-gocompat-base64",
  "noxa-gocompat-ed25519",
  "noxa-gocompat-json",
+ "noxa-gocompat-time",
  "noxa-olmdir",
  "noxa-safecast",
+ "noxa-traffic",
  "sha2",
 ]
 

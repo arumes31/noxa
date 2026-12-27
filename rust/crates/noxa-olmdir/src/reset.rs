@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -17,43 +17,26 @@ pub const RESET_VERSION: &str = "noxa-olm-reset-v1";
 /// Bounds one promotion (32 transitions per reset_chain page).
 pub const MAX_RESET_CHAIN_PAGES: usize = 64;
 
-/// One signed transition from an account epoch to the next.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Reset {
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub version: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub server: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub principal: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub device: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub transition_id: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub old_epoch: i64,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub old_identity: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub old_signing: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub new_epoch: i64,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub new_identity: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub new_signing: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub generation: i64,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub publication_digest: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub reason: String,
-    #[serde(
-        deserialize_with = "go_json::bytes",
-        serialize_with = "go_json::write_bytes"
-    )]
-    pub signature: Vec<u8>,
+crate::go_struct! {
+    /// One signed transition from an account epoch to the next.
+    pub struct Reset {
+        pub version: String,
+        pub server: String,
+        pub principal: String,
+        pub device: String,
+        pub transition_id: String,
+        pub old_epoch: i64,
+        pub old_identity: String,
+        pub old_signing: String,
+        pub new_epoch: i64,
+        pub new_identity: String,
+        pub new_signing: String,
+        pub generation: i64,
+        pub publication_digest: String,
+        pub reason: String,
+        #[serde(serialize_with = "go_json::write_bytes")]
+        pub signature: Vec<u8>,
+    }
 }
 
 /// SHA-256 over the transcript of a signed bundle and its signature, in hex.
@@ -144,34 +127,25 @@ impl Reset {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ResetReceipt {
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub server: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub device: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub transition_id: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub account_epoch: i64,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub digest: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub publication_digest: String,
+crate::go_struct! {
+    pub struct ResetReceipt {
+        pub server: String,
+        pub device: String,
+        pub transition_id: String,
+        pub account_epoch: i64,
+        pub digest: String,
+        pub publication_digest: String,
+    }
 }
 
-/// A cached peer Olm pin: the account epoch, identity and signing key a
-/// client adopted from a bundle its independently trusted noXa key signed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ResetPin {
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub epoch: i64,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub identity: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub signing: String,
+crate::go_struct! {
+    /// A cached peer Olm pin: the account epoch, identity and signing key a
+    /// client adopted from a bundle its independently trusted noXa key signed.
+    pub struct ResetPin {
+        pub epoch: i64,
+        pub identity: String,
+        pub signing: String,
+    }
 }
 
 /// Why a reset chain did not promote a pin.
