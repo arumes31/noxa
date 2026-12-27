@@ -1,0 +1,48 @@
+[package]
+name = "noxa-cmd-e2e"
+description = "Live-server end-to-end checklist runner for noXa (port of cmd/e2e)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "noxa-e2e"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23.1"
+blake2 = "0.10.6"
+crypto_secretbox = "0.1.1"
+getrandom = "0.4.4"
+hex = "0.4.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+noxa-authorization = { path = "../noxa-authorization" }
+noxa-broadcast = { path = "../noxa-broadcast" }
+noxa-config = { path = "../noxa-config" }
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+noxa-netproto = { path = "../noxa-netproto" }
+noxa-tlscert = { path = "../noxa-tlscert" }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1.16.0"
+salsa20 = "0.10.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+url = "2"
+webpki-roots = "1"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+
+[dev-dependencies]
+noxa-state = { path = "../noxa-state" }
+
+[lints]
+workspace = true

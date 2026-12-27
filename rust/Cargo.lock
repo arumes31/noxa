@@ -1748,6 +1748,72 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-cmd-e2e"
+version = "0.7.1"
+dependencies = [
+ "base64 0.23.1",
+ "blake2",
+ "crypto_secretbox",
+ "getrandom 0.4.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "noxa-authorization",
+ "noxa-broadcast",
+ "noxa-config",
+ "noxa-gocompat-strconv",
+ "noxa-netproto",
+ "noxa-state",
+ "noxa-tlscert",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "salsa20",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "webpki-roots",
+ "x25519-dalek",
+]
+
+[[package]]
+name = "noxa-cmd-loadtest"
+version = "0.7.1"
+dependencies = [
+ "base64 0.23.1",
+ "blake2",
+ "crypto_secretbox",
+ "getrandom 0.4.4",
+ "hex",
+ "noxa-authorization",
+ "noxa-broadcast",
+ "noxa-config",
+ "noxa-gocompat-strconv",
+ "noxa-netproto",
+ "noxa-state",
+ "noxa-tlscert",
+ "noxa-webrtc",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "salsa20",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "x25519-dalek",
+]
+
+[[package]]
 name = "noxa-cmd-migrate"
 version = "0.7.1"
 dependencies = [
