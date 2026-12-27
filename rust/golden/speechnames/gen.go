@@ -30,7 +30,9 @@
 //
 // An answer is `wav <bytes> <sha256>` or the text of the error. `settle`
 // asks with a refused allowance until the answer is not "being
-// synthesized": the answer once the background synthesis is over.
+// synthesized", then once more and prints that answer: the first can see
+// the service still on while the synthesis that turns it off ends, because
+// Clip reads Enabled before it locks; the second sees the end state.
 //
 //	newengine  tts: yes | no  search path  voice.bin (hex) | -  =>  the error
 //
@@ -325,6 +327,7 @@ func (r *run) settle(language, nickname string) {
 	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		key, wav, err := r.svc.Clip(language, nickname, func() bool { return false })
 		if !errors.Is(err, speechnames.ErrPending) {
+			key, wav, err = r.svc.Clip(language, nickname, func() bool { return false })
 			line(append([]string{"service", "settle", language, hx(nickname), "=>"}, answer(key, wav, err)...)...)
 			return
 		}

@@ -228,6 +228,9 @@ impl Run {
         loop {
             let (key, answer) = self.service.clip(language, nickname, Some(&|| false));
             if answer != Err(Error::Pending) {
+                // Once more, as gen.go does: the first answer can still see
+                // the service on while the synthesis that turns it off ends.
+                let (key, answer) = self.service.clip(language, nickname, Some(&|| false));
                 return answer_text(&key, answer);
             }
             assert!(start.elapsed() < Duration::from_secs(60), "not finished");
