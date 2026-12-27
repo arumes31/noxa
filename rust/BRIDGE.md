@@ -1107,7 +1107,7 @@ need no file and prints "N of M lines", which `golden.sh` does not take.
   Ed25519 and P-384 keys, a chain, text and other blocks around the
   certificate, CRLF, PEM headers, modes, one file of the two missing, a
   folder in the place of a file, a key that is too large or too open, no
-  PEM, the files swapped, symbolic links to the files (followed; the mode checked is the target's; a link to nothing is a missing file and no new pair is made), a key of another certificate, an X25519 key,
+  PEM, the files swapped, symbolic links to the files (followed; the mode checked is the target's; when one side is a dangling link and the other file exists, the link counts as missing so the partial-pair error is returned and no new pair is made), a key of another certificate, an X25519 key,
   broken DER and broken PEM (also a block whose END line has a colon,
   which Go reads as a header and which hides the good block after it),
   and an RSA key with bytes after its SEQUENCE, which Go ignores. An
@@ -1182,7 +1182,11 @@ Differences that stay, each also in the map:
   version, the serial number, the two signature algorithms, the public
   key and extensions written twice. The rest (names, times, the contents
   of extensions, unique IDs) is x509-parser's, which may take or refuse
-  what Go does not; not compared. The texts for a P-256 coordinate not
+  what Go does not (for instance, malformed `[1]`/`[2]`/`[3]` fields on
+  a version 1 or 2 certificate, which Go skips); not compared. For private
+  keys, `aws-lc-rs::sign::any_supported_type` supports ECDSA P-256/P-384/P-521,
+  Ed25519, and RSA 2048–8192 bits, so matching P-224 or RSA <2048/>8192
+  pairs accepted by Go's `tls.X509KeyPair` are rejected by `ensure()`. The texts for a P-256 coordinate not
   below p are those of Go on amd64 and arm64 (assembly); elsewhere Go
   says "invalid P256Element encoding". Go ignores the extensions of a
   version 1 or 2 certificate; the leaf of the port, from x509-parser, has

@@ -212,9 +212,16 @@ pub(crate) fn public_key(spki: &[u8]) -> Result<Key, String> {
     let (spki, _) = read(spki, 0x30).ok_or_else(malformed)?;
     let (algorithm, rest) = read(spki, 0x30).ok_or_else(malformed)?;
     let (oid, params) = read(algorithm, 0x06).ok_or_else(malformed)?;
-    let params = match element(params) {
-        Some((_, _, whole, _)) => whole,
-        None => &[],
+    if !valid_oid(oid) {
+        return Err("x509: malformed OID".into());
+    }
+    let params = if params.is_empty() {
+        &[][..]
+    } else {
+        match element(params) {
+            Some((_, _, whole, [])) => whole,
+            _ => return Err("x509: malformed parameters".into()),
+        }
     };
     let (bits, _) = read(rest, 0x03).ok_or_else(malformed)?;
     // cryptobyte's ReadASN1BitString, then asn1.BitString.RightAlign.
@@ -326,8 +333,8 @@ pub(crate) fn check(der: &[u8]) -> Result<Key, String> {
     let mut tbs = tbs;
     let mut version = 0u64;
     if let Some((0xa0, content, _, rest)) = element(tbs) {
-        let (value, _) = integer(content).ok_or("x509: malformed version")?;
-        if negative(value) || value.len() > 8 {
+        let (value, tail) = integer(content).ok_or("x509: malformed version")?;
+        if !tail.is_empty() || negative(value) || value.len() > 8 {
             return Err("x509: malformed version".into());
         }
         version = value.iter().fold(0, |v, &byte| v << 8 | u64::from(byte));
@@ -341,6 +348,12 @@ pub(crate) fn check(der: &[u8]) -> Result<Key, String> {
         return Err("x509: negative serial number".into());
     }
     let (_, _, inner_algorithm, rest) = element(rest).ok_or_else(malformed)?;
+    if let Some((alg_body, _)) = read(inner_algorithm, 0x30)
+        && let Some((alg_oid, _)) = read(alg_body, 0x06)
+        && !valid_oid(alg_oid)
+    {
+        return Err("x509: malformed OID".into());
+    }
     if inner_algorithm != outer_algorithm {
         return Err("x509: inner and outer signature algorithm identifiers don't match".into());
     }
@@ -362,6 +375,9 @@ pub(crate) fn check(der: &[u8]) -> Result<Key, String> {
         while let Some((extension, after)) = read(list, 0x30) {
             list = after;
             let (oid, _) = read(extension, 0x06).ok_or_else(malformed)?;
+            if !valid_oid(oid) {
+                return Err("x509: malformed extension OID field".into());
+            }
             if seen.contains(&oid) {
                 return Err(format!(
                     "x509: certificate contains duplicate extension with OID \"{}\"",

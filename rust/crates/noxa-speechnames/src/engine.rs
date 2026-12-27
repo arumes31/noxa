@@ -48,6 +48,9 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(f),
+            #[cfg(windows)]
+            Self::NoFfmpeg => f.write_str("exec: \"ffmpeg\": executable file not found in %PATH%"),
+            #[cfg(not(windows))]
             Self::NoFfmpeg => f.write_str("exec: \"ffmpeg\": executable file not found in $PATH"),
             Self::ShortVoice => f.write_str("speechnames: short voice.bin"),
             Self::MalformedVoice => f.write_str("speechnames: malformed voice.bin"),
@@ -88,23 +91,33 @@ fn find_ffmpeg(search: Option<&OsStr>) -> Option<PathBuf> {
     let names = ["ffmpeg"];
     #[cfg(windows)]
     let names: Vec<String> = {
-        // Go's pathExt.
-        let exts = std::env::var("PATHEXT").unwrap_or_default().to_lowercase();
-        let mut exts: Vec<String> = exts
-            .split(';')
-            .filter(|ext| !ext.is_empty())
-            .map(|ext| {
-                if ext.starts_with('.') {
-                    ext.to_owned()
-                } else {
-                    format!(".{ext}")
-                }
-            })
-            .collect();
-        if exts.is_empty() {
-            exts = [".com", ".exe", ".bat", ".cmd"].map(str::to_owned).to_vec();
+        // Go's pathExt: unset/empty defaults to .com;.exe;.bat;.cmd; a non-empty
+        // value with only semicolons yields an empty list (matches extensionless).
+        let raw = std::env::var("PATHEXT").unwrap_or_default();
+        if raw.is_empty() {
+            [".com", ".exe", ".bat", ".cmd"]
+                .into_iter()
+                .map(|ext| format!("ffmpeg{ext}"))
+                .collect()
+        } else {
+            let exts: Vec<String> = raw
+                .to_lowercase()
+                .split(';')
+                .filter(|ext| !ext.is_empty())
+                .map(|ext| {
+                    if ext.starts_with('.') {
+                        format!("ffmpeg{ext}")
+                    } else {
+                        format!("ffmpeg.{ext}")
+                    }
+                })
+                .collect();
+            if exts.is_empty() {
+                vec!["ffmpeg".to_owned()]
+            } else {
+                exts
+            }
         }
-        exts.iter().map(|ext| format!("ffmpeg{ext}")).collect()
     };
     let found = std::env::split_paths(search?)
         // Go skips an empty entry on Windows; on Unix it is the current
@@ -114,8 +127,13 @@ fn find_ffmpeg(search: Option<&OsStr>) -> Option<PathBuf> {
         .find(|path| {
             fs::metadata(path).is_ok_and(|found| {
                 #[cfg(unix)]
-                let runs =
-                    std::os::unix::fs::PermissionsExt::mode(&found.permissions()) & 0o111 != 0;
+                let runs = rustix::fs::accessat(
+                    rustix::fs::CWD,
+                    path,
+                    rustix::fs::Access::EXEC_OK,
+                    rustix::fs::AtFlags::EACCESS,
+                )
+                .is_ok();
                 #[cfg(windows)]
                 let runs = true;
                 !found.is_dir() && runs

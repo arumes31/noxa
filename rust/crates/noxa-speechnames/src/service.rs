@@ -123,16 +123,32 @@ pub fn open(dir: &Path) -> Option<Service<Engine>> {
 #[cfg(unix)]
 fn touch(path: &Path) {
     use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
-    let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
-        return;
+    let now = SystemTime::now();
+    let (tv_sec, tv_nsec) = match now.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => (
+            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            d.subsec_nanos(),
+        ),
+        Err(err) => {
+            let d = err.duration();
+            let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            if d.subsec_nanos() == 0 {
+                (secs.saturating_neg(), 0)
+            } else {
+                (
+                    secs.saturating_neg().saturating_sub(1),
+                    1_000_000_000 - d.subsec_nanos(),
+                )
+            }
+        }
     };
-    let now = Timespec {
-        tv_sec: i64::try_from(now.as_secs()).unwrap_or(i64::MAX),
-        tv_nsec: now.subsec_nanos().into(),
+    let ts = Timespec {
+        tv_sec,
+        tv_nsec: tv_nsec as _,
     };
     let times = Timestamps {
-        last_access: now,
-        last_modification: now,
+        last_access: ts,
+        last_modification: ts,
     };
     let _ = utimensat(CWD, path, &times, AtFlags::empty());
 }

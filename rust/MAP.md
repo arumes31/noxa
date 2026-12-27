@@ -309,8 +309,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   are the libraries'. What Go's `x509.ParseCertificate` checks in the version,
   serial number, signature algorithms, public key and repeated extensions
   the port checks itself with Go's texts; the rest is x509-parser's (not
-  compared), and its leaf has the extensions of a version 1 or 2
-  certificate, which Go ignores. A P-256 coordinate not below p has Go's
+  compared), and its leaf exposes extensions of a version 1 or 2
+  certificate and rejects malformed `[1]`/`[2]`/`[3]` fields on them, which
+  Go skips. `ensure()` loads only keys `aws-lc-rs` signs with (P-256/P-384/P-521,
+  Ed25519, RSA 2048–8192 bits), rejecting matching P-224 or RSA <2048/>8192
+  pairs that Go's `tls.X509KeyPair` accepts. A P-256 coordinate not below p has Go's
   text of amd64/arm64. Base64 in a PEM file is read strictly, where Go takes
   a last character with unused bits set. Host names are `&str`.
 - `noxa-speechnames`: a nickname is bytes, the service needs a tokio

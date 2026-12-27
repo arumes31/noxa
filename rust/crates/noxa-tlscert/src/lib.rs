@@ -97,11 +97,9 @@ impl Certificate {
 /// be one certificate.
 pub fn leaf<'a>(chain: &'a [CertificateDer<'_>]) -> Result<X509Certificate<'a>, Error> {
     let first = chain.first().ok_or(Error::NoChain)?;
+    strict::check(first).map_err(Error::ParseLeaf)?;
     match X509Certificate::from_der(first) {
-        Ok(([], leaf)) => {
-            strict::check(first).map_err(Error::ParseLeaf)?;
-            Ok(leaf)
-        }
+        Ok(([], leaf)) => Ok(leaf),
         Ok(_) => Err(Error::ParseLeaf("x509: trailing data".into())),
         Err(error) => Err(Error::ParseLeaf(format!("x509: {error}"))),
     }
