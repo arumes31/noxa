@@ -109,7 +109,7 @@ RUN set -eu; cd /tmp; \
 # and C++ runtime come from this pinned Debian image and are used only by
 # docker/speech/tts.sh through the explicit loader. The stage only copies
 # files, so the arm64 build stays cheap under emulation.
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS speech-glibc
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS speech-glibc
 RUN set -eu; triplet=$(uname -m)-linux-gnu; mkdir -p /out/lib; \
     case "$(uname -m)" in x86_64) loader=/lib64/ld-linux-x86-64.so.2 ;; aarch64) loader=/lib/ld-linux-aarch64.so.1 ;; *) exit 1 ;; esac; \
     cp -L "$loader" /out/lib/ld.so; \
