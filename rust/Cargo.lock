@@ -2344,6 +2344,48 @@ name = "noxa-safecast"
 version = "0.7.1"
 
 [[package]]
+name = "noxa-server"
+version = "0.7.1"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hex",
+ "noxa-auth",
+ "noxa-authorization",
+ "noxa-broadcast",
+ "noxa-channels",
+ "noxa-chatcrypto",
+ "noxa-config",
+ "noxa-gocompat-time",
+ "noxa-metrics",
+ "noxa-netproto",
+ "noxa-olmdir",
+ "noxa-recorder",
+ "noxa-rules",
+ "noxa-speechnames",
+ "noxa-state",
+ "noxa-store",
+ "noxa-tlscert",
+ "noxa-traffic",
+ "noxa-turn",
+ "noxa-version",
+ "noxa-webrtc",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "noxa-speechnames"
 version = "0.7.1"
 dependencies = [
