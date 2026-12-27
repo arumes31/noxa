@@ -26,6 +26,18 @@ pub mod sync_utils;
 pub mod transport;
 pub mod udp;
 
+// Phase 6 Wave 6C-1 — Channels, Chat, Chat Keys/Migrate/ChatX, Conversations,
+// Discussions, Polls, Webhooks, Rules & Moderation.
+pub mod channel_handlers;
+pub mod chat_handlers;
+pub mod chat_keys;
+pub mod chatx_handlers;
+pub mod content_ext;
+pub mod content_store;
+pub mod conversations;
+pub mod polls_webhooks;
+pub mod rules_moderation;
+
 pub use auth_handlers::{
     AUTH_CHALLENGE_TTL, AuthIdentity, INTEGRATION_ONLY_REASON, dedupe_nickname_against,
     new_guest_unique_id,
@@ -88,4 +100,54 @@ pub use transport::{
 pub use udp::{
     IpRateLimiter, MAX_IP_RATE_BUCKETS, UDP_BUCKET_IDLE_TTL, UDP_INBOUND_CAP, UDP_MTU,
     UDP_SWEEP_INTERVAL, UDP_WORKER_COUNT, UdpServer, UdpStats,
+};
+
+// Wave 6C-1 exports
+pub use channel_handlers::{
+    ChannelDeletedEvent, ChannelUpdatedEvent, MAX_CONCURRENT_DELETED_RECORDER_STOPS,
+    channel_updated_event_for,
+};
+pub use chat_handlers::{
+    ERR_DM_UPDATE_REQUIRED, ERR_GUEST_OFFLINE, ERR_PLAINTEXT_CHAT, ERR_SERVER_SEALED_DM,
+    MAX_CHAT_BYTES, MAX_CLIENT_MSG_ID_BYTES, MAX_UNIQUE_ID_BYTES, SPOOL_AWAIT_MAX_STALE,
+    SPOOL_AWAIT_TTL, SPOOL_DELIVERY_BUDGET, SPOOL_DELIVERY_PASSES, SPOOL_DELIVERY_TIMEOUT,
+    SPOOL_PAGE_SIZE, bounded_chat_ids, canonical_dm_key, extract_role_mention_ids,
+    valid_acknowledged_chat,
+};
+pub use chat_keys::{
+    BACKFILL_MARKER, BACKFILL_PAGE_SIZE, ChatKeyError, ChatKeyFailureFn, ChatKeyManager,
+    DEAD_TUPLE_WARNING, MAX_ARCHIVAL_GENERATIONS, MAX_KEYS_PER_RESPONSE, box_open_anonymous,
+    box_seal_anonymous, encrypt_legacy_chat_history, generate_x25519_keypair, open_scope_body,
+    seal_scope_body, secretbox_open, secretbox_seal,
+};
+pub use chatx_handlers::{
+    CHAT_FILTERS_KEY, ChatFilterCache, ChatFilters, EVENT_CHAT_DELETED, EVENT_CHAT_EDITED,
+    EVENT_CHAT_PINNED, EVENT_CHAT_REACTION, EVENT_CHAT_UNPINNED, EVENT_DM_DELIVERED, EVENT_DM_READ,
+    EVENT_EMOJI_ADDED, EVENT_EMOJI_REMOVED, EVENT_EMOJI_RENAMED, EVENT_TYPING, SlowReservation,
+    SlowTracker, SpamTracker, TypingEvent, TypingTracker, body_digest, canonical_link_host,
+    chat_history_entry, host_in_list, link_hosts, mentions_nickname, normalize_list,
+    sealed_setting, split_list, strip_attachment_refs, valid_emoji_name,
+};
+pub use content_ext::{ChatContentExtension, CompositeExtensionDispatcher};
+pub use content_store::{
+    BanWriteStore, ChannelInviteStore, ChatStore, ContentServerHooks, ContentStoreError,
+    ConversationStore, DiscussionStore, EmojiAssetInfo, EmojiAssetStore, FsEmojiAssetStore,
+    InMemoryEmojiAssetStore, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
+    PgContentStore, PollStore, SpoolStore, WebhookAuthorizeFn, WebhookStore, decode_asset_image,
+};
+pub use conversations::{
+    CONVERSATION_ACTIVITY_REVOCATION_WINDOW, CONVERSATION_FILE_ACCESS_TTL, CONVERSATION_FILE_ROOT,
+    ConversationActivityRevocations, ConversationFileAccess, ERR_CONVERSATION_FILE_DENIED,
+    EVENT_CONVERSATION_CHANGED, EVENT_CONVERSATION_READ, EVENT_CONVERSATION_TYPING,
+    EVENT_DISCUSSION_CHANGED, apply_conversation_calls, canonical_conversation_id,
+    conversation_folder_id, conversation_folder_reserved, filter_conversation_folders,
+    hide_foreign_sealed_files, valid_conversation_attachment_name,
+};
+pub use polls_webhooks::{
+    EVENT_POLL_CHANGED, IncomingWebhookProcessor, IncomingWebhookRequest, IncomingWebhookResponse,
+    MAX_CONCURRENT_WEBHOOKS, MAX_WEBHOOK_BODY_BYTES, port_from_address,
+    validate_webhook_resolved_ip, validate_webhook_url,
+};
+pub use rules_moderation::{
+    EVENT_MEMBER_VOICE_CHANGED, KickEvent, ban_expiration, ban_expiration_millis, guest_ban_ip,
 };

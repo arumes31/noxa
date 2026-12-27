@@ -838,6 +838,14 @@ pub trait ExtensionDispatcher: Send + Sync {
     fn capabilities(&self, _server: &TcpServer) -> Vec<&'static str> {
         Vec::new()
     }
+
+    /// Optional delivery filter for extension-owned event types (for example
+    /// `conversation_typing` and `conversation_read`). Return `Some(true)` to
+    /// allow delivery, `Some(false)` to drop, or `None` to fall back to the
+    /// core policy.
+    fn allow_event(&self, _client: &Client, _kind: &str, _data: &[u8]) -> Option<bool> {
+        None
+    }
 }
 
 /// Server password verifier callback type.

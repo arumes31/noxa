@@ -711,6 +711,15 @@ impl Client {
             .device_id = id.to_string();
     }
 
+    #[must_use]
+    pub fn device_id(&self) -> String {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_id
+            .clone()
+    }
+
     /// Identifies one device of an account across sessions (`presenceSessionKey`).
     #[must_use]
     pub fn presence_session_key(&self) -> (String, bool) {
@@ -2624,6 +2633,19 @@ impl TcpServer {
                 if !evaluator
                     .evaluate(client.user_id(), ev.channel_id, &Capability::VIEW_CHANNEL)
                     .allowed
+                {
+                    return None;
+                }
+            }
+            "conversation_typing" | "conversation_read" => {
+                let deliverable = self
+                    .deps
+                    .extension_dispatcher
+                    .as_ref()
+                    .and_then(|ext| ext.allow_event(client, env.kind, env.data_bytes()))
+                    .unwrap_or(true);
+                if !deliverable
+                    || !self.presence_signal_visible(client, evaluator, env.data_bytes())
                 {
                     return None;
                 }
