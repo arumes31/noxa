@@ -10,7 +10,7 @@ require (
 	github.com/pion/webrtc/v4 v4.2.30
 	github.com/quic-go/quic-go v0.67.0
 	github.com/wailsapp/go-webview2 v1.0.23
-	github.com/wailsapp/wails/v2 v2.17.3
+	github.com/wailsapp/wails/v2 v2.17.4
 	golang.design/x/hotkey v0.6.6
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sys v0.51.0
