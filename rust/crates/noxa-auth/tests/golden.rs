@@ -384,29 +384,29 @@ fn golden() {
     // Verify Go-generated dynamic Argon2id hash & Ed25519 identity/signature when NOXA_GOLDEN_IN is set.
     if let Some(in_dir) = std::env::var_os("NOXA_GOLDEN_IN").map(PathBuf::from) {
         let p = in_dir.join("go_auth_interop.txt");
-        if p.exists() {
-            let content = fs::read_to_string(&p).unwrap();
-            let lines: Vec<&str> = content.lines().collect();
-            assert_eq!(lines.len(), 6);
-            let pw = hex_decode_str(lines[0]);
-            let go_hash = lines[1];
-            verify_password(&pw, go_hash).expect("Rust verify_password rejected Go hash");
-            assert!(verify_password(&format!("{pw}wrong"), go_hash).is_err());
+        let content = fs::read_to_string(&p).unwrap_or_else(|e| {
+            panic!("NOXA_GOLDEN_IN set but failed to read {}: {e}", p.display())
+        });
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 6);
+        let pw = hex_decode_str(lines[0]);
+        let go_hash = lines[1];
+        verify_password(&pw, go_hash).expect("Rust verify_password rejected Go hash");
+        assert!(verify_password(&format!("{pw}wrong"), go_hash).is_err());
 
-            let go_pub = hex_decode_str(lines[2]);
-            let go_priv = hex_decode_str(lines[3]);
-            let go_uid = lines[4];
-            let ch_parts: Vec<&str> = lines[5].split('\t').collect();
-            let go_binding = hex_decode_str(ch_parts[0]);
-            let go_ch = hex_decode(ch_parts[1]);
-            let go_sig = hex_decode(ch_parts[2]);
+        let go_pub = hex_decode_str(lines[2]);
+        let go_priv = hex_decode_str(lines[3]);
+        let go_uid = lines[4];
+        let ch_parts: Vec<&str> = lines[5].split('\t').collect();
+        let go_binding = hex_decode_str(ch_parts[0]);
+        let go_ch = hex_decode(ch_parts[1]);
+        let go_sig = hex_decode(ch_parts[2]);
 
-            assert_eq!(unique_id_from_public_key(&go_pub).unwrap(), go_uid);
-            assert_eq!(canonical_public_key(&go_pub).unwrap(), go_pub);
-            load_private_key(&go_priv).expect("Rust load_private_key rejected Go priv PEM");
-            verify_login_challenge(&go_pub, &go_binding, &go_ch, &go_sig)
-                .expect("Rust verify_login_challenge rejected Go signature");
-        }
+        assert_eq!(unique_id_from_public_key(&go_pub).unwrap(), go_uid);
+        assert_eq!(canonical_public_key(&go_pub).unwrap(), go_pub);
+        load_private_key(&go_priv).expect("Rust load_private_key rejected Go priv PEM");
+        verify_login_challenge(&go_pub, &go_binding, &go_ch, &go_sig)
+            .expect("Rust verify_login_challenge rejected Go signature");
     }
 
     // Export Rust-generated Argon2id hash & Ed25519 identity/signature for Go -verify.

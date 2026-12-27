@@ -765,6 +765,12 @@ impl RelaySocket {
         self.local_endpoint
     }
 
+    /// Reports whether this relay socket has been closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Reports whether `peer` is allowed by either the destination policy or
     /// as another active, unrevoked allocation on this manager.
     #[must_use]

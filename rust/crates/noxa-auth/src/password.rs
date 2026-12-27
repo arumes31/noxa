@@ -106,6 +106,36 @@ pub fn hash_password_with_params(password: &str, params: ArgonParams) -> Result<
     if password.len() > MAX_PASSWORD_BYTES {
         return Err(Error::PasswordTooLong);
     }
+    if params.salt_len == 0 || params.salt_len > 64 {
+        return Err(Error::malformed(format!(
+            "invalid salt length: {}",
+            params.salt_len
+        )));
+    }
+    if params.key_len == 0 || params.key_len > 64 {
+        return Err(Error::malformed(format!(
+            "invalid hash length: {}",
+            params.key_len
+        )));
+    }
+    if params.time == 0 || params.time > 10 {
+        return Err(Error::malformed(format!(
+            "invalid time parameter: {}",
+            params.time
+        )));
+    }
+    if params.memory == 0 || params.memory > ARGON_MAX_MEMORY {
+        return Err(Error::malformed(format!(
+            "invalid memory parameter: {}",
+            params.memory
+        )));
+    }
+    if params.threads == 0 || params.threads > 16 {
+        return Err(Error::malformed(format!(
+            "invalid threads parameter: {}",
+            params.threads
+        )));
+    }
     let salt = generate_salt(params.salt_len)?;
     let derived = derive_argon2id(
         password.as_bytes(),

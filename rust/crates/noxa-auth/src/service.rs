@@ -419,6 +419,13 @@ impl AuthService {
             .await
             .map_err(|e| Error::message(format!("binding public key: {e}")))?;
 
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('user_devices_key:' || $1, 0))",
+            &[&canonical],
+        )
+        .await
+        .map_err(|e| Error::message(format!("binding public key: {e}")))?;
+
         if proven {
             tx.execute(
                 "UPDATE users SET public_key = NULL, public_key_proven = TRUE \
@@ -698,22 +705,20 @@ impl AuthService {
             self.verify_unknown_password(identifier, password).await;
             return false;
         }
-        self.run_password_verifier(identifier, password, hash)
+        self.run_password_verifier(identifier, password, Some(hash))
             .await
             .is_ok()
     }
 
     async fn verify_unknown_password(&self, identifier: &str, password: &str) {
-        let _ = self
-            .run_password_verifier(identifier, password, dummy_password_hash())
-            .await;
+        let _ = self.run_password_verifier(identifier, password, None).await;
     }
 
     async fn run_password_verifier(
         &self,
         identifier: &str,
         password: &str,
-        hash: &str,
+        hash: Option<&str>,
     ) -> Result<(), Error> {
         let custom = self
             .verify_password
@@ -730,12 +735,13 @@ impl AuthService {
             .as_ref()
             .and_then(|limiter| limiter.kdf_permit_for_scope(&account_password_scope(identifier)));
         let pw = Zeroizing::new(password.to_owned());
-        let h = hash.to_owned();
+        let h = hash.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let _kdf_permit = kdf_permit;
+            let effective_hash = h.as_deref().unwrap_or_else(|| dummy_password_hash());
             match custom {
-                Some(f) => f(&pw, &h),
-                None => verify_password(&pw, &h),
+                Some(f) => f(&pw, effective_hash),
+                None => verify_password(&pw, effective_hash),
             }
         })
         .await

@@ -36,9 +36,32 @@ pub(crate) const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
 pub(crate) const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(100);
 
 /// Classifies transient `TcpListener::accept()` errors (peer resets/aborts,
-/// fd exhaustion `EMFILE`/`ENFILE`, interrupts) that should be retried with
-/// bounded backoff rather than permanently terminating the accept loop.
+/// fd exhaustion `EMFILE`/`ENFILE`, buffer exhaustion, interrupts) that should
+/// be retried with bounded backoff rather than permanently terminating the
+/// accept loop.
 pub(crate) fn is_recoverable_accept_error(err: &io::Error) -> bool {
+    if let Some(code) = err.raw_os_error() {
+        #[cfg(target_os = "linux")]
+        if matches!(code, 23 | 24 | 12 | 105) {
+            // ENFILE=23, EMFILE=24, ENOMEM=12, ENOBUFS=105
+            return true;
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        if matches!(code, 23 | 24 | 12 | 55) {
+            // ENFILE=23, EMFILE=24, ENOMEM=12, ENOBUFS=55
+            return true;
+        }
+        #[cfg(windows)]
+        if matches!(code, 10024 | 10055) {
+            // WSAEMFILE=10024, WSAENOBUFS=10055
+            return true;
+        }
+    }
     matches!(
         err.kind(),
         io::ErrorKind::WouldBlock
@@ -259,6 +282,15 @@ impl LimitedTcpListener {
     /// with bounded backoff.
     pub async fn accept(self: &Arc<Self>) -> io::Result<LimitedTcpStream> {
         let mut close_rx = self.close_tx.subscribe();
+        #[cfg(unix)]
+        for raw_errno in [23, 24] {
+            let err = io::Error::from_raw_os_error(raw_errno);
+            assert!(
+                is_recoverable_accept_error(&err),
+                "expected native errno {raw_errno} (ENFILE/EMFILE) to be recoverable"
+            );
+        }
+
         let mut backoff = ACCEPT_BACKOFF_INITIAL;
         loop {
             let permit = tokio::select! {
@@ -445,7 +477,7 @@ impl LimitedTcpListener {
                 })
                 .collect()
         };
-        let _ = self.close_tx.send(true);
+        self.close_tx.send_replace(true);
         self.inner.close();
         for tx in close_txs {
             let _ = tx.send(true);
@@ -624,6 +656,15 @@ mod tests {
             assert!(
                 !is_recoverable_accept_error(&err),
                 "expected {kind:?} to be non-recoverable"
+            );
+        }
+
+        #[cfg(unix)]
+        for raw_errno in [23, 24] {
+            let err = io::Error::from_raw_os_error(raw_errno);
+            assert!(
+                is_recoverable_accept_error(&err),
+                "expected native errno {raw_errno} (ENFILE/EMFILE) to be recoverable"
             );
         }
 

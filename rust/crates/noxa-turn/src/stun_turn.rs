@@ -795,6 +795,15 @@ impl TurnCore {
                             let alloc_clone = new_alloc.clone();
                             let allocs_drop = Arc::clone(&allocs);
                             let mut expiry_rx = new_alloc.expiry_tx.subscribe();
+                            // Publish the allocation BEFORE spawning the relay task so
+                            // concurrent revocation cannot finish cleanup ahead of insertion.
+                            let replaced = allocs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(client_addr, new_alloc.clone());
+                            if let Some(old) = replaced {
+                                old.shutdown();
+                            }
                             let task = tokio::spawn(async move {
                                 let mut rbuf = vec![0u8; 65536];
                                 let deadline = *expiry_rx.borrow_and_update();
@@ -804,7 +813,14 @@ impl TurnCore {
                                 tokio::pin!(sleep);
                                 loop {
                                     let recv = tokio::select! {
-                                        () = &mut sleep => break,
+                                        () = &mut sleep => {
+                                            let cur = *expiry_rx.borrow_and_update();
+                                            if cur > Instant::now() {
+                                                sleep.as_mut().reset(tokio::time::Instant::from_std(cur));
+                                                continue;
+                                            }
+                                            break;
+                                        }
                                         changed = expiry_rx.changed() => {
                                             if changed.is_err() {
                                                 break;
@@ -864,16 +880,13 @@ impl TurnCore {
                                 }
                                 alloc_clone.shutdown();
                             });
+                            let abort = task.abort_handle();
                             *new_alloc
                                 .relay_task
                                 .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = Some(task.abort_handle());
-                            let replaced = allocs
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(client_addr, new_alloc);
-                            if let Some(old) = replaced {
-                                old.shutdown();
+                                .unwrap_or_else(|e| e.into_inner()) = Some(abort.clone());
+                            if new_alloc.relay.is_closed() {
+                                abort.abort();
                             }
                         },
                         |target_id, _| {
@@ -1048,6 +1061,14 @@ impl TurnCore {
                                     let listener_del = Arc::clone(&listener);
                                     let uid = new_alloc.user_id.clone();
                                     let mut expiry_rx = new_alloc.expiry_tx.subscribe();
+                                    // Publish BEFORE spawning so revocation cannot outrun insertion.
+                                    let replaced = alloc_slot
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .replace(new_alloc.clone());
+                                    if let Some(old) = replaced {
+                                        old.shutdown();
+                                    }
                                     let task = tokio::spawn(async move {
                                         let mut rbuf = vec![0u8; 65536];
                                         let deadline = *expiry_rx.borrow_and_update();
@@ -1057,7 +1078,14 @@ impl TurnCore {
                                         tokio::pin!(sleep);
                                         loop {
                                             let recv = tokio::select! {
-                                                () = &mut sleep => break,
+                                                () = &mut sleep => {
+                                                    let cur = *expiry_rx.borrow_and_update();
+                                                    if cur > Instant::now() {
+                                                        sleep.as_mut().reset(tokio::time::Instant::from_std(cur));
+                                                        continue;
+                                                    }
+                                                    break;
+                                                }
                                                 changed = expiry_rx.changed() => {
                                                     if changed.is_err() {
                                                         break;
@@ -1115,20 +1143,16 @@ impl TurnCore {
                                             listener_del.on_allocation_deleted(client_addr, &uid);
                                         }
                                     });
+                                    let abort = task.abort_handle();
                                     *new_alloc
                                         .relay_task
                                         .lock()
-                                        .unwrap_or_else(|e| e.into_inner()) =
-                                        Some(task.abort_handle());
-                                    let replaced = alloc_slot
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .replace(new_alloc);
-                                    if let Some(old) = replaced {
-                                        old.shutdown();
+                                        .unwrap_or_else(|e| e.into_inner()) = Some(abort.clone());
+                                    if new_alloc.relay.is_closed() {
+                                        abort.abort();
                                     }
                                 },
-                                |target_id, close_conn| {
+                                |target_id, _close_conn| {
                                     let removed = {
                                         let mut slot = alloc_slot
                                             .lock()
@@ -1140,9 +1164,7 @@ impl TurnCore {
                                         }
                                     };
                                     if let Some(old) = removed {
-                                        if close_conn {
-                                            removed_user = Some(old.user_id.clone());
-                                        }
+                                        removed_user = Some(old.user_id.clone());
                                         old.shutdown();
                                     }
                                 },
@@ -1919,13 +1941,16 @@ impl TurnClient {
     async fn recv_frame(&mut self) -> Result<(Vec<u8>, bool), Error> {
         use tokio::io::AsyncReadExt as _;
         match &mut self.transport {
-            ClientTransport::Udp { sock, .. } => {
+            ClientTransport::Udp { sock, server } => loop {
                 let mut buf = vec![0u8; 65536];
-                let (n, _) = sock.recv_from(&mut buf).await?;
+                let (n, from) = sock.recv_from(&mut buf).await?;
+                if normalize_addr(from) != normalize_addr(*server) {
+                    continue;
+                }
                 buf.truncate(n);
                 let is_ch = buf.len() >= 4 && (buf[0] & 0xC0) == 0x40;
-                Ok((buf, is_ch))
-            }
+                return Ok((buf, is_ch));
+            },
             ClientTransport::Tcp { stream, buf } => loop {
                 if let Some(frame) = take_tcp_frame(buf)? {
                     return Ok(frame);
