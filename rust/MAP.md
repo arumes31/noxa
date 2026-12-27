@@ -245,10 +245,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
   serde's, matching Go's JSON tags, `omitempty`, `json:"-"` and `null`-is-zero
   semantics, checked against Go-printed vectors in
   `rust/authorization-rs/proof/constants.txt` (same serde differences as
-  `noxa-olmdir`: empty slices write `null`, top-level `null` and `-0` are
-  refused, field names are case-sensitive, `<`/`>`/`&`/U+2028/U+2029 are
-  written unescaped, arrays decode as tuple structs, and `RoleDecision`
-  requires a known `Reason`). There is no nil backend,
+  `noxa-olmdir`: empty slices on `Role`/`RoleMember`/`ChannelPolicy`/`RolePolicy`/`RoleChange`/`MemberIdentity`
+  write `null`, while empty slices on `MemberAccessImpact`/`RoleAccessImpact`/`ChannelAccessImpact`/`MemberPage`
+  always write `[]` to match Go's runtime constructors and frontend `Array.isArray` checks;
+  top-level `null`, `-0`, duplicate object keys, lone UTF-16 surrogates, and
+  `RoleDecision` with missing/null/unknown `Reason` are refused; field names
+  are case-sensitive; `<`/`>`/`&`/U+2028/U+2029 are written unescaped; arrays
+  decode as tuple structs). There is no nil backend,
   callback or evaluator and no zero `Authority`; a closed `Authority` is
   the nearest state. `commit` answers a `CommitError`, which can carry the
   policy the database holds, where Go returns a policy and an error.

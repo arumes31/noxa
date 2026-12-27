@@ -26,16 +26,10 @@ pub struct MemberAccessImpact {
     #[serde(deserialize_with = "go_json::null_is_zero")]
     pub user_id: i64,
     /// The capabilities that change.
-    #[serde(
-        deserialize_with = "go_json::list",
-        serialize_with = "go_json::write_list"
-    )]
+    #[serde(deserialize_with = "go_json::list")]
     pub changes: Vec<AccessImpactChange>,
     /// Every channel capability, changed or not.
-    #[serde(
-        deserialize_with = "go_json::list",
-        serialize_with = "go_json::write_list"
-    )]
+    #[serde(deserialize_with = "go_json::list")]
     pub permissions: Vec<AccessImpactChange>,
 }
 
@@ -46,10 +40,7 @@ pub struct RoleAccessImpact {
     pub role_id: i64,
     #[serde(deserialize_with = "go_json::null_is_zero")]
     pub name: String,
-    #[serde(
-        deserialize_with = "go_json::list",
-        serialize_with = "go_json::write_list"
-    )]
+    #[serde(deserialize_with = "go_json::list")]
     pub changes: Vec<AccessImpactChange>,
 }
 
@@ -62,15 +53,9 @@ pub struct ChannelAccessImpact {
     pub revision: i64,
     #[serde(deserialize_with = "go_json::null_is_zero")]
     pub channel_id: i64,
-    #[serde(
-        deserialize_with = "go_json::list",
-        serialize_with = "go_json::write_list"
-    )]
+    #[serde(deserialize_with = "go_json::list")]
     pub members: Vec<MemberAccessImpact>,
-    #[serde(
-        deserialize_with = "go_json::list",
-        serialize_with = "go_json::write_list"
-    )]
+    #[serde(deserialize_with = "go_json::list")]
     pub roles: Vec<RoleAccessImpact>,
 }
 

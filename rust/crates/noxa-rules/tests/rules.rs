@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use noxa_rules::{Acceptance, Error, Pending, SETTING_KEY, Service, Settings, StoreError, hash};
 use tokio::sync::Notify;
@@ -206,8 +205,26 @@ async fn dropping_future_cancels_in_flight_calls_and_is_send() {
     let svc2 = Arc::new(Service::new(mem, acceptance.clone()));
     svc2.set("be nice").await.unwrap();
 
-    let timed = tokio::time::timeout(Duration::from_millis(20), svc2.pending(7)).await;
-    assert!(timed.is_err());
+    let task2 = {
+        let svc2 = Arc::clone(&svc2);
+        let entered = Arc::clone(&acceptance.entered);
+        tokio::spawn(async move {
+            let fut = svc2.pending(7);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("should not complete while blocked"),
+                () = entered.notified() => {}
+            }
+        })
+    };
+    task2.await.unwrap();
     assert!(acceptance.dropped.load(Ordering::SeqCst));
     assert_eq!(acceptance.calls.load(Ordering::SeqCst), 1);
+
+    // Verify std::error::Error::source() exposes underlying store errors.
+    let err = Error::Reading("db timeout".into());
+    assert_eq!(
+        std::error::Error::source(&err).map(ToString::to_string),
+        Some("db timeout".to_owned())
+    );
 }

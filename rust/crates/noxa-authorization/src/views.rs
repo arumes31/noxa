@@ -77,10 +77,7 @@ pub struct MemberIdentity {
 pub struct MemberPage {
     #[serde(deserialize_with = "go_json::null_is_zero")]
     pub revision: i64,
-    #[serde(
-        deserialize_with = "go_json::list",
-        serialize_with = "go_json::write_list"
-    )]
+    #[serde(deserialize_with = "go_json::list")]
     pub entries: Vec<MemberIdentity>,
     #[serde(deserialize_with = "go_json::null_is_zero")]
     pub more: bool,

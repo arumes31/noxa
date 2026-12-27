@@ -87,8 +87,8 @@ mod raw_message {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RawMessage, D::Error> {
-        let value = Option::<Box<RawValue>>::deserialize(deserializer)?;
-        Ok(value.map(|raw| raw.get().as_bytes().to_vec()))
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Ok(Some(raw.get().as_bytes().to_vec()))
     }
 }
 
@@ -587,5 +587,65 @@ fn process(req: &Request, key: &[u8; 32]) -> Result<Response, &'static str> {
             })
         }
         _ => Err("unsupported operation"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noxa_gocompat_json::Decode as _;
+
+    #[test]
+    fn envelope_message_null_matches_gocompat_json() {
+        let with_null = r#"{"version":"noxa-olm-v1","session_id":"s","binding":{"server":"srv","conversation":"c","sender":"a","sender_device":"d1","recipient":"b","recipient_device":"d2","message_id":"m1","purpose":"message"},"message":null}"#;
+        let serde_env: Envelope = serde_json::from_str(with_null).expect("serde null message");
+        let mut go_env = Envelope::default();
+        go_env
+            .decode(with_null.as_bytes())
+            .expect("gocompat null message");
+        assert_eq!(serde_env.message.as_deref(), Some(&b"null"[..]));
+        assert_eq!(serde_env, go_env);
+
+        let omitted = r#"{"version":"noxa-olm-v1","session_id":"s","binding":{"server":"srv","conversation":"c","sender":"a","sender_device":"d1","recipient":"b","recipient_device":"d2","message_id":"m1","purpose":"message"}}"#;
+        let omitted_env: Envelope = serde_json::from_str(omitted).expect("serde omitted message");
+        let mut go_omitted = Envelope::default();
+        go_omitted
+            .decode(omitted.as_bytes())
+            .expect("gocompat omitted message");
+        assert_eq!(omitted_env.message, None);
+        assert_eq!(omitted_env, go_omitted);
+
+        let engine = Engine::new();
+        for env in [serde_env, omitted_env] {
+            let mut req = Request::new(OP_DECRYPT, vec![1u8; 32]);
+            req.envelope = Some(env);
+            let err = engine.apply(&req).unwrap_err();
+            assert_eq!(err.to_string(), "ratchet: invalid request");
+        }
+
+        let mut bad_env = Envelope {
+            version: VERSION.to_owned(),
+            session_id: "s".to_owned(),
+            binding: Binding {
+                server: "srv".to_owned(),
+                conversation: "c".to_owned(),
+                sender: "a".to_owned(),
+                sender_device: "d1".to_owned(),
+                recipient: "b".to_owned(),
+                recipient_device: "d2".to_owned(),
+                message_id: "m1".to_owned(),
+                purpose: "message".to_owned(),
+            },
+            message: Some(b"{not-json".to_vec()),
+        };
+        let mut req = Request::new(OP_DECRYPT, vec![1u8; 32]);
+        req.envelope = Some(bad_env.clone());
+        let err = engine.apply(&req).unwrap_err();
+        assert_eq!(err.to_string(), "invalid ratchet request");
+
+        bad_env.message = Some(b"{\"type\":0}".to_vec());
+        let encoded = serde_json::to_string(&bad_env).expect("serialize");
+        let roundtrip: Envelope = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(roundtrip, bad_env);
     }
 }

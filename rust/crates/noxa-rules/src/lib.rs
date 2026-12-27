@@ -86,7 +86,17 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Settings(error)
+            | Self::Reading(error)
+            | Self::Recording(error)
+            | Self::Counting(error) => Some(error.as_ref()),
+            Self::NoRules | Self::Changed => None,
+        }
+    }
+}
 
 /// The acceptance key for a rules text. Empty text has no hash: rules that
 /// are not configured are never asked about.

@@ -170,15 +170,24 @@ json	MemberQuery	{"channel_id":1,"extra_field":{"nested":[1,2,3]}}	{"channel_id"
 json	Role	{"id":"not-a-number"}	refused
 json	RolePolicy	{"revision":1.5}	refused
 json	ChannelTreeChange	{"order_index":2147483648}	refused
+json	ChannelTreeChange	{"order_index":-2147483649}	refused
+json	MemberQuery	{"channel_id":9223372036854775807,"after_id":-9223372036854775808}	{"channel_id":9223372036854775807,"expected_revision":0,"search":"","after_id":-9223372036854775808}
+json	MemberQuery	{"channel_id":9223372036854775808}	refused
+json	MemberQuery	{"channel_id":1.0}	refused
+json	MemberQuery	{"channel_id":1e2}	refused
 json	MemberQuery	{"channel_id":1} trailing	refused
 json	MemberQuery	{"channel_id":1,}	refused
 json	RoleMember	{"role_ids":"bad"}	refused
 json	RolePolicy		refused
 json	Role	{"permissions":[]}	{"id":0,"name":"","position":0,"color":"","icon":"","hoist":false,"mentionable":false,"deletion_protected":false,"permissions":[]}
 json	RoleDecision	{}	{"allowed":false,"reason":"","revision":0}
+json	RoleDecision	{"reason":null}	{"allowed":false,"reason":"","revision":0}
 json	RoleDecision	{"reason":"custom_unknown"}	{"allowed":false,"reason":"custom_unknown","revision":0}
 json	RolePolicy	null	{"revision":0,"owner_id":0,"everyone_id":0,"default_member_role_id":0,"roles":null,"members":null,"channels":null}
 json	MemberQuery	{"ChannelID":9,"SEARCH":"x"}	{"channel_id":0,"expected_revision":0,"search":"x","after_id":0}
+json	MemberQuery	{"channel_id":1,"channel_id":2}	{"channel_id":2,"expected_revision":0,"search":"","after_id":0}
+json	MemberQuery	{"search":"a","search":null}	{"channel_id":0,"expected_revision":0,"search":"a","after_id":0}
+json	MemberQuery	{"search":"\ud800"}	{"channel_id":0,"expected_revision":0,"search":"�","after_id":0}
 json	MemberQuery	{"channel_id":-0}	{"channel_id":0,"expected_revision":0,"search":"","after_id":0}
 json	MemberQuery	{"search":"<&>\u2028\u2029"}	{"channel_id":0,"expected_revision":0,"search":"\u003c\u0026\u003e\u2028\u2029","after_id":0}
 json	MemberQuery	[]	refused

@@ -204,12 +204,61 @@ fn json_answer<T: Serialize + DeserializeOwned>(text: &str) -> String {
 /// from Go's `encoding/json` (documented in `rust/MAP.md`, same pattern as
 /// `noxa-olmdir`).
 const JSON_DIFFERENT: &[(&str, &str, &str)] = &[
+    // Impact & MemberPage empty Vecs serialize as [] (matching Go's runtime
+    // constructors and frontend Array.isArray checks), whereas Go's uninitialized
+    // zero structs encode nil slices as null.
+    (
+        "MemberAccessImpact",
+        r#"{}"#,
+        r#"{"user_id":0,"changes":[],"permissions":[]}"#,
+    ),
+    (
+        "MemberAccessImpact",
+        r#"{"user_id":null,"changes":null,"permissions":null}"#,
+        r#"{"user_id":0,"changes":[],"permissions":[]}"#,
+    ),
+    (
+        "MemberAccessImpact",
+        r#"{"changes":[null,{"capability":"speak","before":false,"after":true}]}"#,
+        r#"{"user_id":0,"changes":[{"capability":"","before":false,"after":false},{"capability":"speak","before":false,"after":true}],"permissions":[]}"#,
+    ),
+    (
+        "RoleAccessImpact",
+        r#"{}"#,
+        r#"{"role_id":0,"name":"","changes":[]}"#,
+    ),
+    (
+        "RoleAccessImpact",
+        r#"{"role_id":null,"name":null,"changes":null}"#,
+        r#"{"role_id":0,"name":"","changes":[]}"#,
+    ),
+    (
+        "ChannelAccessImpact",
+        r#"{}"#,
+        r#"{"revision":0,"channel_id":0,"members":[],"roles":[]}"#,
+    ),
+    (
+        "ChannelAccessImpact",
+        r#"{"revision":null,"channel_id":null,"members":null,"roles":null}"#,
+        r#"{"revision":0,"channel_id":0,"members":[],"roles":[]}"#,
+    ),
+    (
+        "MemberPage",
+        r#"{}"#,
+        r#"{"revision":0,"entries":[],"more":false}"#,
+    ),
+    (
+        "MemberPage",
+        r#"{"revision":null,"entries":null,"more":null}"#,
+        r#"{"revision":0,"entries":[],"more":false}"#,
+    ),
     (
         "Role",
         r#"{"permissions":[]}"#,
         r#"{"id":0,"name":"","position":0,"color":"","icon":"","hoist":false,"mentionable":false,"deletion_protected":false,"permissions":null}"#,
     ),
     ("RoleDecision", r#"{}"#, "refused"),
+    ("RoleDecision", r#"{"reason":null}"#, "refused"),
     ("RoleDecision", r#"{"reason":"custom_unknown"}"#, "refused"),
     ("RolePolicy", r#"null"#, "refused"),
     (
@@ -217,6 +266,13 @@ const JSON_DIFFERENT: &[(&str, &str, &str)] = &[
         r#"{"ChannelID":9,"SEARCH":"x"}"#,
         r#"{"channel_id":0,"expected_revision":0,"search":"","after_id":0}"#,
     ),
+    (
+        "MemberQuery",
+        r#"{"channel_id":1,"channel_id":2}"#,
+        "refused",
+    ),
+    ("MemberQuery", r#"{"search":"a","search":null}"#, "refused"),
+    ("MemberQuery", r#"{"search":"\ud800"}"#, "refused"),
     ("MemberQuery", r#"{"channel_id":-0}"#, "refused"),
     (
         "MemberQuery",
