@@ -3,6 +3,8 @@
 
 use sha2::{Digest as _, Sha256};
 
+use crate::wire_json::wire_struct;
+
 // Client features announced in Authenticate.ClientFeatures.
 pub const CLIENT_FEATURE_POW: &str = "pow-v1";
 pub const CLIENT_FEATURE_RETRY_HINT: &str = "retry-hint-v1";
@@ -128,3 +130,24 @@ impl IngressShieldSet {
         matches!(self.override_mode.as_str(), "on" | "off" | "auto")
     }
 }
+
+// --- WireEncode / WireDecode ---
+
+wire_struct!(PowChallenge {
+    algorithm: "algorithm",
+    prefix: "prefix"(bytes),
+    difficulty: "difficulty",
+    expires_in: "expires_in",
+});
+
+wire_struct!(IngressShieldStatus {
+    mode: "mode",
+    override_mode: "override",
+    active: "active",
+    until_unix: "until_unix"(omit),
+    difficulty: "difficulty",
+});
+
+wire_struct!(IngressShieldSet {
+    override_mode: "override",
+});

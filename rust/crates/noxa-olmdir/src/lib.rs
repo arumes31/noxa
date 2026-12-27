@@ -17,7 +17,7 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use noxa_gocompat_ed25519::{PRIVATE_KEY_SIZE, sign, verify};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 pub use reset::{
     ChainError, MAX_RESET_CHAIN_PAGES, RESET_VERSION, Reset, ResetPin, ResetReceipt,
@@ -141,64 +141,90 @@ pub fn valid_signing(s: &str) -> bool {
 /// The JSON form of a field as `encoding/json` of Go 1.27.5 reads and
 /// writes it; `rust/olmdir-rs/proof/constants.txt` holds what Go answers,
 /// and `rust/MAP.md` what stays different.
-mod go_json {
+pub(crate) mod go_json {
     use base64::Engine as _;
     use base64::alphabet::STANDARD;
     use base64::engine::general_purpose::{GeneralPurpose, PAD};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+    use serde::de::{DeserializeOwned, Error, MapAccess};
+    use serde::{Serialize, Serializer};
 
-    /// Go's `base64.StdEncoding`: bits left over in the last character are
-    /// dropped, not refused.
     const BASE64: GeneralPurpose =
         GeneralPurpose::new(&STANDARD, PAD.with_decode_allow_trailing_bits(true));
 
-    /// A null leaves a field at its zero value.
-    pub fn null_is_zero<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Default + Deserialize<'de>,
-    {
-        Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+    /// Go's `strings.EqualFold` for ASCII struct field names (`ſ` -> `s`, `K` -> `k`).
+    pub fn fold_eq(name: &str, ascii: &str) -> bool {
+        name.chars()
+            .map(|c| match c {
+                '\u{017f}' => 's',
+                '\u{212a}' => 'k',
+                _ => c.to_ascii_lowercase(),
+            })
+            .eq(ascii.chars())
     }
 
-    /// A list; a null in it is an element at its zero value.
-    pub fn list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Default + Deserialize<'de>,
-    {
-        let list: Vec<Option<T>> = null_is_zero(deserializer)?;
-        Ok(list.into_iter().map(Option::unwrap_or_default).collect())
+    pub trait GoField {
+        fn read<'de, A: MapAccess<'de>>(&mut self, map: &mut A) -> Result<(), A::Error>;
     }
 
-    /// Go writes a nil slice as null. A list here is never nil, so an
-    /// empty one is written as Go writes the zero value.
-    pub fn write_list<S: Serializer, T: Serialize>(list: &[T], s: S) -> Result<S::Ok, S::Error> {
-        if list.is_empty() {
-            s.serialize_none()
-        } else {
-            list.serialize(s)
+    fn read_scalar<'de, T: DeserializeOwned, A: MapAccess<'de>>(
+        dst: &mut T,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        if let Some(v) = map.next_value()? {
+            *dst = v;
+        }
+        Ok(())
+    }
+
+    impl GoField for String {
+        fn read<'de, A: MapAccess<'de>>(&mut self, map: &mut A) -> Result<(), A::Error> {
+            read_scalar(self, map)
         }
     }
 
-    #[derive(Deserialize)]
+    impl GoField for i64 {
+        fn read<'de, A: MapAccess<'de>>(&mut self, map: &mut A) -> Result<(), A::Error> {
+            read_scalar(self, map)
+        }
+    }
+
+    impl GoField for Vec<crate::Key> {
+        fn read<'de, A: MapAccess<'de>>(&mut self, map: &mut A) -> Result<(), A::Error> {
+            let list: Option<Vec<Option<crate::Key>>> = map.next_value()?;
+            *self = list
+                .unwrap_or_default()
+                .into_iter()
+                .map(Option::unwrap_or_default)
+                .collect();
+            Ok(())
+        }
+    }
+
+    #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum Bytes {
         Text(String),
         List(Vec<Option<u8>>),
     }
 
-    /// A byte slice: base64 in which Go skips `\r` and `\n`, or a list of
-    /// numbers.
-    pub fn bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        match Option::<Bytes>::deserialize(deserializer)? {
-            None => Ok(Vec::new()),
-            Some(Bytes::Text(text)) => BASE64
-                .decode(text.replace(['\r', '\n'], ""))
-                .map_err(D::Error::custom),
-            Some(Bytes::List(list)) => {
-                Ok(list.into_iter().map(Option::unwrap_or_default).collect())
-            }
+    impl GoField for Vec<u8> {
+        fn read<'de, A: MapAccess<'de>>(&mut self, map: &mut A) -> Result<(), A::Error> {
+            *self = match map.next_value::<Option<Bytes>>()? {
+                None => Vec::new(),
+                Some(Bytes::Text(s)) => BASE64
+                    .decode(s.replace(['\r', '\n'], ""))
+                    .map_err(A::Error::custom)?,
+                Some(Bytes::List(l)) => l.into_iter().map(Option::unwrap_or_default).collect(),
+            };
+            Ok(())
+        }
+    }
+
+    pub fn write_list<S: Serializer, T: Serialize>(list: &[T], s: S) -> Result<S::Ok, S::Error> {
+        if list.is_empty() {
+            s.serialize_none()
+        } else {
+            list.serialize(s)
         }
     }
 
@@ -210,6 +236,40 @@ mod go_json {
         }
     }
 }
+
+/// Declares a Go-compatible serde struct: derives `Serialize` and implements
+/// `Deserialize` accepting a JSON object or `null`, rejecting JSON arrays (`[]`),
+/// matching names case-insensitively (`EqualFold`), and applying duplicate keys
+/// in order (`null` leaves scalar fields intact).
+macro_rules! go_struct {
+    ($(#[$meta:meta])* pub struct $ty:ident { $($(#[$fmeta:meta])* pub $field:ident : $fty:ty),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+        pub struct $ty { $($(#[$fmeta])* pub $field: $fty,)+ }
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = $ty;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("a JSON object or null") }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(<$ty>::default()) }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+                        use $crate::go_json::{GoField, fold_eq};
+                        let mut out = <$ty>::default();
+                        while let Some(k) = m.next_key::<String>()? {
+                            let mut hit = false;
+                            $(if !hit && fold_eq(&k, stringify!($field)) { out.$field.read(&mut m)?; hit = true; })+
+                            if !hit { let _ = m.next_value::<serde::de::IgnoredAny>()?; }
+                        }
+                        Ok(out)
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+    };
+}
+pub(crate) use go_struct;
 
 /// The transcript of a list of fields: each as its length in bytes, a
 /// colon and the field. It does not depend on a JSON layout.
@@ -232,52 +292,33 @@ fn sign_transcript(key: &[u8], transcript: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(sign(key, transcript).ok_or(Error::SigningKey)?.to_vec())
 }
 
-/// A one-time key and its identifier.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Key {
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub id: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub key: String,
+go_struct! {
+    /// A one-time key and its identifier.
+    pub struct Key {
+        pub id: String,
+        pub key: String,
+    }
 }
 
-/// What a device publishes to the directory.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Bundle {
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub version: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub protocol: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub server: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub principal: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub device_id: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub account_epoch: i64,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub generation: i64,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub issued_at: i64,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub expires_at: i64,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub identity: String,
-    #[serde(deserialize_with = "go_json::null_is_zero")]
-    pub signing: String,
-    #[serde(
-        deserialize_with = "go_json::list",
-        serialize_with = "go_json::write_list"
-    )]
-    pub one_time_keys: Vec<Key>,
-    #[serde(
-        deserialize_with = "go_json::bytes",
-        serialize_with = "go_json::write_bytes"
-    )]
-    pub signature: Vec<u8>,
+go_struct! {
+    /// What a device publishes to the directory.
+    pub struct Bundle {
+        pub version: String,
+        pub protocol: String,
+        pub server: String,
+        pub principal: String,
+        pub device_id: String,
+        pub account_epoch: i64,
+        pub generation: i64,
+        pub issued_at: i64,
+        pub expires_at: i64,
+        pub identity: String,
+        pub signing: String,
+        #[serde(serialize_with = "go_json::write_list")]
+        pub one_time_keys: Vec<Key>,
+        #[serde(serialize_with = "go_json::write_bytes")]
+        pub signature: Vec<u8>,
+    }
 }
 
 impl Bundle {

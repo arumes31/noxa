@@ -506,8 +506,6 @@ fn json_answer<T: Serialize + DeserializeOwned>(text: &str) -> String {
 /// `encoding/json` does, with what it answers (`rust/MAP.md`): the type,
 /// the input and the answer.
 const JSON_DIFFERENT: &[(&str, &str, &str)] = &[
-    ("Bundle", r#"null"#, "refused"),
-    ("ResetPin", r#"null"#, "refused"),
     (
         "Bundle",
         r#"{"one_time_keys":[],"signature":""}"#,
@@ -531,25 +529,4 @@ const JSON_DIFFERENT: &[(&str, &str, &str)] = &[
     ),
     ("ResetPin", r#"{"identity":"\ud800"}"#, "refused"),
     ("ResetPin", r#"{"identity":"\ude00x"}"#, "refused"),
-    (
-        "ResetPin",
-        r#"{"Identity":"a","EPOCH":3}"#,
-        r#"{"epoch":0,"identity":"","signing":""}"#,
-    ),
-    (
-        "ResetPin",
-        r#"{"identity":"a","identity":"b","epoch":1,"epoch":2}"#,
-        "refused",
-    ),
-    (
-        "ResetPin",
-        r#"{"identity":"a","IDENTITY":"b"}"#,
-        r#"{"epoch":0,"identity":"a","signing":""}"#,
-    ),
-    ("ResetPin", r#"{"identity":"a","identity":null}"#, "refused"),
-    (
-        "ResetPin",
-        r#"[]"#,
-        r#"{"epoch":0,"identity":"","signing":""}"#,
-    ),
 ];

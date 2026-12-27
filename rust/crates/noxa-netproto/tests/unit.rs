@@ -1339,3 +1339,108 @@ fn device_link_binding_transcript_vector() {
         &sig
     ));
 }
+
+#[test]
+fn wire_json_codec_edge_cases() {
+    // Embedded MediaLimitsChanged / MediaLimitsSaved flatten fields to the top level.
+    let changed = MediaLimitsChanged {
+        revision: 9,
+        limits: MediaLimits {
+            video_max_bitrate: 2_500_000,
+            video_max_width: 1920,
+            video_max_height: 1080,
+        },
+    };
+    let f = encode(MSG_MEDIA_LIMITS_CHANGED, &changed).expect("encode");
+    assert_eq!(
+        std::str::from_utf8(&f.payload).unwrap(),
+        r#"{"revision":"9","video_max_bitrate":2500000,"video_max_width":1920,"video_max_height":1080}"#
+    );
+    let back: MediaLimitsChanged = decode(Some(&f)).expect("decode");
+    assert_eq!(back, changed);
+
+    // IntegrationScopesSet preserves None (null) vs Some(vec![]) ([]).
+    let f_nil = encode(
+        MSG_EVENT,
+        &IntegrationScopesSet {
+            unique_id: "u".into(),
+            full: true,
+            scopes: None,
+        },
+    )
+    .expect("encode nil scopes");
+    assert_eq!(
+        std::str::from_utf8(&f_nil.payload).unwrap(),
+        r#"{"unique_id":"u","full":true,"scopes":null}"#
+    );
+    let f_empty = encode(
+        MSG_EVENT,
+        &IntegrationScopesSet {
+            unique_id: "u".into(),
+            full: false,
+            scopes: Some(Vec::new()),
+        },
+    )
+    .expect("encode empty scopes");
+    assert_eq!(
+        std::str::from_utf8(&f_empty.payload).unwrap(),
+        r#"{"unique_id":"u","scopes":[]}"#
+    );
+    assert_eq!(
+        decode::<IntegrationScopesSet>(Some(&f_empty))
+            .unwrap()
+            .scopes,
+        Some(Vec::new())
+    );
+    assert_eq!(
+        decode::<IntegrationScopesSet>(Some(&f_nil)).unwrap().scopes,
+        None
+    );
+
+    // HistoryMessage uses JSON key "self" for is_self.
+    let hm = HistoryMessage {
+        peer: "bob".into(),
+        from: "alice".into(),
+        body: "hi".into(),
+        sent_at: 5,
+        is_self: true,
+        ..Default::default()
+    };
+    let f_hm = encode(MSG_EVENT, &hm).expect("encode history msg");
+    assert!(
+        std::str::from_utf8(&f_hm.payload)
+            .unwrap()
+            .contains(r#""self":true"#)
+    );
+    assert_eq!(decode::<HistoryMessage>(Some(&f_hm)).unwrap(), hm);
+
+    // FileEntry parses non-UTC RFC3339 offsets and normalizes to UTC on encode.
+    let raw_fe =
+        br#"{"name":"a.txt","size":1,"sha256":"00","uploaded_at":"2026-12-27T08:53:42.5+02:00"}"#;
+    let fe: FileEntry = decode(Some(&Frame::new(
+        MSG_FILE_LIST_RESPONSE.raw(),
+        raw_fe.to_vec(),
+    )))
+    .expect("decode file entry with offset");
+    let re = encode(MSG_FILE_LIST_RESPONSE, &fe).expect("re-encode file entry");
+    assert!(
+        std::str::from_utf8(&re.payload)
+            .unwrap()
+            .contains(r#""uploaded_at":"2026-12-27T06:53:42.5Z""#)
+    );
+
+    // decode_into preserves existing fields when payload is empty.
+    let mut existing = Ping;
+    decode_into(Some(&Frame::new(MSG_PING.raw(), Vec::new())), &mut existing).unwrap();
+    let mut jc = JoinChannel {
+        ack_requested: true,
+        channel_id: 99,
+        password: "pw".into(),
+    };
+    decode_into(
+        Some(&Frame::new(MSG_JOIN_CHANNEL.raw(), Vec::new())),
+        &mut jc,
+    )
+    .unwrap();
+    assert_eq!(jc.channel_id, 99);
+}

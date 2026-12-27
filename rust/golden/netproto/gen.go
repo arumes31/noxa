@@ -9,30 +9,41 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"noxa/internal/authorization"
+	"noxa/internal/e2ee/admission"
 	"noxa/internal/e2ee/olmdir"
 	"noxa/internal/netproto"
+	"noxa/internal/traffic"
 )
 
-func hx(b []byte) string      { return hex.EncodeToString(b) }
-func hs(s string) string      { return hex.EncodeToString([]byte(s)) }
-func pInt(v int) *int         { return &v }
-func pStr(v string) *string   { return &v }
-func pF64(v float64) *float64 { return &v }
-func pU32(v uint32) *uint32   { return &v }
+func hx(b []byte) string           { return hex.EncodeToString(b) }
+func hs(s string) string           { return hex.EncodeToString([]byte(s)) }
+func pInt(v int) *int              { return &v }
+func pInt32(v int32) *int32        { return &v }
+func pInt64(v int64) *int64        { return &v }
+func pBool(v bool) *bool           { return &v }
+func pStr(v string) *string        { return &v }
+func pF64(v float64) *float64      { return &v }
+func pU32(v uint32) *uint32        { return &v }
+func pArr7(v [7]uint64) *[7]uint64 { return &v }
 
 func fmtOptF64(v *float64) string {
 	if v == nil {
@@ -67,6 +78,16 @@ func fmtConvMembers(c netproto.Conversation) string {
 }
 
 func main() {
+	verify := flag.String("verify", "", "verify Rust-encoded wire frames in directory")
+	flag.Parse()
+	if *verify != "" {
+		if err := verifyDir(*verify); err != nil {
+			fmt.Fprintf(os.Stderr, "verify failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// 1. MessageType.String() across 0..=215 plus 65535.
 	for mt := uint16(0); mt <= 215; mt++ {
 		fmt.Printf("msg_type\t%d\t=>\t%s\n", mt, netproto.MessageType(mt).String())
@@ -981,4 +1002,763 @@ func main() {
 			vt.SessionID, vt.ChannelID, hs(vt.ClientVersion), vt.ConnectionState, vt.OutputState, vt.Volume,
 			fmtOptF64(vt.RTTMS), tid, ssrc, fmtOptF64(disc), fmtOptF64(recv), fmtOptF64(silent), fmtOptF64(conc), vt.Valid())
 	}
+
+	// 13. Wire JSON Encode/Decode parity across every message category.
+	for _, tc := range wireCodecCases() {
+		f, err := netproto.Encode(tc.mt, tc.msg)
+		if err != nil {
+			panic(fmt.Sprintf("encode %s: %v", tc.name, err))
+		}
+		fmt.Printf("wire_codec\t%s\t%d\t=>\t%s\n", tc.name, uint16(f.Type), hs(string(f.Payload)))
+	}
+
+	// 14. Wire JSON Decode edge cases (nil frame, empty payload, EqualFold, duplicate keys,
+	// unknown fields, ,string tag enforcement, array-as-struct rejection, base64 variants, NaN).
+	if err := netproto.Decode(nil, &netproto.Ping{}); err != nil {
+		fmt.Printf("wire_decode_nil\t=>\terr\t%s\n", hs(err.Error()))
+	}
+	var emptyTarget netproto.Authenticate
+	if err := netproto.Decode(&netproto.Frame{Type: uint16(netproto.MsgAuthenticate), Payload: nil}, &emptyTarget); err != nil {
+		panic(err)
+	}
+	fmt.Printf("wire_decode_empty\t=>\tok\t%s\n", hs(emptyTarget.Username))
+
+	for _, tc := range []struct {
+		name string
+		mt   netproto.MessageType
+		raw  string
+		run  func(*netproto.Frame) (string, error)
+	}{
+		{
+			name: "equal_fold_and_dup_keys",
+			mt:   netproto.MsgAuthenticate,
+			raw:  `{"USERNAME":"alice","username":"bob","username":null,"unknown_extra":[1,2],"pow_nonce":"42","pow_prefix":"AQID"}`,
+			run: func(f *netproto.Frame) (string, error) {
+				var m netproto.Authenticate
+				if err := netproto.Decode(f, &m); err != nil {
+					return "", err
+				}
+				re, err := netproto.Encode(netproto.MsgAuthenticate, m)
+				if err != nil {
+					return "", err
+				}
+				return string(re.Payload), nil
+			},
+		},
+		{
+			name: "unicode_long_s_fold",
+			mt:   netproto.MsgPoke,
+			raw:  "{\"client_id\":\"c1\",\"me\u017f\u017fage\":\"hi <you> & me\"}",
+			run: func(f *netproto.Frame) (string, error) {
+				var m netproto.Poke
+				if err := netproto.Decode(f, &m); err != nil {
+					return "", err
+				}
+				re, err := netproto.Encode(netproto.MsgPoke, m)
+				if err != nil {
+					return "", err
+				}
+				return string(re.Payload), nil
+			},
+		},
+		{
+			name: "bytes_b64_crlf_trailing_and_array",
+			mt:   netproto.MsgAuthSignature,
+			raw:  `{"unique_id":"u1","signature":"+/\r\n9="}`,
+			run: func(f *netproto.Frame) (string, error) {
+				var m netproto.AuthSignature
+				if err := netproto.Decode(f, &m); err != nil {
+					return "", err
+				}
+				re, err := netproto.Encode(netproto.MsgAuthSignature, m)
+				if err != nil {
+					return "", err
+				}
+				return string(re.Payload), nil
+			},
+		},
+		{
+			name: "bytes_array_of_ints",
+			mt:   netproto.MsgAuthChallenge,
+			raw:  `{"challenge":[1,2,255],"scheme":"noxa-auth-challenge-v2"}`,
+			run: func(f *netproto.Frame) (string, error) {
+				var m netproto.AuthChallenge
+				if err := netproto.Decode(f, &m); err != nil {
+					return "", err
+				}
+				re, err := netproto.Encode(netproto.MsgAuthChallenge, m)
+				if err != nil {
+					return "", err
+				}
+				return string(re.Payload), nil
+			},
+		},
+		{
+			name: "string_u64_bare_number_rejected",
+			mt:   netproto.MsgVideoQuality,
+			raw:  `{"quality":"high","generation":42}`,
+			run: func(f *netproto.Frame) (string, error) {
+				var m netproto.VideoQuality
+				if err := netproto.Decode(f, &m); err != nil {
+					return "", err
+				}
+				return m.Quality, nil
+			},
+		},
+		{
+			name: "array_as_struct_rejected",
+			mt:   netproto.MsgJoinChannel,
+			raw:  `[]`,
+			run: func(f *netproto.Frame) (string, error) {
+				var m netproto.JoinChannel
+				if err := netproto.Decode(f, &m); err != nil {
+					return "", err
+				}
+				return "ok", nil
+			},
+		},
+		{
+			name: "null_document_is_zero",
+			mt:   netproto.MsgJoinChannel,
+			raw:  `null`,
+			run: func(f *netproto.Frame) (string, error) {
+				var m netproto.JoinChannel
+				if err := netproto.Decode(f, &m); err != nil {
+					return "", err
+				}
+				re, err := netproto.Encode(netproto.MsgJoinChannel, m)
+				if err != nil {
+					return "", err
+				}
+				return string(re.Payload), nil
+			},
+		},
+		{
+			name: "lone_surrogate_becomes_fffd",
+			mt:   netproto.MsgDisplayNameSet,
+			raw:  `{"nickname":"a\ud800b"}`,
+			run: func(f *netproto.Frame) (string, error) {
+				var m netproto.DisplayNameSet
+				if err := netproto.Decode(f, &m); err != nil {
+					return "", err
+				}
+				re, err := netproto.Encode(netproto.MsgDisplayNameSet, m)
+				if err != nil {
+					return "", err
+				}
+				return string(re.Payload), nil
+			},
+		},
+		{
+			name: "embedded_server_icon_data",
+			mt:   netproto.MsgServerIconData,
+			raw:  `{"data_base64":"AAAA","content_type":"image/png","offset":16384,"total":32768,"sha256":"deadbeef"}`,
+			run: func(f *netproto.Frame) (string, error) {
+				var m netproto.ServerIconData
+				if err := netproto.Decode(f, &m); err != nil {
+					return "", err
+				}
+				re, err := netproto.Encode(netproto.MsgServerIconData, m)
+				if err != nil {
+					return "", err
+				}
+				return string(re.Payload), nil
+			},
+		},
+	} {
+		out, err := tc.run(&netproto.Frame{Type: uint16(tc.mt), Payload: []byte(tc.raw)})
+		if err != nil {
+			fmt.Printf("wire_decode_edge\t%s\t%d\t%s\t=>\terr\n", tc.name, uint16(tc.mt), hs(tc.raw))
+		} else {
+			fmt.Printf("wire_decode_edge\t%s\t%d\t%s\t=>\tok\t%s\n", tc.name, uint16(tc.mt), hs(tc.raw), hs(out))
+		}
+	}
+
+	if _, err := netproto.Encode(netproto.MsgPositionUpdate, netproto.PositionUpdate{ChannelID: 1, Context: "c", X: math.NaN()}); err != nil {
+		fmt.Printf("wire_encode_nan\t=>\terr\n")
+	}
+}
+
+type wireCodecCase struct {
+	name string
+	mt   netproto.MessageType
+	msg  any
+	newT func() any
+}
+
+func wireCodecCases() []wireCodecCase {
+	ts := time.Date(2026, 12, 27, 6, 53, 42, 123450000, time.UTC)
+	return []wireCodecCase{
+		{
+			name: "authenticate",
+			mt:   netproto.MsgAuthenticate,
+			msg: netproto.Authenticate{
+				HideLobbyPresence:   true,
+				ClientFeatures:      []string{netproto.ClientFeaturePow, netproto.ClientFeatureBoundLogin},
+				PowPrefix:           []byte{1, 2, 3, 4},
+				PowNonce:            9876543210,
+				ClientVersion:       "0.7.1",
+				AuthorizationModels: []string{netproto.AuthorizationModelRolesV1},
+				Username:            "alice<tag>&\u2028",
+				Nickname:            "Alice > Bob",
+				PublicKeyProof:      []byte{0xde, 0xad, 0xbe, 0xef},
+				Handover:            true,
+			},
+			newT: func() any { return new(netproto.Authenticate) },
+		},
+		{
+			name: "auth_response",
+			mt:   netproto.MsgAuthResponse,
+			msg: netproto.AuthResponse{
+				AuthorizationModel:  netproto.AuthorizationModelRolesV1,
+				Capabilities:        []string{netproto.CapabilityMediaE2EE, netproto.CapabilityDevices},
+				MediaLimits:         &netproto.MediaLimits{VideoMaxBitrate: 4_000_000, VideoMaxWidth: 1920, VideoMaxHeight: 1080},
+				MediaLimitsRevision: 7,
+				OK:                  true,
+				ClientID:            "c-1",
+				DeviceID:            "dev-1",
+				UniqueID:            "u-1",
+				Nickname:            "Alice",
+				ICEServers:          []netproto.ICEServer{{URLs: []string{"stun:stun.example:3478"}, Username: "u", Credential: "c"}},
+				MOTD:                "<b>Hi & welcome</b>",
+				MOTDEnc:             true,
+				MOTDKeyID:           3,
+				ChatKeys:            []netproto.ChannelKey{{ChannelID: 0, KeyID: 3, SealedKey: "sealed"}},
+				Resumed:             true,
+			},
+			newT: func() any { return new(netproto.AuthResponse) },
+		},
+		{
+			name: "auth_challenge",
+			mt:   netproto.MsgAuthChallenge,
+			msg:  netproto.AuthChallenge{Challenge: []byte{10, 20, 30, 40}, Scheme: netproto.AuthChallengeSchemeV2},
+			newT: func() any { return new(netproto.AuthChallenge) },
+		},
+		{
+			name: "auth_signature",
+			mt:   netproto.MsgAuthSignature,
+			msg:  netproto.AuthSignature{UniqueID: "u1", PublicKey: "pem", Signature: []byte{5, 6, 7}, X25519PublicKey: "xpub"},
+			newT: func() any { return new(netproto.AuthSignature) },
+		},
+		{
+			name: "error",
+			mt:   netproto.MsgError,
+			msg:  netproto.Error{Code: 403, Message: "forbidden <x>", OriginType: uint16(netproto.MsgChatSend), RetryAfterMS: 2500, RecipientKeyStale: true},
+			newT: func() any { return new(netproto.Error) },
+		},
+		{
+			name: "ping",
+			mt:   netproto.MsgPing,
+			msg:  netproto.Ping{},
+			newT: func() any { return new(netproto.Ping) },
+		},
+		{
+			name: "pong",
+			mt:   netproto.MsgPong,
+			msg:  netproto.Pong{},
+			newT: func() any { return new(netproto.Pong) },
+		},
+		{
+			name: "join_and_channel_joined",
+			mt:   netproto.MsgJoinChannel,
+			msg:  netproto.JoinChannel{AckRequested: true, ChannelID: 42, Password: "pw&1"},
+			newT: func() any { return new(netproto.JoinChannel) },
+		},
+		{
+			name: "channel_joined",
+			mt:   netproto.MsgChannelJoined,
+			msg:  netproto.ChannelJoined{ClientID: "c1", ChannelID: 42},
+			newT: func() any { return new(netproto.ChannelJoined) },
+		},
+		{
+			name: "move_and_kick",
+			mt:   netproto.MsgKickClient,
+			msg:  netproto.KickClient{AckRequested: true, ExpectedChannelID: 5, ClientID: "c2", FromServer: true, Ban: true, Reason: "spam", DurationSeconds: 3600},
+			newT: func() any { return new(netproto.KickClient) },
+		},
+		{
+			name: "client_removed",
+			mt:   netproto.MsgClientRemoved,
+			msg:  netproto.ClientRemoved{ClientID: "c2", FromServer: true, Ban: true, Persistence: netproto.BanSaved, CleanupPending: true},
+			newT: func() any { return new(netproto.ClientRemoved) },
+		},
+		{
+			name: "webrtc_offer",
+			mt:   netproto.MsgWebRTCOffer,
+			msg: netproto.WebRTCOffer{
+				SDP:       "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n",
+				Tracks:    []netproto.TrackSlot{{TrackID: "t1", Slot: "screen"}, {TrackID: "t2", Slot: "screenaudio"}},
+				MediaE2EE: netproto.MediaE2EEVersion,
+				Peer:      netproto.PeerNative,
+			},
+			newT: func() any { return new(netproto.WebRTCOffer) },
+		},
+		{
+			name: "webrtc_answer",
+			mt:   netproto.MsgWebRTCAnswer,
+			msg:  netproto.WebRTCAnswer{SDP: "v=0\r\n", Peer: netproto.PeerNative},
+			newT: func() any { return new(netproto.WebRTCAnswer) },
+		},
+		{
+			name: "ice_candidate",
+			mt:   netproto.MsgICECandidate,
+			msg:  netproto.ICECandidate{Candidate: "candidate:1", SDPMid: "0", SDPMLineIndex: 1, Peer: netproto.PeerNative},
+			newT: func() any { return new(netproto.ICECandidate) },
+		},
+		{
+			name: "whisper_set",
+			mt:   netproto.MsgWhisperSet,
+			msg:  netproto.WhisperSet{AckRequested: true, UniqueIDs: []string{"u1", "u2"}, ChannelIDs: []int64{3, 4}, Active: true},
+			newT: func() any { return new(netproto.WhisperSet) },
+		},
+		{
+			name: "position_update",
+			mt:   netproto.MsgPositionUpdate,
+			msg:  netproto.PositionUpdate{ChannelID: 7, Context: "game", X: 1e-7, Y: 1e21, Z: -42.5},
+			newT: func() any { return new(netproto.PositionUpdate) },
+		},
+		{
+			name: "video_quality",
+			mt:   netproto.MsgVideoQuality,
+			msg:  netproto.VideoQuality{Quality: "high", AckRequested: true, PublisherID: "p1", Slot: "screen", Generation: 9007199254740993, Session: 12},
+			newT: func() any { return new(netproto.VideoQuality) },
+		},
+		{
+			name: "chat_send",
+			mt:   netproto.MsgChatSend,
+			msg: netproto.ChatSend{
+				AckRequested: true, ToUniqueID: "bob", Text: "", Enc: true, KeyID: 2, ClientMsgID: "m1",
+				Copies:   []netproto.DMCopy{{DeviceID: "d1", Text: "ct1"}},
+				DMAction: netproto.DMActionEdit, RefClientMsgID: "m0",
+			},
+			newT: func() any { return new(netproto.ChatSend) },
+		},
+		{
+			name: "chat_broadcast",
+			mt:   netproto.MsgChatBroadcast,
+			msg: netproto.ChatBroadcast{
+				ChannelID: "7", FromClientID: "c1", FromUniqueID: "u1", From: "Alice", Text: "hello <all>",
+				ID: 99, Version: 2, Mentions: []string{"u2"}, RoleMentions: []string{"admins"}, ClientMsgID: "cm1",
+			},
+			newT: func() any { return new(netproto.ChatBroadcast) },
+		},
+		{
+			name: "chat_history_response",
+			mt:   netproto.MsgChatHistoryResponse,
+			msg: netproto.ChatHistoryResponse{
+				ChannelID: 7,
+				Messages: []netproto.ChatHistoryEntry{{
+					ID: 10, FromUniqueID: "u1", FromNickname: "Alice", Version: 1, BodyEnc: "b64", KeyID: 3, SentAt: 1700000000,
+					Reactions: map[string]int{"thumbsup": 2, "heart": 5},
+				}},
+				AroundID:  10,
+				Keys:      []netproto.ChannelKey{{ChannelID: 7, KeyID: 3, SealedKey: "sk"}},
+				Refused:   []uint32{1, 2},
+				Truncated: true,
+			},
+			newT: func() any { return new(netproto.ChatHistoryResponse) },
+		},
+		{
+			name: "chat_pins_response",
+			mt:   netproto.MsgChatPinsResponse,
+			msg: netproto.ChatPinsResponse{
+				ChannelID: 7,
+				Pins: []netproto.ChatPinEntry{{
+					MessageID: 10, PinnedBy: "u1", PinnedAt: 1700000001,
+					Message: &netproto.ChatHistoryEntry{ID: 10, FromUniqueID: "u1", FromNickname: "Alice", Version: 1, SentAt: 1700000000},
+				}},
+			},
+			newT: func() any { return new(netproto.ChatPinsResponse) },
+		},
+		{
+			name: "file_list_response",
+			mt:   netproto.MsgFileListResponse,
+			msg: netproto.FileListResponse{
+				Entries: []netproto.FileEntry{
+					{Name: "doc.pdf", Folder: "docs", Size: 1024, SHA256: "abc", Uploader: "u1", UploadedAt: ts, Encrypted: true},
+					{Name: "zero.bin", Size: 0, SHA256: "000", UploadedAt: time.Time{}},
+				},
+				Folders:    []string{"docs"},
+				UsedBytes:  1024,
+				QuotaBytes: 1048576,
+			},
+			newT: func() any { return new(netproto.FileListResponse) },
+		},
+		{
+			name: "file_transfer_and_link",
+			mt:   netproto.MsgFileLinkResponse,
+			msg:  netproto.FileLinkResponse{PublicOrigin: "https://noxa.example", SessionBound: true, Path: "/dl/1", Scheme: "https", HealthPort: 8443, ExpiresAt: 1800000000},
+			newT: func() any { return new(netproto.FileLinkResponse) },
+		},
+		{
+			name: "avatar_and_server_icon_embedded",
+			mt:   netproto.MsgAvatarData,
+			msg: netproto.AvatarData{
+				UniqueID: "u1", DataBase64: "AAAA", ContentType: "image/png",
+				AssetChunk: netproto.AssetChunk{Offset: 16384, Total: 32768, SHA256: "abcd"},
+			},
+			newT: func() any { return new(netproto.AvatarData) },
+		},
+		{
+			name: "complaint_page_embedded",
+			mt:   netproto.MsgComplaints,
+			msg: netproto.ComplaintPage{
+				Entries: []netproto.ComplaintPageEntry{{
+					ID: 5,
+					ComplaintEntry: netproto.ComplaintEntry{
+						TargetUniqueID: "u2", TargetNickname: "Bob", FromUniqueID: "u1", Reason: "rude", CreatedAt: 1700000000,
+					},
+				}},
+				NextAfterID: 5,
+			},
+			newT: func() any { return new(netproto.ComplaintPage) },
+		},
+		{
+			name: "server_info_with_overview",
+			mt:   netproto.MsgServerInfoResponse,
+			msg: netproto.ServerInfoResponse{
+				Overview: &netproto.ServerOverview{
+					ObservedAt: 1700000000, Clients: 12, LatencyMS: pF64(14.5), LatencySamples: 10,
+					LossPercent: pF64(0.25), LossSamples: 10, JitterMS: nil, JitterSamples: 0,
+					Traffic: &traffic.Summary{
+						SinceStart:        traffic.Counts{In: 100, Out: 200},
+						Days7:             &traffic.Counts{In: 1000, Out: 2000},
+						RecordingSince:    1699000000,
+						PersistedAt:       1699999000,
+						CheckpointSeconds: 300,
+						BucketSeconds:     300,
+						StorageOK:         true,
+					},
+				},
+				EchoChannelID: 99, EchoPrivate: true, ChatMaxBytes: 4000,
+				Name: "noXa <prod>", Version: "0.7.1", Platform: "linux/amd64",
+				UptimeSeconds: 5000, ClientsOnline: 12, ChannelsOnline: 4, MaxClients: 100,
+			},
+			newT: func() any { return new(netproto.ServerInfoResponse) },
+		},
+		{
+			name: "audit_log_response",
+			mt:   netproto.MsgAuditLogResponse,
+			msg: netproto.AuditLogResponse{
+				Entries:      []netproto.AuditEntry{{ID: 1, Actor: "u1", Action: "ban", Target: "u2", Detail: "spam", CreatedAt: 1700000000, Structured: true}},
+				Capabilities: []authorization.CapabilityInfo{authorization.Capabilities()[0]},
+			},
+			newT: func() any { return new(netproto.AuditLogResponse) },
+		},
+		{
+			name: "role_state",
+			mt:   netproto.MsgRoleState,
+			msg: netproto.RoleState{
+				ImpactChannelIDs:      []int64{1, 2},
+				ParentAccessAvailable: true,
+				EffectiveOverrides:    []authorization.RoleOverride{{RoleID: 1, Capability: authorization.Connect, Effect: authorization.Allow}},
+				ActorID:               1,
+				Policy: authorization.RolePolicy{
+					Revision: 4, OwnerID: 1, EveryoneID: 1, DefaultMemberRoleID: 2,
+					Roles:    []authorization.Role{{ID: 1, Name: "@everyone", Position: 0, Permissions: []authorization.Capability{authorization.ViewChannel}}},
+					Members:  []authorization.RoleMember{{UserID: 1, RoleIDs: []int64{1, 2}}},
+					Channels: []authorization.ChannelPolicy{{SystemKind: "home", ChannelID: 1, ParentID: 0, Synced: true}},
+				},
+				Capabilities:          []authorization.CapabilityInfo{authorization.Capabilities()[0]},
+				ManageableRoleIDs:     []int64{2},
+				GrantableCapabilities: []authorization.Capability{authorization.Speak},
+			},
+			newT: func() any { return new(netproto.RoleState) },
+		},
+		{
+			name: "role_channel_change",
+			mt:   netproto.MsgRoleChannelChange,
+			msg: netproto.RoleChannelChange{
+				Kind: authorization.ChannelMove, ExpectedRevision: 3, ChannelID: 10, ParentID: 2, SyncToParent: true,
+				OrderIndex:  pInt32(0),
+				Access:      &netproto.RoleChannelAccess{Synced: false, Overrides: []authorization.RoleOverride{{UserID: 7, Capability: authorization.Speak, Effect: authorization.Deny}}},
+				Settings:    &netproto.RoleChannelSettings{Name: "Lobby", OpusBitrate: 64000, OpusFEC: true},
+				ChannelType: 1, TextOnly: true,
+			},
+			newT: func() any { return new(netproto.RoleChannelChange) },
+		},
+		{
+			name: "access_check_result",
+			mt:   netproto.MsgAccessCheckResult,
+			msg: netproto.AccessCheckResult{
+				Decision: authorization.RoleDecision{
+					Allowed: false, Reason: "requires", RoleIDs: []int64{2}, ChannelID: 5,
+					Requirement: authorization.ViewChannel, Revision: 9,
+				},
+				CanManageMember: true,
+			},
+			newT: func() any { return new(netproto.AccessCheckResult) },
+		},
+		{
+			name: "channel_access_preview",
+			mt:   netproto.MsgChannelAccessPreview,
+			msg: netproto.ChannelAccessPreview{
+				ScopeChannelID: 5,
+				Change: authorization.RoleChange{
+					Kind: authorization.RoleCreate, ExpectedRevision: 2,
+					Role: authorization.Role{ID: 10, Name: "Mod", Color: "#ff0000", Hoist: true},
+				},
+				Tree: &authorization.ChannelTreeChange{
+					Kind: authorization.ChannelCreate, ExpectedRevision: 2, ChannelID: 20, ParentID: 5,
+					Access: authorization.ChannelPolicy{ChannelID: 20, ParentID: 5, Synced: true},
+				},
+				UserIDs: []int64{0, 1, 2},
+			},
+			newT: func() any { return new(netproto.ChannelAccessPreview) },
+		},
+		{
+			name: "device_result",
+			mt:   netproto.MsgDeviceResult,
+			msg: netproto.DeviceResult{
+				DMCertificate: &netproto.PasskeyCertificate{
+					Principal: "alice", Issuer: "d1", CredentialID: "c1", Algorithm: -7,
+					PublicKey: []byte{1, 2, 3}, RPID: "noxa.example", Origin: "https://noxa.example", Signature: []byte{4, 5},
+				},
+				Action: netproto.DeviceActionList,
+				Devices: []netproto.DeviceInfo{{
+					PasskeyProof: json.RawMessage(`{"ok": true, "tag": "<x>"}`),
+					DeviceID:     "d1", Kind: "desktop", Name: "Workstation", Fingerprint: "1111 2222 3333 4444",
+					Confirmed: true, FirstDevice: true, Current: true, CreatedAt: 100, LastSeenAt: 200,
+				}},
+				Passkeys:    []netproto.PasskeyInfo{{PasskeyID: "pk1", Name: "YubiKey", DeviceID: "d1", CreatedAt: 100}},
+				WebAuthn:    json.RawMessage(`{ "challenge" : "abc" }`),
+				Preferences: &netproto.PushPreferences{Subscribed: true, Filters: &netproto.PushFilters{ChatLevel: "mentions", MutedChannels: []int64{4}}},
+			},
+			newT: func() any { return new(netproto.DeviceResult) },
+		},
+		{
+			name: "conversation_request_skips_device_id",
+			mt:   netproto.MsgConversationRequest,
+			msg: netproto.ConversationRequest{
+				Action: "send", ID: "g1", Revision: 2, ShareRead: true, DeviceID: "MUST_NOT_APPEAR",
+				Message: &netproto.ConversationSend{
+					Epoch: 2, Reference: "r1",
+					Envelopes:       map[string]string{"bob": "envB", "alice": "envA"},
+					DeviceEnvelopes: map[string]string{"bob/d2": "de2", "alice/d1": "de1"},
+				},
+			},
+			newT: func() any { return new(netproto.ConversationRequest) },
+		},
+		{
+			name: "call_and_discussion_and_poll",
+			mt:   netproto.MsgPollState,
+			msg:  netproto.PollState{Action: "vote", MessageID: 55, Counts: []int{3, 1}, Choices: []int{0}, TotalVoters: 4, ClosesAt: 1800000000, Version: 2},
+			newT: func() any { return new(netproto.PollState) },
+		},
+		{
+			name: "video_stream_result",
+			mt:   netproto.MsgVideoStreamResult,
+			msg: netproto.VideoStreamResult{
+				Action: "watch", PublisherID: "p1", Slot: "screen", Generation: 9007199254740993, Revision: 2, Session: 3, Active: true,
+				Streams: []netproto.VideoStream{{
+					WatchRevision: 2, ViewerCount: pInt(1), Viewers: []string{"v1"}, PublisherID: "p1", Slot: "screen",
+					Generation: 9007199254740993, PreviewAt: 1700000000, Codec: "video/h264", HEVCLevelID: 120, UploadActive: pBool(true),
+				}},
+				JPEG: []byte{0xff, 0xd8, 0xff},
+				Diagnostics: &netproto.VideoStreamDiagnostics{
+					PublisherID: "p1", Slot: "screen", Generation: 9007199254740993, Session: 3, SampledAt: 1700000000,
+					Layers: []netproto.VideoStreamLayerDiagnostics{{
+						RID: "f", SSRC: 1001, StartedAt: 1699999000,
+						Ingress:     netproto.VideoStreamStageDiagnostics{Packets: 100, Bytes: 120000, Frames: 30, Markers: 30, SampleMS: 1000, FPS: pF64(30), BitrateBPS: pF64(960000)},
+						H264Rejects: &netproto.VideoH264RejectDiagnostics{Malformed: 1, Discontinuity: 2, DiscontinuityMasks: pArr7([7]uint64{1, 0, 1, 0, 0, 0, 0})},
+						KeyframeRequests: &netproto.VideoKeyframeRequestDiagnostics{
+							WatchStart: netproto.VideoKeyframeRequestCounters{Requests: 2, WriteSucceeded: 2, Deferred: 1},
+						},
+					}},
+				},
+			},
+			newT: func() any { return new(netproto.VideoStreamResult) },
+		},
+		{
+			name: "video_operator_diagnostics",
+			mt:   netproto.MsgVideoStreamResult,
+			msg: netproto.VideoOperatorDiagnostics{
+				SampledAt: 1700000000,
+				Publications: []netproto.VideoOperatorPublication{{
+					UpstreamFeedback: &netproto.VideoUpstreamFeedbackDiagnostics{
+						StartedAt: 1699999000, SampleMS: 1000, Attempts: 5, CompletedWrites: 5,
+						DurationHistogram: [8]uint64{1, 2, 1, 1, 0, 0, 0, 0},
+						LastAttemptAgeUS:  pInt64(500),
+						Dispatch:          &netproto.VideoUpstreamTWCCDispatchDiagnostics{Accepted: 5, Written: 5, OldestAgeMS: pInt64(10)},
+					},
+					UpstreamReadTiming: &netproto.VideoUpstreamReadTimingDiagnostics{
+						StartedAt: 1699999000, SampleMS: 1000, SampleEvery: 64, ReadCalls: 640, SampledCalls: 10, CompletedSamples: 10,
+						DurationHistogram: [8]uint64{8, 2, 0, 0, 0, 0, 0, 0},
+					},
+					PublisherID: "p1", PublisherNickname: "Alice", PublisherVersion: "0.7.1", Slot: "screen", Generation: 5, ChannelID: 2,
+					Viewers: []netproto.VideoOperatorViewer{{
+						ClientID: "v1", Nickname: "Bob", ClientVersion: "0.7.1", ConnectionState: "connected",
+						Session: 1, WatchRevision: 2, WatchEpoch: 3, Watching: true, OutputExists: true, OutputActive: true, OutputSSRC: 99,
+						Pacer: &netproto.VideoPacerDiagnostics{
+							TargetBitrateBPS: 2_000_000, SentPackets: 50, FeedbackAgeMS: pInt64(40),
+							TerminalDrops: &netproto.VideoTerminalDropDiagnostics{
+								Primary: netproto.VideoTerminalDropReasons{ExpiredTicket: 1},
+							},
+						},
+						RTXRepairs: &netproto.VideoRTXRepairDiagnostics{
+							FirstRepairs: 3, RepeatRepairs: 1, RepeatGapHistogram: [7]uint64{0, 1, 0, 0, 0, 0, 0}, MaxRepeatGapUS: 12000,
+						},
+					}},
+				}},
+			},
+			newT: func() any { return new(netproto.VideoOperatorDiagnostics) },
+		},
+		{
+			name: "client_info_with_voice_diagnostics",
+			mt:   netproto.MsgClientInfoResponse,
+			msg: netproto.ClientInfoResponse{
+				ClientVersion: "0.7.1", ClientID: "c1", UniqueID: "u1", Nickname: "Alice", ChannelID: 2,
+				ConnectedAt: 1700000000, IdleSeconds: 5, PingMs: 12, Transport: "quic", BytesIn: 1000, BytesOut: 2000,
+				VoiceDiagnostics: &netproto.VoiceDiagnostics{
+					ClientVersion: "0.7.1", ServerVersion: "0.7.1", ObservedAt: 1700000005, ClientID: "c1", Nickname: "Alice", ChannelID: 2, PingMS: 12,
+					History: []netproto.VoiceHistoryPoint{{ObservedAt: 1700000000, TrackCount: 1, LossPercent: pF64(0.5), OutputState: "running"}},
+					Paths: []netproto.VoiceCorrelatedPath{{
+						PublisherID: "p1", Slot: "mic", OutputSSRC: 42, SenderAgeMS: pInt64(100),
+						Ingress:  &netproto.VoiceIngressDiagnostics{Publication: "pub1", SSRC: 41, SampleMS: 1000, PacketsPerSecond: pF64(50), JitterMS: 1.5},
+						Feedback: &netproto.VoiceServerTrack{SSRC: 42, PublisherID: "p1", Slot: "mic", FractionLost: 0.01, JitterMS: 2.25},
+					}},
+				},
+			},
+			newT: func() any { return new(netproto.ClientInfoResponse) },
+		},
+		{
+			name: "olm_admission_request_and_result",
+			mt:   netproto.MsgOlmAdmissionRequest,
+			msg: netproto.OlmAdmissionRequest{
+				RequestID: "req-1", Action: "begin", AccountEpoch: 1, AttemptID: "42",
+				Manifest: &admission.Manifest{
+					Version: admission.Version, Server: "tls-sha256:" + strings.Repeat("ab", 32),
+					Sender: "alice", Device: "d1", AccountEpoch: 1, AttemptID: "42", LogicalID: "l1",
+					Purpose: "chat", Scope: "direct", Peer: "bob", Deadline: 1800000000,
+					Rosters: []admission.Roster{{Principal: "bob", Version: 1}},
+					Targets: []admission.Target{{Principal: "bob", Device: "d2", AccountEpoch: 1, Identity: "id", Local: true}},
+					Parts:   []admission.Part{{Digest: strings.Repeat("cd", 32), Length: 100}},
+				},
+				Data: []byte{1, 2, 3},
+				Keys: []string{"k1"},
+			},
+			newT: func() any { return new(netproto.OlmAdmissionRequest) },
+		},
+		{
+			name: "olm_admission_result",
+			mt:   netproto.MsgOlmAdmissionResult,
+			msg:  netproto.OlmAdmissionResult{RequestID: "req-1", Action: "begin", Data: json.RawMessage(`{"accepted": true, "msg": "<ok>"}`)},
+			newT: func() any { return new(netproto.OlmAdmissionResult) },
+		},
+		{
+			name: "olm_directory_result",
+			mt:   netproto.MsgOlmDirectoryResult,
+			msg: netproto.OlmDirectoryResult{
+				RequestID: "d1", ClaimUntil: 1800000000, Action: "claim", KeyID: "k1",
+				Bundle: &olmdir.Bundle{
+					Version: olmdir.Version, Protocol: olmdir.Protocol, AccountEpoch: 1, Generation: 1,
+					OneTimeKeys: []olmdir.Key{{ID: "k1", Key: "pub1"}}, Signature: []byte{9, 8, 7},
+				},
+			},
+			newT: func() any { return new(netproto.OlmDirectoryResult) },
+		},
+		{
+			name: "webhook_and_relay_and_pow_and_spoken",
+			mt:   netproto.MsgRelayResponse,
+			msg: netproto.RelayResponse{
+				Action: "refresh", SessionID: "s1", Generation: 3, ServerTime: 1700000000, IssuedAt: 1700000000, RefreshAt: 1700000600, ExpiresAt: 1700003600,
+				ICEServers: []netproto.ICEServer{{URLs: []string{"turn:turn.example:3478?transport=udp"}, Username: "u", Credential: "c"}},
+			},
+			newT: func() any { return new(netproto.RelayResponse) },
+		},
+		{
+			name: "spoken_name_and_pow",
+			mt:   netproto.MsgSpokenNameData,
+			msg:  netproto.SpokenNameData{ClientID: "c1", Language: "en", Nickname: "Alice", Key: "en:alice", DataBase64: "UklGRg==", Pending: false},
+			newT: func() any { return new(netproto.SpokenNameData) },
+		},
+		{
+			name: "pow_challenge",
+			mt:   netproto.MsgPowChallenge,
+			msg:  netproto.PowChallenge{Algorithm: netproto.PowAlgorithm, Prefix: []byte("0123456789abcdef"), Difficulty: 12, ExpiresIn: 60},
+			newT: func() any { return new(netproto.PowChallenge) },
+		},
+		{
+			name: "webhook_result",
+			mt:   netproto.MsgWebhookResult,
+			msg: netproto.WebhookResult{
+				Action: "list", ChannelID: 3, HealthPort: 8443,
+				Hooks: []netproto.WebhookEntry{{ID: 1, ChannelID: 3, Name: "CI", CreatedAt: 1700000000}},
+			},
+			newT: func() any { return new(netproto.WebhookResult) },
+		},
+		{
+			name: "discussion_result",
+			mt:   netproto.MsgDiscussionResult,
+			msg: netproto.DiscussionResult{
+				Action: "list", ChannelID: 3, Forum: true, AutoArchiveHours: 72, Tags: []string{"help"},
+				Threads: []netproto.DiscussionThread{{ID: 1, ChannelID: 3, Title: "Help <me>", Tags: []string{"help"}, Author: "u1", MessageCount: 2, UpdatedAt: 1700000000}},
+				HasMore: true, CanManage: true,
+			},
+			newT: func() any { return new(netproto.DiscussionResult) },
+		},
+	}
+}
+
+func verifyDir(dir string) error {
+	path := filepath.Join(dir, "netproto_rust_frames.tsv")
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	byName := map[string]wireCodecCase{}
+	for _, tc := range wireCodecCases() {
+		byName[tc.name] = tc
+	}
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	verified := 0
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) != 3 {
+			return fmt.Errorf("bad verify line: %q", line)
+		}
+		name := parts[0]
+		mtNum, err := strconv.ParseUint(parts[1], 10, 16)
+		if err != nil {
+			return fmt.Errorf("%s: bad msg type: %w", name, err)
+		}
+		raw, err := hex.DecodeString(parts[2])
+		if err != nil {
+			return fmt.Errorf("%s: bad hex: %w", name, err)
+		}
+		tc, ok := byName[name]
+		if !ok {
+			return fmt.Errorf("unknown verify case %q", name)
+		}
+		if uint16(tc.mt) != uint16(mtNum) {
+			return fmt.Errorf("%s: msg type mismatch: got %d want %d", name, mtNum, tc.mt)
+		}
+		dst := tc.newT()
+		if err := netproto.Decode(&netproto.Frame{Type: uint16(mtNum), Payload: raw}, dst); err != nil {
+			return fmt.Errorf("%s: Go Decode rejected Rust payload: %w\npayload=%s", name, err, string(raw))
+		}
+		re, err := netproto.Encode(tc.mt, dst)
+		if err != nil {
+			return fmt.Errorf("%s: Go re-Encode failed: %w", name, err)
+		}
+		if !bytes.Equal(re.Payload, raw) {
+			return fmt.Errorf("%s: Go re-Encode differed from Rust:\n  rust: %s\n  go:   %s", name, string(raw), string(re.Payload))
+		}
+		verified++
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if verified != len(byName) {
+		return fmt.Errorf("verified %d cases, expected %d", verified, len(byName))
+	}
+	return nil
 }

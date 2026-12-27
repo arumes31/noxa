@@ -645,13 +645,18 @@ Open work, not done yet. `noxa-gocompat-json` (written for `admission`)
 reads and writes JSON as Go 1.27.5 does, for the part that unit uses.
 Two crates were written before it and have their own JSON:
 
-- `noxa-olmdir` uses serde and answers otherwise than Go for 14 of the 75
-  texts its proof prints (`rust/MAP.md` lists them, a test of the crate
-  holds each). It should move onto `noxa-gocompat-json`; then the 14 go,
-  and the crate needs what `noxa-gocompat-json` does not have yet (a name
-  in another case, writing a whole value; `rust/MAP.md`).
+- `noxa-olmdir` uses serde with a custom Go-compatible object visitor that
+  eliminates 7 of the original 14 JSON differences (including rejecting JSON
+  arrays `[]` as structs, accepting top-level `null`, case-insensitive
+  `EqualFold` field names, and duplicate-key last-non-null-wins); 7
+  serde_json-inherent differences remain (all narrower or serialization-only).
+  Moving `noxa-olmdir` onto `noxa-gocompat-json` directly requires an owner
+  `ADR-004` size exception for `olmdir-rs` (799/1478 lines; adding
+  `noxa-gocompat-json` + `noxa-gocompat-strconv` exceeds the 3x+50 cap).
 - `noxa-e2ee` has its own `go_json_string` (`src/key_record.rs`) for the
-  text a key record is signed over. It should use the crate's writer.
+  text a key record is signed over; moving it onto `noxa-gocompat-json`
+  likewise requires an owner `ADR-004` size exception for `e2ee-rs`
+  (543/971 lines).
 
 And a rule for every unit from here on: a ported type that has `json`
 tags in Go needs vectors printed by Go for both directions, what
@@ -673,14 +678,15 @@ generated inputs that do not decode into the Go types, and then refuses the
 recording; only that throwaway run is given `--allow-dropped`. The
 committed recording is made from the two input files with `--count 0`,
 drops nothing, and `recorded-from.json` says `"dropped": 0`.
-### `internal/netproto/` was not ported
+### `internal/netproto/`: lane C (`golden`)
 
-Nothing of it was ported and no bridge was run. The move to lane C was
-decided by reading the unit: 61 files, 4277 lines of code without tests
-(5996 with comments and blank lines). The file groups that could cross
-were not tried.
+Ported as `noxa-netproto` in lane C (`golden (846 lines)` in `rust/MAP.md`),
+covering all 264 Go structs, framing/pooling, UDP, PoW, input validation,
+transcripts, strict Olm decoders, diagnostics, and full Go-compatible JSON
+`encode`/`decode`/`decode_into` over `noxa-gocompat-json` with bidirectional
+Go `-verify` readback in `rust/golden/netproto/gen.go`.
 
-What speaks against lane B for the unit as a whole:
+What spoke against lane B for the unit as a whole:
 
 - `Encode` and `Decode` are `json.Marshal` and `json.Unmarshal` over 264
   structs, 106 of them in `codec.go`. The bytes and the error texts are

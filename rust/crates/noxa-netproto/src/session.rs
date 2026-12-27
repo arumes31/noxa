@@ -9,6 +9,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::text::is_unicode_cf;
+use crate::wire_json::wire_struct;
 use crate::{DmCopy, MessageType};
 
 // --- goodbye.go ---
@@ -416,16 +417,16 @@ impl ChatFilterSet {
 
 // --- position.go ---
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct PositionUpdate<'a> {
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PositionUpdate {
     pub channel_id: i64,
-    pub context: &'a str,
+    pub context: String,
     pub x: f64,
     pub y: f64,
     pub z: f64,
 }
 
-impl PositionUpdate<'_> {
+impl PositionUpdate {
     pub fn valid_position(&self) -> bool {
         if self.context.is_empty() || self.context.len() > 128 {
             return false;
@@ -487,3 +488,222 @@ impl ServerConfig {
             && (6_000..=510_000).contains(&self.opus_bitrate)
     }
 }
+
+// --- WireEncode / WireDecode ---
+
+wire_struct!(Goodbye {
+    reason: "reason"(omit),
+});
+
+wire_struct!(StatusSaved {
+    hide_lobby_presence: "hide_lobby_presence"(omit),
+    client_id: "client_id",
+    status: "status",
+    message: "message",
+});
+
+wire_struct!(VoiceQueueRequest {
+    action: "action",
+    channel_id: "channel_id",
+    client_id: "client_id"(omit),
+});
+
+wire_struct!(VoiceQueueResult {
+    channel_id: "channel_id",
+    action: "action",
+    client_id: "client_id"(omit),
+});
+
+wire_struct!(WebhookRequest {
+    action: "action",
+    channel_id: "channel_id",
+    id: "id"(omit),
+    name: "name"(omit),
+});
+
+wire_struct!(WebhookEntry {
+    id: "id",
+    channel_id: "channel_id",
+    name: "name",
+    created_at: "created_at",
+});
+
+wire_struct!(WebhookResult {
+    action: "action",
+    channel_id: "channel_id",
+    hooks: "hooks",
+    id: "id"(omit),
+    token: "token"(omit),
+    health_port: "health_port",
+});
+
+wire_struct!(MediaLimits {
+    video_max_bitrate: "video_max_bitrate",
+    video_max_width: "video_max_width",
+    video_max_height: "video_max_height",
+});
+
+wire_struct!(MediaLimitsChanged {
+    revision: "revision"(str_u64),
+    limits: embed,
+});
+
+wire_struct!(MediaLimitsSet {
+    video_max_bitrate: "video_max_bitrate",
+    video_max_width: "video_max_width",
+    video_max_height: "video_max_height",
+});
+
+wire_struct!(MediaLimitsSaved {
+    revision: "revision"(str_u64),
+    limits: embed,
+});
+
+wire_struct!(LinkPreviewRequest {
+    provider: "provider",
+    resource: "resource",
+});
+
+wire_struct!(LinkPreviewResult {
+    title: "title",
+    author: "author",
+    text: "text",
+    description: "description",
+    thumbnail: "thumbnail",
+    live_state: "live_state"(omit),
+    category: "category"(omit),
+    starts_at: "starts_at"(omit),
+});
+
+wire_struct!(MediaControlSaved {
+    operation: "operation",
+    client_id: "client_id",
+    active: "active",
+    max_height: "max_height",
+    quality: "quality",
+    unique_ids: "unique_ids",
+    channel_ids: "channel_ids",
+    publisher_id: "publisher_id"(omit),
+    slot: "slot"(omit),
+    generation: "generation"(str_u64_omit),
+    session: "session"(str_u64_omit),
+});
+
+wire_struct!(MemberKick {
+    client_id: "client_id",
+    reason: "reason"(omit),
+});
+
+wire_struct!(MemberKickResult {
+    client_id: "client_id",
+    cleanup_pending: "cleanup_pending",
+});
+
+wire_struct!(MemberBan {
+    client_id: "client_id",
+    reason: "reason"(omit),
+    duration_seconds: "duration_seconds",
+});
+
+wire_struct!(MemberBanResult {
+    unique_id: "unique_id",
+    persistence: "persistence",
+    expires_at: "expires_at",
+    cleanup_pending: "cleanup_pending",
+});
+
+wire_struct!(KickClient {
+    ack_requested: "ack_requested"(omit),
+    expected_channel_id: "expected_channel_id"(omit),
+    client_id: "client_id",
+    from_server: "from_server"(omit),
+    ban: "ban"(omit),
+    reason: "reason"(omit),
+    duration_seconds: "duration_seconds"(omit),
+});
+
+wire_struct!(ClientMoved {
+    client_id: "client_id",
+    channel_id: "channel_id",
+});
+
+wire_struct!(ClientRemoved {
+    client_id: "client_id",
+    from_server: "from_server",
+    ban: "ban",
+    channel_id: "channel_id"(omit),
+    persistence: "persistence"(omit),
+    cleanup_pending: "cleanup_pending",
+});
+
+wire_struct!(ChatSend {
+    ack_requested: "ack_requested"(omit),
+    channel_id: "channel_id"(omit),
+    to_client_id: "to_client_id"(omit),
+    to_unique_id: "to_unique_id"(omit),
+    text: "text",
+    enc: "enc"(omit),
+    key_id: "key_id"(omit),
+    reply_to_id: "reply_to_id"(omit),
+    client_msg_id: "client_msg_id"(omit),
+    recipient_public_key: "recipient_public_key"(omit),
+    copies: "copies"(omit),
+    dm_action: "dm_action"(omit),
+    ref_client_msg_id: "ref_client_msg_id"(omit),
+});
+
+wire_struct!(ChatAccepted {
+    client_msg_id: "client_msg_id",
+    channel_id: "channel_id"(omit),
+    to_unique_id: "to_unique_id"(omit),
+    to_client_id: "to_client_id"(omit),
+    disposition: "disposition",
+    message_id: "message_id"(omit),
+});
+
+wire_struct!(ChatFilterSet {
+    word_filter: "word_filter"(omit),
+    link_blacklist: "link_blacklist"(omit),
+    link_whitelist: "link_whitelist"(omit),
+});
+
+wire_struct!(PositionUpdate {
+    channel_id: "channel_id",
+    context: "context",
+    x: "x",
+    y: "y",
+    z: "z",
+});
+
+wire_struct!(IceServer {
+    urls: "urls",
+    username: "username"(omit),
+    credential: "credential"(omit),
+});
+
+wire_struct!(RelayRequest {
+    action: "action",
+    session_id: "session_id"(omit),
+    all_sessions: "all_sessions"(omit),
+});
+
+wire_struct!(RelayResponse {
+    action: "action",
+    session_id: "session_id",
+    generation: "generation",
+    server_time: "server_time",
+    issued_at: "issued_at"(omit),
+    refresh_at: "refresh_at"(omit),
+    expires_at: "expires_at"(omit),
+    ice_servers: "ice_servers",
+});
+
+wire_struct!(ServerConfig {
+    max_clients: "max_clients",
+    client_timeout_seconds: "client_timeout_seconds",
+    opus_bitrate: "opus_bitrate",
+    opus_fec: "opus_fec",
+    opus_dtx: "opus_dtx",
+    opus_stereo: "opus_stereo",
+    media_limits_management: "media_limits_management"(omit),
+});

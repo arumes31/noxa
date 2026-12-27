@@ -5,11 +5,12 @@ use std::collections::HashSet;
 use std::fmt;
 
 use noxa_admission::{self as admission, MAX_PART_BYTES, Manifest, attempt_sequence};
-use noxa_gocompat_json::{self as json, Decode, Reader, Shape, Token, TypeError};
+use noxa_gocompat_json::{self as json, Decode, RawMessage, Reader, Shape, Token, TypeError};
 use noxa_olmdir::{self as olmdir, Bundle, Key, Reset, valid_text};
 
 use crate::Frame;
 use crate::devices::decode_go_bytes;
+use crate::wire_json::wire_struct;
 
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 const MAX_OLM_ADMISSION_BYTES: usize = 768 << 10;
@@ -389,3 +390,60 @@ pub fn decode_olm_directory_request(
     }
     Ok(r)
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OlmAdmissionResult {
+    pub request_id: String,
+    pub action: String,
+    pub error: String,
+    pub data: RawMessage,
+}
+
+// --- WireEncode / WireDecode ---
+
+wire_struct!(OlmAdmissionRequest {
+    request_id: "request_id",
+    action: "action",
+    account_epoch: "account_epoch",
+    attempt_id: "attempt_id"(omit),
+    manifest: "manifest"(omit),
+    part: "part"(omit),
+    data: "data"(bytes_omit),
+    scope: "scope"(omit),
+    peer: "peer"(omit),
+    conversation: "conversation"(omit),
+    delivery_id: "delivery_id"(omit),
+    digest: "digest"(omit),
+    after: "after"(omit),
+    keys: "keys"(omit),
+    reset: "reset"(omit),
+    bundle: "bundle"(omit),
+    target_device: "target_device"(omit),
+    after_epoch: "after_epoch"(omit),
+});
+
+wire_struct!(OlmAdmissionResult {
+    request_id: "request_id",
+    action: "action",
+    error: "error"(omit),
+    data: "data"(raw_omit),
+});
+
+wire_struct!(OlmDirectoryRequest {
+    account_epoch: "account_epoch"(omit),
+    request_id: "request_id",
+    claim_until: "claim_until"(omit),
+    action: "action",
+    principal: "principal"(omit),
+    device_id: "device_id"(omit),
+    bundle: "bundle"(omit),
+});
+
+wire_struct!(OlmDirectoryResult {
+    request_id: "request_id",
+    claim_until: "claim_until"(omit),
+    action: "action",
+    error: "error"(omit),
+    bundle: "bundle"(omit),
+    key_id: "key_id"(omit),
+});

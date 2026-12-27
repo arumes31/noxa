@@ -12,6 +12,7 @@ use noxa_gocompat_json::{self as json, Decode, RawMessage, Shape, TypeError};
 use sha2::{Digest as _, Sha256};
 
 use crate::text::go_equal_fold_ascii;
+use crate::wire_json::wire_struct;
 
 const GO_JSON_BASE64: GeneralPurpose =
     GeneralPurpose::new(&B64_ALPHA, PAD.with_decode_allow_trailing_bits(true));
@@ -808,3 +809,297 @@ pub fn decode_history_chunk(plain: &[u8]) -> Result<(HistoryHeader, &[u8]), Hist
 pub fn is_history_envelope(text: &str) -> bool {
     text.starts_with(HISTORY_ENVELOPE_PREFIX)
 }
+
+// --- Remaining devices.go structs ---
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub passkey_proof: RawMessage,
+    pub device_id: String,
+    pub kind: String,
+    pub name: String,
+    pub fingerprint: String,
+    pub x25519_public: String,
+    pub key_claim: Vec<u8>,
+    pub ed25519_public: String,
+    pub confirmed: bool,
+    pub first_device: bool,
+    pub approved_by: String,
+    pub current: bool,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expiry_warned_at: i64,
+    pub revoked_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasskeyInfo {
+    pub passkey_id: String,
+    pub name: String,
+    pub device_id: String,
+    pub created_at: i64,
+    pub last_used_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceResult {
+    pub dm_certificate: Option<PasskeyCertificate>,
+    pub action: String,
+    pub devices: Vec<DeviceInfo>,
+    pub device: Option<DeviceInfo>,
+    pub passkeys: Vec<PasskeyInfo>,
+    pub webauthn: RawMessage,
+    pub link_id: String,
+    pub secret: Vec<u8>,
+    pub code: String,
+    pub url: String,
+    pub expires_at: i64,
+    pub state: String,
+    pub approver_fingerprint: String,
+    pub server_binding: String,
+    pub binding_signature: Vec<u8>,
+    pub approver_device_id: String,
+    pub approver_key: String,
+    pub principal: String,
+    pub vapid_public_key: String,
+    pub preferences: Option<PushPreferences>,
+    pub history: Vec<HistoryChunk>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceEvent {
+    pub event: String,
+    pub device: Option<DeviceInfo>,
+    pub link_id: String,
+    pub platform: String,
+    pub ed25519_public_key: String,
+    pub x25519_public_key: String,
+    pub key_claim: Vec<u8>,
+    pub via: String,
+    pub reason: String,
+    pub expires_at: i64,
+    pub read: Option<ReadMarker>,
+    pub history_total: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntegrationDeviceResult {
+    pub action: String,
+    pub unique_id: String,
+    pub devices: Vec<DeviceInfo>,
+    pub revoked: Vec<DeviceInfo>,
+}
+
+// --- WireEncode / WireDecode ---
+
+wire_struct!(DmDevice {
+    revoked_at: "revoked_at"(omit),
+    device_id: "device_id",
+    kind: "kind",
+    ed25519_public: "ed25519_public_key",
+    x25519_public: "x25519_public_key",
+    first_device: "first_device"(omit),
+    approved_by: "approved_by"(omit),
+    approval_signature: "approval_signature"(bytes_omit),
+});
+
+wire_struct!(DmCopy {
+    device_id: "device_id",
+    text: "text",
+});
+
+wire_struct!(HistoryChunk {
+    seq: "seq",
+    total: "total",
+    from_device_id: "from_device_id"(omit),
+    data: "data"(bytes_omit),
+});
+
+wire_struct!(HistoryMessage {
+    peer: "peer",
+    peer_nickname: "peer_nickname"(omit),
+    from: "from",
+    from_nickname: "from_nickname"(omit),
+    body: "body",
+    sent_at: "sent_at",
+    is_self: "self"(omit),
+    client_msg_id: "client_msg_id"(omit),
+    protocol: "protocol"(omit),
+    provenance: "provenance"(omit),
+});
+
+wire_struct!(ReadMarker {
+    scope: "scope",
+    id: "id",
+    message_id: "message_id"(omit),
+});
+
+wire_struct!(PushSubscriptionKeys {
+    endpoint: "endpoint",
+    p256dh: "p256dh",
+    auth: "auth",
+});
+
+wire_struct!(PushPreferences {
+    subscribed: "subscribed",
+    hide_details: "hide_details",
+    always_notify: "always_notify",
+    filters: "filters"(omit),
+});
+
+wire_struct!(PushFilters {
+    muted_channels: "muted_channels"(omit),
+    muted_tags: "muted_tags"(omit),
+    muted_kinds: "muted_kinds"(omit),
+    chat_level: "chat_level"(omit),
+    dnd_until: "dnd_until"(omit),
+    quiet_from: "quiet_from"(omit),
+    quiet_to: "quiet_to"(omit),
+    utc_offset_minutes: "utc_offset_minutes"(omit),
+});
+
+wire_struct!(DeviceRequest {
+    action: "action",
+    device_id: "device_id"(omit),
+    name: "name"(omit),
+    link_id: "link_id"(omit),
+    code: "code"(omit),
+    proof: "proof"(bytes_omit),
+    approve: "approve"(omit),
+    signature: "signature"(bytes_omit),
+    revoked_at: "revoked_at"(omit),
+    server_binding: "server_binding"(omit),
+    binding_signature: "binding_signature"(bytes_omit),
+    ed25519_public_key: "ed25519_public_key"(omit),
+    x25519_public_key: "x25519_public_key"(omit),
+    platform: "platform"(omit),
+    dm_certificate: "dm_certificate"(raw_omit),
+    webauthn: "webauthn"(raw_omit),
+    passkey_id: "passkey_id"(omit),
+    subscription: "subscription"(omit),
+    preferences: "preferences"(omit),
+    active: "active"(omit),
+    read: "read"(omit),
+    history: "history"(omit),
+    seq: "seq"(omit),
+});
+
+wire_struct!(DeviceInfo {
+    passkey_proof: "passkey_proof"(raw_omit),
+    device_id: "device_id",
+    kind: "kind",
+    name: "name",
+    fingerprint: "fingerprint",
+    x25519_public: "x25519_public_key"(omit),
+    key_claim: "key_claim"(bytes_omit),
+    ed25519_public: "ed25519_public_key"(omit),
+    confirmed: "confirmed"(omit),
+    first_device: "first_device"(omit),
+    approved_by: "approved_by"(omit),
+    current: "current"(omit),
+    created_at: "created_at",
+    last_seen_at: "last_seen_at",
+    expiry_warned_at: "expiry_warned_at"(omit),
+    revoked_at: "revoked_at"(omit),
+});
+
+wire_struct!(PasskeyInfo {
+    passkey_id: "passkey_id",
+    name: "name",
+    device_id: "device_id",
+    created_at: "created_at",
+    last_used_at: "last_used_at"(omit),
+});
+
+wire_struct!(DeviceResult {
+    dm_certificate: "dm_certificate"(omit),
+    action: "action",
+    devices: "devices"(omit),
+    device: "device"(omit),
+    passkeys: "passkeys"(omit),
+    webauthn: "webauthn"(raw_omit),
+    link_id: "link_id"(omit),
+    secret: "secret"(bytes_omit),
+    code: "code"(omit),
+    url: "url"(omit),
+    expires_at: "expires_at"(omit),
+    state: "state"(omit),
+    approver_fingerprint: "approver_fingerprint"(omit),
+    server_binding: "server_binding"(omit),
+    binding_signature: "binding_signature"(bytes_omit),
+    approver_device_id: "approver_device_id"(omit),
+    approver_key: "approver_key"(omit),
+    principal: "principal"(omit),
+    vapid_public_key: "vapid_public_key"(omit),
+    preferences: "preferences"(omit),
+    history: "history"(omit),
+});
+
+wire_struct!(DeviceEvent {
+    event: "event",
+    device: "device"(omit),
+    link_id: "link_id"(omit),
+    platform: "platform"(omit),
+    ed25519_public_key: "ed25519_public_key"(omit),
+    x25519_public_key: "x25519_public_key"(omit),
+    key_claim: "key_claim"(bytes_omit),
+    via: "via"(omit),
+    reason: "reason"(omit),
+    expires_at: "expires_at"(omit),
+    read: "read"(omit),
+    history_total: "history_total"(omit),
+});
+
+wire_struct!(IntegrationDeviceRequest {
+    action: "action",
+    unique_id: "unique_id",
+    device_id: "device_id"(omit),
+    keep: "keep"(omit),
+});
+
+wire_struct!(IntegrationDeviceResult {
+    action: "action",
+    unique_id: "unique_id",
+    devices: "devices",
+    revoked: "revoked"(omit),
+});
+
+wire_struct!(DeviceRevocation {
+    device_id: "device_id",
+    ed25519_public: "ed25519_public_key",
+    x25519_public: "x25519_public_key",
+    revoked_at: "revoked_at",
+    reason: "reason"(omit),
+    signer_device_id: "signer_device_id"(omit),
+    signed_at: "signed_at"(omit),
+    signature: "signature"(bytes_omit),
+});
+
+wire_struct!(PasskeyCertificate {
+    principal: "principal",
+    issuer: "issuer",
+    credential_id: "credential_id",
+    algorithm: "algorithm",
+    public_key: "public_key"(bytes),
+    rp_id: "rp_id",
+    origin: "origin",
+    signature: "signature"(bytes),
+    chain: "chain",
+});
+
+wire_struct!(PasskeyLoginProof {
+    certificate: "certificate",
+    nonce: "nonce"(bytes),
+    assertion: "assertion"(raw),
+});
+
+wire_struct!(HistoryHeader {
+    v: "v",
+    source: "source",
+    target: "target",
+    transfer: "transfer",
+    seq: "seq",
+    total: "total",
+    digest: "digest",
+    signature: "sig"(bytes),
+});

@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use crate::wire_json::wire_struct;
+
 // --- Unicode helpers (Go 1.27.5 `unicode.Cf` & `strings.EqualFold`) ---
 
 /// Matches Go's `strings.EqualFold(name, ascii_lower)` for pure lowercase ASCII
@@ -300,3 +302,74 @@ pub struct CustomMetadataResult {
     pub key: String,
     pub deleted: bool,
 }
+
+// --- WireEncode / WireDecode ---
+
+wire_struct!(DisplayNameSet {
+    nickname: "nickname",
+});
+
+wire_struct!(DisplayNameSaved {
+    client_id: "client_id",
+    nickname: "nickname",
+});
+
+wire_struct!(ServerTextSet {
+    key: "key",
+    value: "value",
+});
+
+wire_struct!(ServerTextResult {
+    key: "key",
+    content_hash: "content_hash",
+});
+
+wire_struct!(ServerBroadcast { text: "text" });
+
+wire_struct!(ServerBroadcastResult {
+    content_hash: "content_hash",
+});
+
+wire_struct!(SpokenNameGet {
+    client_id: "client_id",
+    language: "language",
+});
+
+wire_struct!(SpokenNameData {
+    client_id: "client_id",
+    language: "language",
+    nickname: "nickname",
+    key: "key",
+    data_base64: "data_base64"(omit),
+    pending: "pending"(omit),
+});
+
+wire_struct!(CustomMetadataQuery {
+    unique_id: "unique_id",
+    after_key: "after_key"(omit),
+    limit: "limit"(omit),
+});
+
+wire_struct!(CustomMetadataEntry {
+    key: "key",
+    value: "value",
+});
+
+wire_struct!(CustomMetadataPage {
+    unique_id: "unique_id",
+    entries: "entries",
+    next_after_key: "next_after_key"(omit),
+});
+
+wire_struct!(CustomMetadataChange {
+    unique_id: "unique_id",
+    key: "key",
+    value: "value"(omit),
+    delete: "delete"(omit),
+});
+
+wire_struct!(CustomMetadataResult {
+    unique_id: "unique_id",
+    key: "key",
+    deleted: "deleted",
+});
