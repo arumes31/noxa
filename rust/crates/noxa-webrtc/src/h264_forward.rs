@@ -126,6 +126,52 @@ impl H264ForwardFrame {
         self.bytes
     }
 
+    /// Aborts any in-progress access unit on a dispatch discontinuity while
+    /// preserving the rejection observer hook.
+    pub fn abort_discontinuity(&mut self) {
+        if !self.packets.is_empty() {
+            self.reject(H264RejectReason::Discontinuity);
+        } else {
+            self.clear_unit();
+        }
+    }
+
+    /// Resets frame state while preserving the rejection observer hook.
+    pub fn reset_keep_hook(&mut self) {
+        self.observed = false;
+        self.last_ssrc = 0;
+        self.last_sequence = 0;
+        self.rejected = false;
+        self.rejected_ssrc = 0;
+        self.rejected_timestamp = 0;
+        self.clear_unit();
+    }
+
+    /// Quarantines `(ssrc, timestamp)` across a rejected codec transition while
+    /// preserving the rejection observer hook.
+    pub fn quarantine(&mut self, ssrc: u32, timestamp: u32) {
+        self.reset_keep_hook();
+        self.rejected = true;
+        self.rejected_ssrc = ssrc;
+        self.rejected_timestamp = timestamp;
+    }
+
+    /// Resets frame state on an admitted codec change, quarantining any
+    /// unfinished access unit while preserving the rejection observer hook.
+    pub fn reset_on_codec_change(&mut self) {
+        let prev = if !self.packets.is_empty() {
+            Some((self.ssrc, self.timestamp))
+        } else {
+            None
+        };
+        self.reset_keep_hook();
+        if let Some((ssrc, ts)) = prev {
+            self.rejected = true;
+            self.rejected_ssrc = ssrc;
+            self.rejected_timestamp = ts;
+        }
+    }
+
     fn clear_unit(&mut self) {
         self.packets.clear();
         self.bytes = 0;

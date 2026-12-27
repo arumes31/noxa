@@ -3,12 +3,12 @@
 //! per-peer sockets, codec/bounds policy, and peer registry (`engine.go`,
 //! `engine_video_runtime.go`).
 
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use noxa_traffic::Counter;
 use rtc::peer_connection::certificate::{CertificateParams, RTCCertificate};
@@ -20,11 +20,19 @@ use crate::context_rwmutex::{CancelFlag, ContextRwMutex, LockError};
 use crate::media_egress::MediaEgressRegistry;
 use crate::media_socket::MediaUdpSocket;
 use crate::peer::{
-    ConnectionState, MediaPolicy, OnStateFn, PeerConnectionWrapper, build_rtc_peer_connection,
-    format_host_candidate,
+    ConnectionState, MediaPolicy, OnStateFn, PeerConnectionWrapper, format_host_candidate,
 };
 use crate::remote_ice_policy::RemoteIcePolicy;
-use crate::sdp_helpers::{PeerError, stun_username};
+use crate::sdp_helpers::{PeerError, stun_username, usable_ice_interface};
+
+/// Maximum source UDP addresses retained per peer in the shared demux table.
+pub const MAX_DEMUX_ADDRS_PER_PEER: usize = 8;
+/// Global cap on tracked source UDP addresses in the shared demux table.
+pub const MAX_DEMUX_ADDRS_GLOBAL: usize = 8192;
+/// Periodic timeout-polling cadence for peers on the shared UDP loop.
+const SHARED_DEMUX_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Receive buffer size for UDP datagrams (large enough for multi-cert DTLS flights).
+const UDP_RECV_BUF_SIZE: usize = 16384;
 
 /// Shared UDP listener and NAT advertisement configuration (`engine.go:NetworkConfig`).
 #[derive(Clone, Default)]
@@ -42,11 +50,126 @@ struct EngineMutable {
     closed: bool,
 }
 
+#[derive(Default)]
+struct DemuxAddrTable {
+    by_addr: HashMap<SocketAddr, (String, u64)>,
+    per_peer: HashMap<String, VecDeque<SocketAddr>>,
+    order: VecDeque<(SocketAddr, u64)>,
+    seq: u64,
+}
+
+impl DemuxAddrTable {
+    fn get(&self, addr: &SocketAddr) -> Option<&str> {
+        self.by_addr.get(addr).map(|(id, _)| id.as_str())
+    }
+
+    fn insert(&mut self, addr: SocketAddr, peer_id: String) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+
+        if let Some((prev_id, _)) = self.by_addr.get(&addr) {
+            if prev_id == &peer_id {
+                self.by_addr.insert(addr, (peer_id.clone(), seq));
+                if let Some(q) = self.per_peer.get_mut(&peer_id) {
+                    if let Some(pos) = q.iter().position(|a| *a == addr) {
+                        q.remove(pos);
+                    }
+                    q.push_back(addr);
+                }
+                self.order.push_back((addr, seq));
+                self.compact_order();
+                return;
+            }
+            let prev = prev_id.clone();
+            if let Some(q) = self.per_peer.get_mut(&prev) {
+                if let Some(pos) = q.iter().position(|a| *a == addr) {
+                    q.remove(pos);
+                }
+                if q.is_empty() {
+                    self.per_peer.remove(&prev);
+                }
+            }
+        }
+
+        self.by_addr.insert(addr, (peer_id.clone(), seq));
+        self.order.push_back((addr, seq));
+
+        let q = self.per_peer.entry(peer_id.clone()).or_default();
+        q.push_back(addr);
+        while q.len() > MAX_DEMUX_ADDRS_PER_PEER {
+            if let Some(evicted) = q.pop_front()
+                && self
+                    .by_addr
+                    .get(&evicted)
+                    .is_some_and(|(owner, _)| owner == &peer_id)
+            {
+                self.by_addr.remove(&evicted);
+            }
+        }
+
+        while self.by_addr.len() > MAX_DEMUX_ADDRS_GLOBAL {
+            let Some((evicted_addr, evicted_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((owner, cur_seq)) = self.by_addr.get(&evicted_addr)
+                && *cur_seq == evicted_seq
+            {
+                let owner = owner.clone();
+                self.by_addr.remove(&evicted_addr);
+                if let Some(pq) = self.per_peer.get_mut(&owner) {
+                    if let Some(pos) = pq.iter().position(|a| *a == evicted_addr) {
+                        pq.remove(pos);
+                    }
+                    if pq.is_empty() {
+                        self.per_peer.remove(&owner);
+                    }
+                }
+            }
+        }
+        self.compact_order();
+    }
+
+    fn compact_order(&mut self) {
+        if self.order.len() > MAX_DEMUX_ADDRS_GLOBAL * 2 {
+            self.order.retain(|(addr, seq)| {
+                self.by_addr
+                    .get(addr)
+                    .is_some_and(|(_, cur_seq)| *cur_seq == *seq)
+            });
+        }
+    }
+
+    fn remove_peer(&mut self, client_id: &str) {
+        if let Some(addrs) = self.per_peer.remove(client_id) {
+            for addr in addrs {
+                if self
+                    .by_addr
+                    .get(&addr)
+                    .is_some_and(|(owner, _)| owner == client_id)
+                {
+                    self.by_addr.remove(&addr);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_addr.clear();
+        self.per_peer.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_addr.len()
+    }
+}
+
 struct SharedDemux {
     socket: Arc<MediaUdpSocket>,
     external_ips: Vec<String>,
     remote_policy: RemoteIcePolicy,
-    addrs: Mutex<HashMap<SocketAddr, String>>,
+    addrs: Mutex<DemuxAddrTable>,
     closed: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -63,6 +186,7 @@ pub struct Engine {
     enable_av1: bool,
     policy: MediaPolicy,
     remote_policy: RemoteIcePolicy,
+    gather_loopback: bool,
     traffic: Option<Arc<Counter>>,
     certificate: RTCCertificate,
     fingerprint: String,
@@ -221,6 +345,9 @@ impl Engine {
             closed: false,
         }));
 
+        let gather_loopback =
+            include_loopback || remote_policy.permits(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
         let shared_demux = if let Some(bind_addr) = parsed_udp_addr {
             let socket = Arc::new(
                 MediaUdpSocket::bind(bind_addr, network.traffic.clone()).map_err(|e| {
@@ -231,7 +358,7 @@ impl Engine {
                 socket,
                 external_ips: network.external_ips.clone(),
                 remote_policy: remote_policy.clone(),
-                addrs: Mutex::new(HashMap::new()),
+                addrs: Mutex::new(DemuxAddrTable::default()),
                 closed: AtomicBool::new(false),
                 thread: Mutex::new(None),
             });
@@ -252,6 +379,7 @@ impl Engine {
             enable_av1,
             policy,
             remote_policy,
+            gather_loopback,
             traffic: network.traffic,
             certificate,
             fingerprint: fingerprint.clone(),
@@ -385,42 +513,46 @@ impl Engine {
             (st.video_bounds, st.peer_state.clone())
         };
 
-        let pc = build_rtc_peer_connection(
-            self.certificate.clone(),
-            self.ice_servers.clone(),
-            self.enable_av1,
-            bounds,
-            self.policy,
-        )?;
-
         let (socket, local_candidates, spawn_driver) = if let Some(ref demux) = self.shared_demux {
-            let local_port = demux.socket.local_addr().port();
+            let local_addr = demux.socket.local_addr();
+            let local_port = local_addr.port();
             let mut lines = Vec::new();
             if !demux.external_ips.is_empty() {
                 for ip in &demux.external_ips {
                     lines.push(format_host_candidate(ip, local_port)?);
                 }
+            } else if local_addr.ip().is_unspecified() {
+                for ip in enumerate_usable_ipv4_addrs(self.gather_loopback) {
+                    lines.push(format_host_candidate(&ip.to_string(), local_port)?);
+                }
             } else {
-                let ip = concrete_candidate_ip(demux.socket.local_addr().ip());
-                lines.push(format_host_candidate(&ip.to_string(), local_port)?);
+                lines.push(format_host_candidate(
+                    &local_addr.ip().to_string(),
+                    local_port,
+                )?);
             }
             (Arc::clone(&demux.socket), lines, false)
         } else {
             let sock = Arc::new(
                 MediaUdpSocket::bind(
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
                     self.traffic.clone(),
                 )
                 .map_err(|e| PeerError::Other(format!("webrtc: binding peer UDP socket: {e}")))?,
             );
-            let local_addr = sock.local_addr();
-            let line = format_host_candidate(&local_addr.ip().to_string(), local_addr.port())?;
-            (sock, vec![line], true)
+            let local_port = sock.local_addr().port();
+            let mut lines = Vec::new();
+            for ip in enumerate_usable_ipv4_addrs(self.gather_loopback) {
+                lines.push(format_host_candidate(&ip.to_string(), local_port)?);
+            }
+            (sock, lines, true)
         };
 
         let wrapper = Arc::new(PeerConnectionWrapper::new(
             client_id.to_owned(),
-            pc,
+            self.certificate.clone(),
+            self.ice_servers.clone(),
+            self.enable_av1,
             socket,
             local_candidates,
             self.remote_policy.clone(),
@@ -429,7 +561,7 @@ impl Engine {
             Some(Arc::clone(&self.egress)),
             state_hook,
             spawn_driver,
-        ));
+        )?);
 
         self.state
             .lock()
@@ -499,7 +631,7 @@ impl Engine {
                 .addrs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, id| id != client_id);
+                .remove_peer(client_id);
         }
     }
 
@@ -558,10 +690,12 @@ impl Drop for Engine {
 }
 
 fn run_shared_demux_loop(demux: Arc<SharedDemux>, state: Arc<Mutex<EngineMutable>>) {
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; UDP_RECV_BUF_SIZE];
+    let mut last_poll = Instant::now();
     while !demux.closed.load(Ordering::Acquire) {
         let datagram = demux.socket.recv_from(&mut buf);
         let now = Instant::now();
+        let timed_out = datagram.is_err();
         if let Ok((len, from)) = datagram
             && demux.remote_policy.permits(from.ip())
         {
@@ -571,21 +705,24 @@ fn run_shared_demux_loop(demux: Arc<SharedDemux>, state: Arc<Mutex<EngineMutable
                 peer.inner.handle_datagram(data, from);
             }
         }
-        let peers: Vec<Arc<PeerConnectionWrapper>> = state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .peers
-            .values()
-            .cloned()
-            .collect();
-        for peer in peers {
-            peer.inner.poll_timeout_and_pump(now);
+        if timed_out || now.duration_since(last_poll) >= SHARED_DEMUX_POLL_INTERVAL {
+            last_poll = now;
+            let peers: Vec<Arc<PeerConnectionWrapper>> = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .peers
+                .values()
+                .cloned()
+                .collect();
+            for peer in peers {
+                peer.inner.poll_timeout_and_pump(now);
+            }
         }
     }
 }
 
 /// Demultiplexes an incoming datagram on the shared UDP socket without letting
-/// an unauthenticated STUN username hijack an already-connected peer's address.
+/// an unauthenticated STUN username hijack a connecting or connected peer's address.
 fn resolve_demux_peer(
     demux: &SharedDemux,
     state: &Mutex<EngineMutable>,
@@ -610,22 +747,25 @@ fn resolve_demux_peer(
         if let Some((id, peer)) = matched {
             let mut addrs = demux.addrs.lock().unwrap_or_else(|e| e.into_inner());
             // Do not hijack a SocketAddr that is already actively bound to a
-            // different connected peer.
+            // different connecting or connected peer.
             let can_bind = match addrs.get(&from) {
                 None => true,
-                Some(existing) if existing == &id => true,
+                Some(existing) if existing == id => true,
                 Some(existing) => {
                     let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.peers
-                        .get(existing)
-                        .is_none_or(|p| p.connection_state() != ConnectionState::Connected)
+                    st.peers.get(existing).is_none_or(|p| {
+                        !matches!(
+                            p.connection_state(),
+                            ConnectionState::Connected | ConnectionState::Connecting
+                        )
+                    })
                 }
             };
-            if can_bind {
-                addrs.insert(from, id);
-            } else {
-                warn!(%from, "webrtc shared UDP demux ignored conflicting STUN address binding");
+            if !can_bind {
+                warn!(%from, "webrtc shared UDP demux rejected conflicting STUN address binding");
+                return None;
             }
+            addrs.insert(from, id);
             return Some(peer);
         }
     }
@@ -633,8 +773,8 @@ fn resolve_demux_peer(
         .addrs
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&from)
-        .cloned()?;
+        .get(&from)?
+        .to_owned();
     state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -653,9 +793,215 @@ fn split_host_port(addr: &str) -> Option<(&str, &str)> {
     Some((&addr[..idx], &addr[idx + 1..]))
 }
 
-fn concrete_candidate_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        other => other,
+/// Enumerates usable local IPv4 addresses filtered through
+/// [`usable_ice_interface`], optionally including loopback (`127.0.0.1`), and
+/// falling back cleanly when no non-loopback address exists.
+pub(crate) fn enumerate_usable_ipv4_addrs(include_loopback: bool) -> Vec<Ipv4Addr> {
+    let mut addrs: Vec<Ipv4Addr> = Vec::new();
+    let push_unique = |list: &mut Vec<Ipv4Addr>, ip: Ipv4Addr| {
+        if !ip.is_unspecified() && !ip.is_multicast() && !list.contains(&ip) {
+            list.push(ip);
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        for ip in enumerate_linux_usable_ipv4(include_loopback) {
+            push_unique(&mut addrs, ip);
+        }
+    }
+
+    if addrs.is_empty()
+        && let Ok(probe) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        && probe.connect("192.0.2.1:80").is_ok()
+        && let Ok(SocketAddr::V4(v4)) = probe.local_addr()
+        && (!v4.ip().is_loopback() || include_loopback)
+    {
+        push_unique(&mut addrs, *v4.ip());
+    }
+
+    if include_loopback {
+        push_unique(&mut addrs, Ipv4Addr::LOCALHOST);
+    }
+    if addrs.is_empty() {
+        addrs.push(Ipv4Addr::LOCALHOST);
+    }
+    addrs
+}
+
+#[cfg(target_os = "linux")]
+fn enumerate_linux_usable_ipv4(include_loopback: bool) -> Vec<Ipv4Addr> {
+    let mut routes: Vec<(String, u32, u32)> = Vec::new();
+    if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
+        for line in content.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 8 {
+                continue;
+            }
+            let iface = fields[0];
+            let Ok(dest) = u32::from_str_radix(fields[1], 16) else {
+                continue;
+            };
+            let Ok(flags) = u32::from_str_radix(fields[3], 16) else {
+                continue;
+            };
+            let Ok(mask) = u32::from_str_radix(fields[7], 16) else {
+                continue;
+            };
+            if flags & 0x1 == 0 || mask == 0 {
+                continue;
+            }
+            let dest_be = u32::from(Ipv4Addr::from(dest.to_ne_bytes()));
+            let mask_be = u32::from(Ipv4Addr::from(mask.to_ne_bytes()));
+            routes.push((iface.to_owned(), dest_be, mask_be));
+        }
+    }
+
+    let mut local_ips: Vec<Ipv4Addr> = Vec::new();
+    if let Ok(trie) = std::fs::read_to_string("/proc/net/fib_trie") {
+        let mut in_local = false;
+        let mut prev_ip: Option<Ipv4Addr> = None;
+        for line in trie.lines() {
+            let trimmed = line.trim();
+            if trimmed == "Local:" {
+                in_local = true;
+                prev_ip = None;
+                continue;
+            }
+            if !in_local {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("|-- ") {
+                prev_ip = rest.trim().parse::<Ipv4Addr>().ok();
+            } else if trimmed.starts_with("/32 host LOCAL")
+                && let Some(ip) = prev_ip.take()
+                && !local_ips.contains(&ip)
+            {
+                local_ips.push(ip);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for ip in local_ips {
+        if ip.is_loopback() {
+            if include_loopback {
+                out.push(ip);
+            }
+            continue;
+        }
+        let ip_u32 = u32::from(ip);
+        let best_iface = routes
+            .iter()
+            .filter(|(_, dest, mask)| (ip_u32 & *mask) == (*dest & *mask))
+            .max_by_key(|(_, _, mask)| mask.count_ones())
+            .map(|(iface, _, _)| iface.as_str());
+        if let Some(iface) = best_iface
+            && !usable_ice_interface(iface)
+        {
+            continue;
+        }
+        out.push(ip);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddrV4;
+
+    #[test]
+    fn demux_addr_table_bounds_per_peer_and_evicts_oldest() {
+        let mut table = DemuxAddrTable::default();
+        for port in 1000u16..1020 {
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+            table.insert(addr, "peer-a".to_owned());
+        }
+        assert_eq!(table.len(), MAX_DEMUX_ADDRS_PER_PEER);
+        // Oldest ports evicted; newest MAX_DEMUX_ADDRS_PER_PEER retained.
+        let oldest = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1000));
+        let newest = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1019));
+        assert_eq!(table.get(&oldest), None);
+        assert_eq!(table.get(&newest), Some("peer-a"));
+
+        table.remove_peer("peer-a");
+        assert_eq!(table.len(), 0);
+    }
+
+    fn build_stun_binding_request(username: &str) -> Vec<u8> {
+        let ubytes = username.as_bytes();
+        let padded = (ubytes.len() + 3) & !3;
+        let msg_len = (4 + padded) as u16;
+        let mut pkt = Vec::with_capacity(20 + msg_len as usize);
+        pkt.extend_from_slice(&[0x00, 0x01]);
+        pkt.extend_from_slice(&msg_len.to_be_bytes());
+        pkt.extend_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        pkt.extend_from_slice(&[1u8; 12]);
+        pkt.extend_from_slice(&[0x00, 0x06]);
+        pkt.extend_from_slice(&(ubytes.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(ubytes);
+        pkt.resize(20 + msg_len as usize, 0);
+        pkt
+    }
+
+    #[test]
+    fn shared_demux_refuses_hijacking_connecting_or_connected_peer() {
+        let engine = Engine::new_with_network(
+            &[],
+            false,
+            NetworkConfig {
+                udp_addr: "127.0.0.1:0".to_owned(),
+                ..NetworkConfig::default()
+            },
+        )
+        .expect("engine");
+        let victim = engine.new_peer_connection("victim").expect("victim");
+        let attacker = engine.new_peer_connection("attacker").expect("attacker");
+        let opus = crate::rtp::RtpCodecCapability {
+            mime_type: crate::rtp::MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48_000,
+            channels: 2,
+            ..crate::rtp::RtpCodecCapability::default()
+        };
+        let _ = victim
+            .add_track("s-v", "t-v", false, opus.clone(), false)
+            .expect("victim track");
+        let _ = attacker
+            .add_track("s-a", "t-a", false, opus, false)
+            .expect("attacker track");
+        // Populate local ufrags via create_offer.
+        let _ = victim.create_offer().expect("victim offer");
+        let _ = attacker.create_offer().expect("attacker offer");
+
+        let victim_ufrag = victim.inner.local_ufrag();
+        let attacker_ufrag = attacker.inner.local_ufrag();
+        assert!(!victim_ufrag.is_empty());
+        assert!(!attacker_ufrag.is_empty());
+        assert_ne!(victim_ufrag, attacker_ufrag);
+
+        let demux = engine.shared_demux.as_ref().expect("shared demux");
+        let victim_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 44444));
+        let victim_stun = build_stun_binding_request(&format!("{victim_ufrag}:rem1"));
+        let resolved = resolve_demux_peer(demux, &engine.state, &victim_stun, victim_addr);
+        assert!(resolved.is_some_and(|p| Arc::ptr_eq(&p, &victim)));
+
+        // Mark victim Connecting (then Connected) and verify attacker's STUN packet from
+        // victim_addr is DROPPED (returns None) and does NOT overwrite the binding!
+        for protected_state in [ConnectionState::Connecting, ConnectionState::Connected] {
+            victim.inner.set_connection_state_for_test(protected_state);
+            let hijack_stun = build_stun_binding_request(&format!("{attacker_ufrag}:rem2"));
+            let hijacked = resolve_demux_peer(demux, &engine.state, &hijack_stun, victim_addr);
+            assert!(
+                hijacked.is_none(),
+                "demux must refuse hijack of {protected_state:?} peer and drop packet"
+            );
+            assert_eq!(
+                demux.addrs.lock().unwrap().get(&victim_addr),
+                Some("victim")
+            );
+        }
+
+        engine.close();
     }
 }

@@ -101,6 +101,43 @@ impl H265ForwardFrame {
         self.bytes
     }
 
+    /// Aborts any in-progress access unit on a dispatch discontinuity.
+    pub fn abort_discontinuity(&mut self) {
+        if !self.packets.is_empty() {
+            let (ssrc, ts) = (self.ssrc, self.timestamp);
+            *self = Self::new();
+            self.rejected = true;
+            self.rejected_ssrc = ssrc;
+            self.rejected_timestamp = ts;
+        } else {
+            *self = Self::new();
+        }
+    }
+
+    /// Quarantines `(ssrc, timestamp)` across a rejected codec transition.
+    pub fn quarantine(&mut self, ssrc: u32, timestamp: u32) {
+        *self = Self::new();
+        self.rejected = true;
+        self.rejected_ssrc = ssrc;
+        self.rejected_timestamp = timestamp;
+    }
+
+    /// Resets frame state on an admitted codec change, quarantining any
+    /// unfinished access unit.
+    pub fn reset_on_codec_change(&mut self) {
+        let prev = if !self.packets.is_empty() {
+            Some((self.ssrc, self.timestamp))
+        } else {
+            None
+        };
+        *self = Self::new();
+        if let Some((ssrc, ts)) = prev {
+            self.rejected = true;
+            self.rejected_ssrc = ssrc;
+            self.rejected_timestamp = ts;
+        }
+    }
+
     fn clear_unit(&mut self) {
         self.packets.clear();
         self.bytes = 0;

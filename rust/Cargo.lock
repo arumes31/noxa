@@ -2131,7 +2131,7 @@ name = "noxa-store"
 version = "0.7.1"
 dependencies = [
  "aes-gcm",
- "base64",
+ "base64 0.23.1",
  "deadpool-postgres",
  "ed25519-dalek",
  "getrandom 0.4.4",

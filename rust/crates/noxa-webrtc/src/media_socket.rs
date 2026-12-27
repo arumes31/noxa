@@ -183,6 +183,7 @@ pub struct MediaUdpSocket {
     local_addr: SocketAddr,
     traffic: Option<Arc<Counter>>,
     gate: SocketWriteGate,
+    last_write_timeout: Mutex<Option<Duration>>,
     fault: Mutex<Option<MediaSocketFaultFn>>,
     shape: Mutex<Option<MediaSocketShapeFn>>,
 }
@@ -198,6 +199,7 @@ impl MediaUdpSocket {
             local_addr,
             traffic,
             gate: SocketWriteGate::new(),
+            last_write_timeout: Mutex::new(None),
             fault: Mutex::new(None),
             shape: Mutex::new(None),
         })
@@ -244,7 +246,18 @@ impl MediaUdpSocket {
     fn send_raw(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
         let voice = is_voice_rtp(data);
         let n = self.gate.write_priority(voice, |remaining| {
-            let _ = self.socket.set_write_timeout(Some(remaining));
+            // Quantize to millisecond granularity so uncontended writes reuse
+            // the cached socket write timeout without a per-packet setsockopt.
+            let quantized = Duration::from_millis(remaining.as_millis().max(1) as u64);
+            let mut cached = self
+                .last_write_timeout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *cached != Some(quantized) && self.socket.set_write_timeout(Some(quantized)).is_ok()
+            {
+                *cached = Some(quantized);
+            }
+            drop(cached);
             self.socket.send_to(data, addr)
         })?;
         if let Some(ref counter) = self.traffic {

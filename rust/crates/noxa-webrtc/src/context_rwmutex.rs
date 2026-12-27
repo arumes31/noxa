@@ -1,13 +1,20 @@
 //! Writer-preferring read-write mutex with cancellable writer waits and
 //! non-blocking `try_rlock` (`context_rwmutex.go`).
 
+use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+#[derive(Default)]
+struct CancelFlagInner {
+    canceled: bool,
+    waiters: Vec<Arc<Condvar>>,
+}
 
 /// Lightweight cancellation predicate / token for [`ContextRwMutex::lock_with_cancel`].
 #[derive(Clone, Default)]
 pub struct CancelFlag {
-    inner: Arc<(Mutex<bool>, Condvar)>,
+    inner: Arc<Mutex<CancelFlagInner>>,
 }
 
 impl CancelFlag {
@@ -16,15 +23,51 @@ impl CancelFlag {
     }
 
     pub fn cancel(&self) {
-        let mut canceled = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !*canceled {
-            *canceled = true;
-            self.inner.1.notify_all();
+        let waiters = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.canceled {
+                return;
+            }
+            st.canceled = true;
+            std::mem::take(&mut st.waiters)
+        };
+        for cv in waiters {
+            cv.notify_all();
         }
     }
 
     pub fn is_canceled(&self) -> bool {
-        *self.inner.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .canceled
+    }
+
+    fn register_waiter(&self, cv: &Arc<Condvar>) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.canceled {
+            return false;
+        }
+        st.waiters.push(Arc::clone(cv));
+        true
+    }
+
+    fn unregister_waiter(&self, cv: &Arc<Condvar>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = st.waiters.iter().position(|w| Arc::ptr_eq(w, cv)) {
+            st.waiters.swap_remove(pos);
+        }
+    }
+}
+
+struct CancelWaiterGuard<'a> {
+    flag: &'a CancelFlag,
+    cv: &'a Arc<Condvar>,
+}
+
+impl Drop for CancelWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.unregister_waiter(self.cv);
     }
 }
 
@@ -56,15 +99,29 @@ struct State {
 
 /// Writer-preferring RWMutex with cancellable writer acquisition and
 /// non-blocking `try_rlock` (`context_rwmutex.go:contextRWMutex`).
-#[derive(Default)]
 pub struct ContextRwMutex {
     mu: Mutex<State>,
-    changed: Condvar,
+    changed: Arc<Condvar>,
+}
+
+impl Default for ContextRwMutex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for ContextRwMutex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextRwMutex").finish_non_exhaustive()
+    }
 }
 
 impl ContextRwMutex {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            mu: Mutex::new(State::default()),
+            changed: Arc::new(Condvar::new()),
+        }
     }
 
     /// Acquires an exclusive write lock without cancellation.
@@ -87,6 +144,18 @@ impl ContextRwMutex {
         cancel: Option<&CancelFlag>,
         deadline: Option<Instant>,
     ) -> Result<ContextWriteGuard<'_>, LockError> {
+        let _cancel_guard = if let Some(flag) = cancel {
+            if !flag.register_waiter(&self.changed) {
+                return Err(LockError::Canceled);
+            }
+            Some(CancelWaiterGuard {
+                flag,
+                cv: &self.changed,
+            })
+        } else {
+            None
+        };
+
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         st.writers += 1;
         loop {
@@ -106,21 +175,19 @@ impl ContextRwMutex {
                 self.changed.notify_all();
                 return Ok(ContextWriteGuard { mutex: self });
             }
-            let wait = match (cancel, deadline) {
-                (_, Some(d)) => d
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(5)),
-                (Some(_), None) => Duration::from_millis(5),
-                (None, None) => {
-                    st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
-                    continue;
+            match deadline {
+                Some(d) => {
+                    let wait = d.saturating_duration_since(Instant::now());
+                    let (next, _) = self
+                        .changed
+                        .wait_timeout(st, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next;
                 }
-            };
-            let (next, _) = self
-                .changed
-                .wait_timeout(st, wait)
-                .unwrap_or_else(|e| e.into_inner());
-            st = next;
+                None => {
+                    st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
         }
     }
 
@@ -187,6 +254,7 @@ impl Drop for ContextReadGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn writer_preference_and_cancel() {

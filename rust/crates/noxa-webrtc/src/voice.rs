@@ -55,17 +55,21 @@ pub type PeerConnectedCallback = Arc<dyn Fn(&str, bool) + Send + Sync>;
 #[derive(Clone)]
 struct RenegTimerToken {
     canceled: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl RenegTimerToken {
-    fn new() -> Self {
+    fn new(wake: Arc<(Mutex<bool>, Condvar)>) -> Self {
         Self {
             canceled: Arc::new(AtomicBool::new(false)),
+            wake,
         }
     }
 
     fn stop(&self) {
         self.canceled.store(true, Ordering::SeqCst);
+        let _g = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.1.notify_all();
     }
 
     fn is_canceled(&self) -> bool {
@@ -83,6 +87,7 @@ struct RenegState {
     offer_seq: u64,
     offered_at: Option<Instant>,
     answer_timer: Option<RenegTimerToken>,
+    parked_timer: Option<RenegTimerToken>,
     expired: u32,
     ignored: u32,
     outstanding: String,
@@ -306,6 +311,30 @@ impl Voice {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn publish_video_with_formats(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        active: bool,
+        mode: &str,
+        codecs: &[&str],
+        hevc_level: u8,
+        codec_revision: u64,
+    ) -> Result<u64, VideoWatchError> {
+        self.router.publish_video_with_formats(
+            publisher,
+            slot,
+            generation,
+            active,
+            mode,
+            codecs,
+            hevc_level,
+            codec_revision,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn watch_video(
         &self,
         subscriber: &str,
@@ -318,6 +347,24 @@ impl Voice {
     ) -> Result<bool, VideoWatchError> {
         self.router.watch_video(
             subscriber, publisher, slot, generation, revision, session, active,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch_video_with_formats(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        revision: u64,
+        session: u64,
+        active: bool,
+        codecs: &[&str],
+        hevc_level: u8,
+    ) -> Result<bool, VideoWatchError> {
+        self.router.watch_video_with_formats(
+            subscriber, publisher, slot, generation, revision, session, active, codecs, hevc_level,
         )
     }
 
@@ -389,13 +436,22 @@ impl Voice {
                     PeerError::Other("context deadline exceeded".to_owned())
                 }
             })?;
+        let policy_guard = self
+            .router
+            .lock_video_policy_with_cancel(cancel, deadline)
+            .map_err(|e| match e {
+                LockError::Canceled => PeerError::Other("context canceled".to_owned()),
+                LockError::DeadlineExceeded => {
+                    PeerError::Other("context deadline exceeded".to_owned())
+                }
+            })?;
         self.engine
             .commit_video_bounds_with_cancel(bounds, cancel, deadline, move || {
                 if let Some(c) = commit {
                     c()?;
                 }
                 self.router
-                    .set_video_limits(bits_per_second, bounds)
+                    .set_video_limits_with_policy_guard(&policy_guard, bits_per_second, bounds)
                     .map_err(PeerError::Other)
             })
     }
@@ -521,6 +577,9 @@ impl Voice {
                 s.outstanding.clear();
                 s.offer_seq += 1;
                 if let Some(t) = s.answer_timer.take() {
+                    t.stop();
+                }
+                if let Some(t) = s.parked_timer.take() {
                     t.stop();
                 }
                 s.pending
@@ -652,6 +711,9 @@ impl Voice {
                 if let Some(t) = s.answer_timer.take() {
                     t.stop();
                 }
+                if let Some(t) = s.parked_timer.take() {
+                    t.stop();
+                }
             }
         }
         {
@@ -697,6 +759,9 @@ impl Voice {
             if let Some(t) = s.timer.take() {
                 t.stop();
             }
+            if let Some(t) = s.parked_timer.take() {
+                t.stop();
+            }
             let mut delay = cfg.debounce;
             if let Some(last) = s.last_sent {
                 let elapsed = last.elapsed();
@@ -707,16 +772,20 @@ impl Voice {
             s.generation += 1;
             let generation = s.generation;
             s.pending = true;
-            let token = RenegTimerToken::new();
+            let token = RenegTimerToken::new(Arc::clone(&self.timer_wake));
             s.timer = Some(token.clone());
             drop(s);
             (st_arc, delay, generation, token)
         };
 
         self.spawn_timer(delay, token, {
-            let voice = Arc::clone(self);
+            let voice = Arc::downgrade(self);
             let cid = client_id.to_owned();
-            move || voice.send_renegotiation(&cid, &st_arc, generation)
+            move || {
+                if let Some(voice) = voice.upgrade() {
+                    voice.send_renegotiation(&cid, &st_arc, generation);
+                }
+            }
         });
     }
 
@@ -837,17 +906,24 @@ impl Voice {
                     s.pending = true;
                     if e != PeerError::NoPeer && s.parked < RENEG_PARKED_RETRIES {
                         s.parked += 1;
-                        Some(rate_limit.saturating_mul(1u32 << (s.parked - 1)))
+                        if let Some(prev) = s.parked_timer.take() {
+                            prev.stop();
+                        }
+                        let token = RenegTimerToken::new(Arc::clone(&self.timer_wake));
+                        s.parked_timer = Some(token.clone());
+                        Some((rate_limit.saturating_mul(1u32 << (s.parked - 1)), token))
                     } else {
                         None
                     }
                 };
-                if let Some(delay) = retry {
-                    let token = RenegTimerToken::new();
-                    let voice = Arc::clone(self);
+                if let Some((delay, token)) = retry {
+                    let voice = Arc::downgrade(self);
                     let cid = client_id.to_owned();
                     let exp = Arc::clone(expected);
                     self.spawn_timer(delay, token, move || {
+                        let Some(voice) = voice.upgrade() else {
+                            return;
+                        };
                         let still = voice
                             .reneg_mu
                             .lock()
@@ -901,17 +977,19 @@ impl Voice {
             if let Some(t) = s.answer_timer.take() {
                 t.stop();
             }
-            let token = RenegTimerToken::new();
+            let token = RenegTimerToken::new(Arc::clone(&self.timer_wake));
             s.answer_timer = Some(token.clone());
             (delay, seq, token)
         };
 
-        let voice = Arc::clone(self);
+        let voice = Arc::downgrade(self);
         let cid = client_id.to_owned();
         let st_clone = Arc::clone(st);
         let wrapper_clone = Arc::clone(wrapper);
         self.spawn_timer(delay, token, move || {
-            voice.redeliver_offer(&cid, &st_clone, seq, &wrapper_clone);
+            if let Some(voice) = voice.upgrade() {
+                voice.redeliver_offer(&cid, &st_clone, seq, &wrapper_clone);
+            }
         });
     }
 
@@ -1071,6 +1149,9 @@ impl Voice {
             if let Some(t) = s.answer_timer.take() {
                 t.stop();
             }
+            if let Some(t) = s.parked_timer.take() {
+                t.stop();
+            }
         }
     }
 
@@ -1089,6 +1170,9 @@ impl Voice {
             if let Some(t) = s.answer_timer.take() {
                 t.stop();
             }
+            if let Some(t) = s.parked_timer.take() {
+                t.stop();
+            }
         }
     }
 
@@ -1105,10 +1189,9 @@ impl Voice {
                 if now >= deadline {
                     break;
                 }
-                let step = (deadline - now).min(Duration::from_millis(50));
                 let (next, _) = wake
                     .1
-                    .wait_timeout(stop, step)
+                    .wait_timeout(stop, deadline - now)
                     .unwrap_or_else(|e| e.into_inner());
                 stop = next;
             }
@@ -1159,5 +1242,11 @@ impl Voice {
                 );
             }
         }
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.close();
     }
 }

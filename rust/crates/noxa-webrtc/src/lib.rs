@@ -175,10 +175,11 @@ pub use sdp_helpers::{
     MAX_LOGGED_VIDEO_FORMATS, MAX_REMOTE_ICE_CANDIDATES, MAX_REMOTE_MEDIA_SECTIONS,
     MAX_REMOTE_RIDS, MAX_REMOTE_SSRC_ATTRIBUTES, OfferedVideoSections, PeerError,
     PublishedVideoSection, SLOT_SEP, candidate_ip, check_native_offer, check_remote_sdp_budget,
-    default_slot, description_candidates, extract_sdp_ufrag, inspect_offered_video_sections,
-    is_default_slot, native_peer_id, native_slot, offer_restarts_ice, published_video_sections,
-    publisher_stream_id, remote_fingerprint, slot_diff, slot_is_video, slot_stream_id,
-    slot_track_id, stabilize_offer_extensions, stun_username, usable_ice_interface,
+    default_slot, description_candidates, extract_sdp_ufrag, filter_sdp_candidates,
+    inspect_offered_video_sections, is_default_slot, native_peer_id, native_slot,
+    offer_restarts_ice, published_video_sections, publisher_stream_id, remote_fingerprint,
+    slot_diff, slot_is_video, slot_stream_id, slot_track_id, stabilize_offer_extensions,
+    stun_username, usable_ice_interface,
 };
 pub use upstream_timing_diagnostic::{
     StreamRouteRequest, StreamTimingDiagnostics, StreamTimingFeedback, StreamTimingReadStage,

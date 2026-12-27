@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 
 use noxa_traffic::Counter;
 use noxa_webrtc::{
-    AUDIO_LEVEL_URI, ChannelAudio, ConnectionState, Engine, LocalTrack, MEDIA_OPUS_PAYLOAD_TYPE,
-    MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaPolicy, MediaWriteError, NetworkConfig,
-    PeerConnectionWrapper, PeerError, RemoteIcePolicy, RemoteTrack, Router, RtpCodecCapability,
-    RtpHeader, RtpPacket, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, TrackWriter,
-    VideoBounds, Voice,
+    AUDIO_LEVEL_URI, CancelFlag, ChannelAudio, ConnectionState, Engine, LocalTrack,
+    MAX_REMOTE_ICE_CANDIDATES, MEDIA_OPUS_PAYLOAD_TYPE, MIME_TYPE_H264, MIME_TYPE_H265,
+    MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaCommit, MediaDelivery, MediaPolicy, MediaWriteError,
+    NetworkConfig, PeerConnectionWrapper, PeerError, RemoteIcePolicy, RemoteTrack, Router,
+    RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket, SLOT_CAM, SLOT_MIC, SLOT_SCREEN,
+    SLOT_SCREEN_AUDIO, ScopedTrackWriter, TrackReader, TrackWriter, VideoBounds, VideoTrackReader,
+    Voice,
 };
 
 struct RecordingTap {
@@ -875,4 +877,807 @@ fn live_loopback_per_peer_unshared_udp_and_offer_collision() {
 
     p1.close();
     voice.close();
+}
+
+#[test]
+fn c1_whisper_on_then_off_restores_mic_and_video() {
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("server engine");
+    let router = Router::new();
+    let voice = Voice::new(Arc::clone(&engine), Arc::clone(&router));
+    voice.set_renegotiation_timings(
+        Duration::from_millis(20),
+        Duration::from_millis(40),
+        Duration::from_secs(2),
+    );
+
+    let clients_map: Arc<Mutex<HashMap<String, Arc<PeerConnectionWrapper>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    wire_renegotiation(&voice, Arc::clone(&clients_map));
+
+    let alice = LoopbackClient::new("alice");
+    let bob = LoopbackClient::new("bob");
+    let carol = LoopbackClient::new("carol");
+    {
+        let mut map = clients_map.lock().unwrap();
+        map.insert("alice".to_owned(), Arc::clone(&alice.pc));
+        map.insert("bob".to_owned(), Arc::clone(&bob.pc));
+        map.insert("carol".to_owned(), Arc::clone(&carol.pc));
+    }
+
+    voice.join_channel("alice", 1);
+    voice.join_channel("bob", 1);
+    voice.join_channel("carol", 3);
+
+    alice.connect_to(&voice);
+    bob.connect_to(&voice);
+    carol.connect_to(&voice);
+    assert!(alice.wait_connected(Duration::from_secs(10)));
+    assert!(bob.wait_connected(Duration::from_secs(10)));
+    assert!(carol.wait_connected(Duration::from_secs(10)));
+
+    // Toggle whisper ON -> Carol hears Alice, Bob does not.
+    voice.set_whisper("alice", &["carol"], &[], true);
+    std::thread::sleep(Duration::from_millis(200));
+    for i in 0u16..15 {
+        let pkt = make_opus_packet(10 + i, 960 * u32::from(i), &[0x11, i as u8], None);
+        let _ = alice.audio_tx.write_rtp_packet(&pkt);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(wait_until(Duration::from_secs(5), || carol.audio_count() >= 3));
+    let bob_during_whisper = bob.audio_count();
+
+    // Toggle whisper OFF -> Bob MUST receive Alice's normal mic AND watched video!
+    voice.set_whisper("alice", &[], &[], false);
+    std::thread::sleep(Duration::from_millis(200));
+
+    let pub_gen = voice
+        .publish_video("alice", SLOT_CAM, 0, true)
+        .expect("publish alice cam");
+    let bob_sess = voice.video_watch_session("bob");
+    voice
+        .watch_video("bob", "alice", SLOT_CAM, pub_gen, 1, bob_sess, true)
+        .expect("bob watches alice cam");
+
+    for i in 0u16..20 {
+        let apkt = make_opus_packet(200 + i, 48_000 + 960 * u32::from(i), &[0x22, i as u8], None);
+        let _ = alice.audio_tx.write_rtp_packet(&apkt);
+        let vpkt = if i == 0 || i == 5 {
+            make_vp8_keyframe(300 + i, 90_000 + u32::from(i) * 3000, 640, 360, 10 + i)
+        } else {
+            make_vp8_delta(300 + i, 90_000 + u32::from(i) * 3000, 10 + i)
+        };
+        let _ = alice.video_tx.write_rtp_packet(&vpkt);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            bob.audio_count() >= bob_during_whisper + 5 && bob.video_count() >= 3
+        }),
+        "after whisper OFF, bob must receive both mic audio (got {}, before {}) and video (got {})",
+        bob.audio_count(),
+        bob_during_whisper,
+        bob.video_count()
+    );
+
+    alice.close();
+    bob.close();
+    carol.close();
+    voice.close();
+}
+
+#[test]
+fn c1_screen_audio_requires_active_screen_watch_and_stops_on_revoke() {
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("server engine");
+    let router = Router::new();
+    let voice = Voice::new(Arc::clone(&engine), Arc::clone(&router));
+    voice.set_renegotiation_timings(
+        Duration::from_millis(15),
+        Duration::from_millis(30),
+        Duration::from_secs(2),
+    );
+
+    let clients_map: Arc<Mutex<HashMap<String, Arc<PeerConnectionWrapper>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    wire_renegotiation(&voice, Arc::clone(&clients_map));
+
+    let alice = LoopbackClient::new("alice");
+    let bob = LoopbackClient::new("bob");
+    {
+        let mut map = clients_map.lock().unwrap();
+        map.insert("alice".to_owned(), Arc::clone(&alice.pc));
+        map.insert("bob".to_owned(), Arc::clone(&bob.pc));
+    }
+
+    // Declare screen + screenaudio slots for Alice so Bob gets a screenaudio output track.
+    let mut slots = HashMap::new();
+    slots.insert(alice.audio_tx.track_id().to_owned(), SLOT_MIC.to_owned());
+    slots.insert(alice.video_tx.track_id().to_owned(), SLOT_CAM.to_owned());
+    slots.insert("alice-screen-vid".to_owned(), SLOT_SCREEN.to_owned());
+    slots.insert("alice-screen-aud".to_owned(), SLOT_SCREEN_AUDIO.to_owned());
+    voice.declare_track_slots("alice", &slots);
+
+    voice.join_channel("alice", 1);
+    voice.join_channel("bob", 1);
+    alice.connect_to(&voice);
+    // Re-declare screen + screenaudio after connect_to (which only declares mic/cam).
+    voice.declare_track_slots("alice", &slots);
+    bob.connect_to(&voice);
+    assert!(alice.wait_connected(Duration::from_secs(10)));
+    assert!(bob.wait_connected(Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(250));
+
+    // 1. Before Bob watches Alice's screen: screenaudio MUST be blocked.
+    for i in 0u16..10 {
+        let pkt = make_opus_packet(10 + i, 960 * u32::from(i), &[0xaa, i as u8], None);
+        let sent = router.forward_rtp("alice", SLOT_SCREEN_AUDIO, &pkt);
+        assert_eq!(sent, 0, "unwatched subscriber must not receive screenaudio");
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(bob.audio_count(), 0);
+
+    // 2. Alice publishes SLOT_SCREEN and Bob watches it -> screenaudio delivered.
+    let pub_gen = voice
+        .publish_video("alice", SLOT_SCREEN, 0, true)
+        .expect("publish screen");
+    let bob_sess = voice.video_watch_session("bob");
+    voice
+        .watch_video("bob", "alice", SLOT_SCREEN, pub_gen, 1, bob_sess, true)
+        .expect("bob watches screen");
+
+    for i in 0u16..15 {
+        let pkt = make_opus_packet(100 + i, 48_000 + 960 * u32::from(i), &[0xbb, i as u8], None);
+        let _ = router.forward_rtp("alice", SLOT_SCREEN_AUDIO, &pkt);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || bob.audio_count() >= 5),
+        "watching subscriber must receive screenaudio (got {})",
+        bob.audio_count()
+    );
+
+    // 3. Revoke SLOT_SCREEN -> screenaudio MUST immediately stop.
+    voice.revoke_video("alice", SLOT_SCREEN);
+    std::thread::sleep(Duration::from_millis(80));
+    let bob_before = bob.audio_count();
+    for i in 0u16..10 {
+        let pkt = make_opus_packet(300 + i, 96_000 + 960 * u32::from(i), &[0xcc, i as u8], None);
+        let sent = router.forward_rtp("alice", SLOT_SCREEN_AUDIO, &pkt);
+        assert_eq!(sent, 0, "revoked screen publication must block screenaudio");
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(bob.audio_count(), bob_before);
+
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn c1_async_scoped_tap_commit_rejects_after_echo_activation_and_watch_revocation() {
+    struct QueuedScopedTap {
+        queued: Mutex<Vec<(RtpPacket, MediaDelivery, MediaCommit)>>,
+        committed: AtomicUsize,
+    }
+    impl TrackWriter for QueuedScopedTap {
+        fn write_rtp(&self, _pkt: &RtpPacket) -> Result<(), MediaWriteError> {
+            Ok(())
+        }
+    }
+    impl ScopedTrackWriter for QueuedScopedTap {
+        fn write_media(
+            &self,
+            pkt: &RtpPacket,
+            delivery: MediaDelivery,
+            commit: MediaCommit,
+        ) -> Result<(), MediaWriteError> {
+            self.queued
+                .lock()
+                .unwrap()
+                .push((pkt.clone(), delivery, commit));
+            Ok(())
+        }
+    }
+
+    let router = Router::new();
+    let tap = Arc::new(QueuedScopedTap {
+        queued: Mutex::new(Vec::new()),
+        committed: AtomicUsize::new(0),
+    });
+    router.add_scoped_output("tap-1", Arc::clone(&tap) as Arc<dyn ScopedTrackWriter>);
+    router.join_channel(1, "tap-1");
+    router.join_channel(1, "alice");
+
+    // Queue an audio packet while Alice is in normal channel 1.
+    let pkt = make_opus_packet(1, 960, &[1, 2, 3], None);
+    assert_eq!(router.forward_rtp("alice", SLOT_MIC, &pkt), 1);
+
+    // Now activate Echo on channel 1 BEFORE the async tap invokes its queued MediaCommit!
+    router.set_echo_channel(1);
+    let queued = std::mem::take(&mut *tap.queued.lock().unwrap());
+    assert_eq!(queued.len(), 1);
+    for (_, _, commit) in queued {
+        let _ = commit(&mut || {
+            tap.committed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    }
+    assert_eq!(
+        tap.committed.load(Ordering::SeqCst),
+        0,
+        "MediaCommit MUST dynamically reject packet queued before Echo activation"
+    );
+
+    // Also test dynamic policy-revision rejection for queued video scoped tap commit.
+    let vtap = Arc::new(QueuedScopedTap {
+        queued: Mutex::new(Vec::new()),
+        committed: AtomicUsize::new(0),
+    });
+    router.set_echo_channel(0);
+    router.add_scoped_video_output("vtap-1", Arc::clone(&vtap) as Arc<dyn ScopedTrackWriter>);
+    router.join_channel(2, "vtap-1");
+    router.join_channel(2, "bob");
+    let vpkt = make_vp8_keyframe(10, 3000, 640, 360, 1);
+    assert_eq!(router.forward_video("bob", SLOT_CAM, "", &vpkt), 1);
+
+    // Bump video policy revision BEFORE invoking queued MediaCommit!
+    router
+        .set_video_limits(
+            1_000_000,
+            VideoBounds {
+                width: 640,
+                height: 360,
+            },
+        )
+        .expect("set_video_limits");
+    let vqueued = std::mem::take(&mut *vtap.queued.lock().unwrap());
+    assert_eq!(vqueued.len(), 1);
+    for (_, _, commit) in vqueued {
+        let _ = commit(&mut || {
+            vtap.committed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    }
+    assert_eq!(
+        vtap.committed.load(Ordering::SeqCst),
+        0,
+        "MediaCommit MUST dynamically reject video packet queued before policy revision change"
+    );
+}
+
+struct MockVideoReader {
+    track_id: String,
+    rid: String,
+    ssrc: u32,
+    codec: RtpCodecParameters,
+    packets: Mutex<std::collections::VecDeque<RtpPacket>>,
+    eof: Arc<AtomicBool>,
+}
+
+impl TrackReader for MockVideoReader {
+    fn read_rtp(&self) -> Option<RtpPacket> {
+        loop {
+            if let Some(pkt) = self.packets.lock().unwrap().pop_front() {
+                return Some(pkt);
+            }
+            if self.eof.load(Ordering::Acquire) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn track_id(&self) -> &str {
+        &self.track_id
+    }
+}
+
+impl VideoTrackReader for MockVideoReader {
+    fn rid(&self) -> &str {
+        &self.rid
+    }
+    fn ssrc(&self) -> u32 {
+        self.ssrc
+    }
+    fn codec(&self) -> RtpCodecParameters {
+        self.codec.clone()
+    }
+}
+
+#[test]
+fn c2_h264_live_codec_upgrade_and_fanout() {
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("server engine");
+    let router = Router::new();
+    let voice = Voice::new(Arc::clone(&engine), Arc::clone(&router));
+    voice.set_renegotiation_timings(
+        Duration::from_millis(15),
+        Duration::from_millis(30),
+        Duration::from_secs(2),
+    );
+
+    let clients_map: Arc<Mutex<HashMap<String, Arc<PeerConnectionWrapper>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    wire_renegotiation(&voice, Arc::clone(&clients_map));
+
+    let alice = LoopbackClient::new("alice");
+    let bob = LoopbackClient::new("bob");
+    {
+        let mut map = clients_map.lock().unwrap();
+        map.insert("alice".to_owned(), Arc::clone(&alice.pc));
+        map.insert("bob".to_owned(), Arc::clone(&bob.pc));
+    }
+
+    voice.join_channel("alice", 1);
+    voice.join_channel("bob", 1);
+    alice.connect_to(&voice);
+    bob.connect_to(&voice);
+    assert!(alice.wait_connected(Duration::from_secs(10)));
+    assert!(bob.wait_connected(Duration::from_secs(10)));
+
+    // Declare a screen track slot for Alice's mock H.264 reader (separate from cam).
+    let mut slots = HashMap::new();
+    slots.insert(alice.audio_tx.track_id().to_owned(), SLOT_MIC.to_owned());
+    slots.insert(alice.video_tx.track_id().to_owned(), SLOT_CAM.to_owned());
+    slots.insert("h264-screen".to_owned(), SLOT_SCREEN.to_owned());
+    voice.declare_track_slots("alice", &slots);
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Bob declares H.264 capability in his watch so setVideoCodec upgrades Bob's output track.
+    let pub_gen = voice
+        .publish_video_with_formats("alice", SLOT_SCREEN, 0, true, "", &["vp8", "h264"], 0, 0)
+        .expect("publish alice h264 screen");
+    let bob_sess = voice.video_watch_session("bob");
+    voice
+        .watch_video_with_formats(
+            "bob",
+            "alice",
+            SLOT_SCREEN,
+            pub_gen,
+            1,
+            bob_sess,
+            true,
+            &["vp8", "h264"],
+            0,
+        )
+        .expect("bob watches alice h264 screen");
+
+    let h264_codec = RtpCodecParameters {
+        capability: RtpCodecCapability {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+                .to_owned(),
+            ..RtpCodecCapability::default()
+        },
+        payload_type: 102,
+    };
+
+    let make_h264_pkt = |seq: u16, ts: u32, marker: bool, payload: Vec<u8>| RtpPacket {
+        header: RtpHeader {
+            version: 2,
+            marker,
+            payload_type: 102,
+            sequence_number: seq,
+            timestamp: ts,
+            ssrc: 0x7788_99aa,
+            ..RtpHeader::default()
+        },
+        payload,
+        padding_size: 0,
+    };
+
+    // First push one H.264 keyframe to trigger set_video_codec -> Bob track rebind + renegotiation.
+    let mut initial_pkts = std::collections::VecDeque::new();
+    initial_pkts.push_back(make_h264_pkt(1, 3000, false, vec![0x67, 0x42, 0x00, 0x1f])); // SPS
+    initial_pkts.push_back(make_h264_pkt(2, 3000, false, vec![0x68, 0xce, 0x3c, 0x80])); // PPS
+    initial_pkts.push_back(make_h264_pkt(3, 3000, true, vec![0x65, 0x88, 0x84, 0x01])); // IDR
+    let mock1 = MockVideoReader {
+        track_id: "h264-screen".to_owned(),
+        rid: String::new(),
+        ssrc: 0x7788_99aa,
+        codec: h264_codec.clone(),
+        packets: Mutex::new(initial_pkts),
+        eof: Arc::new(AtomicBool::new(true)),
+    };
+    router.read_video_loop("alice", SLOT_SCREEN, &mock1);
+
+    // Wait for renegotiation to install Bob's new H.264 track.
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Now send another H.264 keyframe + P-frame while the track stays live!
+    let mut second_pkts = std::collections::VecDeque::new();
+    for k in 0u16..3 {
+        let base = 10 + k * 4;
+        let ts = 9000 + u32::from(k) * 3000;
+        second_pkts.push_back(make_h264_pkt(base, ts, false, vec![0x67, 0x42, 0x00, 0x1f]));
+        second_pkts.push_back(make_h264_pkt(
+            base + 1,
+            ts,
+            false,
+            vec![0x68, 0xce, 0x3c, 0x80],
+        ));
+        second_pkts.push_back(make_h264_pkt(
+            base + 2,
+            ts,
+            true,
+            vec![0x65, 0x88, 0x84, 0x02],
+        ));
+        second_pkts.push_back(make_h264_pkt(
+            base + 3,
+            ts + 1500,
+            true,
+            vec![0x41, 0x9a, 0x01, 0x02],
+        ));
+    }
+    let eof2 = Arc::new(AtomicBool::new(false));
+    let mock2 = Arc::new(MockVideoReader {
+        track_id: "h264-screen".to_owned(),
+        rid: String::new(),
+        ssrc: 0x7788_99aa,
+        codec: h264_codec,
+        packets: Mutex::new(second_pkts),
+        eof: Arc::clone(&eof2),
+    });
+    let r_clone = Arc::clone(&router);
+    let m2_clone = Arc::clone(&mock2);
+    let reader_handle = std::thread::spawn(move || {
+        r_clone.read_video_loop("alice", SLOT_SCREEN, m2_clone.as_ref());
+    });
+
+    assert!(
+        wait_until(Duration::from_secs(5), || bob.video_count() >= 4),
+        "bob must receive Alice's live H.264 fanout after setVideoCodec rebind (got {})",
+        bob.video_count()
+    );
+    eof2.store(true, Ordering::Release);
+    let _ = reader_handle.join();
+
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn c2_h265_multipacket_irap_and_rasl_sequence_continuity() {
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("server engine");
+    let router = Router::new();
+    let voice = Voice::new(Arc::clone(&engine), Arc::clone(&router));
+    voice.set_renegotiation_timings(
+        Duration::from_millis(15),
+        Duration::from_millis(30),
+        Duration::from_secs(2),
+    );
+
+    let clients_map: Arc<Mutex<HashMap<String, Arc<PeerConnectionWrapper>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    wire_renegotiation(&voice, Arc::clone(&clients_map));
+
+    let alice = LoopbackClient::new("alice");
+    let bob = LoopbackClient::new("bob");
+    {
+        let mut map = clients_map.lock().unwrap();
+        map.insert("alice".to_owned(), Arc::clone(&alice.pc));
+        map.insert("bob".to_owned(), Arc::clone(&bob.pc));
+    }
+
+    voice.join_channel("alice", 1);
+    voice.join_channel("bob", 1);
+    alice.connect_to(&voice);
+    bob.connect_to(&voice);
+    assert!(alice.wait_connected(Duration::from_secs(10)));
+    assert!(bob.wait_connected(Duration::from_secs(10)));
+
+    let mut slots = HashMap::new();
+    slots.insert(alice.audio_tx.track_id().to_owned(), SLOT_MIC.to_owned());
+    slots.insert(alice.video_tx.track_id().to_owned(), SLOT_CAM.to_owned());
+    slots.insert("h265-screen".to_owned(), SLOT_SCREEN.to_owned());
+    voice.declare_track_slots("alice", &slots);
+    std::thread::sleep(Duration::from_millis(200));
+
+    let pub_gen = voice
+        .publish_video_with_formats("alice", SLOT_SCREEN, 0, true, "", &["vp8", "h265"], 186, 0)
+        .expect("publish h265");
+    let bob_sess = voice.video_watch_session("bob");
+    voice
+        .watch_video_with_formats(
+            "bob",
+            "alice",
+            SLOT_SCREEN,
+            pub_gen,
+            1,
+            bob_sess,
+            true,
+            &["vp8", "h265"],
+            186,
+        )
+        .expect("watch h265");
+
+    let h265_codec = RtpCodecParameters {
+        capability: RtpCodecCapability {
+            mime_type: MIME_TYPE_H265.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: "profile-id=1;tier-flag=0;level-id=186;tx-mode=SRST".to_owned(),
+            ..RtpCodecCapability::default()
+        },
+        payload_type: 116,
+    };
+
+    let make_hevc = |seq: u16, ts: u32, marker: bool, payload: Vec<u8>| RtpPacket {
+        header: RtpHeader {
+            version: 2,
+            marker,
+            payload_type: 116,
+            sequence_number: seq,
+            timestamp: ts,
+            ssrc: 0x3344_5566,
+            ..RtpHeader::default()
+        },
+        payload,
+        padding_size: 0,
+    };
+
+    // Helper: 2-byte HEVC header (nal_type << 1, tid=1) + first payload byte.
+    let nal = |kind: u8, b2: u8| vec![kind << 1, 1, b2, 0x11];
+    // FU (type 49): header (49<<1, 1), FU header (S/E | nal_type), payload...
+    let fu_start = |kind: u8| vec![49 << 1, 1, 0x80 | kind, 0x80, 0xaa];
+    let fu_mid = |kind: u8| vec![49 << 1, 1, kind, 0xbb, 0xcc];
+    let fu_end = |kind: u8| vec![49 << 1, 1, 0x40 | kind, 0xdd, 0xee];
+
+    // Step 1: trigger set_video_codec to upgrade Bob's track to H.265.
+    let mut warmup = std::collections::VecDeque::new();
+    warmup.push_back(make_hevc(1, 3000, false, nal(32, 0x01)));
+    warmup.push_back(make_hevc(2, 3000, false, nal(33, 0x01)));
+    warmup.push_back(make_hevc(3, 3000, false, nal(34, 0x01)));
+    warmup.push_back(make_hevc(4, 3000, true, nal(21, 0x80))); // CRA_NUT IRAP
+    router.read_video_loop(
+        "alice",
+        SLOT_SCREEN,
+        &MockVideoReader {
+            track_id: "h265-screen".to_owned(),
+            rid: String::new(),
+            ssrc: 0x3344_5566,
+            codec: h265_codec.clone(),
+            packets: Mutex::new(warmup),
+            eof: Arc::new(AtomicBool::new(true)),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    // Start a fresh watch epoch (revision 2) so Bob enters Step 2 as a fresh viewer
+    // joining at a multi-packet CRA IRAP (so trailing RASL pictures must be dropped!).
+    voice
+        .watch_video_with_formats(
+            "bob",
+            "alice",
+            SLOT_SCREEN,
+            pub_gen,
+            2,
+            bob_sess,
+            true,
+            &["vp8", "h265"],
+            186,
+        )
+        .expect("watch h265 rev 2");
+    bob.received_video.lock().unwrap().clear();
+
+    // Step 2: send multi-packet IRAP (5 pkts: VPS, SPS, PPS, CRA FU start, CRA FU end),
+    // followed by multi-packet RASL (3 pkts: FU start/mid/end, NAL type 9 -> MUST be dropped ONCE),
+    // followed by multi-packet TRAIL_R (2 pkts: FU start/end, NAL type 1 -> MUST continue contiguously!).
+    let mut pkts = std::collections::VecDeque::new();
+    // IRAP (seq 100..=104, ts 9000)
+    pkts.push_back(make_hevc(100, 9000, false, nal(32, 0x01)));
+    pkts.push_back(make_hevc(101, 9000, false, nal(33, 0x01)));
+    pkts.push_back(make_hevc(102, 9000, false, nal(34, 0x01)));
+    pkts.push_back(make_hevc(103, 9000, false, fu_start(21)));
+    pkts.push_back(make_hevc(104, 9000, true, fu_end(21)));
+    // Multi-packet RASL_R (NAL type 9, seq 105..=107, ts 12000) -> dropped for fresh viewer!
+    pkts.push_back(make_hevc(105, 12000, false, fu_start(9)));
+    pkts.push_back(make_hevc(106, 12000, false, fu_mid(9)));
+    pkts.push_back(make_hevc(107, 12000, true, fu_end(9)));
+    // Multi-packet TRAIL_R (NAL type 1, seq 108..=109, ts 15000) -> MUST arrive with seq 105, 106!
+    pkts.push_back(make_hevc(108, 15000, false, fu_start(1)));
+    pkts.push_back(make_hevc(109, 15000, true, fu_end(1)));
+
+    let eof_h265 = Arc::new(AtomicBool::new(false));
+    let mock_h265 = Arc::new(MockVideoReader {
+        track_id: "h265-screen".to_owned(),
+        rid: String::new(),
+        ssrc: 0x3344_5566,
+        codec: h265_codec,
+        packets: Mutex::new(pkts),
+        eof: Arc::clone(&eof_h265),
+    });
+    let r_clone = Arc::clone(&router);
+    let m_clone = Arc::clone(&mock_h265);
+    let h265_handle = std::thread::spawn(move || {
+        r_clone.read_video_loop("alice", SLOT_SCREEN, m_clone.as_ref());
+    });
+
+    // Wait for all 7 forwarded packets (5 IRAP + 2 TRAIL_R; 3 RASL dropped).
+    assert!(
+        wait_until(Duration::from_secs(5), || bob.video_count() >= 7),
+        "expected 7 H.265 packets (5 IRAP + 2 TRAIL_R), got {}",
+        bob.video_count()
+    );
+    eof_h265.store(true, Ordering::Release);
+    let _ = h265_handle.join();
+    let received = bob.received_video.lock().unwrap().clone();
+    assert_eq!(
+        received.len(),
+        7,
+        "RASL unit must be dropped completely leaving exactly 7 packets"
+    );
+    // Verify strictly contiguous output RTP sequence numbers across the dropped 3-packet RASL unit!
+    for w in received.windows(2) {
+        assert_eq!(
+            w[1].header.sequence_number,
+            w[0].header.sequence_number.wrapping_add(1),
+            "H.265 output sequence numbers must remain contiguous across multi-packet RASL drop: {:?}",
+            received
+                .iter()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn h1_rejected_offer_with_new_ufrag_does_not_reset_ice_candidate_budget() {
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("engine");
+    let srv_pc = engine.new_peer_connection("alice").expect("srv pc");
+    let client = LoopbackClient::new("alice");
+
+    let valid_offer = client.pc.create_offer().expect("valid offer");
+    let _ = srv_pc.handle_offer(&valid_offer).expect("initial offer ok");
+
+    // Exhaust the 64-candidate budget for the committed remote ICE ufrag
+    // (accounting for any host candidates already embedded in valid_offer).
+    let mut hit_limit = false;
+    for i in 0..=MAX_REMOTE_ICE_CANDIDATES {
+        let cand = format!(
+            "candidate:{i} 1 udp 2122260223 127.0.0.1 {} typ host",
+            30000 + i
+        );
+        match srv_pc.add_ice_candidate(&cand, Some("0"), Some(0)) {
+            Ok(()) => {}
+            Err(PeerError::TooManyIceCandidates) => {
+                hit_limit = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error while exhausting candidate budget: {e}"),
+        }
+    }
+    assert!(hit_limit, "expected candidate budget to be exhausted");
+
+    // Send an INVALID offer carrying a brand-new ice-ufrag; set_remote_description MUST fail
+    // and MUST NOT clear the candidate budget!
+    let bad_offer = "v=0\r\n\
+        o=- 1 2 IN IP4 127.0.0.1\r\n\
+        s=-\r\n\
+        t=0 0\r\n\
+        a=ice-ufrag:brandnewufrag999\r\n\
+        a=ice-pwd:brandnewpwd999999999999999\r\n\
+        m=audio notaport INVALID/PROTO 111\r\n";
+    assert!(
+        srv_pc.handle_offer(bad_offer).is_err(),
+        "malformed offer must be rejected"
+    );
+
+    // Candidate budget must STILL be exhausted!
+    assert_eq!(
+        srv_pc.add_ice_candidate(
+            "candidate:stillover 1 udp 2122260223 127.0.0.1 40001 typ host",
+            Some("0"),
+            Some(0),
+        ),
+        Err(PeerError::TooManyIceCandidates),
+        "rejected offer with new ufrag must NOT reset remote ICE candidate budget"
+    );
+
+    client.close();
+    engine.close();
+}
+
+#[test]
+fn h4_voice_drop_no_timer_cycle_h5_unshared_bind_and_m2_cancel() {
+    // H5: Unshared UDP engine binds 0.0.0.0:<port> (NOT hardcoded 127.0.0.1:<port>).
+    let engine = Engine::new(&[], false).expect("default unshared engine");
+    let pc = engine.new_peer_connection("p-unshared").expect("pc");
+    assert!(
+        pc.local_udp_addr().ip().is_unspecified(),
+        "unshared UDP peer socket must bind 0.0.0.0, got {}",
+        pc.local_udp_addr()
+    );
+    assert_ne!(pc.local_udp_addr().port(), 0);
+    engine.close();
+
+    // H4: Voice with active renegotiation timer drops cleanly (no strong Arc<Voice> cycle).
+    let eng2 = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("eng2");
+    let router2 = Router::new();
+    let voice = Voice::new(Arc::clone(&eng2), Arc::clone(&router2));
+    voice.set_renegotiation_timings(
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+    );
+    let _p = eng2.new_peer_connection("u1").expect("u1");
+    voice.refresh_subscriber("u1"); // spawns a 60s timer capturing Weak<Voice>
+
+    // M2: commit_video_limits honors pre-canceled CancelFlag without changing engine/router.
+    let cancel = CancelFlag::new();
+    cancel.cancel();
+    assert!(
+        voice
+            .commit_video_limits(
+                500_000,
+                VideoBounds {
+                    width: 640,
+                    height: 360,
+                },
+                Some(&cancel),
+                None,
+                None::<fn() -> Result<(), PeerError>>,
+            )
+            .is_err()
+    );
+    assert_eq!(eng2.video_bounds(), VideoBounds::default());
+
+    let weak = Arc::downgrade(&voice);
+    drop(voice);
+    assert!(
+        weak.upgrade().is_none(),
+        "Voice must drop cleanly when caller drops Arc<Voice> (no strong timer cycle)"
+    );
 }

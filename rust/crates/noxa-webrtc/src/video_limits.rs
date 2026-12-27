@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
+use std::time::Instant;
 
 use noxa_gocompat_time::Time;
 
 use crate::codec::VideoBounds;
+use crate::context_rwmutex::{CancelFlag, ContextRwMutex, ContextWriteGuard, LockError};
 use crate::rtp::SECOND;
 
 /// Maximum configurable per-publisher video relay bitrate limit (100 Mbps).
@@ -39,6 +41,7 @@ struct VideoBudget {
 /// Thread-safe video relay policy & per-publisher token bucket (`video_limits.go`).
 #[derive(Debug, Default)]
 pub struct VideoLimitsState {
+    policy_mu: ContextRwMutex,
     policy: RwLock<VideoPolicySnapshot>,
     bitrate_limit: RwLock<i64>,
     budgets: Mutex<HashMap<String, VideoBudget>>,
@@ -50,11 +53,32 @@ impl VideoLimitsState {
     }
 
     pub fn policy_snapshot(&self) -> VideoPolicySnapshot {
+        let _g = self.policy_mu.rlock();
         *self.policy.read().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn bitrate_limit(&self) -> i64 {
         *self.bitrate_limit.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Acquires the writer-preferring video policy gate with cancellation
+    /// (`voice_video_runtime.go:CommitVideoLimits`).
+    pub fn lock_policy_with_cancel(
+        &self,
+        cancel: Option<&CancelFlag>,
+        deadline: Option<Instant>,
+    ) -> Result<ContextWriteGuard<'_>, LockError> {
+        self.policy_mu.lock_with_cancel(cancel, deadline)
+    }
+
+    /// Replaces limits while the caller already holds [`Self::lock_policy_with_cancel`].
+    pub fn set_video_limits_locked(
+        &self,
+        _guard: &ContextWriteGuard<'_>,
+        bits_per_second: i64,
+        bounds: VideoBounds,
+    ) -> Result<(), String> {
+        self.set_video_limits_inner(bits_per_second, Some(bounds))
     }
 
     fn set_video_limits_inner(
@@ -99,12 +123,14 @@ impl VideoLimitsState {
         bits_per_second: i64,
         bounds: VideoBounds,
     ) -> Result<(), String> {
+        let _g = self.policy_mu.lock();
         self.set_video_limits_inner(bits_per_second, Some(bounds))
     }
 
     /// Atomically replaces only the bitrate limit, keeping existing dimension
     /// bounds (`SetVideoBitrateLimit`).
     pub fn set_video_bitrate_limit(&self, bits_per_second: i64) -> Result<(), String> {
+        let _g = self.policy_mu.lock();
         self.set_video_limits_inner(bits_per_second, None)
     }
 
@@ -161,6 +187,7 @@ impl VideoLimitsState {
     where
         F: FnOnce(),
     {
+        let _policy_guard = self.policy_mu.try_rlock()?;
         let guard = self.policy.try_read().ok()?;
         if guard.revision != expected_revision {
             return Some(false);

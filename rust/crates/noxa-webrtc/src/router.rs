@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use noxa_gocompat_time::Time;
 use noxa_keyframe::FeedbackGate;
@@ -20,44 +20,54 @@ use tracing::{debug, info, warn};
 
 use crate::codec::{
     AudioContinuity, H264BoundsInspector, VideoBounds, VideoContinuity, Vp8BoundsInspector,
-    same_video_codec,
+    admitted_h264_codec, admitted_h265_level, same_video_codec,
 };
+use crate::context_rwmutex::{CancelFlag, ContextWriteGuard, LockError};
 use crate::diagnostics::{
     AudioIngressDiagnostic, KeyframeRequestOutcome, KeyframeRequestReason, VideoIngressDiagnostic,
     diagnostic_video_rid,
 };
 use crate::h264_forward::H264ForwardFrame;
-use crate::h265_forward::{H265ForwardFrame, h265_unit_vcl_type};
+use crate::h265_forward::H265ForwardFrame;
 use crate::media_delivery::{
     MediaCommit, MediaDelivery, MediaGuard, MediaWriteError, ScopedTrackWriter, TrackWriter,
     build_media_commit,
 };
-use crate::media_egress::MediaEgressStream;
+use crate::media_egress::{
+    EgressScopeMode, MediaEgressRegistry, MediaEgressStream, MediaGuardFn, MediaTicket,
+    PolicyCheckFn, PolicyCheckOutcome, ScopeCheckFn, WriteErrorKind,
+};
+use crate::media_pacer::{MediaPacer, PacedStreamConfig};
 use crate::media_timing::SourceTimingTable;
 use crate::opus::ChannelAudio;
-use crate::peer::{InboundRtcp, LocalTrack, MediaPolicy, PeerConnectionWrapper, RemoteTrack};
+use crate::peer::{
+    ConnectionState, InboundRtcp, LocalTrack, MediaPolicy, PeerConnectionWrapper, RemoteTrack,
+};
+use crate::peer_video_repair_rtt::VideoRepairRttHandle;
 use crate::rtp::{
     KEYFRAME_REQUEST_WINDOW, MILLISECOND, MIME_TYPE_H264, MIME_TYPE_H265, MIME_TYPE_OPUS,
-    MIME_TYPE_VP8, RtpCodecCapability, RtpCodecParameters, RtpPacket, SECOND, SLOT_CAM, SLOT_MIC,
-    SLOT_SCREEN, SLOT_SCREEN_AUDIO, is_video_padding, now_time,
+    MIME_TYPE_VP8, RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket, SECOND, SLOT_CAM,
+    SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, is_video_padding, now_time,
 };
 use crate::scopes::{
-    EchoScope, MediaScopeMode, WhisperConfig, WhisperScopeTable, sanitize_offer,
+    EchoScope, MediaScopeMode, WhisperConfig, WhisperScopeTable, gated_media_scope, sanitize_offer,
     unannounced_outputs, video_recording_consumer,
 };
 use crate::sdp_helpers::{
-    SLOT_SEP, default_slot, is_default_slot, native_slot, slot_diff, slot_is_video, slot_stream_id,
-    slot_track_id,
+    PeerError, SLOT_SEP, default_slot, is_default_slot, native_slot, slot_diff, slot_is_video,
+    slot_stream_id, slot_track_id,
 };
 use crate::upstream_timing_diagnostic::UpstreamTimingSession;
-use crate::video_gop_cache::{GopCache, GopRefillTracker, gop_cacheable};
+use crate::video_gop_cache::{
+    GopBackfillQueue, GopCache, GopRefillTracker, gop_cacheable, inject_gop,
+};
 use crate::video_ingress_dispatch::VideoIngressDispatch;
 use crate::video_limits::{VideoLimitsState, VideoPolicySnapshot};
 use crate::video_preview::VideoPreviewCache;
-use crate::video_reorder::{VideoReorder, adaptive_video_repair_wait};
+use crate::video_reorder::{VIDEO_REPAIR_POLL, VideoReorder, adaptive_video_repair_wait};
 use crate::video_watch::{
-    PublisherAccess, VideoPublication, VideoWatchError, VideoWatchManager, VideoWatchPairs,
-    layer_fallback, quality_to_rid, watch_slot,
+    PublisherAccess, StartupOutputState, VideoPublication, VideoWatchError, VideoWatchManager,
+    VideoWatchPairs, layer_fallback, quality_to_rid, watch_slot,
 };
 
 // ---------------------------------------------------------------------------
@@ -116,6 +126,12 @@ pub fn audio_level(pkt: &RtpPacket, ext_id: u8) -> Option<u8> {
 /// Inbound RTP packet reader matching Go's `TrackReader`.
 pub trait TrackReader: Send + Sync {
     fn read_rtp(&self) -> Option<RtpPacket>;
+    fn read_rtp_timeout(&self, _timeout: Duration) -> Result<Option<RtpPacket>, PeerError> {
+        match self.read_rtp() {
+            Some(pkt) => Ok(Some(pkt)),
+            None => Err(PeerError::Other("track closed".to_owned())),
+        }
+    }
     fn track_id(&self) -> &str {
         ""
     }
@@ -148,6 +164,10 @@ pub trait RtcpWriter: Send + Sync {
 impl TrackReader for RemoteTrack {
     fn read_rtp(&self) -> Option<RtpPacket> {
         RemoteTrack::read_rtp(self)
+    }
+
+    fn read_rtp_timeout(&self, timeout: Duration) -> Result<Option<RtpPacket>, PeerError> {
+        RemoteTrack::read_rtp_timeout(self, timeout)
     }
 
     fn track_id(&self) -> &str {
@@ -205,11 +225,14 @@ pub type PublisherGuardFn = Arc<dyn Fn(PublisherAccess) -> bool + Send + Sync>;
 
 const VIDEO_SEEN_REFRESH: i64 = 100 * MILLISECOND;
 const KEYFRAME_SWEEP_THRESHOLD: usize = 64;
+const DEFAULT_VIDEO_ADMISSION_WAIT: Duration = Duration::from_secs(6);
 
 struct PubSlot {
     track: Arc<LocalTrack>,
     sender_id: RTCRtpSenderId,
     egress: Option<Arc<MediaEgressStream>>,
+    egress_registry: Option<Arc<MediaEgressRegistry>>,
+    pacer: Option<Arc<MediaPacer>>,
     audio_mu: Mutex<AudioContinuity>,
     video_mu: Mutex<PubSlotVideoState>,
     video_source: AtomicU32,
@@ -217,23 +240,44 @@ struct PubSlot {
     gop_refill: GopRefillTracker,
 }
 
+#[derive(Clone)]
+struct BackfillMeta {
+    delivery: MediaDelivery,
+    guard: Option<MediaGuard>,
+    policy_revision: u64,
+    rid: String,
+    source_ssrc: u32,
+    source_ts: u32,
+}
+
 struct PubSlotVideoState {
     continuity: VideoContinuity,
     watch_epoch: u64,
+    h265_unit_id: Option<(u32, u32, u16)>,
+    backfill: GopBackfillQueue<BackfillMeta>,
     keyframe_gate: FeedbackGate,
 }
 
 impl PubSlot {
-    fn new(track: Arc<LocalTrack>, egress: Option<Arc<MediaEgressStream>>) -> Self {
+    fn new(
+        track: Arc<LocalTrack>,
+        egress: Option<Arc<MediaEgressStream>>,
+        egress_registry: Option<Arc<MediaEgressRegistry>>,
+        pacer: Option<Arc<MediaPacer>>,
+    ) -> Self {
         let sender_id = track.sender_id();
         Self {
             track,
             sender_id,
             egress,
+            egress_registry,
+            pacer,
             audio_mu: Mutex::new(AudioContinuity::new()),
             video_mu: Mutex::new(PubSlotVideoState {
                 continuity: VideoContinuity::new(),
                 watch_epoch: 0,
+                h265_unit_id: None,
+                backfill: GopBackfillQueue::new(),
                 keyframe_gate: FeedbackGate::default(),
             }),
             video_source: AtomicU32::new(0),
@@ -242,13 +286,51 @@ impl PubSlot {
         }
     }
 
-    fn write_rtp(&self, pkt: &RtpPacket) -> Result<(), MediaWriteError> {
-        self.track.write_rtp(pkt)
+    fn enqueue_ticketed(
+        &self,
+        pkt: &RtpPacket,
+        ticket: MediaTicket,
+        now: Time,
+    ) -> Result<bool, MediaWriteError> {
+        if let Some(ref egress) = self.egress {
+            let Some(mut ticketed) = egress.prepare(pkt, ticket, now) else {
+                return Ok(false);
+            };
+            ticketed.header.ssrc = self.track.ssrc();
+            if let Some(ref pacer) = self.pacer {
+                pacer
+                    .write_at(&ticketed.header, &ticketed.payload, now)
+                    .map_err(|e| Box::new(e) as MediaWriteError)?;
+                return Ok(true);
+            }
+            self.track.write_rtp(&ticketed)?;
+            return Ok(true);
+        }
+        self.track.write_rtp(pkt)?;
+        Ok(true)
     }
 
     fn video_backlog_ns(&self) -> i64 {
-        let _ = &self.egress;
-        0
+        self.pacer.as_ref().map_or(0, |p| p.video_backlog())
+    }
+
+    fn video_drain_ns(&self, extra_bytes: usize) -> i64 {
+        self.pacer
+            .as_ref()
+            .map_or(0, |p| p.video_drain(extra_bytes))
+    }
+
+    fn stop_egress(&self) {
+        let ssrc = self.track.ssrc();
+        if let Some(ref egress) = self.egress {
+            egress.stop();
+            if let Some(ref reg) = self.egress_registry {
+                reg.unbind(&ssrc.to_string(), egress);
+            }
+        }
+        if let Some(ref pacer) = self.pacer {
+            pacer.remove_stream(ssrc, 0);
+        }
     }
 }
 
@@ -356,17 +438,18 @@ type VoiceFanoutEntry = (Option<MediaGuard>, Vec<MediaOutput>);
 /// Core SFU audio/video router (`router.go:Router`).
 pub struct Router {
     state: RwLock<RouterState>,
-    echo_scope: RwLock<EchoScope>,
-    whisper_scope: RwLock<WhisperScopeTable>,
-    watch_mgr: RwLock<VideoWatchManager>,
-    video_limits: VideoLimitsState,
+    echo_scope: Arc<RwLock<EchoScope>>,
+    whisper_scope: Arc<RwLock<WhisperScopeTable>>,
+    watch_mgr: Arc<RwLock<VideoWatchManager>>,
+    video_limits: Arc<VideoLimitsState>,
     video_previews: Mutex<VideoPreviewCache>,
-    source_timing: SourceTimingTable,
+    source_timing: Arc<SourceTimingTable>,
     timing_diagnostic: Mutex<Option<UpstreamTimingSession>>,
     keyframe_mu: Mutex<HashMap<u32, Time>>,
-    keyframe_write_mu: Mutex<HashSet<u32>>,
+    keyframe_write_mu: Arc<Mutex<HashSet<u32>>>,
     voice_handlers: RwLock<VoiceHandlers>,
     voice_fanouts: Mutex<HashMap<String, VoiceFanoutEntry>>,
+    video_admission_wait: Mutex<Duration>,
 }
 
 impl Router {
@@ -374,22 +457,38 @@ impl Router {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: RwLock::new(RouterState::default()),
-            echo_scope: RwLock::new(EchoScope::new()),
-            whisper_scope: RwLock::new(WhisperScopeTable::new()),
-            watch_mgr: RwLock::new(VideoWatchManager::new()),
-            video_limits: VideoLimitsState::new(),
+            echo_scope: Arc::new(RwLock::new(EchoScope::new())),
+            whisper_scope: Arc::new(RwLock::new(WhisperScopeTable::new())),
+            watch_mgr: Arc::new(RwLock::new(VideoWatchManager::new())),
+            video_limits: Arc::new(VideoLimitsState::new()),
             video_previews: Mutex::new(VideoPreviewCache::new()),
-            source_timing: SourceTimingTable::new(),
+            source_timing: Arc::new(SourceTimingTable::new()),
             timing_diagnostic: Mutex::new(None),
             keyframe_mu: Mutex::new(HashMap::new()),
-            keyframe_write_mu: Mutex::new(HashSet::new()),
+            keyframe_write_mu: Arc::new(Mutex::new(HashSet::new())),
             voice_handlers: RwLock::new(VoiceHandlers {
                 can_talk: None,
                 on_speaking: None,
                 on_forward: None,
             }),
             voice_fanouts: Mutex::new(HashMap::new()),
+            video_admission_wait: Mutex::new(DEFAULT_VIDEO_ADMISSION_WAIT),
         })
+    }
+
+    /// Overrides the bounded video publish-admission retry window (default 6 s).
+    pub fn set_video_admission_wait(&self, wait: Duration) {
+        *self
+            .video_admission_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = wait;
+    }
+
+    fn invalidate_voice_fanouts(&self) {
+        self.voice_fanouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn set_media_policy(&self, policy: MediaPolicy) {
@@ -531,6 +630,7 @@ impl Router {
             st.defer_track_removals = false;
             (reneg, hook, removals)
         };
+        self.invalidate_voice_fanouts();
         flush_track_removals(removals);
         if let Some(hook) = hook {
             for sub in renegotiate {
@@ -599,6 +699,7 @@ impl Router {
             st.defer_track_removals = false;
             (reneg, hook, removals, members_len)
         };
+        self.invalidate_voice_fanouts();
         flush_track_removals(removals);
         if let Some(hook) = hook {
             for sub in renegotiate {
@@ -625,6 +726,7 @@ impl Router {
             st.defer_track_removals = false;
             (reneg, hook, removals)
         };
+        self.invalidate_voice_fanouts();
         flush_track_removals(removals);
         if let Some(hook) = hook {
             for sub in renegotiate {
@@ -827,6 +929,7 @@ impl Router {
             st.defer_track_removals = false;
             (reneg, hook, removals)
         };
+        self.invalidate_voice_fanouts();
         flush_track_removals(removals);
         if let Some(hook) = hook {
             for sub in renegotiate {
@@ -977,7 +1080,89 @@ impl Router {
             }
             InboundRtcp::ReceiverReports(_) => {}
         }));
+
+        let router_for_startup = Arc::clone(self);
+        let cid_for_startup = client_id.to_owned();
+        pc.set_video_startup_handler(Arc::new(move || {
+            router_for_startup.flush_watch_startup_for(&cid_for_startup);
+        }));
         debug!(client_id, "router: peer attached");
+    }
+
+    /// Evaluates pending watch startups for `subscriber_id` once its peer
+    /// connection becomes ready (`video_watch_startup.go:flushWatchStartup`).
+    pub fn flush_watch_startup_for(&self, subscriber_id: &str) {
+        let now = now_time();
+        let startup_state = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let pc = st.pub_peers.get(subscriber_id);
+            let managed_egress = pc.is_some_and(|p| p.egress().is_some());
+            let peer_connected =
+                pc.is_some_and(|p| p.connection_state() == ConnectionState::Connected);
+            let mut output_bound = HashMap::new();
+            let mut output_startup_epoch = HashMap::new();
+            if let Some(by_pub) = st.pub_tracks.get(subscriber_id) {
+                for (pub_id, tracks) in by_pub {
+                    for (slot, output) in &tracks.video {
+                        let key = (pub_id.clone(), slot.clone());
+                        let bound = output.egress.as_ref().is_some_and(|e| e.active());
+                        output_bound.insert(key.clone(), bound);
+                        output_startup_epoch
+                            .insert(key, output.video_startup_epoch.load(Ordering::Acquire));
+                    }
+                }
+            }
+            let mut video_sources = HashMap::new();
+            let mut has_rtcp_writer = HashMap::new();
+            let mut gop_servable = HashMap::new();
+            for (pub_id, by_slot) in &st.video_sources {
+                for (slot, layers) in by_slot {
+                    for (rid, &ssrc) in layers {
+                        let k = (pub_id.clone(), slot.clone(), rid.clone());
+                        video_sources.insert(k.clone(), ssrc);
+                        let has_w = rtcp_writer_locked(&st, pub_id, slot, rid).is_some();
+                        has_rtcp_writer.insert(k.clone(), has_w);
+                        let servable = st
+                            .gop_caches
+                            .get(&VideoIngressKey {
+                                publisher: pub_id.clone(),
+                                slot: slot.clone(),
+                                rid: rid.clone(),
+                            })
+                            .is_some_and(|c| {
+                                c.servable(now, MIME_TYPE_H264)
+                                    || c.servable(now, MIME_TYPE_H265)
+                                    || c.servable(now, MIME_TYPE_VP8)
+                            });
+                        gop_servable.insert(k, servable);
+                    }
+                }
+            }
+            StartupOutputState {
+                managed_egress,
+                peer_connected,
+                output_bound,
+                output_startup_epoch,
+                video_sources,
+                has_rtcp_writer,
+                gop_servable,
+            }
+        };
+
+        let result = self
+            .watch_mgr
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_watch_startup(subscriber_id, &startup_state, now);
+        for req in result.requests {
+            self.request_keyframe_with_reason(
+                &req.publisher,
+                &req.slot,
+                &req.rid,
+                KeyframeRequestReason::WatchStart,
+                true,
+            );
+        }
     }
 
     /// Attaches a publish-only native media peer (`router_slots.go:AttachNativePeer`).
@@ -1093,7 +1278,7 @@ impl Router {
                 .invalidate_client(client_id);
             self.forget_voice_fanout(client_id);
 
-            st.pub_peers.remove(client_id);
+            let removed_peer = st.pub_peers.remove(client_id);
             st.outputs.remove(client_id);
             st.scoped_outputs.remove(client_id);
             st.video_outputs.remove(client_id);
@@ -1141,7 +1326,21 @@ impl Router {
             if leave_channel {
                 st.track_slots.remove(client_id);
             }
-            st.pub_tracks.remove(client_id);
+            if let Some(removed_tracks) = st.pub_tracks.remove(client_id) {
+                for pub_track in removed_tracks.into_values() {
+                    for slot in pub_track
+                        .audio
+                        .into_values()
+                        .chain(pub_track.video.into_values())
+                    {
+                        slot.track.close();
+                        st.track_removals.push(PendingTrackRemoval {
+                            pc: removed_peer.clone(),
+                            slot,
+                        });
+                    }
+                }
+            }
             let mut reneg = HashSet::new();
             let subs: Vec<String> = st.pub_tracks.keys().cloned().collect();
             for sub in subs {
@@ -1490,21 +1689,7 @@ impl Router {
         }
 
         let codec = if is_video {
-            let mime = st
-                .video_codecs
-                .get(&VideoSourceRef {
-                    publisher: publisher_id.to_owned(),
-                    slot: slot.to_owned(),
-                })
-                .map(|c| c.mime_type.clone())
-                .unwrap_or_else(|| MIME_TYPE_VP8.to_owned());
-            RtpCodecCapability {
-                mime_type: mime,
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                ..RtpCodecCapability::default()
-            }
+            self.subscriber_video_codec_locked(st, subscriber_id, publisher_id, slot)
         } else {
             RtpCodecCapability {
                 mime_type: MIME_TYPE_OPUS.to_owned(),
@@ -1531,10 +1716,46 @@ impl Router {
             }
         };
 
-        let egress = pc
-            .egress()
-            .map(|reg| Arc::new(MediaEgressStream::new(Arc::clone(reg))));
-        let pub_slot = Arc::new(PubSlot::new(local_track, egress));
+        let ssrc = local_track.ssrc();
+        let binding_id = ssrc.to_string();
+        let egress_registry = pc.egress().cloned();
+        let egress = egress_registry.as_ref().map(|reg| {
+            let stream = Arc::new(MediaEgressStream::new(Arc::clone(reg)));
+            stream.set_output_ssrc(ssrc);
+            let _ = reg.bind(&binding_id, Arc::clone(&stream));
+            stream
+        });
+        let pacer = Arc::clone(pc.pacer());
+        let weak_track = Arc::downgrade(&local_track);
+        pacer.add_stream(
+            ssrc,
+            PacedStreamConfig {
+                binding_id,
+                twcc_id: 0,
+                audio: !is_video,
+                rtx_ssrc: 0,
+            },
+            Arc::new(move |hdr: &RtpHeader, payload: &[u8]| {
+                let Some(track) = weak_track.upgrade() else {
+                    return Err(WriteErrorKind::Other);
+                };
+                let pkt = RtpPacket {
+                    header: hdr.clone(),
+                    payload: payload.to_vec(),
+                    padding_size: hdr.padding_size,
+                };
+                track
+                    .write_rtp_packet(&pkt)
+                    .map(|()| hdr.marshal_size() + payload.len())
+                    .map_err(|_| WriteErrorKind::Other)
+            }),
+        );
+        let pub_slot = Arc::new(PubSlot::new(
+            local_track,
+            egress,
+            egress_registry,
+            Some(pacer),
+        ));
         let entry = st
             .pub_tracks
             .entry(subscriber_id.to_owned())
@@ -1545,6 +1766,44 @@ impl Router {
             entry.video.insert(slot.to_owned(), pub_slot);
         } else {
             entry.audio.insert(slot.to_owned(), pub_slot);
+        }
+        true
+    }
+
+    fn remove_slot_locked(
+        &self,
+        st: &mut RouterState,
+        subscriber_id: &str,
+        publisher_id: &str,
+        slot: &str,
+    ) -> bool {
+        let Some(is_video) = slot_is_video(slot) else {
+            return false;
+        };
+        let removed = st
+            .pub_tracks
+            .get_mut(subscriber_id)
+            .and_then(|m| m.get_mut(publisher_id))
+            .and_then(|t| {
+                if is_video {
+                    t.video.remove(slot)
+                } else {
+                    t.audio.remove(slot)
+                }
+            });
+        let Some(pub_slot) = removed else {
+            return false;
+        };
+        pub_slot.track.close();
+        let pc = st.pub_peers.get(subscriber_id).cloned();
+        if st.defer_track_removals {
+            st.track_removals
+                .push(PendingTrackRemoval { pc, slot: pub_slot });
+        } else {
+            pub_slot.stop_egress();
+            if let Some(ref peer) = pc {
+                peer.remove_sender(pub_slot.sender_id);
+            }
         }
         true
     }
@@ -1573,15 +1832,239 @@ impl Router {
                     slot,
                 });
             } else {
-                if let Some(ref egress) = slot.egress {
-                    egress.stop();
-                }
+                slot.stop_egress();
                 if let Some(ref peer) = pc {
                     peer.remove_sender(slot.sender_id);
                 }
             }
         }
         true
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime Video Codec Admission & Subscriber Rebinding (`video_codec.go`)
+    // -----------------------------------------------------------------------
+
+    /// Validates runtime video codec admission for `(client_id, slot, rid)` and
+    /// rebinds subscriber video tracks when the source switches codec
+    /// (`video_codec.go:setVideoCodec`).
+    pub(crate) fn set_video_codec(
+        &self,
+        client_id: &str,
+        slot: &str,
+        rid: &str,
+        token: u64,
+        codec: &RtpCodecCapability,
+    ) -> bool {
+        if codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264) && !admitted_h264_codec(codec) {
+            return false;
+        }
+        if !codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_VP8)
+            && !codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264)
+            && !codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H265)
+        {
+            return true;
+        }
+        let (admitted, unchanged) = self.current_video_codec(client_id, slot, rid, token, codec);
+        if unchanged {
+            return admitted;
+        }
+
+        let (changed_subs, hook, removals) = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let claim_key = format!("{slot}{SLOT_SEP}{rid}");
+            let token_ok = st
+                .slot_claims
+                .get(client_id)
+                .and_then(|m| m.get(&claim_key))
+                .is_some_and(|c| c.token == token);
+            if !token_ok {
+                return false;
+            }
+            if codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H265) {
+                let Some(level) = admitted_h265_level(codec) else {
+                    return false;
+                };
+                let pub_ok = self
+                    .watch_mgr
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .publication_supports_h265(client_id, slot, level);
+                if !pub_ok {
+                    return false;
+                }
+            }
+            let sref = VideoSourceRef {
+                publisher: client_id.to_owned(),
+                slot: slot.to_owned(),
+            };
+            if let Some(prev) = st.video_codecs.get(&sref) {
+                if same_video_codec(prev, codec) {
+                    return true;
+                }
+                if let Some(layers) = st.video_sources.get(client_id).and_then(|m| m.get(slot))
+                    && layers.keys().any(|layer| layer != rid)
+                {
+                    return false;
+                }
+            }
+            st.video_codecs.insert(sref, codec.clone());
+            st.defer_track_removals = true;
+            let subs: Vec<String> = st.pub_tracks.keys().cloned().collect();
+            let mut changed = Vec::new();
+            for sub in subs {
+                if self.sync_subscriber_video_codec_locked(&mut st, &sub, client_id, slot) {
+                    changed.push(sub);
+                }
+            }
+            let hook = st.on_renegotiate.clone();
+            let removals = std::mem::take(&mut st.track_removals);
+            st.defer_track_removals = false;
+            (changed, hook, removals)
+        };
+        flush_track_removals(removals);
+        if let Some(hook) = hook {
+            for sub in changed_subs {
+                hook(&sub);
+            }
+        }
+        true
+    }
+
+    fn current_video_codec(
+        &self,
+        client_id: &str,
+        slot: &str,
+        rid: &str,
+        token: u64,
+        codec: &RtpCodecCapability,
+    ) -> (bool, bool) {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let claim_key = format!("{slot}{SLOT_SEP}{rid}");
+        let token_ok = st
+            .slot_claims
+            .get(client_id)
+            .and_then(|m| m.get(&claim_key))
+            .is_some_and(|c| c.token == token);
+        if !token_ok {
+            return (false, true);
+        }
+        let sref = VideoSourceRef {
+            publisher: client_id.to_owned(),
+            slot: slot.to_owned(),
+        };
+        let Some(prev) = st.video_codecs.get(&sref) else {
+            return (false, false);
+        };
+        if !same_video_codec(prev, codec) {
+            return (false, false);
+        }
+        if codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H265) {
+            let Some(level) = admitted_h265_level(codec) else {
+                return (false, true);
+            };
+            let admitted = self
+                .watch_mgr
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .publication_supports_h265(client_id, slot, level);
+            return (admitted, true);
+        }
+        (true, true)
+    }
+
+    fn subscriber_video_codec_locked(
+        &self,
+        st: &RouterState,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+    ) -> RtpCodecCapability {
+        let fallback = RtpCodecCapability {
+            mime_type: MIME_TYPE_VP8.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: String::new(),
+            ..RtpCodecCapability::default()
+        };
+        let Some(codec) = st.video_codecs.get(&VideoSourceRef {
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        }) else {
+            return fallback;
+        };
+        if codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264) {
+            if !admitted_h264_codec(codec) {
+                return fallback;
+            }
+            let supported = self
+                .watch_mgr
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .watch_supports_h264(subscriber, publisher, slot);
+            if !supported {
+                return fallback;
+            }
+        }
+        if codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H265) {
+            let Some(level) = admitted_h265_level(codec) else {
+                return fallback;
+            };
+            let supported = self
+                .watch_mgr
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .watch_supports_h265(subscriber, publisher, slot, level);
+            if !supported {
+                return fallback;
+            }
+        }
+        codec.clone()
+    }
+
+    fn sync_subscriber_video_codec_locked(
+        &self,
+        st: &mut RouterState,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+    ) -> bool {
+        if !st.pub_peers.contains_key(subscriber) {
+            return false;
+        }
+        let current_codec = st
+            .pub_tracks
+            .get(subscriber)
+            .and_then(|m| m.get(publisher))
+            .and_then(|t| t.video.get(slot))
+            .map(|s| s.track.codec().clone());
+        let Some(current_codec) = current_codec else {
+            return false;
+        };
+        let desired = self.subscriber_video_codec_locked(st, subscriber, publisher, slot);
+        if same_video_codec(&current_codec, &desired) {
+            return false;
+        }
+        self.remove_slot_locked(st, subscriber, publisher, slot);
+        self.add_slot_locked(st, subscriber, publisher, slot);
+        true
+    }
+
+    fn sync_subscriber_video_codec(&self, subscriber: &str, publisher: &str, slot: &str) {
+        let (changed, hook, removals) = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.defer_track_removals = true;
+            let changed =
+                self.sync_subscriber_video_codec_locked(&mut st, subscriber, publisher, slot);
+            let hook = st.on_renegotiate.clone();
+            let removals = std::mem::take(&mut st.track_removals);
+            st.defer_track_removals = false;
+            (changed, hook, removals)
+        };
+        flush_track_removals(removals);
+        if changed && let Some(hook) = hook {
+            hook(subscriber);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1713,21 +2196,82 @@ impl Router {
                     }
                 }
                 OutputTarget::Slot(pub_slot) => {
-                    let translated = {
-                        let mut ac = pub_slot.audio_mu.lock().unwrap_or_else(|e| e.into_inner());
-                        ac.translate(pkt, out.delivery.source_epoch, 48_000, now, 0, false)
-                    };
-                    let to_send = translated.as_ref().unwrap_or(pkt);
-                    let mut written = false;
-                    let res = commit(&mut || {
-                        pub_slot.write_rtp(to_send)?;
-                        written = true;
+                    if !out.delivery.tap && !watch_slot(&out.delivery.slot).is_empty() {
+                        let echo_self = out.delivery.sender_id == out.delivery.recipient_id
+                            && out.delivery.echo_epoch != 0;
+                        let watch_ok = echo_self
+                            || self
+                                .watch_mgr
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .watch_allowed(&out.delivery);
+                        if !watch_ok {
+                            continue;
+                        }
+                    }
+
+                    let mut admitted = false;
+                    let admit_res = commit(&mut || {
+                        admitted = true;
                         Ok(())
                     });
-                    if let Err(e) = res {
-                        debug!(sender_id, error = %e, "router: dropping audio output with write error");
-                    } else if written {
-                        sent += 1;
+                    if admit_res.is_err() || !admitted {
+                        continue;
+                    }
+
+                    let (to_send, prev_ac) = {
+                        let mut ac = pub_slot.audio_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        let prev = ac.clone();
+                        let (preferred, have_preferred) = if prev.seen
+                            && (prev.epoch != out.delivery.source_epoch
+                                || prev.ssrc != pkt.header.ssrc)
+                        {
+                            match self.source_timing.preserving_offset(
+                                &out.delivery.sender_id,
+                                prev.ssrc,
+                                prev.timestamp_offset,
+                                pkt.header.ssrc,
+                                pkt.header.timestamp,
+                                now,
+                            ) {
+                                Some(off) => (off, true),
+                                None => (0, false),
+                            }
+                        } else {
+                            (0, false)
+                        };
+                        let translated = ac.translate(
+                            pkt,
+                            out.delivery.source_epoch,
+                            48_000,
+                            now,
+                            preferred,
+                            have_preferred,
+                        );
+                        (translated, prev)
+                    };
+                    let Some(to_send) = to_send else {
+                        continue;
+                    };
+
+                    let ticket = self.build_media_ticket(
+                        &out.delivery,
+                        guard.clone(),
+                        0,
+                        0,
+                        "",
+                        pkt.header.ssrc,
+                        pkt.header.timestamp,
+                    );
+                    let res = pub_slot.enqueue_ticketed(&to_send, ticket, now);
+                    match res {
+                        Ok(true) => sent += 1,
+                        Ok(false) => {
+                            *pub_slot.audio_mu.lock().unwrap_or_else(|e| e.into_inner()) = prev_ac;
+                        }
+                        Err(e) => {
+                            debug!(sender_id, error = %e, "router: dropping audio output with write error");
+                        }
                     }
                 }
             }
@@ -1893,7 +2437,8 @@ impl Router {
         hevc_level: u8,
         codec_revision: u64,
     ) -> Result<u64, VideoWatchError> {
-        self.watch_mgr
+        let res = self
+            .watch_mgr
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .publish_video_with_formats(
@@ -1905,7 +2450,11 @@ impl Router {
                 codecs,
                 hevc_level,
                 codec_revision,
-            )
+            );
+        if res.is_ok() {
+            self.invalidate_voice_fanouts();
+        }
+        res
     }
 
     pub fn publish_video(
@@ -1915,10 +2464,15 @@ impl Router {
         generation: u64,
         active: bool,
     ) -> Result<u64, VideoWatchError> {
-        self.watch_mgr
+        let res = self
+            .watch_mgr
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .publish_video(publisher, slot, generation, active)
+            .publish_video(publisher, slot, generation, active);
+        if res.is_ok() {
+            self.invalidate_voice_fanouts();
+        }
+        res
     }
 
     pub fn publish_video_with_mode(
@@ -1929,10 +2483,15 @@ impl Router {
         active: bool,
         mode: &str,
     ) -> Result<u64, VideoWatchError> {
-        self.watch_mgr
+        let res = self
+            .watch_mgr
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .publish_video_with_mode(publisher, slot, generation, active, mode)
+            .publish_video_with_mode(publisher, slot, generation, active, mode);
+        if res.is_ok() {
+            self.invalidate_voice_fanouts();
+        }
+        res
     }
 
     pub fn video_watch_session(&self, subscriber: &str) -> u64 {
@@ -1953,22 +2512,48 @@ impl Router {
         session: u64,
         active: bool,
     ) -> Result<bool, VideoWatchError> {
+        self.watch_video_with_formats(
+            subscriber,
+            publisher,
+            slot,
+            generation,
+            revision,
+            session,
+            active,
+            &[],
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch_video_with_formats(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        revision: u64,
+        session: u64,
+        active: bool,
+        codecs: &[&str],
+        hevc_level: u8,
+    ) -> Result<bool, VideoWatchError> {
         let started = self
             .watch_mgr
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .watch_video(
-                subscriber, publisher, slot, generation, revision, session, active,
+            .watch_video_with_formats(
+                subscriber, publisher, slot, generation, revision, session, active, codecs,
+                hevc_level,
             )?;
+        self.invalidate_voice_fanouts();
+        self.sync_subscriber_video_codec(subscriber, publisher, slot);
         if started {
             let pref = self
-                .state
+                .watch_mgr
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .layer_prefs
-                .get(subscriber)
-                .cloned()
-                .unwrap_or_else(|| "h".to_owned());
+                .stream_layer_pref(subscriber, publisher, slot);
             self.request_keyframe_with_reason(
                 publisher,
                 slot,
@@ -1992,6 +2577,7 @@ impl Router {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .revoke_video(publisher, slot);
+        self.invalidate_voice_fanouts();
     }
 
     pub fn video_watch_pairs(&self, client_id: &str) -> VideoWatchPairs {
@@ -1999,6 +2585,35 @@ impl Router {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .video_watch_pairs(client_id)
+    }
+
+    pub(crate) fn lock_video_policy_with_cancel(
+        &self,
+        cancel: Option<&CancelFlag>,
+        deadline: Option<Instant>,
+    ) -> Result<ContextWriteGuard<'_>, LockError> {
+        self.video_limits.lock_policy_with_cancel(cancel, deadline)
+    }
+
+    pub(crate) fn set_video_limits_with_policy_guard(
+        &self,
+        guard: &ContextWriteGuard<'_>,
+        bits_per_second: i64,
+        bounds: VideoBounds,
+    ) -> Result<(), String> {
+        self.video_limits
+            .set_video_limits_locked(guard, bits_per_second, bounds)?;
+        let e2ee = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .media_policy
+            .e2ee;
+        self.watch_mgr
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_video_policy(bounds, e2ee);
+        Ok(())
     }
 
     pub fn set_video_limits(
@@ -2245,94 +2860,414 @@ impl Router {
                         continue;
                     }
 
-                    let mut vstate = pub_slot.video_mu.lock().unwrap_or_else(|e| e.into_inner());
-                    if out.delivery.watch_epoch != 0 {
-                        if out.delivery.watch_epoch < vstate.watch_epoch {
-                            continue;
-                        }
-                        if out.delivery.watch_epoch != vstate.watch_epoch {
-                            vstate.watch_epoch = out.delivery.watch_epoch;
-                            vstate.continuity.begin_epoch();
-                        }
+                    let admit_commit =
+                        self.media_admit(&out.delivery, guard.clone(), policy.revision);
+
+                    // Collect translated GOP keyframe, queued backfill, and live
+                    // packets under pub_slot.video_mu, then release video_mu
+                    // BEFORE executing commit / write / keyframe requests (H3).
+                    struct PreparedVideoWrite {
+                        prev_continuity: VideoContinuity,
+                        prev_epoch: u64,
+                        prev_h265_unit_id: Option<(u32, u32, u16)>,
+                        prev_source: u32,
+                        epoch_now: u64,
+                        was_initial: bool,
+                        gop_started: bool,
+                        gop_advanced: bool,
+                        keyframe_pkts: Vec<(RtpPacket, u32, u32)>,
+                        backfill_pkts: Vec<(RtpPacket, BackfillMeta)>,
+                        live_pkt: Option<RtpPacket>,
+                        request_await_keyframe: bool,
+                        request_viewer_feedback: bool,
+                        defer_viewer_feedback: bool,
                     }
 
-                    // Try GOP cache injection for fresh viewers or refill requests.
-                    let mut cache_hit = false;
-                    if let Some(src) = source
-                        && let Some(ref cache) = src.gop
-                        && !frame_start
-                        && !is_video_padding(pkt)
-                        && gop_cacheable(mime)
-                    {
-                        let awaiting = !vstate.continuity.seen
-                            || vstate.continuity.pending_epoch
-                            || vstate.continuity.ssrc != pkt.header.ssrc;
-                        if (awaiting || pub_slot.gop_refill.is_pending())
-                            && let Some(units) = cache.snapshot_before(now, pkt, mime)
+                    let prep: Option<PreparedVideoWrite> = {
+                        let mut vstate =
+                            pub_slot.video_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        let prev_continuity = vstate.continuity.clone();
+                        let prev_epoch = vstate.watch_epoch;
+                        let prev_h265_unit_id = vstate.h265_unit_id;
+                        let prev_source = pub_slot.video_source.load(Ordering::Acquire);
+
+                        if out.delivery.watch_epoch != 0 {
+                            if out.delivery.watch_epoch < vstate.watch_epoch {
+                                continue;
+                            }
+                            if out.delivery.watch_epoch != vstate.watch_epoch {
+                                vstate.watch_epoch = out.delivery.watch_epoch;
+                                vstate.continuity.begin_epoch();
+                                vstate.h265_unit_id = None;
+                            }
+                        }
+
+                        // Try GOP cache injection via inject_gop (M1).
+                        let mut keyframe_pkts: Vec<(RtpPacket, u32, u32)> = Vec::new();
+                        let mut gop_started = false;
+                        let mut gop_advanced = false;
+                        let mut request_viewer_feedback = false;
+                        let mut defer_viewer_feedback = false;
+                        let mut cache_hit = false;
+
+                        if let Some(src) = source
+                            && let Some(ref cache) = src.gop
+                            && !frame_start
+                            && !is_video_padding(pkt)
+                            && gop_cacheable(mime)
                         {
-                            for unit in units {
-                                for (idx, u_pkt) in unit.packets.iter().enumerate() {
-                                    let is_start = unit.keyframe && idx == 0;
-                                    if let Some(tr) = translate_video_packet(
-                                        &mut vstate.continuity,
-                                        mime,
-                                        u_pkt,
-                                        now,
-                                        is_start,
-                                        Some(&unit.packets),
-                                    ) {
-                                        let _ = commit(&mut || pub_slot.write_rtp(&tr));
+                            let awaiting = !vstate.continuity.seen
+                                || vstate.continuity.pending_epoch
+                                || vstate.continuity.ssrc != pkt.header.ssrc;
+                            if (awaiting || pub_slot.gop_refill.is_pending())
+                                && let Some(units) = cache.snapshot_before(now, pkt, mime)
+                            {
+                                let mut staged_backfill: Vec<(RtpPacket, u32, u32)> = Vec::new();
+                                let outcome = inject_gop(
+                                    &mut vstate.continuity,
+                                    Some(self.source_timing.as_ref()),
+                                    sender_id,
+                                    mime,
+                                    &units,
+                                    now,
+                                    |bytes| Some(pub_slot.video_drain_ns(bytes)),
+                                    |p, src_ssrc, src_ts| {
+                                        keyframe_pkts.push((p, src_ssrc, src_ts));
+                                        true
+                                    },
+                                    |p, src_ssrc, src_ts| {
+                                        staged_backfill.push((p, src_ssrc, src_ts));
+                                    },
+                                );
+                                gop_started = outcome.started;
+                                gop_advanced = outcome.advanced;
+                                if gop_started {
+                                    vstate.h265_unit_id = None;
+                                    for (bp, src_ssrc, src_ts) in staged_backfill {
+                                        let meta = BackfillMeta {
+                                            delivery: out.delivery.clone(),
+                                            guard: guard.clone(),
+                                            policy_revision: policy.revision,
+                                            rid: rid.to_owned(),
+                                            source_ssrc: src_ssrc,
+                                            source_ts: src_ts,
+                                        };
+                                        let _ = vstate.backfill.push(bp, meta);
+                                    }
+                                    pub_slot.gop_refill.mark_refilled(now);
+                                    cache_hit = true;
+                                } else if pub_slot.gop_refill.is_pending() {
+                                    pub_slot.gop_refill.clear_pending();
+                                    let backlog = pub_slot.video_backlog_ns();
+                                    if vstate.keyframe_gate.allow(now, backlog) {
+                                        request_viewer_feedback = true;
+                                    } else {
+                                        defer_viewer_feedback = true;
                                     }
                                 }
                             }
-                            pub_slot.gop_refill.mark_refilled(now);
-                            cache_hit = true;
                         }
-                    }
 
-                    let translated = translate_video_packet(
-                        &mut vstate.continuity,
-                        mime,
-                        pkt,
-                        now,
-                        frame_start,
-                        hevc_unit,
-                    );
-                    let Some(to_send) = translated else {
-                        if !cache_hit && !is_video_padding(pkt) && out.delivery.watch_epoch != 0 {
-                            drop(vstate);
-                            self.request_keyframe_with_reason(
+                        // Preserve capture-time RTP->NTP mapping across SSRC/epoch switches.
+                        vstate.continuity.preferred_offset_ok = false;
+                        if vstate.continuity.seen
+                            && (vstate.continuity.ssrc != pkt.header.ssrc
+                                || vstate.continuity.pending_epoch)
+                            && let Some(off) = self.source_timing.preserving_offset(
                                 sender_id,
-                                slot,
-                                rid,
-                                KeyframeRequestReason::AwaitKeyframe,
-                                true,
-                            );
+                                vstate.continuity.ssrc,
+                                vstate.continuity.timestamp_offset,
+                                pkt.header.ssrc,
+                                pkt.header.timestamp,
+                                now,
+                            )
+                        {
+                            vstate.continuity.preferred_offset = off;
+                            vstate.continuity.preferred_offset_ok = true;
                         }
+
+                        // Translate live packet with per-unit H.265 tracking (C2).
+                        let mut intentional_drop = false;
+                        let mut needs_keyframe = false;
+                        let translated = if mime.eq_ignore_ascii_case(MIME_TYPE_H265) {
+                            match hevc_unit.filter(|u| !u.is_empty()) {
+                                None => None,
+                                Some(unit) => {
+                                    let first = &unit[0];
+                                    let unit_key = (
+                                        first.header.ssrc,
+                                        first.header.timestamp,
+                                        first.header.sequence_number,
+                                    );
+                                    let is_first_pkt = pkt.header.ssrc == first.header.ssrc
+                                        && pkt.header.timestamp == first.header.timestamp
+                                        && pkt.header.sequence_number
+                                            == first.header.sequence_number;
+                                    if vstate.h265_unit_id != Some(unit_key) {
+                                        let fresh = !vstate.continuity.seen
+                                            || vstate.continuity.pending_epoch
+                                            || vstate.continuity.ssrc != pkt.header.ssrc;
+                                        let allowed =
+                                            vstate.continuity.begin_h265_frame(unit, frame_start);
+                                        vstate.continuity.h265_drop_unit = !allowed && !fresh;
+                                        if !vstate.continuity.h265_drop_unit && !is_first_pkt {
+                                            needs_keyframe = true;
+                                            None
+                                        } else {
+                                            vstate.h265_unit_id = Some(unit_key);
+                                            if vstate.continuity.h265_drop_unit {
+                                                intentional_drop = true;
+                                                None
+                                            } else {
+                                                vstate.continuity.translate_h265(
+                                                    pkt,
+                                                    now,
+                                                    frame_start,
+                                                )
+                                            }
+                                        }
+                                    } else if vstate.continuity.h265_drop_unit {
+                                        intentional_drop = true;
+                                        None
+                                    } else {
+                                        vstate.continuity.translate_h265(pkt, now, frame_start)
+                                    }
+                                }
+                            }
+                        } else if mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
+                            vstate.continuity.translate_h264(pkt, now, frame_start)
+                        } else {
+                            vstate.continuity.translate(pkt, now)
+                        };
+                        vstate.continuity.preferred_offset_ok = false;
+
+                        if translated.is_none() {
+                            if !intentional_drop && !gop_advanced {
+                                vstate.continuity = prev_continuity;
+                                vstate.watch_epoch = prev_epoch;
+                                vstate.h265_unit_id = prev_h265_unit_id;
+                                pub_slot.video_source.store(prev_source, Ordering::Release);
+                            }
+                            let want_kf = (needs_keyframe || !intentional_drop)
+                                && !cache_hit
+                                && !is_video_padding(pkt)
+                                && out.delivery.watch_epoch != 0;
+                            if want_kf || request_viewer_feedback || defer_viewer_feedback {
+                                Some(PreparedVideoWrite {
+                                    prev_continuity: VideoContinuity::default(),
+                                    prev_epoch,
+                                    prev_h265_unit_id,
+                                    prev_source,
+                                    epoch_now: vstate.watch_epoch,
+                                    was_initial: false,
+                                    gop_started,
+                                    gop_advanced,
+                                    keyframe_pkts,
+                                    backfill_pkts: Vec::new(),
+                                    live_pkt: None,
+                                    request_await_keyframe: want_kf,
+                                    request_viewer_feedback,
+                                    defer_viewer_feedback,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            if frame_start {
+                                pub_slot.gop_refill.clear_pending();
+                            }
+                            pub_slot
+                                .video_source
+                                .store(pkt.header.ssrc, Ordering::Release);
+                            let mut backfill_pkts = Vec::new();
+                            while let Some(bp) = vstate.backfill.pop() {
+                                backfill_pkts.push((bp.packet, bp.meta));
+                            }
+                            let epoch_now = vstate.watch_epoch;
+                            let was_initial = !prev_continuity.seen
+                                || prev_continuity.pending_epoch
+                                || prev_epoch != epoch_now;
+                            Some(PreparedVideoWrite {
+                                prev_continuity,
+                                prev_epoch,
+                                prev_h265_unit_id,
+                                prev_source,
+                                epoch_now,
+                                was_initial,
+                                gop_started,
+                                gop_advanced,
+                                keyframe_pkts,
+                                backfill_pkts,
+                                live_pkt: translated,
+                                request_await_keyframe: false,
+                                request_viewer_feedback,
+                                defer_viewer_feedback,
+                            })
+                        }
+                    }; // pub_slot.video_mu dropped here!
+
+                    let Some(prep) = prep else {
                         continue;
                     };
-                    if frame_start {
-                        pub_slot.gop_refill.clear_pending();
-                    }
-                    pub_slot
-                        .video_source
-                        .store(pkt.header.ssrc, Ordering::Release);
-                    let epoch_now = vstate.watch_epoch;
-                    drop(vstate);
 
-                    let mut written = false;
-                    let res = commit(&mut || {
-                        pub_slot.write_rtp(&to_send)?;
-                        written = true;
-                        Ok(())
-                    });
-                    if let Err(e) = res {
-                        debug!(sender_id, error = %e, "router: dropping video output with write error");
-                    } else if written {
+                    if prep.defer_viewer_feedback {
+                        self.record_deferred_keyframe(sender_id, slot, rid);
+                    }
+                    if prep.request_viewer_feedback {
+                        self.request_keyframe_with_reason(
+                            sender_id,
+                            slot,
+                            rid,
+                            KeyframeRequestReason::ViewerFeedback,
+                            true,
+                        );
+                    }
+                    if prep.request_await_keyframe {
+                        self.request_keyframe_with_reason(
+                            sender_id,
+                            slot,
+                            rid,
+                            KeyframeRequestReason::AwaitKeyframe,
+                            true,
+                        );
+                    }
+
+                    // 1. Write GOP cache unit-0 keyframe packets (unlocked).
+                    let mut gop_any_written = false;
+                    let mut gop_failed_first = false;
+                    for (idx, (kp, src_ssrc, src_ts)) in prep.keyframe_pkts.iter().enumerate() {
+                        let mut admitted = false;
+                        let _ = admit_commit(&mut || {
+                            admitted = true;
+                            Ok(())
+                        });
+                        let ok = if admitted {
+                            let ticket = self.build_media_ticket(
+                                &out.delivery,
+                                guard.clone(),
+                                policy.revision,
+                                src_ssrc.to_owned(),
+                                rid,
+                                *src_ssrc,
+                                *src_ts,
+                            );
+                            pub_slot.enqueue_ticketed(kp, ticket, now).unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if ok {
+                            gop_any_written = true;
+                        } else {
+                            if idx == 0 {
+                                gop_failed_first = true;
+                            }
+                            break;
+                        }
+                    }
+
+                    if gop_failed_first {
+                        let mut vstate =
+                            pub_slot.video_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        vstate.continuity = prep.prev_continuity;
+                        vstate.watch_epoch = prep.prev_epoch;
+                        vstate.h265_unit_id = prep.prev_h265_unit_id;
+                        vstate.backfill = GopBackfillQueue::new();
+                        pub_slot
+                            .video_source
+                            .store(prep.prev_source, Ordering::Release);
+                        continue;
+                    }
+
+                    if prep.gop_started && gop_any_written && prep.was_initial {
                         pub_slot
                             .video_startup_epoch
-                            .store(epoch_now, Ordering::Release);
-                        sent += 1;
+                            .store(prep.epoch_now, Ordering::Release);
+                    }
+
+                    // 2. Drain queued GOP backfill packets (unlocked).
+                    for (bp, meta) in &prep.backfill_pkts {
+                        let b_commit = self.media_admit(
+                            &meta.delivery,
+                            meta.guard.clone(),
+                            meta.policy_revision,
+                        );
+                        let mut admitted = false;
+                        let _ = b_commit(&mut || {
+                            admitted = true;
+                            Ok(())
+                        });
+                        if admitted {
+                            let ticket = self.build_media_ticket(
+                                &meta.delivery,
+                                meta.guard.clone(),
+                                meta.policy_revision,
+                                meta.source_ssrc,
+                                &meta.rid,
+                                meta.source_ssrc,
+                                meta.source_ts,
+                            );
+                            let _ = pub_slot.enqueue_ticketed(bp, ticket, now);
+                        }
+                    }
+
+                    // 3. Write live translated packet (unlocked) with M1 rollback on failure/decline.
+                    let Some(to_send) = prep.live_pkt else {
+                        continue;
+                    };
+                    let mut admitted = false;
+                    let admit_res = admit_commit(&mut || {
+                        admitted = true;
+                        Ok(())
+                    });
+                    let write_res = if admit_res.is_ok() && admitted {
+                        let ticket = self.build_media_ticket(
+                            &out.delivery,
+                            guard.clone(),
+                            policy.revision,
+                            pkt.header.ssrc,
+                            rid,
+                            pkt.header.ssrc,
+                            pkt.header.timestamp,
+                        );
+                        pub_slot.enqueue_ticketed(&to_send, ticket, now)
+                    } else {
+                        Ok(false)
+                    };
+
+                    match write_res {
+                        Ok(true) => {
+                            if prep.was_initial {
+                                pub_slot
+                                    .video_startup_epoch
+                                    .store(prep.epoch_now, Ordering::Release);
+                            }
+                            sent += 1;
+                        }
+                        Ok(false) => {
+                            if !gop_any_written && !prep.gop_advanced {
+                                let mut vstate =
+                                    pub_slot.video_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                vstate.continuity = prep.prev_continuity;
+                                vstate.watch_epoch = prep.prev_epoch;
+                                vstate.h265_unit_id = prep.prev_h265_unit_id;
+                                pub_slot
+                                    .video_source
+                                    .store(prep.prev_source, Ordering::Release);
+                            }
+                        }
+                        Err(e) => {
+                            if !gop_any_written && !prep.gop_advanced {
+                                let mut vstate =
+                                    pub_slot.video_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                vstate.continuity = prep.prev_continuity;
+                                vstate.watch_epoch = prep.prev_epoch;
+                                vstate.h265_unit_id = prep.prev_h265_unit_id;
+                                pub_slot
+                                    .video_source
+                                    .store(prep.prev_source, Ordering::Release);
+                            }
+                            debug!(sender_id, error = %e, "router: dropping video output with write error");
+                        }
                     }
                 }
             }
@@ -2376,7 +3311,17 @@ impl Router {
                 return;
             }
         }
-        if !self.allow_video(client_id) {
+        let admission_wait = *self
+            .video_admission_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut allowed = self.allow_video(client_id);
+        let admission_deadline = Instant::now() + admission_wait;
+        while !allowed && Instant::now() < admission_deadline {
+            thread::sleep(Duration::from_millis(25));
+            allowed = self.allow_video(client_id);
+        }
+        if !allowed {
             info!(client_id, "router: video publish denied");
             return;
         }
@@ -2457,20 +3402,50 @@ impl Router {
         struct VideoReadPipeline {
             dimensions: Vp8BoundsInspector,
             encrypted_dimensions: H264BoundsInspector,
+            dispatch_vp8: Vp8BoundsInspector,
+            dispatch_recovery: bool,
             bounds_rev: u64,
             h264_frame: H264ForwardFrame,
+            h264_recovery_pending: bool,
             h265_frame: H265ForwardFrame,
-            last_codec: Option<RtpCodecCapability>,
+            h265_recovery_pending: bool,
+            last_admitted_codec: Option<RtpCodecCapability>,
+            discard_recovery_count: Arc<AtomicU64>,
         }
 
+        let mut h264_frame = H264ForwardFrame::new(encrypted);
+        if let Some(ref diag) = ingress {
+            let diag_reject = Arc::clone(diag);
+            h264_frame = h264_frame.with_on_reject(move |reason, mask| {
+                diag_reject.reject_h264(reason, mask);
+            });
+        }
+
+        let discard_recovery_count = Arc::new(AtomicU64::new(0));
         let pipeline = Arc::new(Mutex::new(VideoReadPipeline {
             dimensions: Vp8BoundsInspector::new(policy.bounds),
             encrypted_dimensions: H264BoundsInspector::new(policy.bounds, true),
+            dispatch_vp8: Vp8BoundsInspector::new(VideoBounds {
+                width: 16383,
+                height: 16383,
+            }),
+            dispatch_recovery: false,
             bounds_rev: policy.bounds_revision,
-            h264_frame: H264ForwardFrame::new(encrypted),
+            h264_frame,
+            h264_recovery_pending: false,
             h265_frame: H265ForwardFrame::new(),
-            last_codec: None,
+            h265_recovery_pending: false,
+            last_admitted_codec: None,
+            discard_recovery_count: Arc::clone(&discard_recovery_count),
         }));
+
+        let repair_peer: Option<Arc<PeerConnectionWrapper>> = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            owned_source
+                .native
+                .clone()
+                .or_else(|| st.pub_peers.get(client_id).cloned())
+        };
 
         let mut reorder = VideoReorder::new();
         let dispatch_live = Arc::clone(&live);
@@ -2492,11 +3467,16 @@ impl Router {
                       discontinuity: bool| {
                     let mut st = emit_pipe.lock().unwrap_or_else(|e| e.into_inner());
                     if discontinuity {
-                        st.h264_frame = H264ForwardFrame::new(encrypted);
-                        st.h265_frame = H265ForwardFrame::new();
-                        st.dimensions = Vp8BoundsInspector::new(
-                            emit_router.video_limits.policy_snapshot().bounds,
-                        );
+                        st.h264_frame.abort_discontinuity();
+                        st.h265_frame.abort_discontinuity();
+                        let bounds_now = emit_router.video_limits.policy_snapshot().bounds;
+                        st.dimensions = Vp8BoundsInspector::new(bounds_now);
+                        st.encrypted_dimensions = H264BoundsInspector::new(bounds_now, true);
+                        st.dispatch_vp8 = Vp8BoundsInspector::new(VideoBounds {
+                            width: 16383,
+                            height: 16383,
+                        });
+                        st.dispatch_recovery = true;
                         if let Some(ref c) = emit_gop {
                             c.invalidate();
                         }
@@ -2510,7 +3490,7 @@ impl Router {
                         st.bounds_rev = cur_policy.bounds_revision;
                         st.dimensions = Vp8BoundsInspector::new(cur_policy.bounds);
                         st.encrypted_dimensions = H264BoundsInspector::new(cur_policy.bounds, true);
-                        st.h264_frame = H264ForwardFrame::new(encrypted);
+                        st.h264_frame.reset_keep_hook();
                         st.h265_frame = H265ForwardFrame::new();
                     }
                     let mime = codec.mime_type.as_str();
@@ -2535,19 +3515,69 @@ impl Router {
                             return;
                         }
                     }
-                    if let Some(ref prev) = st.last_codec
+                    if !emit_router.set_video_codec(
+                        &emit_client,
+                        &emit_slot,
+                        &emit_rid,
+                        token,
+                        &codec,
+                    ) {
+                        st.h264_frame
+                            .quarantine(pkt.header.ssrc, pkt.header.timestamp);
+                        st.h264_recovery_pending = true;
+                        st.h265_frame
+                            .quarantine(pkt.header.ssrc, pkt.header.timestamp);
+                        st.h265_recovery_pending = true;
+                        if let Some(ref c) = emit_gop {
+                            c.invalidate();
+                        }
+                        return;
+                    }
+                    if let Some(ref prev) = st.last_admitted_codec
                         && !same_video_codec(prev, &codec)
                     {
                         if let Some(ref c) = emit_gop {
                             c.invalidate();
                         }
-                        st.h264_frame = H264ForwardFrame::new(encrypted);
-                        st.h265_frame = H265ForwardFrame::new();
+                        st.h264_frame.reset_on_codec_change();
+                        st.h265_frame.reset_on_codec_change();
+                        st.h264_recovery_pending = true;
+                        st.h265_recovery_pending = true;
                     }
-                    st.last_codec = Some(codec.clone());
+                    st.last_admitted_codec = Some(codec.clone());
 
                     if mime.eq_ignore_ascii_case(MIME_TYPE_H265) {
-                        let res = st.h265_frame.push(&pkt, enqueued_at);
+                        st.h264_frame.reset_keep_hook();
+                        st.h264_recovery_pending = false;
+                        let mut res = st.h265_frame.push(&pkt, enqueued_at);
+                        if st.dispatch_recovery && !res.packets.is_empty() {
+                            if !res.keyframe {
+                                st.discard_recovery_count
+                                    .fetch_add(res.packets.len() as u64, Ordering::Relaxed);
+                                drop(st);
+                                if let Some(ref c) = emit_gop {
+                                    c.invalidate();
+                                }
+                                if !is_video_padding(&pkt) {
+                                    emit_router.request_keyframe_with_reason(
+                                        &emit_client,
+                                        &emit_slot,
+                                        &emit_rid,
+                                        KeyframeRequestReason::H265Assembly,
+                                        true,
+                                    );
+                                }
+                                return;
+                            }
+                            st.dispatch_recovery = false;
+                        }
+                        if st.h265_recovery_pending
+                            && !res.packets.is_empty()
+                            && !is_video_padding(&pkt)
+                        {
+                            res.lost = true;
+                            st.h265_recovery_pending = false;
+                        }
                         drop(st);
                         if res.lost && !res.keyframe {
                             emit_router.request_keyframe_with_reason(
@@ -2582,8 +3612,10 @@ impl Router {
                         return;
                     }
 
+                    st.h265_frame = H265ForwardFrame::new();
+                    st.h265_recovery_pending = false;
                     if mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
-                        let res = st.h264_frame.push(&pkt, enqueued_at);
+                        let mut res = st.h264_frame.push(&pkt, enqueued_at);
                         if encrypted && !res.packets.is_empty() && !is_video_padding(&pkt) {
                             let mut admitted = false;
                             for p in &res.packets {
@@ -2610,6 +3642,34 @@ impl Router {
                                 );
                                 return;
                             }
+                        }
+                        if st.dispatch_recovery && !res.packets.is_empty() {
+                            if !res.keyframe {
+                                st.discard_recovery_count
+                                    .fetch_add(res.packets.len() as u64, Ordering::Relaxed);
+                                drop(st);
+                                if let Some(ref c) = emit_gop {
+                                    c.invalidate();
+                                }
+                                if !is_video_padding(&pkt) {
+                                    emit_router.request_keyframe_with_reason(
+                                        &emit_client,
+                                        &emit_slot,
+                                        &emit_rid,
+                                        KeyframeRequestReason::H264Assembly,
+                                        true,
+                                    );
+                                }
+                                return;
+                            }
+                            st.dispatch_recovery = false;
+                        }
+                        if st.h264_recovery_pending
+                            && !res.packets.is_empty()
+                            && !is_video_padding(&pkt)
+                        {
+                            res.lost = true;
+                            st.h264_recovery_pending = false;
                         }
                         drop(st);
                         if res.lost && !res.keyframe {
@@ -2645,6 +3705,28 @@ impl Router {
                         return;
                     }
 
+                    st.h264_frame.reset_keep_hook();
+                    st.h264_recovery_pending = false;
+                    if st.dispatch_recovery {
+                        if !mime.eq_ignore_ascii_case(MIME_TYPE_VP8)
+                            || is_video_padding(&pkt)
+                            || !st.dispatch_vp8.accept(&pkt)
+                        {
+                            st.discard_recovery_count.fetch_add(1, Ordering::Relaxed);
+                            drop(st);
+                            if !is_video_padding(&pkt) {
+                                emit_router.request_keyframe_with_reason(
+                                    &emit_client,
+                                    &emit_slot,
+                                    &emit_rid,
+                                    KeyframeRequestReason::Vp8Bounds,
+                                    true,
+                                );
+                            }
+                            return;
+                        }
+                        st.dispatch_recovery = false;
+                    }
                     drop(st);
                     emit_router.forward_video_internal(
                         &emit_client,
@@ -2663,33 +3745,75 @@ impl Router {
             ),
         );
 
-        while let Some(pkt) = track.read_rtp() {
+        let repair_poll = Duration::from_nanos(VIDEO_REPAIR_POLL as u64);
+        let mut rtt_handle: Option<(u64, VideoRepairRttHandle)> = None;
+        loop {
             if !live.load(Ordering::Acquire) {
                 break;
             }
-            let now = now_time();
-            if let Some(ref diag) = ingress {
-                diag.observe(&pkt, now);
+            let discarded = discard_recovery_count.swap(0, Ordering::Relaxed);
+            if discarded > 0 {
+                dispatch.discard_recovery(discarded as usize);
             }
-            let codec_cap = track.codec().capability;
-            let mime = codec_cap.mime_type.clone();
-            reorder.push(&pkt, &mime, now, |ordered, _| {
-                dispatch.enqueue(&ordered, &codec_cap);
-            });
+            let read_res = if reorder.pending_count() > 0 {
+                track.read_rtp_timeout(repair_poll)
+            } else {
+                match track.read_rtp() {
+                    Some(pkt) => Ok(Some(pkt)),
+                    None => Err(PeerError::Other("track closed".to_owned())),
+                }
+            };
+            let now = now_time();
+            match read_res {
+                Ok(Some(pkt)) => {
+                    if !live.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some(ref diag) = ingress {
+                        diag.observe(&pkt, now);
+                    }
+                    let codec_cap = track.codec().capability;
+                    reorder.push_formats(&pkt, codec_cap, now, |ordered, cap| {
+                        dispatch.enqueue(&ordered, &cap);
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
             if reorder.pending_count() > 0 {
-                let wait = adaptive_video_repair_wait(0);
                 let ep = reorder.epoch();
-                reorder.apply_repair_wait(ep, wait, now, now);
-                reorder.flush(now, false, |ordered, _| {
-                    dispatch.enqueue(&ordered, &codec_cap);
+                if let Some((h_ep, ref handle)) = rtt_handle {
+                    if h_ep != ep {
+                        rtt_handle = None;
+                    } else if let Some(m) = handle.try_get() {
+                        if m.rtt_ns > 0 && !m.measured_at.is_zero() {
+                            let wait = adaptive_video_repair_wait(m.rtt_ns);
+                            reorder.apply_repair_wait(ep, wait, m.measured_at, now);
+                        }
+                        rtt_handle = None;
+                    }
+                }
+                if rtt_handle.is_none()
+                    && let Some(ref peer) = repair_peer
+                    && let Some(handle) = peer.request_video_repair_rtt()
+                {
+                    rtt_handle = Some((ep, handle));
+                }
+                reorder.flush_formats(now, false, |ordered, cap| {
+                    dispatch.enqueue(&ordered, &cap);
                 });
+            } else {
+                rtt_handle = None;
             }
         }
         let end_now = now_time();
-        let fallback_codec = track.codec().capability;
-        reorder.flush(end_now, true, |ordered, _| {
-            dispatch.enqueue(&ordered, &fallback_codec);
+        reorder.flush_formats(end_now, true, |ordered, cap| {
+            dispatch.enqueue(&ordered, &cap);
         });
+        let discarded = discard_recovery_count.swap(0, Ordering::Relaxed);
+        if discarded > 0 {
+            dispatch.discard_recovery(discarded as usize);
+        }
         dispatch.finish(live.load(Ordering::Acquire));
 
         // Cleanup source & diagnostics registrations if we still own the slot.
@@ -3147,14 +4271,24 @@ impl Router {
                 return;
             }
         }
-        let write_mu_ok = self.keyframe_write_mu.lock().is_ok();
-        let _ = write_mu_ok;
-        // Run unlocked on a lightweight scoped write (non-blocking in rtc).
-        Self::write_keyframe_request(&writer, publisher_id, ssrc, ingress.as_ref(), reason);
-        self.keyframe_write_mu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&ssrc);
+        struct InflightKeyframeGuard {
+            mu: Arc<Mutex<HashSet<u32>>>,
+            ssrc: u32,
+        }
+        impl Drop for InflightKeyframeGuard {
+            fn drop(&mut self) {
+                self.mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.ssrc);
+            }
+        }
+        let mu = Arc::clone(&self.keyframe_write_mu);
+        let pub_id = publisher_id.to_owned();
+        thread::spawn(move || {
+            let _guard = InflightKeyframeGuard { mu, ssrc };
+            Self::write_keyframe_request(&writer, &pub_id, ssrc, ingress.as_ref(), reason);
+        });
     }
 
     fn write_keyframe_request(
@@ -3272,6 +4406,7 @@ impl Router {
         st.slot_epoch += 1;
         let token = st.slot_epoch;
         let live = Arc::new(AtomicBool::new(true));
+        let is_native = native.is_some();
         st.slot_claims
             .entry(client_id.to_owned())
             .or_default()
@@ -3285,7 +4420,96 @@ impl Router {
                     native,
                 },
             );
+        self.retire_other_peer_slot_locked(&mut st, client_id, key, is_native);
+        drop(st);
+        self.invalidate_voice_fanouts();
         Some((token, live))
+    }
+
+    fn retire_other_peer_slot_locked(
+        &self,
+        st: &mut RouterState,
+        publisher_id: &str,
+        keep: &str,
+        keep_is_native: bool,
+    ) {
+        let slot = keep.split(SLOT_SEP).next().unwrap_or(keep);
+        let to_retire: Vec<(String, String, bool)> = st
+            .slot_claims
+            .get(publisher_id)
+            .map(|claims| {
+                claims
+                    .iter()
+                    .filter_map(|(key, claim)| {
+                        if key == keep || claim.native.is_some() == keep_is_native {
+                            return None;
+                        }
+                        let (claim_slot, rid, is_video) = match key.split_once(SLOT_SEP) {
+                            Some((s, r)) => (s, r, true),
+                            None => (key.as_str(), "", false),
+                        };
+                        if claim_slot != slot {
+                            return None;
+                        }
+                        let declared = if claim.native.is_some() {
+                            st.native_slots.get(publisher_id)
+                        } else {
+                            st.track_slots.get(publisher_id)
+                        };
+                        if declared
+                            .and_then(|m| m.get(&claim.track_id))
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            return None;
+                        }
+                        Some((key.clone(), rid.to_owned(), is_video))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (key, rid, is_video) in to_retire {
+            if let Some(claims) = st.slot_claims.get_mut(publisher_id)
+                && let Some(claim) = claims.remove(&key)
+            {
+                claim.live.store(false, Ordering::Release);
+            }
+            if !is_video {
+                continue;
+            }
+            let mut removed_ssrc = 0u32;
+            if let Some(by_slot) = st.video_sources.get_mut(publisher_id) {
+                if let Some(sources) = by_slot.get_mut(slot) {
+                    if let Some(s) = sources.remove(&rid) {
+                        removed_ssrc = s;
+                    }
+                    if sources.is_empty() {
+                        by_slot.remove(slot);
+                    }
+                }
+                if by_slot.is_empty() {
+                    st.video_sources.remove(publisher_id);
+                }
+            }
+            if removed_ssrc != 0 {
+                self.forget_keyframe_source_locked(st, removed_ssrc);
+            }
+            if let Some(seen) = st.video_seen.get_mut(&VideoSourceRef {
+                publisher: publisher_id.to_owned(),
+                slot: slot.to_owned(),
+            }) {
+                seen.remove(&rid);
+            }
+            let ingress_key = VideoIngressKey {
+                publisher: publisher_id.to_owned(),
+                slot: slot.to_owned(),
+                rid,
+            };
+            st.video_ingress.remove(&ingress_key);
+            if let Some(cache) = st.gop_caches.remove(&ingress_key) {
+                cache.invalidate();
+            }
+        }
     }
 
     fn release_slot(&self, client_id: &str, key: &str, token: u64) {
@@ -3355,6 +4579,19 @@ impl Router {
         let cfg_active = st.whispers.get(sender_id).is_some_and(|c| c.active);
         let is_whisper =
             slot == SLOT_MIC && echo.whisper_active(sender_id, cfg_active, &st.client_chan);
+        let source_epoch = st
+            .slot_claims
+            .get(sender_id)
+            .and_then(|m| m.get(slot))
+            .map_or(0, |c| c.token);
+        let whisper_revision = if slot == SLOT_MIC && st.whispers.contains_key(sender_id) {
+            ws.scope_of(sender_id).map_or_else(
+                || st.whispers.get(sender_id).map_or(0, |c| c.revision),
+                |s| s.revision,
+            )
+        } else {
+            0
+        };
         let mut delivery = MediaDelivery {
             source_live: None,
             sender_id: sender_id.to_owned(),
@@ -3364,14 +4601,14 @@ impl Router {
             slot: slot.to_owned(),
             whisper: is_whisper,
             tap,
-            source_epoch: 0,
-            whisper_revision: if is_whisper {
-                ws.scope_of(sender_id).map_or(0, |s| s.revision)
-            } else {
-                0
-            },
+            source_epoch,
+            whisper_revision,
             echo_epoch: echo.member_epoch(sender_id),
-            codec: String::new(),
+            codec: if slot_is_video(slot) == Some(false) {
+                MIME_TYPE_OPUS.to_owned()
+            } else {
+                String::new()
+            },
             publication: 0,
             watch_epoch: 0,
         };
@@ -3390,33 +4627,125 @@ impl Router {
         guard: Option<MediaGuard>,
         policy_revision: u64,
     ) -> MediaCommit {
-        let d_clone = delivery.clone();
-        // Capture current scope validity checks cleanly.
-        let echo_ok = self
-            .echo_scope
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .echo_allowed(&d_clone);
-        let whisper_ok = self
-            .whisper_scope
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .whisper_allowed(&d_clone);
-        let policy_ok =
-            policy_revision == 0 || self.video_limits.policy_snapshot().revision == policy_revision;
-        let _ = MediaScopeMode::Wait;
+        self.media_commit_with_mode(delivery, guard, policy_revision, MediaScopeMode::Try)
+    }
 
-        build_media_commit(d_clone, guard, move |del, write| {
-            if !echo_ok || !whisper_ok || !policy_ok {
-                return Ok(());
+    fn media_admit(
+        &self,
+        delivery: &MediaDelivery,
+        guard: Option<MediaGuard>,
+        policy_revision: u64,
+    ) -> MediaCommit {
+        self.media_commit_with_mode(delivery, guard, policy_revision, MediaScopeMode::Wait)
+    }
+
+    fn media_commit_with_mode(
+        &self,
+        delivery: &MediaDelivery,
+        guard: Option<MediaGuard>,
+        policy_revision: u64,
+        mode: MediaScopeMode,
+    ) -> MediaCommit {
+        let echo_scope = Arc::clone(&self.echo_scope);
+        let whisper_scope = Arc::clone(&self.whisper_scope);
+        let watch_mgr = Arc::clone(&self.watch_mgr);
+        let video_limits = Arc::clone(&self.video_limits);
+
+        build_media_commit(delivery.clone(), guard, move |del, write| {
+            let is_video = del.slot == SLOT_CAM || del.slot == SLOT_SCREEN;
+            if is_video {
+                let mut res = Ok(());
+                let _ = video_limits.try_with_policy_revision(policy_revision, || {
+                    let (_, r) = run_media_scope_gate(
+                        &echo_scope,
+                        &whisper_scope,
+                        &watch_mgr,
+                        del,
+                        mode,
+                        &mut *write,
+                    );
+                    res = r;
+                });
+                res
+            } else {
+                let (_, r) = run_media_scope_gate(
+                    &echo_scope,
+                    &whisper_scope,
+                    &watch_mgr,
+                    del,
+                    mode,
+                    &mut *write,
+                );
+                r
             }
-            if let Some(ref live) = del.source_live
-                && !live.load(Ordering::Acquire)
-            {
-                return Ok(());
-            }
-            write()
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_media_ticket(
+        &self,
+        delivery: &MediaDelivery,
+        guard: Option<MediaGuard>,
+        policy_revision: u64,
+        video_source: u32,
+        video_rid: &str,
+        timing_ssrc: u32,
+        timing_timestamp: u32,
+    ) -> MediaTicket {
+        let echo_scope = Arc::clone(&self.echo_scope);
+        let whisper_scope = Arc::clone(&self.whisper_scope);
+        let watch_mgr = Arc::clone(&self.watch_mgr);
+        let scope_check: ScopeCheckFn = Arc::new(move |del, mode, commit| {
+            let sc_mode = match mode {
+                EgressScopeMode::Try => MediaScopeMode::Try,
+                EgressScopeMode::Wait => MediaScopeMode::Wait,
+            };
+            let (busy, _) = run_media_scope_gate(
+                &echo_scope,
+                &whisper_scope,
+                &watch_mgr,
+                del,
+                sc_mode,
+                || {
+                    commit();
+                    Ok(())
+                },
+            );
+            busy
+        });
+        let video_limits = Arc::clone(&self.video_limits);
+        let policy_check: PolicyCheckFn =
+            Arc::new(
+                move |rev, commit| match video_limits.try_with_policy_revision(rev, commit) {
+                    Some(true) => PolicyCheckOutcome::Allowed,
+                    Some(false) => PolicyCheckOutcome::RevisionMismatch,
+                    None => PolicyCheckOutcome::Busy,
+                },
+            );
+        let guard_fn: Option<MediaGuardFn> = guard.map(|g| {
+            Arc::new(move |del: &MediaDelivery, commit: &mut dyn FnMut()| {
+                let _ = g(del, &mut || {
+                    commit();
+                    Ok(())
+                });
+            }) as MediaGuardFn
+        });
+        MediaTicket {
+            id: 0,
+            expires: Time::default(),
+            delivery: delivery.clone(),
+            guard: guard_fn,
+            scope_check: Some(scope_check),
+            policy_check: Some(policy_check),
+            source_timing: Some(Arc::clone(&self.source_timing)),
+            video_revision: policy_revision,
+            csrc: Vec::new(),
+            video_source,
+            video_rid: video_rid.to_owned(),
+            video_media: false,
+            timing_ssrc,
+            timing_timestamp,
+        }
     }
 
     fn mark_video_seen(&self, sender_id: &str, slot: &str, rid: &str, pkt: &RtpPacket, now: Time) {
@@ -3507,11 +4836,19 @@ impl Router {
             publisher: publisher.to_owned(),
             slot: slot.to_owned(),
         });
-        let pref = st
-            .layer_prefs
-            .get(subscriber)
-            .map(String::as_str)
-            .unwrap_or("h");
+        let stream_pref = self
+            .watch_mgr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream_layer_pref(subscriber, publisher, slot);
+        let pref = if !stream_pref.is_empty() {
+            stream_pref.as_str()
+        } else {
+            st.layer_prefs
+                .get(subscriber)
+                .map(String::as_str)
+                .unwrap_or("h")
+        };
         let now = now_time();
         for &candidate in layer_fallback(pref) {
             if !src.contains_key(candidate) {
@@ -3548,27 +4885,59 @@ impl Router {
     }
 }
 
-fn translate_video_packet(
-    continuity: &mut VideoContinuity,
-    mime: &str,
-    pkt: &RtpPacket,
-    now: Time,
-    frame_start: bool,
-    hevc_unit: Option<&[RtpPacket]>,
-) -> Option<RtpPacket> {
-    if mime.eq_ignore_ascii_case(MIME_TYPE_H265) {
-        if let Some(unit) = hevc_unit {
-            let _ = h265_unit_vcl_type(unit);
-            if !continuity.begin_h265_frame(unit, frame_start) {
-                return None;
-            }
+fn run_media_scope_gate<F>(
+    echo_scope: &RwLock<EchoScope>,
+    whisper_scope: &RwLock<WhisperScopeTable>,
+    watch_mgr: &RwLock<VideoWatchManager>,
+    delivery: &MediaDelivery,
+    mode: MediaScopeMode,
+    write: F,
+) -> (bool, Result<(), MediaWriteError>)
+where
+    F: FnOnce() -> Result<(), MediaWriteError>,
+{
+    let echo_guard = match mode {
+        MediaScopeMode::Wait => echo_scope.read().unwrap_or_else(|e| e.into_inner()),
+        MediaScopeMode::Try => match echo_scope.try_read() {
+            Ok(g) => g,
+            Err(_) => return (true, Ok(())),
+        },
+    };
+    let whisper_guard = match mode {
+        MediaScopeMode::Wait => whisper_scope.read().unwrap_or_else(|e| e.into_inner()),
+        MediaScopeMode::Try => match whisper_scope.try_read() {
+            Ok(g) => g,
+            Err(_) => return (true, Ok(())),
+        },
+    };
+    let echo_self = delivery.sender_id == delivery.recipient_id && delivery.echo_epoch != 0;
+    let watch_gate = |del: &MediaDelivery,
+                      m: MediaScopeMode,
+                      run: &mut dyn FnMut() -> Result<(), MediaWriteError>|
+     -> (bool, Result<(), MediaWriteError>) {
+        if echo_self {
+            return (false, run());
         }
-        continuity.translate_h265(pkt, now, frame_start)
-    } else if mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
-        continuity.translate_h264(pkt, now, frame_start)
-    } else {
-        continuity.translate(pkt, now)
-    }
+        let wm = match m {
+            MediaScopeMode::Wait => watch_mgr.read().unwrap_or_else(|e| e.into_inner()),
+            MediaScopeMode::Try => match watch_mgr.try_read() {
+                Ok(g) => g,
+                Err(_) => return (true, Ok(())),
+            },
+        };
+        if !wm.watch_allowed(del) {
+            return (false, Ok(()));
+        }
+        (false, run())
+    };
+    gated_media_scope(
+        &echo_guard,
+        &whisper_guard,
+        watch_gate,
+        delivery,
+        mode,
+        write,
+    )
 }
 
 fn publisher_slots_locked(st: &RouterState, publisher_id: &str) -> Vec<String> {
@@ -3677,9 +5046,7 @@ fn wait_wake(wake: &(Mutex<u64>, Condvar), seq_before: u64, pc: &PeerConnectionW
 
 fn flush_track_removals(removals: Vec<PendingTrackRemoval>) {
     for r in removals {
-        if let Some(ref egress) = r.slot.egress {
-            egress.stop();
-        }
+        r.slot.stop_egress();
         if let Some(ref pc) = r.pc {
             pc.remove_sender(r.slot.sender_id);
         }

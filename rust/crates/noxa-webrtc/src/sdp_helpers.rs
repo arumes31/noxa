@@ -541,31 +541,57 @@ pub fn candidate_ip(candidate: &str) -> Option<IpAddr> {
 }
 
 /// Extracts `(local_ufrag, remote_ufrag)` from the USERNAME attribute of a
-/// STUN Binding Request (RFC 5389 / RFC 8445).
+/// STUN Binding Request (`0x0001`) or Binding Response (`0x0101`)
+/// (RFC 5389 / RFC 8445).
 pub fn stun_username(datagram: &[u8]) -> Option<(&str, &str)> {
-    // STUN header is 20 bytes: type 0x0001 (Binding Request), magic cookie 0x2112A442.
+    // STUN header is 20 bytes: type 0x0001 (Binding Request) or 0x0101
+    // (Binding Response), magic cookie 0x2112A442.
     if datagram.len() < 20
-        || datagram[0] != 0x00
-        || datagram[1] != 0x01
+        || !matches!((datagram[0], datagram[1]), (0x00, 0x01) | (0x01, 0x01))
         || datagram[4..8] != [0x21, 0x12, 0xA4, 0x42]
     {
         return None;
     }
     let msg_len = u16::from_be_bytes([datagram[2], datagram[3]]) as usize;
-    let end = (20 + msg_len).min(datagram.len());
+    if !msg_len.is_multiple_of(4) || 20 + msg_len > datagram.len() {
+        return None;
+    }
+    let body = &datagram[..20 + msg_len];
     let mut at = 20;
-    while at + 4 <= end {
-        let attr_type = u16::from_be_bytes([datagram[at], datagram[at + 1]]);
-        let attr_len = u16::from_be_bytes([datagram[at + 2], datagram[at + 3]]) as usize;
-        let value = datagram.get(at + 4..at + 4 + attr_len)?;
+    while at + 4 <= body.len() {
+        let attr_type = u16::from_be_bytes([body[at], body[at + 1]]);
+        let attr_len = u16::from_be_bytes([body[at + 2], body[at + 3]]) as usize;
+        let value_end = at.checked_add(4)?.checked_add(attr_len)?;
+        let value = body.get(at + 4..value_end)?;
         if attr_type == 0x0006 {
             let text = std::str::from_utf8(value).ok()?;
             let (local, remote) = text.split_once(':')?;
             return Some((local, remote));
         }
-        at += 4 + attr_len.div_ceil(4) * 4;
+        let padded = attr_len.checked_add(3)? & !3;
+        at = at.checked_add(4)?.checked_add(padded)?;
     }
     None
+}
+
+/// Removes embedded `a=candidate:` lines whose IP address is rejected by
+/// `permits`, preserving original line endings.
+pub fn filter_sdp_candidates<F>(sdp: &str, mut permits: F) -> String
+where
+    F: FnMut(IpAddr) -> bool,
+{
+    let mut out = String::with_capacity(sdp.len());
+    for raw in sdp.split_inclusive('\n') {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("a=candidate:")
+            && let Some(ip) = candidate_ip(trimmed)
+            && !permits(ip)
+        {
+            continue;
+        }
+        out.push_str(raw);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -730,4 +756,52 @@ fn video_formats(media: &SdpMediaSection) -> Vec<String> {
         formats.push(entry);
     }
     formats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_stun(msg_type: [u8; 2], declared_len: u16, attrs: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 + attrs.len());
+        out.extend_from_slice(&msg_type);
+        out.extend_from_slice(&declared_len.to_be_bytes());
+        out.extend_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        out.extend_from_slice(&[0x55u8; 12]);
+        out.extend_from_slice(attrs);
+        out
+    }
+
+    #[test]
+    fn stun_username_bounds_and_request_response_support() {
+        // Valid Binding Request (0x0001) and Binding Response (0x0101)
+        let mut attr = vec![0x00, 0x06, 0x00, 0x09];
+        attr.extend_from_slice(b"loc1:rem1");
+        attr.extend_from_slice(&[0, 0, 0]); // pad to 4 bytes -> 16 bytes total
+        assert_eq!(
+            stun_username(&build_stun([0x00, 0x01], 16, &attr)),
+            Some(("loc1", "rem1"))
+        );
+        assert_eq!(
+            stun_username(&build_stun([0x01, 0x01], 16, &attr)),
+            Some(("loc1", "rem1"))
+        );
+
+        // Truncated datagram: declared msg_len > available bytes -> None
+        assert_eq!(stun_username(&build_stun([0x00, 0x01], 24, &attr)), None);
+        // Unaligned msg_len (not multiple of 4) -> None
+        assert_eq!(stun_username(&build_stun([0x00, 0x01], 13, &attr)), None);
+        // Attribute extending past declared msg_len even if trailing bytes exist -> None
+        assert_eq!(stun_username(&build_stun([0x00, 0x01], 8, &attr)), None);
+        // Unsupported STUN type (Indication 0x0011) -> None
+        assert_eq!(stun_username(&build_stun([0x00, 0x11], 16, &attr)), None);
+    }
+
+    #[test]
+    fn filter_sdp_candidates_strips_disallowed_ips() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 udp 2122260223 169.254.169.254 5000 typ host\r\na=candidate:2 1 udp 2122260223 203.0.113.10 5001 typ host\r\n";
+        let filtered = filter_sdp_candidates(sdp, |ip| !ip.to_string().starts_with("169.254."));
+        assert!(!filtered.contains("169.254.169.254"));
+        assert!(filtered.contains("203.0.113.10"));
+    }
 }
