@@ -1,0 +1,25 @@
+[package]
+name = "noxa-cmd-signrelease"
+description = "CLI that generates, signs and verifies detached Ed25519 release signatures (port of cmd/signrelease)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT OR Apache-2.0.
+base64 = "0.23.1"
+# BSD-3-Clause; Ed25519 key generation and signing.
+ed25519-dalek = "3.0.0"
+# MIT OR Apache-2.0; OS CSPRNG for key generation.
+getrandom = "0.4"
+# Apache-2.0 OR MIT; zeroize decoded private key material.
+zeroize = "1.9"
+noxa-gocompat-base64 = { path = "../noxa-gocompat-base64" }
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+noxa-gocompat-strings = { path = "../noxa-gocompat-strings" }
+noxa-update = { path = "../noxa-update" }
+
+[lints]
+workspace = true

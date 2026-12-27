@@ -1,0 +1,10 @@
+err		usage: mkpatch -old OLD -new NEW -out PATCH
+err	-old,a	usage: mkpatch -old OLD -new NEW -out PATCH
+err	-old,a,-new,b,-out,c,extra	usage: mkpatch -old OLD -new NEW -out PATCH
+err	-unknown	flag provided but not defined: -unknown
+err	-old	flag needs an argument: -old
+patch	small	120	hello world v1!!	120	hello world v2!!	ok
+patch	identical	100	unchanged payload 0123456789	100	unchanged payload 0123456789	ok
+patch	grow	1	a	100	brand new executable bytes 0123456789	ok
+patch	shrink	200	previous executable bytes 0123456789	64	smaller new bytes 0123456789	ok
+tiny_err	verify patch: apply patch:

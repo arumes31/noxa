@@ -1,0 +1,8 @@
+err		extra	unexpected argument "extra"
+err		-unknown	flag provided but not defined: -unknown
+err		-in	flag needs an argument: -in
+err		-in,@MANIFEST,-out,@SIG	NOXA_UPDATE_SIGNING_KEY is not configured
+err	not-base64!	-in,@MANIFEST,-out,@SIG	decode NOXA_UPDATE_SIGNING_KEY: illegal base64 data at input byte 3
+err	AAAA	-in,@MANIFEST,-out,@SIG	NOXA_UPDATE_SIGNING_KEY must decode to a 32-byte seed or 64-byte private key
+err	KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=	-in,@MANIFEST,-out,@SIG,-version,0.7.8	signed manifest version "0.7.7" does not match release "0.7.8"
+sign_verify	0.7.7	9VDw7AGS7FH4gVHk9A3QCOVTGYM2FaaQJXbcPJHfqQCA3BqdrHxNb6jnjNvCkkzkbsMmwoFE8WHKXpm31+r4DA==	ok

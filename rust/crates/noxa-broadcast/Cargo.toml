@@ -1,0 +1,26 @@
+[package]
+name = "noxa-broadcast"
+description = "Channel-tree snapshots and non-blocking per-client broadcast fan-out (port of internal/broadcast)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT OR Apache-2.0.
+serde = { version = "1", features = ["derive"] }
+# MIT; bounded per-client outbound channels and overflow watcher.
+tokio = { version = "1.55.0", features = ["macros", "rt", "sync", "time"] }
+# MIT; debug/warn logging.
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+noxa-authorization = { path = "../noxa-authorization" }
+noxa-gocompat-json = { path = "../noxa-gocompat-json" }
+noxa-state = { path = "../noxa-state" }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

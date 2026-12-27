@@ -1,0 +1,15 @@
+[package]
+name = "noxa-cmd-mkpatch"
+description = "CLI that writes and self-verifies binary delta update patches (port of cmd/mkpatch)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-gocompat-filepath = { path = "../noxa-gocompat-filepath" }
+noxa-updatepatch = { path = "../noxa-updatepatch" }
+
+[lints]
+workspace = true
