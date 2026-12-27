@@ -411,9 +411,20 @@ pub type MediaGuardFn = Arc<dyn Fn(&MediaDelivery, &mut dyn FnMut()) + Send + Sy
 pub type ScopeCheckFn =
     Arc<dyn Fn(&MediaDelivery, EgressScopeMode, &mut dyn FnMut()) -> bool + Send + Sync>;
 
-/// Policy revision checker: returns `Ok(true)` if revision matches,
-/// `Ok(false)` if mismatched, or `Err(())` if policy lock is contended/busy.
-pub type PolicyCheckFn = Arc<dyn Fn(u64) -> Result<bool, ()> + Send + Sync>;
+/// Result of a scoped video policy lease check (`media_egress.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyCheckOutcome {
+    Allowed,
+    Busy,
+    RevisionMismatch,
+}
+
+/// Scoped video policy lease callback: tries to acquire the video policy read
+/// lock, verifies `video_revision`, and invokes `commit` while holding that
+/// lock. Returns [`PolicyCheckOutcome::Allowed`] if `commit` was invoked,
+/// [`PolicyCheckOutcome::Busy`] if the policy lock is contended, or
+/// [`PolicyCheckOutcome::RevisionMismatch`] if the revision changed.
+pub type PolicyCheckFn = Arc<dyn Fn(u64, &mut dyn FnMut()) -> PolicyCheckOutcome + Send + Sync>;
 
 /// Per-packet authorization ticket (`media_egress.go:mediaTicket`).
 #[derive(Clone, Default)]
@@ -704,7 +715,13 @@ impl MediaEgressStream {
         let mut delay = MEDIA_SOCKET_WRITE_TIMEOUT;
         let mut failures = 0u32;
         if !is_timeout {
-            failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+            let prev = self
+                .failures
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_add(1))
+                })
+                .unwrap_or(u32::MAX);
+            failures = prev.saturating_add(1);
             for _ in 1..failures {
                 if delay >= MEDIA_EGRESS_RETRY_MAX {
                     break;
@@ -718,13 +735,30 @@ impl MediaEgressStream {
 
     /// Performs terminal ticket/policy/scope/expiry recheck, restores original
     /// CSRCs, invokes `writer`, records diagnostics/timing, and applies backoff
-    /// on write errors (`media_egress.go:writeResultKind`).
+    /// on write errors using a fixed timestamp `now` (`media_egress.go:writeResultKind`).
     pub fn write_result_kind<W>(
         &self,
         header: &RtpHeader,
         payload: &[u8],
         kind: MediaPacketKind,
         now: Time,
+        writer: W,
+    ) -> EgressWriteResult
+    where
+        W: FnMut(&RtpHeader, &[u8]) -> Result<usize, WriteErrorKind>,
+    {
+        self.write_result_kind_with_clock(header, payload, kind, &|| now, writer)
+    }
+
+    /// Like [`Self::write_result_kind`], sampling `now_fn` before and after
+    /// `writer` so blocking transport writes measure expiry, diagnostics, and
+    /// backoff cooldowns against fresh post-write time.
+    pub fn write_result_kind_with_clock<W>(
+        &self,
+        header: &RtpHeader,
+        payload: &[u8],
+        kind: MediaPacketKind,
+        now_fn: &dyn Fn() -> Time,
         mut writer: W,
     ) -> EgressWriteResult
     where
@@ -772,86 +806,92 @@ impl MediaEgressStream {
 
         let mut run_write = || {
             reason = MediaTerminalDropReason::ScopeDeclined;
-            if (ticket.delivery.slot == SLOT_CAM || ticket.delivery.slot == SLOT_SCREEN)
-                && let Some(ref policy_check) = ticket.policy_check
-            {
-                match policy_check(ticket.video_revision) {
-                    Err(()) => {
-                        reason = MediaTerminalDropReason::PolicyBusy;
+            let mut run_scoped = || {
+                let mut commit = || {
+                    let life = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+                    if !life.active {
+                        reason = MediaTerminalDropReason::InactiveStream;
                         return;
                     }
-                    Ok(false) => {
-                        reason = MediaTerminalDropReason::PolicyRevision;
+                    let current = {
+                        let ring = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+                        ring.tickets
+                            .get(&id)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &entry))
+                    };
+                    if !current {
+                        reason = MediaTerminalDropReason::MissingTicket;
                         return;
                     }
-                    Ok(true) => {}
-                }
-            }
-
-            let mut commit = || {
-                let life = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
-                if !life.active {
-                    reason = MediaTerminalDropReason::InactiveStream;
-                    return;
-                }
-                let current = {
-                    let ring = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
-                    ring.tickets
-                        .get(&id)
-                        .is_some_and(|cur| Arc::ptr_eq(cur, &entry))
-                };
-                if !current {
-                    reason = MediaTerminalDropReason::MissingTicket;
-                    return;
-                }
-                if now >= ticket.expires {
-                    reason = MediaTerminalDropReason::ExpiredTicket;
-                    return;
-                }
-                reason = MediaTerminalDropReason::Unclassified;
-                if let Some(ref live) = ticket.delivery.source_live
-                    && !live.load(Ordering::Relaxed)
-                {
-                    reason = MediaTerminalDropReason::ScopeDeclined;
-                    return;
-                }
-                let mut out = header.clone();
-                out.csrc = ticket.csrc.clone();
-                match writer(&out, payload) {
-                    Ok(n) => {
-                        written_bytes = n;
-                        if n > 0 {
-                            self.written.fetch_add(1, Ordering::Relaxed);
-                            let total_size =
-                                out.marshal_size() + payload.len() + usize::from(out.padding_size);
-                            self.observe_video_kind(&out, total_size, &entry, now, kind);
-                            if kind == MediaPacketKind::Primary && out.ssrc == self.output_ssrc() {
-                                self.timing.observe_sent(
-                                    &out,
-                                    payload.len(),
-                                    &ticket.delivery.sender_id,
-                                    ticket.timing_ssrc,
-                                    ticket.timing_timestamp,
-                                    ticket.video_revision,
-                                    ticket.source_timing.as_deref(),
-                                    now,
-                                );
+                    if now_fn() >= ticket.expires {
+                        reason = MediaTerminalDropReason::ExpiredTicket;
+                        return;
+                    }
+                    reason = MediaTerminalDropReason::Unclassified;
+                    if let Some(ref live) = ticket.delivery.source_live
+                        && !live.load(Ordering::Relaxed)
+                    {
+                        reason = MediaTerminalDropReason::ScopeDeclined;
+                        return;
+                    }
+                    let mut out = header.clone();
+                    out.csrc = ticket.csrc.clone();
+                    match writer(&out, payload) {
+                        Ok(n) => {
+                            written_bytes = n;
+                            if n > 0 {
+                                self.written.fetch_add(1, Ordering::Relaxed);
+                                let post_now = now_fn();
+                                let total_size = out.marshal_size()
+                                    + payload.len()
+                                    + usize::from(out.padding_size);
+                                self.observe_video_kind(&out, total_size, &entry, post_now, kind);
+                                if kind == MediaPacketKind::Primary
+                                    && out.ssrc == self.output_ssrc()
+                                {
+                                    self.timing.observe_sent(
+                                        &out,
+                                        payload.len(),
+                                        &ticket.delivery.sender_id,
+                                        ticket.timing_ssrc,
+                                        ticket.timing_timestamp,
+                                        ticket.video_revision,
+                                        ticket.source_timing.as_deref(),
+                                        post_now,
+                                    );
+                                }
                             }
                         }
+                        Err(err) => {
+                            output_error = Some(err);
+                        }
                     }
-                    Err(err) => {
-                        output_error = Some(err);
+                };
+
+                if let Some(ref scope_check) = ticket.scope_check {
+                    let busy = scope_check(&ticket.delivery, EgressScopeMode::Try, &mut commit);
+                    if busy {
+                        reason = MediaTerminalDropReason::ScopeBusy;
                     }
+                } else {
+                    commit();
                 }
             };
 
-            if let Some(ref scope_check) = ticket.scope_check {
-                let busy = scope_check(&ticket.delivery, EgressScopeMode::Try, &mut commit);
-                if busy {
-                    reason = MediaTerminalDropReason::ScopeBusy;
+            if (ticket.delivery.slot == SLOT_CAM || ticket.delivery.slot == SLOT_SCREEN)
+                && let Some(ref policy_check) = ticket.policy_check
+            {
+                match policy_check(ticket.video_revision, &mut run_scoped) {
+                    PolicyCheckOutcome::Busy => {
+                        reason = MediaTerminalDropReason::PolicyBusy;
+                    }
+                    PolicyCheckOutcome::RevisionMismatch => {
+                        reason = MediaTerminalDropReason::PolicyRevision;
+                    }
+                    PolicyCheckOutcome::Allowed => {}
                 }
             } else {
-                commit();
+                run_scoped();
             }
         };
 
@@ -867,7 +907,7 @@ impl MediaEgressStream {
             let is_timeout =
                 err == WriteErrorKind::Timeout || (voice && err == WriteErrorKind::TransientBuffer);
             if !is_timeout || !voice {
-                let _ = self.back_off(is_timeout, now);
+                let _ = self.back_off(is_timeout, now_fn());
             }
         } else if written_bytes > 0 {
             self.failures.store(0, Ordering::Relaxed);
@@ -922,5 +962,24 @@ impl MediaEgressStream {
                 .unwrap_or_else(|e| e.into_inner());
             d.observe_repair(&mut repair_state, now);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn back_off_saturates_at_u32_max_without_wrapping() {
+        let base = Time::from_unix(1_000, 0);
+        let reg = Arc::new(MediaEgressRegistry::new());
+        let stream = MediaEgressStream::new(reg);
+        stream.failures.store(u32::MAX, Ordering::Relaxed);
+        let (failures, active) = stream.back_off(false, base);
+        assert!(active);
+        assert_eq!(failures, u32::MAX);
+        assert_eq!(stream.failures.load(Ordering::Relaxed), u32::MAX);
+        let life = stream.lifecycle.read().unwrap();
+        assert_eq!(life.retry_after, base.add(MEDIA_EGRESS_RETRY_MAX));
     }
 }

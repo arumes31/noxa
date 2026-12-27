@@ -56,10 +56,10 @@ pub use media_egress::{
     EgressScopeMode, EgressWriteResult, MEDIA_AUDIO_TICKET_COUNT, MEDIA_EGRESS_RETRY_MAX,
     MEDIA_TICKET_COUNT, MEDIA_TICKET_LIFETIME, MEDIA_VIDEO_TICKET_LIFETIME, MediaDelivery,
     MediaEgressRegistry, MediaEgressStream, MediaGuardFn, MediaPacketKind,
-    MediaTerminalDropCounters, MediaTerminalDropReason, MediaTicket, ScopeCheckFn,
-    VideoH264RejectDiagnostics, VideoPacerDiagnostics, VideoRepairTicketDiagnostic,
-    VideoRtxRepairDiagnostics, VideoStageCounter, VideoStageSnapshot, VideoTerminalDropDiagnostics,
-    VideoTerminalDropReasons, WriteErrorKind,
+    MediaTerminalDropCounters, MediaTerminalDropReason, MediaTicket, PolicyCheckFn,
+    PolicyCheckOutcome, ScopeCheckFn, VideoH264RejectDiagnostics, VideoPacerDiagnostics,
+    VideoRepairTicketDiagnostic, VideoRtxRepairDiagnostics, VideoStageCounter, VideoStageSnapshot,
+    VideoTerminalDropDiagnostics, VideoTerminalDropReasons, WriteErrorKind,
 };
 pub use media_pacer::{
     MEDIA_AUDIO_BUSY_RETRY, MEDIA_AUDIO_BYTES, MEDIA_AUDIO_LIFETIME, MEDIA_AUDIO_PACKETS,

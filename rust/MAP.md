@@ -636,7 +636,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `video_watch` + startup sequencing) with zero `unsafe` and zero `ring`, using
   wire-compatible crate-owned RTP/RTCP structs without `rtc` or Pion
   interceptor dependencies. Times use `noxa-gocompat-time::Time` (nanosecond
-  precision without monotonic clock readings); `SourceTimingTable` identifies
+  precision without monotonic clock readings; `claim_keyframe_request`
+  intentionally guards backwards clock steps by bypassing throttling and
+  evicting future entries); `SourceTimingTable` identifies
   bound owners with an opaque non-zero `u64` token in place of Go's `any`;
   `MediaPacer` supports both deterministic manual stepping (`new_manual`) and
   background `std::thread` + `Condvar` workers (`new`) cleanly joined on
@@ -720,7 +722,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `internal/nativesender/` | 495 | C | part (34 lines): live rtc WebRTC PeerConnection, GCC bandwidth estimator and ICE/DTLS transport wait for internal/webrtc/ |
 | 3 | `internal/nativesender/sendertest/` | 194 | C | part (11 lines): live rtc loopback PeerConnection waits for internal/webrtc/ |
 | 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
-| 3 | `internal/webrtc/` | 13709 | C | part (111 lines): live rtc PeerConnection, Engine, Router fanout, and Voice peer wiring wait for Wave 3E-2 |
+| 3 | `internal/webrtc/` | 13709 | C | part (129 lines): live rtc PeerConnection, Engine, Router fanout, and Voice peer wiring wait for Wave 3E-2 |
 | 4 | `internal/recorder/` | 2672 | - | todo |
 | 4 | `internal/store/` | 9287 | C | part (181 lines): domain repository queries (users, channels, chat, chatkeys, conversations, devices, device_messages, device_trust, discussions, files, bans, complaints, custom, echo_channel, home_channels, olm_*, passkeys, polls, prekeys, push, retention, role_*, traffic, webhooks, audit reads/writes, and spool methods) wait for Wave 3D-2 |
 | 5 | `cmd/migrate/` | 94 | C | golden (13 lines) |

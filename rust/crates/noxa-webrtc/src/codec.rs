@@ -334,6 +334,11 @@ impl Vp8BoundsInspector {
     }
 
     pub fn accept(&mut self, pkt: &RtpPacket) -> bool {
+        if self.bounds.validate().is_err() {
+            self.known = false;
+            self.frame = false;
+            return false;
+        }
         if self.stale(pkt) {
             return false;
         }
@@ -642,6 +647,7 @@ pub struct H264AccessUnit {
 /// Parses and validates a Constrained Baseline H.264 SPS against `bounds`
 /// (`h264_bounds.go`).
 pub fn parse_h264_sps(nal: &[u8], bounds: VideoBounds) -> Result<(u32, H264Sps), H264BoundsError> {
+    bounds.validate().map_err(|_| H264BoundsError)?;
     if nal.len() < 5
         || nal.len() > H264_PARAMETER_BYTES
         || nal[0] & 0x80 != 0
@@ -744,7 +750,12 @@ pub fn parse_h264_sps(nal: &[u8], bounds: VideoBounds) -> Result<(u32, H264Sps),
 
 /// Parses and validates a Constrained Baseline H.264 PPS (`h264_syntax.go`).
 pub fn parse_h264_pps(nal: &[u8]) -> Result<(u32, H264Pps), H264BoundsError> {
-    if nal.len() < 2 || nal.len() > H264_PARAMETER_BYTES || nal[0] & 0x60 == 0 {
+    if nal.len() < 2
+        || nal.len() > H264_PARAMETER_BYTES
+        || nal[0] & 0x80 != 0
+        || (nal[0] & 31) != 8
+        || nal[0] & 0x60 == 0
+    {
         return Err(H264BoundsError);
     }
     let rbsp = h264_emulation_prevention_remove(&nal[1..]);
@@ -956,6 +967,9 @@ impl H264BoundsInspector {
         packet: Option<&RtpPacket>,
         now: Time,
     ) -> Result<Option<H264AccessUnit>, H264BoundsError> {
+        if self.bounds.validate().is_err() {
+            return self.reject();
+        }
         let Some(packet) = packet else {
             return self.reject();
         };
@@ -1600,7 +1614,9 @@ impl AudioContinuity {
             let elapsed = now.sub(self.last).max(0) as u64;
             let rate = u64::from(clock_rate);
             let sec = SECOND as u64;
-            let ticks = (elapsed / sec) * rate + (elapsed % sec) * rate / sec;
+            let ticks = (elapsed / sec)
+                .wrapping_mul(rate)
+                .wrapping_add((elapsed % sec).wrapping_mul(rate) / sec);
             let advance = ((ticks & 0xffff_ffff) as u32).max(1);
             self.timestamp_offset = self
                 .timestamp

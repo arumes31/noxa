@@ -188,10 +188,12 @@ struct VideoWatch {
 pub struct StartupOutputState {
     /// True for managed peers (with egress); false for direct router outputs.
     pub managed_egress: bool,
-    /// True when ICE/DTLS is connected and the recipient's output slot is bound.
-    pub transport_ready: bool,
-    /// Current `videoStartupEpoch` reported by the output slot.
-    pub output_startup_epoch: u64,
+    /// True when the subscriber's ICE/DTLS peer connection is connected.
+    pub peer_connected: bool,
+    /// True for each `(publisher, slot)` whose output track egress is bound.
+    pub output_bound: HashMap<(String, String), bool>,
+    /// Current `videoStartupEpoch` reported by each `(publisher, slot)` output.
+    pub output_startup_epoch: HashMap<(String, String), u64>,
     /// Active source SSRCs by `(publisher, slot, rid)`.
     pub video_sources: HashMap<(String, String, String), u32>,
     /// True if `(publisher, slot, rid)` has an RTCP writer available.
@@ -909,6 +911,7 @@ impl VideoWatchManager {
     /// (`router_keyframe.go:claimKeyframeRequest`). Returns `Ok(())` when
     /// claimed or `Err(remaining_ns)` when coalesced.
     pub fn claim_keyframe_request(&mut self, ssrc: u32, now: Time) -> Result<(), i64> {
+        // Intentional backwards-clock guard: `now < last` bypasses throttling and evicts future entries since `Time` carries no monotonic clock.
         if let Some(&last) = self.keyframe_last.get(&ssrc)
             && !last.is_zero()
             && now >= last
@@ -971,13 +974,23 @@ impl VideoWatchManager {
                 }
                 continue;
             }
-            if state.output_startup_epoch == watch.epoch {
+            let slot_key = (key.publisher.clone(), key.slot.clone());
+            if state
+                .output_startup_epoch
+                .get(&slot_key)
+                .copied()
+                .unwrap_or(0)
+                == watch.epoch
+            {
                 watch.startup_pending = false;
                 watch.startup_tries = 0;
                 self.watches.insert(key, watch);
                 continue;
             }
-            if state.managed_egress && !state.transport_ready {
+            if state.managed_egress
+                && (!state.peer_connected
+                    || !state.output_bound.get(&slot_key).copied().unwrap_or(false))
+            {
                 continue;
             }
             let mut rid = String::new();

@@ -160,8 +160,8 @@ pub struct StreamTimingDiagnostics {
     pub generation: u64,
     pub ssrc: u32,
     pub route_token: String,
-    pub rtp: Vec<StreamTimingRtp>,
-    pub feedback: Vec<StreamTimingFeedback>,
+    pub rtp: Option<Vec<StreamTimingRtp>>,
+    pub feedback: Option<Vec<StreamTimingFeedback>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_stages: Option<StreamTimingReadStages>,
 }
@@ -392,7 +392,6 @@ struct TimingWriteOutcome {
 #[derive(Debug)]
 struct ReadStageState {
     data: StreamTimingReadStages,
-    dropped: AtomicU64,
     open: StreamTimingReadStage,
     has_open: bool,
     open_dropped: u64,
@@ -409,7 +408,6 @@ impl ReadStageState {
                 rows: Some(Vec::with_capacity(UPSTREAM_READ_STAGE_ROWS)),
                 ..StreamTimingReadStages::default()
             },
-            dropped: AtomicU64::new(0),
             open: StreamTimingReadStage::default(),
             has_open: false,
             open_dropped: 0,
@@ -419,7 +417,6 @@ impl ReadStageState {
 
 struct SessionInner {
     scope: StreamTimingRequest,
-    started: Time,
     ended: Time,
     reason: String,
     overflow: bool,
@@ -439,6 +436,10 @@ type ScopeGuardFn = Box<dyn Fn() -> (bool, bool) + Send + Sync>;
 /// Bounded operator upstream timing diagnostic capture session
 /// (`upstream_timing_diagnostic.go`, `upstream_read_stages.go`).
 pub struct UpstreamTimingSession {
+    started: Time,
+    target_ssrc: u32,
+    has_read_stages: bool,
+    read_stages_dropped: AtomicU64,
     stopped: AtomicBool,
     dropped_rtp: AtomicU64,
     dropped_reports: AtomicU64,
@@ -457,6 +458,7 @@ pub struct UpstreamTimingSession {
 impl UpstreamTimingSession {
     /// Creates a new recording session started at `started`.
     pub fn new(scope: StreamTimingRequest, started: Time, with_read_stages: bool) -> Self {
+        let target_ssrc = scope.route.ssrc;
         let mut bytes = 0usize;
         let read_stages = if with_read_stages {
             bytes = UPSTREAM_READ_STAGE_BUDGET;
@@ -465,6 +467,10 @@ impl UpstreamTimingSession {
             None
         };
         Self {
+            started,
+            target_ssrc,
+            has_read_stages: with_read_stages,
+            read_stages_dropped: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             dropped_rtp: AtomicU64::new(0),
             dropped_reports: AtomicU64::new(0),
@@ -479,7 +485,6 @@ impl UpstreamTimingSession {
             guard: None,
             inner: Mutex::new(SessionInner {
                 scope,
-                started,
                 ended: Time::default(),
                 reason: "recording".to_owned(),
                 overflow: false,
@@ -559,11 +564,11 @@ impl UpstreamTimingSession {
             self.stop_locked(inner, "write_error", now);
             return false;
         }
-        if now < inner.started {
+        if now < self.started {
             self.stop_locked(inner, "clock_error", now);
             return false;
         }
-        if now >= inner.started.add(UPSTREAM_TIMING_DURATION) {
+        if now >= self.started.add(UPSTREAM_TIMING_DURATION) {
             self.stop_locked(inner, "complete", now);
             return false;
         }
@@ -581,6 +586,15 @@ impl UpstreamTimingSession {
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
+        if header.ssrc != self.target_ssrc {
+            self.stop("ssrc_changed", now);
+            return;
+        }
+        let ext = header.get_extension(ext_id);
+        if ext_id == 0 || ext.is_none_or(|b| b.len() != 2) {
+            self.stop("transport_extension_unavailable", now);
+            return;
+        }
         let Ok(mut inner) = self.inner.try_lock() else {
             if !self.stopped.load(Ordering::Relaxed) {
                 self.contended.store(true, Ordering::Relaxed);
@@ -588,15 +602,6 @@ impl UpstreamTimingSession {
             }
             return;
         };
-        if header.ssrc != inner.scope.route.ssrc {
-            self.stop_locked(&mut inner, "ssrc_changed", now);
-            return;
-        }
-        let ext = header.get_extension(ext_id);
-        if ext_id == 0 || ext.is_none_or(|b| b.len() != 2) {
-            self.stop_locked(&mut inner, "transport_extension_unavailable", now);
-            return;
-        }
         if !inner.ended.is_zero() {
             return;
         }
@@ -610,7 +615,7 @@ impl UpstreamTimingSession {
         }
         let ext_bytes = ext.unwrap();
         let tsn = u16::from_be_bytes([ext_bytes[0], ext_bytes[1]]);
-        let at_us = duration_micros(now.sub(inner.started));
+        let at_us = duration_micros(now.sub(self.started));
         inner.rtp.push(StreamTimingRtp {
             at_us,
             ssrc: header.ssrc,
@@ -652,7 +657,7 @@ impl UpstreamTimingSession {
             if !self.admit_locked(&mut inner, now, size) {
                 break;
             }
-            row.at_us = duration_micros(now.sub(inner.started));
+            row.at_us = duration_micros(now.sub(self.started));
             self.pending_reports.fetch_add(1, Ordering::Relaxed);
             indexes.push(inner.feedback.len());
             inner.feedback.push(row);
@@ -665,9 +670,8 @@ impl UpstreamTimingSession {
         if indexes.is_empty() {
             return;
         }
-        let started = self.inner.lock().unwrap_or_else(|e| e.into_inner()).started;
         let outcome = TimingWriteOutcome {
-            ended_us: duration_micros(now.sub(started)),
+            ended_us: duration_micros(now.sub(self.started)),
             ok: write_ok && written_bytes > 0,
             bytes: written_bytes,
         };
@@ -717,41 +721,45 @@ impl UpstreamTimingSession {
 
     /// Records the beginning of a read-stage interval (`beginReadStage`).
     pub fn begin_read_stage(&self, ordinal: u64, kind: &str, previous: Time, now: Time) {
+        if !self.has_read_stages || self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(mut inner) = self.inner.try_lock() else {
+            if !self.stopped.load(Ordering::Relaxed) {
+                self.read_stages_dropped.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         };
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
-        let started = inner.started;
-        if inner.read_stages.is_none() {
+        let Some(ref mut d) = inner.read_stages else {
             return;
-        }
+        };
         if !previous.is_zero() {
             let row = StreamTimingReadStage {
                 ordinal: ordinal.saturating_sub(1),
                 kind: "between_reads".to_owned(),
                 read_kind: kind.to_owned(),
-                start_us: duration_micros(previous.sub(started)),
-                end_us: duration_micros(now.sub(started)),
+                start_us: duration_micros(previous.sub(self.started)),
+                end_us: duration_micros(now.sub(self.started)),
                 result: "next_read".to_owned(),
                 clipped: false,
             };
-            add_read_stage_locked(inner.read_stages.as_mut().unwrap(), row);
+            add_read_stage_locked(d, &self.read_stages_dropped, row);
         }
-        let d = inner.read_stages.as_mut().unwrap();
         d.data.reads_started += 1;
         d.open = StreamTimingReadStage {
             ordinal,
             kind: "read_rtp".to_owned(),
             read_kind: kind.to_owned(),
-            start_us: duration_micros(now.sub(started)),
+            start_us: duration_micros(now.sub(self.started)),
             end_us: 0,
             result: String::new(),
             clipped: false,
         };
         d.has_open = true;
-        d.open_dropped = d.dropped.load(Ordering::Relaxed);
+        d.open_dropped = self.read_stages_dropped.load(Ordering::Relaxed);
     }
 
     /// Records the completion of a read-stage interval (`endReadStage`).
@@ -763,13 +771,18 @@ impl UpstreamTimingSession {
         returned: Time,
         result: &str,
     ) {
+        if !self.has_read_stages || self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(mut inner) = self.inner.try_lock() else {
+            if !self.stopped.load(Ordering::Relaxed) {
+                self.read_stages_dropped.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         };
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
-        let started = inner.started;
         let Some(ref mut d) = inner.read_stages else {
             return;
         };
@@ -777,39 +790,43 @@ impl UpstreamTimingSession {
             ordinal,
             kind: "read_rtp".to_owned(),
             read_kind: kind.to_owned(),
-            start_us: duration_micros(entered.sub(started)),
-            end_us: duration_micros(returned.sub(started)),
+            start_us: duration_micros(entered.sub(self.started)),
+            end_us: duration_micros(returned.sub(self.started)),
             result: result.to_owned(),
             clipped: false,
         };
-        add_read_stage_locked(d, row);
+        add_read_stage_locked(d, &self.read_stages_dropped, row);
         d.open = StreamTimingReadStage {
             ordinal,
             kind: "between_reads".to_owned(),
             read_kind: kind.to_owned(),
-            start_us: duration_micros(returned.sub(started)),
+            start_us: duration_micros(returned.sub(self.started)),
             end_us: 0,
             result: String::new(),
             clipped: false,
         };
         d.has_open = true;
-        d.open_dropped = d.dropped.load(Ordering::Relaxed);
+        d.open_dropped = self.read_stages_dropped.load(Ordering::Relaxed);
     }
 
     /// Finishes read-stage instrumentation on loop exit (`upstreamReadStageTracker.finish`).
     pub fn finish_read_stage(&self, ordinal: u64, previous: Time, reason: &str, now: Time) {
-        if previous.is_zero() || self.stopped.load(Ordering::Relaxed) {
-            return;
-        }
-        let Ok(mut inner) = self.inner.try_lock() else {
-            return;
-        };
-        if self.stopped.load(Ordering::Relaxed)
-            || now >= inner.started.add(UPSTREAM_TIMING_DURATION)
+        if !self.has_read_stages
+            || previous.is_zero()
+            || self.stopped.load(Ordering::Relaxed)
+            || now >= self.started.add(UPSTREAM_TIMING_DURATION)
         {
             return;
         }
-        let started = inner.started;
+        let Ok(mut inner) = self.inner.try_lock() else {
+            if !self.stopped.load(Ordering::Relaxed) {
+                self.read_stages_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        };
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(ref mut d) = inner.read_stages else {
             return;
         };
@@ -817,12 +834,12 @@ impl UpstreamTimingSession {
             ordinal,
             kind: "between_reads".to_owned(),
             read_kind: "loop_exit".to_owned(),
-            start_us: duration_micros(previous.sub(started)),
-            end_us: duration_micros(now.sub(started)),
+            start_us: duration_micros(previous.sub(self.started)),
+            end_us: duration_micros(now.sub(self.started)),
             result: reason.to_owned(),
             clipped: false,
         };
-        add_read_stage_locked(d, row);
+        add_read_stage_locked(d, &self.read_stages_dropped, row);
         d.data.loop_exit = reason.to_owned();
         d.has_open = false;
     }
@@ -856,12 +873,13 @@ impl UpstreamTimingSession {
             Some(unix_milli(inner.ended))
         };
         let elapsed_us = if inner.ended.is_zero() {
-            duration_micros(now.sub(inner.started))
+            duration_micros(now.sub(self.started))
         } else {
-            duration_micros(inner.ended.sub(inner.started))
+            duration_micros(inner.ended.sub(self.started))
         };
         let settled = !inner.ended.is_zero() && pending_reports == 0;
-        let read_stages = read_stage_snapshot_locked(&inner, settled);
+        let read_stages =
+            read_stage_snapshot_locked(&inner, self.started, &self.read_stages_dropped, settled);
         let mut out = StreamTimingDiagnostics {
             dropped_rtp: self.dropped_rtp.load(Ordering::Relaxed),
             dropped_reports: self.dropped_reports.load(Ordering::Relaxed),
@@ -887,7 +905,7 @@ impl UpstreamTimingSession {
             scope_check_interval_ms: 500,
             scope_continuity: None,
             sequence_matching: "raw_modular_unresolved".to_owned(),
-            started_at: unix_milli(inner.started),
+            started_at: unix_milli(self.started),
             ended_at,
             elapsed_us,
             reason: inner.reason.clone(),
@@ -901,8 +919,8 @@ impl UpstreamTimingSession {
             generation: inner.scope.route.generation,
             ssrc: inner.scope.route.ssrc,
             route_token: inner.scope.route.route_token.clone(),
-            rtp: Vec::new(),
-            feedback: Vec::new(),
+            rtp: None,
+            feedback: None,
             read_stages,
         };
         if inner.expired {
@@ -925,9 +943,9 @@ impl UpstreamTimingSession {
             return out;
         }
         out.data_available = true;
-        out.rtp = inner.rtp.clone();
+        out.rtp = Some(inner.rtp.clone());
         let outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
-        out.feedback = Vec::with_capacity(inner.feedback.len());
+        let mut feedback = Vec::with_capacity(inner.feedback.len());
         for (i, row) in inner.feedback.iter().enumerate() {
             let mut copy = row.clone();
             if let Some(outcome) = outcomes.get(i).copied().flatten() {
@@ -938,23 +956,24 @@ impl UpstreamTimingSession {
             if copy.write_ok != Some(true) {
                 out.complete = false;
             }
-            out.feedback.push(copy);
+            feedback.push(copy);
         }
-        if out.rtp.is_empty() || out.feedback.is_empty() {
+        if inner.rtp.is_empty() || feedback.is_empty() {
             out.complete = false;
         }
+        out.feedback = Some(feedback);
         out
     }
 }
 
-fn add_read_stage_locked(d: &mut ReadStageState, row: StreamTimingReadStage) {
+fn add_read_stage_locked(d: &mut ReadStageState, dropped: &AtomicU64, row: StreamTimingReadStage) {
     let max_us = duration_micros(UPSTREAM_TIMING_DURATION);
     if row.start_us < 0 || row.end_us < row.start_us || row.end_us > max_us {
-        d.dropped.fetch_add(1, Ordering::Relaxed);
+        dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let Ok(elapsed) = noxa_safecast::i64_to_u64(row.end_us - row.start_us) else {
-        d.dropped.fetch_add(1, Ordering::Relaxed);
+        dropped.fetch_add(1, Ordering::Relaxed);
         return;
     };
     let total = if row.kind == "between_reads" {
@@ -980,18 +999,20 @@ fn add_read_stage_locked(d: &mut ReadStageState, row: StreamTimingReadStage) {
 
 fn read_stage_snapshot_locked(
     inner: &SessionInner,
+    started: Time,
+    dropped: &AtomicU64,
     include_rows: bool,
 ) -> Option<StreamTimingReadStages> {
     let d = inner.read_stages.as_ref()?;
     let mut out = d.data.clone();
-    out.dropped_updates = d.dropped.load(Ordering::Relaxed);
+    out.dropped_updates = dropped.load(Ordering::Relaxed);
     out.rows = None;
     if include_rows {
-        out.rows = d.data.rows.clone();
+        out.rows = Some(d.data.rows.clone().unwrap_or_default());
         out.boundary_omitted = d.has_open && d.open_dropped != out.dropped_updates;
         if d.has_open && !out.boundary_omitted && !inner.ended.is_zero() {
             let mut row = d.open.clone();
-            row.end_us = duration_micros(inner.ended.sub(inner.started))
+            row.end_us = duration_micros(inner.ended.sub(started))
                 .min(duration_micros(UPSTREAM_TIMING_DURATION));
             row.result = "capture_boundary".to_owned();
             row.clipped = true;
@@ -1001,4 +1022,149 @@ fn read_stage_snapshot_locked(
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn read_stage_contention_increments_dropped_updates_and_omits_boundary() {
+        let base = Time::from_unix(1_700_000_000, 0);
+        let session = UpstreamTimingSession::new(
+            StreamTimingRequest {
+                route: StreamRouteRequest {
+                    ssrc: 42,
+                    ..StreamRouteRequest::default()
+                },
+                ..StreamTimingRequest::default()
+            },
+            base,
+            true,
+        );
+        let mut h = RtpHeader {
+            version: 2,
+            ssrc: 42,
+            sequence_number: 1,
+            ..RtpHeader::default()
+        };
+        h.set_extension(3, vec![0x00, 0x01]).unwrap();
+        session.record_rtp(&h, 3, base.add(5 * MILLISECOND));
+        let fb = TwccFeedback {
+            sender_ssrc: 10,
+            media_ssrc: 42,
+            base_sequence_number: 1,
+            packet_status_count: 1,
+            reference_time: 1,
+            fb_pkt_count: 1,
+            packet_chunks: vec![TwccChunk::RunLength {
+                chunk_type: 0,
+                packet_status_symbol: 1,
+                run_length: 1,
+            }],
+            recv_deltas: vec![Some(TwccRecvDelta {
+                kind: 1,
+                delta_us: 250,
+            })],
+        };
+        let idxs = session.begin_feedback(&[fb], base.add(6 * MILLISECOND));
+        session.end_feedback(&idxs, 28, true, base.add(7 * MILLISECOND));
+        session.begin_read_stage(1, "ordinary", Time::default(), base.add(8 * MILLISECOND));
+
+        // Hold inner lock to deterministically induce contention on read-stage updates.
+        {
+            let _held = session.inner.lock().unwrap();
+            session.end_read_stage(
+                1,
+                "ordinary",
+                base.add(8 * MILLISECOND),
+                base.add(35 * MILLISECOND),
+                "packet",
+            );
+            session.begin_read_stage(
+                2,
+                "ordinary",
+                base.add(35 * MILLISECOND),
+                base.add(40 * MILLISECOND),
+            );
+            session.finish_read_stage(
+                2,
+                base.add(40 * MILLISECOND),
+                "closed",
+                base.add(45 * MILLISECOND),
+            );
+        }
+
+        session.stop("complete", base.add(50 * MILLISECOND));
+        let snap = session.snapshot(base.add(60 * MILLISECOND));
+        assert!(snap.settled);
+        assert!(!snap.complete);
+        let rs = snap.read_stages.as_ref().unwrap();
+        assert_eq!(rs.dropped_updates, 3);
+        assert!(rs.boundary_omitted);
+        assert!(rs.boundary.is_none());
+    }
+
+    #[test]
+    fn end_feedback_does_not_block_on_inner_and_record_rtp_validates_before_trylock() {
+        let base = Time::from_unix(1_700_000_000, 0);
+        let session = Arc::new(UpstreamTimingSession::new(
+            StreamTimingRequest {
+                route: StreamRouteRequest {
+                    ssrc: 42,
+                    ..StreamRouteRequest::default()
+                },
+                ..StreamTimingRequest::default()
+            },
+            base,
+            false,
+        ));
+        let fb = TwccFeedback {
+            sender_ssrc: 10,
+            media_ssrc: 42,
+            base_sequence_number: 1,
+            packet_status_count: 1,
+            reference_time: 1,
+            fb_pkt_count: 1,
+            packet_chunks: vec![TwccChunk::RunLength {
+                chunk_type: 0,
+                packet_status_symbol: 1,
+                run_length: 1,
+            }],
+            recv_deltas: vec![Some(TwccRecvDelta {
+                kind: 1,
+                delta_us: 250,
+            })],
+        };
+        let idxs = session.begin_feedback(&[fb], base.add(5 * MILLISECOND));
+
+        // While inner lock is held, end_feedback completes without deadlocking/blocking.
+        let held = session.inner.lock().unwrap();
+        session.end_feedback(&idxs, 28, true, base.add(10 * MILLISECOND));
+        assert_eq!(session.pending_reports.load(Ordering::Relaxed), 0);
+
+        // Spawn a thread sending a wrong-SSRC RTP packet while inner is held:
+        // it must validate SSRC before try_lock() and block in stop("ssrc_changed")
+        // rather than silently dropping under contention.
+        let s2 = Arc::clone(&session);
+        let handle = thread::spawn(move || {
+            let mut wrong = RtpHeader {
+                version: 2,
+                ssrc: 99,
+                sequence_number: 1,
+                ..RtpHeader::default()
+            };
+            wrong.set_extension(3, vec![0x00, 0x01]).unwrap();
+            s2.record_rtp(&wrong, 3, base.add(12 * MILLISECOND));
+        });
+        drop(held);
+        handle.join().unwrap();
+
+        let snap = session.snapshot(base.add(20 * MILLISECOND));
+        assert_eq!(snap.reason, "ssrc_changed");
+        assert!(!snap.contended);
+        assert_eq!(snap.dropped_rtp, 0);
+    }
 }

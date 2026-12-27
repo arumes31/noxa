@@ -2,8 +2,8 @@
 //! tests across all ported Part 1 core media-pipeline modules.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -21,19 +21,20 @@ use noxa_webrtc::{
     MEDIA_VIDEO_TICKET_LIFETIME, MILLISECOND, MIME_TYPE_H264, MIME_TYPE_H265, MIME_TYPE_RTX,
     MIME_TYPE_VP8, MediaDelivery, MediaEgressRegistry, MediaEgressStream, MediaPacer,
     MediaPacketKind, MediaTerminalDropReason, MediaTicket, PacedStreamConfig, PacerError,
-    PublisherAccess, RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket, SECOND,
-    SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, SOURCE_TIMING_MAX_AGE, SenderReport,
-    SourceTimingMapping, SourceTimingTable, StartupOutputState, StreamRouteRequest,
-    StreamTimingDiagnostics, StreamTimingRequest, TIMING_GENERATION_HOLDOFF, TIMING_TRANSPORT_URI,
-    Time, TwccChunk, TwccFeedback, TwccRecvDelta, UPSTREAM_READ_STAGE_THRESHOLD,
-    UPSTREAM_TIMING_DURATION, UPSTREAM_TIMING_MAX_BYTES, UpstreamTimingSession,
-    VIDEO_REORDER_BYTES, VIDEO_REORDER_PACKETS, VIDEO_REORDER_WAIT, VideoBounds, VideoContinuity,
-    VideoH264RejectDiagnostics, VideoPacerDiagnostics, VideoPublication, VideoReorder,
-    VideoStageCounter, VideoWatchError, VideoWatchManager, Vp8BoundsInspector, WATCH_STARTUP_TRIES,
-    WriteErrorKind, adaptive_video_repair_wait, admitted_h264_codec, admitted_h265_level,
-    admitted_video_formats, copy_timing_feedback, gop_cacheable, inject_gop, is_video_padding,
-    ntp_add, ntp_duration, parse_h264_pps, parse_h264_sps, queued_repair_key, rtp_sequence_delta,
-    rtp_ticks, server_clock_report, timing_extension_id, valid_h264_temporal_prefix,
+    PolicyCheckOutcome, PublisherAccess, ReceptionReport, RtpCodecCapability, RtpCodecParameters,
+    RtpHeader, RtpPacket, SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO,
+    SOURCE_TIMING_MAX_AGE, SenderReport, SourceTimingMapping, SourceTimingTable,
+    StartupOutputState, StreamRouteRequest, StreamTimingDiagnostics, StreamTimingRequest,
+    TIMING_GENERATION_HOLDOFF, TIMING_TRANSPORT_URI, Time, TwccChunk, TwccFeedback, TwccRecvDelta,
+    UPSTREAM_READ_STAGE_THRESHOLD, UPSTREAM_TIMING_DURATION, UPSTREAM_TIMING_MAX_BYTES,
+    UpstreamTimingSession, VIDEO_REORDER_BYTES, VIDEO_REORDER_PACKETS, VIDEO_REORDER_WAIT,
+    VideoBounds, VideoContinuity, VideoH264RejectDiagnostics, VideoPacerDiagnostics,
+    VideoPublication, VideoReorder, VideoStageCounter, VideoWatchError, VideoWatchManager,
+    Vp8BoundsInspector, WATCH_STARTUP_TRIES, WriteErrorKind, adaptive_video_repair_wait,
+    admitted_h264_codec, admitted_h265_level, admitted_video_formats, copy_timing_feedback,
+    gop_cacheable, inject_gop, is_video_padding, ntp_add, ntp_duration, parse_h264_pps,
+    parse_h264_sps, queued_repair_key, rtp_sequence_delta, rtp_ticks, server_clock_report,
+    timing_extension_id, valid_h264_temporal_prefix,
 };
 
 fn pkt(ssrc: u32, seq: u16, ts: u32, marker: bool, payload: &[u8]) -> RtpPacket {
@@ -1015,18 +1016,47 @@ fn upstream_timing_session_lifecycle_json_and_expiry() {
     assert_eq!(snap.rtp_hook_max_ns, 5678);
     assert!(snap.read_stages.as_ref().unwrap().boundary.is_some());
 
-    // JSON round-trip with generation serialized as string
+    // JSON round-trip with generation serialized as string and null vs [] parity
+    let mid_json = serde_json::to_string(&mid).unwrap();
+    assert!(mid_json.contains("\"rtp\":null"));
+    assert!(mid_json.contains("\"feedback\":null"));
+    assert!(mid_json.contains("\"rows\":null"));
     let encoded = serde_json::to_string(&snap).unwrap();
     assert!(encoded.contains("\"generation\":\"99\""));
     let decoded: StreamTimingDiagnostics = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded.generation, 99);
-    assert_eq!(decoded.rtp.len(), 1);
+    assert_eq!(decoded.rtp.as_ref().unwrap().len(), 1);
 
-    // Expire releases bulk data
+    // Expire releases bulk data: rtp/feedback become null, settled read_stages.rows becomes []
     s.expire();
     let expired = s.snapshot(base.add(50 * MILLISECOND));
     assert_eq!(expired.reason, "expired");
-    assert!(expired.rtp.is_empty());
+    assert!(expired.rtp.is_none());
+    assert!(expired.feedback.is_none());
+    let expired_json = serde_json::to_string(&expired).unwrap();
+    assert!(expired_json.contains("\"rtp\":null"));
+    assert!(expired_json.contains("\"feedback\":null"));
+    assert!(expired_json.contains("\"rows\":[]"));
+
+    // Settled empty session serializes rtp/feedback/rows as [] (not null)
+    let s_empty = UpstreamTimingSession::new(
+        StreamTimingRequest {
+            route: StreamRouteRequest {
+                ssrc: 42,
+                ..StreamRouteRequest::default()
+            },
+            ..StreamTimingRequest::default()
+        },
+        base,
+        true,
+    );
+    s_empty.stop("complete", base.add(10 * MILLISECOND));
+    let empty_snap = s_empty.snapshot(base.add(20 * MILLISECOND));
+    assert!(empty_snap.settled && empty_snap.data_available && !empty_snap.complete);
+    let empty_json = serde_json::to_string(&empty_snap).unwrap();
+    assert!(empty_json.contains("\"rtp\":[]"));
+    assert!(empty_json.contains("\"feedback\":[]"));
+    assert!(empty_json.contains("\"rows\":[]"));
 
     // Deadline & write error stop
     let s2 = UpstreamTimingSession::new(
@@ -1332,7 +1362,7 @@ fn media_egress_expiry_policy_guard_and_voice_timeout_exemption() {
     );
     assert_eq!(r.reason, MediaTerminalDropReason::GuardDeclined);
 
-    // Policy revision mismatch & busy
+    // Policy revision mismatch, busy, and scoped lease held across writer
     let p_pol = s
         .prepare(
             &pkt(10, 2, 90, true, &[1, 2]),
@@ -1342,7 +1372,13 @@ fn media_egress_expiry_policy_guard_and_voice_timeout_exemption() {
                     ..MediaDelivery::default()
                 },
                 video_revision: 5,
-                policy_check: Some(Arc::new(|rev| Ok(rev == 6))),
+                policy_check: Some(Arc::new(|rev, commit| {
+                    if rev != 6 {
+                        return PolicyCheckOutcome::RevisionMismatch;
+                    }
+                    commit();
+                    PolicyCheckOutcome::Allowed
+                })),
                 ..MediaTicket::default()
             },
             base,
@@ -1356,6 +1392,64 @@ fn media_egress_expiry_policy_guard_and_voice_timeout_exemption() {
         |_, _| Ok(10),
     );
     assert_eq!(r.reason, MediaTerminalDropReason::PolicyRevision);
+
+    // Policy lock is held across commit() and writer(&out, payload)
+    let policy_lock = Arc::new(RwLock::new(6u64));
+    let pl_cb = Arc::clone(&policy_lock);
+    let p_lease = s
+        .prepare(
+            &pkt(10, 21, 90, true, &[1, 2]),
+            MediaTicket {
+                delivery: MediaDelivery {
+                    slot: SLOT_CAM.to_owned(),
+                    ..MediaDelivery::default()
+                },
+                video_revision: 6,
+                policy_check: Some(Arc::new(move |rev, commit| {
+                    let Ok(guard) = pl_cb.try_read() else {
+                        return PolicyCheckOutcome::Busy;
+                    };
+                    if *guard != rev {
+                        return PolicyCheckOutcome::RevisionMismatch;
+                    }
+                    commit();
+                    PolicyCheckOutcome::Allowed
+                })),
+                ..MediaTicket::default()
+            },
+            base,
+        )
+        .unwrap();
+    let writer_saw_lock_held = Arc::new(AtomicBool::new(false));
+    let wsl = Arc::clone(&writer_saw_lock_held);
+    let pl_check = Arc::clone(&policy_lock);
+    let r_ok = s.write_result_kind(
+        &p_lease.header,
+        &p_lease.payload,
+        MediaPacketKind::Primary,
+        base,
+        move |_, _| {
+            // Attempting a write lock while inside writer must fail because policy_check holds the read guard!
+            wsl.store(pl_check.try_write().is_err(), Ordering::SeqCst);
+            Ok(14)
+        },
+    );
+    assert_eq!(r_ok.bytes, 14);
+    assert!(writer_saw_lock_held.load(Ordering::SeqCst));
+    // After write_result_kind unwinds, the policy read lock is released.
+    assert!(policy_lock.try_write().is_ok());
+
+    // Busy policy lock returns PolicyBusy without invoking writer
+    let _write_hold = policy_lock.write().unwrap();
+    let r_busy = s.write_result_kind(
+        &p_lease.header,
+        &p_lease.payload,
+        MediaPacketKind::Primary,
+        base,
+        |_, _| panic!("writer must not run when policy lock is busy"),
+    );
+    assert_eq!(r_busy.reason, MediaTerminalDropReason::PolicyBusy);
+    drop(_write_hold);
 
     // Expired ticket (without a denying guard)
     let p_exp = s
@@ -1513,11 +1607,15 @@ fn video_watch_startup_gop_deferral_backoff_and_stuck() {
         true,
     );
 
+    let mut bound = HashMap::new();
+    bound.insert(("pub".to_owned(), SLOT_SCREEN.to_owned()), true);
+
     // Managed peer with transport NOT ready -> no request yet
     let not_ready = StartupOutputState {
         managed_egress: true,
-        transport_ready: false,
-        output_startup_epoch: 0,
+        peer_connected: false,
+        output_bound: bound.clone(),
+        output_startup_epoch: HashMap::new(),
         video_sources: sources.clone(),
         has_rtcp_writer: writers.clone(),
         gop_servable: gop.clone(),
@@ -1528,8 +1626,9 @@ fn video_watch_startup_gop_deferral_backoff_and_stuck() {
     // Transport ready + GOP servable -> defers for GOP_REFILL_TIMEOUT (500ms)
     let ready_gop = StartupOutputState {
         managed_egress: true,
-        transport_ready: true,
-        output_startup_epoch: 0,
+        peer_connected: true,
+        output_bound: bound.clone(),
+        output_startup_epoch: HashMap::new(),
         video_sources: sources.clone(),
         has_rtcp_writer: writers.clone(),
         gop_servable: gop,
@@ -1542,8 +1641,9 @@ fn video_watch_startup_gop_deferral_backoff_and_stuck() {
     // with exponential backoff 1s, 2s, 4s, 8s up to WATCH_STARTUP_TRIES (5)
     let ready_no_gop = StartupOutputState {
         managed_egress: true,
-        transport_ready: true,
-        output_startup_epoch: 0,
+        peer_connected: true,
+        output_bound: bound,
+        output_startup_epoch: HashMap::new(),
         video_sources: sources,
         has_rtcp_writer: writers,
         gop_servable: HashMap::new(),
@@ -1767,4 +1867,537 @@ fn video_watch_policy_guard_detach_and_capture_watch() {
         ac.translate(&pkt(1, 1, 0, false, &[1]), 1, 0, now, 0, false)
             .is_none()
     );
+}
+
+// ============================================================================
+// 6. Adversarial Review Regression Tests (#2, #3, #5, #8, #9, #11, #12, #13)
+// ============================================================================
+
+#[test]
+fn media_pacer_add_rtx_preserves_stream_identity_and_rebind_cleans_prior_rtx() {
+    let base = Time::from_unix(7_000, 0);
+    let pacer = MediaPacer::new_manual(base, None);
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&sent);
+
+    pacer.add_stream(
+        100,
+        PacedStreamConfig::default(),
+        Arc::new(move |_, _| {
+            sc.fetch_add(1, Ordering::Relaxed);
+            Ok(20)
+        }),
+    );
+
+    // Enqueue a packet BEFORE calling add_rtx.
+    pacer
+        .write_at(
+            &RtpHeader {
+                version: 2,
+                ssrc: 100,
+                sequence_number: 1,
+                ..RtpHeader::default()
+            },
+            &[1, 2, 3, 4],
+            base,
+        )
+        .unwrap();
+    assert_eq!(pacer.queue_stats().0, 1);
+
+    // Bind rtx1 (200), then rebind rtx2 (201) -> rtx1 must be unbound.
+    pacer.add_rtx(100, 200);
+    assert_eq!(pacer.stream_counts().0, 2);
+    pacer.add_rtx(100, 201);
+    assert_eq!(pacer.stream_counts().0, 2);
+
+    // Writing to stale rtx1 (200) must be dropped as retired, NOT queued!
+    pacer
+        .write_at(
+            &RtpHeader {
+                version: 2,
+                ssrc: 200,
+                sequence_number: 1,
+                ..RtpHeader::default()
+            },
+            &[0, 1, 9, 9],
+            base,
+        )
+        .unwrap();
+    assert_eq!(pacer.queue_stats().0, 1);
+    assert_eq!(pacer.diagnostic_snapshot(base).dropped_retired, 1);
+
+    // Enqueue an RTX packet on active rtx2 (201), then remove_stream(100, 201).
+    pacer
+        .write_at(
+            &RtpHeader {
+                version: 2,
+                ssrc: 201,
+                sequence_number: 2,
+                ..RtpHeader::default()
+            },
+            &[0, 1, 8, 8],
+            base,
+        )
+        .unwrap();
+    assert_eq!(pacer.queue_stats().0, 2);
+
+    pacer.remove_stream(100, 201);
+    // Both the pre-add_rtx packet AND the post-add_rtx packet must be purged.
+    assert_eq!(pacer.queue_stats().0, 0);
+    assert_eq!(pacer.stream_counts().0, 0);
+
+    // Ticking must never send any packet.
+    pacer.tick_video(base.add(20 * MILLISECOND));
+    assert_eq!(sent.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn blocking_timeout_write_samples_fresh_clock_for_backoff_and_expiry() {
+    let base = Time::from_unix(8_000, 0);
+    let clock_ns = Arc::new(AtomicI64::new(base.unix_nano()));
+    let now_fn = {
+        let clock_ns = Arc::clone(&clock_ns);
+        move || Time::from_unix(0, clock_ns.load(Ordering::SeqCst))
+    };
+
+    let reg = Arc::new(MediaEgressRegistry::new());
+    let stream = Arc::new(MediaEgressStream::new(Arc::clone(&reg)));
+    stream.set_output_ssrc(11);
+    reg.bind("vid-clock", Arc::clone(&stream)).unwrap();
+
+    let pacer = MediaPacer::new_manual(base, Some(Arc::clone(&reg)));
+    pacer.set_target_bitrate(100_000_000);
+
+    let clock_in_writer = Arc::clone(&clock_ns);
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let wc = Arc::clone(&write_calls);
+    pacer.add_stream(
+        11,
+        PacedStreamConfig {
+            binding_id: "vid-clock".to_owned(),
+            ..PacedStreamConfig::default()
+        },
+        Arc::new(move |_, _| {
+            wc.fetch_add(1, Ordering::SeqCst);
+            // Simulate a 250 ms blocking socket write timeout.
+            clock_in_writer.fetch_add(MEDIA_SOCKET_WRITE_TIMEOUT, Ordering::SeqCst);
+            Err(WriteErrorKind::Timeout)
+        }),
+    );
+
+    // Enqueue pkt1 at base and pkt2 at base (both expire at base + MEDIA_PACER_LIFETIME).
+    let p1 = stream
+        .prepare(
+            &pkt(11, 1, 90, true, &[0x65; 20]),
+            MediaTicket {
+                delivery: MediaDelivery {
+                    slot: SLOT_CAM.to_owned(),
+                    ..MediaDelivery::default()
+                },
+                ..MediaTicket::default()
+            },
+            base,
+        )
+        .unwrap();
+    let p2 = stream
+        .prepare(
+            &pkt(11, 2, 180, true, &[0x41; 20]),
+            MediaTicket {
+                delivery: MediaDelivery {
+                    slot: SLOT_CAM.to_owned(),
+                    ..MediaDelivery::default()
+                },
+                ..MediaTicket::default()
+            },
+            base,
+        )
+        .unwrap();
+    pacer.write_at(&p1.header, &p1.payload, base).unwrap();
+    pacer.write_at(&p2.header, &p2.payload, base).unwrap();
+
+    // Advance clock to 50 ms before pkt2 expires; during pkt1's blocking write
+    // the clock advances +250 ms (past pkt2's expiry!).
+    let tick_start = base.add(MEDIA_PACER_LIFETIME - 50 * MILLISECOND);
+    clock_ns.store(tick_start.unix_nano(), Ordering::SeqCst);
+    pacer.tick_video_with_clock(&now_fn);
+
+    // pkt1 attempted and timed out; pkt2 must be dropped as expired on the SAME tick!
+    assert_eq!(write_calls.load(Ordering::SeqCst), 1);
+    let diag = pacer.diagnostic_snapshot(now_fn());
+    assert_eq!(diag.final_write_failures, 1);
+    assert_eq!(diag.dropped_expired, 1);
+
+    // Backoff cooldown must be measured from post-write time (tick_start + 250ms),
+    // NOT from pre-write time (tick_start), so preparing at post-write + 100ms fails
+    // and preparing at post-write + 250ms succeeds.
+    let post_write = tick_start.add(MEDIA_SOCKET_WRITE_TIMEOUT);
+    assert!(
+        stream
+            .prepare(
+                &pkt(11, 3, 270, true, &[0x41; 10]),
+                MediaTicket {
+                    delivery: MediaDelivery {
+                        slot: SLOT_CAM.to_owned(),
+                        ..MediaDelivery::default()
+                    },
+                    ..MediaTicket::default()
+                },
+                post_write.add(100 * MILLISECOND),
+            )
+            .is_none()
+    );
+    assert!(
+        stream
+            .prepare(
+                &pkt(11, 3, 270, true, &[0x41; 10]),
+                MediaTicket {
+                    delivery: MediaDelivery {
+                        slot: SLOT_CAM.to_owned(),
+                        ..MediaDelivery::default()
+                    },
+                    ..MediaTicket::default()
+                },
+                post_write.add(MEDIA_SOCKET_WRITE_TIMEOUT),
+            )
+            .is_some()
+    );
+}
+
+#[test]
+fn media_pacer_close_blocks_concurrent_callers_until_workers_exit() {
+    let pacer = Arc::new(MediaPacer::new(None));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let writer_finished = Arc::new(AtomicBool::new(false));
+
+    let e_w = Arc::clone(&entered);
+    let r_w = Arc::clone(&release);
+    let wf_w = Arc::clone(&writer_finished);
+    pacer.add_stream(
+        7,
+        PacedStreamConfig {
+            audio: true,
+            ..PacedStreamConfig::default()
+        },
+        Arc::new(move |_, _| {
+            e_w.wait();
+            r_w.wait();
+            wf_w.store(true, Ordering::SeqCst);
+            Ok(16)
+        }),
+    );
+    pacer.add_rtx(7, 8);
+    pacer
+        .write(
+            &RtpHeader {
+                version: 2,
+                ssrc: 7,
+                ..RtpHeader::default()
+            },
+            &[1, 2, 3, 4],
+        )
+        .unwrap();
+
+    // Wait until the audio worker is inside the blocking writer.
+    entered.wait();
+
+    // Launch two concurrent close() callers.
+    let p1 = Arc::clone(&pacer);
+    let wf1 = Arc::clone(&writer_finished);
+    let c1 = thread::spawn(move || {
+        p1.close();
+        assert!(wf1.load(Ordering::SeqCst));
+        assert_eq!(p1.stream_counts().1, 0);
+    });
+    let p2 = Arc::clone(&pacer);
+    let wf2 = Arc::clone(&writer_finished);
+    let c2 = thread::spawn(move || {
+        p2.close();
+        assert!(wf2.load(Ordering::SeqCst));
+        assert_eq!(p2.stream_counts().1, 0);
+    });
+
+    // Give both close() calls time to reach the barrier; neither may clear
+    // rtx_sequences while the worker is still inside the writer!
+    thread::sleep(Duration::from_millis(20));
+    assert!(!writer_finished.load(Ordering::SeqCst));
+    assert_eq!(pacer.stream_counts().1, 1);
+
+    // Release the writer; both close() calls must now finish cleanly.
+    release.wait();
+    c1.join().unwrap();
+    c2.join().unwrap();
+    assert_eq!(pacer.stream_counts(), (0, 0));
+}
+
+#[test]
+fn h264_sps_negative_bounds_and_pps_nal_header_validation() {
+    let sps = test_h264_sps(640, 360);
+    let neg = VideoBounds {
+        width: -1,
+        height: -1,
+    };
+    assert!(parse_h264_sps(&sps, neg).is_err());
+    assert!(
+        parse_h264_sps(
+            &sps,
+            VideoBounds {
+                width: -1,
+                height: 720,
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        parse_h264_sps(
+            &sps,
+            VideoBounds {
+                width: 16384,
+                height: 720,
+            },
+        )
+        .is_err()
+    );
+
+    let mut vp8 = Vp8BoundsInspector::new(neg);
+    assert!(!vp8.accept(&vp8_key_pkt(1, 90, 640, 360)));
+
+    let mut h264 = H264BoundsInspector::new(neg, false);
+    assert!(
+        h264.push(Some(&pkt(1, 1, 90, true, &sps)), Time::from_unix(1, 0))
+            .is_err()
+    );
+
+    // parse_h264_pps rejects forbidden-zero-bit and non-PPS NAL types
+    let valid_pps = [0x68u8, 0xce, 0x3c, 0x80];
+    assert!(parse_h264_pps(&valid_pps).is_ok());
+    let mut bad_fzb = valid_pps;
+    bad_fzb[0] |= 0x80;
+    assert!(parse_h264_pps(&bad_fzb).is_err());
+    let mut bad_type_sps = valid_pps;
+    bad_type_sps[0] = 0x67;
+    assert!(parse_h264_pps(&bad_type_sps).is_err());
+    let mut bad_type_idr = valid_pps;
+    bad_type_idr[0] = 0x65;
+    assert!(parse_h264_pps(&bad_type_idr).is_err());
+}
+
+#[test]
+fn video_watch_startup_multi_watch_tracks_binding_and_epoch_independently() {
+    let base = Time::from_unix(9_000, 0);
+    let mut mgr = VideoWatchManager::new();
+    mgr.join_channel(1, "pub1");
+    mgr.join_channel(1, "pub2");
+    mgr.join_channel(1, "sub");
+    let gen1 = mgr.publish_video("pub1", SLOT_CAM, 0, true).unwrap();
+    let gen2 = mgr.publish_video("pub2", SLOT_SCREEN, 0, true).unwrap();
+    let sess = mgr.video_watch_session("sub");
+    assert!(
+        mgr.watch_video("sub", "pub1", SLOT_CAM, gen1, 1, sess, true)
+            .unwrap()
+    );
+    assert!(
+        mgr.watch_video("sub", "pub2", SLOT_SCREEN, gen2, 1, sess, true)
+            .unwrap()
+    );
+
+    let mut d1 = MediaDelivery {
+        sender_id: "pub1".to_owned(),
+        recipient_id: "sub".to_owned(),
+        slot: SLOT_CAM.to_owned(),
+        ..MediaDelivery::default()
+    };
+    mgr.capture_watch(&mut d1);
+    let mut d2 = MediaDelivery {
+        sender_id: "pub2".to_owned(),
+        recipient_id: "sub".to_owned(),
+        slot: SLOT_SCREEN.to_owned(),
+        ..MediaDelivery::default()
+    };
+    mgr.capture_watch(&mut d2);
+    assert_ne!(d1.watch_epoch, d2.watch_epoch);
+
+    let mut state = StartupOutputState {
+        managed_egress: true,
+        peer_connected: true,
+        ..StartupOutputState::default()
+    };
+    state.video_sources.insert(
+        ("pub1".to_owned(), SLOT_CAM.to_owned(), String::new()),
+        1001,
+    );
+    state.video_sources.insert(
+        ("pub2".to_owned(), SLOT_SCREEN.to_owned(), String::new()),
+        2002,
+    );
+    state.has_rtcp_writer.insert(
+        ("pub1".to_owned(), SLOT_CAM.to_owned(), String::new()),
+        true,
+    );
+    state.has_rtcp_writer.insert(
+        ("pub2".to_owned(), SLOT_SCREEN.to_owned(), String::new()),
+        true,
+    );
+
+    // Only pub1/cam is bound; pub2/screen is NOT bound yet -> only pub1/cam gets a request.
+    state
+        .output_bound
+        .insert(("pub1".to_owned(), SLOT_CAM.to_owned()), true);
+    let r1 = mgr.flush_watch_startup("sub", &state, base);
+    assert_eq!(r1.requests.len(), 1);
+    assert_eq!(r1.requests[0].publisher, "pub1");
+    assert_eq!(r1.requests[0].ssrc, 1001);
+
+    // Now pub1/cam delivers its startup epoch while pub2/screen becomes bound.
+    state
+        .output_startup_epoch
+        .insert(("pub1".to_owned(), SLOT_CAM.to_owned()), d1.watch_epoch);
+    state
+        .output_bound
+        .insert(("pub2".to_owned(), SLOT_SCREEN.to_owned()), true);
+    let r2 = mgr.flush_watch_startup("sub", &state, base.add(10 * MILLISECOND));
+    assert_eq!(r2.requests.len(), 1);
+    assert_eq!(r2.requests[0].publisher, "pub2");
+    assert_eq!(r2.requests[0].ssrc, 2002);
+
+    // Marking pub2/screen's startup epoch clears all pending startup watches.
+    state
+        .output_startup_epoch
+        .insert(("pub2".to_owned(), SLOT_SCREEN.to_owned()), d2.watch_epoch);
+    let r3 = mgr.flush_watch_startup("sub", &state, base.add(20 * MILLISECOND));
+    assert!(r3.requests.is_empty());
+    assert!(!mgr.watch_startup_pending("sub"));
+}
+
+#[test]
+fn extreme_arithmetic_rtp_ticks_audio_continuity_and_observe_reception() {
+    // rtp_ticks on extreme i64/u32 inputs must not panic (wrapping parity with Go).
+    let _ = rtp_ticks(i64::MAX, u32::MAX);
+    let _ = rtp_ticks(i64::MIN, u32::MAX);
+    let _ = rtp_ticks(i64::MAX, 90_000);
+    let _ = rtp_ticks(i64::MIN, 90_000);
+
+    // AudioContinuity::translate with huge elapsed time and u32::MAX clock rate must not panic.
+    let mut ac = AudioContinuity::new();
+    let t0 = Time::from_unix(1, 0);
+    assert!(
+        ac.translate(&pkt(1, 1, 100, false, &[1, 2]), 1, u32::MAX, t0, 0, false)
+            .is_some()
+    );
+    let t_far = t0.add(i64::MAX - 1);
+    let switched = ac
+        .translate(
+            &pkt(2, 1, 200, false, &[1, 2]),
+            2,
+            u32::MAX,
+            t_far,
+            0,
+            false,
+        )
+        .unwrap();
+    assert_eq!(switched.header.sequence_number, 2);
+
+    // EgressTiming::observe_reception with backwards clock + max delay clamps to 0 without underflow.
+    let reg = Arc::new(MediaEgressRegistry::new());
+    let es = MediaEgressStream::new(reg);
+    let st = SourceTimingTable::new();
+    let sent_at = Time::from_unix(1_700_000_000, 0);
+    es.timing().observe_sent(
+        &RtpHeader {
+            ssrc: 99,
+            timestamp: 480,
+            ..RtpHeader::default()
+        },
+        10,
+        "pub",
+        1,
+        480,
+        0,
+        Some(&st),
+        sent_at,
+    );
+    let (sr, sr_gen) = es
+        .timing()
+        .build_sender_report(&st, 48_000, sent_at)
+        .unwrap();
+    assert!(es.timing().commit_report(&sr, sr_gen, sent_at));
+    let lsr = ((sr.ntp_time >> 16) & 0xffff_ffff) as u32;
+    es.timing().observe_reception(
+        &ReceptionReport {
+            ssrc: 99,
+            last_sender_report: lsr,
+            delay: u32::MAX,
+        },
+        sent_at.add(-i64::MAX),
+    );
+    assert_eq!(es.timing().round_trip().0, 0);
+}
+
+#[test]
+fn inject_gop_clears_preferred_offset_ok_on_early_failure() {
+    let now = Time::from_unix(10_000, 0);
+    let st = SourceTimingTable::new();
+    st.bind("pub", 1, 1);
+    st.bind("pub", 2, 2);
+    let ntp0: u64 = 0xee00_0000u64 << 32;
+    st.observe(
+        "pub",
+        1,
+        &SenderReport {
+            ssrc: 1,
+            ntp_time: ntp0,
+            rtp_time: 1000,
+            ..SenderReport::default()
+        },
+        90_000,
+        now,
+    );
+    st.observe(
+        "pub",
+        2,
+        &SenderReport {
+            ssrc: 2,
+            ntp_time: ntp0,
+            rtp_time: 1000,
+            ..SenderReport::default()
+        },
+        90_000,
+        now,
+    );
+
+    let mut cont = VideoContinuity {
+        seen: true,
+        ssrc: 1,
+        sequence: 5,
+        timestamp: 5000,
+        timestamp_offset: 4000,
+        ..VideoContinuity::default()
+    };
+    let units = vec![GopUnit {
+        packets: vec![
+            pkt(2, 10, 90_000, false, &[0x67, 1]),
+            pkt(2, 11, 90_000, true, &[0x65, 2]),
+        ],
+        bytes: 40,
+        keyframe: true,
+    }];
+
+    // Packet 0 admitted, packet 1 rejected -> early return must leave preferred_offset_ok == false.
+    let mut count = 0usize;
+    let out = inject_gop(
+        &mut cont,
+        Some(&st),
+        "pub",
+        MIME_TYPE_H264,
+        &units,
+        now,
+        |_| Some(10 * MILLISECOND),
+        |_, _, _| {
+            count += 1;
+            count == 1
+        },
+        |_, _, _| {},
+    );
+    assert!(!out.started && out.advanced);
+    assert!(!cont.preferred_offset_ok);
 }

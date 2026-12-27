@@ -196,33 +196,33 @@ impl GopRefillTracker {
     /// Requests a refill on the next live unit. Returns `false` when an earlier
     /// refill timed out so the caller falls back upstream.
     pub fn request_refill(&self, now: Time) -> bool {
-        let requested = self.refill_at.load(Ordering::Relaxed);
+        let requested = self.refill_at.load(Ordering::Acquire);
         if requested != 0 {
             if now.sub(Time::from_unix(0, requested)) > GOP_REFILL_TIMEOUT {
-                self.refill_at.store(0, Ordering::Relaxed);
+                self.refill_at.store(0, Ordering::Release);
                 return false;
             }
             return true;
         }
-        let last = self.refilled_at.load(Ordering::Relaxed);
+        let last = self.refilled_at.load(Ordering::Acquire);
         if last != 0 && now.sub(Time::from_unix(0, last)) < GOP_REFILL_INTERVAL {
             return true;
         }
-        self.refill_at.store(now.unix_nano(), Ordering::Relaxed);
+        self.refill_at.store(now.unix_nano(), Ordering::Release);
         true
     }
 
     pub fn is_pending(&self) -> bool {
-        self.refill_at.load(Ordering::Relaxed) != 0
+        self.refill_at.load(Ordering::Acquire) != 0
     }
 
     pub fn mark_refilled(&self, now: Time) {
-        self.refill_at.store(0, Ordering::Relaxed);
-        self.refilled_at.store(now.unix_nano(), Ordering::Relaxed);
+        self.refill_at.store(0, Ordering::Release);
+        self.refilled_at.store(now.unix_nano(), Ordering::Release);
     }
 
     pub fn clear_pending(&self) {
-        self.refill_at.store(0, Ordering::Relaxed);
+        self.refill_at.store(0, Ordering::Release);
     }
 }
 
@@ -348,6 +348,7 @@ where
         if hevc && !continuity.begin_h265_frame(&unit.packets, unit.keyframe) {
             if u == 0 {
                 *continuity = saved;
+                continuity.preferred_offset_ok = false;
                 return GopInjectOutcome {
                     started: false,
                     advanced: false,
@@ -362,9 +363,13 @@ where
             } else {
                 continuity.translate_h264(packet, now, frame_start)
             };
+            if u == 0 && i == 0 {
+                continuity.preferred_offset_ok = false;
+            }
             let Some(out) = translated else {
                 if u == 0 && i == 0 {
                     *continuity = saved;
+                    continuity.preferred_offset_ok = false;
                     return GopInjectOutcome {
                         started: false,
                         advanced: false,
@@ -379,11 +384,13 @@ where
             if !admit_keyframe(out, packet.header.ssrc, packet.header.timestamp) {
                 if i == 0 {
                     *continuity = saved;
+                    continuity.preferred_offset_ok = false;
                     return GopInjectOutcome {
                         started: false,
                         advanced: false,
                     };
                 }
+                continuity.preferred_offset_ok = false;
                 continuity.begin_epoch();
                 return GopInjectOutcome {
                     started: false,

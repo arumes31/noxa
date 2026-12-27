@@ -73,6 +73,15 @@ audio_cont	true:50:4800	false	true:51:6760
 h264_sps_preflight	true
 h264_params	true:0:640:360	true:0:0:26	true
 h264_prefix	true	false
+h264_bounds_clear	0	none
+h264_bounds_clear	1	none
+h264_bounds_clear	2	unit:3:true:640:360
+h264_bounds_clear	3	unit:1:false:640:360
+h264_bounds_clear	4	err
+h264_bounds_enc	0	none
+h264_bounds_enc	1	none
+h264_bounds_enc	2	none
+h264_bounds_enc	3	unit:4:true:640:360
 adaptive_wait	-1	2500000000
 adaptive_wait	0	2500000000
 adaptive_wait	1000000	250000000
@@ -84,6 +93,10 @@ adaptive_wait	1150000000	2500000000
 adaptive_wait	2000000000	2500000000
 reorder	2500000000	300000000	350000000	3	65534,65535,0,2	0
 gop_cache	2:3:42	2	0	0	false	false
+inject_gop	0	false:false	0	0
+inject_gop	1	true:true	1:12	12
+inject_gop	2	true:true	1:11	11
+inject_gop	3	false:true	true	11
 ntp_math	0	ee7d5acecf557fff	0
 ntp_math	1000000	ee7d5acecf970936	999999
 ntp_math	-1000000	ee7d5acecf13f6c8	-1000000
@@ -103,9 +116,14 @@ twcc_err	0	invalid delta
 twcc_err	1	invalid run
 twcc_err	2	missing delta
 twcc_err	3	invalid one-bit symbol
+upstream_diag_json	unsettled	{"dropped_rtp":0,"dropped_reports":0,"read_timeouts":0,"contended":false,"rtp_hook_count":0,"rtp_hook_total_ns":0,"rtp_hook_max_ns":0,"settled":false,"data_available":false,"pending_reports":1,"rtp_count":1,"feedback_count":1,"skipped_scope_checks":0,"end_route_matches":null,"end_route_checked_at":null,"schema":1,"max_duration_ms":60000,"max_rtp":131072,"max_reports":4096,"max_budget_bytes":16777216,"budget_bytes":263556,"scope_check_interval_ms":500,"scope_continuity":null,"sequence_matching":"raw_modular_unresolved","started_at":1700000000000,"ended_at":null,"elapsed_us":22000,"reason":"recording","complete":false,"overflow":false,"scope_checks":0,"route_continuity":null,"match_validity":null,"peer_id":"p1","ingress_started_at":1000,"generation":"7","ssrc":42,"route_token":"tok","rtp":null,"feedback":null,"read_stages":{"boundary_omitted":false,"schema":1,"threshold_us":20000,"max_rows":2048,"reads_started":0,"first_boundary_omitted":true,"dropped_updates":0,"omitted_rows":0,"loop_exit":"","read_rtp":{"count":0,"total_us":0,"max_us":0},"between_reads":{"count":0,"total_us":0,"max_us":0},"rows":null,"boundary":null}}
 upstream_diag	complete	true	true	1	1	263556	1	1:25000
+upstream_diag_json	settled_data	{"dropped_rtp":0,"dropped_reports":0,"read_timeouts":0,"contended":false,"rtp_hook_count":0,"rtp_hook_total_ns":0,"rtp_hook_max_ns":0,"settled":true,"data_available":true,"pending_reports":0,"rtp_count":1,"feedback_count":1,"skipped_scope_checks":0,"end_route_matches":null,"end_route_checked_at":null,"schema":1,"max_duration_ms":60000,"max_rtp":131072,"max_reports":4096,"max_budget_bytes":16777216,"budget_bytes":263556,"scope_check_interval_ms":500,"scope_continuity":null,"sequence_matching":"raw_modular_unresolved","started_at":1700000000000,"ended_at":1700000000050,"elapsed_us":50000,"reason":"complete","complete":true,"overflow":false,"scope_checks":0,"route_continuity":null,"match_validity":null,"peer_id":"p1","ingress_started_at":1000,"generation":"7","ssrc":42,"route_token":"tok","rtp":[{"at_us":10000,"ssrc":42,"sequence":65535,"transport_sequence":65535}],"feedback":[{"at_us":20000,"end_us":25000,"write_ok":true,"write_bytes":28,"sender_ssrc":10,"media_ssrc":999,"base_sequence":65535,"status_count":3,"reference_time":16777215,"feedback_count":255,"chunks":[53760],"delta_types":[1,2],"deltas_us":[250,-500]}],"read_stages":{"boundary_omitted":false,"schema":1,"threshold_us":20000,"max_rows":2048,"reads_started":1,"first_boundary_omitted":true,"dropped_updates":0,"omitted_rows":0,"loop_exit":"","read_rtp":{"count":1,"total_us":25000,"max_us":25000},"between_reads":{"count":0,"total_us":0,"max_us":0},"rows":[{"ordinal":1,"kind":"read_rtp","read_kind":"ordinary","start_us":5000,"end_us":30000,"result":"packet","clipped":false}],"boundary":{"ordinal":1,"kind":"between_reads","read_kind":"ordinary","start_us":30000,"end_us":50000,"result":"capture_boundary","clipped":true}}}
+upstream_diag_json	expired	{"dropped_rtp":0,"dropped_reports":0,"read_timeouts":0,"contended":false,"rtp_hook_count":0,"rtp_hook_total_ns":0,"rtp_hook_max_ns":0,"settled":true,"data_available":false,"pending_reports":0,"rtp_count":0,"feedback_count":0,"skipped_scope_checks":0,"end_route_matches":null,"end_route_checked_at":null,"schema":1,"max_duration_ms":60000,"max_rtp":131072,"max_reports":4096,"max_budget_bytes":16777216,"budget_bytes":263556,"scope_check_interval_ms":500,"scope_continuity":null,"sequence_matching":"raw_modular_unresolved","started_at":1700000000000,"ended_at":1700000000050,"elapsed_us":50000,"reason":"expired","complete":false,"overflow":false,"scope_checks":0,"route_continuity":null,"match_validity":null,"peer_id":"p1","ingress_started_at":1000,"generation":"7","ssrc":42,"route_token":"tok","rtp":null,"feedback":null,"read_stages":{"boundary_omitted":false,"schema":1,"threshold_us":20000,"max_rows":2048,"reads_started":1,"first_boundary_omitted":true,"dropped_updates":0,"omitted_rows":0,"loop_exit":"","read_rtp":{"count":1,"total_us":25000,"max_us":25000},"between_reads":{"count":0,"total_us":0,"max_us":0},"rows":[],"boundary":null}}
+upstream_diag_json	settled_empty	{"dropped_rtp":0,"dropped_reports":0,"read_timeouts":0,"contended":false,"rtp_hook_count":0,"rtp_hook_total_ns":0,"rtp_hook_max_ns":0,"settled":true,"data_available":true,"pending_reports":0,"rtp_count":0,"feedback_count":0,"skipped_scope_checks":0,"end_route_matches":null,"end_route_checked_at":null,"schema":1,"max_duration_ms":60000,"max_rtp":131072,"max_reports":4096,"max_budget_bytes":16777216,"budget_bytes":263168,"scope_check_interval_ms":500,"scope_continuity":null,"sequence_matching":"raw_modular_unresolved","started_at":1700000000000,"ended_at":1700000000015,"elapsed_us":15000,"reason":"complete","complete":false,"overflow":false,"scope_checks":0,"route_continuity":null,"match_validity":null,"peer_id":"p2","ingress_started_at":2000,"generation":"8","ssrc":42,"route_token":"empty","rtp":[],"feedback":[],"read_stages":{"boundary_omitted":false,"schema":1,"threshold_us":20000,"max_rows":2048,"reads_started":0,"first_boundary_omitted":true,"dropped_updates":0,"omitted_rows":0,"loop_exit":"","read_rtp":{"count":0,"total_us":0,"max_us":0},"between_reads":{"count":0,"total_us":0,"max_us":0},"rows":[],"boundary":null}}
 media_egress	true:0:1	20:0:true:[77]	1:10	2	1:true:2:true	4
 media_pacer	0	100000000	9223372036854775807	true
+media_pacer_drain	11:1:0	22:500:1	33:7	2:80:1
 watch_pub	1:true	2:3	true:true	false:true	true:true	true:true
 watch_view	2:true:h264:0	true:[subA subB]	0:2	true:true	h265:120	true
 watch_helpers	cam	screen	screen		[f h q]	[h q f]	[q h f]

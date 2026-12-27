@@ -4,19 +4,19 @@
 use std::sync::{Arc, Mutex};
 
 use noxa_webrtc::{
-    AudioContinuity, GOP_CACHE_LIVENESS, GopCache, H264_FORWARD_IDLE_WAIT, H264ForwardFrame,
-    H265ForwardFrame, MEDIA_INPUT_BIN, MILLISECOND, MIME_TYPE_H264, MIME_TYPE_H265, MIME_TYPE_RTX,
-    MIME_TYPE_VP8, MediaDelivery, MediaEgressRegistry, MediaEgressStream, MediaPacer,
-    MediaPacketKind, MediaTicket, ReceptionReport, RtpCodecCapability, RtpHeader, RtpPacket,
-    SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, SenderReport, SourceTimingTable,
-    StreamRouteRequest, StreamTimingRequest, TIMING_GENERATION_HOLDOFF, TIMING_TRANSPORT_URI, Time,
-    TwccChunk, TwccFeedback, TwccRecvDelta, UpstreamTimingSession, VideoBounds, VideoContinuity,
-    VideoReorder, VideoWatchError, VideoWatchManager, Vp8BoundsInspector,
-    adaptive_video_repair_wait, admitted_h264_codec, admitted_h265_level, copy_timing_feedback,
-    h265_unit_vcl_type, layer_fallback, ntp_add, ntp_duration, parse_h264_pps, parse_h264_sps,
-    preflight_h264_sps, queued_repair_key, repair_format_payload, rtp_sequence_delta, rtp_ticks,
-    server_ntp, timing_extension_id, valid_h264_temporal_prefix, video_format_capabilities,
-    watch_slot,
+    AudioContinuity, GOP_CACHE_LIVENESS, GopCache, GopUnit, H264_FORWARD_IDLE_WAIT,
+    H264BoundsInspector, H264ForwardFrame, H265ForwardFrame, MEDIA_INPUT_BIN, MILLISECOND,
+    MIME_TYPE_H264, MIME_TYPE_H265, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaDelivery,
+    MediaEgressRegistry, MediaEgressStream, MediaPacer, MediaPacketKind, MediaTicket,
+    PacedStreamConfig, ReceptionReport, RtpCodecCapability, RtpHeader, RtpPacket, SECOND, SLOT_CAM,
+    SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, SenderReport, SourceTimingTable, StreamRouteRequest,
+    StreamTimingRequest, TIMING_GENERATION_HOLDOFF, TIMING_TRANSPORT_URI, Time, TwccChunk,
+    TwccFeedback, TwccRecvDelta, UpstreamTimingSession, VideoBounds, VideoContinuity, VideoReorder,
+    VideoWatchError, VideoWatchManager, Vp8BoundsInspector, adaptive_video_repair_wait,
+    admitted_h264_codec, admitted_h265_level, copy_timing_feedback, h265_unit_vcl_type, inject_gop,
+    layer_fallback, ntp_add, ntp_duration, parse_h264_pps, parse_h264_sps, preflight_h264_sps,
+    queued_repair_key, repair_format_payload, rtp_sequence_delta, rtp_ticks, server_ntp,
+    timing_extension_id, valid_h264_temporal_prefix, video_format_capabilities, watch_slot,
 };
 
 const GOLDEN: &str = concat!(
@@ -567,6 +567,122 @@ fn run_rust_golden() -> Vec<String> {
             valid_h264_temporal_prefix(&[0x0e, 0xc0, 0x80, 0x03, 0x00]),
             valid_h264_temporal_prefix(&[0x0e, 0x40, 0x80, 0x03, 0x00]),
         ));
+
+        // H.264 bounds inspector: STAP-A + FU-A IDR + P-slice + out-of-bounds + encrypted push
+        let idr_bits = format!(
+            "{}{}{}{}{}{}{}{}{}",
+            ue_bits(0),
+            ue_bits(2),
+            ue_bits(0),
+            "0000",
+            ue_bits(0),
+            "00",
+            ue_bits(0),
+            ue_bits(1),
+            "10101010"
+        );
+        let mut idr_nal = vec![0x65];
+        idr_nal.extend_from_slice(&pack_bits(&idr_bits));
+        let p_bits = format!(
+            "{}{}{}{}{}{}{}{}{}",
+            ue_bits(0),
+            ue_bits(0),
+            ue_bits(0),
+            "0001",
+            "00",
+            "0",
+            ue_bits(0),
+            ue_bits(1),
+            "10101010"
+        );
+        let mut p_nal = vec![0x41];
+        p_nal.extend_from_slice(&pack_bits(&p_bits));
+        let mut stap = vec![24u8, (sps640.len() >> 8) as u8, sps640.len() as u8];
+        stap.extend_from_slice(&sps640);
+        stap.extend_from_slice(&[(pps0.len() >> 8) as u8, pps0.len() as u8]);
+        stap.extend_from_slice(&pps0);
+        let mid = idr_nal.len() / 2;
+        let mut fua1 = vec![0x7c, 0x85];
+        fua1.extend_from_slice(&idr_nal[1..mid]);
+        let mut fua2 = vec![0x7c, 0x45];
+        fua2.extend_from_slice(&idr_nal[mid..]);
+        let sps1080_bits = format!(
+            "{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+            ue_bits(0),
+            ue_bits(0),
+            ue_bits(2),
+            ue_bits(1),
+            "0",
+            ue_bits(119),
+            ue_bits(67),
+            "11",
+            "1",
+            ue_bits(0),
+            ue_bits(0),
+            ue_bits(0),
+            ue_bits(4),
+            "0"
+        );
+        let mut sps1080 = vec![0x67, 66, 0xe0, 40];
+        sps1080.extend_from_slice(&pack_bits(&sps1080_bits));
+
+        let mut clear_insp = H264BoundsInspector::new(
+            VideoBounds {
+                width: 1280,
+                height: 720,
+            },
+            false,
+        );
+        let clear_steps = [
+            mk_pkt(1, 1, 90, false, &stap),
+            mk_pkt(1, 2, 90, false, &fua1),
+            mk_pkt(1, 3, 90, true, &fua2),
+            mk_pkt(1, 4, 180, true, &p_nal),
+            mk_pkt(1, 5, 270, true, &sps1080),
+        ];
+        for (i, pkt) in clear_steps.iter().enumerate() {
+            match clear_insp.push(Some(pkt), base.add(i as i64 * MILLISECOND)) {
+                Err(_) => out.push(format!("h264_bounds_clear\t{i}\terr")),
+                Ok(None) => out.push(format!("h264_bounds_clear\t{i}\tnone")),
+                Ok(Some(au)) => out.push(format!(
+                    "h264_bounds_clear\t{i}\tunit:{}:{}:{}:{}",
+                    au.packets.len(),
+                    au.keyframe,
+                    au.width,
+                    au.height
+                )),
+            }
+        }
+
+        let mut enc_insp = H264BoundsInspector::new(
+            VideoBounds {
+                width: 1280,
+                height: 720,
+            },
+            true,
+        );
+        let mut cipher_idr = vec![0x65u8; 40];
+        cipher_idr[38] = 12;
+        cipher_idr[39] = 0;
+        let enc_steps = [
+            mk_pkt(1, 1, 90, false, &sps640),
+            mk_pkt(1, 2, 90, false, &pps0),
+            mk_pkt(1, 3, 90, false, &[0x0e, 0xc0, 0x80, 0x03, 0x00]),
+            mk_pkt(1, 4, 90, true, &cipher_idr),
+        ];
+        for (i, pkt) in enc_steps.iter().enumerate() {
+            match enc_insp.push(Some(pkt), base.add(i as i64 * MILLISECOND)) {
+                Err(_) => out.push(format!("h264_bounds_enc\t{i}\terr")),
+                Ok(None) => out.push(format!("h264_bounds_enc\t{i}\tnone")),
+                Ok(Some(au)) => out.push(format!(
+                    "h264_bounds_enc\t{i}\tunit:{}:{}:{}:{}",
+                    au.packets.len(),
+                    au.keyframe,
+                    au.width,
+                    au.height
+                )),
+            }
+        }
     }
 
     // 6. Video reorder buffer & adaptive wait
@@ -680,6 +796,147 @@ fn run_rust_golden() -> Vec<String> {
         let after_lost = c.servable(base.add(32 * MILLISECOND), MIME_TYPE_H264);
         out.push(format!(
             "gop_cache\t{u}:{pk}:{by}\t{snap_ok}\t{snap_bad_seq}\t{snap_bad_mime}\t{stale}\t{after_lost}"
+        ));
+
+        // inject_gop scenarios
+        let h264_units = vec![
+            GopUnit {
+                packets: vec![
+                    mk_pkt(5, 10, 90, false, &[24, 0, 2, 0x67, 1, 0, 2, 0x68, 1]),
+                    mk_pkt(5, 11, 90, true, &[0x65, 2]),
+                ],
+                bytes: 40,
+                keyframe: true,
+            },
+            GopUnit {
+                packets: vec![mk_pkt(5, 12, 180, true, &[0x41, 3])],
+                bytes: 14,
+                keyframe: false,
+            },
+        ];
+        // 0: drain exceeds GOP_CACHE_MAX_DRAIN
+        let p_slow = MediaPacer::new_manual(base, None);
+        p_slow.set_target_bitrate(100);
+        let mut c0 = VideoContinuity::new();
+        let mut bf0 = Vec::new();
+        let r0 = inject_gop(
+            &mut c0,
+            None,
+            "pub",
+            MIME_TYPE_H264,
+            &h264_units,
+            base,
+            |b| Some(p_slow.video_drain(b)),
+            |_, _, _| true,
+            |p, _, _| bf0.push(p),
+        );
+        out.push(format!(
+            "inject_gop\t0\t{}:{}\t{}\t{}",
+            r0.started,
+            r0.advanced,
+            bf0.len(),
+            c0.sequence
+        ));
+        // 1: H.264 fresh viewer
+        let p_fast = MediaPacer::new_manual(base, None);
+        p_fast.set_target_bitrate(8_000_000);
+        let mut c1 = VideoContinuity::new();
+        let mut bf1 = Vec::new();
+        let r1 = inject_gop(
+            &mut c1,
+            None,
+            "pub",
+            MIME_TYPE_H264,
+            &h264_units,
+            base,
+            |b| Some(p_fast.video_drain(b)),
+            |_, _, _| true,
+            |p, _, _| bf1.push(p),
+        );
+        out.push(format!(
+            "inject_gop\t1\t{}:{}\t{}:{}\t{}",
+            r1.started,
+            r1.advanced,
+            bf1.len(),
+            bf1[0].header.sequence_number,
+            c1.sequence
+        ));
+        // 2: H.265 refill dropping RASL and keeping RADL
+        let mut c2 = VideoContinuity {
+            seen: true,
+            ssrc: 7,
+            sequence: 9,
+            timestamp: 900,
+            ..VideoContinuity::default()
+        };
+        let hevc_units = vec![
+            GopUnit {
+                packets: vec![mk_pkt(
+                    7,
+                    10,
+                    900,
+                    true,
+                    &hevc_ap(&[
+                        hevc_nal(32, false),
+                        hevc_nal(33, false),
+                        hevc_nal(34, false),
+                        hevc_nal(21, true),
+                    ]),
+                )],
+                bytes: 40,
+                keyframe: true,
+            },
+            GopUnit {
+                packets: vec![mk_pkt(7, 11, 990, true, &hevc_nal(9, true))],
+                bytes: 15,
+                keyframe: false,
+            },
+            GopUnit {
+                packets: vec![mk_pkt(7, 12, 1080, true, &hevc_nal(7, true))],
+                bytes: 15,
+                keyframe: false,
+            },
+        ];
+        let mut bf2 = Vec::new();
+        let r2 = inject_gop(
+            &mut c2,
+            None,
+            "pub",
+            MIME_TYPE_H265,
+            &hevc_units,
+            base,
+            |b| Some(p_fast.video_drain(b)),
+            |_, _, _| true,
+            |p, _, _| bf2.push(p),
+        );
+        out.push(format!(
+            "inject_gop\t2\t{}:{}\t{}:{}\t{}",
+            r2.started,
+            r2.advanced,
+            bf2.len(),
+            bf2[0].header.sequence_number,
+            c2.sequence
+        ));
+        // 3: Partial keyframe admission failure
+        let mut c3 = VideoContinuity::new();
+        let mut admit_count = 0usize;
+        let r3 = inject_gop(
+            &mut c3,
+            None,
+            "pub",
+            MIME_TYPE_H264,
+            &h264_units,
+            base,
+            |b| Some(p_fast.video_drain(b)),
+            |_, _, _| {
+                admit_count += 1;
+                admit_count == 1
+            },
+            |_, _, _| {},
+        );
+        out.push(format!(
+            "inject_gop\t3\t{}:{}\t{}\t{}",
+            r3.started, r3.advanced, c3.pending_epoch, c3.sequence
         ));
     }
 
@@ -983,6 +1240,9 @@ fn run_rust_golden() -> Vec<String> {
         h.set_extension(3, vec![0xff, 0xff]).unwrap();
         s.record_rtp(&h, 3, base.add(10 * MILLISECOND));
         let idx = s.begin_feedback(&[fb], base.add(20 * MILLISECOND));
+        let unsettled_json =
+            serde_json::to_string(&s.snapshot(base.add(22 * MILLISECOND))).unwrap();
+        out.push(format!("upstream_diag_json\tunsettled\t{unsettled_json}"));
         s.end_feedback(&idx, 28, true, base.add(25 * MILLISECOND));
         s.begin_read_stage(1, "ordinary", Time::default(), base.add(5 * MILLISECOND));
         s.end_read_stage(
@@ -1006,6 +1266,34 @@ fn run_rust_golden() -> Vec<String> {
             rs.rows.as_ref().unwrap().len(),
             rs.read_rtp.count,
             rs.read_rtp.max_us
+        ));
+        let settled_data_json = serde_json::to_string(&snap).unwrap();
+        out.push(format!(
+            "upstream_diag_json\tsettled_data\t{settled_data_json}"
+        ));
+        s.expire();
+        let expired_json = serde_json::to_string(&s.snapshot(base.add(70 * MILLISECOND))).unwrap();
+        out.push(format!("upstream_diag_json\texpired\t{expired_json}"));
+
+        let s_empty = UpstreamTimingSession::new(
+            StreamTimingRequest {
+                route: StreamRouteRequest {
+                    ssrc: 42,
+                    generation: 8,
+                    route_token: "empty".to_owned(),
+                    ..StreamRouteRequest::default()
+                },
+                peer_id: "p2".to_owned(),
+                ingress_started_at: 2000,
+            },
+            base,
+            true,
+        );
+        s_empty.stop("complete", base.add(15 * MILLISECOND));
+        let settled_empty_json =
+            serde_json::to_string(&s_empty.snapshot(base.add(20 * MILLISECOND))).unwrap();
+        out.push(format!(
+            "upstream_diag_json\tsettled_empty\t{settled_empty_json}"
         ));
     }
 
@@ -1107,6 +1395,95 @@ fn run_rust_golden() -> Vec<String> {
         }
         let overloaded = p.source_overloaded(base.add(5 * MEDIA_INPUT_BIN));
         out.push(format!("media_pacer\t{d0}\t{d1}\t{d_zero}\t{overloaded}"));
+
+        // MediaPacer tick/drain: video primary + RTX coalescing + audio lane
+        let dp = MediaPacer::new_manual(base, None);
+        dp.set_target_bitrate(10_000_000);
+        dp.set_rtx_seed_for_test(500);
+        let vid_sent = Arc::new(Mutex::new(Vec::<RtpHeader>::new()));
+        let vs = Arc::clone(&vid_sent);
+        let aud_sent = Arc::new(Mutex::new(Vec::<RtpHeader>::new()));
+        let as_ = Arc::clone(&aud_sent);
+        dp.add_stream(
+            11,
+            PacedStreamConfig {
+                twcc_id: 3,
+                audio: false,
+                rtx_ssrc: 22,
+                ..PacedStreamConfig::default()
+            },
+            Arc::new(move |h, payload| {
+                vs.lock().unwrap().push(h.clone());
+                Ok(h.marshal_size() + payload.len())
+            }),
+        );
+        dp.add_stream(
+            33,
+            PacedStreamConfig {
+                audio: true,
+                ..PacedStreamConfig::default()
+            },
+            Arc::new(move |h, payload| {
+                as_.lock().unwrap().push(h.clone());
+                Ok(h.marshal_size() + payload.len())
+            }),
+        );
+        let prim_hdr = RtpHeader {
+            version: 2,
+            ssrc: 11,
+            sequence_number: 1,
+            timestamp: 90,
+            csrc: vec![0, 99],
+            ..RtpHeader::default()
+        };
+        let rtx_hdr = RtpHeader {
+            version: 2,
+            ssrc: 22,
+            sequence_number: 0,
+            timestamp: 90,
+            csrc: vec![0, 99],
+            ..RtpHeader::default()
+        };
+        let rtx_payload = [0x00u8, 0x01, 0xaa, 0xbb];
+        dp.write_at(&prim_hdr, &[0u8; 20], base).unwrap();
+        dp.write_at(&rtx_hdr, &rtx_payload, base).unwrap();
+        dp.write_at(&rtx_hdr, &rtx_payload, base).unwrap();
+        dp.write_at(
+            &RtpHeader {
+                version: 2,
+                ssrc: 33,
+                sequence_number: 7,
+                timestamp: 960,
+                ..RtpHeader::default()
+            },
+            &[1, 2, 3, 4],
+            base,
+        )
+        .unwrap();
+        dp.drain_audio(base.add(5 * MILLISECOND));
+        dp.tick_video(base.add(5 * MILLISECOND));
+        let diag = dp.diagnostic_snapshot(base.add(5 * MILLISECOND));
+        dp.close();
+        let vs_guard = vid_sent.lock().unwrap();
+        let as_guard = aud_sent.lock().unwrap();
+        let v0_ext = vs_guard[0].get_extension(3).unwrap();
+        let v1_ext = vs_guard[1].get_extension(3).unwrap();
+        let v0_twcc = u16::from_be_bytes([v0_ext[0], v0_ext[1]]);
+        let v1_twcc = u16::from_be_bytes([v1_ext[0], v1_ext[1]]);
+        out.push(format!(
+            "media_pacer_drain\t{}:{}:{}\t{}:{}:{}\t{}:{}\t{}:{}:{}",
+            vs_guard[0].ssrc,
+            vs_guard[0].sequence_number,
+            v0_twcc,
+            vs_guard[1].ssrc,
+            vs_guard[1].sequence_number,
+            v1_twcc,
+            as_guard[0].ssrc,
+            as_guard[0].sequence_number,
+            diag.sent_packets,
+            diag.sent_bytes,
+            diag.coalesced_repairs
+        ));
     }
 
     // 11. Video watch state machine & startup sequencing

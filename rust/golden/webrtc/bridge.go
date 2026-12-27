@@ -3,9 +3,11 @@
 package webrtc
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -292,6 +294,65 @@ func GoldenRun() []string {
 		emit("h264_prefix\t%t\t%t",
 			validH264TemporalPrefix([]byte{0x0e, 0xc0, 0x80, 0x03, 0x00}),
 			validH264TemporalPrefix([]byte{0x0e, 0x40, 0x80, 0x03, 0x00}))
+
+		// H.264 bounds inspector: STAP-A + FU-A IDR + P-slice + out-of-bounds + encrypted push
+		idrBits := ue(0) + ue(2) + ue(0) + "0000" + ue(0) + "00" + ue(0) + ue(1) + "10101010"
+		idrNAL := append([]byte{0x65}, packBits(idrBits)...)
+		pBits := ue(0) + ue(0) + ue(0) + "0001" + "00" + "0" + ue(0) + ue(1) + "10101010"
+		pNAL := append([]byte{0x41}, packBits(pBits)...)
+		stap := []byte{24, byte(len(sps640) >> 8), byte(len(sps640))}
+		stap = append(stap, sps640...)
+		stap = append(stap, byte(len(pps0)>>8), byte(len(pps0)))
+		stap = append(stap, pps0...)
+		mid := len(idrNAL) / 2
+		fua1 := append([]byte{0x7c, 0x85}, idrNAL[1:mid]...)
+		fua2 := append([]byte{0x7c, 0x45}, idrNAL[mid:]...)
+		// 1920x1080 SPS (120x68 MBs, crop bottom=4)
+		sps1080Bits := ue(0) + ue(0) + ue(2) + ue(1) + "0" + ue(119) + ue(67) + "11" + "1" + ue(0) + ue(0) + ue(0) + ue(4) + "0"
+		sps1080 := append([]byte{0x67, 66, 0xe0, 40}, packBits(sps1080Bits)...)
+
+		clearInsp := h264BoundsInspector{bounds: VideoBounds{1280, 720}}
+		clearSteps := []*rtp.Packet{
+			mkH264(1, 1, 90, false, stap...),
+			mkH264(1, 2, 90, false, fua1...),
+			mkH264(1, 3, 90, true, fua2...),
+			mkH264(1, 4, 180, true, pNAL...),
+			mkH264(1, 5, 270, true, sps1080...),
+		}
+		for i, pkt := range clearSteps {
+			au, err := clearInsp.push(pkt, base.Add(time.Duration(i)*time.Millisecond))
+			if err != nil {
+				emit("h264_bounds_clear\t%d\terr", i)
+			} else if au == nil {
+				emit("h264_bounds_clear\t%d\tnone", i)
+			} else {
+				emit("h264_bounds_clear\t%d\tunit:%d:%t:%d:%d", i, len(au.packets), au.keyframe, au.width, au.height)
+			}
+		}
+
+		encInsp := h264BoundsInspector{bounds: VideoBounds{1280, 720}, encrypted: true}
+		cipherIDR := make([]byte, 40)
+		for i := range cipherIDR {
+			cipherIDR[i] = 0x65
+		}
+		cipherIDR[38] = 12
+		cipherIDR[39] = 0
+		encSteps := []*rtp.Packet{
+			mkH264(1, 1, 90, false, sps640...),
+			mkH264(1, 2, 90, false, pps0...),
+			mkH264(1, 3, 90, false, 0x0e, 0xc0, 0x80, 0x03, 0x00),
+			mkH264(1, 4, 90, true, cipherIDR...),
+		}
+		for i, pkt := range encSteps {
+			au, err := encInsp.push(pkt, base.Add(time.Duration(i)*time.Millisecond))
+			if err != nil {
+				emit("h264_bounds_enc\t%d\terr", i)
+			} else if au == nil {
+				emit("h264_bounds_enc\t%d\tnone", i)
+			} else {
+				emit("h264_bounds_enc\t%d\tunit:%d:%t:%d:%d", i, len(au.packets), au.keyframe, au.width, au.height)
+			}
+		}
 	}
 
 	// 6. Video reorder buffer & adaptive wait
@@ -334,6 +395,52 @@ func GoldenRun() []string {
 		c.observe(pion.MimeTypeH264, []*rtp.Packet{next}, false, true, base.Add(32*time.Millisecond))
 		afterLost := c.servable(base.Add(32*time.Millisecond), pion.MimeTypeH264)
 		emit("gop_cache\t%d:%d:%d\t%d\t%d\t%d\t%t\t%t", u, pk, by, snapOK, snapBadSeq, snapBadMime, stale, afterLost)
+
+		// injectGOP scenarios (slow drain, H.264 fresh, H.265 refill dropping RASL, partial keyframe failure)
+		mkInjectSlot := func(bitrate int) (*Router, *pubSlot) {
+			r := NewRouter(nil)
+			tr, _ := pion.NewTrackLocalStaticRTP(pion.RTPCodecCapability{MimeType: pion.MimeTypeH264, ClockRate: 90000}, "v", "s")
+			pacer := &mediaPacer{streams: make(map[uint32]*pacedStream), bitrate: bitrate}
+			reg := &mediaEgressRegistry{}
+			es := &mediaEgressStream{active: true, registry: reg, pacer: pacer}
+			slot := &pubSlot{track: tr, egress: es, backfilling: true}
+			return r, slot
+		}
+		h264Units := []gopUnit{
+			{packets: []*rtp.Packet{mkH264(5, 10, 90, false, 24, 0, 2, 0x67, 1, 0, 2, 0x68, 1), mkH264(5, 11, 90, true, 0x65, 2)}, bytes: 40, keyframe: true},
+			{packets: []*rtp.Packet{mkH264(5, 12, 180, true, 0x41, 3)}, bytes: 14, keyframe: false},
+		}
+		// 0: drain exceeds gopCacheMaxDrain
+		r0, slot0 := mkInjectSlot(100)
+		s0, a0 := r0.injectGOP(slot0, MediaTicketForGolden(SlotCam), pion.MimeTypeH264, h264Units, base)
+		emit("inject_gop\t0\t%t:%t\t%d\t%d", s0, a0, len(slot0.backfill), slot0.videoContinuity.sequence)
+		// 1: H.264 fresh viewer
+		r1, slot1 := mkInjectSlot(8_000_000)
+		s1, a1 := r1.injectGOP(slot1, MediaTicketForGolden(SlotCam), pion.MimeTypeH264, h264Units, base)
+		emit("inject_gop\t1\t%t:%t\t%d:%d\t%d", s1, a1, len(slot1.backfill), slot1.backfill[0].packet.SequenceNumber, slot1.videoContinuity.sequence)
+		// 2: H.265 refill dropping RASL and keeping RADL
+		r2, slot2 := mkInjectSlot(8_000_000)
+		slot2.videoContinuity = videoContinuity{seen: true, ssrc: 7, sequence: 9, timestamp: 900}
+		hevcUnits := []gopUnit{
+			{packets: []*rtp.Packet{mkH264(7, 10, 900, true, hevcAP(hevcNAL(32, false), hevcNAL(33, false), hevcNAL(34, false), hevcNAL(21, true))...)}, bytes: 40, keyframe: true},
+			{packets: []*rtp.Packet{mkH264(7, 11, 990, true, hevcNAL(9, true)...)}, bytes: 15, keyframe: false},
+			{packets: []*rtp.Packet{mkH264(7, 12, 1080, true, hevcNAL(7, true)...)}, bytes: 15, keyframe: false},
+		}
+		s2, a2 := r2.injectGOP(slot2, MediaTicketForGolden(SlotCam), pion.MimeTypeH265, hevcUnits, base)
+		emit("inject_gop\t2\t%t:%t\t%d:%d\t%d", s2, a2, len(slot2.backfill), slot2.backfill[0].packet.SequenceNumber, slot2.videoContinuity.sequence)
+		// 3: Partial keyframe admission failure (packet 0 admitted, packet 1 denied)
+		r3, slot3 := mkInjectSlot(8_000_000)
+		admitCount := 0
+		t3 := MediaTicketForGolden(SlotCam)
+		t3.guard = func(_ MediaDelivery, commit func() error) error {
+			admitCount++
+			if admitCount == 1 {
+				return commit()
+			}
+			return nil
+		}
+		s3, a3 := r3.injectGOP(slot3, t3, pion.MimeTypeH264, h264Units, base)
+		emit("inject_gop\t3\t%t:%t\t%t\t%d", s3, a3, slot3.videoContinuity.pendingEpoch, slot3.videoContinuity.sequence)
 	}
 
 	// 8. Media timing: NTP/RTP math, SourceTimingTable, EgressTiming
@@ -435,6 +542,8 @@ func GoldenRun() []string {
 		_ = h.SetExtension(3, []byte{0xff, 0xff})
 		s.recordRTP(h, 3, base.Add(10*time.Millisecond))
 		idx := s.beginFeedback([]rtcp.Packet{fb}, base.Add(20*time.Millisecond))
+		unsettledJSON, _ := json.Marshal(s.snapshot(base.Add(22 * time.Millisecond)))
+		emit("upstream_diag_json\tunsettled\t%s", string(unsettledJSON))
 		s.endFeedback(idx, 28, nil, base.Add(25*time.Millisecond))
 		s.beginReadStage(1, "ordinary", time.Time{}, base.Add(5*time.Millisecond))
 		s.endReadStage(1, "ordinary", base.Add(5*time.Millisecond), base.Add(30*time.Millisecond), "packet")
@@ -443,6 +552,23 @@ func GoldenRun() []string {
 		emit("upstream_diag\t%s\t%t\t%t\t%d\t%d\t%d\t%d\t%d:%d",
 			snap.Reason, snap.Settled, snap.Complete, snap.RTPCount, snap.FeedbackCount, snap.BudgetBytes,
 			len(snap.ReadStages.Rows), snap.ReadStages.Read.Count, snap.ReadStages.Read.MaxUS)
+		settledDataJSON, _ := json.Marshal(snap)
+		emit("upstream_diag_json\tsettled_data\t%s", string(settledDataJSON))
+		s.expire()
+		expiredJSON, _ := json.Marshal(s.snapshot(base.Add(70 * time.Millisecond)))
+		emit("upstream_diag_json\texpired\t%s", string(expiredJSON))
+
+		sEmpty := &upstreamTimingSession{
+			scope:      StreamTimingRequest{StreamRouteRequest: StreamRouteRequest{SSRC: 42, Generation: 8, RouteToken: "empty"}, PeerID: "p2", IngressStartedAt: 2000},
+			started:    base,
+			done:       make(chan struct{}),
+			reason:     "recording",
+			readStages: newUpstreamReadStageState(),
+			bytes:      upstreamReadStageBudget,
+		}
+		sEmpty.stop("complete", base.Add(15*time.Millisecond))
+		settledEmptyJSON, _ := json.Marshal(sEmpty.snapshot(base.Add(20 * time.Millisecond)))
+		emit("upstream_diag_json\tsettled_empty\t%s", string(settledEmptyJSON))
 	}
 
 	// 10. Media pacer & egress
@@ -489,6 +615,54 @@ func GoldenRun() []string {
 		}
 		overloaded := p.sourceOverloadedLocked(base.Add(5*mediaInputBin), float64(p.bitrate)/8)
 		emit("media_pacer\t%d\t%d\t%d\t%t", d0.Nanoseconds(), d1.Nanoseconds(), dZero.Nanoseconds(), overloaded)
+
+		// Live MediaPacer tick/drain: video primary + RTX coalescing + audio lane
+		dp := newMediaPacer()
+		dp.SetTargetBitrate(10_000_000)
+		var vidMu sync.Mutex
+		var vidSent []rtp.Header
+		vidDone := make(chan struct{}, 2)
+		audDone := make(chan rtp.Header, 1)
+		dp.AddStream(11, interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, _ interceptor.Attributes) (int, error) {
+			cp := h.Clone()
+			vidMu.Lock()
+			vidSent = append(vidSent, cp)
+			vidMu.Unlock()
+			vidDone <- struct{}{}
+			return h.MarshalSize() + len(payload), nil
+		}))
+		dp.AddStream(33, interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, _ interceptor.Attributes) (int, error) {
+			audDone <- h.Clone()
+			return h.MarshalSize() + len(payload), nil
+		}))
+		dp.mu.Lock()
+		dp.streams[11].twccID = 3
+		dp.streams[33].audio = true
+		dp.rtxSequences = map[uint32]*mediaRTXSequence{22: {next: 500}}
+		dp.mu.Unlock()
+		dp.addRTX(11, 22)
+		// Enqueue primary video, RTX repair, and duplicate RTX repair (coalesced)
+		primHdr := &rtp.Header{Version: 2, SSRC: 11, SequenceNumber: 1, Timestamp: 90, CSRC: []uint32{0, 99}}
+		rtxHdr := &rtp.Header{Version: 2, SSRC: 22, SequenceNumber: 0, Timestamp: 90, CSRC: []uint32{0, 99}}
+		rtxPayload := []byte{0x00, 0x01, 0xaa, 0xbb}
+		_, _ = dp.Write(primHdr, make([]byte, 20), nil)
+		_, _ = dp.Write(rtxHdr, rtxPayload, nil)
+		_, _ = dp.Write(rtxHdr, rtxPayload, nil)
+		_, _ = dp.Write(&rtp.Header{Version: 2, SSRC: 33, SequenceNumber: 7, Timestamp: 960}, []byte{1, 2, 3, 4}, nil)
+		<-vidDone
+		<-vidDone
+		audHdr := <-audDone
+		_ = dp.Close()
+		diag := dp.diagnosticSnapshot(base)
+		v0Ext := vidSent[0].GetExtension(3)
+		v1Ext := vidSent[1].GetExtension(3)
+		v0TWCC := uint16(v0Ext[0])<<8 | uint16(v0Ext[1])
+		v1TWCC := uint16(v1Ext[0])<<8 | uint16(v1Ext[1])
+		emit("media_pacer_drain\t%d:%d:%d\t%d:%d:%d\t%d:%d\t%d:%d:%d",
+			vidSent[0].SSRC, vidSent[0].SequenceNumber, v0TWCC,
+			vidSent[1].SSRC, vidSent[1].SequenceNumber, v1TWCC,
+			audHdr.SSRC, audHdr.SequenceNumber,
+			diag.SentPackets, diag.SentBytes, diag.CoalescedRepairs)
 	}
 
 	// 11. Video watch state machine & startup sequencing

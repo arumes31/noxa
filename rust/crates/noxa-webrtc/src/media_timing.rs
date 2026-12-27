@@ -63,12 +63,14 @@ pub fn rtp_ticks(d: i64, clock_rate: u32) -> i64 {
     let sec = d / SECOND;
     let rem = d % SECOND;
     let rate = i64::from(clock_rate);
-    let scaled = rem * rate;
+    let scaled = rem.wrapping_mul(rate);
     let half = SECOND / 2;
     if scaled < 0 {
-        sec * rate + (scaled - half) / SECOND
+        sec.wrapping_mul(rate)
+            .wrapping_add(scaled.wrapping_sub(half) / SECOND)
     } else {
-        sec * rate + (scaled + half) / SECOND
+        sec.wrapping_mul(rate)
+            .wrapping_add(scaled.wrapping_add(half) / SECOND)
     }
 }
 
@@ -534,7 +536,7 @@ impl EgressTiming {
                 continue;
             }
             let delay = ((u64::from(report.delay) * (SECOND as u64)) >> 16) as i64;
-            let rtt = (now.sub(sent.at) - delay).max(0);
+            let rtt = now.sub(sent.at).saturating_sub(delay).max(0);
             inner.rtt = rtt;
             inner.rtt_at = now;
             return;

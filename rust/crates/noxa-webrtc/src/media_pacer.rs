@@ -145,6 +145,12 @@ impl MediaRtxSequence {
     }
 }
 
+#[derive(Default)]
+struct RtxBinding {
+    ssrc: u32,
+    sequence: Option<Arc<MediaRtxSequence>>,
+}
+
 struct PacedStream {
     id: u64,
     writer: RtpWriterFn,
@@ -152,8 +158,7 @@ struct PacedStream {
     binding_id: String,
     twcc_id: u8,
     audio: bool,
-    rtx_ssrc: u32,
-    rtx_sequence: Option<Arc<MediaRtxSequence>>,
+    rtx: Mutex<RtxBinding>,
 }
 
 struct PacedPacket {
@@ -472,7 +477,7 @@ impl SharedState {
         &self,
         packet: PacedPacket,
         retry_busy: bool,
-        now: Time,
+        now_fn: &dyn Fn() -> Time,
     ) -> (bool, Option<PacedPacket>) {
         let mut attempted = false;
         let mut final_write =
@@ -511,11 +516,11 @@ impl SharedState {
         };
 
         if let Some(stream) = egress.stream(&packet.stream.binding_id) {
-            let res = stream.write_result_kind(
+            let res = stream.write_result_kind_with_clock(
                 &packet.header,
                 &packet.payload,
                 packet.kind,
-                now,
+                now_fn,
                 &mut final_write,
             );
             let mut reason = res.reason;
@@ -543,22 +548,23 @@ impl SharedState {
         (attempted, None)
     }
 
-    fn tick_video_with_requeue(&self, now: Time) {
+    fn tick_video_with_requeue(&self, now_fn: &dyn Fn() -> Time) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.closed {
             return;
         }
+        let tick_now = now_fn();
         if inner.last_tick.is_zero() {
-            inner.last_tick = now;
+            inner.last_tick = tick_now;
         }
-        let raw_elapsed = now.sub(inner.last_tick).clamp(0, 50 * MILLISECOND);
+        let raw_elapsed = tick_now.sub(inner.last_tick).clamp(0, 50 * MILLISECOND);
         let elapsed = raw_elapsed as f64 / SECOND as f64;
         let estimate = inner.bitrate as f64 / 8.0;
         let bytes_per_second = estimate * MEDIA_PACING_GAIN;
         inner.budget = (inner.budget + elapsed * bytes_per_second).min(0.05 * bytes_per_second);
         let burst_secs = MEDIA_PACER_SUSTAINED_BURST as f64 / SECOND as f64;
         inner.sustained = (inner.sustained + elapsed * estimate).min(burst_secs * estimate);
-        let overloaded = inner.source_overloaded(now, estimate);
+        let overloaded = inner.source_overloaded(tick_now, estimate);
         if !overloaded {
             inner.sustained = inner.sustained.max(0.0);
         }
@@ -566,7 +572,7 @@ impl SharedState {
         inner.budget = (inner.budget - voice).max(inner.budget.min(-0.05 * bytes_per_second));
         inner.sustained =
             (inner.sustained - voice).max(inner.sustained.min(-burst_secs * estimate));
-        inner.last_tick = now;
+        inner.last_tick = tick_now;
 
         let work = inner.video.count;
         for _ in 0..work {
@@ -577,7 +583,7 @@ impl SharedState {
                 let front = inner.video.front().unwrap();
                 (
                     front.stream.active.load(Ordering::Relaxed),
-                    now >= front.expires,
+                    now_fn() >= front.expires,
                 )
             };
             if !active {
@@ -599,39 +605,39 @@ impl SharedState {
             let packet = inner.pop_video().unwrap();
             let pkt_size = packet.size;
             drop(inner);
-            let (attempted, busy_packet) = self.write_packet_retry_owned(packet, true, now);
+            let (attempted, busy_packet) = self.write_packet_retry_owned(packet, true, now_fn);
             inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if attempted {
                 inner.budget -= pkt_size as f64;
                 inner.sustained -= pkt_size as f64;
             }
             if let Some(pkt) = busy_packet
-                && inner.requeue_video_busy(pkt, now)
+                && inner.requeue_video_busy(pkt, now_fn())
             {
                 break;
             }
         }
     }
 
-    fn drain_audio_once(&self, now: Time) -> bool {
+    fn drain_audio_once(&self, now_fn: &dyn Fn() -> Time) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.audio_busy = true;
         let mut blocked = false;
         while inner.audio.count > 0 && !inner.closed {
             let packet = inner.audio.pop_front().unwrap();
-            if !packet.stream.active.load(Ordering::Relaxed) || now >= packet.expires {
+            if !packet.stream.active.load(Ordering::Relaxed) || now_fn() >= packet.expires {
                 continue;
             }
             let pkt_size = packet.size;
             drop(inner);
-            let (attempted, busy_packet) = self.write_packet_retry_owned(packet, true, now);
+            let (attempted, busy_packet) = self.write_packet_retry_owned(packet, true, now_fn);
             if attempted {
                 self.audio_sent
                     .fetch_add(pkt_size as i64, Ordering::Relaxed);
             }
             inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pkt) = busy_packet
-                && inner.requeue_audio_busy(pkt, now)
+                && inner.requeue_audio_busy(pkt, now_fn())
             {
                 blocked = true;
                 break;
@@ -646,6 +652,7 @@ impl SharedState {
 /// overload throttling, RTX repair coalescing, and TWCC numbering (`media_pacer.go`).
 pub struct MediaPacer {
     shared: Arc<SharedState>,
+    close_mu: Mutex<()>,
     video_worker: Mutex<Option<JoinHandle<()>>>,
     audio_worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -685,6 +692,7 @@ impl MediaPacer {
         });
         Self {
             shared,
+            close_mu: Mutex::new(()),
             video_worker: Mutex::new(None),
             audio_worker: Mutex::new(None),
         }
@@ -697,7 +705,7 @@ impl MediaPacer {
         let shared_audio = Arc::clone(&pacer.shared);
         let audio_handle = thread::spawn(move || {
             loop {
-                let blocked = shared_audio.drain_audio_once(now_time());
+                let blocked = shared_audio.drain_audio_once(&now_time);
                 let inner = shared_audio.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.closed {
                     break;
@@ -731,7 +739,7 @@ impl MediaPacer {
                     break;
                 }
                 drop(inner);
-                shared_video.tick_video_with_requeue(now_time());
+                shared_video.tick_video_with_requeue(&now_time);
             }
         });
         *pacer.audio_worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(audio_handle);
@@ -766,8 +774,12 @@ impl MediaPacer {
             if inner.closed {
                 return;
             }
-            if let Some(old) = inner.streams.get(&ssrc) {
+            if let Some(old) = inner.streams.get(&ssrc).cloned() {
                 old.active.store(false, Ordering::Relaxed);
+                let old_rtx = old.rtx.lock().unwrap_or_else(|e| e.into_inner()).ssrc;
+                if old_rtx != 0 && inner.streams.get(&old_rtx).is_some_and(|s| s.id == old.id) {
+                    inner.streams.remove(&old_rtx);
+                }
             }
             let id = inner.next_stream_id;
             inner.next_stream_id += 1;
@@ -778,8 +790,7 @@ impl MediaPacer {
                 binding_id: config.binding_id,
                 twcc_id: config.twcc_id,
                 audio: config.audio,
-                rtx_ssrc: 0,
-                rtx_sequence: None,
+                rtx: Mutex::new(RtxBinding::default()),
             });
             inner.streams.insert(ssrc, stream);
         }
@@ -789,7 +800,8 @@ impl MediaPacer {
     }
 
     /// Registers an RTX companion SSRC for an existing primary stream,
-    /// retaining per-RTX-SSRC sequence continuity across unbind/rebind.
+    /// preserving stream identity and retaining per-RTX-SSRC sequence
+    /// continuity across unbind/rebind.
     pub fn add_rtx(&self, ssrc: u32, rtx: u32) {
         if rtx == 0 || rtx == ssrc {
             return;
@@ -798,9 +810,19 @@ impl MediaPacer {
         if inner.closed {
             return;
         }
-        let Some(existing) = inner.streams.get(&ssrc).cloned() else {
+        let Some(stream) = inner.streams.get(&ssrc).cloned() else {
             return;
         };
+        let prev_rtx = stream.rtx.lock().unwrap_or_else(|e| e.into_inner()).ssrc;
+        if prev_rtx != 0
+            && prev_rtx != rtx
+            && inner
+                .streams
+                .get(&prev_rtx)
+                .is_some_and(|s| s.id == stream.id)
+        {
+            inner.streams.remove(&prev_rtx);
+        }
         let mut state = inner.rtx_sequences.get(&rtx).cloned();
         if state.is_none() && inner.rtx_sequences.len() >= MEDIA_RTX_SEQUENCE_STATES {
             let evict = inner
@@ -818,18 +840,12 @@ impl MediaPacer {
             inner.rtx_sequences.insert(rtx, Arc::clone(&created));
             state = Some(created);
         }
-        let updated = Arc::new(PacedStream {
-            id: existing.id,
-            writer: Arc::clone(&existing.writer),
-            active: AtomicBool::new(existing.active.load(Ordering::Relaxed)),
-            binding_id: existing.binding_id.clone(),
-            twcc_id: existing.twcc_id,
-            audio: existing.audio,
-            rtx_ssrc: rtx,
-            rtx_sequence: state,
-        });
-        inner.streams.insert(ssrc, Arc::clone(&updated));
-        inner.streams.insert(rtx, updated);
+        {
+            let mut binding = stream.rtx.lock().unwrap_or_else(|e| e.into_inner());
+            binding.ssrc = rtx;
+            binding.sequence = state;
+        }
+        inner.streams.insert(rtx, stream);
     }
 
     /// Unbinds a primary stream and its optional RTX SSRC, purging all queued
@@ -840,17 +856,21 @@ impl MediaPacer {
             return;
         };
         stream.active.store(false, Ordering::Relaxed);
-        if inner
-            .streams
-            .get(&rtx)
-            .is_some_and(|s| Arc::ptr_eq(s, &stream))
-        {
-            inner.streams.remove(&rtx);
+        let bound_rtx = stream.rtx.lock().unwrap_or_else(|e| e.into_inner()).ssrc;
+        for candidate in [rtx, bound_rtx] {
+            if candidate != 0
+                && inner
+                    .streams
+                    .get(&candidate)
+                    .is_some_and(|s| s.id == stream.id)
+            {
+                inner.streams.remove(&candidate);
+            }
         }
         let count = inner.video.count;
         for _ in 0..count {
             if let Some(pkt) = inner.pop_video()
-                && !Arc::ptr_eq(&pkt.stream, &stream)
+                && pkt.stream.id != stream.id
             {
                 inner.push_video(pkt);
             }
@@ -858,7 +878,7 @@ impl MediaPacer {
         let audio_count = inner.audio.count;
         for _ in 0..audio_count {
             if let Some(pkt) = inner.audio.pop_front()
-                && !Arc::ptr_eq(&pkt.stream, &stream)
+                && pkt.stream.id != stream.id
             {
                 inner.audio.push_back(pkt);
             }
@@ -914,10 +934,14 @@ impl MediaPacer {
             }
             return Ok(size);
         };
+        let (rtx_ssrc, rtx_seq_state) = {
+            let binding = stream.rtx.lock().unwrap_or_else(|e| e.into_inner());
+            (binding.ssrc, binding.sequence.clone())
+        };
         let mut rtx_sequence = None;
-        if stream.rtx_ssrc != 0 && header.ssrc == stream.rtx_ssrc {
-            match &stream.rtx_sequence {
-                Some(seq) => rtx_sequence = Some(Arc::clone(seq)),
+        if rtx_ssrc != 0 && header.ssrc == rtx_ssrc {
+            match rtx_seq_state {
+                Some(seq) => rtx_sequence = Some(seq),
                 None => {
                     if !stream.audio {
                         inner.diagnostics.dropped_retired += 1;
@@ -926,7 +950,7 @@ impl MediaPacer {
                 }
             }
         }
-        let repair = queued_repair_key(stream.id, stream.audio, stream.rtx_ssrc, header, payload);
+        let repair = queued_repair_key(stream.id, stream.audio, rtx_ssrc, header, payload);
         if repair.is_active() && inner.queued_repairs.contains(&repair) {
             inner.diagnostics.coalesced_repairs += 1;
             return Ok(size);
@@ -945,7 +969,7 @@ impl MediaPacer {
         }
         let kind = if header.padding && payload.is_empty() {
             MediaPacketKind::Padding
-        } else if stream.rtx_ssrc != 0 && header.ssrc == stream.rtx_ssrc {
+        } else if rtx_ssrc != 0 && header.ssrc == rtx_ssrc {
             MediaPacketKind::Rtx
         } else {
             MediaPacketKind::Primary
@@ -985,15 +1009,27 @@ impl MediaPacer {
         self.write_at(header, payload, now_time())
     }
 
-    /// Advances the video pacing worker by one tick at `now`.
+    /// Advances the video pacing worker by one tick at fixed time `now`.
     pub fn tick_video(&self, now: Time) {
-        self.shared.tick_video_with_requeue(now);
+        self.shared.tick_video_with_requeue(&|| now);
     }
 
-    /// Drains pending voice packets at `now`. Returns `true` if a contended
-    /// scope gate requeued a voice packet.
+    /// Advances the video pacing worker by one tick using a dynamic clock
+    /// source `now_fn` sampled before and after each transport write.
+    pub fn tick_video_with_clock(&self, now_fn: &dyn Fn() -> Time) {
+        self.shared.tick_video_with_requeue(now_fn);
+    }
+
+    /// Drains pending voice packets at fixed time `now`. Returns `true` if a
+    /// contended scope gate requeued a voice packet.
     pub fn drain_audio(&self, now: Time) -> bool {
-        self.shared.drain_audio_once(now)
+        self.shared.drain_audio_once(&|| now)
+    }
+
+    /// Drains pending voice packets using a dynamic clock source `now_fn`
+    /// sampled before and after each transport write.
+    pub fn drain_audio_with_clock(&self, now_fn: &dyn Fn() -> Time) -> bool {
+        self.shared.drain_audio_once(now_fn)
     }
 
     /// Records an incoming TWCC feedback report timestamp (`recordVideoFeedback`).
@@ -1102,6 +1138,7 @@ impl MediaPacer {
 
     /// Stops all workers, purges all queues, and joins background threads.
     pub fn close(&self) {
+        let _close_guard = self.close_mu.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !inner.closed {
