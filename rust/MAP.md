@@ -825,6 +825,45 @@ feature `deterministic-for-parity` outside a dev-dependency.
   comparison (`noxa-authorization` + `noxa-netproto::WireEncode`), and the
   11-stage `roles-v1` checklist. OS/transport error wording uses Rust's
   `io::Error` / `rustls` strings where Go surfaces `net` / `crypto/tls` text.
+- `noxa-deviceproof`: ports `internal/deviceproof/passkey.go` with zero
+  `unsafe` and zero `ring`. Verifies Ed25519 device approval chains against a
+  pinned root via `noxa-auth` + `noxa-gocompat-ed25519`, X25519 low-order
+  filtering via `curve25519-dalek` clamped scalar multiplication, and WebAuthn
+  assertions across all 10 COSE algorithms (`-7`, `-35`, `-36`, `-257`, `-258`,
+  `-259`, `-37`, `-38`, `-39`, `-8`) using `x509-parser` + `aws-lc-rs` (RSA
+  keys are 2048–8192 bits matching `noxa-tlscert`; ECDSA curve OID must match
+  the COSE hash family). Bidirectional Go↔Rust verification (ECDSA P-256 and
+  Ed25519 proofs) is checked via `rust/golden/deviceproof/gen.go -verify`.
+- `noxa-query`: ports the TS3-style ServerQuery line protocol, escaping,
+  command parser, CIDR allowlist, global and per-source connection caps,
+  bounded line reader, pre-auth/idle/write timeouts, login brute-force limiter,
+  scope table, and all 39 roles-v1 read/mutation commands over async
+  `QueryBackend` + `Role*Backend` traits on tokio TCP and TLS 1.3
+  (`tokio-rustls` + `noxa-tlscert::provider()`, `aws-lc-rs`, zero `ring`).
+  `ssh.rs` ports persistent Ed25519 PKCS#8 host-key management (with `O_EXCL`
+  `0600` creation, POSIX permission check, and OpenSSH SHA-256 fingerprint
+  verified by Go's `golang.org/x/crypto/ssh.ParsePrivateKey` in
+  `rust/golden/query/gen.go -verify`), `exec_command`, handshake/channel
+  quotas, per-channel `NOXA_AUTHORIZATION_MODEL` env negotiation, and the
+  isolated `"ssh"` login-limiter namespace; the SSH-2 binary wire transport
+  itself waits for a ring-free Rust SSH server crate. Logging goes through
+  `tracing` rather than `*zap.Logger`.
+- `noxa-grpcserver`: ports `voicx.v1.Control` (all 36 active roles-v1 RPCs
+  plus closed/deprecated rejections) and `voicx.v1.Events/Subscribe` directly
+  on `h2 0.4` + `prost 0.14` + `tokio` + `tokio-rustls` (`aws-lc-rs`, zero
+  `ring`, zero new external crates) against the shared `noxa-query` async
+  backend traits and `noxa-eventbus::Bus` + `noxa-integrationevents`.
+  Enforces loopback-only plaintext binds, `SETTINGS_MAX_CONCURRENT_STREAMS = 128`,
+  `SETTINGS_MAX_HEADER_LIST_SIZE = 4096`, 1 MiB receive / 8 MiB response caps,
+  single `noxa-authorization-model: roles-v1` header, Basic metadata auth,
+  principal + shared `AccountPasswordScope` rate limiting, global (64) and
+  per-account (8) stream quotas, stream lifetime expiration, panic recovery,
+  and graceful/forced shutdown. HTTP/2 flow-control backpressure bounds
+  per-message socket writes directly inside `h2::SendStream` rather than
+  wrapping `net.Conn` with an external HTTP/2 HPACK observer. Protobuf and
+  5-byte gRPC wire frame parity is verified by Go's `proto.Unmarshal` in
+  `rust/golden/grpcserver/gen.go -verify`. Logging goes through `tracing`
+  rather than `*zap.Logger`.
 
 ## Verification crates
 
@@ -907,12 +946,12 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 5 | `internal/auth/` | 1290 | C | golden (87 lines) |
 | 5 | `internal/channels/` | 662 | C | golden (30 lines) |
 | 6 | `cmd/adduser/` | 154 | C | golden (18 lines) |
-| 6 | `internal/deviceproof/` | 211 | - | todo |
+| 6 | `internal/deviceproof/` | 211 | C | golden (20 lines) |
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
 | 7 | `client/` | 30658 | - | todo |
-| 7 | `internal/query/` | 2160 | - | todo |
+| 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | - | todo |
-| 8 | `internal/grpcserver/` | 2415 | - | todo |
+| 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
 | 9 | `cmd/server/` | 1241 | - | todo |

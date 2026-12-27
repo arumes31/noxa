@@ -1914,6 +1914,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-deviceproof"
+version = "0.7.1"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "noxa-auth",
+ "noxa-gocompat-ed25519",
+ "noxa-netproto",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "url",
+ "x509-parser",
+]
+
+[[package]]
 name = "noxa-devicetrust"
 version = "0.7.1"
 dependencies = [
@@ -2078,6 +2097,36 @@ name = "noxa-gocompat-time"
 version = "0.7.1"
 
 [[package]]
+name = "noxa-grpcserver"
+version = "0.7.1"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "h2",
+ "http",
+ "noxa-auth",
+ "noxa-authorization",
+ "noxa-broadcast",
+ "noxa-eventbus",
+ "noxa-integrationevents",
+ "noxa-metrics",
+ "noxa-netproto",
+ "noxa-query",
+ "noxa-safecast",
+ "noxa-state",
+ "noxa-tlscert",
+ "prost",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "noxa-health"
 version = "0.7.1"
 dependencies = [
@@ -2225,6 +2274,37 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "noxa-query"
+version = "0.7.1"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "ipnet",
+ "noxa-auth",
+ "noxa-authorization",
+ "noxa-broadcast",
+ "noxa-eventbus",
+ "noxa-gocompat-json",
+ "noxa-gocompat-time",
+ "noxa-metrics",
+ "noxa-netproto",
+ "noxa-safecast",
+ "noxa-state",
+ "noxa-tlscert",
+ "noxa-version",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
