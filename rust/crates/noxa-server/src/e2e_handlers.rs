@@ -242,6 +242,32 @@ impl ChatKeyManager {
         }
     }
 
+    fn evict_if_empty(
+        &self,
+        scope: i64,
+        entry: &Arc<tokio::sync::Mutex<ScopeEntry>>,
+        e: &ScopeEntry,
+    ) {
+        if e.deleted || e.cur_id != 0 || !e.old.is_empty() {
+            return;
+        }
+        let mut map = self.scopes.lock().unwrap_or_else(|err| err.into_inner());
+        if map.get(&scope).is_some_and(|cur| Arc::ptr_eq(cur, entry))
+            && Arc::strong_count(entry) == 2
+        {
+            map.remove(&scope);
+        }
+    }
+
+    /// Number of currently cached scope entries (for observability & tests).
+    #[must_use]
+    pub fn cached_scope_count(&self) -> usize {
+        self.scopes
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+
     /// Returns the scope's current generation, minting generation 1 if absent.
     pub async fn ensure_scope(
         &self,
@@ -260,8 +286,12 @@ impl ChatKeyManager {
     pub async fn current(&self, scope: i64) -> Result<(u32, Zeroizing<[u8; 32]>), BackendError> {
         let entry = self.entry(scope);
         let mut e = entry.lock().await;
-        self.load_locked(&mut e, scope).await?;
+        if let Err(err) = self.load_locked(&mut e, scope).await {
+            self.evict_if_empty(scope, &entry, &e);
+            return Err(err);
+        }
         if e.cur_id == 0 {
+            self.evict_if_empty(scope, &entry, &e);
             return Err(BackendError::NotFound);
         }
         Ok((e.cur_id, e.cur_key.clone()))
@@ -278,15 +308,26 @@ impl ChatKeyManager {
         }
         let entry = self.entry(scope);
         let mut e = entry.lock().await;
-        self.load_locked(&mut e, scope).await?;
+        if let Err(err) = self.load_locked(&mut e, scope).await {
+            self.evict_if_empty(scope, &entry, &e);
+            return Err(err);
+        }
         if e.cur_id == generation {
             return Ok(e.cur_key.clone());
         }
         if let Some(cached) = e.old.get(&generation) {
             return Ok(cached.clone());
         }
-        let Some(row) = self.store.get_scope_key(scope, generation).await? else {
-            return Err(BackendError::NotFound);
+        let row = match self.store.get_scope_key(scope, generation).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                self.evict_if_empty(scope, &entry, &e);
+                return Err(BackendError::NotFound);
+            }
+            Err(err) => {
+                self.evict_if_empty(scope, &entry, &e);
+                return Err(err);
+            }
         };
         let key = self
             .kek
@@ -538,12 +579,12 @@ impl TcpServer {
         client: &Client,
         scope: i64,
     ) -> Result<(), DispatchError> {
-        if self.deps.authority.is_some()
-            && self
-                .require_role_access(client, scope, &Capability::VIEW_CHANNEL)
-                .is_err()
-        {
-            return Ok(());
+        if self.deps.authority.is_some() {
+            match self.require_role_access(client, scope, &Capability::VIEW_CHANNEL) {
+                Ok(_) => {}
+                Err(AuthzError::RoleForbidden) => return Ok(()),
+                Err(err) => return Err(DispatchError::Protocol(err.to_string())),
+            }
         }
         let pub_key = self
             .deps
@@ -796,6 +837,37 @@ impl TcpServer {
         }
     }
 
+    async fn deliver_rotated_scope_key(&self, client: &Client, channel_id: i64) {
+        if self.is_stopping() {
+            return;
+        }
+        if self.deps.authority.is_some()
+            && self
+                .require_role_access(client, channel_id, &Capability::VIEW_CHANNEL)
+                .is_err()
+        {
+            return;
+        }
+        let pub_key = self
+            .deps
+            .state
+            .as_ref()
+            .and_then(|sm| sm.get_client(&client.id()))
+            .map(|c| c.e2e_public_key)
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| client.x25519());
+        if pub_key.is_empty() {
+            return;
+        }
+        if let Ok(Some(ck)) = self.seal_current_scope_key(channel_id, &pub_key).await {
+            let _ = tokio::time::timeout(
+                ROLE_WRITE_CEILING,
+                self.write_message(client, MSG_CHANNEL_KEY, &ck),
+            )
+            .await;
+        }
+    }
+
     /// Performs one scope key rotation and fans out the sealed generation to
     /// remaining channel members and subscribers (`doRotateScopeKey`).
     pub async fn do_rotate_scope_key(&self, channel_id: i64) {
@@ -830,16 +902,24 @@ impl TcpServer {
                 recipients.push(client);
             }
         }
-        for client in recipients {
-            if let Ok(Some(ck)) = self
-                .seal_current_scope_key(channel_id, &client.x25519())
-                .await
-            {
-                let _ = tokio::time::timeout(
-                    ROLE_WRITE_CEILING,
-                    self.write_message(&client, MSG_CHANNEL_KEY, &ck),
-                )
-                .await;
+        const MAX_ROTATE_FANOUT: usize = 16;
+        if let Some(srv) = self.weak_self().and_then(|w| w.upgrade()) {
+            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_ROTATE_FANOUT));
+            let mut set = tokio::task::JoinSet::new();
+            for client in recipients {
+                let srv = Arc::clone(&srv);
+                let sem = Arc::clone(&sem);
+                set.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
+                    srv.deliver_rotated_scope_key(&client, channel_id).await;
+                });
+            }
+            while set.join_next().await.is_some() {}
+        } else {
+            for client in recipients {
+                self.deliver_rotated_scope_key(&client, channel_id).await;
             }
         }
         tracing::debug!(channel_id, "chat key rotated");
@@ -866,12 +946,14 @@ impl TcpServer {
             }
         };
         let _action_guard = if self.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
             if let Err(err) =
                 self.require_role_access(client, msg.channel_id, &Capability::READ_HISTORY)
             {
+                drop(guard);
                 return self.send_role_error(client, origin, err).await;
             }
-            Some(client.lock_role_action().await)
+            Some(guard)
         } else {
             None
         };
@@ -1241,5 +1323,193 @@ impl TcpServer {
     }
 }
 
-#[allow(dead_code)]
-fn _authz_err_type(_: AuthzError) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deps::{Deps, StaticRoleAuthority};
+    use crate::transport::read_frame_limit_async;
+    use noxa_authorization::{ChannelPolicy, Role, RolePolicy};
+    use noxa_chatcrypto::load_kek_ring;
+    use noxa_config::Config;
+    use noxa_e2ee::generate_x25519;
+    use noxa_state::{Channel, Client as StateClient, Manager as StateManager};
+    use noxa_store::ScopeKey;
+    use std::path::Path;
+    use tokio::io::duplex;
+
+    #[derive(Default)]
+    struct TestScopeKeys {
+        rows: Mutex<HashMap<(i64, u32), ScopeKey>>,
+        next_id: Mutex<HashMap<i64, u32>>,
+    }
+
+    #[async_trait]
+    impl ScopeKeyStore for TestScopeKeys {
+        async fn current_scope_key(&self, scope: i64) -> Result<Option<ScopeKey>, BackendError> {
+            let rows = self.rows.lock().unwrap();
+            let best = rows
+                .iter()
+                .filter(|((s, _), _)| *s == scope)
+                .max_by_key(|((_, id), _)| *id)
+                .map(|(_, v)| v.clone());
+            Ok(best)
+        }
+        async fn get_scope_key(
+            &self,
+            scope: i64,
+            key_id: u32,
+        ) -> Result<Option<ScopeKey>, BackendError> {
+            Ok(self.rows.lock().unwrap().get(&(scope, key_id)).cloned())
+        }
+        async fn alloc_scope_key_id(&self, scope: i64) -> Result<u32, BackendError> {
+            let mut next = self.next_id.lock().unwrap();
+            let e = next.entry(scope).or_insert(0);
+            *e += 1;
+            Ok(*e)
+        }
+        async fn insert_scope_key(
+            &self,
+            scope: i64,
+            key_id: u32,
+            wrapped: &[u8],
+            kek_id: u16,
+        ) -> Result<(), BackendError> {
+            self.rows.lock().unwrap().insert(
+                (scope, key_id),
+                ScopeKey {
+                    key_id,
+                    wrapped: wrapped.to_vec(),
+                    kek_id,
+                    created_at: time::OffsetDateTime::now_utc(),
+                    retired_at: None,
+                },
+            );
+            Ok(())
+        }
+        async fn rotate_scope_key(
+            &self,
+            scope: i64,
+            key_id: u32,
+            wrapped: &[u8],
+            kek_id: u16,
+        ) -> Result<(), BackendError> {
+            self.insert_scope_key(scope, key_id, wrapped, kek_id).await
+        }
+        async fn count_scope_keys(&self) -> Result<i64, BackendError> {
+            Ok(self.rows.lock().unwrap().len() as i64)
+        }
+    }
+
+    #[tokio::test]
+    async fn do_rotate_scope_key_enforces_view_channel_and_prefers_state_key() {
+        let state = Arc::new(StateManager::new());
+        state.add_channel(Channel {
+            channel_id: 10,
+            name: "Restricted".to_string(),
+            ..Default::default()
+        });
+        // User 1 is owner (has VIEW_CHANNEL on channel 10); user 2 only has @everyone (empty perms).
+        let policy = RolePolicy {
+            revision: 1,
+            owner_id: 1,
+            everyone_id: 1,
+            roles: vec![Role {
+                id: 1,
+                name: "@everyone".to_string(),
+                permissions: vec![],
+                ..Default::default()
+            }],
+            channels: vec![ChannelPolicy {
+                channel_id: 10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let kek_b64 = STANDARD.encode([0x5au8; 32]);
+        let kek = Arc::new(load_kek_ring(Path::new(""), &kek_b64, false).unwrap());
+        let server = TcpServer::new(
+            Config::default(),
+            Deps {
+                state: Some(state.clone()),
+                authority: Some(Arc::new(StaticRoleAuthority::new(policy))),
+                scope_keys: Some(Arc::new(TestScopeKeys::default())),
+                chat_kek: Some(kek),
+                ..Default::default()
+            },
+        );
+
+        let (w1, mut r1) = duplex(16 * 1024);
+        let c1 = Client::new(
+            "c-allow".to_string(),
+            "127.0.0.1:1001".to_string(),
+            false,
+            String::new(),
+            "tcp",
+            Some(Box::new(w1)),
+        );
+        c1.set_identity("u1", "Allowed", 1, false);
+        c1.set_x25519("stale-invalid-key-not-used");
+
+        let (w2, mut r2) = duplex(16 * 1024);
+        let c2 = Client::new(
+            "c-deny".to_string(),
+            "127.0.0.1:1002".to_string(),
+            false,
+            String::new(),
+            "tcp",
+            Some(Box::new(w2)),
+        );
+        c2.set_identity("u2", "Denied", 2, false);
+
+        let kp1 = generate_x25519().unwrap();
+        let kp2 = generate_x25519().unwrap();
+        let x1_b64 = STANDARD.encode(kp1.public);
+        let x2_b64 = STANDARD.encode(kp2.public);
+        c2.set_x25519(&x2_b64);
+
+        server.register_client(&c1);
+        server.register_client(&c2);
+        state.add_client(StateClient {
+            client_id: "c-allow".to_string(),
+            unique_id: "u1".to_string(),
+            user_id: 1,
+            e2e_public_key: x1_b64,
+            ..Default::default()
+        });
+        state.add_client(StateClient {
+            client_id: "c-deny".to_string(),
+            unique_id: "u2".to_string(),
+            user_id: 2,
+            e2e_public_key: x2_b64,
+            ..Default::default()
+        });
+        state.move_client("c-allow", 10).unwrap();
+        state.move_client("c-deny", 10).unwrap();
+
+        server.do_rotate_scope_key(10).await;
+
+        // Allowed client MUST receive the rotated key (sealed using state's fresh X25519 key).
+        let f1 = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame_limit_async(&mut r1, 64 * 1024),
+        )
+        .await
+        .expect("allowed client receives rotated key")
+        .unwrap();
+        assert_eq!(f1.msg_type, MSG_CHANNEL_KEY.raw());
+        let ck: ChannelKey = decode(Some(&f1)).unwrap();
+        assert_eq!(ck.channel_id, 10);
+        assert_eq!(ck.key_id, 1);
+
+        // Denied client MUST NOT receive the rotated key even though it is listed in channel_members.
+        let denied_res = tokio::time::timeout(
+            Duration::from_millis(100),
+            read_frame_limit_async(&mut r2, 64 * 1024),
+        )
+        .await;
+        assert!(
+            denied_res.is_err(),
+            "denied client without VIEW_CHANNEL must not receive rotated scope key"
+        );
+    }
+}

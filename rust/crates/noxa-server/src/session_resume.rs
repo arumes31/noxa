@@ -339,6 +339,43 @@ impl ResumeStore {
         }
     }
 
+    /// Revokes every live or parked token of `unique_id` belonging to any
+    /// device in `device_ids` or bound to any signing key in `signing_keys`.
+    pub fn revoke_devices(
+        &self,
+        unique_id: &str,
+        device_ids: &std::collections::HashSet<&str>,
+        signing_keys: &std::collections::HashSet<&str>,
+    ) {
+        if unique_id.is_empty() || (device_ids.is_empty() && signing_keys.is_empty()) {
+            return;
+        }
+        let bindings: std::collections::HashSet<String> = signing_keys
+            .iter()
+            .filter(|k| !k.is_empty())
+            .map(|k| resume_binding(unique_id, k))
+            .collect();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<String> = inner
+            .by_client
+            .iter()
+            .filter(|(_, e)| {
+                if e.unique_id != unique_id {
+                    return false;
+                }
+                let dev_id = e.owner.current_device_id();
+                if !dev_id.is_empty() && device_ids.contains(dev_id.as_str()) {
+                    return true;
+                }
+                bindings.contains(&e.binding)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in ids {
+            Self::delete_by_client_locked(&mut inner, &id);
+        }
+    }
+
     /// Expires a parked entry matching `(client_id, at)`.
     pub fn expire(&self, client_id: &str, at: Time) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

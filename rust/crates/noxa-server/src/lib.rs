@@ -105,8 +105,8 @@ pub use olm::{
     OLM_CONTROLS_PER_TARGET, OLM_DOORBELL_INTERVAL, OLM_DRAIN_FRAMES, OlmBudgets, OlmDoorbells,
 };
 pub use passkeys::{
-    PASSKEY_CEREMONY_TTL, PasskeyCeremony, StoredAuthenticator, StoredCredential, passkey_infos,
-    verify_passkey_certificate_issuer,
+    PASSKEY_CEREMONY_TTL, PasskeyCeremony, StoredAuthenticator, StoredCredential,
+    StoredCredentialFlags, passkey_infos, verify_passkey_certificate_issuer,
 };
 pub use presence::{
     EVENT_POKE, EVENT_STATUS_CHANGED, MAX_POKE_ENTRIES, MAX_STATUS_MESSAGE, POKE_COOLDOWN,

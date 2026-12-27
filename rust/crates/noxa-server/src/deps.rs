@@ -335,6 +335,16 @@ pub trait ChannelBackend: Send + Sync {
         client_id: &str,
         channel_id: i64,
     ) -> Result<i64, BackendError>;
+
+    /// Runs a bounded channel-specific operation while deletion and
+    /// same-channel lifecycle mutation are excluded.
+    async fn with_channel_lifecycle(
+        &self,
+        _channel_id: i64,
+        operation: Box<dyn FnOnce() -> Result<(), BackendError> + Send>,
+    ) -> Result<(), BackendError> {
+        operation()
+    }
 }
 
 /// Production [`ChannelBackend`] wrapping `Arc<noxa_channels::ChannelManager>`.
@@ -375,6 +385,31 @@ impl ChannelBackend for ChannelManagerBackend {
             .move_client_within_capacity(client_id, channel_id, None)
             .await
             .map_err(|e| BackendError::Internal(e.to_string()))
+    }
+
+    async fn with_channel_lifecycle(
+        &self,
+        channel_id: i64,
+        operation: Box<dyn FnOnce() -> Result<(), BackendError> + Send>,
+    ) -> Result<(), BackendError> {
+        let mut op_err: Option<BackendError> = None;
+        let res = self
+            .inner
+            .with_channel_lifecycle(channel_id, || {
+                if let Err(err) = operation() {
+                    op_err = Some(err);
+                }
+                Ok(())
+            })
+            .await;
+        if let Some(err) = op_err {
+            return Err(err);
+        }
+        match res {
+            Ok(()) => Ok(()),
+            Err(noxa_channels::Error::ChannelNotFound) => Err(BackendError::NotFound),
+            Err(err) => Err(BackendError::Internal(err.to_string())),
+        }
     }
 }
 

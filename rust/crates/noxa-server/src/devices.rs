@@ -248,11 +248,18 @@ impl DeviceSessionIndex {
 
     pub fn move_client(&self, client: &Arc<Client>, from: &str, to: &str) {
         let cid = client.id();
+        self.move_client_with_id(client, &cid, from, to);
+    }
+
+    /// Updates the index without re-acquiring `client.state` (called while
+    /// holding `client.state` write lock, enforcing lock order
+    /// `client.state -> device_sessions.sessions`).
+    pub fn move_client_with_id(&self, client: &Arc<Client>, cid: &str, from: &str, to: &str) {
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if !from.is_empty()
             && let Some(set) = map.get_mut(from)
         {
-            set.remove(&cid);
+            set.remove(cid);
             if set.is_empty() {
                 map.remove(from);
             }
@@ -260,7 +267,7 @@ impl DeviceSessionIndex {
         if !to.is_empty() {
             map.entry(to.to_owned())
                 .or_default()
-                .insert(cid, Arc::downgrade(client));
+                .insert(cid.to_owned(), Arc::downgrade(client));
         }
     }
 
@@ -319,7 +326,7 @@ pub fn normalize_link_code(code: &str) -> String {
 /// Groups an 8-character code as `XXXX-XXXX` for display.
 #[must_use]
 pub fn format_link_code(code: &str) -> String {
-    if code.len() != LINK_CODE_LENGTH {
+    if !code.is_ascii() || code.len() != LINK_CODE_LENGTH {
         return code.to_owned();
     }
     format!("{}-{}", &code[..4], &code[4..])
@@ -581,13 +588,10 @@ impl TcpServer {
         d.device_id
     }
 
-    /// Updates `client`'s device ID and keeps `device_sessions` index synchronized.
+    /// Updates `client`'s device ID and keeps `device_sessions` index synchronized
+    /// under `client.state` write lock (`client.state -> device_sessions`).
     pub fn set_client_device_id(&self, client: &Arc<Client>, device_id: &str) {
-        let old = client.current_device_id();
-        client.set_device_id(device_id);
-        if old != device_id {
-            self.device_sessions.move_client(client, &old, device_id);
-        }
+        client.set_device_id_indexed(device_id, &self.device_sessions);
     }
 
     /// Registers a desktop session's identity key (or self-rooted web guest key)
@@ -1110,8 +1114,12 @@ impl TcpServer {
             return;
         }
         let mut ids = HashSet::with_capacity(revoked.len());
+        let mut revoked_keys = HashSet::with_capacity(revoked.len());
         for d in revoked {
             ids.insert(d.device_id.as_str());
+            if !d.ed25519_public.is_empty() {
+                revoked_keys.insert(d.ed25519_public.as_str());
+            }
             let info = device_info(d, "");
             self.notify_devices(
                 principal,
@@ -1127,9 +1135,12 @@ impl TcpServer {
         for c in self.sessions_of(principal) {
             if ids.contains(c.current_device_id().as_str()) {
                 c.revoke_session();
+                self.resume.revoke(&c);
                 c.close_connection();
             }
         }
+        // Evict any parked (or live) resume entries bound to the revoked devices.
+        self.resume.revoke_devices(principal, &ids, &revoked_keys);
         for d in revoked {
             let detail = format!("device={} name={} reason={}", d.device_id, d.name, reason);
             self.audit(actor, "device_revoke", principal, &detail).await;
@@ -1870,7 +1881,10 @@ impl TcpServer {
     /// until `stop_rx` triggers (`MaintainDeviceExpiry` in `device_expiry.go`).
     pub async fn maintain_device_expiry(&self) {
         let mut stop_rx = self.stop_tx.subscribe();
-        let mut ticker = tokio::time::interval(DEVICE_EXPIRY_INTERVAL);
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + DEVICE_EXPIRY_INTERVAL,
+            DEVICE_EXPIRY_INTERVAL,
+        );
         loop {
             self.run_device_expiry_pass(OffsetDateTime::now_utc()).await;
             tokio::select! {

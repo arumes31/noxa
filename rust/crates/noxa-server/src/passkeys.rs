@@ -11,9 +11,10 @@ use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ED25519, RSA_PKCS1_2048_8192_SHA256,
-    RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, RSA_PSS_2048_8192_SHA256,
-    RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512, UnparsedPublicKey,
+    ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ECDSA_P521_SHA512_ASN1, ED25519,
+    RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512,
+    RSA_PSS_2048_8192_SHA256, RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512,
+    UnparsedPublicKey,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -68,28 +69,59 @@ impl fmt::Debug for PasskeyCeremony {
     }
 }
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+/// WebAuthn credential flags persisted alongside a stored credential
+/// (matching Go `webauthn.CredentialFlags` JSON tags).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCredentialFlags {
+    #[serde(default, rename = "userPresent", alias = "UserPresent")]
+    pub user_present: bool,
+    #[serde(default, rename = "userVerified", alias = "UserVerified")]
+    pub user_verified: bool,
+    #[serde(default, rename = "backupEligible", alias = "BackupEligible")]
+    pub backup_eligible: bool,
+    #[serde(default, rename = "backupState", alias = "BackupState")]
+    pub backup_state: bool,
+}
+
 /// Stored WebAuthn credential JSON persisted in `webauthn_credentials.credential`.
+/// Uses Go `webauthn.Credential` JSON field names (accepting legacy PascalCase
+/// aliases on read) and preserves unknown Go-written fields via `extra`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredCredential {
-    #[serde(rename = "ID")]
+    #[serde(rename = "id", alias = "ID")]
     pub id: String,
-    /// Raw COSE-encoded public key bytes (base64 standard) or SPKI DER bytes.
-    #[serde(rename = "PublicKey")]
+    /// Raw COSE-encoded public key bytes (base64 standard).
+    #[serde(rename = "publicKey", alias = "PublicKey")]
     pub public_key: String,
-    /// COSE algorithm identifier (`-7` ES256, `-35` ES384, `-8` EdDSA, `-257` RS256, etc.).
-    #[serde(default)]
+    /// COSE algorithm identifier (`-7` ES256, `-35` ES384, `-36` ES512, `-8` EdDSA, `-257` RS256, etc.).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub algorithm: i64,
     /// SPKI DER public key bytes (base64 standard), derived from COSE key.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub spki_der: String,
-    #[serde(default, rename = "Authenticator")]
+    /// WebAuthn authenticator flags (`UP`, `UV`, `BE`, `BS`).
+    #[serde(default, rename = "flags", alias = "Flags")]
+    pub flags: StoredCredentialFlags,
+    #[serde(default, rename = "authenticator", alias = "Authenticator")]
     pub authenticator: StoredAuthenticator,
+    /// Preserves Go-written fields (`attestationType`, `attestationFormat`,
+    /// `transport`, `attestation`, `extensions`, etc.) across login updates.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoredAuthenticator {
-    #[serde(default, rename = "SignCount")]
+    #[serde(default, rename = "signCount", alias = "SignCount")]
     pub sign_count: u32,
+    /// Preserves Go-written authenticator fields (`AAGUID`, `cloneWarning`,
+    /// `attachment`, etc.) across login updates.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Relying party configuration extracted from `Config`.
@@ -121,16 +153,18 @@ fn decode_b64url_flexible(s: &str) -> Result<Vec<u8>, &'static str> {
 
 // --- Minimal strict CBOR decoder for WebAuthn attestationObject & COSE keys ---
 
-#[derive(Debug, Clone)]
+const MAX_CBOR_BYTES: usize = 65_536;
+const MAX_CBOR_ITEMS: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CborValue {
     Uint(u64),
     NegInt(i128),
     Bytes(Vec<u8>),
     Text(String),
-    #[allow(dead_code)]
     Array(Vec<CborValue>),
     Map(Vec<(CborValue, CborValue)>),
-    Other,
+    Other(u8, u64),
 }
 
 impl CborValue {
@@ -186,22 +220,34 @@ fn cbor_decode_depth(input: &[u8], depth: usize) -> Result<(CborValue, usize), &
             if input.len() < 2 {
                 return Err("truncated CBOR");
             }
-            (u64::from(input[1]), 2)
+            let val = u64::from(input[1]);
+            if major <= 6 && val < 24 {
+                return Err("non-canonical CBOR integer");
+            }
+            if major == 7 && val < 32 {
+                return Err("non-canonical CBOR simple value");
+            }
+            (val, 2)
         }
         25 => {
             if input.len() < 3 {
                 return Err("truncated CBOR");
             }
-            (u64::from(u16::from_be_bytes([input[1], input[2]])), 3)
+            let val = u64::from(u16::from_be_bytes([input[1], input[2]]));
+            if major <= 6 && val <= u64::from(u8::MAX) {
+                return Err("non-canonical CBOR integer");
+            }
+            (val, 3)
         }
         26 => {
             if input.len() < 5 {
                 return Err("truncated CBOR");
             }
-            (
-                u64::from(u32::from_be_bytes([input[1], input[2], input[3], input[4]])),
-                5,
-            )
+            let val = u64::from(u32::from_be_bytes([input[1], input[2], input[3], input[4]]));
+            if major <= 6 && val <= u64::from(u16::MAX) {
+                return Err("non-canonical CBOR integer");
+            }
+            (val, 5)
         }
         27 => {
             if input.len() < 9 {
@@ -209,7 +255,11 @@ fn cbor_decode_depth(input: &[u8], depth: usize) -> Result<(CborValue, usize), &
             }
             let mut arr = [0u8; 8];
             arr.copy_from_slice(&input[1..9]);
-            (u64::from_be_bytes(arr), 9)
+            let val = u64::from_be_bytes(arr);
+            if major <= 6 && val <= u64::from(u32::MAX) {
+                return Err("non-canonical CBOR integer");
+            }
+            (val, 9)
         }
         _ => return Err("unsupported CBOR additional info"),
     };
@@ -219,16 +269,16 @@ fn cbor_decode_depth(input: &[u8], depth: usize) -> Result<(CborValue, usize), &
         1 => Ok((CborValue::NegInt(-1 - i128::from(arg)), pos)),
         2 => {
             let len = usize::try_from(arg).map_err(|_| "CBOR length overflow")?;
-            if input.len().saturating_sub(pos) < len {
-                return Err("truncated CBOR bytes");
+            if len > MAX_CBOR_BYTES || input.len().saturating_sub(pos) < len {
+                return Err("invalid CBOR bytes length");
             }
             let out = input[pos..pos + len].to_vec();
             Ok((CborValue::Bytes(out), pos + len))
         }
         3 => {
             let len = usize::try_from(arg).map_err(|_| "CBOR length overflow")?;
-            if input.len().saturating_sub(pos) < len {
-                return Err("truncated CBOR text");
+            if len > MAX_CBOR_BYTES || input.len().saturating_sub(pos) < len {
+                return Err("invalid CBOR text length");
             }
             let s = std::str::from_utf8(&input[pos..pos + len])
                 .map_err(|_| "invalid UTF-8 in CBOR")?
@@ -237,10 +287,10 @@ fn cbor_decode_depth(input: &[u8], depth: usize) -> Result<(CborValue, usize), &
         }
         4 => {
             let count = usize::try_from(arg).map_err(|_| "CBOR array overflow")?;
-            if count > 1024 {
+            if count > MAX_CBOR_ITEMS || count > input.len().saturating_sub(pos) {
                 return Err("CBOR array too large");
             }
-            let mut items = Vec::with_capacity(count);
+            let mut items = Vec::with_capacity(count.min(64));
             for _ in 0..count {
                 let (val, used) = cbor_decode_depth(&input[pos..], depth + 1)?;
                 pos += used;
@@ -250,13 +300,16 @@ fn cbor_decode_depth(input: &[u8], depth: usize) -> Result<(CborValue, usize), &
         }
         5 => {
             let count = usize::try_from(arg).map_err(|_| "CBOR map overflow")?;
-            if count > 1024 {
+            if count > MAX_CBOR_ITEMS || count.saturating_mul(2) > input.len().saturating_sub(pos) {
                 return Err("CBOR map too large");
             }
-            let mut entries = Vec::with_capacity(count);
+            let mut entries: Vec<(CborValue, CborValue)> = Vec::with_capacity(count.min(64));
             for _ in 0..count {
                 let (k, k_used) = cbor_decode_depth(&input[pos..], depth + 1)?;
                 pos += k_used;
+                if entries.iter().any(|(existing_k, _)| existing_k == &k) {
+                    return Err("duplicate CBOR map key");
+                }
                 let (v, v_used) = cbor_decode_depth(&input[pos..], depth + 1)?;
                 pos += v_used;
                 entries.push((k, v));
@@ -267,54 +320,86 @@ fn cbor_decode_depth(input: &[u8], depth: usize) -> Result<(CborValue, usize), &
             let (inner, used) = cbor_decode_depth(&input[pos..], depth + 1)?;
             Ok((inner, pos + used))
         }
-        7 => Ok((CborValue::Other, pos)),
+        7 => Ok((CborValue::Other(info, arg), pos)),
         _ => Err("invalid CBOR major type"),
     }
 }
 
 // --- COSE public key -> SPKI DER & aws-lc-rs verification ---
 
-fn der_len(len: usize) -> Vec<u8> {
+fn der_len(len: usize) -> Result<Vec<u8>, &'static str> {
+    if len > 0xffff {
+        return Err("DER length exceeds limit");
+    }
     if len < 0x80 {
-        vec![len as u8]
+        Ok(vec![len as u8])
     } else if len <= 0xff {
-        vec![0x81, len as u8]
+        Ok(vec![0x81, len as u8])
     } else {
-        vec![0x82, (len >> 8) as u8, (len & 0xff) as u8]
+        Ok(vec![0x82, (len >> 8) as u8, (len & 0xff) as u8])
     }
 }
 
-fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + 3 + body.len());
+fn der_tlv(tag: u8, body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let encoded_len = der_len(body.len())?;
+    let mut out = Vec::with_capacity(1 + encoded_len.len() + body.len());
     out.push(tag);
-    out.extend_from_slice(&der_len(body.len()));
+    out.extend_from_slice(&encoded_len);
     out.extend_from_slice(body);
-    out
+    Ok(out)
 }
 
-fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+fn der_bit_string(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut body = Vec::with_capacity(1 + bytes.len());
     body.push(0x00);
     body.extend_from_slice(bytes);
     der_tlv(0x03, &body)
 }
 
-fn der_unsigned_int(bytes: &[u8]) -> Vec<u8> {
-    let trimmed = bytes
+fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
+    bytes
         .iter()
         .position(|&b| b != 0)
-        .map_or(&bytes[bytes.len().saturating_sub(1)..], |i| &bytes[i..]);
+        .map_or(&[], |i| &bytes[i..])
+}
+
+fn der_unsigned_int(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let trimmed = strip_leading_zeros(bytes);
+    let trimmed = if trimmed.is_empty() { &[0u8] } else { trimmed };
     let mut body = Vec::with_capacity(trimmed.len() + 1);
-    if trimmed.is_empty() || trimmed[0] & 0x80 != 0 {
+    if trimmed[0] & 0x80 != 0 {
         body.push(0x00);
     }
     body.extend_from_slice(trimmed);
     der_tlv(0x02, &body)
 }
 
-/// Parses a COSE_Key CBOR blob into `(cose_alg, spki_der, raw_verify_key)`.
-fn parse_cose_public_key(cose_bytes: &[u8]) -> Result<(i64, Vec<u8>, Vec<u8>), &'static str> {
-    let (val, _) = cbor_decode(cose_bytes)?;
+fn cose_verifier(alg: i64) -> Option<&'static dyn aws_lc_rs::signature::VerificationAlgorithm> {
+    match alg {
+        -7 => Some(&ECDSA_P256_SHA256_ASN1),
+        -35 => Some(&ECDSA_P384_SHA384_ASN1),
+        -36 => Some(&ECDSA_P521_SHA512_ASN1),
+        -8 => Some(&ED25519),
+        -257 => Some(&RSA_PKCS1_2048_8192_SHA256),
+        -258 => Some(&RSA_PKCS1_2048_8192_SHA384),
+        -259 => Some(&RSA_PKCS1_2048_8192_SHA512),
+        -37 => Some(&RSA_PSS_2048_8192_SHA256),
+        -38 => Some(&RSA_PSS_2048_8192_SHA384),
+        -39 => Some(&RSA_PSS_2048_8192_SHA512),
+        _ => None,
+    }
+}
+
+/// Parses a COSE_Key CBOR value at the start of `cose_bytes`, validating the
+/// cryptographic public key material and returning `(cose_alg, spki_der, raw_verify_key, bytes_used)`.
+#[allow(clippy::type_complexity)]
+fn parse_cose_public_key_prefix(
+    cose_bytes: &[u8],
+) -> Result<(i64, Vec<u8>, Vec<u8>, usize), &'static str> {
+    let (val, used) = cbor_decode(cose_bytes)?;
+    if !matches!(val, CborValue::Map(_)) {
+        return Err("COSE key must be a CBOR map");
+    }
     let kty = val
         .map_get_int(1)
         .and_then(CborValue::as_i64)
@@ -337,13 +422,16 @@ fn parse_cose_public_key(cose_bytes: &[u8]) -> Result<(i64, Vec<u8>, Vec<u8>), &
             if crv != 6 || alg != -8 || x.len() != 32 {
                 return Err("unsupported OKP key");
             }
+            UnparsedPublicKey::new(&ED25519, x)
+                .parse()
+                .map_err(|_| "invalid Ed25519 public key")?;
             // SPKI for Ed25519: SEQUENCE { SEQUENCE { OID 1.3.101.112 }, BIT STRING x }
-            let alg_id = der_tlv(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]);
+            let alg_id = der_tlv(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70])?;
             let mut spki_body = alg_id;
-            spki_body.extend_from_slice(&der_bit_string(x));
-            Ok((alg, der_tlv(0x30, &spki_body), x.to_vec()))
+            spki_body.extend_from_slice(&der_bit_string(x)?);
+            Ok((alg, der_tlv(0x30, &spki_body)?, x.to_vec(), used))
         }
-        // EC2 (P-256 / P-384)
+        // EC2 (P-256 / P-384 / P-521)
         2 => {
             let crv = val
                 .map_get_int(-1)
@@ -357,12 +445,26 @@ fn parse_cose_public_key(cose_bytes: &[u8]) -> Result<(i64, Vec<u8>, Vec<u8>), &
                 .map_get_int(-3)
                 .and_then(CborValue::as_bytes)
                 .ok_or("missing y")?;
-            let (coord_len, curve_oid): (usize, &[u8]) = match (crv, alg) {
+            let (coord_len, curve_oid, verifier): (
+                usize,
+                &[u8],
+                &'static dyn aws_lc_rs::signature::VerificationAlgorithm,
+            ) = match (crv, alg) {
                 (1, -7) => (
                     32,
                     &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+                    &ECDSA_P256_SHA256_ASN1,
                 ),
-                (2, -35) => (48, &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22]),
+                (2, -35) => (
+                    48,
+                    &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22],
+                    &ECDSA_P384_SHA384_ASN1,
+                ),
+                (3, -36) => (
+                    66,
+                    &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23],
+                    &ECDSA_P521_SHA512_ASN1,
+                ),
                 _ => return Err("unsupported EC2 curve/alg"),
             };
             if x.len() != coord_len || y.len() != coord_len {
@@ -372,42 +474,68 @@ fn parse_cose_public_key(cose_bytes: &[u8]) -> Result<(i64, Vec<u8>, Vec<u8>), &
             uncompressed.push(0x04);
             uncompressed.extend_from_slice(x);
             uncompressed.extend_from_slice(y);
+            // Validate (x, y) lies on the NIST curve via AWS-LC.
+            UnparsedPublicKey::new(verifier, &uncompressed)
+                .parse()
+                .map_err(|_| "EC2 public key point not on curve")?;
             let mut alg_seq = vec![0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
             alg_seq.extend_from_slice(curve_oid);
-            let mut spki_body = der_tlv(0x30, &alg_seq);
-            spki_body.extend_from_slice(&der_bit_string(&uncompressed));
-            Ok((alg, der_tlv(0x30, &spki_body), uncompressed))
+            let mut spki_body = der_tlv(0x30, &alg_seq)?;
+            spki_body.extend_from_slice(&der_bit_string(&uncompressed)?);
+            Ok((alg, der_tlv(0x30, &spki_body)?, uncompressed, used))
         }
         // RSA
         3 => {
-            let n = val
+            let n_raw = val
                 .map_get_int(-1)
                 .and_then(CborValue::as_bytes)
                 .ok_or("missing n")?;
-            let e = val
+            let e_raw = val
                 .map_get_int(-2)
                 .and_then(CborValue::as_bytes)
                 .ok_or("missing e")?;
-            if !matches!(alg, -257 | -258 | -259 | -37 | -38 | -39) || n.len() < 256 || e.is_empty()
-            {
-                return Err("unsupported RSA key");
+            if !matches!(alg, -257 | -258 | -259 | -37 | -38 | -39) {
+                return Err("unsupported RSA algorithm");
             }
-            let mut rsa_pub_body = der_unsigned_int(n);
-            rsa_pub_body.extend_from_slice(&der_unsigned_int(e));
-            let rsa_pub_der = der_tlv(0x30, &rsa_pub_body);
+            let n = strip_leading_zeros(n_raw);
+            let e = strip_leading_zeros(e_raw);
+            if !(256..=1024).contains(&n.len())
+                || !(1..=8).contains(&e.len())
+                || (e[e.len() - 1] & 1) == 0
+                || (e.len() == 1 && e[0] == 1)
+            {
+                return Err("invalid RSA key parameters");
+            }
+            let mut rsa_pub_body = der_unsigned_int(n)?;
+            rsa_pub_body.extend_from_slice(&der_unsigned_int(e)?);
+            let rsa_pub_der = der_tlv(0x30, &rsa_pub_body)?;
+            let verifier = cose_verifier(alg).ok_or("unsupported RSA algorithm")?;
+            UnparsedPublicKey::new(verifier, &rsa_pub_der)
+                .parse()
+                .map_err(|_| "invalid RSA public key")?;
             // rsaEncryption OID 1.2.840.113549.1.1.1 + NULL
             let alg_id = der_tlv(
                 0x30,
                 &[
                     0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
                 ],
-            );
+            )?;
             let mut spki_body = alg_id;
-            spki_body.extend_from_slice(&der_bit_string(&rsa_pub_der));
-            Ok((alg, der_tlv(0x30, &spki_body), rsa_pub_der))
+            spki_body.extend_from_slice(&der_bit_string(&rsa_pub_der)?);
+            Ok((alg, der_tlv(0x30, &spki_body)?, rsa_pub_der, used))
         }
         _ => Err("unsupported COSE key type"),
     }
+}
+
+/// Parses a standalone COSE_Key CBOR blob into `(cose_alg, spki_der, raw_verify_key)`,
+/// rejecting any trailing bytes.
+fn parse_cose_public_key(cose_bytes: &[u8]) -> Result<(i64, Vec<u8>, Vec<u8>), &'static str> {
+    let (alg, spki, raw, used) = parse_cose_public_key_prefix(cose_bytes)?;
+    if used != cose_bytes.len() {
+        return Err("trailing bytes in COSE key");
+    }
+    Ok((alg, spki, raw))
 }
 
 fn verify_cose_signature(
@@ -416,21 +544,41 @@ fn verify_cose_signature(
     signature: &[u8],
 ) -> Result<(), &'static str> {
     let (alg, _spki, raw_key) = parse_cose_public_key(cose_bytes)?;
-    let verifier: &dyn aws_lc_rs::signature::VerificationAlgorithm = match alg {
-        -7 => &ECDSA_P256_SHA256_ASN1,
-        -35 => &ECDSA_P384_SHA384_ASN1,
-        -8 => &ED25519,
-        -257 => &RSA_PKCS1_2048_8192_SHA256,
-        -258 => &RSA_PKCS1_2048_8192_SHA384,
-        -259 => &RSA_PKCS1_2048_8192_SHA512,
-        -37 => &RSA_PSS_2048_8192_SHA256,
-        -38 => &RSA_PSS_2048_8192_SHA384,
-        -39 => &RSA_PSS_2048_8192_SHA512,
-        _ => return Err("unsupported COSE algorithm"),
-    };
+    let verifier = cose_verifier(alg).ok_or("unsupported COSE algorithm")?;
     UnparsedPublicKey::new(verifier, raw_key)
         .verify(signed, signature)
         .map_err(|_| "signature verification failed")
+}
+
+fn parse_and_validate_credential_id(id: &str, raw_id: &str) -> Result<Vec<u8>, &'static str> {
+    if raw_id.is_empty() && id.is_empty() {
+        return Err("missing credential id");
+    }
+    let decoded_raw = if !raw_id.is_empty() {
+        Some(decode_b64url_flexible(raw_id)?)
+    } else {
+        None
+    };
+    let decoded_id = if !id.is_empty() {
+        Some(decode_b64url_flexible(id)?)
+    } else {
+        None
+    };
+    match (decoded_raw, decoded_id) {
+        (Some(r), Some(i)) => {
+            if r.is_empty() || r != i {
+                return Err("id and rawId mismatch");
+            }
+            Ok(r)
+        }
+        (Some(r), None) | (None, Some(r)) => {
+            if r.is_empty() {
+                return Err("missing credential id");
+            }
+            Ok(r)
+        }
+        (None, None) => Err("missing credential id"),
+    }
 }
 
 // --- Built-in PasskeyCertificate chain verifier (`deviceproof.CertificateIssuer`) ---
@@ -832,6 +980,7 @@ impl TcpServer {
                             {"type": "public-key", "alg": -7},
                             {"type": "public-key", "alg": -8},
                             {"type": "public-key", "alg": -35},
+                            {"type": "public-key", "alg": -36},
                             {"type": "public-key", "alg": -257},
                         ],
                         "timeout": PASSKEY_CEREMONY_TTL.as_millis() as u64,
@@ -1067,7 +1216,10 @@ impl TcpServer {
         }
 
         let att_raw = decode_b64url_flexible(&resp.response.attestation_object)?;
-        let (att_cbor, _) = cbor_decode(&att_raw)?;
+        let (att_cbor, att_used) = cbor_decode(&att_raw)?;
+        if att_used != att_raw.len() || !matches!(att_cbor, CborValue::Map(_)) {
+            return Err("invalid attestationObject");
+        }
         let auth_data = att_cbor
             .map_get_text("authData")
             .and_then(CborValue::as_bytes)
@@ -1080,10 +1232,15 @@ impl TcpServer {
         if auth_data[..32] != expected_rp_hash {
             return Err("rpIdHash mismatch");
         }
-        let flags = auth_data[32];
+        let flags_byte = auth_data[32];
         // UP (0x01) | UV (0x04) | AT (0x40)
-        if flags & 0x45 != 0x45 {
+        if flags_byte & 0x45 != 0x45 {
             return Err("authenticator flags missing UP/UV/AT");
+        }
+        let backup_eligible = (flags_byte & 0x08) != 0;
+        let backup_state = (flags_byte & 0x10) != 0;
+        if !backup_eligible && backup_state {
+            return Err("backup state set without backup eligible");
         }
         let sign_count =
             u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
@@ -1092,22 +1249,44 @@ impl TcpServer {
             return Err("invalid credential ID length");
         }
         let cred_id = auth_data[55..55 + cred_len].to_vec();
-        let raw_id_b64 = if !resp.raw_id.is_empty() {
-            &resp.raw_id
-        } else {
-            &resp.id
-        };
-        if !raw_id_b64.is_empty() && decode_b64url_flexible(raw_id_b64)? != cred_id {
+        let presented_id = parse_and_validate_credential_id(&resp.id, &resp.raw_id)?;
+        if presented_id != cred_id {
             return Err("rawId does not match attested credential ID");
         }
         let cose_slice = &auth_data[55 + cred_len..];
-        let (cose_alg, spki_der, _) = parse_cose_public_key(cose_slice)?;
+        let (cose_alg, spki_der, _, cose_used) = parse_cose_public_key_prefix(cose_slice)?;
+        let cose_key = &cose_slice[..cose_used];
+        let has_extensions = (flags_byte & 0x80) != 0;
+        if !has_extensions {
+            if cose_used != cose_slice.len() {
+                return Err("trailing bytes in authData without ED flag");
+            }
+        } else {
+            let ext_slice = &cose_slice[cose_used..];
+            if ext_slice.is_empty() {
+                return Err("ED flag set without extensions in authData");
+            }
+            let (ext_val, ext_used) = cbor_decode(ext_slice)?;
+            if !matches!(ext_val, CborValue::Map(_)) || cose_used + ext_used != cose_slice.len() {
+                return Err("invalid authData extensions");
+            }
+        }
         let stored = StoredCredential {
             id: STANDARD.encode(&cred_id),
-            public_key: STANDARD.encode(cose_slice),
+            public_key: STANDARD.encode(cose_key),
             algorithm: cose_alg,
             spki_der: STANDARD.encode(&spki_der),
-            authenticator: StoredAuthenticator { sign_count },
+            flags: StoredCredentialFlags {
+                user_present: (flags_byte & 0x01) != 0,
+                user_verified: (flags_byte & 0x04) != 0,
+                backup_eligible,
+                backup_state,
+            },
+            authenticator: StoredAuthenticator {
+                sign_count,
+                extra: serde_json::Map::new(),
+            },
+            extra: serde_json::Map::new(),
         };
         Ok((cred_id, stored, cose_alg, spki_der))
     }
@@ -1383,9 +1562,32 @@ impl TcpServer {
         if auth_data[..32] != expected_rp_hash {
             return Err("rpIdHash mismatch");
         }
+        let flags_byte = auth_data[32];
         // UP (0x01) | UV (0x04)
-        if auth_data[32] & 0x05 != 0x05 {
+        if flags_byte & 0x05 != 0x05 {
             return Err("authenticator flags missing UP/UV");
+        }
+        if flags_byte & 0x40 != 0 {
+            return Err("unexpected AT flag in assertion");
+        }
+        let assert_be = (flags_byte & 0x08) != 0;
+        let assert_bs = (flags_byte & 0x10) != 0;
+        if !assert_be && assert_bs {
+            return Err("backup state set without backup eligible");
+        }
+        if (flags_byte & 0x80) == 0 {
+            if auth_data.len() != 37 {
+                return Err("trailing bytes in assertion authData without ED flag");
+            }
+        } else {
+            let ext_slice = &auth_data[37..];
+            if ext_slice.is_empty() {
+                return Err("ED flag set without extensions in assertion authData");
+            }
+            let (ext_val, ext_used) = cbor_decode(ext_slice)?;
+            if !matches!(ext_val, CborValue::Map(_)) || 37 + ext_used != auth_data.len() {
+                return Err("invalid assertion authData extensions");
+            }
         }
         let new_sign_count =
             u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
@@ -1394,12 +1596,7 @@ impl TcpServer {
         if user_handle.is_empty() {
             return Err("missing userHandle");
         }
-        let cred_id_str = if !resp.raw_id.is_empty() {
-            &resp.raw_id
-        } else {
-            &resp.id
-        };
-        let cred_id = decode_b64url_flexible(cred_id_str)?;
+        let cred_id = parse_and_validate_credential_id(&resp.id, &resp.raw_id)?;
         let rows = keys
             .passkeys_by_handle(&user_handle)
             .await
@@ -1410,6 +1607,9 @@ impl TcpServer {
             .ok_or("passkey not found")?;
         let mut stored: StoredCredential =
             serde_json::from_slice(&matched.credential).map_err(|_| "corrupt credential")?;
+        if stored.flags.backup_eligible != assert_be {
+            return Err("backup eligible flag mismatch");
+        }
         let cose_key = STANDARD
             .decode(&stored.public_key)
             .map_err(|_| "corrupt credential key")?;
@@ -1427,6 +1627,10 @@ impl TcpServer {
             return Err("passkey signCount did not advance");
         }
         stored.authenticator.sign_count = new_sign_count;
+        stored.flags.user_present = (flags_byte & 0x01) != 0;
+        stored.flags.user_verified = stored.flags.user_verified || (flags_byte & 0x04) != 0;
+        stored.flags.backup_eligible = assert_be;
+        stored.flags.backup_state = assert_bs;
         let principal = matched.principal.clone();
         Ok((principal, stored, matched))
     }
@@ -1539,6 +1743,10 @@ pub(crate) fn encode_cose_p256(x: &[u8; 32], y: &[u8; 32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{
+        ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P521_SHA512_ASN1_SIGNING, EcdsaKeyPair, KeyPair,
+    };
 
     #[test]
     fn cose_ed25519_and_cbor_roundtrip() {
@@ -1551,12 +1759,134 @@ mod tests {
     }
 
     #[test]
-    fn cose_p256_roundtrip() {
-        let cose = encode_cose_p256(&[0x11u8; 32], &[0x22u8; 32]);
-        let (alg, spki, raw) = parse_cose_public_key(&cose).expect("parse P-256 COSE");
+    fn cose_p256_roundtrip_and_rejects_off_curve_point() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+        let x: [u8; 32] = pub_bytes[1..33].try_into().unwrap();
+        let y: [u8; 32] = pub_bytes[33..65].try_into().unwrap();
+        let cose = encode_cose_p256(&x, &y);
+        let (alg, spki, raw) = parse_cose_public_key(&cose).expect("parse valid P-256 COSE");
         assert_eq!(alg, -7);
         assert_eq!(raw.len(), 65);
         assert_eq!(raw[0], 0x04);
         assert!(!spki.is_empty());
+
+        // Off-curve coordinates must be rejected at key-parse time.
+        let bad = encode_cose_p256(&[0x11u8; 32], &[0x22u8; 32]);
+        assert!(parse_cose_public_key(&bad).is_err());
+    }
+
+    #[test]
+    fn cose_p521_es512_roundtrip_and_signature_verify() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 1 + 66 + 66);
+        let mut cose = Vec::new();
+        cose.push(0xa5);
+        cose.extend_from_slice(&[0x01, 0x02]); // 1: 2 (EC2)
+        cose.extend_from_slice(&[0x03, 0x38, 0x23]); // 3: -36 (ES512)
+        cose.extend_from_slice(&[0x20, 0x03]); // -1: 3 (P-521)
+        cose.extend_from_slice(&[0x21, 0x58, 0x42]); // -2: bstr(66)
+        cose.extend_from_slice(&pub_bytes[1..67]);
+        cose.extend_from_slice(&[0x22, 0x58, 0x42]); // -3: bstr(66)
+        cose.extend_from_slice(&pub_bytes[67..133]);
+
+        let (alg, spki, raw) = parse_cose_public_key(&cose).expect("parse P-521 COSE");
+        assert_eq!(alg, -36);
+        assert_eq!(raw.len(), 133);
+        assert!(!spki.is_empty());
+
+        let msg = b"p521-es512-webauthn-assertion";
+        let sig = kp.sign(&rng, msg).unwrap();
+        verify_cose_signature(&cose, msg, sig.as_ref()).expect("verify ES512 signature");
+        assert!(verify_cose_signature(&cose, b"tampered", sig.as_ref()).is_err());
+    }
+
+    #[test]
+    fn strict_cbor_rejects_non_canonical_duplicates_and_trailing_bytes() {
+        // Non-canonical uint: 0x18 0x05 encodes 5 with 1-byte arg instead of inline 0x05.
+        assert!(cbor_decode(&[0x18, 0x05]).is_err());
+        // Non-canonical uint16: 0x19 0x00 0xff encodes 255 in 2 bytes.
+        assert!(cbor_decode(&[0x19, 0x00, 0xff]).is_err());
+        // Indefinite-length map (0xbf ... 0xff).
+        assert!(cbor_decode(&[0xbf, 0xff]).is_err());
+        // Duplicate map keys: {1: 2, 1: 3}.
+        assert!(cbor_decode(&[0xa2, 0x01, 0x02, 0x01, 0x03]).is_err());
+        // Standalone COSE key with trailing byte rejected.
+        let mut cose = vec![0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
+        cose.extend_from_slice(&[0x42u8; 32]);
+        cose.push(0x00);
+        assert!(parse_cose_public_key(&cose).is_err());
+        // der_len rejects > 0xffff.
+        assert!(der_len(0x10000).is_err());
+        assert!(der_len(0xffff).is_ok());
+    }
+
+    #[test]
+    fn rsa_cose_strips_leading_zeros_and_rejects_weak_params() {
+        // Build COSE RSA map with 256 zero bytes + 1 byte => stripped len == 1 (< 256) -> rejected!
+        let mut padded_short_n = vec![0u8; 255];
+        padded_short_n.push(0x99);
+        let mut cose = vec![0xa4, 0x01, 0x03, 0x03, 0x39, 0x01, 0x00]; // kty=3, alg=-257
+        cose.extend_from_slice(&[0x20, 0x59, 0x01, 0x00]); // -1: bstr(256)
+        cose.extend_from_slice(&padded_short_n);
+        cose.extend_from_slice(&[0x21, 0x43, 0x01, 0x00, 0x01]); // -2: 65537
+        assert!(parse_cose_public_key(&cose).is_err());
+
+        // e = 1 rejected; even e = 2 rejected.
+        for bad_e in [&[0x01u8][..], &[0x02u8][..], &[0x00, 0x01][..]] {
+            let mut cose_e = vec![0xa4, 0x01, 0x03, 0x03, 0x39, 0x01, 0x00];
+            cose_e.extend_from_slice(&[0x20, 0x59, 0x01, 0x00]);
+            let mut n = vec![0xffu8; 256];
+            n[0] = 0x80;
+            cose_e.extend_from_slice(&n);
+            cose_e.push(0x21);
+            cose_e.push(0x40 | (bad_e.len() as u8));
+            cose_e.extend_from_slice(bad_e);
+            assert!(parse_cose_public_key(&cose_e).is_err());
+        }
+    }
+
+    #[test]
+    fn stored_credential_preserves_go_fields_and_flags() {
+        let go_json = serde_json::json!({
+            "id": "Y3JlZC0x",
+            "publicKey": "cGsta2V5",
+            "attestationType": "none",
+            "attestationFormat": "none",
+            "transport": ["internal", "hybrid"],
+            "flags": {
+                "userPresent": true,
+                "userVerified": true,
+                "backupEligible": true,
+                "backupState": true
+            },
+            "authenticator": {
+                "AAGUID": "AAAAAAAAAAAAAAAAAAAAAA==",
+                "signCount": 7,
+                "cloneWarning": false,
+                "attachment": "platform"
+            }
+        });
+        let mut cred: StoredCredential = serde_json::from_value(go_json).unwrap();
+        assert_eq!(cred.id, "Y3JlZC0x");
+        assert_eq!(cred.public_key, "cGsta2V5");
+        assert!(cred.flags.backup_eligible);
+        assert!(cred.flags.backup_state);
+        assert_eq!(cred.authenticator.sign_count, 7);
+        cred.authenticator.sign_count = 8;
+
+        let out: serde_json::Value = serde_json::to_value(&cred).unwrap();
+        assert_eq!(out["attestationType"], "none");
+        assert_eq!(out["attestationFormat"], "none");
+        assert_eq!(out["transport"], serde_json::json!(["internal", "hybrid"]));
+        assert_eq!(out["authenticator"]["AAGUID"], "AAAAAAAAAAAAAAAAAAAAAA==");
+        assert_eq!(out["authenticator"]["attachment"], "platform");
+        assert_eq!(out["authenticator"]["signCount"], 8);
+        assert_eq!(out["flags"]["backupEligible"], true);
     }
 }

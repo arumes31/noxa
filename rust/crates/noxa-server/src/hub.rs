@@ -283,6 +283,7 @@ struct ClientMutable {
     auth_signing_key: String,
     auth_key_proven: bool,
     device_id: String,
+    device_index_detached: bool,
     passkey: Option<PasskeyCeremony>,
     input_at: Option<Instant>,
     web_hidden: bool,
@@ -389,6 +390,7 @@ impl Client {
                 auth_signing_key: String::new(),
                 auth_key_proven: false,
                 device_id: String::new(),
+                device_index_detached: false,
                 passkey: None,
                 input_at: None,
                 web_hidden: false,
@@ -758,6 +760,30 @@ impl Client {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .device_id = id.to_string();
+    }
+
+    pub(crate) fn set_device_id_indexed(self: &Arc<Self>, id: &str, index: &DeviceSessionIndex) {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::replace(&mut st.device_id, id.to_string());
+        if !st.device_index_detached && old != id {
+            index.move_client_with_id(self, &st.id, &old, id);
+        }
+    }
+
+    pub(crate) fn attach_device_index(self: &Arc<Self>, index: &DeviceSessionIndex) {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.device_index_detached = false;
+        if !st.device_id.is_empty() {
+            index.move_client_with_id(self, &st.id, "", &st.device_id);
+        }
+    }
+
+    pub(crate) fn detach_device_index(&self, index: &DeviceSessionIndex) {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.device_index_detached = true;
+        if !st.device_id.is_empty() {
+            index.remove_client_id(&st.device_id, &st.id);
+        }
     }
 
     #[must_use]
@@ -1627,6 +1653,12 @@ impl TcpServer {
         &self.links
     }
 
+    /// Accesses the live device session index (for tests and inspection).
+    #[must_use]
+    pub fn device_sessions(&self) -> &DeviceSessionIndex {
+        &self.device_sessions
+    }
+
     /// Accesses the encrypted voice media seat tracker (for Wave 6D and tests).
     #[must_use]
     pub fn media_seats(&self) -> &MediaSeatTracker {
@@ -1661,9 +1693,11 @@ impl TcpServer {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(client.id(), Arc::clone(client));
+        client.attach_device_index(&self.device_sessions);
     }
 
     pub(crate) fn unregister_client(&self, client: &Arc<Client>) {
+        client.detach_device_index(&self.device_sessions);
         let mut map = self.clients.write().unwrap_or_else(|e| e.into_inner());
         let cid = client.id();
         if map.get(&cid).is_some_and(|c| Arc::ptr_eq(c, client)) {
@@ -2879,8 +2913,7 @@ impl TcpServer {
             self.resume.end_handover(&handover_cid, client);
         }
         let cid = client.id();
-        self.device_sessions
-            .remove_client_id(&client.current_device_id(), &cid);
+        client.detach_device_index(&self.device_sessions);
         self.media_seats.remove_client(&cid);
         if let Some(relay) = self.deps.relay.as_ref() {
             relay.remove(&cid);

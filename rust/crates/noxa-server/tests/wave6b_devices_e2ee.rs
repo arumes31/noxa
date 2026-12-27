@@ -76,16 +76,18 @@ use noxa_olmdir::{
     VERSION as OLM_VERSION, server_binding,
 };
 use noxa_server::{
-    AuditStore, AuthBackend, BackendError, ChatKeyManager, Client, ComplaintStore,
+    AuditStore, AuthBackend, BackendError, ChannelBackend, ChatKeyManager, Client, ComplaintStore,
     ConversationMembersBackend, DEVICE_IDLE_REVOKE, Deps, DeviceMessageStore, DeviceStore,
     ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
-    EVENT_OLM_PENDING, EVENTBUS_DEVICE_CHANGED_TYPE, EventBusHook, OLM_CONTROLS_PER_TARGET,
-    OlmAdmissionStore, OlmDirectoryStore, PUSH_KIND_CLEAR, PUSH_KIND_CONVERSATION, PUSH_KIND_DM,
-    PUSH_KIND_MENTION, PasskeyStore, PgStoreBackend, PreKeyStore, PushNotice, PushSender,
-    PushStore, ScopeKeyStore, SpoolBackend, StaticRoleAuthority, TcpServer, canonical_dm_key,
-    decode_image, format_link_code, in_quiet_hours, normalize_link_code, push_filtered, push_topic,
-    read_frame_limit_async, silent_push_revokes, valid_device_x25519,
-    verify_passkey_certificate_issuer, verify_revocation_signature,
+    EVENT_OLM_PENDING, EVENTBUS_DEVICE_CHANGED_TYPE, EventBusHook, ExternalConnInfo,
+    OLM_CONTROLS_PER_TARGET, OlmAdmissionStore, OlmDirectoryStore, PUSH_KIND_CLEAR,
+    PUSH_KIND_CONVERSATION, PUSH_KIND_DM, PUSH_KIND_MENTION, PasskeyStore, PgStoreBackend,
+    PreKeyStore, PushNotice, PushSender, PushStore, ResumeParked, RoleAuthorityBackend,
+    ScopeKeyStore, SpoolBackend, StaticRoleAuthority, StoredCredential, TcpServer,
+    canonical_dm_key, decode_image, format_link_code, in_quiet_hours, normalize_link_code,
+    push_filtered, push_topic, read_frame_limit_async, resume_binding, silent_push_revokes,
+    system_time_to_go, valid_device_x25519, verify_passkey_certificate_issuer,
+    verify_revocation_signature, write_frame_async,
 };
 use noxa_state::{Channel, Client as StateClient, Manager as StateManager};
 use noxa_store::{
@@ -2017,6 +2019,10 @@ async fn dm_devices_binding_copies_endorse_and_history() {
         .send_direct_copies(&alice_client, MSG_CHAT_SEND, &good_dm)
         .await
         .unwrap();
+    // Finding #17: acknowledged self-echo MSG_EVENT is written directly before MSG_CHAT_ACCEPTED.
+    let echo_frame = recv_frame(&mut alice_rx).await;
+    assert_eq!(echo_frame.msg_type, MSG_EVENT.raw());
+    assert!(String::from_utf8_lossy(&echo_frame.payload).contains("cipher-self"));
     let ack: ChatAccepted = decode(Some(&recv_frame(&mut alice_rx).await)).unwrap();
     assert_eq!(ack.client_msg_id, "m-1");
     assert_eq!(spool.messages.lock().unwrap().len(), 1);
@@ -3316,4 +3322,774 @@ async fn live_pg17_wave6b_devices_prekeys_push_complaints_roundtrip() {
     let listed = pg.list_devices(&principal, false).await.unwrap();
     assert_eq!(listed.len(), 1);
     let _ = pg.revoke_device(&principal, &dev.device_id, "user").await;
+}
+
+// ============================================================================
+// 8. Adversarial Review Findings Regression Tests (Findings #1-#19)
+// ============================================================================
+
+#[tokio::test]
+async fn finding2_8_13_passkey_ed_extensions_be_invariance_and_id_cross_check() {
+    let devices = Arc::new(MemDevices::default());
+    let auth = Arc::new(MemAuth::default());
+    auth.add_user(1, "alice", "Alice");
+    let server = TcpServer::new(
+        web_enabled_config(),
+        Deps {
+            auth: Some(auth),
+            devices: Some(devices.clone()),
+            passkeys: Some(devices.clone()),
+            ..Default::default()
+        },
+    );
+    let (web_ed, _, _) = gen_ed25519_pair();
+    let (web_x, _, _) = gen_x25519_b64();
+    let web_dev = devices
+        .add_device(
+            NewDevice {
+                principal: "alice".to_string(),
+                user_id: 1,
+                kind: DEVICE_KIND_WEB.to_string(),
+                name: "Browser".to_string(),
+                ed25519_public: web_ed,
+                x25519_public: web_x,
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    let (reg_client, mut reg_rx) = make_client_pair("c-reg-ext", "alice", "Alice", 1, true);
+    reg_client.set_device_id(&web_dev.device_id);
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let keypair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+    let cred_id = b"cred-ext-0001".to_vec();
+    let cose_pub = build_cose_p256(keypair.public_key().as_ref());
+
+    let begin_reg = || async {
+        let f = encode(
+            MSG_DEVICE_REQUEST,
+            &DeviceRequest {
+                action: DEVICE_ACTION_PASSKEY_REGISTER_BEGIN.to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        server.dispatch(&reg_client, &f).await.unwrap();
+    };
+
+    // Case A: ED=0 with trailing bytes after COSE key must be REJECTED.
+    begin_reg().await;
+    let res: DeviceResult = decode(Some(&recv_frame(&mut reg_rx).await)).unwrap();
+    let opts: serde_json::Value = serde_json::from_slice(res.webauthn.as_deref().unwrap()).unwrap();
+    let ch = opts["publicKey"]["challenge"].as_str().unwrap().to_string();
+
+    let mut bad_auth = Vec::new();
+    bad_auth.extend_from_slice(&Sha256::digest(b"chat.example.com"));
+    bad_auth.push(0x45); // UP | UV | AT (ED = 0)
+    bad_auth.extend_from_slice(&1u32.to_be_bytes());
+    bad_auth.extend_from_slice(&[0u8; 16]);
+    bad_auth.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+    bad_auth.extend_from_slice(&cred_id);
+    bad_auth.extend_from_slice(&cose_pub);
+    bad_auth.extend_from_slice(&[0xa0]); // trailing CBOR empty map without ED flag!
+    let att_bad = build_attestation_cbor(&bad_auth);
+    let cd = serde_json::to_vec(&serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": ch,
+        "origin": "https://chat.example.com",
+        "crossOrigin": false,
+    }))
+    .unwrap();
+    let webauthn_bad = serde_json::to_vec(&serde_json::json!({
+        "id": URL_SAFE_NO_PAD.encode(&cred_id),
+        "rawId": URL_SAFE_NO_PAD.encode(&cred_id),
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": URL_SAFE_NO_PAD.encode(&cd),
+            "attestationObject": URL_SAFE_NO_PAD.encode(&att_bad),
+        }
+    }))
+    .unwrap();
+    let f = encode(
+        MSG_DEVICE_REQUEST,
+        &DeviceRequest {
+            action: DEVICE_ACTION_PASSKEY_REGISTER_FINISH.to_string(),
+            webauthn: Some(webauthn_bad),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&reg_client, &f).await.unwrap();
+    let err: WireError = decode(Some(&recv_frame(&mut reg_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // Case B: mismatched id != rawId must be REJECTED (Finding #13).
+    begin_reg().await;
+    let res: DeviceResult = decode(Some(&recv_frame(&mut reg_rx).await)).unwrap();
+    let opts: serde_json::Value = serde_json::from_slice(res.webauthn.as_deref().unwrap()).unwrap();
+    let ch = opts["publicKey"]["challenge"].as_str().unwrap().to_string();
+    let mut good_auth_no_ext = Vec::new();
+    good_auth_no_ext.extend_from_slice(&Sha256::digest(b"chat.example.com"));
+    good_auth_no_ext.push(0x45);
+    good_auth_no_ext.extend_from_slice(&1u32.to_be_bytes());
+    good_auth_no_ext.extend_from_slice(&[0u8; 16]);
+    good_auth_no_ext.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+    good_auth_no_ext.extend_from_slice(&cred_id);
+    good_auth_no_ext.extend_from_slice(&cose_pub);
+    let att_ok = build_attestation_cbor(&good_auth_no_ext);
+    let cd = serde_json::to_vec(&serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": ch,
+        "origin": "https://chat.example.com",
+        "crossOrigin": false,
+    }))
+    .unwrap();
+    let webauthn_mismatch = serde_json::to_vec(&serde_json::json!({
+        "id": URL_SAFE_NO_PAD.encode(b"different-id"),
+        "rawId": URL_SAFE_NO_PAD.encode(&cred_id),
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": URL_SAFE_NO_PAD.encode(&cd),
+            "attestationObject": URL_SAFE_NO_PAD.encode(&att_ok),
+        }
+    }))
+    .unwrap();
+    let f = encode(
+        MSG_DEVICE_REQUEST,
+        &DeviceRequest {
+            action: DEVICE_ACTION_PASSKEY_REGISTER_FINISH.to_string(),
+            webauthn: Some(webauthn_mismatch),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&reg_client, &f).await.unwrap();
+    let err: WireError = decode(Some(&recv_frame(&mut reg_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // Case C: ED=1 with valid CBOR map extensions + BE=1, BS=1 succeeds and stores ONLY cose_key!
+    begin_reg().await;
+    let res: DeviceResult = decode(Some(&recv_frame(&mut reg_rx).await)).unwrap();
+    let opts: serde_json::Value = serde_json::from_slice(res.webauthn.as_deref().unwrap()).unwrap();
+    let ch = opts["publicKey"]["challenge"].as_str().unwrap().to_string();
+    let user_handle = opts["publicKey"]["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut ext_auth = Vec::new();
+    ext_auth.extend_from_slice(&Sha256::digest(b"chat.example.com"));
+    ext_auth.push(0x01 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80); // UP | UV | BE | BS | AT | ED
+    ext_auth.extend_from_slice(&1u32.to_be_bytes());
+    ext_auth.extend_from_slice(&[0u8; 16]);
+    ext_auth.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+    ext_auth.extend_from_slice(&cred_id);
+    ext_auth.extend_from_slice(&cose_pub);
+    // Append CBOR extensions map {"credProtect": 2}
+    ext_auth.extend_from_slice(&[0xa1, 0x6b]);
+    ext_auth.extend_from_slice(b"credProtect");
+    ext_auth.push(0x02);
+    let att_ext = build_attestation_cbor(&ext_auth);
+    let cd = serde_json::to_vec(&serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": ch,
+        "origin": "https://chat.example.com",
+        "crossOrigin": false,
+    }))
+    .unwrap();
+    let webauthn_ext = serde_json::to_vec(&serde_json::json!({
+        "id": URL_SAFE_NO_PAD.encode(&cred_id),
+        "rawId": URL_SAFE_NO_PAD.encode(&cred_id),
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": URL_SAFE_NO_PAD.encode(&cd),
+            "attestationObject": URL_SAFE_NO_PAD.encode(&att_ext),
+        }
+    }))
+    .unwrap();
+    let f = encode(
+        MSG_DEVICE_REQUEST,
+        &DeviceRequest {
+            action: DEVICE_ACTION_PASSKEY_REGISTER_FINISH.to_string(),
+            name: "WithExt".to_string(),
+            webauthn: Some(webauthn_ext),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&reg_client, &f).await.unwrap();
+    let finish_res: DeviceResult = decode(Some(&recv_frame(&mut reg_rx).await)).unwrap();
+    assert_eq!(finish_res.passkeys.len(), 1);
+
+    // Verify stored credential has EXACT cose_pub (no trailing extensions!) and BE=true.
+    let stored_rows = devices.passkeys("alice").await.unwrap();
+    let stored_cred: StoredCredential = serde_json::from_slice(&stored_rows[0].credential).unwrap();
+    assert_eq!(STANDARD.decode(&stored_cred.public_key).unwrap(), cose_pub);
+    assert!(stored_cred.flags.backup_eligible);
+    assert!(stored_cred.flags.backup_state);
+
+    // Case D: Login with BE=0 (violating BE invariance!) must be REJECTED (Finding #8).
+    let (new_ed, new_priv, _) = gen_ed25519_pair();
+    let (new_x, _, _) = gen_x25519_b64();
+    let (login_client, mut login_rx) = make_client_pair("c-login-be", "", "", 0, true);
+    let lb_f = encode(
+        MSG_DEVICE_REQUEST,
+        &DeviceRequest {
+            action: DEVICE_ACTION_PASSKEY_LOGIN_BEGIN.to_string(),
+            ed25519_public_key: new_ed.clone(),
+            x25519_public_key: new_x.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&login_client, &lb_f).await.unwrap();
+    let lb_res: DeviceResult = decode(Some(&recv_frame(&mut login_rx).await)).unwrap();
+    let lb_opts: serde_json::Value =
+        serde_json::from_slice(lb_res.webauthn.as_deref().unwrap()).unwrap();
+    let login_ch = lb_opts["publicKey"]["challenge"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let login_cd = serde_json::to_vec(&serde_json::json!({
+        "type": "webauthn.get",
+        "challenge": login_ch,
+        "origin": "https://chat.example.com",
+        "crossOrigin": false,
+    }))
+    .unwrap();
+    let mut bad_be_auth = Vec::new();
+    bad_be_auth.extend_from_slice(&Sha256::digest(b"chat.example.com"));
+    bad_be_auth.push(0x05); // UP | UV, BE=0 (stored was BE=1!)
+    bad_be_auth.extend_from_slice(&2u32.to_be_bytes());
+    let mut signed = bad_be_auth.clone();
+    signed.extend_from_slice(&Sha256::digest(&login_cd));
+    let sig = keypair.sign(&rng, &signed).unwrap();
+    let assertion_bad_be = serde_json::to_vec(&serde_json::json!({
+        "id": URL_SAFE_NO_PAD.encode(&cred_id),
+        "rawId": URL_SAFE_NO_PAD.encode(&cred_id),
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": URL_SAFE_NO_PAD.encode(&login_cd),
+            "authenticatorData": URL_SAFE_NO_PAD.encode(&bad_be_auth),
+            "signature": URL_SAFE_NO_PAD.encode(sig.as_ref()),
+            "userHandle": user_handle,
+        }
+    }))
+    .unwrap();
+    let claim_sig = sign_challenge(
+        &new_priv,
+        &device_key_claim_transcript(&format!("passkey:{login_ch}"), &new_ed, &new_x),
+    )
+    .unwrap()
+    .to_vec();
+    let lf_f = encode(
+        MSG_DEVICE_REQUEST,
+        &DeviceRequest {
+            action: DEVICE_ACTION_PASSKEY_LOGIN_FINISH.to_string(),
+            ed25519_public_key: new_ed,
+            x25519_public_key: new_x,
+            signature: claim_sig,
+            webauthn: Some(assertion_bad_be),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&login_client, &lf_f).await.unwrap();
+    let err: WireError = decode(Some(&recv_frame(&mut login_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+}
+
+#[tokio::test]
+async fn finding3_screen_share_rejects_revoked_and_rules_blocked_even_when_inactive() {
+    let state = Arc::new(StateManager::new());
+    state.add_channel(Channel {
+        channel_id: 1,
+        name: "Lobby".to_string(),
+        ..Default::default()
+    });
+    let bc = Broadcaster::new(Some(state.clone()), Observers::default());
+    // User 2 is non-owner with VIEW_CHANNEL only (no SHARE_SCREEN).
+    let authority = role_authority_with_channels(99, &[Capability::VIEW_CHANNEL], &[1]);
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(state.clone()),
+            broadcast: Some(bc.clone()),
+            authority: Some(authority),
+            ..Default::default()
+        },
+    );
+
+    let (alice, mut alice_rx) = make_client_pair("c-ss", "alice", "Alice", 2, false);
+    state.add_client(StateClient {
+        client_id: "c-ss".to_string(),
+        unique_id: "alice".to_string(),
+        user_id: 2,
+        channel_id: 1,
+        ..Default::default()
+    });
+    let mut ch_rx = bc.register("c-ss").unwrap();
+
+    // Active=true without SHARE_SCREEN is forbidden.
+    let ss_on = encode(
+        MSG_SCREEN_SHARE,
+        &ScreenShare {
+            active: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&alice, &ss_on).await.unwrap();
+    let err: WireError = decode(Some(&recv_frame(&mut alice_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+    assert!(ch_rx.try_recv().is_err());
+
+    // Rules-blocked session trying active=false must be rejected & NOT broadcast.
+    alice.set_rules_pending(true);
+    let ss_off = encode(
+        MSG_SCREEN_SHARE,
+        &ScreenShare {
+            active: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&alice, &ss_off).await.unwrap();
+    let err: WireError = decode(Some(&recv_frame(&mut alice_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+    assert!(ch_rx.try_recv().is_err());
+
+    // Revoked session trying active=false must be rejected & NOT broadcast,
+    // both via dispatch (not authenticated) and via direct handle_screen_share (permission denied).
+    alice.set_rules_pending(false);
+    alice.revoke_session();
+    server.dispatch(&alice, &ss_off).await.unwrap();
+    let err: WireError = decode(Some(&recv_frame(&mut alice_rx).await)).unwrap();
+    assert_eq!(err.code, noxa_server::ERR_CODE_NOT_AUTHENTICATED);
+    assert!(ch_rx.try_recv().is_err());
+
+    server
+        .handle_screen_share(&alice, MSG_SCREEN_SHARE, &ss_off)
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&recv_frame(&mut alice_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+    assert!(ch_rx.try_recv().is_err());
+}
+
+struct DeletedChannelBackend;
+
+#[async_trait]
+impl ChannelBackend for DeletedChannelBackend {
+    async fn leave_client(&self, _client_id: &str) -> Result<i64, BackendError> {
+        Ok(0)
+    }
+    async fn remove_client(&self, _client_id: &str) -> Result<Option<StateClient>, BackendError> {
+        Ok(None)
+    }
+    async fn move_client_within_capacity(
+        &self,
+        _client_id: &str,
+        _channel_id: i64,
+    ) -> Result<i64, BackendError> {
+        Ok(0)
+    }
+    async fn with_channel_lifecycle(
+        &self,
+        _channel_id: i64,
+        _operation: Box<dyn FnOnce() -> Result<(), BackendError> + Send>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotFound)
+    }
+}
+
+#[tokio::test]
+async fn finding6_channel_icon_cleans_up_orphan_on_concurrent_delete() {
+    let tmp = std::env::temp_dir().join(format!(
+        "noxa-orphan-icon-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut cfg = Config::default();
+    cfg.file_root = tmp.to_string_lossy().into_owned();
+    let state = Arc::new(StateManager::new());
+    state.add_channel(Channel {
+        channel_id: 77,
+        name: "Temp".to_string(),
+        ..Default::default()
+    });
+    let server = TcpServer::new(
+        cfg,
+        Deps {
+            state: Some(state),
+            channels: Some(Arc::new(DeletedChannelBackend)),
+            ..Default::default()
+        },
+    );
+    let (alice, mut alice_rx) = make_client_pair("c-icon", "alice", "Alice", 1, false);
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgba8(2, 2)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let set_f = encode(
+        MSG_CHANNEL_ICON_SET,
+        &ChannelIconSet {
+            channel_id: 77,
+            data_base64: STANDARD.encode(&png),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&alice, &set_f).await.unwrap();
+    let err: WireError = decode(Some(&recv_frame(&mut alice_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_NOT_FOUND);
+    assert!(
+        !tmp.join("icons").join("77.png").exists(),
+        "orphan channel icon file must be deleted when channel disappears concurrently"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn finding7_passkey_login_begin_extends_preauth_deadline_for_web_transport() {
+    let devices = Arc::new(MemDevices::default());
+    let mut cfg = web_enabled_config();
+    cfg.client_timeout_seconds = 1;
+    let server = TcpServer::new(
+        cfg,
+        Deps {
+            devices: Some(devices.clone()),
+            passkeys: Some(devices),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+    let (server_io, mut client_io) = duplex(16 * 1024);
+    let srv = Arc::clone(&server);
+    let handle = tokio::spawn(async move {
+        let _ = srv
+            .serve_external_conn(
+                server_io,
+                ExternalConnInfo {
+                    remote_addr: "127.0.0.1:45678".to_string(),
+                    web_transport: true,
+                    web_origin: "https://chat.example.com".to_string(),
+                    transport_label: "ws",
+                },
+            )
+            .await;
+    });
+
+    // Immediately send passkey_login_begin so auth_deadline extends to 2 minutes.
+    let begin_f = encode(
+        MSG_DEVICE_REQUEST,
+        &DeviceRequest {
+            action: DEVICE_ACTION_PASSKEY_LOGIN_BEGIN.to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    write_frame_async(&mut client_io, &begin_f).await.unwrap();
+    let reply = read_frame_limit_async(&mut client_io, 64 * 1024)
+        .await
+        .unwrap();
+    let res: DeviceResult = decode(Some(&reply)).unwrap();
+    assert_eq!(res.action, DEVICE_ACTION_PASSKEY_LOGIN_BEGIN);
+
+    // Wait past the original 1-second auth_timeout and verify the connection is still alive!
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let ping_begin = encode(
+        MSG_DEVICE_REQUEST,
+        &DeviceRequest {
+            action: DEVICE_ACTION_PASSKEY_LOGIN_BEGIN.to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    write_frame_async(&mut client_io, &ping_begin)
+        .await
+        .unwrap();
+    let reply2 = read_frame_limit_async(&mut client_io, 64 * 1024)
+        .await
+        .unwrap();
+    let res2: DeviceResult = decode(Some(&reply2)).unwrap();
+    assert_eq!(res2.action, DEVICE_ACTION_PASSKEY_LOGIN_BEGIN);
+
+    drop(client_io);
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn finding9_10_11_12_device_index_detach_utf8_code_resume_revoke_and_single_startup_sweep() {
+    // Finding #10: format_link_code must not panic on 8-byte non-ASCII UTF-8 strings.
+    assert_eq!(format_link_code("éééé"), "éééé");
+    assert_eq!(format_link_code("ABCD1234"), "ABCD-1234");
+
+    // Finding #9: detached client must not be re-inserted into device_sessions.
+    let server = TcpServer::new(Config::default(), Deps::default());
+    let (client, _rx) = make_client_pair("c-det", "alice", "Alice", 1, false);
+    server.set_client_device_id(&client, "dev-1");
+    assert_eq!(server.device_sessions().of("dev-1").len(), 1);
+    server.on_disconnect(&client).await;
+    assert!(server.device_sessions().of("dev-1").is_empty());
+    server.set_client_device_id(&client, "dev-late");
+    assert!(
+        server.device_sessions().of("dev-late").is_empty(),
+        "detached client must never be re-inserted into device_sessions"
+    );
+
+    // Finding #11: after_devices_revoked revokes both live and parked resume tokens.
+    let (live_c, _rx1) = make_client_pair("c-live", "alice", "Alice", 1, false);
+    live_c.set_device_id("dev-live");
+    live_c.set_auth_signing_key("ed-live".to_string(), true);
+    let live_tok =
+        server
+            .resume_store()
+            .issue(&live_c, "alice", &resume_binding("alice", "ed-live"));
+
+    let (parked_c, _rx2) = make_client_pair("c-parked", "alice", "Alice", 1, false);
+    parked_c.set_device_id("dev-parked");
+    parked_c.set_auth_signing_key("ed-parked".to_string(), true);
+    let parked_tok =
+        server
+            .resume_store()
+            .issue(&parked_c, "alice", &resume_binding("alice", "ed-parked"));
+    assert!(server.resume_store().park(
+        &parked_c,
+        ResumeParked {
+            client_id: "c-parked".to_string(),
+            unique_id: "alice".to_string(),
+            channel_id: 0,
+            channel_password: String::new(),
+            self_muted: false,
+            self_deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            status: String::new(),
+            status_message: String::new(),
+            watching: Vec::new(),
+            watchers: Vec::new(),
+            silent: false,
+        },
+        system_time_to_go(SystemTime::now()),
+    ));
+
+    let now = OffsetDateTime::now_utc();
+    let make_dev = |id: &str, ed: &str| Device {
+        device_id: id.to_string(),
+        principal: "alice".to_string(),
+        user_id: 1,
+        kind: DEVICE_KIND_DESKTOP.to_string(),
+        name: "Dev".to_string(),
+        ed25519_public: ed.to_string(),
+        x25519_public: String::new(),
+        first_device: false,
+        approved_by: String::new(),
+        approval_signature: Vec::new(),
+        passkey_proof: Vec::new(),
+        created_at: now,
+        last_seen_at: now,
+        expiry_warned_at: None,
+        revoked_at: Some(now),
+        revoked_reason: "user".to_string(),
+        key_unproven: false,
+        key_claim: Vec::new(),
+    };
+    let revoked_devices = vec![
+        make_dev("dev-live", "ed-live"),
+        make_dev("dev-parked", "ed-parked"),
+    ];
+    server
+        .after_devices_revoked("alice", &revoked_devices, "user", "alice")
+        .await;
+    assert!(
+        server
+            .resume_store()
+            .claim(&live_tok, &resume_binding("alice", "ed-live"))
+            .is_none(),
+        "live session resume token must be revoked"
+    );
+    assert!(
+        server
+            .resume_store()
+            .claim(&parked_tok, &resume_binding("alice", "ed-parked"))
+            .is_none(),
+        "parked session resume token must be revoked"
+    );
+
+    // Finding #12: maintain_device_expiry runs only ONCE on startup (no immediate double sweep).
+    struct CountingExpiryDevices {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl DeviceStore for CountingExpiryDevices {
+        async fn device_by_key(&self, _: &str) -> Result<Device, BackendError> {
+            Err(BackendError::DeviceNotFound)
+        }
+        async fn device_by_id(&self, _: &str, _: &str) -> Result<Device, BackendError> {
+            Err(BackendError::DeviceNotFound)
+        }
+        async fn list_devices(&self, _: &str, _: bool) -> Result<Vec<Device>, BackendError> {
+            Ok(Vec::new())
+        }
+        async fn add_device(&self, _: NewDevice, _: i64) -> Result<Device, BackendError> {
+            Err(BackendError::Unavailable("noop".into()))
+        }
+        async fn rename_device(&self, _: &str, _: &str, _: &str) -> Result<Device, BackendError> {
+            Err(BackendError::DeviceNotFound)
+        }
+        async fn revoke_device(&self, _: &str, _: &str, _: &str) -> Result<Device, BackendError> {
+            Err(BackendError::DeviceNotFound)
+        }
+        async fn sign_out_device(&self, _: &str, _: &str) -> Result<Device, BackendError> {
+            Err(BackendError::DeviceNotFound)
+        }
+        async fn reset_devices(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<Device>, BackendError> {
+            Ok(Vec::new())
+        }
+        async fn touch_device(&self, _: &str, _: OffsetDateTime) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn mark_device_key_proven(&self, _: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn set_device_key_claim(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> Result<Device, BackendError> {
+            Err(BackendError::DeviceNotFound)
+        }
+        async fn expire_idle_devices(
+            &self,
+            _: OffsetDateTime,
+            _: OffsetDateTime,
+        ) -> Result<(Vec<Device>, Vec<Device>), BackendError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok((Vec::new(), Vec::new()))
+        }
+    }
+    let counting = Arc::new(CountingExpiryDevices {
+        calls: AtomicUsize::new(0),
+    });
+    let srv_exp = TcpServer::new(
+        Config::default(),
+        Deps {
+            devices: Some(counting.clone()),
+            ..Default::default()
+        },
+    );
+    let srv_exp_clone = Arc::clone(&srv_exp);
+    let exp_task = tokio::spawn(async move {
+        srv_exp_clone.maintain_device_expiry().await;
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = srv_exp.close().await;
+    let _ = exp_task.await;
+    assert_eq!(
+        counting.calls.load(Ordering::SeqCst),
+        1,
+        "maintain_device_expiry must run exactly once on startup"
+    );
+}
+
+#[tokio::test]
+async fn finding15_and_19_optional_scope_delivery_propagates_unavailable_and_chat_keys_evict_empty()
+{
+    // Finding #19: read-only lookups for nonexistent scopes must not retain empty entries.
+    let scope_store = Arc::new(MemScopeKeys::default());
+    let kek_b64 = STANDARD.encode([0x4bu8; 32]);
+    let kek = Arc::new(load_kek_ring(Path::new(""), &kek_b64, false).unwrap());
+    let mgr = ChatKeyManager::new(scope_store, kek);
+    for scope in 1..=50 {
+        assert!(matches!(
+            mgr.current(scope).await,
+            Err(BackendError::NotFound)
+        ));
+        assert!(matches!(
+            mgr.at(scope, 1).await,
+            Err(BackendError::NotFound)
+        ));
+    }
+    assert_eq!(
+        mgr.cached_scope_count(),
+        0,
+        "nonexistent read-only scope lookups must not leak empty ScopeEntry values"
+    );
+
+    // Finding #15: deliver_scope_key_optional must propagate Unavailable (only suppress RoleForbidden).
+    struct FlakyAuthority {
+        fail_after_first: AtomicUsize,
+    }
+    #[async_trait]
+    impl RoleAuthorityBackend for FlakyAuthority {
+        fn evaluator(
+            &self,
+        ) -> Result<noxa_authorization::RoleEvaluator, noxa_authorization::Error> {
+            if self.fail_after_first.fetch_add(1, Ordering::SeqCst) == 0 {
+                // First call (handle_key_publish session check) succeeds.
+                Ok(noxa_authorization::RoleEvaluator::new(RolePolicy {
+                    revision: 1,
+                    owner_id: 1,
+                    everyone_id: 1,
+                    roles: vec![Role {
+                        id: 1,
+                        name: "@everyone".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .unwrap())
+            } else {
+                // Second call (deliver_scope_key_optional) fails with Unavailable.
+                Err(noxa_authorization::Error::Unavailable(None))
+            }
+        }
+
+        async fn refresh_if_changed(
+            &self,
+            _revision: i64,
+            _force: bool,
+        ) -> Result<(), noxa_authorization::Error> {
+            Ok(())
+        }
+    }
+    let state = Arc::new(StateManager::new());
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(state.clone()),
+            authority: Some(Arc::new(FlakyAuthority {
+                fail_after_first: AtomicUsize::new(0),
+            })),
+            ..Default::default()
+        },
+    );
+    let (alice, _rx) = make_client_pair("c-f15", "alice", "Alice", 1, false);
+    state.add_client(StateClient {
+        client_id: "c-f15".to_string(),
+        unique_id: "alice".to_string(),
+        user_id: 1,
+        ..Default::default()
+    });
+    let (x_pub, _, _) = gen_x25519_b64();
+    let pub_f = encode(MSG_KEY_PUBLISH, &KeyPublish { public_key: x_pub }).unwrap();
+    let res = server.dispatch(&alice, &pub_f).await;
+    assert!(
+        res.is_err(),
+        "deliver_scope_key_optional must propagate AuthzError::Unavailable instead of suppressing it"
+    );
 }

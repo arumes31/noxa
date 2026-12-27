@@ -4,17 +4,19 @@
 //! and `extras.go`).
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use image::ImageFormat;
-use noxa_authorization::Capability;
+use image::{ImageFormat, Limits as ImageLimits};
+use noxa_authorization::{Capability, Error as AuthzError};
 use noxa_netproto::{
     ASSET_CHUNK_SIZE, AssetChunk, AssetChunkRequest, AssetMutationSaved, AvatarData, AvatarGet,
     AvatarSet, ChannelIconData, ChannelIconGet, ChannelIconSet, ClientInfoQuery,
@@ -289,15 +291,90 @@ fn decode_b64url(v: &str) -> Result<Vec<u8>, base64::DecodeError> {
     URL_SAFE_NO_PAD.decode(v.trim_end_matches('='))
 }
 
+fn is_tls_cert_error_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "invalid peer certificate",
+        "invalid tls server name",
+        "unknown issuer",
+        "unknown ca",
+        "bad certificate",
+        "certificate verify failed",
+        "certificate expired",
+        "certificate is not valid",
+        "not valid for name",
+        "certificate verification",
+        "unknownauthority",
+        "hostnameerror",
+        "certificateinvalid",
+        "self signed certificate",
+        "self-signed certificate",
+        "x509:",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn push_retryable(err: &WebPushError) -> bool {
     match err {
         WebPushError::Status(se) => se.retryable(),
-        WebPushError::Transport(_) | WebPushError::Io(_) => true,
+        WebPushError::Io(io_err) => {
+            if let Some(tls_err) = io_err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>())
+                && matches!(
+                    tls_err,
+                    rustls::Error::InvalidCertificate(_)
+                        | rustls::Error::InvalidCertRevocationList(_)
+                        | rustls::Error::UnsupportedNameType
+                )
+            {
+                return false;
+            }
+            !is_tls_cert_error_message(&io_err.to_string())
+        }
+        WebPushError::Transport(msg) => !is_tls_cert_error_message(msg),
         _ => false,
     }
 }
 
 // --- Image validation & confined asset storage (extras.go + assets.go subset) ---
+
+/// Maximum concurrent full image decodes (matches `maxConcurrentImageDecodes` in `assets.go`).
+const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
+
+struct ImageDecodeSlots {
+    in_use: Mutex<usize>,
+    cvar: Condvar,
+}
+
+struct ImageDecodeGuard {
+    slots: &'static ImageDecodeSlots,
+}
+
+impl ImageDecodeGuard {
+    fn acquire() -> Self {
+        static SLOTS: OnceLock<ImageDecodeSlots> = OnceLock::new();
+        let slots = SLOTS.get_or_init(|| ImageDecodeSlots {
+            in_use: Mutex::new(0),
+            cvar: Condvar::new(),
+        });
+        let mut count = slots.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= MAX_CONCURRENT_IMAGE_DECODES {
+            count = slots.cvar.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+        *count += 1;
+        Self { slots }
+    }
+}
+
+impl Drop for ImageDecodeGuard {
+    fn drop(&mut self) {
+        let mut count = self.slots.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.slots.cvar.notify_one();
+    }
+}
 
 /// Decoded and validated image metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,6 +403,12 @@ pub fn decode_image(data_base64: &str) -> Result<ValidatedImage, &'static str> {
     inspect_image(&raw)
 }
 
+async fn decode_image_async(data_base64: String) -> Result<ValidatedImage, &'static str> {
+    tokio::task::spawn_blocking(move || decode_image(&data_base64))
+        .await
+        .map_err(|_| "unsupported image type (want png, jpeg, gif, or webp)")?
+}
+
 fn inspect_image(raw: &[u8]) -> Result<ValidatedImage, &'static str> {
     let fmt = image::guess_format(raw)
         .map_err(|_| "unsupported image type (want png, jpeg, gif, or webp)")?;
@@ -348,6 +431,18 @@ fn inspect_image(raw: &[u8]) -> Result<ValidatedImage, &'static str> {
     {
         return Err("unsupported image type (want png, jpeg, gif, or webp)");
     }
+    // Bounded full decode guarded by a 4-slot concurrency gate (assets.go:1024-1046)
+    // so truncated, corrupt, or polyglot payloads are rejected.
+    let _slot = ImageDecodeGuard::acquire();
+    let mut full_reader = image::ImageReader::with_format(std::io::Cursor::new(raw), fmt);
+    let mut limits = ImageLimits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    full_reader.limits(limits);
+    full_reader
+        .decode()
+        .map_err(|_| "unsupported image type (want png, jpeg, gif, or webp)")?;
     Ok(ValidatedImage {
         raw: raw.to_vec(),
         extension,
@@ -391,6 +486,53 @@ fn asset_dir_path(root: &str, subdir: &str) -> Result<PathBuf, &'static str> {
     Ok(p)
 }
 
+fn reject_if_symlink(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symlink not permitted in asset path",
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn ensure_asset_dir(root: &str, subdir: &str) -> std::io::Result<PathBuf> {
+    let dir = asset_dir_path(root, subdir)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let root_path = Path::new(root);
+    reject_if_symlink(root_path)?;
+    #[cfg(unix)]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(root_path)?;
+        let _ = fs::set_permissions(root_path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(root_path)?;
+    }
+    reject_if_symlink(root_path)?;
+    if !subdir.is_empty() {
+        reject_if_symlink(&dir)?;
+        #[cfg(unix)]
+        {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(&dir)?;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&dir)?;
+        }
+        reject_if_symlink(&dir)?;
+    }
+    Ok(dir)
+}
+
 fn write_asset_image(
     root: &str,
     subdir: &str,
@@ -404,38 +546,59 @@ fn write_asset_image(
             "unsafe asset name",
         ));
     }
-    let dir = asset_dir_path(root, subdir)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    fs::create_dir_all(&dir)?;
+    let dir = ensure_asset_dir(root, subdir)?;
 
-    // Check if identical bytes are already stored under this exact extension.
+    // Reject symlinks on target and sibling extensions.
     let target = dir.join(format!("{base}{ext}"));
+    reject_if_symlink(&target)?;
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && !meta.file_type().is_file()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "asset target is not a regular file",
+        ));
+    }
     if let Ok(existing) = fs::read(&target)
         && existing == raw
     {
         for (other_ext, _) in IMAGE_EXTS {
             if other_ext != ext {
-                let _ = fs::remove_file(dir.join(format!("{base}{other_ext}")));
+                let other = dir.join(format!("{base}{other_ext}"));
+                if reject_if_symlink(&other).is_ok() {
+                    let _ = fs::remove_file(&other);
+                }
             }
         }
         return Ok(false);
     }
 
     let mut rand_suffix = [0u8; 8];
-    let _ = getrandom::fill(&mut rand_suffix);
+    getrandom::fill(&mut rand_suffix)
+        .map_err(|e| std::io::Error::other(format!("generating asset temp suffix: {e}")))?;
     let tmp = dir.join(format!(".{base}.{}.tmp", hex::encode(rand_suffix)));
+    reject_if_symlink(&tmp)?;
     {
-        let mut f = File::create(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
         f.write_all(raw)?;
         f.sync_all()?;
     }
-    if let Err(err) = fs::rename(&tmp, &target) {
+    if let Err(err) = reject_if_symlink(&target).and_then(|()| fs::rename(&tmp, &target)) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
     for (other_ext, _) in IMAGE_EXTS {
         if other_ext != ext {
-            let _ = fs::remove_file(dir.join(format!("{base}{other_ext}")));
+            let other = dir.join(format!("{base}{other_ext}"));
+            if reject_if_symlink(&other).is_ok() {
+                let _ = fs::remove_file(&other);
+            }
         }
     }
     Ok(true)
@@ -452,10 +615,27 @@ fn read_asset_image(
             "unsafe asset name",
         ));
     }
+    let root_path = Path::new(root);
+    reject_if_symlink(root_path)?;
     let dir = asset_dir_path(root, subdir)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    reject_if_symlink(&dir)?;
     for (ext, ct) in IMAGE_EXTS {
         let path = dir.join(format!("{base}{ext}"));
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "symlink or non-regular file in asset path",
+            ));
+        }
+        if meta.len() > MAX_IMAGE_BYTES as u64 {
+            continue;
+        }
         match fs::read(&path) {
             Ok(raw) if raw.len() <= MAX_IMAGE_BYTES => {
                 if inspect_image(&raw).is_ok() {
@@ -475,6 +655,51 @@ fn read_asset_image(
         std::io::ErrorKind::NotFound,
         "asset not found",
     ))
+}
+
+async fn write_asset_image_async(
+    root: String,
+    subdir: &'static str,
+    base: String,
+    ext: &'static str,
+    raw: Vec<u8>,
+) -> Result<bool, std::io::Error> {
+    tokio::task::spawn_blocking(move || write_asset_image(&root, subdir, &base, ext, &raw))
+        .await
+        .map_err(|e| std::io::Error::other(format!("asset write task failed: {e}")))?
+}
+
+async fn read_asset_image_async(
+    root: String,
+    subdir: &'static str,
+    base: String,
+) -> Result<ValidatedImage, std::io::Error> {
+    tokio::task::spawn_blocking(move || read_asset_image(&root, subdir, &base))
+        .await
+        .map_err(|e| std::io::Error::other(format!("asset read task failed: {e}")))?
+}
+
+async fn remove_asset_image_async(
+    root: String,
+    subdir: &'static str,
+    base: String,
+    ext: &'static str,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        if !safe_component(&base) {
+            return;
+        }
+        if let Ok(dir) = asset_dir_path(&root, subdir)
+            && reject_if_symlink(Path::new(&root)).is_ok()
+            && reject_if_symlink(&dir).is_ok()
+        {
+            let target = dir.join(format!("{base}{ext}"));
+            if reject_if_symlink(&target).is_ok() {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    })
+    .await;
 }
 
 fn asset_reply(raw: &[u8], req: AssetChunkRequest) -> Option<(String, AssetChunk)> {
@@ -502,26 +727,84 @@ fn asset_reply(raw: &[u8], req: AssetChunkRequest) -> Option<(String, AssetChunk
     ))
 }
 
-/// Checks whether a lowercase body mentions `@nickname` on a word boundary.
+/// Reports whether `c` is a Unicode combining mark (Mn/Mc/Me common blocks)
+/// matching Go's `unicode.IsMark`.
+fn is_unicode_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    )
+}
+
+fn is_mention_token_char(c: char) -> bool {
+    c == '_' || c == '-' || c.is_alphanumeric() || is_unicode_mark(c)
+}
+
+/// Checks whether a lowercase body mentions `@nickname` on a Unicode word
+/// boundary (matching Go `mentionsNickname` in `chatx.go:849-876`).
 fn mentions_nickname(lower_body: &str, nickname: &str) -> bool {
-    let needle = nickname.trim().to_ascii_lowercase();
+    let needle = nickname.trim().to_lowercase();
     if needle.is_empty() {
         return false;
     }
     let pattern = format!("@{needle}");
-    let bytes = lower_body.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = lower_body[start..].find(&pattern) {
-        let idx = start + rel;
-        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-        let after = idx + pattern.len();
-        let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+    let mut rest = lower_body;
+    while let Some(idx) = rest.find(&pattern) {
+        let before_ok = rest[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_mention_token_char(c));
+        let after = &rest[idx + pattern.len()..];
+        let after_ok = after
+            .chars()
+            .next()
+            .is_none_or(|c| !is_mention_token_char(c));
         if before_ok && after_ok {
             return true;
         }
-        start = idx + 1;
+        // `@` is 1 ASCII byte, so `idx + 1` is always a valid UTF-8 boundary.
+        rest = &rest[idx + 1..];
     }
     false
+}
+
+struct UserSlotGuard<'a> {
+    push: &'a PushState,
+    principal: String,
+}
+
+impl Drop for UserSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.push.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.user_sem.get_mut(&self.principal) {
+            entry.refs = entry.refs.saturating_sub(1);
+            if entry.refs == 0 {
+                st.user_sem.remove(&self.principal);
+            }
+        }
+    }
 }
 
 impl TcpServer {
@@ -703,25 +986,37 @@ impl TcpServer {
         ) else {
             return;
         };
+        let deadline = Instant::now() + PUSH_SEND_DEADLINE;
         if let Some(auth_backend) = self.deps.auth.as_ref() {
-            match auth_backend.lookup_active_ban(&sub.principal, "").await {
-                Ok(Some(_)) | Err(_) => return,
-                Ok(None) => {}
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return;
+            }
+            match tokio::time::timeout(rem, auth_backend.lookup_active_ban(&sub.principal, ""))
+                .await
+            {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(_))) | Ok(Err(_)) | Err(_) => return,
             }
         }
-        let current = match store
-            .push_subscription_for_device(&sub.principal, &sub.device_id)
-            .await
+        let rem_init = deadline.saturating_duration_since(Instant::now());
+        if rem_init.is_zero() {
+            return;
+        }
+        let current = match tokio::time::timeout(
+            rem_init,
+            store.push_subscription_for_device(&sub.principal, &sub.device_id),
+        )
+        .await
         {
-            Ok(c) => c,
-            Err(_) => return,
+            Ok(Ok(c)) => c,
+            Ok(Err(_)) | Err(_) => return,
         };
         if push_filtered(&current.filters, &notice, SystemTime::now()) {
             return;
         }
         sub = current;
 
-        let deadline = Instant::now() + PUSH_SEND_DEADLINE;
         let retry_delays = self
             .push
             .inner
@@ -750,44 +1045,43 @@ impl TcpServer {
                 entry.refs += 1;
                 Arc::clone(&entry.sem)
             };
-            let release_ref = || {
-                let mut st = self.push.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = st.user_sem.get_mut(&principal_key) {
-                    entry.refs = entry.refs.saturating_sub(1);
-                    if entry.refs == 0 {
-                        st.user_sem.remove(&principal_key);
-                    }
-                }
+            // Declared before permits so LIFO drop order releases permits first,
+            // then decrements `refs` even if this future is cancelled mid-await.
+            let _user_slot_guard = UserSlotGuard {
+                push: &self.push,
+                principal: principal_key,
             };
 
             let user_permit =
                 tokio::time::timeout(remaining, user_sem.clone().acquire_owned()).await;
             let Ok(Ok(_user_permit)) = user_permit else {
-                release_ref();
                 break Err(last_err);
             };
             let rem2 = deadline.saturating_duration_since(Instant::now());
+            if rem2.is_zero() {
+                break Err(last_err);
+            }
             let global_permit =
                 tokio::time::timeout(rem2, self.push.global_sem.clone().acquire_owned()).await;
             let Ok(Ok(_global_permit)) = global_permit else {
-                drop(_user_permit);
-                release_ref();
                 break Err(last_err);
             };
 
-            let fresh = store
-                .push_subscription_for_device(&sub.principal, &sub.device_id)
-                .await;
-            let Ok(fresh) = fresh else {
-                drop(_global_permit);
-                drop(_user_permit);
-                release_ref();
-                break Err(None);
+            let rem_db = deadline.saturating_duration_since(Instant::now());
+            if rem_db.is_zero() {
+                break Err(last_err.or(Some(WebPushError::Transport("timeout".into()))));
+            }
+            let fresh = match tokio::time::timeout(
+                rem_db,
+                store.push_subscription_for_device(&sub.principal, &sub.device_id),
+            )
+            .await
+            {
+                Ok(Ok(f)) => f,
+                Ok(Err(_)) => break Err(None),
+                Err(_) => break Err(last_err.or(Some(WebPushError::Transport("timeout".into())))),
             };
             if push_filtered(&fresh.filters, &notice, SystemTime::now()) {
-                drop(_global_permit);
-                drop(_user_permit);
-                release_ref();
                 break Err(None);
             }
             sub = fresh;
@@ -805,9 +1099,6 @@ impl TcpServer {
                 at: now_unix,
             };
             let Ok(body) = serde_json::to_vec(&payload) else {
-                drop(_global_permit);
-                drop(_user_permit);
-                release_ref();
                 break Err(None);
             };
             let (ttl, urgency) = match notice.kind.as_str() {
@@ -830,7 +1121,7 @@ impl TcpServer {
             let res = tokio::time::timeout(rem3, sender.send(&wp_sub, &wp_msg)).await;
             drop(_global_permit);
             drop(_user_permit);
-            release_ref();
+            drop(_user_slot_guard);
 
             let err = match res {
                 Ok(Ok(())) => break Ok(()),
@@ -1244,7 +1535,7 @@ impl TcpServer {
         }
         let mut targets: HashSet<String> = mentioned.iter().cloned().collect();
         if body.contains('@') {
-            let lower = body.to_ascii_lowercase();
+            let lower = body.to_lowercase();
             if let Ok(accounts) = store.push_accounts().await {
                 let candidates: Vec<_> = accounts
                     .into_iter()
@@ -1346,10 +1637,12 @@ impl TcpServer {
             }
         };
         let _action = if self.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
             if let Err(err) = self.require_role_access(client, 0, &Capability::UPLOAD_AVATAR) {
+                drop(guard);
                 return self.send_role_error(client, origin, err).await;
             }
-            Some(client.lock_role_action().await)
+            Some(guard)
         } else {
             None
         };
@@ -1366,7 +1659,7 @@ impl TcpServer {
         let root = self.file_root();
         let base = avatar_asset_base(&client.unique_id());
         let img = if msg.data_base64.is_empty() && !msg.sha256.is_empty() {
-            match read_asset_image(&root, "avatars", &base) {
+            match read_asset_image_async(root.clone(), "avatars", base.clone()).await {
                 Ok(cached) if hex::encode(Sha256::digest(&cached.raw)) == msg.sha256 => cached,
                 Ok(_) => {
                     return self
@@ -1390,7 +1683,7 @@ impl TcpServer {
                 }
             }
         } else {
-            match decode_image(&msg.data_base64) {
+            match decode_image_async(msg.data_base64).await {
                 Ok(v) => v,
                 Err(err) => {
                     return self
@@ -1399,19 +1692,20 @@ impl TcpServer {
                 }
             }
         };
-        let changed = match write_asset_image(&root, "avatars", &base, img.extension, &img.raw) {
-            Ok(c) => c,
-            Err(_) => {
-                return self
-                    .send_error_for(
-                        client,
-                        origin,
-                        ERR_CODE_UNAVAILABLE,
-                        "storing avatar failed",
-                    )
-                    .await;
-            }
-        };
+        let changed =
+            match write_asset_image_async(root, "avatars", base, img.extension, img.raw).await {
+                Ok(c) => c,
+                Err(_) => {
+                    return self
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "storing avatar failed",
+                        )
+                        .await;
+                }
+            };
         if changed {
             self.broadcast_event(
                 EVENT_AVATAR_CHANGED,
@@ -1447,12 +1741,15 @@ impl TcpServer {
             }
         };
         if self.deps.authority.is_some() {
-            let eval = match self.require_role_session(client) {
-                Ok(e) => e,
-                Err(err) => return self.send_role_error(client, origin, err).await,
-            };
             let visible = {
                 let _meta = self.role_metadata_mu.lock().await;
+                let eval = match self.require_role_session(client) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        drop(_meta);
+                        return self.send_role_error(client, origin, err).await;
+                    }
+                };
                 if msg.unique_id == client.unique_id() {
                     Some(true)
                 } else if let Some(sm) = self.deps.state.as_ref() {
@@ -1507,7 +1804,7 @@ impl TcpServer {
 
         let root = self.file_root();
         let base = avatar_asset_base(&msg.unique_id);
-        let (raw, content_type) = match read_asset_image(&root, "avatars", &base) {
+        let (raw, content_type) = match read_asset_image_async(root, "avatars", base).await {
             Ok(img) => (img.raw, img.content_type),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match noxa_defaultavatars::get(&msg.unique_id) {
@@ -1623,12 +1920,14 @@ impl TcpServer {
         acknowledge: bool,
     ) -> Result<(), DispatchError> {
         let _action = if self.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
             if let Err(err) =
                 self.require_role_access(client, msg.channel_id, &Capability::MANAGE_CHANNELS)
             {
+                drop(guard);
                 return self.send_role_error(client, origin, err).await;
             }
-            Some(client.lock_role_action().await)
+            Some(guard)
         } else {
             None
         };
@@ -1668,7 +1967,13 @@ impl TcpServer {
                     )
                     .await;
             }
-            match read_asset_image(&root, "icons", &msg.copy_from_channel_id.to_string()) {
+            match read_asset_image_async(
+                root.clone(),
+                "icons",
+                msg.copy_from_channel_id.to_string(),
+            )
+            .await
+            {
                 Ok(v) => v,
                 Err(_) => {
                     return self
@@ -1682,7 +1987,7 @@ impl TcpServer {
                 }
             }
         } else {
-            match decode_image(&msg.data_base64) {
+            match decode_image_async(msg.data_base64).await {
                 Ok(v) => v,
                 Err(err) => {
                     return self
@@ -1692,15 +1997,48 @@ impl TcpServer {
             }
         };
         let name = msg.channel_id.to_string();
-        if write_asset_image(&root, "icons", &name, img.extension, &img.raw).is_err() {
+        let ext = img.extension;
+        if write_asset_image_async(root.clone(), "icons", name.clone(), ext, img.raw)
+            .await
+            .is_err()
+        {
             return self
                 .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "storing icon failed")
                 .await;
         }
-        if !sm.set_channel_has_icon(msg.channel_id, true) {
-            return self
-                .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
-                .await;
+        let mark_res = if let Some(channels) = self.deps.channels.as_ref() {
+            let sm_arc = Arc::clone(sm);
+            let ch_id = msg.channel_id;
+            channels
+                .with_channel_lifecycle(
+                    ch_id,
+                    Box::new(move || {
+                        if sm_arc.set_channel_has_icon(ch_id, true) {
+                            Ok(())
+                        } else {
+                            Err(BackendError::NotFound)
+                        }
+                    }),
+                )
+                .await
+        } else if sm.set_channel_has_icon(msg.channel_id, true) {
+            Ok(())
+        } else {
+            Err(BackendError::NotFound)
+        };
+        if let Err(err) = mark_res {
+            // Channel was concurrently deleted: remove the orphan file.
+            remove_asset_image_async(root, "icons", name, ext).await;
+            return match err {
+                BackendError::NotFound => {
+                    self.send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
+                        .await
+                }
+                _ => {
+                    self.send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "storing icon failed")
+                        .await
+                }
+            };
         }
         self.broadcast_event(
             EVENT_CHANNEL_ICON_CHANGED,
@@ -1751,12 +2089,18 @@ impl TcpServer {
                     .await;
             }
         };
-        if self.deps.authority.is_some()
-            && let Err(err) =
+        let _action = if self.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
+            if let Err(err) =
                 self.require_role_access(client, msg.channel_id, &Capability::VIEW_CHANNEL)
-        {
-            return self.send_role_error(client, origin, err).await;
-        }
+            {
+                drop(guard);
+                return self.send_role_error(client, origin, err).await;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let Some(sm) = self.deps.state.as_ref() else {
             return self
                 .send_error_for(
@@ -1770,7 +2114,7 @@ impl TcpServer {
         let has_icon = sm.get_channel(msg.channel_id).is_some_and(|c| c.has_icon);
         if has_icon
             && let Ok(img) =
-                read_asset_image(&self.file_root(), "icons", &msg.channel_id.to_string())
+                read_asset_image_async(self.file_root(), "icons", msg.channel_id.to_string()).await
         {
             return self
                 .write_message(
@@ -1807,14 +2151,16 @@ impl TcpServer {
         operation: MessageType,
     ) -> Result<(), DispatchError> {
         let _action = if self.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
             if let Err(err) = self.require_role_access(client, 0, &Capability::MANAGE_SERVER) {
+                drop(guard);
                 return self.send_role_error(client, origin, err).await;
             }
-            Some(client.lock_role_action().await)
+            Some(guard)
         } else {
             None
         };
-        let img = match decode_image(data_base64) {
+        let img = match decode_image_async(data_base64.to_owned()).await {
             Ok(v) => v,
             Err(err) => {
                 return self
@@ -1822,7 +2168,16 @@ impl TcpServer {
                     .await;
             }
         };
-        if write_asset_image(&self.file_root(), "", base, img.extension, &img.raw).is_err() {
+        if write_asset_image_async(
+            self.file_root(),
+            "",
+            base.to_owned(),
+            img.extension,
+            img.raw,
+        )
+        .await
+        .is_err()
+        {
             return self
                 .send_error_for(
                     client,
@@ -1893,13 +2248,14 @@ impl TcpServer {
                 )
                 .await;
         }
-        let resp = match read_asset_image(&self.file_root(), "", "server_banner") {
-            Ok(img) => ServerBannerData {
-                data_base64: STANDARD.encode(&img.raw),
-                content_type: img.content_type.to_string(),
-            },
-            Err(_) => ServerBannerData::default(),
-        };
+        let resp =
+            match read_asset_image_async(self.file_root(), "", "server_banner".to_owned()).await {
+                Ok(img) => ServerBannerData {
+                    data_base64: STANDARD.encode(&img.raw),
+                    content_type: img.content_type.to_string(),
+                },
+                Err(_) => ServerBannerData::default(),
+            };
         self.write_message(client, MSG_SERVER_BANNER_DAT, &resp)
             .await
     }
@@ -1956,7 +2312,8 @@ impl TcpServer {
                     .await;
             }
         };
-        let Ok(img) = read_asset_image(&self.file_root(), "", "server_icon") else {
+        let Ok(img) = read_asset_image_async(self.file_root(), "", "server_icon".to_owned()).await
+        else {
             return self
                 .write_message(client, MSG_SERVER_ICON_DATA, &ServerIconData::default())
                 .await;
@@ -2003,15 +2360,18 @@ impl TcpServer {
                     .await;
             }
         };
+        let _meta = self.role_metadata_mu.lock().await;
         let eval = if self.deps.authority.is_some() {
             match self.require_role_session(client) {
                 Ok(e) => Some(e),
-                Err(err) => return self.send_role_error(client, origin, err).await,
+                Err(err) => {
+                    drop(_meta);
+                    return self.send_role_error(client, origin, err).await;
+                }
             }
         } else {
             None
         };
-        let _meta = self.role_metadata_mu.lock().await;
         let Some(sm) = self.deps.state.as_ref() else {
             return self
                 .send_metadata_error_for(client, origin, ERR_CODE_NOT_FOUND, "client not found")
@@ -2274,10 +2634,12 @@ impl TcpServer {
                 .await;
         }
         let _action = if self.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
             if let Err(err) = self.require_role_access(client, 0, &Capability::BAN_MEMBERS) {
+                drop(guard);
                 return self.send_role_error(client, origin, err).await;
             }
-            Some(client.lock_role_action().await)
+            Some(guard)
         } else {
             None
         };
@@ -2328,10 +2690,12 @@ impl TcpServer {
             }
         };
         let _action = if self.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
             if let Err(err) = self.require_role_access(client, 0, &Capability::BAN_MEMBERS) {
+                drop(guard);
                 return self.send_role_error(client, origin, err).await;
             }
-            Some(client.lock_role_action().await)
+            Some(guard)
         } else {
             None
         };
@@ -2434,11 +2798,46 @@ impl TcpServer {
                 )
                 .await;
         };
+        // Lock order: role_metadata_mu -> client.role_action_mu (matching on_disconnect
+        // and Go's withRoleChannelLease in role_media_controls.go:39-57).
+        let _meta = if self.deps.authority.is_some() {
+            Some(self.role_metadata_mu.lock().await)
+        } else {
+            None
+        };
+        let _action = if self.deps.authority.is_some() {
+            Some(client.lock_role_action().await)
+        } else {
+            None
+        };
+        let eval = if self.deps.authority.is_some() {
+            match self.require_role_session(client) {
+                Ok(e) => {
+                    if client.rules_blocked() {
+                        drop(_action);
+                        drop(_meta);
+                        return self
+                            .send_role_error(client, origin, AuthzError::RoleForbidden)
+                            .await;
+                    }
+                    Some(e)
+                }
+                Err(err) => {
+                    drop(_action);
+                    drop(_meta);
+                    return self.send_role_error(client, origin, err).await;
+                }
+            }
+        } else {
+            None
+        };
         let channel_id = sm
             .get_client(&client.id())
             .map(|c| c.channel_id)
             .unwrap_or(0);
         if channel_id <= 0 {
+            drop(_action);
+            drop(_meta);
             return self
                 .send_error_for(
                     client,
@@ -2448,17 +2847,18 @@ impl TcpServer {
                 )
                 .await;
         }
-        let _action = if self.deps.authority.is_some() {
-            if msg.active
-                && let Err(err) =
-                    self.require_role_access(client, channel_id, &Capability::SHARE_SCREEN)
-            {
-                return self.send_role_error(client, origin, err).await;
-            }
-            Some(client.lock_role_action().await)
-        } else {
-            None
-        };
+        if msg.active
+            && let Some(e) = eval.as_ref()
+            && !e
+                .evaluate(client.user_id(), channel_id, &Capability::SHARE_SCREEN)
+                .allowed
+        {
+            drop(_action);
+            drop(_meta);
+            return self
+                .send_role_error(client, origin, AuthzError::RoleForbidden)
+                .await;
+        }
         sm.set_sharing(&client.id(), msg.active);
         #[derive(Serialize)]
         struct ScreenShareEvent {
@@ -2471,7 +2871,7 @@ impl TcpServer {
         fn is_zero_i64(v: &i64) -> bool {
             *v == 0
         }
-        let payload = event_envelope(
+        let payload = match event_envelope(
             EVENT_SCREENSHARE_CHANGED,
             &ScreenShareEvent {
                 client_id: client.id(),
@@ -2479,9 +2879,17 @@ impl TcpServer {
                 active: msg.active,
                 max_height: msg.max_height,
             },
-        )
-        .map_err(|e| DispatchError::Protocol(e.to_string()))?;
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                drop(_action);
+                drop(_meta);
+                return Err(DispatchError::Protocol(e.to_string()));
+            }
+        };
         bc.broadcast_to_channel(channel_id, &payload);
+        // Drop global role_metadata_mu before the 5-second committed ack write.
+        drop(_meta);
         if msg.ack_requested {
             self.write_committed_reply(
                 client,
@@ -2496,5 +2904,145 @@ impl TcpServer {
             .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_retryable_rejects_tls_certificate_errors() {
+        assert!(!push_retryable(&WebPushError::Transport(
+            "TLS handshake: invalid peer certificate: UnknownIssuer".to_string()
+        )));
+        assert!(!push_retryable(&WebPushError::Transport(
+            "TLS handshake: invalid peer certificate: NotValidForName".to_string()
+        )));
+        assert!(!push_retryable(&WebPushError::Transport(
+            "proxy TLS handshake: certificate expired".to_string()
+        )));
+        assert!(!push_retryable(&WebPushError::Io(std::io::Error::other(
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+        ))));
+        assert!(push_retryable(&WebPushError::Transport(
+            "connection reset by peer".to_string()
+        )));
+    }
+
+    #[test]
+    fn mentions_nickname_unicode_boundaries_and_case_folding() {
+        assert!(mentions_nickname("hello @ärger!", "Ärger"));
+        assert!(mentions_nickname("привет @иван.", "Иван"));
+        assert!(mentions_nickname("😀@alice", "alice"));
+        assert!(mentions_nickname("@@alice", "alice"));
+        assert!(!mentions_nickname("hello @bob_1", "bob"));
+        assert!(!mentions_nickname("hello @bob-2", "bob"));
+        assert!(!mentions_nickname("foo_@alice", "alice"));
+        assert!(!mentions_nickname("hi @cafe\u{0301}!", "cafe"));
+        assert!(!mentions_nickname("email user@alice.com", "alice"));
+    }
+
+    #[test]
+    fn decode_image_rejects_corrupt_truncated_png() {
+        // Valid 1x1 PNG header + IHDR chunk (so into_dimensions() succeeds),
+        // followed by corrupt IDAT data so full decode must reject it.
+        let mut corrupt_png = Vec::new();
+        corrupt_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        // IHDR: length=13, type=IHDR, 1x1, 8-bit RGB
+        corrupt_png.extend_from_slice(&13u32.to_be_bytes());
+        corrupt_png.extend_from_slice(b"IHDR");
+        corrupt_png.extend_from_slice(&1u32.to_be_bytes());
+        corrupt_png.extend_from_slice(&1u32.to_be_bytes());
+        corrupt_png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        corrupt_png.extend_from_slice(&[0x90, 0x77, 0x53, 0xde]); // valid CRC for 1x1 RGB IHDR
+        // Corrupt IDAT chunk
+        corrupt_png.extend_from_slice(&4u32.to_be_bytes());
+        corrupt_png.extend_from_slice(b"IDAT");
+        corrupt_png.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        corrupt_png.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        let b64 = STANDARD.encode(&corrupt_png);
+        assert!(
+            decode_image(&b64).is_err(),
+            "corrupt PNG payload must fail full decode"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asset_storage_rejects_symlinks_and_enforces_unix_modes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "noxa-asset-sec-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base_dir.join("root");
+        let outside = base_dir.join("outside.png");
+        fs::create_dir_all(&root).unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        fs::write(&outside, &png).unwrap();
+
+        // Normal write sets 0700 dir and 0600 file.
+        let changed =
+            write_asset_image(root.to_str().unwrap(), "icons", "42", ".png", &png).unwrap();
+        assert!(changed);
+        let dir_mode = fs::metadata(root.join("icons"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::metadata(root.join("icons").join("42.png"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        // Symlinked target file must be rejected for both read and write.
+        let sym_target = root.join("icons").join("99.png");
+        symlink(&outside, &sym_target).unwrap();
+        assert!(read_asset_image(root.to_str().unwrap(), "icons", "99").is_err());
+        assert!(write_asset_image(root.to_str().unwrap(), "icons", "99", ".png", &png).is_err());
+
+        // Symlinked subdir must be rejected.
+        let sym_dir = root.join("avatars");
+        symlink(&base_dir, &sym_dir).unwrap();
+        assert!(write_asset_image(root.to_str().unwrap(), "avatars", "aa", ".png", &png).is_err());
+        assert!(read_asset_image(root.to_str().unwrap(), "avatars", "aa").is_err());
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn user_slot_guard_releases_refcount_on_future_cancellation() {
+        let push = PushState::new();
+        {
+            let mut st = push.inner.lock().unwrap();
+            st.user_sem.insert(
+                "alice".to_string(),
+                UserSlots {
+                    sem: Arc::new(Semaphore::new(PUSH_PER_USER)),
+                    refs: 1,
+                },
+            );
+        }
+        let guard = UserSlotGuard {
+            push: &push,
+            principal: "alice".to_string(),
+        };
+        drop(guard);
+        assert!(
+            push.inner.lock().unwrap().user_sem.is_empty(),
+            "UserSlotGuard drop must clean up zero-ref user_sem entries"
+        );
     }
 }

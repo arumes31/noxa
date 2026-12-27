@@ -15,9 +15,9 @@ use noxa_netproto::{
     CHAT_QUEUED, ChatAccepted, ChatBroadcast, ChatSend, ConversationRequest,
     DEVICE_ACTION_HISTORY_GET, DEVICE_ACTION_HISTORY_PUT, DEVICE_EVENT_ENDORSED,
     DEVICE_EVENT_HISTORY_READY, DeviceEvent, DeviceRequest, DeviceResult, DmDevice,
-    Error as WireError, HistoryChunk, MAX_DM_COPIES, MAX_HISTORY_BYTES, MSG_CHAT_ACCEPTED,
-    MSG_CHAT_SEND, MSG_DEVICE_RESULT, MSG_ERROR, MessageType, device_approval_transcript,
-    device_envelope_key, valid_dm_action,
+    Error as WireError, Frame, HistoryChunk, MAX_DM_COPIES, MAX_HISTORY_BYTES, MSG_CHAT_ACCEPTED,
+    MSG_CHAT_SEND, MSG_DEVICE_RESULT, MSG_ERROR, MSG_EVENT, MessageType,
+    device_approval_transcript, device_envelope_key, valid_dm_action,
 };
 use noxa_store::{DEVICE_KIND_WEB, DMKeyBinding, HistoryChunk as StoreHistoryChunk, dm_trusted};
 use time::OffsetDateTime;
@@ -25,8 +25,9 @@ use time::OffsetDateTime;
 use crate::deps::BackendError;
 use crate::devices::device_info;
 use crate::hub::{
-    Client, DispatchError, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
-    ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, EVENT_CHAT, TcpServer, event_envelope,
+    COMMITTED_REPLY_TIMEOUT, Client, DispatchError, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED,
+    ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, EVENT_CHAT, TcpServer,
+    event_envelope,
 };
 
 /// Bounds how long uploaded history waits for its target device (24 hours).
@@ -399,8 +400,24 @@ impl TcpServer {
                 .map_err(|e| DispatchError::Protocol(e.to_string()))?;
 
             if c.device_id == sender_device {
-                if let Some(bc) = self.deps.broadcast.as_ref() {
-                    let _ = bc.broadcast_to_client(&client.id(), &payload);
+                if msg.ack_requested {
+                    // Match Go's echoAcceptedDirect: write acknowledged self-echo
+                    // directly before MsgChatAccepted so a full broadcast queue
+                    // cannot silently drop sender history.
+                    self.write_frame_with_ceiling(
+                        client,
+                        &Frame::new(MSG_EVENT.raw(), payload),
+                        COMMITTED_REPLY_TIMEOUT,
+                    )
+                    .await?;
+                } else if let Some(bc) = self.deps.broadcast.as_ref()
+                    && let Err(err) = bc.broadcast_to_client(&client.id(), &payload)
+                {
+                    tracing::debug!(
+                        client_id = %client.id(),
+                        error = %err,
+                        "self-echo direct copy broadcast failed"
+                    );
                 }
                 continue;
             }

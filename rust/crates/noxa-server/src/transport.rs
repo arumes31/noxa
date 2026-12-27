@@ -596,6 +596,7 @@ impl TcpServer {
         self.register_client(&client);
 
         let mut auth_deadline: Option<tokio::time::Instant> = Some(initial_auth_deadline);
+        let mut passkey_window_granted = false;
         let mut pow_window_granted = false;
         let mut standby_window_granted = false;
 
@@ -733,6 +734,23 @@ impl TcpServer {
                     "dispatch error"
                 );
                 break;
+            }
+
+            // Discoverable passkey login needs user interaction beyond the
+            // ordinary handshake timeout: extend the pre-auth deadline once for
+            // unauthenticated web transports (tcp.go:1206-1215).
+            if let Some(curr) = auth_deadline
+                && !passkey_window_granted
+                && client.is_web_transport()
+                && !client.is_authed()
+                && let Some(pk_dl) = client.passkey_login_deadline()
+                && let Ok(rem) = pk_dl.duration_since(SystemTime::now())
+            {
+                let next_dl = tokio::time::Instant::now() + rem;
+                if next_dl > curr {
+                    auth_deadline = Some(next_dl);
+                    passkey_window_granted = true;
+                }
             }
 
             // First PoW challenge extends pre-auth deadline once.

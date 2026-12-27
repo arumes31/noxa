@@ -1052,8 +1052,36 @@ impl TcpServer {
         }
     }
 
+    fn prune_olm_doorbells_locked(db: &mut OlmDoorbellsInner, now: Instant) {
+        if db.last.len() <= 8192 {
+            return;
+        }
+        let pending = db.pending.clone();
+        db.last.retain(|k, &mut t| {
+            now.saturating_duration_since(t) <= OLM_DOORBELL_INTERVAL || pending.contains(k)
+        });
+        // Under a burst of > 8192 distinct keys within one interval, evict the
+        // oldest non-pending entries so memory stays strictly bounded.
+        if db.last.len() > 8192 {
+            let mut evictable: Vec<(Instant, String)> = db
+                .last
+                .iter()
+                .filter(|(k, _)| !pending.contains(*k))
+                .map(|(k, &t)| (t, k.clone()))
+                .collect();
+            evictable.sort_by_key(|(t, _)| *t);
+            let excess = db.last.len().saturating_sub(8192);
+            for (_, k) in evictable.into_iter().take(excess) {
+                db.last.remove(&k);
+            }
+        }
+    }
+
     fn ring_olm_device(&self, key: String) {
         let now = Instant::now();
+        let spawn_ctx = self
+            .weak_self()
+            .zip(tokio::runtime::Handle::try_current().ok());
         let wait_opt = {
             let mut db = self
                 .olm_doorbell
@@ -1063,6 +1091,9 @@ impl TcpServer {
             if let Some(&last) = db.last.get(&key) {
                 let elapsed = now.saturating_duration_since(last);
                 if elapsed < OLM_DOORBELL_INTERVAL {
+                    if spawn_ctx.is_none() {
+                        return;
+                    }
                     let wait = OLM_DOORBELL_INTERVAL - elapsed;
                     if db.pending.insert(key.clone()) {
                         Some(wait)
@@ -1071,38 +1102,33 @@ impl TcpServer {
                     }
                 } else {
                     db.last.insert(key.clone(), now);
-                    if db.last.len() > 8192 {
-                        let pending = db.pending.clone();
-                        db.last.retain(|k, &mut t| {
-                            now.saturating_duration_since(t) <= OLM_DOORBELL_INTERVAL
-                                || pending.contains(k)
-                        });
-                    }
+                    Self::prune_olm_doorbells_locked(&mut db, now);
                     None
                 }
             } else {
                 db.last.insert(key.clone(), now);
+                Self::prune_olm_doorbells_locked(&mut db, now);
                 None
             }
         };
 
         if let Some(wait) = wait_opt {
-            if let Some(weak) = self.weak_self()
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
+            if let Some((weak, handle)) = spawn_ctx {
                 handle.spawn(async move {
                     tokio::time::sleep(wait).await;
                     let Some(srv) = weak.upgrade() else {
                         return;
                     };
                     {
+                        let now_flush = Instant::now();
                         let mut db = srv
                             .olm_doorbell
                             .inner
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         db.pending.remove(&key);
-                        db.last.insert(key.clone(), Instant::now());
+                        db.last.insert(key.clone(), now_flush);
+                        TcpServer::prune_olm_doorbells_locked(&mut db, now_flush);
                     }
                     srv.deliver_olm_doorbell(&key);
                 });
@@ -1129,6 +1155,42 @@ impl TcpServer {
             if c.is_authed() && c.unique_id() == principal && c.current_device_id() == device {
                 let _ = bc.broadcast_to_client(&c.id(), &payload);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deps::Deps;
+    use noxa_config::Config;
+
+    #[test]
+    fn olm_doorbell_prunes_new_keys_and_never_poisons_pending_without_runtime() {
+        let server = TcpServer::new(Config::default(), Deps::default());
+        // Insert 9,000 distinct new keys: `last` must remain bounded at <= 8192.
+        for i in 0..9_000 {
+            server.ring_olm_device(format!("user-{i}\0dev-{i}"));
+        }
+        {
+            let db = server.olm_doorbell.inner.lock().unwrap();
+            assert!(
+                db.last.len() <= 8192,
+                "doorbell map grew unbounded: {}",
+                db.last.len()
+            );
+        }
+
+        // Calling ring_olm_device twice rapidly outside a Tokio runtime must
+        // not poison `db.pending` since no flush task can be spawned.
+        server.ring_olm_device("alice\0dev1".to_string());
+        server.ring_olm_device("alice\0dev1".to_string());
+        {
+            let db = server.olm_doorbell.inner.lock().unwrap();
+            assert!(
+                !db.pending.contains("alice\0dev1"),
+                "pending must not be poisoned when no runtime is active"
+            );
         }
     }
 }
