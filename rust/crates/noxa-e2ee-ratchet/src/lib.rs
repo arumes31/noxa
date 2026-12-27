@@ -107,7 +107,7 @@ pub struct Bundle {
 }
 
 /// Input to [`Engine::apply`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Request {
     pub op: String,
     /// 32-byte local storage key; never send to peers.
@@ -120,6 +120,23 @@ pub struct Request {
     pub binding: Option<Binding>,
     pub plaintext: String,
     pub envelope: Option<Envelope>,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("op", &self.op)
+            .field("key", &"[REDACTED]")
+            .field("account_len", &self.account.len())
+            .field("session_len", &self.session.len())
+            .field("peer_identity", &self.peer_identity)
+            .field("one_time_key", &self.one_time_key)
+            .field("count", &self.count)
+            .field("binding", &self.binding)
+            .field("plaintext", &"[REDACTED]")
+            .field("envelope", &self.envelope)
+            .finish()
+    }
 }
 
 impl Request {
@@ -148,7 +165,7 @@ impl Drop for Request {
 }
 
 /// Candidate next state produced by [`Engine::apply`].
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Response {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub account: String,
@@ -162,6 +179,19 @@ pub struct Response {
     pub envelope: Option<Envelope>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plaintext: String,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("account_len", &self.account.len())
+            .field("session_len", &self.session.len())
+            .field("session_id", &self.session_id)
+            .field("bundle", &self.bundle)
+            .field("envelope", &self.envelope)
+            .field("plaintext", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Drop for Response {

@@ -178,3 +178,25 @@ fn go_and_browser_interop_vector() {
     assert_eq!(dec_res.plaintext, vec.reply_plaintext);
     assert_eq!(in_res.session_id, dec_res.session_id);
 }
+
+#[test]
+fn debug_redacts_secrets() {
+    let mut req = Request::new("encrypt", vec![0x42; 32]);
+    req.plaintext = "super-secret-plaintext".into();
+    req.account = "secret-account-pickle".into();
+    req.session = "secret-session-pickle".into();
+    let req_dbg = format!("{req:?}");
+    assert!(!req_dbg.contains("66, 66"));
+    assert!(!req_dbg.contains("super-secret-plaintext"));
+    assert!(!req_dbg.contains("secret-account-pickle"));
+    assert!(!req_dbg.contains("secret-session-pickle"));
+
+    let mut resp = noxa_e2ee_ratchet::Response::default();
+    resp.account = "resp-account-pickle".into();
+    resp.session = "resp-session-pickle".into();
+    resp.plaintext = "decrypted-secret-text".into();
+    let resp_dbg = format!("{resp:?}");
+    assert!(!resp_dbg.contains("decrypted-secret-text"));
+    assert!(!resp_dbg.contains("resp-account-pickle"));
+    assert!(!resp_dbg.contains("resp-session-pickle"));
+}
