@@ -15,13 +15,15 @@ use noxa_authorization::{
 use noxa_channels::DeleteResult;
 use noxa_netproto::{
     ChannelAccessPreview, ChannelInviteRequest, ChannelJoined, ClientMoved, Frame, JoinChannel,
-    MSG_CHANNEL_ACCESS_IMPACT, MSG_CHANNEL_INVITE_RESULT, MSG_CHANNEL_JOINED, MSG_CLIENT_MOVED,
-    MessageType, MoveClient, REASON_SERVER_BUSY, decode,
+    MEDIA_E2EE_REASON_CHANNEL_FULL, MSG_CHANNEL_ACCESS_IMPACT, MSG_CHANNEL_INVITE_RESULT,
+    MSG_CHANNEL_JOINED, MSG_CLIENT_MOVED, MessageType, MoveClient, REASON_SERVER_BUSY, decode,
 };
 use noxa_state::Channel as StateChannel;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
+use crate::chat_keys::ChatKeyManager;
 use crate::content_ext::ChatContentExtension;
 use crate::hub::{
     Client, DispatchError, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
@@ -32,6 +34,9 @@ use crate::shield::audit_with_detail;
 
 /// Bounded concurrency for stopping recordings across deleted channel subtrees.
 pub const MAX_CONCURRENT_DELETED_RECORDER_STOPS: usize = 8;
+
+/// Bounded concurrency for key-rotation fan-out (`runReconcileFanout`).
+const MAX_CONCURRENT_KEY_FANOUT: usize = 16;
 
 /// Broadcast payload for `channel_deleted`.
 #[derive(Debug, Clone, Serialize)]
@@ -163,7 +168,11 @@ impl ChatContentExtension {
                 .await;
             }
             if let Some(assets) = self.emoji_store.as_ref() {
-                let _ = assets.remove_image("icons", &channel_id.to_string());
+                let assets = Arc::clone(assets);
+                let icon_name = channel_id.to_string();
+                let _ =
+                    tokio::task::spawn_blocking(move || assets.remove_image("icons", &icon_name))
+                        .await;
             }
         }
     }
@@ -224,17 +233,29 @@ impl ChatContentExtension {
 
         // Channel 0 is the connected lobby: leaving requires no join permission.
         if msg.channel_id == 0 {
-            if let Err(err) = server.require_role_session(client) {
-                return server.send_role_error(client, origin, err).await;
+            let rotated_scope = {
+                let _meta = server.role_metadata_mu.lock().await;
+                let _action = client.lock_role_action().await;
+                if let Err(err) = server.require_role_session(client) {
+                    drop(_action);
+                    drop(_meta);
+                    return server.send_role_error(client, origin, err).await;
+                }
+                let rotated = match self.leave_own_channel_locked(server, client).await {
+                    Ok(scope) => scope,
+                    Err(err) => {
+                        return server
+                            .send_metadata_error_for(client, origin, ERR_CODE_UNAVAILABLE, &err)
+                            .await;
+                    }
+                };
+                self.acknowledge_join(server, client, &requested).await?;
+                rotated
+            };
+            if let Some(scope) = rotated_scope {
+                self.rotate_and_redistribute_scope_key(server, scope).await;
             }
-            let _meta = server.role_metadata_mu.lock().await;
-            let _action = client.lock_role_action().await;
-            if let Err(err) = self.leave_own_channel_locked(server, client).await {
-                return server
-                    .send_metadata_error_for(client, origin, ERR_CODE_UNAVAILABLE, &err)
-                    .await;
-            }
-            return self.acknowledge_join(server, client, &requested).await;
+            return Ok(());
         }
 
         // Pre-check CONNECT, channel existence, text_only, rules, and password requirement.
@@ -366,85 +387,113 @@ impl ChatContentExtension {
         }
 
         // Re-check policy and commit under role_metadata_mu + client.lock_role_action().
-        let evaluator =
-            match server.require_role_access(client, msg.channel_id, &Capability::CONNECT) {
-                Ok(e) => e,
-                Err(err) => return server.send_role_error(client, origin, err).await,
+        let rotated_scope = {
+            let _meta = server.role_metadata_mu.lock().await;
+            let _action = client.lock_role_action().await;
+            let evaluator =
+                match server.require_role_access(client, msg.channel_id, &Capability::CONNECT) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        drop(_action);
+                        drop(_meta);
+                        return server.send_role_error(client, origin, err).await;
+                    }
+                };
+
+            if client.rules_blocked() {
+                return server
+                    .send_metadata_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        "accept the server rules before joining a channel",
+                    )
+                    .await;
+            }
+            let Some(ch) = sm.get_channel(msg.channel_id) else {
+                return server
+                    .send_metadata_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_NOT_FOUND,
+                        "channel not found",
+                    )
+                    .await;
             };
-        let _meta = server.role_metadata_mu.lock().await;
-        let _action = client.lock_role_action().await;
+            if ch.text_only {
+                return server
+                    .send_metadata_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        &noxa_state::Error::TextChannel.to_string(),
+                    )
+                    .await;
+            }
+            let already_in = sm
+                .get_client(&client.id())
+                .is_some_and(|c| c.channel_id == msg.channel_id);
+            let bypass = already_in
+                || evaluator
+                    .evaluate(
+                        client.user_id(),
+                        msg.channel_id,
+                        &Capability::BYPASS_CHANNEL_PASSWORD,
+                    )
+                    .allowed;
+            if !ch.password_hash.is_empty() && !bypass && ch.password_hash != password_hash {
+                return server
+                    .send_metadata_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        "channel password changed, retry joining",
+                    )
+                    .await;
+            }
 
-        if client.rules_blocked() {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_PERMISSION_DENIED,
-                    "accept the server rules before joining a channel",
-                )
-                .await;
-        }
-        let Some(ch) = sm.get_channel(msg.channel_id) else {
-            return server
-                .send_metadata_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
-                .await;
-        };
-        if ch.text_only {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_PERMISSION_DENIED,
-                    &noxa_state::Error::TextChannel.to_string(),
-                )
-                .await;
-        }
-        let already_in = sm
-            .get_client(&client.id())
-            .is_some_and(|c| c.channel_id == msg.channel_id);
-        let bypass = already_in
-            || evaluator
-                .evaluate(
-                    client.user_id(),
+            let rotated = match self
+                .move_client_locked(
+                    server,
+                    &evaluator,
+                    &client.id(),
                     msg.channel_id,
-                    &Capability::BYPASS_CHANNEL_PASSWORD,
+                    &client.id(),
                 )
-                .allowed;
-        if !ch.password_hash.is_empty() && !bypass && ch.password_hash != password_hash {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_PERMISSION_DENIED,
-                    "channel password changed, retry joining",
-                )
-                .await;
+                .await
+            {
+                Ok(scope) => scope,
+                Err(err) => {
+                    let code = if err.contains(MEDIA_E2EE_REASON_CHANNEL_FULL) {
+                        ERR_CODE_PERMISSION_DENIED
+                    } else if err.contains("channel is full") {
+                        ERR_CODE_CONFLICT
+                    } else {
+                        ERR_CODE_NOT_FOUND
+                    };
+                    return server
+                        .send_metadata_error_for(client, origin, code, &err)
+                        .await;
+                }
+            };
+            self.acknowledge_join(server, client, &msg).await?;
+            rotated
+        };
+        if let Some(scope) = rotated_scope {
+            self.rotate_and_redistribute_scope_key(server, scope).await;
         }
-
-        if let Err(err) = self
-            .move_client_locked(
-                server,
-                &evaluator,
-                &client.id(),
-                msg.channel_id,
-                &client.id(),
-            )
-            .await
-        {
-            return server
-                .send_metadata_error_for(client, origin, ERR_CODE_NOT_FOUND, &err)
-                .await;
-        }
-        self.acknowledge_join(server, client, &msg).await
+        Ok(())
     }
 
     /// Leaves the client's current channel to the lobby (`leaveOwnChannelInContext`).
     /// Caller must hold `role_metadata_mu` and `client.lock_role_action()`.
+    /// Returns the previous channel ID when its scope key must be rotated AFTER
+    /// releasing `role_metadata_mu`.
     pub(crate) async fn leave_own_channel_locked(
         &self,
         server: &TcpServer,
         client: &Client,
-    ) -> Result<(), String> {
+    ) -> Result<Option<i64>, String> {
         let Some(sm) = server.deps.state.as_ref() else {
             return Err("state backend unavailable".into());
         };
@@ -452,7 +501,7 @@ impl ChatContentExtension {
         let previous_channel_id = if let Some(channels) = server.deps.channels.as_ref() {
             match channels.leave_client(&cid).await {
                 Ok(prev) => prev,
-                Err(err) if err.to_string().contains("not in a channel") => return Ok(()),
+                Err(err) if err.to_string().contains("not in a channel") => return Ok(None),
                 Err(err) => return Err(err.to_string()),
             }
         } else {
@@ -461,20 +510,21 @@ impl ChatContentExtension {
             };
             match sm.leave_channel(&cid) {
                 Ok(()) => snap.channel_id,
-                Err(noxa_state::Error::NotInChannel) => return Ok(()),
+                Err(noxa_state::Error::NotInChannel) => return Ok(None),
                 Err(err) => return Err(err.to_string()),
             }
         };
 
         sm.set_priority_speaker(&cid, false);
         sm.set_sharing(&cid, false);
-        if previous_channel_id != 0 {
+        let rotated_scope = if previous_channel_id > 0 {
             if let Some(voice) = server.deps.voice.as_ref() {
                 voice.leave_channel(&cid, previous_channel_id);
             }
-            self.rotate_and_redistribute_scope_key(server, previous_channel_id)
-                .await;
-        }
+            Some(previous_channel_id)
+        } else {
+            None
+        };
         let _ = server.send_subscription_state(client).await;
         server.broadcast_event(
             EVENT_USER_MOVED,
@@ -486,11 +536,13 @@ impl ChatContentExtension {
                 ..Default::default()
             },
         );
-        Ok(())
+        Ok(rotated_scope)
     }
 
     /// Moves `client_id` to `channel_id` and performs post-move voice, key,
     /// subscription, and broadcast updates (`moveClientWithCause`).
+    /// Returns the previous channel ID when its scope key must be rotated AFTER
+    /// releasing `role_metadata_mu`.
     pub(crate) async fn move_client_locked(
         &self,
         server: &TcpServer,
@@ -498,7 +550,7 @@ impl ChatContentExtension {
         client_id: &str,
         channel_id: i64,
         moved_by: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<i64>, String> {
         let Some(sm) = server.deps.state.as_ref() else {
             return Err("state backend unavailable".into());
         };
@@ -537,10 +589,11 @@ impl ChatContentExtension {
             }
             voice.join_channel(client_id, channel_id);
         }
-        if previous_channel_id != 0 && previous_channel_id != channel_id {
-            self.rotate_and_redistribute_scope_key(server, previous_channel_id)
-                .await;
-        }
+        let rotated_scope = if previous_channel_id > 0 && previous_channel_id != channel_id {
+            Some(previous_channel_id)
+        } else {
+            None
+        };
         if let Some(target_client) = server.client_by_id(client_id) {
             if let Err(err) = self
                 .deliver_scope_key_locked(server, evaluator, &target_client, channel_id)
@@ -565,7 +618,7 @@ impl ChatContentExtension {
                 ..Default::default()
             },
         );
-        Ok(())
+        Ok(rotated_scope)
     }
 
     /// Delivers `scope`'s current key while caller already holds `role_metadata_mu`
@@ -615,69 +668,59 @@ impl ChatContentExtension {
             .await
     }
 
-    /// Rotates `scope`'s key and redistributes the new generation to remaining
-    /// online members and entitled subscribers.
+    /// Rotates `scope`'s key (coalescing leaves inside `chat_key_rotate_min_seconds`)
+    /// and redistributes the new generation to remaining online members and entitled
+    /// subscribers outside `role_metadata_mu` with bounded concurrency.
     pub async fn rotate_and_redistribute_scope_key(&self, server: &TcpServer, scope: i64) {
         if scope <= 0 {
             return;
         }
-        let new_gen = if let Some(keys) = self.chat_keys.as_ref().filter(|k| k.configured()) {
-            match keys.rotate(scope).await {
-                Ok((generation, _)) => Some(generation),
-                Err(err) => {
-                    tracing::warn!(scope, error = %err, "rotating scope key failed");
+        let configured = self.chat_keys.as_ref().is_some_and(|k| k.configured())
+            || server
+                .deps
+                .chat_key_sealer
+                .as_ref()
+                .is_some_and(|s| s.configured());
+        if !configured {
+            return;
+        }
+
+        let window_secs = {
+            let cfg = server.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.chat_key_rotate_min_secs
+        };
+        if window_secs > 0
+            && let (Ok(handle), Some(srv_arc)) =
+                (tokio::runtime::Handle::try_current(), server.upgrade_self())
+        {
+            {
+                let mut pending = self.rot_pending.lock().unwrap_or_else(|e| e.into_inner());
+                if !pending.insert(scope) {
+                    // A timer is already armed for this scope; this leave rides along.
                     return;
                 }
             }
-        } else if let Some(sealer) = server
-            .deps
-            .chat_key_sealer
-            .as_ref()
-            .filter(|s| s.configured())
-        {
-            sealer.rotate_scope_key(scope).await;
-            None
-        } else {
+            let pending_arc = Arc::clone(&self.rot_pending);
+            let chat_keys = self.chat_keys.clone();
+            let window = Duration::from_secs(window_secs as u64);
+            let mut stop_rx = srv_arc.stop_tx.subscribe();
+            handle.spawn(async move {
+                let stopped = tokio::select! {
+                    _ = tokio::time::sleep(window) => false,
+                    _ = stop_rx.wait_for(|&s| s) => true,
+                };
+                {
+                    let mut pending = pending_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    pending.remove(&scope);
+                }
+                if !stopped {
+                    do_rotate_and_redistribute(&srv_arc, chat_keys.as_deref(), scope).await;
+                }
+            });
             return;
-        };
+        }
 
-        let Some(sm) = server.deps.state.as_ref() else {
-            return;
-        };
-        let mut recipient_ids = std::collections::BTreeSet::new();
-        for m in sm.channel_members(scope) {
-            recipient_ids.insert(m.client_id);
-        }
-        for s in sm.channel_subscribers(scope) {
-            recipient_ids.insert(s.client_id);
-        }
-        let evaluator = server.role_evaluator().ok();
-        for cid in recipient_ids {
-            let Some(c) = server.client_by_id(&cid) else {
-                continue;
-            };
-            if c.session_revoked() {
-                continue;
-            }
-            if let Some(ref eval) = evaluator
-                && !eval
-                    .evaluate(c.user_id(), scope, &Capability::VIEW_CHANNEL)
-                    .allowed
-            {
-                continue;
-            }
-            let pub_key = self.published_key(server, &c);
-            if pub_key.is_empty() {
-                continue;
-            }
-            if let (Some(keys), Some(generation)) = (self.chat_keys.as_ref(), new_gen)
-                && let Ok(ck) = keys.seal_for(scope, generation, &pub_key).await
-            {
-                let _ = server
-                    .write_metadata_reply(&c, noxa_netproto::MSG_CHANNEL_KEY, &ck)
-                    .await;
-            }
-        }
+        do_rotate_and_redistribute(server, self.chat_keys.as_deref(), scope).await;
     }
 
     async fn acknowledge_join(
@@ -723,9 +766,9 @@ impl ChatContentExtension {
             }
         };
 
-        let move_res: Result<(), AuthzError> = async {
-            let evaluator = server.role_evaluator()?;
+        let move_res: Result<Option<i64>, AuthzError> = async {
             let _meta = server.role_metadata_mu.lock().await;
+            let evaluator = server.role_evaluator()?;
             if client.session_revoked() || client.rules_blocked() {
                 return Err(AuthzError::RoleForbidden);
             }
@@ -741,13 +784,26 @@ impl ChatContentExtension {
         }
         .await;
 
-        if let Err(err) = move_res {
-            if matches!(err, AuthzError::RoleConflict) {
-                return server
-                    .send_error_for(client, origin, ERR_CODE_CONFLICT, "channel is full")
-                    .await;
+        let rotated_scope = match move_res {
+            Ok(scope) => scope,
+            Err(err) => {
+                if matches!(err, AuthzError::RoleConflict) {
+                    return server
+                        .send_error_for(client, origin, ERR_CODE_CONFLICT, "channel is full")
+                        .await;
+                }
+                if let AuthzError::Unavailable(Some(ref detail)) = err
+                    && detail.contains(MEDIA_E2EE_REASON_CHANNEL_FULL)
+                {
+                    return server
+                        .send_error_for(client, origin, ERR_CODE_PERMISSION_DENIED, detail)
+                        .await;
+                }
+                return server.send_role_error(client, origin, err).await;
             }
-            return server.send_role_error(client, origin, err).await;
+        };
+        if let Some(scope) = rotated_scope {
+            self.rotate_and_redistribute_scope_key(server, scope).await;
         }
         if msg.ack_requested {
             return server
@@ -772,7 +828,7 @@ impl ChatContentExtension {
         actor_unique_id: &str,
         actor_client_id: &str,
         msg: &MoveClient,
-    ) -> Result<(), AuthzError> {
+    ) -> Result<Option<i64>, AuthzError> {
         if msg.client_id.is_empty() || msg.channel_id <= 0 {
             return Err(AuthzError::RoleInvalid(None));
         }
@@ -844,7 +900,8 @@ impl ChatContentExtension {
         }
 
         if is_home {
-            self.leave_own_channel_locked(server, &target)
+            let rotated = self
+                .leave_own_channel_locked(server, &target)
                 .await
                 .map_err(|msg| AuthzError::Unavailable(Some(msg)))?;
             if let Some(audit) = server.deps.audit.as_ref() {
@@ -858,18 +915,21 @@ impl ChatContentExtension {
                 )
                 .await;
             }
-            return Ok(());
+            return Ok(rotated);
         }
 
-        if let Err(err) = self
+        let rotated = match self
             .move_client_locked(server, e, &target.id(), msg.channel_id, actor_client_id)
             .await
         {
-            if err.contains("channel is full") {
-                return Err(AuthzError::RoleConflict);
+            Ok(scope) => scope,
+            Err(err) => {
+                if err.contains("channel is full") {
+                    return Err(AuthzError::RoleConflict);
+                }
+                return Err(AuthzError::Unavailable(Some(err)));
             }
-            return Err(AuthzError::Unavailable(Some(err)));
-        }
+        };
         if let Some(audit) = server.deps.audit.as_ref() {
             audit_with_detail(
                 audit,
@@ -881,7 +941,7 @@ impl ChatContentExtension {
             )
             .await;
         }
-        Ok(())
+        Ok(rotated)
     }
 
     /// Handles `MsgChannelInviteRequest` (`handleChannelInvite` in `channel_invite.go`).
@@ -940,13 +1000,13 @@ impl ChatContentExtension {
 
         let mut token = req.token.clone();
         if req.action == "regenerate" {
-            let mut secret = [0u8; 32];
-            if let Err(err) = getrandom::fill(&mut secret) {
+            let mut secret = Zeroizing::new([0u8; 32]);
+            if let Err(err) = getrandom::fill(secret.as_mut()) {
                 return Err(DispatchError::Protocol(format!(
                     "generating invite token: {err}"
                 )));
             }
-            token = URL_SAFE_NO_PAD.encode(secret);
+            token = URL_SAFE_NO_PAD.encode(secret.as_slice());
         }
         let hash = Sha256::digest(token.as_bytes());
         let mut out = match backend.channel_invite(&req, &hash).await {
@@ -1058,4 +1118,148 @@ impl ChatContentExtension {
             Err(err) => server.send_role_error(client, origin, err).await,
         }
     }
+}
+
+/// Performs one scope-key rotation and fans out the new generation to eligible
+/// online members and subscribers with bounded concurrency, strictly outside
+/// `role_metadata_mu`. Fails closed if `server.role_evaluator()` is unavailable.
+async fn do_rotate_and_redistribute(
+    server: &TcpServer,
+    chat_keys: Option<&ChatKeyManager>,
+    scope: i64,
+) {
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        // Fail closed when the role policy snapshot is unavailable so keys are
+        // never distributed without checking VIEW_CHANNEL.
+        let evaluator = match server.role_evaluator() {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(
+                    scope,
+                    error = %err,
+                    "chat key rotation authorization unavailable; skipping redistribution"
+                );
+                return;
+            }
+        };
+
+        let new_gen = if let Some(keys) = chat_keys.filter(|k| k.configured()) {
+            match keys.rotate(scope).await {
+                Ok((generation, _)) => Some(generation),
+                Err(err) => {
+                    tracing::warn!(scope, error = %err, "rotating scope key failed");
+                    return;
+                }
+            }
+        } else if let Some(sealer) = server
+            .deps
+            .chat_key_sealer
+            .as_ref()
+            .filter(|s| s.configured())
+        {
+            sealer.rotate_scope_key(scope).await;
+            None
+        } else {
+            return;
+        };
+
+        let Some(sm) = server.deps.state.as_ref() else {
+            return;
+        };
+        let mut recipient_ids = std::collections::BTreeSet::new();
+        for m in sm.channel_members(scope) {
+            recipient_ids.insert(m.client_id);
+        }
+        for s in sm.channel_subscribers(scope) {
+            recipient_ids.insert(s.client_id);
+        }
+
+        // Snapshot eligible recipients and pre-seal their channel key payloads
+        // before spawning bounded concurrent writes.
+        let mut deliveries = Vec::new();
+        for cid in recipient_ids {
+            let Some(c) = server.client_by_id(&cid) else {
+                continue;
+            };
+            if c.session_revoked() || c.is_closed() {
+                continue;
+            }
+            if !evaluator
+                .evaluate(c.user_id(), scope, &Capability::VIEW_CHANNEL)
+                .allowed
+            {
+                continue;
+            }
+            let pub_key = sm
+                .get_client(&cid)
+                .map(|sc| sc.e2e_public_key)
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| c.x25519());
+            if pub_key.is_empty() {
+                continue;
+            }
+            let ck = if let (Some(keys), Some(generation)) = (chat_keys, new_gen) {
+                match keys.seal_for(scope, generation, &pub_key).await {
+                    Ok(ck) => ck,
+                    Err(err) => {
+                        tracing::warn!(
+                            client_id = %cid,
+                            scope,
+                            error = %err,
+                            "sealing rotated scope key failed"
+                        );
+                        continue;
+                    }
+                }
+            } else if let Some(sealer) = server.deps.chat_key_sealer.as_ref() {
+                match sealer.seal_current_for(scope, &pub_key).await {
+                    Ok(Some(ck)) => ck,
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            deliveries.push((c, ck));
+        }
+
+        if deliveries.is_empty() {
+            return;
+        }
+
+        // Bounded concurrency fan-out matching Go's runReconcileFanout.
+        if let Some(srv_arc) = server.upgrade_self() {
+            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_KEY_FANOUT));
+            let mut handles = Vec::with_capacity(deliveries.len());
+            for (c, ck) in deliveries {
+                let srv = Arc::clone(&srv_arc);
+                let sem = Arc::clone(&sem);
+                handles.push(tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
+                    if let Err(err) = srv
+                        .write_metadata_reply(&c, noxa_netproto::MSG_CHANNEL_KEY, &ck)
+                        .await
+                    {
+                        tracing::warn!(
+                            client_id = %c.id(),
+                            scope,
+                            error = %err,
+                            "delivering rotated key failed"
+                        );
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        } else {
+            for (c, ck) in deliveries {
+                let _ = server
+                    .write_metadata_reply(&c, noxa_netproto::MSG_CHANNEL_KEY, &ck)
+                    .await;
+            }
+        }
+    })
+    .await;
 }

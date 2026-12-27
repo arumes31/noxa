@@ -299,7 +299,7 @@ impl ChatKeyManager {
         &self,
         entry: &mut ScopeEntry,
         scope: i64,
-    ) -> Result<(u32, [u8; 32]), ChatKeyError> {
+    ) -> Result<(u32, Zeroizing<[u8; 32]>), ChatKeyError> {
         if entry.deleted {
             return Err(ChatKeyError::NoScopeKey);
         }
@@ -310,8 +310,8 @@ impl ChatKeyManager {
             .alloc_scope_key_id(scope)
             .await
             .map_err(|e| ChatKeyError::Internal(format!("allocating scope key id: {e}")))?;
-        let mut key = [0u8; 32];
-        getrandom::fill(&mut key)
+        let mut key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(key.as_mut())
             .map_err(|e| ChatKeyError::Internal(format!("generating scope key: {e}")))?;
         let (kek_id, wrapped) = kek
             .wrap(&key)
@@ -321,7 +321,7 @@ impl ChatKeyManager {
             .await
             .map_err(|e| ChatKeyError::Internal(format!("persisting scope key: {e}")))?;
         entry.cur_id = id;
-        entry.cur_key = key;
+        entry.cur_key = *key;
         entry.loaded = true;
         Ok((id, key))
     }
@@ -345,13 +345,16 @@ impl ChatKeyManager {
 
     /// Returns the scope's current generation, minting generation 1 when the
     /// scope has none. Callers must authorize scope membership first.
-    pub async fn ensure_scope(&self, scope: i64) -> Result<(u32, [u8; 32]), ChatKeyError> {
+    pub async fn ensure_scope(
+        &self,
+        scope: i64,
+    ) -> Result<(u32, Zeroizing<[u8; 32]>), ChatKeyError> {
         let res = async {
             let entry_arc = self.entry(scope);
             let mut entry = entry_arc.lock().await;
             self.load_locked(&mut entry, scope).await?;
             if entry.cur_id != 0 {
-                return Ok((entry.cur_id, entry.cur_key));
+                return Ok((entry.cur_id, Zeroizing::new(entry.cur_key)));
             }
             self.mint_locked(&mut entry, scope).await
         }
@@ -363,19 +366,23 @@ impl ChatKeyManager {
     }
 
     /// Returns the scope's current generation and NEVER mints.
-    pub async fn current(&self, scope: i64) -> Result<(u32, [u8; 32]), ChatKeyError> {
+    pub async fn current(&self, scope: i64) -> Result<(u32, Zeroizing<[u8; 32]>), ChatKeyError> {
         let entry_arc = self.entry(scope);
         let mut entry = entry_arc.lock().await;
         self.load_locked(&mut entry, scope).await?;
         if entry.cur_id == 0 {
             return Err(ChatKeyError::NoScopeKey);
         }
-        Ok((entry.cur_id, entry.cur_key))
+        Ok((entry.cur_id, Zeroizing::new(entry.cur_key)))
     }
 
     /// Returns one specific generation of `scope`, reading and unwrapping it
     /// from the store on cache miss. Never mints.
-    pub async fn at(&self, scope: i64, generation: u32) -> Result<[u8; 32], ChatKeyError> {
+    pub async fn at(
+        &self,
+        scope: i64,
+        generation: u32,
+    ) -> Result<Zeroizing<[u8; 32]>, ChatKeyError> {
         if generation == 0 {
             return Err(ChatKeyError::NoScopeKey);
         }
@@ -383,10 +390,10 @@ impl ChatKeyManager {
         let mut entry = entry_arc.lock().await;
         self.load_locked(&mut entry, scope).await?;
         if entry.cur_id == generation {
-            return Ok(entry.cur_key);
+            return Ok(Zeroizing::new(entry.cur_key));
         }
         if let Some(&k) = entry.old.get(&generation) {
-            return Ok(k);
+            return Ok(Zeroizing::new(k));
         }
         let (Some(store), Some(kek)) = (self.store.as_ref(), self.kek.as_ref()) else {
             return Err(ChatKeyError::Unconfigured);
@@ -398,17 +405,17 @@ impl ChatKeyManager {
         let Some(row) = row else {
             return Err(ChatKeyError::NoScopeKey);
         };
-        let key = kek.unwrap(row.kek_id, &row.wrapped).map_err(|e| {
+        let key = Zeroizing::new(kek.unwrap(row.kek_id, &row.wrapped).map_err(|e| {
             ChatKeyError::Internal(format!(
                 "unwrapping scope {scope} generation {generation}: {e}"
             ))
-        })?;
-        Self::cache_old_locked(&mut entry, generation, key);
+        })?);
+        Self::cache_old_locked(&mut entry, generation, *key);
         Ok(key)
     }
 
     /// Retires the scope's current generation and installs a fresh generation.
-    pub async fn rotate(&self, scope: i64) -> Result<(u32, [u8; 32]), ChatKeyError> {
+    pub async fn rotate(&self, scope: i64) -> Result<(u32, Zeroizing<[u8; 32]>), ChatKeyError> {
         let res = async {
             let entry_arc = self.entry(scope);
             let mut entry = entry_arc.lock().await;
@@ -423,8 +430,8 @@ impl ChatKeyManager {
                 .alloc_scope_key_id(scope)
                 .await
                 .map_err(|e| ChatKeyError::Internal(format!("allocating scope key id: {e}")))?;
-            let mut key = [0u8; 32];
-            getrandom::fill(&mut key)
+            let mut key = Zeroizing::new([0u8; 32]);
+            getrandom::fill(key.as_mut())
                 .map_err(|e| ChatKeyError::Internal(format!("generating scope key: {e}")))?;
             let (kek_id, wrapped) = kek
                 .wrap(&key)
@@ -437,7 +444,7 @@ impl ChatKeyManager {
             let prev_key = entry.cur_key;
             Self::cache_old_locked(&mut entry, prev_id, prev_key);
             entry.cur_id = id;
-            entry.cur_key = key;
+            entry.cur_key = *key;
             Ok((id, key))
         }
         .await;
@@ -447,7 +454,9 @@ impl ChatKeyManager {
         res
     }
 
-    /// Seals one generation of `scope` for `member_pub_b64` using anonymous NaCl box.
+    /// Seals one generation of `scope` for `member_pub_b64` (either a raw
+    /// 32-byte X25519 base64 key or a signed `noxa_e2ee::KeyRecord`) using
+    /// anonymous NaCl box.
     pub async fn seal_for(
         &self,
         scope: i64,
@@ -455,14 +464,20 @@ impl ChatKeyManager {
         member_pub_b64: &str,
     ) -> Result<ChannelKey, ChatKeyError> {
         let res = async {
-            let pub_raw = BASE64_STANDARD
-                .decode(member_pub_b64)
-                .map_err(|_| ChatKeyError::InvalidPublicKey)?;
-            let pub_arr: [u8; 32] = pub_raw
-                .try_into()
-                .map_err(|_| ChatKeyError::InvalidPublicKey)?;
-            let key = Zeroizing::new(self.at(scope, generation).await?);
-            let sealed = box_seal_anonymous(&*key, &pub_arr)?;
+            let pub_arr: [u8; 32] = if let Ok(rec) = noxa_e2ee::decode_key_record(member_pub_b64) {
+                rec.encryption_key
+                    .try_into()
+                    .map_err(|_| ChatKeyError::InvalidPublicKey)?
+            } else {
+                let pub_raw = BASE64_STANDARD
+                    .decode(member_pub_b64)
+                    .map_err(|_| ChatKeyError::InvalidPublicKey)?;
+                pub_raw
+                    .try_into()
+                    .map_err(|_| ChatKeyError::InvalidPublicKey)?
+            };
+            let key = self.at(scope, generation).await?;
+            let sealed = box_seal_anonymous(key.as_slice(), &pub_arr)?;
             Ok(ChannelKey {
                 channel_id: scope,
                 key_id: generation,
@@ -484,7 +499,7 @@ impl ChatKeyManager {
         blob_b64: &str,
     ) -> Result<String, ChatKeyError> {
         let res = async {
-            let key = Zeroizing::new(self.at(scope, generation).await?);
+            let key = self.at(scope, generation).await?;
             open_scope_body(&key, blob_b64)
         }
         .await;
@@ -497,8 +512,7 @@ impl ChatKeyManager {
     /// Encrypts `plain` under `scope`'s current generation (never mints).
     pub async fn seal(&self, scope: i64, plain: &str) -> Result<(u32, String), ChatKeyError> {
         let res = async {
-            let (id, key_raw) = self.current(scope).await?;
-            let key = Zeroizing::new(key_raw);
+            let (id, key) = self.current(scope).await?;
             let ct = seal_scope_body(&key, plain)?;
             Ok((id, ct))
         }
@@ -549,7 +563,7 @@ impl ChatKeyManager {
         let mut refused = Vec::new();
         let mut truncated = false;
         for generation in ordered {
-            if keys.len() >= MAX_KEYS_PER_RESPONSE {
+            if keys.len() + refused.len() >= MAX_KEYS_PER_RESPONSE {
                 truncated = true;
                 break;
             }

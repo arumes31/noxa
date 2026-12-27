@@ -2,7 +2,7 @@
 //! outbound webhook SSRF URL validation via `noxa-netguard` (port of
 //! `internal/server/poll.go` and `internal/server/webhook.go`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::chat_handlers::wire_event_envelope;
 use crate::chat_keys::seal_scope_body;
@@ -41,6 +42,9 @@ pub const MAX_WEBHOOK_BODY_BYTES: usize = 16 << 10;
 
 /// Maximum concurrent incoming webhook deliveries processed at once.
 pub const MAX_CONCURRENT_WEBHOOKS: usize = 16;
+
+/// Overall timeout for one incoming webhook delivery (`webhook.go:137`).
+pub const INCOMING_WEBHOOK_TIMEOUT: Duration = Duration::from_secs(8);
 
 // --- Outbound Webhook URL SSRF Guard (noxa-netguard) ---
 
@@ -72,10 +76,9 @@ pub fn validate_webhook_url(raw_url: &str) -> Result<Url, String> {
     {
         return Err("webhook URL targets a non-public address".to_string());
     }
-    if host_unbracketed.eq_ignore_ascii_case("localhost")
-        || host_unbracketed
-            .to_ascii_lowercase()
-            .ends_with(".localhost")
+    let host_clean = host_unbracketed.trim_end_matches('.');
+    if host_clean.eq_ignore_ascii_case("localhost")
+        || host_clean.to_ascii_lowercase().ends_with(".localhost")
     {
         return Err("webhook URL targets a non-public host".to_string());
     }
@@ -275,307 +278,235 @@ impl IncomingWebhookProcessor {
         };
 
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        match backend.authenticate_webhook(id, &hash).await {
-            Ok(true) => {}
-            Ok(false) => return IncomingWebhookResponse::error(401),
-            Err(_) => return IncomingWebhookResponse::error(503),
-        }
+        let delivery_future = async {
+            let hook_pre = match backend.lookup_webhook(id, &hash).await {
+                Ok(Some(h)) => h,
+                Ok(None) => return IncomingWebhookResponse::error(401),
+                Err(_) => return IncomingWebhookResponse::error(503),
+            };
 
-        let Ok(evaluator) = server.role_evaluator() else {
-            return IncomingWebhookResponse::error(503);
-        };
-        let max_len = {
-            let cfg = server.cfg.read().unwrap_or_else(|e| e.into_inner());
-            usize::try_from(cfg.chat_max_length).unwrap_or(0)
-        };
-        if max_len > 0 && payload.content.len() > max_len {
-            return IncomingWebhookResponse::error(400);
-        }
-        if payload.content.starts_with(POLL_PREFIX) {
-            return IncomingWebhookResponse::error(400);
-        }
-        let (filters, _) = ext.effective_filters(server).await;
-        if ChatContentExtension::moderate_body_with_filters(&filters, &payload.content).is_err() {
-            return IncomingWebhookResponse::error(400);
-        }
+            let Ok(evaluator) = server.role_evaluator() else {
+                return IncomingWebhookResponse::error(503);
+            };
 
-        // Pre-fetch ban/key check cleanly inside the delivery authorization closure.
-        // Because `Store::deliver_webhook` holds a DB row lock and runs `authorize`
-        // synchronously, we pre-load current scope keys and check creator bans
-        // using a two-step non-blocking pattern: first deliver after checking
-        // scope key availability, or check inside a pre-resolved hook context.
-        // We fetch active bans using the creator_uid from the webhook identity
-        // via a short bounded runtime handle if needed, or pre-check on delivery.
-        let content_owned = payload.content.clone();
-        let remote_owned = remote_host.to_string();
-        let auth_arc = Arc::clone(auth);
-        let sm_arc = Arc::clone(sm);
-        let keys_arc = Arc::clone(keys);
-
-        // We need the webhook's channel_id and creator_uid before sealing,
-        // which `deliver_webhook` supplies to `authorize(&hook)`. Using
-        // `tokio::task::block_in_place` + `Handle::current().block_on(...)` on a
-        // multi-thread runtime (or pure sync when key is cached) avoids blocking
-        // when possible; let's handle both single-thread and multi-thread test
-        // runtimes cleanly!
-        let slow_wait = Arc::new(std::sync::Mutex::new(Duration::ZERO));
-        let slow_wait_cb = Arc::clone(&slow_wait);
-        let slow_tracker = Arc::clone(&ext.chat_slow);
-
-        // Snapshot already-loaded channels and pre-ensure keys for all active
-        // channels would be wasteful; instead we run a lightweight synchronous
-        // authorize closure that checks capabilities & channel existence &
-        // slow-mode & seals with an ensured key.
-        // Note: on single-thread tokio tests (`#[tokio::test]`), `block_in_place`
-        // would panic! So we pre-resolve the webhook channel & ban state cleanly
-        // ONLY if we know the hook, OR we pre-prepare scope keys for channels
-        // in state when `current()` is absent. Even better: check if the current
-        // runtime flavor is MultiThread; if CurrentThread, we can check cached
-        // keys / sync auth cleanly! Let's ensure every channel in `sm` has a
-        // scope key if `keys` is configured — wait: Go explicitly says
-        // `EnsureScope(ctx, hook.ChannelID)` inside `DeliverWebhook` for the
-        // authenticated hook's channel only! So we only touch the hook's channel.
-        // Let's keep `deliver_webhook` completely async-safe on BOTH single-thread
-        // and multi-thread runtimes by checking `Handle::current().runtime_flavor()`!
-        let delivered = Self::deliver_webhook_inner(
-            backend.as_ref(),
-            id,
-            &hash,
-            &evaluator,
-            &auth_arc,
-            &sm_arc,
-            &keys_arc,
-            &slow_tracker,
-            &slow_wait_cb,
-            &remote_owned,
-            &content_owned,
-        )
-        .await;
-
-        let (hook, message_id, body_enc, key_id) = match delivered {
-            Ok(tuple) => tuple,
-            Err(boxed) => {
-                let (err, maybe_rate) = *boxed;
-                return match err {
-                    ContentStoreError::WebhookDenied => IncomingWebhookResponse::error(401),
-                    ContentStoreError::WebhookRate => {
-                        let mut resp = IncomingWebhookResponse::error(429);
-                        let reset = maybe_rate.as_ref().map_or(0, |r| {
-                            set_webhook_rate_headers(
-                                &mut resp.headers,
-                                r,
-                                OffsetDateTime::now_utc(),
-                            )
-                        });
-                        let sw = *slow_wait.lock().unwrap_or_else(|e| e.into_inner());
-                        let slow_secs = if sw.is_zero() {
-                            0
-                        } else {
-                            sw.as_nanos().div_ceil(1_000_000_000) as i64
-                        };
-                        let retry = 1i64.max(reset).max(slow_secs);
-                        resp.headers.insert("Retry-After".into(), retry.to_string());
-                        resp
-                    }
-                    ContentStoreError::Invalid(_) => IncomingWebhookResponse::error(400),
-                    _ => IncomingWebhookResponse::error(503),
-                };
-            }
-        };
-
-        let chat = ChatBroadcast {
-            channel_id: hook.channel_id.to_string(),
-            from_unique_id: format!("webhook:{}", hook.id),
-            from: format!("{} [Webhook]", hook.name),
-            text: body_enc,
-            enc: true,
-            key_id,
-            id: message_id,
-            version: 1,
-            ..Default::default()
-        };
-        if let Ok(payload_bytes) = wire_event_envelope(EVENT_CHAT, &chat) {
-            server.broadcast_channel_scoped(hook.channel_id, &payload_bytes);
-        }
-
-        let mut headers = BTreeMap::new();
-        headers.insert("Cache-Control".into(), "no-store".into());
-        headers.insert("X-Content-Type-Options".into(), "nosniff".into());
-        headers.insert("Content-Type".into(), "application/json".into());
-        set_webhook_rate_headers(&mut headers, &hook, OffsetDateTime::now_utc());
-        IncomingWebhookResponse {
-            status: 201,
-            headers,
-            body: format!(r#"{{"message_id":{message_id}}}"#),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn deliver_webhook_inner(
-        backend: &dyn crate::content_store::WebhookStore,
-        id: i64,
-        hash: &[u8; 32],
-        evaluator: &noxa_authorization::RoleEvaluator,
-        auth: &Arc<dyn crate::deps::AuthBackend>,
-        sm: &Arc<noxa_state::Manager>,
-        keys: &Arc<crate::chat_keys::ChatKeyManager>,
-        slow_tracker: &Arc<crate::chatx_handlers::SlowTracker>,
-        slow_wait: &Arc<std::sync::Mutex<Duration>>,
-        remote_host: &str,
-        content: &str,
-    ) -> Result<
-        (WebhookIdentity, i64, String, u32),
-        Box<(ContentStoreError, Option<WebhookIdentity>)>,
-    > {
-        // Pre-check channel keys for channels in state if running on a
-        // single-thread runtime; on multi-thread runtimes we can execute async
-        // auth/key lookups inside `block_in_place`.
-        let is_multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|h| {
-            matches!(
-                h.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::MultiThread
-            )
-        });
-
-        // Capture a pre-fetched map of channel keys when on CurrentThread so
-        // unit tests with `#[tokio::test]` never panic in `block_in_place`.
-        let mut preloaded_keys: HashMap<i64, (u32, [u8; 32])> = HashMap::new();
-        if !is_multi_thread {
-            for ch in sm.list_channels() {
-                if let Ok(pair) = keys.ensure_scope(ch.channel_id).await {
-                    preloaded_keys.insert(ch.channel_id, pair);
-                }
-            }
-        }
-        let remote_banned = auth
-            .lookup_active_ban("", remote_host)
-            .await
-            .map_or(true, |b| b.is_some());
-        if remote_banned {
-            return Err(Box::new((ContentStoreError::WebhookDenied, None)));
-        }
-
-        let eval = evaluator.clone();
-        let auth_clone = Arc::clone(auth);
-        let sm_clone = Arc::clone(sm);
-        let keys_clone = Arc::clone(keys);
-        let slow_clone = Arc::clone(slow_tracker);
-        let wait_clone = Arc::clone(slow_wait);
-        let remote_owned = remote_host.to_string();
-        let content_owned = content.to_string();
-        let seen_hook: Arc<std::sync::Mutex<Option<WebhookIdentity>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let seen_hook_cb = Arc::clone(&seen_hook);
-        let reserved_slow: Arc<std::sync::Mutex<Option<(String, i64, u64)>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let reserved_slow_cb = Arc::clone(&reserved_slow);
-
-        let auth_fn: crate::content_store::WebhookAuthorizeFn = Box::new(move |hook| {
-            *seen_hook_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook.clone());
-            for cap in [
+            // Pre-compute authorization, creator/source ban, content policy, and
+            // single-channel scope key asynchronously BEFORE opening the
+            // `FOR UPDATE` delivery transaction (zero `block_in_place`, zero
+            // nested Postgres pool checkouts). Creator capabilities and active
+            // ban are evaluated BEFORE content/filter validation so unauthorized
+            // callers receive 401 rather than 400 (no policy leak).
+            let creator_allowed = [
                 Capability::VIEW_CHANNEL,
                 Capability::READ_HISTORY,
                 Capability::MANAGE_CHANNELS,
                 Capability::SEND_MESSAGES,
-            ] {
-                if !eval
-                    .evaluate(hook.creator_id, hook.channel_id, &cap)
+            ]
+            .iter()
+            .all(|cap| {
+                evaluator
+                    .evaluate(hook_pre.creator_id, hook_pre.channel_id, cap)
                     .allowed
-                {
-                    return Err(ContentStoreError::WebhookDenied);
-                }
-            }
-            if is_multi_thread {
-                let banned = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async {
-                        auth_clone
-                            .lookup_active_ban(&hook.creator_uid, &remote_owned)
-                            .await
-                            .map_or(true, |b| b.is_some())
-                    })
-                });
-                if banned {
-                    return Err(ContentStoreError::WebhookDenied);
-                }
-            }
-            let Some(ch) = sm_clone.get_channel(hook.channel_id) else {
-                return Err(ContentStoreError::WebhookDenied);
-            };
-            if ch.slow_mode_seconds > 0
-                && !eval
-                    .evaluate(
-                        hook.creator_id,
-                        hook.channel_id,
-                        &Capability::BYPASS_SLOWMODE,
-                    )
-                    .allowed
-            {
-                let uid_key = format!("webhook:{}", hook.id);
-                match slow_clone.reserve(
-                    &uid_key,
-                    hook.channel_id,
-                    ch.slow_mode_seconds as u64,
-                    "",
-                    Instant::now(),
-                ) {
-                    Ok(res) => {
-                        // Release pending marker immediately and re-stamp on commit.
-                        res.finish(false);
-                        *reserved_slow_cb.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some((uid_key, hook.channel_id, ch.slow_mode_seconds as u64));
-                    }
-                    Err(wait) => {
-                        *wait_clone.lock().unwrap_or_else(|e| e.into_inner()) = wait;
-                        return Err(ContentStoreError::WebhookRate);
-                    }
-                }
-            }
+            });
 
-            let (key_id, key_bytes) = if is_multi_thread {
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current()
-                        .block_on(async { keys_clone.ensure_scope(hook.channel_id).await })
-                })
-                .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?
+            let creator_banned = if creator_allowed {
+                auth.lookup_active_ban(&hook_pre.creator_uid, remote_host)
+                    .await
+                    .map_or(true, |b| b.is_some())
             } else {
-                *preloaded_keys
-                    .get(&hook.channel_id)
-                    .ok_or_else(|| ContentStoreError::Unavailable("scope key unavailable".into()))?
+                false
             };
-            let ct = seal_scope_body(&key_bytes, &content_owned)
-                .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
-            Ok((ct, key_id))
-        });
 
-        let res = backend.deliver_webhook(id, hash, auth_fn).await;
-        match res {
-            Ok((hook, msg_id, body, key_id)) => {
-                // On single-thread runtime, verify creator ban as well (if banned,
-                // note that on multi-thread it was checked before commit; for
-                // single-thread tests we already checked remote ban above).
-                if !is_multi_thread
-                    && auth
-                        .lookup_active_ban(&hook.creator_uid, remote_host)
+            let content_invalid = if creator_allowed && !creator_banned {
+                let max_len = {
+                    let cfg = server.cfg.read().unwrap_or_else(|e| e.into_inner());
+                    usize::try_from(cfg.chat_max_length).unwrap_or(0)
+                };
+                if (max_len > 0 && payload.content.len() > max_len)
+                    || payload.content.starts_with(POLL_PREFIX)
+                {
+                    true
+                } else {
+                    let (filters, _) = ext.effective_filters(server).await;
+                    ChatContentExtension::moderate_body_with_filters(&filters, &payload.content)
+                        .is_err()
+                }
+            } else {
+                false
+            };
+
+            let pre_channel_exists = sm.get_channel(hook_pre.channel_id).is_some();
+
+            // Mint/load ONLY the single authenticated webhook channel's scope key,
+            // and only when the creator is authorized, unbanned, and content is valid.
+            type PreparedScopeKey = Option<(u32, Zeroizing<[u8; 32]>)>;
+            let prepared_key: Result<PreparedScopeKey, ContentStoreError> =
+                if creator_allowed && !creator_banned && !content_invalid && pre_channel_exists {
+                    keys.ensure_scope(hook_pre.channel_id)
                         .await
-                        .map_or(true, |b| b.is_some())
+                        .map(Some)
+                        .map_err(|e| ContentStoreError::Unavailable(e.to_string()))
+                } else {
+                    Ok(None)
+                };
+
+            let slow_wait = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+            let slow_wait_cb = Arc::clone(&slow_wait);
+            let slow_tracker = Arc::clone(&ext.chat_slow);
+            let held_reservation: Arc<
+                std::sync::Mutex<Option<crate::chatx_handlers::OwnedSlowReservation>>,
+            > = Arc::new(std::sync::Mutex::new(None));
+            let held_reservation_cb = Arc::clone(&held_reservation);
+
+            let eval = evaluator.clone();
+            let sm_clone = Arc::clone(sm);
+            let content_owned = payload.content.clone();
+            let expected_channel_id = hook_pre.channel_id;
+            let expected_creator_id = hook_pre.creator_id;
+            let expected_creator_uid = hook_pre.creator_uid.clone();
+
+            let auth_fn: crate::content_store::WebhookAuthorizeFn = Box::new(move |hook| {
+                if hook.channel_id != expected_channel_id
+                    || hook.creator_id != expected_creator_id
+                    || hook.creator_uid != expected_creator_uid
                 {
-                    return Err(Box::new((ContentStoreError::WebhookDenied, Some(hook))));
+                    return Err(ContentStoreError::WebhookDenied);
                 }
-                if let Some((uid_key, ch_id, secs)) = reserved_slow
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    && let Ok(res) = slow_tracker.reserve(&uid_key, ch_id, secs, "", Instant::now())
+                if !creator_allowed || creator_banned {
+                    return Err(ContentStoreError::WebhookDenied);
+                }
+                for cap in [
+                    Capability::VIEW_CHANNEL,
+                    Capability::READ_HISTORY,
+                    Capability::MANAGE_CHANNELS,
+                    Capability::SEND_MESSAGES,
+                ] {
+                    if !eval
+                        .evaluate(hook.creator_id, hook.channel_id, &cap)
+                        .allowed
+                    {
+                        return Err(ContentStoreError::WebhookDenied);
+                    }
+                }
+                if content_invalid {
+                    return Err(ContentStoreError::Invalid("content rejected".into()));
+                }
+                let Some(ch) = sm_clone.get_channel(hook.channel_id) else {
+                    return Err(ContentStoreError::WebhookDenied);
+                };
+                if ch.slow_mode_seconds > 0
+                    && !eval
+                        .evaluate(
+                            hook.creator_id,
+                            hook.channel_id,
+                            &Capability::BYPASS_SLOWMODE,
+                        )
+                        .allowed
                 {
-                    res.finish(true);
+                    let uid_key = format!("webhook:{}", hook.id);
+                    match slow_tracker.reserve_owned(
+                        &uid_key,
+                        hook.channel_id,
+                        ch.slow_mode_seconds as u64,
+                        "",
+                        Instant::now(),
+                    ) {
+                        Ok(res) => {
+                            // Keep reservation pending across DB commit; finished
+                            // true only after commit succeeds, or restored on drop.
+                            *held_reservation_cb
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        }
+                        Err(wait) => {
+                            *slow_wait_cb.lock().unwrap_or_else(|e| e.into_inner()) = wait;
+                            return Err(ContentStoreError::WebhookRate);
+                        }
+                    }
                 }
-                Ok((hook, msg_id, body, key_id))
+                let (key_id, key_bytes) = match prepared_key {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
+                        return Err(ContentStoreError::Unavailable(
+                            "scope key unavailable".into(),
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                };
+                let ct = seal_scope_body(&key_bytes, &content_owned)
+                    .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
+                Ok((ct, key_id))
+            });
+
+            let delivered = backend.deliver_webhook(id, &hash, auth_fn).await;
+            let reservation = held_reservation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(res) = reservation {
+                res.finish(delivered.is_ok());
             }
-            Err(err) => {
-                let rate = seen_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                Err(Box::new((err, rate)))
+
+            let (hook, message_id, body_enc, key_id) = match delivered {
+                Ok(tuple) => tuple,
+                Err(boxed) => {
+                    let (err, maybe_rate) = *boxed;
+                    return match err {
+                        ContentStoreError::WebhookDenied => IncomingWebhookResponse::error(401),
+                        ContentStoreError::WebhookRate => {
+                            let mut resp = IncomingWebhookResponse::error(429);
+                            let reset = maybe_rate.as_ref().map_or(0, |r| {
+                                set_webhook_rate_headers(
+                                    &mut resp.headers,
+                                    r,
+                                    OffsetDateTime::now_utc(),
+                                )
+                            });
+                            let sw = *slow_wait.lock().unwrap_or_else(|e| e.into_inner());
+                            let slow_secs = if sw.is_zero() {
+                                0
+                            } else {
+                                sw.as_nanos().div_ceil(1_000_000_000) as i64
+                            };
+                            let retry = 1i64.max(reset).max(slow_secs);
+                            resp.headers.insert("Retry-After".into(), retry.to_string());
+                            resp
+                        }
+                        ContentStoreError::Invalid(_) => IncomingWebhookResponse::error(400),
+                        _ => IncomingWebhookResponse::error(503),
+                    };
+                }
+            };
+
+            let chat = ChatBroadcast {
+                channel_id: hook.channel_id.to_string(),
+                from_unique_id: format!("webhook:{}", hook.id),
+                from: format!("{} [Webhook]", hook.name),
+                text: body_enc,
+                enc: true,
+                key_id,
+                id: message_id,
+                version: 1,
+                ..Default::default()
+            };
+            if let Ok(payload_bytes) = wire_event_envelope(EVENT_CHAT, &chat) {
+                server.broadcast_channel_scoped(hook.channel_id, &payload_bytes);
             }
-        }
+
+            let mut headers = BTreeMap::new();
+            headers.insert("Cache-Control".into(), "no-store".into());
+            headers.insert("X-Content-Type-Options".into(), "nosniff".into());
+            headers.insert("Content-Type".into(), "application/json".into());
+            set_webhook_rate_headers(&mut headers, &hook, OffsetDateTime::now_utc());
+            IncomingWebhookResponse {
+                status: 201,
+                headers,
+                body: format!(r#"{{"message_id":{message_id}}}"#),
+            }
+        };
+
+        tokio::time::timeout(INCOMING_WEBHOOK_TIMEOUT, delivery_future)
+            .await
+            .unwrap_or_else(|_| IncomingWebhookResponse::error(503))
     }
 }
 
@@ -617,15 +548,27 @@ impl ChatContentExtension {
                 )
                 .await;
         };
-        if msg.action != "get" && !server.chat_rate.allow(&client.unique_id(), Instant::now()) {
-            return server
-                .send_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_MALFORMED,
-                    "poll rate limit exceeded \u{2014} slow down",
-                )
-                .await;
+        if msg.action != "get" {
+            if client.rules_blocked() {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        "accept the server rules before continuing",
+                    )
+                    .await;
+            }
+            if !server.chat_rate.allow(&client.unique_id(), Instant::now()) {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_MALFORMED,
+                        "poll rate limit exceeded \u{2014} slow down",
+                    )
+                    .await;
+            }
         }
         let stored = match chat_store.get_chat_message(msg.message_id).await {
             Ok(m) => m,
@@ -802,13 +745,13 @@ impl ChatContentExtension {
         let mut token = String::new();
         let mut hash = Vec::new();
         if req.action == "create" {
-            let mut secret = [0u8; 32];
-            if let Err(err) = getrandom::fill(&mut secret) {
+            let mut secret = Zeroizing::new([0u8; 32]);
+            if let Err(err) = getrandom::fill(secret.as_mut()) {
                 return Err(DispatchError::Protocol(format!(
                     "generating webhook token: {err}"
                 )));
             }
-            token = URL_SAFE_NO_PAD.encode(secret);
+            token = URL_SAFE_NO_PAD.encode(secret.as_slice());
             hash = Sha256::digest(token.as_bytes()).to_vec();
         }
         let mut result = match backend.manage_webhook(&req, client.user_id(), &hash).await {

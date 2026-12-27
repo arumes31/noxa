@@ -19,11 +19,14 @@ use serde::Serialize;
 use time::OffsetDateTime;
 
 use crate::content_ext::ChatContentExtension;
+use crate::content_store::ContentStoreError;
 use crate::hub::{
-    Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE,
-    EVENT_KICKED, TcpServer,
+    Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_UNAVAILABLE, EVENT_KICKED, TcpServer,
 };
 use crate::shield::audit_with_detail;
+
+/// Timeout for exclusive moderation persistence and session cleanup (`role_session_removal.go`).
+const MODERATION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Broadcast event type for server-enforced mute/deafen changes.
 pub const EVENT_MEMBER_VOICE_CHANGED: &str = "member_voice_changed";
@@ -46,13 +49,14 @@ pub struct KickEvent {
     pub expires_at: i64,
 }
 
+/// Wire-compatible broadcast payload matching `netproto.MemberVoiceState`.
 #[derive(Debug, Clone, Serialize)]
-struct MemberVoiceChangedEvent {
-    client_id: String,
+struct MemberVoiceStateEvent<'a> {
+    revision: i64,
+    client_id: &'a str,
     channel_id: i64,
-    server_muted: bool,
-    server_deafened: bool,
-    voice_revision: i64,
+    muted: bool,
+    deafened: bool,
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -148,6 +152,7 @@ struct RoleBanResult {
     pending: bool,
     unique_id: String,
     expires_at: Option<OffsetDateTime>,
+    rotated_scopes: Vec<i64>,
 }
 
 impl ChatContentExtension {
@@ -231,6 +236,7 @@ impl ChatContentExtension {
                             pending: false,
                             unique_id: String::new(),
                             expires_at: None,
+                            rotated_scopes: Vec::new(),
                         },
                         Err(AuthzError::RoleForbidden),
                     ),
@@ -240,11 +246,15 @@ impl ChatContentExtension {
                             pending: false,
                             unique_id: String::new(),
                             expires_at: None,
+                            rotated_scopes: Vec::new(),
                         },
                         Err(err),
                     ),
                 }
             };
+            for scope in result.rotated_scopes {
+                self.rotate_and_redistribute_scope_key(server, scope).await;
+            }
             if !result.unique_id.is_empty() && !result.saved {
                 if msg.ack_requested {
                     return self
@@ -309,10 +319,13 @@ impl ChatContentExtension {
                     Err(err) => Err(err),
                 }
             };
-            let pending = match kick_res {
-                Ok(p) => p,
+            let (pending, rotated_scope) = match kick_res {
+                Ok(pair) => pair,
                 Err(err) => return server.send_role_error(client, origin, err).await,
             };
+            if let Some(scope) = rotated_scope {
+                self.rotate_and_redistribute_scope_key(server, scope).await;
+            }
             return self
                 .acknowledge_removal(server, client, &msg, 0, "", pending)
                 .await;
@@ -339,10 +352,13 @@ impl ChatContentExtension {
                 Err(err) => Err(err),
             }
         };
-        let result = match disconnect_res {
-            Ok(r) => r,
+        let (result, rotated_scope) = match disconnect_res {
+            Ok(pair) => pair,
             Err(err) => return server.send_role_error(client, origin, err).await,
         };
+        if let Some(scope) = rotated_scope {
+            self.rotate_and_redistribute_scope_key(server, scope).await;
+        }
         self.acknowledge_removal(server, client, &msg, result.channel_id, "", false)
             .await
     }
@@ -358,7 +374,7 @@ impl ChatContentExtension {
         target_id: &str,
         expected_channel: i64,
         reason: &str,
-    ) -> Result<MemberDisconnectResult, AuthzError> {
+    ) -> Result<(MemberDisconnectResult, Option<i64>), AuthzError> {
         if target_id.is_empty() || expected_channel < 0 || reason.len() > 4096 {
             return Err(AuthzError::RoleInvalid(None));
         }
@@ -388,7 +404,8 @@ impl ChatContentExtension {
         {
             return Err(AuthzError::RoleForbidden);
         }
-        self.leave_own_channel_locked(server, &target)
+        let rotated_scope = self
+            .leave_own_channel_locked(server, &target)
             .await
             .map_err(|msg| AuthzError::Unavailable(Some(msg)))?;
 
@@ -415,10 +432,13 @@ impl ChatContentExtension {
             )
             .await;
         }
-        Ok(MemberDisconnectResult {
-            client_id: target_id.to_string(),
-            channel_id: before.channel_id,
-        })
+        Ok((
+            MemberDisconnectResult {
+                client_id: target_id.to_string(),
+                channel_id: before.channel_id,
+            },
+            rotated_scope,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -431,7 +451,7 @@ impl ChatContentExtension {
         actor_client_id: &str,
         target_id: &str,
         reason: &str,
-    ) -> Result<bool, AuthzError> {
+    ) -> Result<(bool, Option<i64>), AuthzError> {
         if target_id.is_empty() || reason.len() > 4096 {
             return Err(AuthzError::RoleInvalid(None));
         }
@@ -471,21 +491,24 @@ impl ChatContentExtension {
             ban: false,
             expires_at: 0,
         };
-        let pending = self
+        let (pending, rotated_scope) = self
             .remove_role_session_locked(server, &target, &event)
             .await;
         if let Some(audit) = server.deps.audit.as_ref() {
-            audit_with_detail(
-                audit,
-                actor_unique_id,
-                "kick",
-                &target.unique_id(),
-                &format!("from_server=true duration_seconds=0 reason={reason}"),
-                &[],
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                audit_with_detail(
+                    audit,
+                    actor_unique_id,
+                    "kick",
+                    &target.unique_id(),
+                    &format!("from_server=true duration_seconds=0 reason={reason}"),
+                    &[],
+                ),
             )
             .await;
         }
-        Ok(pending)
+        Ok((pending, rotated_scope))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -505,6 +528,7 @@ impl ChatContentExtension {
             pending: false,
             unique_id: String::new(),
             expires_at: None,
+            rotated_scopes: Vec::new(),
         };
         if target_id.is_empty()
             || reason.len() > 4096
@@ -545,17 +569,27 @@ impl ChatContentExtension {
         let guest_ip = guest_ban_ip(server, &target);
 
         let insert_res = if let Some(ban_store) = self.ban_write_store.as_ref() {
-            ban_store
-                .insert_ban(
+            match tokio::time::timeout(
+                MODERATION_CLEANUP_TIMEOUT,
+                ban_store.insert_ban(
                     &result.unique_id,
                     &guest_ip,
                     reason,
                     banned_by,
                     result.expires_at,
-                )
-                .await
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(ContentStoreError::Unavailable(
+                    "ban insert timed out".into(),
+                )),
+            }
         } else {
-            Ok(())
+            Err(ContentStoreError::Unavailable(
+                "ban store unavailable".into(),
+            ))
         };
         result.saved = insert_res.is_ok();
 
@@ -582,8 +616,29 @@ impl ChatContentExtension {
                 ban: result.saved,
                 expires_at: ban_expiration_millis(result.expires_at),
             };
-            result.pending =
-                self.remove_role_session_locked(server, c, &event).await || result.pending;
+            let (pending, rotated) = self.remove_role_session_locked(server, c, &event).await;
+            result.pending = pending || result.pending;
+            if let Some(scope) = rotated
+                && !result.rotated_scopes.contains(&scope)
+            {
+                result.rotated_scopes.push(scope);
+            }
+        }
+
+        if let Some(hooks) = self.extra_hooks.as_ref() {
+            match tokio::time::timeout(
+                MODERATION_CLEANUP_TIMEOUT,
+                hooks.revoke_banned_recordings(&result.unique_id, target.user_id()),
+            )
+            .await
+            {
+                Ok(rec_pending) => {
+                    result.pending = rec_pending || result.pending;
+                }
+                Err(_) => {
+                    result.pending = true;
+                }
+            }
         }
 
         let action = if result.saved {
@@ -592,16 +647,19 @@ impl ChatContentExtension {
             "ban_unconfirmed"
         };
         if let Some(audit) = server.deps.audit.as_ref() {
-            audit_with_detail(
-                audit,
-                actor_unique_id,
-                action,
-                &result.unique_id,
-                &format!(
-                    "duration_seconds={seconds} cleanup_pending={} reason={reason}",
-                    result.pending
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                audit_with_detail(
+                    audit,
+                    actor_unique_id,
+                    action,
+                    &result.unique_id,
+                    &format!(
+                        "duration_seconds={seconds} cleanup_pending={} reason={reason}",
+                        result.pending
+                    ),
+                    &[],
                 ),
-                &[],
             )
             .await;
         }
@@ -617,10 +675,11 @@ impl ChatContentExtension {
         server: &TcpServer,
         target: &Arc<Client>,
         event: &KickEvent,
-    ) -> bool {
+    ) -> (bool, Option<i64>) {
         let tid = target.id();
         target.mark_close_cause(CONTROL_CLOSE_KICKED);
         target.revoke_session();
+        server.resume.revoke(target);
         if let Some(relay) = server.deps.relay.as_ref() {
             relay.revoke(&tid);
         }
@@ -639,7 +698,20 @@ impl ChatContentExtension {
             .unwrap_or(false);
 
         let removal_err = if let Some(channels) = server.deps.channels.as_ref() {
-            channels.remove_client(&tid).await.err()
+            match tokio::time::timeout(MODERATION_CLEANUP_TIMEOUT, channels.remove_client(&tid))
+                .await
+            {
+                Ok(Ok(_)) => None,
+                Ok(Err(err))
+                    if err
+                        .to_string()
+                        .contains(&noxa_state::Error::ClientNotFound.to_string()) =>
+                {
+                    None
+                }
+                Ok(Err(err)) => Some(err.to_string()),
+                Err(_) => Some("channel removal timed out".to_string()),
+            }
         } else {
             if let Some(sm) = server.deps.state.as_ref() {
                 sm.remove_client(&tid);
@@ -658,20 +730,23 @@ impl ChatContentExtension {
         if let Some(bc) = server.deps.broadcast.as_ref() {
             bc.unregister(&tid);
         }
-        server
-            .send_terminal_event(target, EVENT_KICKED, event)
-            .await;
+        let _ = tokio::time::timeout(
+            MODERATION_CLEANUP_TIMEOUT,
+            server.send_terminal_event(target, EVENT_KICKED, event),
+        )
+        .await;
         target.close_connection();
         if hidden {
             server.broadcast_to_admins(EVENT_KICKED, event, &target.unique_id(), None);
         } else {
             server.broadcast_event(EVENT_KICKED, event);
         }
-        if removal_err.is_none() && event.channel_id > 0 {
-            self.rotate_and_redistribute_scope_key(server, event.channel_id)
-                .await;
-        }
-        pending
+        let rotated_scope = if removal_err.is_none() && event.channel_id > 0 {
+            Some(event.channel_id)
+        } else {
+            None
+        };
+        (pending, rotated_scope)
     }
 
     async fn acknowledge_removal(
@@ -747,142 +822,102 @@ impl ChatContentExtension {
                 .await;
         };
 
-        let _meta = server.role_metadata_mu.lock().await;
-        let evaluator = match server.require_role_session(client) {
-            Ok(e) if !client.rules_blocked() => e,
-            Ok(_) => {
-                return server
-                    .send_metadata_error_for(
-                        client,
-                        origin,
-                        ERR_CODE_PERMISSION_DENIED,
-                        "permission denied",
-                    )
-                    .await;
+        let voice_res: Result<MemberVoiceState, AuthzError> = async {
+            let _meta = server.role_metadata_mu.lock().await;
+            let evaluator =
+                server.require_role_access(client, msg.channel_id, &Capability::VIEW_CHANNEL)?;
+            if client.rules_blocked() {
+                return Err(AuthzError::RoleForbidden);
             }
-            Err(err) => return server.send_role_error(client, origin, err).await,
-        };
-        let Some(target) = server.client_by_id(&msg.client_id) else {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_PERMISSION_DENIED,
-                    "permission denied",
-                )
-                .await;
-        };
-        let _target_action = target.lock_role_action().await;
-        let Some(before) = sm.get_client(&msg.client_id) else {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_PERMISSION_DENIED,
-                    "permission denied",
-                )
-                .await;
-        };
-        if before.channel_id != msg.channel_id
-            || !evaluator.can_manage_member(client.user_id(), target.user_id())
-            || (before.status == "invisible"
+            let Some(target) = server.client_by_id(&msg.client_id) else {
+                return Err(AuthzError::RoleForbidden);
+            };
+            if !target.is_authed() {
+                return Err(AuthzError::RoleForbidden);
+            }
+            let _target_action = target.lock_role_action().await;
+            let Some(before) = sm.get_client(&msg.client_id) else {
+                return Err(AuthzError::RoleForbidden);
+            };
+            if before.channel_id != msg.channel_id
+                || !evaluator.can_manage_member(client.user_id(), target.user_id())
+                || (before.status == "invisible"
+                    && !evaluator
+                        .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
+                        .allowed)
+            {
+                return Err(AuthzError::RoleForbidden);
+            }
+            if msg.muted.is_some()
                 && !evaluator
-                    .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
-                    .allowed)
-        {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_PERMISSION_DENIED,
-                    "permission denied",
-                )
-                .await;
-        }
-        if msg.muted.is_some()
-            && !evaluator
-                .evaluate(client.user_id(), msg.channel_id, &Capability::MUTE_MEMBERS)
-                .allowed
-        {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_PERMISSION_DENIED,
-                    "permission denied",
-                )
-                .await;
-        }
-        if msg.deafened.is_some()
-            && !evaluator
-                .evaluate(
-                    client.user_id(),
-                    msg.channel_id,
-                    &Capability::DEAFEN_MEMBERS,
-                )
-                .allowed
-        {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_PERMISSION_DENIED,
-                    "permission denied",
-                )
-                .await;
-        }
-        let updated = match sm.set_server_voice_state(&msg.client_id, msg.muted, msg.deafened) {
-            Ok(c) => c,
-            Err(_) => {
-                return server
-                    .send_metadata_error_for(
-                        client,
-                        origin,
-                        ERR_CODE_UNAVAILABLE,
-                        "member voice update failed",
-                    )
-                    .await;
+                    .evaluate(client.user_id(), msg.channel_id, &Capability::MUTE_MEMBERS)
+                    .allowed
+            {
+                return Err(AuthzError::RoleForbidden);
             }
-        };
-        server.broadcast_event(
-            EVENT_MEMBER_VOICE_CHANGED,
-            &MemberVoiceChangedEvent {
-                client_id: updated.client_id.clone(),
+            if msg.deafened.is_some()
+                && !evaluator
+                    .evaluate(
+                        client.user_id(),
+                        msg.channel_id,
+                        &Capability::DEAFEN_MEMBERS,
+                    )
+                    .allowed
+            {
+                return Err(AuthzError::RoleForbidden);
+            }
+            let updated = sm
+                .set_server_voice_state(&msg.client_id, msg.muted, msg.deafened)
+                .map_err(|_| AuthzError::Unavailable(Some("member voice update failed".into())))?;
+            let result = MemberVoiceState {
+                revision: updated.voice_revision,
+                client_id: updated.client_id,
                 channel_id: updated.channel_id,
-                server_muted: updated.server_muted,
-                server_deafened: updated.server_deafened,
-                voice_revision: updated.voice_revision,
-            },
-        );
-        if let Some(audit) = server.deps.audit.as_ref() {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                audit_with_detail(
-                    audit,
-                    &client.unique_id(),
-                    "member_voice_set",
-                    &target.unique_id(),
-                    &format!(
-                        "muted={} deafened={}",
-                        updated.server_muted, updated.server_deafened
+                muted: updated.server_muted,
+                deafened: updated.server_deafened,
+            };
+            if let Some(audit) = server.deps.audit.as_ref() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    audit_with_detail(
+                        audit,
+                        &client.unique_id(),
+                        "member_voice_changed",
+                        &target.unique_id(),
+                        &format!(
+                            "channel={} muted={}->{} deafened={}->{}",
+                            result.channel_id,
+                            before.server_muted,
+                            result.muted,
+                            before.server_deafened,
+                            result.deafened
+                        ),
+                        &[result.channel_id],
                     ),
-                    &[msg.channel_id],
-                ),
-            )
-            .await;
-        }
-        server
-            .write_metadata_reply(
-                client,
-                MSG_MEMBER_VOICE_STATE,
-                &MemberVoiceState {
-                    revision: evaluator.policy().revision,
-                    client_id: updated.client_id,
-                    channel_id: updated.channel_id,
-                    muted: updated.server_muted,
-                    deafened: updated.server_deafened,
+                )
+                .await;
+            }
+            server.broadcast_event(
+                EVENT_MEMBER_VOICE_CHANGED,
+                &MemberVoiceStateEvent {
+                    revision: result.revision,
+                    client_id: &result.client_id,
+                    channel_id: result.channel_id,
+                    muted: result.muted,
+                    deafened: result.deafened,
                 },
-            )
-            .await
+            );
+            Ok(result)
+        }
+        .await;
+
+        match voice_res {
+            Ok(result) => {
+                server
+                    .write_metadata_reply(client, MSG_MEMBER_VOICE_STATE, &result)
+                    .await
+            }
+            Err(err) => server.send_role_error(client, origin, err).await,
+        }
     }
 }

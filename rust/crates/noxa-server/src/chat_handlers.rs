@@ -68,6 +68,7 @@ pub const SPOOL_DELIVERY_PASSES: usize = 8;
 pub const SPOOL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SPOOL_AWAIT_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const SPOOL_AWAIT_MAX_STALE: usize = 10_000;
+const SPOOL_AWAIT_HARD_LIMIT: usize = 20_000;
 
 /// Tracks one spooled DM row written to a session awaiting a `chat_delivered` receipt.
 pub(crate) struct SpoolWait {
@@ -179,6 +180,10 @@ impl ChatContentExtension {
         if current.unique_id != client.unique_id() {
             return None;
         }
+        let record = client.dm_key_record();
+        if !record.is_empty() {
+            return Some(record);
+        }
         canonical_dm_key(&current.e2e_public_key)
     }
 
@@ -205,6 +210,9 @@ impl ChatContentExtension {
                 continue;
             }
             online = true;
+            if c.is_web_transport() {
+                continue;
+            }
             if self
                 .sender_dm_key(server, &c)
                 .is_some_and(|pub_k| pub_k == key)
@@ -267,20 +275,13 @@ impl ChatContentExtension {
             .collect()
     }
 
-    /// Reports whether `client` currently stands in or is explicitly subscribed
-    /// to `channel_id` (channel `0` global scope is always readable).
+    /// Reports whether `client` may read `channel_id`'s scope messages
+    /// (`scopeReadable` in `e2e.go`: `roleAllowed(VIEW_CHANNEL)`).
     #[must_use]
     pub fn scope_readable(&self, server: &TcpServer, client: &Client, channel_id: i64) -> bool {
-        if channel_id == 0 {
-            return true;
-        }
-        let Some(sm) = server.deps.state.as_ref() else {
-            return false;
-        };
-        let cid = client.id();
-        sm.get_client(&cid)
-            .is_some_and(|c| c.channel_id == channel_id)
-            || sm.is_subscribed(&cid, channel_id)
+        server
+            .require_role_access(client, channel_id, &Capability::VIEW_CHANNEL)
+            .is_ok()
     }
 
     /// Reports whether a keyless guest shares at least one visible channel with
@@ -719,6 +720,24 @@ impl ChatContentExtension {
         // Hold role_metadata_mu only while validating & enqueueing a by-client-ID DM.
         let mut meta_guard = if msg.to_unique_id.is_empty() {
             let guard = server.role_metadata_mu.lock().await;
+            let fresh_eval = match server.require_role_session(client) {
+                Ok(e) => e,
+                Err(err) => {
+                    drop(guard);
+                    return server.send_role_error(client, origin, err).await;
+                }
+            };
+            if client.rules_blocked() {
+                drop(guard);
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        "accept the server rules before sending messages",
+                    )
+                    .await;
+            }
             let Some(target) = server.client_by_id(&msg.to_client_id) else {
                 drop(guard);
                 return server
@@ -731,7 +750,7 @@ impl ChatContentExtension {
                     .await;
             };
             if !target.is_authed()
-                || !server.role_poke_target_visible(&evaluator, client, &msg.to_client_id)
+                || !server.role_poke_target_visible(&fresh_eval, client, &msg.to_client_id)
             {
                 drop(guard);
                 return server
@@ -1064,26 +1083,40 @@ impl ChatContentExtension {
     // --- Offline spool replay & receipt acks (handlers_chat.go) ---
 
     /// Replays eligible offline spooled DMs directly to `client` in bounded passes.
+    /// Uses an explicit deadline passed into each pass so an expiring deadline
+    /// stops writes cleanly and still marks every already-written row delivered.
     pub async fn deliver_spooled(&self, server: &TcpServer, client: &Client, user_id: i64) {
+        self.deliver_spooled_with_timeout(server, client, user_id, SPOOL_DELIVERY_TIMEOUT)
+            .await;
+    }
+
+    /// Testable entry point for [`Self::deliver_spooled`] with an explicit budget.
+    pub async fn deliver_spooled_with_timeout(
+        &self,
+        server: &TcpServer,
+        client: &Client,
+        user_id: i64,
+        budget: Duration,
+    ) {
         if user_id <= 0 || self.spool_store.is_none() {
             return;
         }
-        let _ = tokio::time::timeout(SPOOL_DELIVERY_TIMEOUT, async {
-            let mut after_id = 0i64;
-            for _ in 0..SPOOL_DELIVERY_PASSES {
-                if client.session_revoked() || client.is_closed() {
-                    return;
-                }
-                let (next, more) = self
-                    .deliver_spooled_pass(server, client, user_id, after_id)
-                    .await;
-                if !more {
-                    return;
-                }
-                after_id = next;
+        let deadline = Instant::now()
+            .checked_add(budget)
+            .unwrap_or_else(Instant::now);
+        let mut after_id = 0i64;
+        for _ in 0..SPOOL_DELIVERY_PASSES {
+            if client.session_revoked() || client.is_closed() || Instant::now() >= deadline {
+                return;
             }
-        })
-        .await;
+            let (next, more) = self
+                .deliver_spooled_pass(server, client, user_id, after_id, deadline)
+                .await;
+            if !more {
+                return;
+            }
+            after_id = next;
+        }
     }
 
     /// Marks delivered the spooled rows previously written to `client` matching
@@ -1166,6 +1199,20 @@ impl ChatContentExtension {
                 !(w.client_id.is_none() && now.duration_since(w.at) > SPOOL_AWAIT_TTL)
             });
         }
+        if map.len() >= SPOOL_AWAIT_HARD_LIMIT {
+            // Hard bound against unbounded growth: evict the oldest detached entry
+            // first, or mark delivered immediately if still full.
+            if let Some(oldest_detached) = map
+                .iter()
+                .filter(|(_, w)| w.client_id.is_none())
+                .min_by_key(|(_, w)| w.at)
+                .map(|(&id, _)| id)
+            {
+                map.remove(&oldest_detached);
+            } else {
+                return (false, false);
+            }
+        }
         map.insert(
             m.id,
             SpoolWait {
@@ -1184,18 +1231,31 @@ impl ChatContentExtension {
         client: &Client,
         user_id: i64,
         mut after_id: i64,
+        deadline: Instant,
     ) -> (i64, bool) {
         let Some(spool) = self.spool_store.as_ref() else {
             return (after_id, false);
         };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return (after_id, false);
+        }
         let stripe = (user_id.unsigned_abs() as usize) % self.spool_delivery.len();
-        let _stripe_guard = self.spool_delivery[stripe].lock().await;
+        let Ok(_stripe_guard) =
+            tokio::time::timeout(remaining, self.spool_delivery[stripe].lock()).await
+        else {
+            return (after_id, false);
+        };
 
         let device_key = self.sender_dm_key(server, client).unwrap_or_default();
         let device = client.device_id();
         let mut msgs = Vec::new();
         let mut cursor = after_id;
         while msgs.len() < SPOOL_DELIVERY_BUDGET {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
             let filter = PendingFilter {
                 device_id: device.clone(),
                 web: client.is_web_transport(),
@@ -1203,9 +1263,11 @@ impl ChatContentExtension {
                 after_id: cursor,
                 limit: SPOOL_PAGE_SIZE,
             };
-            let page = match spool.pending_messages_for(user_id, &filter).await {
-                Ok(p) => p,
-                Err(_) => return (after_id, false),
+            let page = match tokio::time::timeout(rem, spool.pending_messages_for(user_id, &filter))
+                .await
+            {
+                Ok(Ok(p)) => p,
+                _ => return (after_id, false),
             };
             let page_len = page.len();
             if let Some(last) = page.last() {
@@ -1225,6 +1287,12 @@ impl ChatContentExtension {
 
         for m in &msgs {
             if client.session_revoked() || client.is_closed() {
+                more = false;
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                more = false;
                 break;
             }
             after_id = m.id;
@@ -1273,8 +1341,9 @@ impl ChatContentExtension {
                 continue;
             }
             let frame = Frame::new(MSG_EVENT.raw(), payload);
+            let write_ceiling = ROLE_WRITE_CEILING.min(rem);
             if server
-                .write_frame_with_ceiling(client, &frame, ROLE_WRITE_CEILING)
+                .write_frame_with_ceiling(client, &frame, write_ceiling)
                 .await
                 .is_err()
             {
@@ -1296,7 +1365,17 @@ impl ChatContentExtension {
                 break;
             }
         }
-        if !delivered_ids.is_empty() && spool.mark_messages_delivered(&delivered_ids).await.is_err()
+        // Always mark delivered every row that was actually written, even if the
+        // delivery budget expired mid-pass (bounded by an independent 5s timeout).
+        if !delivered_ids.is_empty()
+            && !matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    spool.mark_messages_delivered(&delivered_ids),
+                )
+                .await,
+                Ok(Ok(()))
+            )
         {
             return (after_id, false);
         }

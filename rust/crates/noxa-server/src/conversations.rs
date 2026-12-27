@@ -170,29 +170,66 @@ pub fn apply_conversation_calls(c: &mut Conversation, uid: &str, calls: &[CallSe
 
 /// Tracks recent leave/remove revocations so queued typing/read events cannot
 /// reach a departed member (`conversationActivityRevocations`).
-#[derive(Default)]
 pub struct ConversationActivityRevocations {
-    revoked: Mutex<HashMap<String, Instant>>,
+    inner: Mutex<ConversationActivityRevocationsInner>,
+}
+
+struct ConversationActivityRevocationsInner {
+    revoked: HashMap<String, Instant>,
+    last_cleanup: Instant,
+}
+
+const CONVERSATION_TRACKER_SOFT_LIMIT: usize = 2048;
+const CONVERSATION_TRACKER_HARD_LIMIT: usize = 8192;
+
+impl Default for ConversationActivityRevocations {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConversationActivityRevocations {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(ConversationActivityRevocationsInner {
+                revoked: HashMap::new(),
+                last_cleanup: Instant::now(),
+            }),
+        }
     }
 
     pub fn revoke(&self, uid: &str, group: &str, now: Instant) {
-        let mut map = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, &mut at| {
-            now.saturating_duration_since(at) <= CONVERSATION_ACTIVITY_REVOCATION_WINDOW
-        });
-        map.insert(conversation_access_key(uid, group), now);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let need_sweep = inner.revoked.len() >= CONVERSATION_TRACKER_HARD_LIMIT
+            || (inner.revoked.len() > CONVERSATION_TRACKER_SOFT_LIMIT
+                && now.saturating_duration_since(inner.last_cleanup) >= Duration::from_secs(10));
+        if need_sweep {
+            inner.revoked.retain(|_, &mut at| {
+                now.saturating_duration_since(at) <= CONVERSATION_ACTIVITY_REVOCATION_WINDOW
+            });
+            inner.last_cleanup = now;
+        }
+        let key = conversation_access_key(uid, group);
+        if !inner.revoked.contains_key(&key)
+            && inner.revoked.len() >= CONVERSATION_TRACKER_HARD_LIMIT
+            && let Some(oldest) = inner
+                .revoked
+                .iter()
+                .min_by_key(|(_, at)| *at)
+                .map(|(k, _)| k.clone())
+        {
+            inner.revoked.remove(&oldest);
+        }
+        inner.revoked.insert(key, now);
     }
 
     #[must_use]
     pub fn recent(&self, uid: &str, group: &str, now: Instant) -> bool {
-        let map = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&conversation_access_key(uid, group))
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .revoked
+            .get(&conversation_access_key(uid, group))
             .is_some_and(|&at| {
                 now.saturating_duration_since(at) <= CONVERSATION_ACTIVITY_REVOCATION_WINDOW
             })
@@ -228,21 +265,32 @@ fn now_unix_millis() -> i64 {
 
 /// Short-lived positive membership cache with monotonic revocation epoch
 /// (`conversationFileAccess` in `conversation_files.go`).
-#[derive(Default)]
 pub struct ConversationFileAccess {
     inner: Mutex<ConversationFileAccessInner>,
 }
 
-#[derive(Default)]
 struct ConversationFileAccessInner {
     granted: HashMap<String, Instant>,
     revocations: u64,
+    last_cleanup: Instant,
+}
+
+impl Default for ConversationFileAccess {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConversationFileAccess {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(ConversationFileAccessInner {
+                granted: HashMap::new(),
+                revocations: 0,
+                last_cleanup: Instant::now(),
+            }),
+        }
     }
 
     #[must_use]
@@ -267,11 +315,26 @@ impl ConversationFileAccess {
         if epoch != inner.revocations {
             return;
         }
-        inner.granted.retain(|_, &mut expiry| now < expiry);
-        inner.granted.insert(
-            conversation_access_key(uid, group),
-            now + CONVERSATION_FILE_ACCESS_TTL,
-        );
+        let need_sweep = inner.granted.len() >= CONVERSATION_TRACKER_HARD_LIMIT
+            || (inner.granted.len() > CONVERSATION_TRACKER_SOFT_LIMIT
+                && now.saturating_duration_since(inner.last_cleanup) >= Duration::from_secs(10));
+        if need_sweep {
+            inner.granted.retain(|_, &mut expiry| now < expiry);
+            inner.last_cleanup = now;
+        }
+        let key = conversation_access_key(uid, group);
+        if !inner.granted.contains_key(&key)
+            && inner.granted.len() >= CONVERSATION_TRACKER_HARD_LIMIT
+            && let Some(oldest) = inner
+                .granted
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+        {
+            inner.granted.remove(&oldest);
+        }
+        let expiry = now.checked_add(CONVERSATION_FILE_ACCESS_TTL).unwrap_or(now);
+        inner.granted.insert(key, expiry);
     }
 
     pub fn revoke(&self, uid: &str, group: &str) {
@@ -395,7 +458,10 @@ impl ChatContentExtension {
                 )
                 .await;
         }
-        if !is_read && req.action != "mark_read" && !server.chat_rate.allow(&uid, Instant::now()) {
+        if !is_read
+            && req.action != "mark_read"
+            && let Err(retry) = server.chat_rate.allow_with_retry(&uid, Instant::now())
+        {
             return server
                 .write_message(
                     client,
@@ -404,7 +470,7 @@ impl ChatContentExtension {
                         code: ERR_CODE_MALFORMED,
                         message: "group rate limit exceeded".to_string(),
                         origin_type: origin.raw(),
-                        retry_after_ms: 1000,
+                        retry_after_ms: retry.as_millis().clamp(1, i64::MAX as u128) as i64,
                         ..Default::default()
                     },
                 )
@@ -974,6 +1040,16 @@ impl ChatContentExtension {
         }
         let mutation = !matches!(req.action.as_str(), "list" | "get" | "history" | "state");
         if mutation {
+            if client.rules_blocked() {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        "accept the server rules before continuing",
+                    )
+                    .await;
+            }
             if client.user_id() <= 0 {
                 return server
                     .send_error_for(

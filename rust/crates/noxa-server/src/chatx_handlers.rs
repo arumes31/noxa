@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -34,9 +34,9 @@ use crate::chat_handlers::{
     ERR_PLAINTEXT_CHAT, MAX_CHAT_BYTES, MAX_CLIENT_MSG_ID_BYTES, MAX_UNIQUE_ID_BYTES,
     wire_event_envelope,
 };
-use crate::chat_keys::ChatKeyError;
+use crate::chat_keys::{ChatKeyError, MAX_KEYS_PER_RESPONSE};
 use crate::content_ext::ChatContentExtension;
-use crate::content_store::{ContentStoreError, decode_asset_image};
+use crate::content_store::{ContentStoreError, decode_asset_image_bounded};
 use crate::hub::{
     Client, DispatchError, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
     ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, EVENT_ANNOUNCEMENT, EVENT_CHAT,
@@ -63,7 +63,10 @@ pub const EVENT_EMOJI_RENAMED: &str = "emoji_renamed";
 pub const CHAT_FILTERS_KEY: &str = "chat_filters";
 
 const TRACKER_SOFT_LIMIT: usize = 10_000;
+const TRACKER_HARD_LIMIT: usize = 50_000;
 const TYPING_TRACKER_MAX_KEYS: usize = 50_000;
+/// Caps slow-mode window so `Instant::checked_add` can never overflow/panic.
+const MAX_SLOW_MODE_SECONDS: u64 = 86_400;
 
 // --- Trackers: Anti-Spam, Slow Mode, Typing ---
 
@@ -118,6 +121,23 @@ impl SpamTracker {
             });
             inner.last_cleanup = now;
         }
+        if !inner.recent.contains_key(uid) && inner.recent.len() >= TRACKER_HARD_LIMIT {
+            inner.recent.retain(|_, entries| {
+                entries
+                    .last()
+                    .is_some_and(|e| now.saturating_duration_since(e.at) <= window)
+            });
+            inner.last_cleanup = now;
+            if inner.recent.len() >= TRACKER_HARD_LIMIT
+                && let Some(oldest_uid) = inner
+                    .recent
+                    .iter()
+                    .min_by_key(|(_, entries)| entries.last().map(|e| e.at).unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+            {
+                inner.recent.remove(&oldest_uid);
+            }
+        }
         let entries = inner.recent.entry(uid.to_string()).or_default();
         entries.retain(|e| now.saturating_duration_since(e.at) <= window);
         let mut same = 0usize;
@@ -129,12 +149,17 @@ impl SpamTracker {
                 same += 1;
             }
         }
+        // Reject BEFORE recording so retrying a rejected spam message with the
+        // same client_msg_id cannot bypass the filter.
+        if same >= 2 {
+            return true;
+        }
         entries.push(SpamEntry {
             sum,
             at: now,
             client_msg_id: client_msg_id.to_string(),
         });
-        same >= 2
+        false
     }
 }
 
@@ -171,24 +196,15 @@ impl SlowReservation<'_> {
     }
 
     fn complete(&self, stored: bool) {
-        let mut inner = self.tracker.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let sends = inner.sends_mut(&self.uid, now);
-        if stored {
-            sends.insert(
-                self.channel_id,
-                SlowSend {
-                    at: now,
-                    until: now + Duration::from_secs(self.seconds),
-                    client_msg_id: self.client_msg_id.clone(),
-                    pending: false,
-                },
-            );
-        } else if let Some(prev) = self.prev.clone() {
-            sends.insert(self.channel_id, prev);
-        } else {
-            sends.remove(&self.channel_id);
-        }
+        complete_slow_reservation(
+            self.tracker,
+            &self.uid,
+            self.channel_id,
+            self.seconds,
+            &self.client_msg_id,
+            self.prev.as_ref(),
+            stored,
+        );
     }
 }
 
@@ -197,6 +213,80 @@ impl Drop for SlowReservation<'_> {
         if !self.finished {
             self.complete(false);
         }
+    }
+}
+
+/// Owned variant of [`SlowReservation`] holding an `Arc<SlowTracker>` so
+/// reservations can cross closure/transaction boundaries (e.g. webhooks).
+pub struct OwnedSlowReservation {
+    tracker: Arc<SlowTracker>,
+    uid: String,
+    channel_id: i64,
+    seconds: u64,
+    client_msg_id: String,
+    prev: Option<SlowSend>,
+    finished: bool,
+}
+
+impl OwnedSlowReservation {
+    pub fn finish(mut self, stored: bool) {
+        complete_slow_reservation(
+            &self.tracker,
+            &self.uid,
+            self.channel_id,
+            self.seconds,
+            &self.client_msg_id,
+            self.prev.as_ref(),
+            stored,
+        );
+        self.finished = true;
+    }
+}
+
+impl Drop for OwnedSlowReservation {
+    fn drop(&mut self) {
+        if !self.finished {
+            complete_slow_reservation(
+                &self.tracker,
+                &self.uid,
+                self.channel_id,
+                self.seconds,
+                &self.client_msg_id,
+                self.prev.as_ref(),
+                false,
+            );
+        }
+    }
+}
+
+fn complete_slow_reservation(
+    tracker: &SlowTracker,
+    uid: &str,
+    channel_id: i64,
+    seconds: u64,
+    client_msg_id: &str,
+    prev: Option<&SlowSend>,
+    stored: bool,
+) {
+    let mut inner = tracker.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let window = Duration::from_secs(seconds.min(MAX_SLOW_MODE_SECONDS));
+    let until = now.checked_add(window).unwrap_or(now);
+    let sends = inner.sends_mut(uid, now);
+    if stored {
+        sends.insert(
+            channel_id,
+            SlowSend {
+                at: now,
+                until,
+                client_msg_id: client_msg_id.to_string(),
+                pending: false,
+            },
+        );
+    } else if let Some(prev) = prev.cloned() {
+        sends.insert(channel_id, prev);
+    } else {
+        sends.remove(&channel_id);
     }
 }
 
@@ -221,6 +311,23 @@ impl SlowTrackerInner {
             });
             self.last_cleanup = now;
         }
+        if !self.last.contains_key(uid) && self.last.len() >= TRACKER_HARD_LIMIT {
+            self.last.retain(|_, sends| {
+                sends.retain(|_, send| send.pending || now < send.until);
+                !sends.is_empty()
+            });
+            self.last_cleanup = now;
+            if self.last.len() >= TRACKER_HARD_LIMIT
+                && let Some(evict_uid) = self
+                    .last
+                    .iter()
+                    .filter(|(_, sends)| sends.values().all(|s| !s.pending))
+                    .min_by_key(|(_, sends)| sends.values().map(|s| s.until).max().unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+            {
+                self.last.remove(&evict_uid);
+            }
+        }
         self.last.entry(uid.to_string()).or_default()
     }
 }
@@ -242,18 +349,17 @@ impl SlowTracker {
         }
     }
 
-    /// Claims the user's slow-mode slot while a send is validated and stored.
-    /// Returns `Err(wait_remaining)` if throttled, or `Ok(reservation)`.
-    pub fn reserve(
+    fn reserve_inner(
         &self,
         uid: &str,
         channel_id: i64,
         seconds: u64,
         client_msg_id: &str,
         now: Instant,
-    ) -> Result<SlowReservation<'_>, Duration> {
+    ) -> Result<(u64, Option<SlowSend>), Duration> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let window = Duration::from_secs(seconds);
+        let clamped = seconds.min(MAX_SLOW_MODE_SECONDS);
+        let window = Duration::from_secs(clamped);
         if let Some(prev) = inner.last.get(uid).and_then(|m| m.get(&channel_id)) {
             if prev.pending {
                 return Err(window);
@@ -265,21 +371,57 @@ impl SlowTracker {
                 }
             }
         }
+        let until = now.checked_add(window).unwrap_or(now);
         let sends = inner.sends_mut(uid, now);
         let prev = sends.insert(
             channel_id,
             SlowSend {
                 at: now,
-                until: now + window,
+                until,
                 client_msg_id: client_msg_id.to_string(),
                 pending: true,
             },
         );
+        Ok((clamped, prev))
+    }
+
+    /// Claims the user's slow-mode slot while a send is validated and stored.
+    /// Returns `Err(wait_remaining)` if throttled, or `Ok(reservation)`.
+    pub fn reserve(
+        &self,
+        uid: &str,
+        channel_id: i64,
+        seconds: u64,
+        client_msg_id: &str,
+        now: Instant,
+    ) -> Result<SlowReservation<'_>, Duration> {
+        let (clamped, prev) = self.reserve_inner(uid, channel_id, seconds, client_msg_id, now)?;
         Ok(SlowReservation {
             tracker: self,
             uid: uid.to_string(),
             channel_id,
-            seconds,
+            seconds: clamped,
+            client_msg_id: client_msg_id.to_string(),
+            prev,
+            finished: false,
+        })
+    }
+
+    /// Owned variant of [`Self::reserve`] for closures and async transactions.
+    pub fn reserve_owned(
+        self: &Arc<Self>,
+        uid: &str,
+        channel_id: i64,
+        seconds: u64,
+        client_msg_id: &str,
+        now: Instant,
+    ) -> Result<OwnedSlowReservation, Duration> {
+        let (clamped, prev) = self.reserve_inner(uid, channel_id, seconds, client_msg_id, now)?;
+        Ok(OwnedSlowReservation {
+            tracker: Arc::clone(self),
+            uid: uid.to_string(),
+            channel_id,
+            seconds: clamped,
             client_msg_id: client_msg_id.to_string(),
             prev,
             finished: false,
@@ -361,6 +503,7 @@ pub(crate) struct ChatFilterCacheState {
     pub loaded: bool,
     pub from_config: bool,
     pub filters: ChatFilters,
+    pub generation: u64,
 }
 
 impl Default for ChatFilterCache {
@@ -467,9 +610,15 @@ pub fn link_hosts(body: &str) -> Vec<String> {
     let mut i = 0;
     while i < bytes.len() {
         let rest = &body[i..];
-        let scheme_len = if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://") {
+        let scheme_len = if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
             7
-        } else if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://") {
+        } else if rest
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
             8
         } else {
             i += rest.chars().next().map_or(1, char::len_utf8);
@@ -477,7 +626,28 @@ pub fn link_hosts(body: &str) -> Vec<String> {
         };
         let after_scheme = &rest[scheme_len..];
         let mut end = 0usize;
-        for ch in after_scheme.chars() {
+        // Handle IPv6 bracketed literals like `http://[::1]:8080/x` without
+        // stopping at the closing `]` (matching Go's linkURLRe).
+        if let Some(after_bracket) = after_scheme.strip_prefix('[') {
+            end = 1;
+            let mut closed = false;
+            for ch in after_bracket.chars() {
+                if ch == ']' {
+                    end += 1;
+                    closed = true;
+                    break;
+                }
+                if ch.is_ascii_hexdigit() || matches!(ch, ':' | '.' | '%') {
+                    end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if !closed {
+                end = 0;
+            }
+        }
+        for ch in after_scheme[end..].chars() {
             if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | ']' | ')' | '}') {
                 break;
             }
@@ -488,7 +658,10 @@ pub fn link_hosts(body: &str) -> Vec<String> {
             continue;
         }
         let raw_url = &rest[..scheme_len + end];
-        match Url::parse(raw_url) {
+        // Strip trailing prose punctuation (commas, periods, exclamation marks,
+        // semicolons) so `https://blocked.example, look` matches `blocked.example`.
+        let trimmed_url = raw_url.trim_end_matches([',', ';', '!', '?', '.']);
+        match Url::parse(trimmed_url) {
             Ok(parsed) => {
                 let host = parsed.host_str().unwrap_or("");
                 hosts.push(canonical_link_host(host));
@@ -524,8 +697,37 @@ pub fn host_in_list(host: &str, list: &[String]) -> bool {
     false
 }
 
+fn is_unicode_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06DC}'
+            | '\u{06DF}'..='\u{06E4}'
+            | '\u{06E7}'..='\u{06E8}'
+            | '\u{06EA}'..='\u{06ED}'
+            | '\u{0900}'..='\u{0903}'
+            | '\u{093A}'..='\u{094F}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 fn is_mention_token_char(c: char) -> bool {
-    c == '_' || c == '-' || c.is_alphanumeric()
+    c == '_' || c == '-' || c.is_alphanumeric() || is_unicode_combining_mark(c)
 }
 
 /// Reports whether `lower_body` (already lowercased) contains `@nickname` as a
@@ -651,7 +853,7 @@ impl ChatContentExtension {
         let Some(chat_store) = self.chat_store.as_ref() else {
             return (self.config_filters(server), true);
         };
-        {
+        let observed_gen = {
             let st = self
                 .chat_filters
                 .state
@@ -660,7 +862,8 @@ impl ChatContentExtension {
             if st.loaded {
                 return (st.filters.clone(), st.from_config);
             }
-        }
+            st.generation
+        };
         let Ok((raw, _)) = chat_store.get_server_setting(CHAT_FILTERS_KEY).await else {
             return (self.config_filters(server), true);
         };
@@ -677,9 +880,11 @@ impl ChatContentExtension {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        st.filters = filters.clone();
-        st.from_config = from_config;
-        st.loaded = true;
+        if st.generation == observed_gen && !st.loaded {
+            st.filters = filters.clone();
+            st.from_config = from_config;
+            st.loaded = true;
+        }
         (filters, from_config)
     }
 
@@ -691,6 +896,7 @@ impl ChatContentExtension {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         st.loaded = false;
+        st.generation = st.generation.wrapping_add(1);
     }
 
     /// Runs the word filter and link blacklist/whitelist against `body`.
@@ -1060,11 +1266,25 @@ impl ChatContentExtension {
         } else {
             channel_id.to_string()
         };
+        let push_targets: Vec<String> = if self.extra_hooks.is_some() {
+            let mut set = HashSet::new();
+            for u in &mentions {
+                set.insert(u.clone());
+            }
+            for u in &role_mentions {
+                set.insert(u.clone());
+            }
+            set.remove(&uid);
+            set.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let sender_nick = client.nickname();
         let chat = ChatBroadcast {
             channel_id: channel_id_str,
             from_client_id: client.id(),
             from_unique_id: uid,
-            from: client.nickname(),
+            from: sender_nick.clone(),
             text: body_enc,
             enc: true,
             key_id,
@@ -1081,6 +1301,18 @@ impl ChatContentExtension {
         server
             .metrics_sink()
             .inc_chat_message(if channel_id == 0 { "global" } else { "channel" });
+        if !push_targets.is_empty()
+            && let Some(hooks) = self.extra_hooks.as_ref()
+        {
+            let tag = if channel_id == 0 {
+                "global".to_string()
+            } else {
+                format!("channel:{channel_id}")
+            };
+            for target_uid in &push_targets {
+                hooks.push_notify(target_uid, "mention", &tag, &sender_nick);
+            }
+        }
         self.acknowledge_chat(server, client, msg, CHAT_STORED, message_id)
             .await
     }
@@ -1328,6 +1560,7 @@ impl ChatContentExtension {
             st.filters = next.clone();
             st.from_config = false;
             st.loaded = true;
+            st.generation = st.generation.wrapping_add(1);
         }
         if let Some(audit) = server.deps.audit.as_ref() {
             audit_with_detail(
@@ -1540,6 +1773,26 @@ impl ChatContentExtension {
         {
             return server.send_role_error(client, origin, err).await;
         }
+        if msg.key_ids.is_empty() || msg.key_ids.len() > MAX_KEYS_PER_RESPONSE {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "key_ids count must be 1..64",
+                )
+                .await;
+        }
+        if !server.chat_rate.allow(&client.unique_id(), Instant::now()) {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "chat rate limit exceeded \u{2014} slow down",
+                )
+                .await;
+        }
         if !self.scope_readable(server, client, msg.channel_id) {
             return server
                 .send_error_for(
@@ -1622,6 +1875,16 @@ impl ChatContentExtension {
                 )
                 .await;
         };
+        if client.rules_blocked() {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_PERMISSION_DENIED,
+                    "accept the server rules before continuing",
+                )
+                .await;
+        }
         if !msg.enc {
             return server
                 .send_error_for(
@@ -1637,7 +1900,10 @@ impl ChatContentExtension {
                 .send_error_for(client, origin, ERR_CODE_MALFORMED, "message too large")
                 .await;
         }
-        if !server.chat_rate.allow(&client.unique_id(), Instant::now()) {
+        if let Err(retry) = server
+            .chat_rate
+            .allow_with_retry(&client.unique_id(), Instant::now())
+        {
             return server
                 .write_message(
                     client,
@@ -1646,7 +1912,7 @@ impl ChatContentExtension {
                         code: ERR_CODE_MALFORMED,
                         message: "chat rate limit exceeded".to_string(),
                         origin_type: origin.raw(),
-                        retry_after_ms: 1000,
+                        retry_after_ms: retry.as_millis().clamp(1, i64::MAX as u128) as i64,
                         ..Default::default()
                     },
                 )
@@ -1864,6 +2130,16 @@ impl ChatContentExtension {
                 )
                 .await;
         };
+        if client.rules_blocked() {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_PERMISSION_DENIED,
+                    "accept the server rules before continuing",
+                )
+                .await;
+        }
         let stored = match chat_store.get_chat_message(msg.message_id).await {
             Ok(m) => m,
             Err(_) => {
@@ -1979,11 +2255,14 @@ impl ChatContentExtension {
                 .await;
         };
         if msg.pinned {
-            let stored = chat_store
-                .get_chat_message(msg.message_id)
-                .await
-                .ok()
-                .flatten();
+            let stored = match chat_store.get_chat_message(msg.message_id).await {
+                Ok(m) => m,
+                Err(_) => {
+                    return server
+                        .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "pin failed")
+                        .await;
+                }
+            };
             let Some(stored) = stored.filter(|m| m.deleted_at.is_none()) else {
                 return server
                     .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "message not found")
@@ -2189,12 +2468,25 @@ impl ChatContentExtension {
                 )
                 .await;
         };
+        if client.rules_blocked() {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_PERMISSION_DENIED,
+                    "accept the server rules before continuing",
+                )
+                .await;
+        }
         if msg.emoji.is_empty() || msg.emoji.chars().count() > 32 {
             return server
                 .send_error_for(client, origin, ERR_CODE_MALFORMED, "invalid emoji")
                 .await;
         }
-        if !server.chat_rate.allow(&client.unique_id(), Instant::now()) {
+        if let Err(retry) = server
+            .chat_rate
+            .allow_with_retry(&client.unique_id(), Instant::now())
+        {
             return server
                 .write_message(
                     client,
@@ -2203,7 +2495,7 @@ impl ChatContentExtension {
                         code: ERR_CODE_MALFORMED,
                         message: "chat rate limit exceeded".to_string(),
                         origin_type: origin.raw(),
-                        retry_after_ms: 1000,
+                        retry_after_ms: retry.as_millis().clamp(1, i64::MAX as u128) as i64,
                         ..Default::default()
                     },
                 )
@@ -2429,10 +2721,15 @@ impl ChatContentExtension {
                 )
                 .await;
         }
+        let evaluator = match server.require_role_session(client) {
+            Ok(e) => e,
+            Err(err) => return server.send_role_error(client, origin, err).await,
+        };
         self.ack_spooled(client, &msg.to_unique_id, &msg.client_msg_id)
             .await;
         self.relay_receipt(
             server,
+            &evaluator,
             client,
             origin,
             &msg.to_unique_id,
@@ -2485,6 +2782,10 @@ impl ChatContentExtension {
                 )
                 .await;
         }
+        let evaluator = match server.require_role_session(client) {
+            Ok(e) => e,
+            Err(err) => return server.send_role_error(client, origin, err).await,
+        };
         if !msg.to_unique_id.is_empty()
             && let Some(hooks) = self.extra_hooks.as_ref()
         {
@@ -2499,6 +2800,7 @@ impl ChatContentExtension {
         }
         self.relay_receipt(
             server,
+            &evaluator,
             client,
             origin,
             &msg.to_unique_id,
@@ -2508,19 +2810,17 @@ impl ChatContentExtension {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn relay_receipt(
         &self,
         server: &TcpServer,
+        evaluator: &RoleEvaluator,
         client: &Client,
         origin: MessageType,
         to_unique_id: &str,
         event_type: &str,
         client_msg_id: &str,
     ) -> Result<(), DispatchError> {
-        let evaluator = match server.require_role_session(client) {
-            Ok(e) => e,
-            Err(err) => return server.send_role_error(client, origin, err).await,
-        };
         let Some(bc) = server.deps.broadcast.as_ref() else {
             return server
                 .send_error_for(
@@ -2534,7 +2834,7 @@ impl ChatContentExtension {
         if client.user_id() == 0
             && client.device_id().is_empty()
             && to_unique_id != client.unique_id()
-            && !self.guest_shares_scope(server, &evaluator, client, to_unique_id)
+            && !self.guest_shares_scope(server, evaluator, client, to_unique_id)
         {
             return Ok(());
         }
@@ -2589,7 +2889,7 @@ impl ChatContentExtension {
                 )
                 .await;
         }
-        let (raw, ext, _) = match decode_asset_image(&msg.data_base64) {
+        let (raw, ext, _) = match decode_asset_image_bounded(msg.data_base64.clone()).await {
             Ok(img) => img,
             Err(err) => {
                 return server
@@ -2602,9 +2902,15 @@ impl ChatContentExtension {
                 .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "emoji write failed")
                 .await;
         };
-        let file_name = match assets.write_image("emojis", &msg.name, ext, &raw) {
-            Ok(name) => name,
-            Err(_) => {
+        let assets_arc = Arc::clone(assets);
+        let name_owned = msg.name.clone();
+        let file_name = match tokio::task::spawn_blocking(move || {
+            assets_arc.write_image("emojis", &name_owned, ext, &raw)
+        })
+        .await
+        {
+            Ok(Ok(name)) => name,
+            _ => {
                 return server
                     .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "emoji write failed")
                     .await;
@@ -2666,14 +2972,18 @@ impl ChatContentExtension {
                 .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "emoji delete failed")
                 .await;
         };
-        match assets.remove_image("emojis", &msg.name) {
-            Ok(_) => {}
-            Err(ContentStoreError::NotFound) => {
+        let assets_arc = Arc::clone(assets);
+        let name_owned = msg.name.clone();
+        match tokio::task::spawn_blocking(move || assets_arc.remove_image("emojis", &name_owned))
+            .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(ContentStoreError::NotFound)) => {
                 return server
                     .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "emoji not found")
                     .await;
             }
-            Err(_) => {
+            _ => {
                 return server
                     .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "emoji delete failed")
                     .await;
@@ -2741,14 +3051,21 @@ impl ChatContentExtension {
                 .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "emoji rename failed")
                 .await;
         };
-        let file_name = match assets.rename_image("emojis", &msg.name, &msg.new_name) {
-            Ok(name) => name,
-            Err(ContentStoreError::NotFound) => {
+        let assets_arc = Arc::clone(assets);
+        let name_owned = msg.name.clone();
+        let new_name_owned = msg.new_name.clone();
+        let file_name = match tokio::task::spawn_blocking(move || {
+            assets_arc.rename_image("emojis", &name_owned, &new_name_owned)
+        })
+        .await
+        {
+            Ok(Ok(name)) => name,
+            Ok(Err(ContentStoreError::NotFound)) => {
                 return server
                     .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "emoji not found")
                     .await;
             }
-            Err(ContentStoreError::AlreadyExists) => {
+            Ok(Err(ContentStoreError::AlreadyExists)) => {
                 return server
                     .send_error_for(
                         client,
@@ -2758,7 +3075,7 @@ impl ChatContentExtension {
                     )
                     .await;
             }
-            Err(_) => {
+            _ => {
                 return server
                     .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "emoji rename failed")
                     .await;
@@ -2797,17 +3114,24 @@ impl ChatContentExtension {
         &self,
         server: &TcpServer,
         client: &Client,
+        origin: MessageType,
     ) -> Result<(), DispatchError> {
+        if let Err(err) = server.require_role_session(client) {
+            return server.send_role_error(client, origin, err).await;
+        }
         let mut emojis = Vec::new();
-        if let Some(assets) = self.emoji_store.as_ref()
-            && let Ok(images) = assets.list_images("emojis")
-        {
-            for image in images {
-                if valid_emoji_name(&image.base) {
-                    emojis.push(EmojiEntry {
-                        name: image.base,
-                        file_name: image.file_name,
-                    });
+        if let Some(assets) = self.emoji_store.as_ref() {
+            let assets_arc = Arc::clone(assets);
+            if let Ok(Ok(images)) =
+                tokio::task::spawn_blocking(move || assets_arc.list_images("emojis")).await
+            {
+                for image in images {
+                    if valid_emoji_name(&image.base) {
+                        emojis.push(EmojiEntry {
+                            name: image.base,
+                            file_name: image.file_name,
+                        });
+                    }
                 }
             }
         }
@@ -2841,25 +3165,33 @@ impl ChatContentExtension {
                     .await;
             }
         };
+        if let Err(err) = server.require_role_session(client) {
+            return server.send_role_error(client, origin, err).await;
+        }
         if !valid_emoji_name(&msg.name) {
             return server
                 .send_error_for(client, origin, ERR_CODE_MALFORMED, "invalid emoji name")
                 .await;
         }
-        if let Some(assets) = self.emoji_store.as_ref()
-            && let Ok((raw, info)) = assets.read_image("emojis", &msg.name)
-        {
-            return server
-                .write_message(
-                    client,
-                    MSG_EMOJI_DATA,
-                    &EmojiData {
-                        name: msg.name,
-                        data_base64: BASE64_STANDARD.encode(raw),
-                        content_type: info.content_type,
-                    },
-                )
-                .await;
+        if let Some(assets) = self.emoji_store.as_ref() {
+            let assets_arc = Arc::clone(assets);
+            let name_owned = msg.name.clone();
+            if let Ok(Ok((raw, info))) =
+                tokio::task::spawn_blocking(move || assets_arc.read_image("emojis", &name_owned))
+                    .await
+            {
+                return server
+                    .write_message(
+                        client,
+                        MSG_EMOJI_DATA,
+                        &EmojiData {
+                            name: msg.name,
+                            data_base64: BASE64_STANDARD.encode(raw),
+                            content_type: info.content_type,
+                        },
+                    )
+                    .await;
+            }
         }
         server
             .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "emoji not found")

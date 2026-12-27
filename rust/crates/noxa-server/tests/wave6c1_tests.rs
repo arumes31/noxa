@@ -47,19 +47,21 @@ use noxa_netproto::{
 use noxa_rules::Pending as RulesPending;
 use noxa_server::{
     AuditStore, AuthBackend, BACKFILL_MARKER, BackendError, BanWriteStore, ChannelInviteStore,
-    ChatContentExtension, ChatKeyError, ChatKeyManager, ChatKeySealer, ChatStore,
+    ChatContentExtension, ChatFilters, ChatKeyError, ChatKeyManager, ChatKeySealer, ChatStore,
     CompositeExtensionDispatcher, ContentServerHooks, ContentStoreError, ConversationStore, Deps,
     DiscussionStore, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
-    ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, ExtensionDispatcher, GLOBAL_CHAT_SCOPE,
-    InMemoryEmojiAssetStore, IncomingWebhookProcessor, IncomingWebhookRequest, PollStore,
-    RoleAuthorityBackend, RulesBackend, ScopeKeyStore, SpoolStore, StaticRoleAuthority, TcpServer,
-    WebhookAuthorizeFn, WebhookStore, apply_conversation_calls, ban_expiration,
-    ban_expiration_millis, box_open_anonymous, canonical_conversation_id, canonical_dm_key,
-    canonical_link_host, conversation_folder_id, conversation_folder_reserved,
-    encrypt_legacy_chat_history, extract_role_mention_ids, filter_conversation_folders,
-    generate_x25519_keypair, guest_ban_ip, hide_foreign_sealed_files, host_in_list, link_hosts,
-    mentions_nickname, open_scope_body, read_frame_limit_async, seal_scope_body,
-    strip_attachment_refs, valid_conversation_attachment_name, valid_emoji_name,
+    ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, EVENT_CONVERSATION_TYPING, EmojiAssetStore,
+    ExtensionDispatcher, FsEmojiAssetStore, GLOBAL_CHAT_SCOPE, InMemoryEmojiAssetStore,
+    IncomingWebhookProcessor, IncomingWebhookRequest, MAX_IMAGE_BYTES, MAX_KEYS_PER_RESPONSE,
+    PollStore, RoleAuthorityBackend, RulesBackend, ScopeKeyStore, SlowTracker, SpamTracker,
+    SpoolStore, StaticRoleAuthority, TcpServer, WebhookAuthorizeFn, WebhookStore,
+    apply_conversation_calls, ban_expiration, ban_expiration_millis, body_digest,
+    box_open_anonymous, canonical_conversation_id, canonical_dm_key, canonical_link_host,
+    conversation_folder_id, conversation_folder_reserved, decode_asset_image,
+    encrypt_legacy_chat_history, event_envelope, extract_role_mention_ids,
+    filter_conversation_folders, generate_x25519_keypair, guest_ban_ip, hide_foreign_sealed_files,
+    host_in_list, link_hosts, mentions_nickname, open_scope_body, read_frame_limit_async,
+    seal_scope_body, strip_attachment_refs, valid_conversation_attachment_name, valid_emoji_name,
     validate_webhook_resolved_ip, validate_webhook_url,
 };
 use noxa_state::{Channel, Client as StateClient, Manager as StateManager};
@@ -802,12 +804,36 @@ impl PollStore for FakeChatAndContentStore {
 #[async_trait]
 impl WebhookStore for FakeChatAndContentStore {
     async fn authenticate_webhook(&self, id: i64, hash: &[u8]) -> Result<bool, ContentStoreError> {
-        Ok(self
-            .webhooks
-            .lock()
-            .unwrap()
-            .get(&id)
-            .is_some_and(|h| h.hash.as_slice() == hash))
+        Ok(self.lookup_webhook(id, hash).await?.is_some())
+    }
+
+    async fn lookup_webhook(
+        &self,
+        id: i64,
+        hash: &[u8],
+    ) -> Result<Option<WebhookIdentity>, ContentStoreError> {
+        let hooks = self.webhooks.lock().unwrap();
+        let Some(h) = hooks.get(&id) else {
+            return Ok(None);
+        };
+        if h.hash.as_slice() != hash {
+            return Ok(None);
+        }
+        let now = OffsetDateTime::now_utc();
+        let (count, reset) = if now > h.rate_reset {
+            (0, now + time::Duration::seconds(3))
+        } else {
+            (h.rate_count, h.rate_reset)
+        };
+        Ok(Some(WebhookIdentity {
+            id: h.id,
+            channel_id: h.channel_id,
+            creator_id: h.creator_id,
+            creator_uid: h.creator_uid.clone(),
+            name: h.name.clone(),
+            rate_remaining: (WEBHOOK_RATE_LIMIT - count).max(0),
+            rate_reset: reset,
+        }))
     }
 
     async fn manage_webhook(
@@ -866,14 +892,15 @@ impl WebhookStore for FakeChatAndContentStore {
         id: i64,
         hash: &[u8],
         authorize: WebhookAuthorizeFn,
-    ) -> Result<(WebhookIdentity, i64, String, u32), ContentStoreError> {
+    ) -> Result<(WebhookIdentity, i64, String, u32), noxa_server::content_store::WebhookDeliveryError>
+    {
         let hook_ident = {
             let mut hooks = self.webhooks.lock().unwrap();
             let Some(h) = hooks.get_mut(&id) else {
-                return Err(ContentStoreError::WebhookDenied);
+                return Err(Box::new((ContentStoreError::WebhookDenied, None)));
             };
             if h.hash.as_slice() != hash {
-                return Err(ContentStoreError::WebhookDenied);
+                return Err(Box::new((ContentStoreError::WebhookDenied, None)));
             }
             let now = OffsetDateTime::now_utc();
             if now > h.rate_reset {
@@ -881,7 +908,16 @@ impl WebhookStore for FakeChatAndContentStore {
                 h.rate_reset = now + time::Duration::seconds(3);
             }
             if h.rate_count >= WEBHOOK_RATE_LIMIT {
-                return Err(ContentStoreError::WebhookRate);
+                let rate_ident = WebhookIdentity {
+                    id: h.id,
+                    channel_id: h.channel_id,
+                    creator_id: h.creator_id,
+                    creator_uid: h.creator_uid.clone(),
+                    name: h.name.clone(),
+                    rate_remaining: 0,
+                    rate_reset: h.rate_reset,
+                };
+                return Err(Box::new((ContentStoreError::WebhookRate, Some(rate_ident))));
             }
             h.rate_count += 1;
             WebhookIdentity {
@@ -894,7 +930,10 @@ impl WebhookStore for FakeChatAndContentStore {
                 rate_reset: h.rate_reset,
             }
         };
-        let (body, key_id) = authorize(&hook_ident)?;
+        let (body, key_id) = match authorize(&hook_ident) {
+            Ok(pair) => pair,
+            Err(err) => return Err(Box::new((err, Some(hook_ident)))),
+        };
         let (msg_id, _) = self
             .store_chat_message(
                 hook_ident.channel_id,
@@ -905,7 +944,8 @@ impl WebhookStore for FakeChatAndContentStore {
                 0,
                 "",
             )
-            .await?;
+            .await
+            .map_err(|e| Box::new((e, Some(hook_ident.clone()))))?;
         Ok((hook_ident, msg_id, body, key_id))
     }
 }
@@ -1555,6 +1595,15 @@ fn default_policy() -> RolePolicy {
 }
 
 fn make_harness(rules: Option<Arc<dyn RulesBackend>>) -> TestHarness {
+    let mut cfg = Config::default();
+    cfg.chat_rate_msgs = 200;
+    cfg.chat_rate_window_seconds = 3;
+    cfg.chat_max_length = 4096;
+    cfg.health_addr = "127.0.0.1:9090".into();
+    make_harness_with_cfg(rules, cfg)
+}
+
+fn make_harness_with_cfg(rules: Option<Arc<dyn RulesBackend>>, cfg: Config) -> TestHarness {
     let scope_keys = Arc::new(FakeScopeKeyStore::default());
     let kek = make_kek_ring();
     let keys = Arc::new(ChatKeyManager::new(
@@ -1602,12 +1651,6 @@ fn make_harness(rules: Option<Arc<dyn RulesBackend>>) -> TestHarness {
     let audit = Arc::new(FakeAudit::default());
     let authority = Arc::new(StaticRoleAuthority::new(default_policy()));
     let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
-
-    let mut cfg = Config::default();
-    cfg.chat_rate_msgs = 200;
-    cfg.chat_rate_window_seconds = 3;
-    cfg.chat_max_length = 4096;
-    cfg.health_addr = "127.0.0.1:9090".into();
 
     let deps = Deps {
         auth: Some(Arc::clone(&auth) as Arc<dyn AuthBackend>),
@@ -1736,12 +1779,16 @@ async fn send_msg<T: WireEncode>(
     server.dispatch(client, &frame).await.expect("dispatch ok");
 }
 
-// Tiny valid 1x1 PNG bytes for emoji upload tests.
+// Valid 1x1 RGB PNG (signature + IHDR + IDAT + IEND) for emoji upload tests.
 const VALID_PNG_1X1: &[u8] = &[
     0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
-    0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR
+    0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR length + type
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 1x1
-    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, // depth/color/crc
+    0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', // IDAT length + type
+    0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, // zlib data
+    0x18, 0xDD, 0x8D, 0xB0, // IDAT crc
+    0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82, // IEND
 ];
 
 // =========================================================================
@@ -1761,7 +1808,7 @@ async fn chat_keys_mint_seal_rotate_archival_and_delete() {
     // ensure_scope mints generation 1.
     let (gen1, key1) = mgr.ensure_scope(10).await.unwrap();
     assert_eq!(gen1, 1);
-    assert_eq!(mgr.current(10).await.unwrap(), (1, key1));
+    assert_eq!(mgr.current(10).await.unwrap(), (1, key1.clone()));
 
     // Seal & open under gen 1.
     let (used_gen, ct1) = mgr.seal(10, "hello channel").await.unwrap();
@@ -1778,7 +1825,7 @@ async fn chat_keys_mint_seal_rotate_archival_and_delete() {
     assert_eq!(ck.key_id, 1);
     let sealed_raw = BASE64_STANDARD.decode(&ck.sealed_key).unwrap();
     let opened = box_open_anonymous(&sealed_raw, &pub_k, &priv_k).unwrap();
-    assert_eq!(opened.as_slice(), &key1);
+    assert_eq!(opened.as_slice(), key1.as_slice());
 
     // Rotate -> gen 2; gen 1 remains decryptable for history scrollback.
     let (gen2, key2) = mgr.rotate(10).await.unwrap();
@@ -3849,4 +3896,887 @@ impl<T, E: std::fmt::Debug> ResultExt<T> for Result<T, E> {
     fn await_or_ok(self) -> T {
         self.unwrap()
     }
+}
+
+// =========================================================================
+// 13. Wave 6C-1 Code Review Regression Tests (Findings 1-11)
+// =========================================================================
+
+#[tokio::test]
+async fn review_fix_1_webhook_ban_before_commit_policy_order_rate_headers_and_slow_mode() {
+    let mut cfg = Config::default();
+    cfg.chat_rate_msgs = 200;
+    cfg.chat_rate_window_seconds = 3;
+    cfg.chat_word_filter = "forbiddenword".into();
+    cfg.chat_max_length = 20;
+    let h = make_harness_with_cfg(None, cfg);
+    let mut admin = attach_client(&h, "c-admin", "u-1", "Admin", 1, "203.0.113.1:5000", false);
+
+    // Create webhook owned by Admin (u-1) in channel 10.
+    send_msg(
+        &h.server,
+        &admin.client,
+        MSG_WEBHOOK_REQUEST,
+        &WebhookRequest {
+            action: "create".into(),
+            channel_id: 10,
+            id: 0,
+            name: "CI".into(),
+        },
+    )
+    .await;
+    let f = read_next_frame(&mut admin.rx).await;
+    let created: WebhookResult = decode(Some(&f)).unwrap();
+    assert!(created.id > 0);
+    assert_eq!(created.token.len(), 43);
+
+    // Ban the webhook creator u-1.
+    h.auth.bans.lock().unwrap().push(Ban {
+        id: 1,
+        ban_type: 1,
+        value: "u-1".into(),
+        reason: "banned".into(),
+        expires_at: None,
+    });
+
+    let proc = IncomingWebhookProcessor::new();
+    let req_banned_filtered = IncomingWebhookRequest {
+        method: "POST".into(),
+        path: format!("/hooks/{}", created.id),
+        authorization: format!("Bearer {}", created.token),
+        content_type: "application/json".into(),
+        origin: String::new(),
+        remote_addr: "198.51.100.20:12345".into(),
+        body: br#"{"content":"forbiddenword and way longer than 20 bytes!"}"#.to_vec(),
+    };
+    let resp = proc.handle(&h.server, &h.ext, &req_banned_filtered).await;
+    // Must be 401 (not 400) AND must NOT commit a message on single-thread runtime!
+    assert_eq!(resp.status, 401);
+    assert!(
+        h.store.messages.lock().unwrap().is_empty(),
+        "banned creator must never persist webhook message"
+    );
+
+    // Unban creator; now filtered/oversized content returns 400, and trailing-dot localhost fails SSRF.
+    h.auth.bans.lock().unwrap().clear();
+    assert!(validate_webhook_url("http://localhost./hook").is_err());
+    assert!(validate_webhook_url("https://sub.localhost./hook").is_err());
+    let resp_400 = proc.handle(&h.server, &h.ext, &req_banned_filtered).await;
+    assert_eq!(resp_400.status, 400);
+
+    // Exhaust the webhook's 5-per-3s rate window (note 2 rejections above already consumed 2 units).
+    let valid_req = IncomingWebhookRequest {
+        method: "POST".into(),
+        path: format!("/hooks/{}", created.id),
+        authorization: format!("Bearer {}", created.token),
+        content_type: "application/json".into(),
+        origin: String::new(),
+        remote_addr: "198.51.100.21:12345".into(),
+        body: br#"{"content":"deploy ok"}"#.to_vec(),
+    };
+    let mut saw_429 = None;
+    for _ in 0..8 {
+        let r = proc.handle(&h.server, &h.ext, &valid_req).await;
+        if r.status == 429 {
+            saw_429 = Some(r);
+            break;
+        }
+    }
+    let rate_resp = saw_429.expect("webhook rate limit must trigger 429");
+    assert_eq!(
+        rate_resp
+            .headers
+            .get("X-RateLimit-Limit")
+            .map(String::as_str),
+        Some("5")
+    );
+    assert_eq!(
+        rate_resp
+            .headers
+            .get("X-RateLimit-Remaining")
+            .map(String::as_str),
+        Some("0")
+    );
+    assert!(rate_resp.headers.contains_key("X-RateLimit-Reset"));
+    assert!(rate_resp.headers.contains_key("Retry-After"));
+}
+
+#[tokio::test]
+async fn review_fix_2_rotate_key_fail_closed_and_coalescing() {
+    // 1. Fail-closed when authority is unavailable (None).
+    let scope_keys = Arc::new(FakeScopeKeyStore::default());
+    let kek = make_kek_ring();
+    let keys = Arc::new(ChatKeyManager::new(
+        Some(scope_keys.clone()),
+        Some(kek.clone()),
+        None,
+    ));
+    let (g1, _) = keys.ensure_scope(10).await.unwrap();
+    assert_eq!(g1, 1);
+
+    let state = Arc::new(StateManager::new());
+    state.add_channel(Channel {
+        channel_id: 10,
+        name: "Alpha".into(),
+        ..Default::default()
+    });
+    let ext = Arc::new(ChatContentExtension::new().with_chat_keys(Arc::clone(&keys)));
+    let srv_no_auth = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(Arc::clone(&state)),
+            authority: None,
+            ..Default::default()
+        },
+    );
+    ext.rotate_and_redistribute_scope_key(&srv_no_auth, 10)
+        .await;
+    // Key generation must NOT have rotated or distributed when authority is absent.
+    assert_eq!(keys.current(10).await.unwrap().0, 1);
+
+    // 2. Coalescing when chat_key_rotate_min_secs > 0: repeated leaves arm one timer.
+    let mut cfg = Config::default();
+    cfg.chat_rate_msgs = 200;
+    cfg.chat_rate_window_seconds = 3;
+    cfg.chat_key_rotate_min_secs = 60;
+    let h = make_harness_with_cfg(None, cfg);
+    h.keys.ensure_scope(10).await.unwrap();
+    h.ext.rotate_and_redistribute_scope_key(&h.server, 10).await;
+    h.ext.rotate_and_redistribute_scope_key(&h.server, 10).await;
+    // Generation stays 1 while coalescing window is armed (no per-leave mint storm).
+    assert_eq!(h.keys.current(10).await.unwrap().0, 1);
+}
+
+#[tokio::test]
+async fn review_fix_3_key_request_bounds_and_signed_key_record_seal() {
+    let h = make_harness(None);
+    let mut alice = attach_client(&h, "c-alice", "u-2", "Alice", 2, "203.0.113.2:5000", false);
+    h.keys.ensure_scope(10).await.unwrap();
+
+    // Empty key_ids rejected.
+    send_msg(
+        &h.server,
+        &alice.client,
+        MSG_CHAT_KEY_REQUEST,
+        &ChatKeyRequest {
+            channel_id: 10,
+            key_ids: vec![],
+        },
+    )
+    .await;
+    let f = read_next_frame(&mut alice.rx).await;
+    assert_eq!(f.msg_type, MSG_ERROR.raw());
+    let err: WireError = decode(Some(&f)).unwrap();
+    assert_eq!(err.message, "key_ids count must be 1..64");
+
+    // >64 key_ids rejected.
+    send_msg(
+        &h.server,
+        &alice.client,
+        MSG_CHAT_KEY_REQUEST,
+        &ChatKeyRequest {
+            channel_id: 10,
+            key_ids: (1..=65).collect(),
+        },
+    )
+    .await;
+    let f = read_next_frame(&mut alice.rx).await;
+    assert_eq!(f.msg_type, MSG_ERROR.raw());
+
+    // scope_key_bundle bounds total attempts (keys + refused <= 64) even for all-missing IDs.
+    let missing_gens: HashSet<u32> = (100..250).collect();
+    let (sealed, refused, truncated) = h
+        .keys
+        .scope_key_bundle(10, &BASE64_STANDARD.encode(alice.x25519_pub), &missing_gens)
+        .await;
+    assert!(sealed.is_empty());
+    assert_eq!(refused.len(), MAX_KEYS_PER_RESPONSE);
+    assert!(truncated);
+
+    // seal_for supports signed noxa_e2ee::KeyRecord in addition to raw 32-byte base64.
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let mut priv64 = [0u8; 64];
+    priv64[..32].copy_from_slice(&signing_key.to_bytes());
+    priv64[32..].copy_from_slice(signing_key.verifying_key().as_bytes());
+    let record = noxa_e2ee::sign_key_record("u-2", &alice.x25519_pub, &priv64).unwrap();
+    let ck = h.keys.seal_for(10, 1, &record).await.unwrap();
+    let sealed_raw = BASE64_STANDARD.decode(&ck.sealed_key).unwrap();
+    let opened = box_open_anonymous(&sealed_raw, &alice.x25519_pub, &alice.x25519_priv).unwrap();
+    assert_eq!(opened.len(), 32);
+}
+
+#[test]
+fn review_fix_4_link_hosts_utf8_ipv6_and_trailing_punctuation() {
+    // Must never panic on multi-byte UTF-8 emojis or accents.
+    assert!(link_hosts("hello 👋 café 🚀").is_empty());
+    assert_eq!(
+        link_hosts("👋 https://allowed.example/ok 🎉"),
+        vec!["allowed.example".to_string()]
+    );
+    // IPv6 literals must not truncate at `]`.
+    assert_eq!(
+        link_hosts("ping http://[::1]:8080/x now"),
+        vec!["::1".to_string()]
+    );
+    // Trailing prose punctuation stripped for blacklist & whitelist matching.
+    assert_eq!(
+        link_hosts("visit https://blocked.example, look! and https://allowed.example!"),
+        vec!["blocked.example".to_string(), "allowed.example".to_string()]
+    );
+    let filters = ChatFilters {
+        word_filter: String::new(),
+        link_blacklist: "blocked.example".into(),
+        link_whitelist: String::new(),
+    };
+    assert!(
+        ChatContentExtension::moderate_body_with_filters(
+            &filters,
+            "see https://blocked.example, look"
+        )
+        .is_err()
+    );
+    let white_filters = ChatFilters {
+        word_filter: String::new(),
+        link_blacklist: String::new(),
+        link_whitelist: "allowed.example".into(),
+    };
+    assert!(
+        ChatContentExtension::moderate_body_with_filters(
+            &white_filters,
+            "thanks https://allowed.example, cheers!"
+        )
+        .is_ok()
+    );
+    // Unicode combining marks are treated as mention token chars.
+    assert!(!mentions_nickname("hello @alice\u{0301}", "alice"));
+    assert!(mentions_nickname("hello @alice!", "alice"));
+}
+
+#[tokio::test]
+async fn review_fix_5_spool_lifecycle_hook_and_partial_pass_deadline() {
+    struct PwAuth(Mutex<HashMap<String, User>>);
+    #[async_trait]
+    impl AuthBackend for PwAuth {
+        async fn authenticate_identifier(
+            &self,
+            identifier: &str,
+            password: &str,
+        ) -> Result<Option<User>, BackendError> {
+            if password != "pw" {
+                return Ok(None);
+            }
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .values()
+                .find(|u| u.nickname == identifier)
+                .cloned())
+        }
+        async fn authenticate_identity_challenge(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<(String, bool), BackendError> {
+            Ok((String::new(), false))
+        }
+        async fn lookup_user(&self, uid: &str) -> Result<User, BackendError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(uid)
+                .cloned()
+                .ok_or(BackendError::UserNotFound)
+        }
+        async fn lookup_user_by_public_key(&self, _: &str) -> Result<User, BackendError> {
+            Err(BackendError::UserNotFound)
+        }
+        async fn lookup_active_ban(&self, _: &str, _: &str) -> Result<Option<Ban>, BackendError> {
+            Ok(None)
+        }
+        async fn bind_public_key(&self, _: i64, _: &str, _: bool) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn set_e2e_public_key(&self, _: i64, _: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn get_e2e_public_key(&self, _: &str) -> Result<String, BackendError> {
+            Ok(String::new())
+        }
+    }
+
+    let mut users = HashMap::new();
+    users.insert(
+        "u-2".into(),
+        User {
+            id: 2,
+            unique_id: "u-2".into(),
+            nickname: "Alice".into(),
+            display_name: "Alice".into(),
+            is_bot: false,
+        },
+    );
+    let store = Arc::new(FakeChatAndContentStore::new());
+    // Spool an offline message for user_id 2 BEFORE login.
+    store
+        .spool_message(1, 2, "u-1", "offline-cipher", None)
+        .await
+        .unwrap();
+
+    let mut ext_val = ChatContentExtension::new();
+    ext_val.spool_store = Some(Arc::clone(&store) as Arc<dyn SpoolStore>);
+    let ext = Arc::new(ext_val);
+    let composite = Arc::new(CompositeExtensionDispatcher::new(vec![
+        Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>
+    ]));
+    let state = Arc::new(StateManager::new());
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(Arc::new(PwAuth(Mutex::new(users)))),
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&state)),
+                Observers::default(),
+            )),
+            authority: Some(Arc::new(StaticRoleAuthority::new(default_policy()))),
+            extension_dispatcher: Some(composite),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let srv = Arc::clone(&server);
+    let handle = tokio::spawn(async move {
+        let _ = srv
+            .serve_external_conn(
+                server_stream,
+                noxa_server::ExternalConnInfo {
+                    remote_addr: "203.0.113.9:5000".into(),
+                    web_transport: false,
+                    web_origin: String::new(),
+                    transport_label: "tcp",
+                },
+            )
+            .await;
+    });
+    let (mut cr, mut cw) = tokio::io::split(client_stream);
+    let auth_frame = encode(
+        noxa_netproto::MSG_AUTHENTICATE,
+        &noxa_netproto::Authenticate {
+            client_version: "0.7.1".into(),
+            username: "Alice".into(),
+            password: "pw".into(),
+            authorization_models: vec![noxa_netproto::AUTHORIZATION_MODEL_ROLES_V1.into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut cw, &auth_frame)
+        .await
+        .unwrap();
+
+    // Expect automatic offline spool replay event without manual deliver_spooled call!
+    let mut saw_offline = false;
+    for _ in 0..6 {
+        let Some(f) = try_read_frame(&mut cr).await else {
+            break;
+        };
+        if f.msg_type == noxa_netproto::MSG_EVENT.raw() {
+            let txt = String::from_utf8_lossy(&f.payload);
+            if txt.contains("offline-cipher") && txt.contains("\"offline\":true") {
+                saw_offline = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_offline, "login must automatically replay spooled DMs");
+    assert!(
+        store.pending_messages(2).await.unwrap().is_empty(),
+        "replayed spool row without client_msg_id must be marked delivered"
+    );
+    drop(cw);
+    drop(cr);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[test]
+fn review_fix_8_image_validation_all_formats_and_fs_store_atomic() {
+    // Cap is 256 KiB.
+    assert_eq!(MAX_IMAGE_BYTES, 256 * 1024);
+
+    // Valid 1x1 PNG accepted.
+    let (_, ext, ct) = decode_asset_image(&BASE64_STANDARD.encode(VALID_PNG_1X1)).unwrap();
+    assert_eq!((ext, ct), (".png", "image/png"));
+
+    // Truncated PNG (IHDR only, missing IDAT & IEND) MUST be rejected.
+    let truncated_png = &VALID_PNG_1X1[..33];
+    assert!(decode_asset_image(&BASE64_STANDARD.encode(truncated_png)).is_err());
+
+    // Valid minimal GIF89a 1x1 with trailer 0x3B accepted; missing trailer rejected.
+    let valid_gif: &[u8] = &[
+        b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x00, 0, 0, 0x3B,
+    ];
+    let (_, ext, ct) = decode_asset_image(&BASE64_STANDARD.encode(valid_gif)).unwrap();
+    assert_eq!((ext, ct), (".gif", "image/gif"));
+    assert!(decode_asset_image(&BASE64_STANDARD.encode(&valid_gif[..13])).is_err());
+
+    // Minimal valid JPEG (SOI + SOF0 1x1 + SOS + EOI) accepted.
+    let valid_jpeg: &[u8] = &[
+        0xFF, 0xD8, // SOI
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+        0x00, // SOF0 1x1
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+        0x00, // scan byte
+        0xFF, 0xD9, // EOI
+    ];
+    let (_, ext, ct) = decode_asset_image(&BASE64_STANDARD.encode(valid_jpeg)).unwrap();
+    assert_eq!((ext, ct), (".jpg", "image/jpeg"));
+
+    // Truncated JPEG (missing SOF/EOI) rejected.
+    assert!(decode_asset_image(&BASE64_STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0])).is_err());
+    // Oversized-dimension JPEG (5000x5000) rejected.
+    let oversized_jpeg: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x13, 0x88, 0x13, 0x88, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+    ];
+    assert!(decode_asset_image(&BASE64_STANDARD.encode(oversized_jpeg)).is_err());
+
+    // Valid WebP VP8L (1x1 -> bits=0) accepted; truncated & oversized VP8X rejected.
+    let mut valid_webp = Vec::new();
+    valid_webp.extend_from_slice(b"RIFF");
+    valid_webp.extend_from_slice(&17u32.to_le_bytes()); // 4(WEBP)+4(VP8L)+4(size)+5(payload)
+    valid_webp.extend_from_slice(b"WEBP");
+    valid_webp.extend_from_slice(b"VP8L");
+    valid_webp.extend_from_slice(&5u32.to_le_bytes());
+    valid_webp.extend_from_slice(&[0x2F, 0x00, 0x00, 0x00, 0x00]); // 1x1 lossless
+    let (_, ext, ct) = decode_asset_image(&BASE64_STANDARD.encode(&valid_webp)).unwrap();
+    assert_eq!((ext, ct), (".webp", "image/webp"));
+    assert!(decode_asset_image(&BASE64_STANDARD.encode(b"RIFF\x04\x00\x00\x00WEBP")).is_err());
+
+    // Oversized VP8X WebP (5000x1) rejected.
+    let mut big_webp = Vec::new();
+    big_webp.extend_from_slice(b"RIFF");
+    big_webp.extend_from_slice(&22u32.to_le_bytes());
+    big_webp.extend_from_slice(b"WEBP");
+    big_webp.extend_from_slice(b"VP8X");
+    big_webp.extend_from_slice(&10u32.to_le_bytes());
+    big_webp.extend_from_slice(&[0, 0, 0, 0, 0x87, 0x13, 0x00, 0x00, 0x00, 0x00]);
+    assert!(decode_asset_image(&BASE64_STANDARD.encode(&big_webp)).is_err());
+
+    // FsEmojiAssetStore: atomic write + collision-safe rename + no temp leftovers.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "noxa-emoji-fs-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let fs_store = FsEmojiAssetStore::new(&tmp_dir);
+    assert_eq!(
+        fs_store
+            .write_image("emojis", "a", ".png", VALID_PNG_1X1)
+            .unwrap(),
+        "a.png"
+    );
+    assert_eq!(
+        fs_store
+            .write_image("emojis", "b", ".gif", valid_gif)
+            .unwrap(),
+        "b.gif"
+    );
+    assert_eq!(
+        fs_store.rename_image("emojis", "a", "b"),
+        Err(ContentStoreError::AlreadyExists)
+    );
+    assert_eq!(fs_store.rename_image("emojis", "a", "c").unwrap(), "c.png");
+    assert_eq!(fs_store.list_images("emojis").unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn review_fix_7_9_10_11_voice_parity_spam_fail_closed_ban_unconfirmed_and_misc() {
+    // Finding 9.3: SpamTracker retry of rejected spam message MUST still be rejected.
+    let spam = SpamTracker::new();
+    let now = Instant::now();
+    let d = body_digest("buy now");
+    assert!(!spam.record("u-1", d, "m1", now));
+    assert!(!spam.record("u-1", d, "m2", now));
+    assert!(spam.record("u-1", d, "m3", now));
+    assert!(spam.record("u-1", d, "m3", now));
+
+    // Finding 11 M5: SlowTracker clamps huge seconds without panicking on Instant addition.
+    let slow = Arc::new(SlowTracker::new());
+    let res = slow.reserve_owned("u-1", 10, u64::MAX, "m1", now).unwrap();
+    res.finish(true);
+    assert!(slow.reserve_owned("u-1", 10, u64::MAX, "m2", now).is_err());
+
+    // Finding 9.1: allow_event fails closed for conversation_typing when no extension approves.
+    let state = Arc::new(StateManager::new());
+    let srv_no_ext = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(Arc::clone(&state)),
+            authority: Some(Arc::new(StaticRoleAuthority::new(default_policy()))),
+            extension_dispatcher: None,
+            ..Default::default()
+        },
+    );
+    let (w, mut r) = duplex(4096);
+    let c = noxa_server::Client::new(
+        "c1".into(),
+        "127.0.0.1:1".into(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(w)),
+    );
+    c.set_identity("u-1", "Admin", 1, false);
+    let payload = event_envelope(
+        EVENT_CONVERSATION_TYPING,
+        &serde_json::json!({
+            "conversation_id": "11111111-2222-3333-4444-555555555555",
+            "unique_id": "u-1",
+            "client_id": "c1",
+            "nickname": "Admin"
+        }),
+    )
+    .unwrap();
+    srv_no_ext.write_role_broadcast(&c, &payload).await.unwrap();
+    assert!(
+        try_read_frame(&mut r).await.is_none(),
+        "conversation_typing must fail closed when no extension allows it"
+    );
+
+    // Finding 9.2: Revoked session calling handle_chat_delivered does NOT ack spooled rows.
+    let h = make_harness(None);
+    let alice = attach_client(&h, "c-alice", "u-2", "Alice", 2, "203.0.113.2:5000", false);
+    h.store
+        .spool_message(
+            1,
+            2,
+            "u-1",
+            "c-cipher",
+            Some(&DMKeyBinding {
+                client_msg_id: "dm-ack-1".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    h.ext.deliver_spooled(&h.server, &alice.client, 2).await;
+    alice.client.revoke_session();
+    let f = encode(
+        MSG_CHAT_DELIVERED,
+        &ChatDelivered {
+            to_unique_id: "u-1".into(),
+            client_msg_id: "dm-ack-1".into(),
+        },
+    )
+    .unwrap();
+    let _ = h
+        .ext
+        .handle_chat_delivered(&h.server, &alice.client, MSG_CHAT_DELIVERED, &f)
+        .await;
+    assert_eq!(
+        h.store.pending_messages(2).await.unwrap().len(),
+        1,
+        "revoked session must not ack spooled rows"
+    );
+
+    // Finding 9.4: rules_blocked rejects poll/discussion/edit/react mutations directly.
+    let mut rb_client = attach_client(&h, "c-rb", "u-2", "Alice", 2, "203.0.113.4:5000", false);
+    rb_client.client.set_rules_pending(true);
+    let edit_f = encode(
+        MSG_CHAT_EDIT,
+        &ChatEdit {
+            message_id: 1,
+            new_text: "x".into(),
+            enc: true,
+            key_id: 1,
+            expected_version: 1,
+            ack_requested: false,
+        },
+    )
+    .unwrap();
+    h.ext
+        .handle_chat_edit(&h.server, &rb_client.client, MSG_CHAT_EDIT, &edit_f)
+        .await
+        .unwrap();
+    let err_f = read_next_frame(&mut rb_client.rx).await;
+    assert_eq!(err_f.msg_type, MSG_ERROR.raw());
+
+    // Finding 10.1 & 10.5 & 7: End-to-end duplex test for missing ban_write_store ->
+    // BAN_UNCONFIRMED, revoke_banned_recordings hook, and member_voice_changed schema/audit.
+    struct RecordingHook(std::sync::atomic::AtomicBool);
+    #[async_trait]
+    impl ContentServerHooks for RecordingHook {
+        async fn revoke_banned_recordings(&self, _unique_id: &str, _user_id: i64) -> bool {
+            self.0.store(true, Ordering::SeqCst);
+            false
+        }
+    }
+    struct PwAuth(Mutex<HashMap<String, User>>);
+    #[async_trait]
+    impl AuthBackend for PwAuth {
+        async fn authenticate_identifier(
+            &self,
+            identifier: &str,
+            password: &str,
+        ) -> Result<Option<User>, BackendError> {
+            if password != "pw" {
+                return Ok(None);
+            }
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .values()
+                .find(|u| u.nickname == identifier)
+                .cloned())
+        }
+        async fn authenticate_identity_challenge(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<(String, bool), BackendError> {
+            Ok((String::new(), false))
+        }
+        async fn lookup_user(&self, uid: &str) -> Result<User, BackendError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(uid)
+                .cloned()
+                .ok_or(BackendError::UserNotFound)
+        }
+        async fn lookup_user_by_public_key(&self, _: &str) -> Result<User, BackendError> {
+            Err(BackendError::UserNotFound)
+        }
+        async fn lookup_active_ban(&self, _: &str, _: &str) -> Result<Option<Ban>, BackendError> {
+            Ok(None)
+        }
+        async fn bind_public_key(&self, _: i64, _: &str, _: bool) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn set_e2e_public_key(&self, _: i64, _: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn get_e2e_public_key(&self, _: &str) -> Result<String, BackendError> {
+            Ok(String::new())
+        }
+    }
+
+    let mut users = HashMap::new();
+    users.insert(
+        "u-1".into(),
+        User {
+            id: 1,
+            unique_id: "u-1".into(),
+            nickname: "Admin".into(),
+            display_name: "Admin".into(),
+            is_bot: false,
+        },
+    );
+    users.insert(
+        "u-3".into(),
+        User {
+            id: 3,
+            unique_id: "u-3".into(),
+            nickname: "Bob".into(),
+            display_name: "Bob".into(),
+            is_bot: false,
+        },
+    );
+    let rec_hook = Arc::new(RecordingHook(std::sync::atomic::AtomicBool::new(false)));
+    let audit = Arc::new(FakeAudit::default());
+    // Intentionally omit ban_write_store (None) to verify BAN_UNCONFIRMED!
+    let ext_no_ban = Arc::new(
+        ChatContentExtension::new()
+            .with_extra_hooks(Arc::clone(&rec_hook) as Arc<dyn ContentServerHooks>),
+    );
+    let state2 = Arc::new(StateManager::new());
+    state2.add_channel(Channel {
+        channel_id: 10,
+        name: "Alpha".into(),
+        ..Default::default()
+    });
+    let srv2 = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(Arc::new(PwAuth(Mutex::new(users)))),
+            state: Some(Arc::clone(&state2)),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&state2)),
+                Observers::default(),
+            )),
+            audit: Some(Arc::clone(&audit) as Arc<dyn AuditStore>),
+            authority: Some(Arc::new(StaticRoleAuthority::new(default_policy()))),
+            extension_dispatcher: Some(ext_no_ban),
+            ..Default::default()
+        },
+    );
+    srv2.mark_running_for_external();
+
+    async fn login_pair(
+        server: &Arc<TcpServer>,
+        name: &str,
+        ip: &str,
+    ) -> (
+        tokio::io::ReadHalf<DuplexStream>,
+        tokio::io::WriteHalf<DuplexStream>,
+        String,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (cs, ss) = duplex(64 * 1024);
+        let srv = Arc::clone(server);
+        let ip_owned = ip.to_string();
+        let h = tokio::spawn(async move {
+            let _ = srv
+                .serve_external_conn(
+                    ss,
+                    noxa_server::ExternalConnInfo {
+                        remote_addr: ip_owned,
+                        web_transport: false,
+                        web_origin: String::new(),
+                        transport_label: "tcp",
+                    },
+                )
+                .await;
+        });
+        let (mut cr, mut cw) = tokio::io::split(cs);
+        let f = encode(
+            noxa_netproto::MSG_AUTHENTICATE,
+            &noxa_netproto::Authenticate {
+                client_version: "0.7.1".into(),
+                username: name.into(),
+                password: "pw".into(),
+                authorization_models: vec![noxa_netproto::AUTHORIZATION_MODEL_ROLES_V1.into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        noxa_server::write_frame_async(&mut cw, &f).await.unwrap();
+        let resp: noxa_netproto::AuthResponse =
+            decode(Some(&read_next_frame(&mut cr).await)).unwrap();
+        assert!(resp.ok);
+        let _ = read_next_frame(&mut cr).await;
+        let _ = read_next_frame(&mut cr).await;
+        (cr, cw, resp.client_id, h)
+    }
+
+    let (mut admin_r, mut admin_w, _admin_cid, _ah) =
+        login_pair(&srv2, "Admin", "203.0.113.10:5000").await;
+    let (mut bob_r, mut bob_w, bob_cid, _bh) = login_pair(&srv2, "Bob", "203.0.113.11:5000").await;
+
+    // Bob joins channel 10.
+    let join_f = encode(
+        MSG_JOIN_CHANNEL,
+        &JoinChannel {
+            ack_requested: true,
+            channel_id: 10,
+            password: String::new(),
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut bob_w, &join_f)
+        .await
+        .unwrap();
+    loop {
+        if read_next_frame(&mut bob_r).await.msg_type == MSG_CHANNEL_JOINED.raw() {
+            break;
+        }
+    }
+
+    // Finding 7: MemberVoiceSet returns voice_revision and audits "member_voice_changed".
+    let mute_f = encode(
+        MSG_MEMBER_VOICE_SET,
+        &MemberVoiceSet {
+            client_id: bob_cid.clone(),
+            channel_id: 10,
+            muted: Some(true),
+            deafened: None,
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut admin_w, &mute_f)
+        .await
+        .unwrap();
+    let expected_voice_rev;
+    loop {
+        let f = read_next_frame(&mut admin_r).await;
+        if f.msg_type == MSG_MEMBER_VOICE_STATE.raw() {
+            let vs: MemberVoiceState = decode(Some(&f)).unwrap();
+            expected_voice_rev = state2.get_client(&bob_cid).unwrap().voice_revision;
+            assert_eq!(vs.revision, expected_voice_rev);
+            assert!(vs.muted);
+            break;
+        }
+    }
+    assert!(
+        audit
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.1 == "member_voice_changed"),
+        "voice moderation must log member_voice_changed"
+    );
+
+    // Finding 10.1 & 10.5: Ban without ban_write_store -> BAN_UNCONFIRMED + revoke_banned_recordings called!
+    let ban_f = encode(
+        MSG_KICK_CLIENT,
+        &KickClient {
+            ack_requested: true,
+            expected_channel_id: 0,
+            client_id: bob_cid.clone(),
+            from_server: true,
+            ban: true,
+            reason: "no ban store".into(),
+            duration_seconds: 0,
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut admin_w, &ban_f)
+        .await
+        .unwrap();
+    loop {
+        let f = read_next_frame(&mut admin_r).await;
+        if f.msg_type == MSG_CLIENT_REMOVED.raw() {
+            let rem: ClientRemoved = decode(Some(&f)).unwrap();
+            assert_eq!(rem.persistence, BAN_UNCONFIRMED);
+            break;
+        }
+    }
+    assert!(
+        rec_hook.0.load(Ordering::SeqCst),
+        "ban must invoke revoke_banned_recordings hook"
+    );
+
+    // Finding 11 L1/L2/L4: dm_key_record, scope_readable, handle_emoji_list revoked session.
+    let h3 = make_harness(None);
+    let c3 = attach_client(&h3, "c-dm", "u-2", "Alice", 2, "203.0.113.2:5000", false);
+    c3.client
+        .set_dm_key_record("noxa-dm-key-v1:custom-record".into());
+    assert_eq!(
+        h3.ext.sender_dm_key(&h3.server, &c3.client).as_deref(),
+        Some("noxa-dm-key-v1:custom-record")
+    );
+    assert!(h3.ext.scope_readable(&h3.server, &c3.client, 10));
+    c3.client.revoke_session();
+    assert!(!h3.ext.scope_readable(&h3.server, &c3.client, 10));
+
+    let mut c4 = attach_client(&h3, "c-rev", "u-3", "Bob", 3, "203.0.113.3:5000", false);
+    c4.client.revoke_session();
+    h3.ext
+        .handle_emoji_list(&h3.server, &c4.client, MSG_EMOJI_LIST)
+        .await
+        .unwrap();
+    let err_f = read_next_frame(&mut c4.rx).await;
+    assert_eq!(err_f.msg_type, MSG_ERROR.raw());
 }

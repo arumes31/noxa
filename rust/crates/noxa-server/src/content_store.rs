@@ -6,8 +6,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -359,10 +360,21 @@ pub trait PollStore: Send + Sync {
 pub type WebhookAuthorizeFn =
     Box<dyn FnOnce(&WebhookIdentity) -> Result<(String, u32), ContentStoreError> + Send>;
 
+/// Boxed delivery error carrying optional [`WebhookIdentity`] rate-limit state.
+pub type WebhookDeliveryError = Box<(ContentStoreError, Option<WebhookIdentity>)>;
+
 /// Incoming webhook persistence surface (`webhookStore` in `webhook.go`).
 #[async_trait]
 pub trait WebhookStore: Send + Sync {
     async fn authenticate_webhook(&self, id: i64, hash: &[u8]) -> Result<bool, ContentStoreError>;
+
+    /// Constant-time checks a webhook token hash without taking a row lock and
+    /// returns its current identity/rate metadata when valid.
+    async fn lookup_webhook(
+        &self,
+        id: i64,
+        hash: &[u8],
+    ) -> Result<Option<WebhookIdentity>, ContentStoreError>;
 
     async fn manage_webhook(
         &self,
@@ -376,7 +388,7 @@ pub trait WebhookStore: Send + Sync {
         id: i64,
         hash: &[u8],
         authorize: WebhookAuthorizeFn,
-    ) -> Result<(WebhookIdentity, i64, String, u32), ContentStoreError>;
+    ) -> Result<(WebhookIdentity, i64, String, u32), WebhookDeliveryError>;
 }
 
 /// Private E2EE group conversation persistence surface (`conversationStore` &
@@ -557,6 +569,12 @@ pub trait ContentServerHooks: Send + Sync {
 
     /// Dispatches a mobile push notification (best-effort).
     fn push_notify(&self, _unique_id: &str, _kind: &str, _tag: &str, _from: &str) {}
+
+    /// Revokes and stops any channel recordings owned by a banned account.
+    /// Returns `true` if any recording cleanup remains pending.
+    async fn revoke_banned_recordings(&self, _unique_id: &str, _user_id: i64) -> bool {
+        false
+    }
 }
 
 // --- Production PostgreSQL Adapter (PgContentStore) ---
@@ -902,6 +920,17 @@ impl WebhookStore for PgContentStore {
             .map_err(ContentStoreError::from)
     }
 
+    async fn lookup_webhook(
+        &self,
+        id: i64,
+        hash: &[u8],
+    ) -> Result<Option<WebhookIdentity>, ContentStoreError> {
+        self.store
+            .lookup_webhook(id, hash)
+            .await
+            .map_err(ContentStoreError::from)
+    }
+
     async fn manage_webhook(
         &self,
         req: &WebhookRequest,
@@ -919,17 +948,34 @@ impl WebhookStore for PgContentStore {
         id: i64,
         hash: &[u8],
         authorize: WebhookAuthorizeFn,
-    ) -> Result<(WebhookIdentity, i64, String, u32), ContentStoreError> {
-        self.store
-            .deliver_webhook(id, hash, |hook| {
+    ) -> Result<(WebhookIdentity, i64, String, u32), WebhookDeliveryError> {
+        let mut custom_err: Option<ContentStoreError> = None;
+        let res = self
+            .store
+            .deliver_webhook_with_rate(id, hash, |hook| {
                 authorize(hook).map_err(|err| match err {
                     ContentStoreError::WebhookDenied => StoreError::WebhookDenied,
                     ContentStoreError::WebhookRate => StoreError::WebhookRate,
-                    other => StoreError::Message(other.to_string()),
+                    other => {
+                        let msg = other.to_string();
+                        custom_err = Some(other);
+                        StoreError::Message(msg)
+                    }
                 })
             })
-            .await
-            .map_err(ContentStoreError::from)
+            .await;
+        match res {
+            Ok(v) => Ok(v),
+            Err(boxed) => {
+                let (err, rate) = *boxed;
+                let mapped = if let Some(ce) = custom_err {
+                    ce
+                } else {
+                    ContentStoreError::from(err)
+                };
+                Err(Box::new((mapped, rate)))
+            }
+        }
     }
 }
 
@@ -1131,14 +1177,34 @@ impl BanWriteStore for PgContentStore {
 
 // --- Image decoding & Emoji Asset Storage (assets.go subset for emojis/icons) ---
 
-/// Maximum decoded emoji/avatar image size in bytes (512 KiB).
-pub const MAX_IMAGE_BYTES: usize = 512 * 1024;
+/// Maximum decoded emoji/avatar image size in bytes (256 KiB, matching `extras.go`).
+pub const MAX_IMAGE_BYTES: usize = 256 * 1024;
 /// Maximum width or height for validated asset images.
 pub const MAX_IMAGE_DIMENSION: u32 = 4096;
 /// Maximum total pixels for validated asset images.
 pub const MAX_IMAGE_PIXELS: u64 = 4 * 1024 * 1024;
+/// Bounds concurrent image decodes (`maxConcurrentImageDecodes = 4` in `assets.go`).
+const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
 
-/// Decodes and validates a base64 PNG/JPEG/GIF/WebP image, returning
+static IMAGE_DECODE_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_IMAGE_DECODES);
+
+/// Bounded async wrapper around [`decode_asset_image`] limiting concurrent
+/// decodes to 4 and running validation on a blocking thread.
+pub async fn decode_asset_image_bounded(
+    data_b64: String,
+) -> Result<(Vec<u8>, &'static str, &'static str), ContentStoreError> {
+    let _permit = IMAGE_DECODE_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| ContentStoreError::Unavailable("image decoder unavailable".into()))?;
+    tokio::task::spawn_blocking(move || decode_asset_image(&data_b64))
+        .await
+        .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?
+}
+
+/// Decodes and validates a base64 PNG/JPEG/GIF/WebP image, enforcing size,
+/// container structure, and dimension/pixel caps, returning
 /// `(raw_bytes, extension, content_type)`.
 pub fn decode_asset_image(
     data_b64: &str,
@@ -1146,7 +1212,8 @@ pub fn decode_asset_image(
     if data_b64.is_empty() {
         return Err(ContentStoreError::Invalid("image data is empty".into()));
     }
-    if data_b64.len() > MAX_IMAGE_BYTES * 2 {
+    let max_b64_len = MAX_IMAGE_BYTES.div_ceil(3) * 4;
+    if data_b64.trim().len() > max_b64_len {
         return Err(ContentStoreError::Invalid(format!(
             "image too large (max {MAX_IMAGE_BYTES} bytes)"
         )));
@@ -1159,13 +1226,12 @@ pub fn decode_asset_image(
             "image too large (max {MAX_IMAGE_BYTES} bytes)"
         )));
     }
-    let (ext, content_type, dims) = sniff_image_format(&raw)?;
-    if let Some((w, h)) = dims
-        && (w == 0
-            || h == 0
-            || w > MAX_IMAGE_DIMENSION
-            || h > MAX_IMAGE_DIMENSION
-            || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS)
+    let (ext, content_type, (w, h)) = validate_image_format(&raw)?;
+    if w == 0
+        || h == 0
+        || w > MAX_IMAGE_DIMENSION
+        || h > MAX_IMAGE_DIMENSION
+        || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS
     {
         return Err(ContentStoreError::Invalid(
             "image dimensions exceed allowed limits".into(),
@@ -1174,32 +1240,286 @@ pub fn decode_asset_image(
     Ok((raw, ext, content_type))
 }
 
-type SniffedImage = (&'static str, &'static str, Option<(u32, u32)>);
-
-fn sniff_image_format(raw: &[u8]) -> Result<SniffedImage, ContentStoreError> {
-    // PNG: 8-byte signature + IHDR chunk (width, height at bytes 16..24).
-    if raw.len() >= 24 && raw.starts_with(b"\x89PNG\r\n\x1a\n") && &raw[12..16] == b"IHDR" {
-        let w = u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]]);
-        let h = u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]);
-        return Ok((".png", "image/png", Some((w, h))));
+fn validate_image_format(
+    raw: &[u8],
+) -> Result<(&'static str, &'static str, (u32, u32)), ContentStoreError> {
+    if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let dims = validate_png(raw)?;
+        return Ok((".png", "image/png", dims));
     }
-    // GIF87a / GIF89a: width & height at bytes 6..10 little-endian.
-    if raw.len() >= 10 && (raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a")) {
-        let w = u32::from(u16::from_le_bytes([raw[6], raw[7]]));
-        let h = u32::from(u16::from_le_bytes([raw[8], raw[9]]));
-        return Ok((".gif", "image/gif", Some((w, h))));
+    if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
+        let dims = validate_gif(raw)?;
+        return Ok((".gif", "image/gif", dims));
     }
-    // WebP: RIFF....WEBP
     if raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
-        return Ok((".webp", "image/webp", None));
+        let dims = validate_webp(raw)?;
+        return Ok((".webp", "image/webp", dims));
     }
-    // JPEG: SOI marker 0xFF 0xD8 0xFF
-    if raw.len() >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF {
-        return Ok((".jpg", "image/jpeg", None));
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xD8 {
+        let dims = validate_jpeg(raw)?;
+        return Ok((".jpg", "image/jpeg", dims));
     }
     Err(ContentStoreError::Invalid(
         "unsupported image format (want PNG, JPEG, GIF, or WebP)".into(),
     ))
+}
+
+fn validate_png(raw: &[u8]) -> Result<(u32, u32), ContentStoreError> {
+    // 8-byte signature + 25-byte IHDR chunk minimum.
+    if raw.len() < 33 || &raw[12..16] != b"IHDR" {
+        return Err(ContentStoreError::Invalid("invalid PNG header".into()));
+    }
+    let ihdr_len = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    if ihdr_len != 13 {
+        return Err(ContentStoreError::Invalid("invalid PNG IHDR length".into()));
+    }
+    let w = u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    let h = u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]);
+    let bit_depth = raw[24];
+    let color_type = raw[25];
+    let compression = raw[26];
+    let filter = raw[27];
+    let interlace = raw[28];
+    let valid_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !valid_depth || compression != 0 || filter != 0 || interlace > 1 {
+        return Err(ContentStoreError::Invalid("invalid PNG IHDR fields".into()));
+    }
+
+    let mut pos = 8usize;
+    let mut saw_idat = false;
+    let mut saw_iend = false;
+    while pos < raw.len() {
+        if pos + 12 > raw.len() {
+            return Err(ContentStoreError::Invalid("truncated PNG chunk".into()));
+        }
+        let len = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+        let ctype = &raw[pos + 4..pos + 8];
+        let next = pos
+            .checked_add(12)
+            .and_then(|v| v.checked_add(len))
+            .ok_or_else(|| ContentStoreError::Invalid("PNG chunk overflow".into()))?;
+        if next > raw.len() {
+            return Err(ContentStoreError::Invalid("truncated PNG chunk".into()));
+        }
+        if ctype == b"IDAT" && len > 0 {
+            saw_idat = true;
+        } else if ctype == b"IEND" {
+            if len != 0 {
+                return Err(ContentStoreError::Invalid("invalid PNG IEND chunk".into()));
+            }
+            saw_iend = true;
+            pos = next;
+            break;
+        }
+        pos = next;
+    }
+    if !saw_idat || !saw_iend || pos != raw.len() {
+        return Err(ContentStoreError::Invalid(
+            "incomplete or trailing PNG data".into(),
+        ));
+    }
+    Ok((w, h))
+}
+
+fn validate_gif(raw: &[u8]) -> Result<(u32, u32), ContentStoreError> {
+    if raw.len() < 14 {
+        return Err(ContentStoreError::Invalid("truncated GIF image".into()));
+    }
+    let w = u32::from(u16::from_le_bytes([raw[6], raw[7]]));
+    let h = u32::from(u16::from_le_bytes([raw[8], raw[9]]));
+    let packed = raw[10];
+    let mut pos = 13usize;
+    if (packed & 0x80) != 0 {
+        let gct_entries = 1usize << ((packed & 0x07) + 1);
+        pos = pos
+            .checked_add(gct_entries * 3)
+            .ok_or_else(|| ContentStoreError::Invalid("invalid GIF color table".into()))?;
+        if pos >= raw.len() {
+            return Err(ContentStoreError::Invalid(
+                "truncated GIF color table".into(),
+            ));
+        }
+    }
+    if *raw.last().unwrap_or(&0) != 0x3B {
+        return Err(ContentStoreError::Invalid("truncated GIF trailer".into()));
+    }
+    Ok((w, h))
+}
+
+fn validate_jpeg(raw: &[u8]) -> Result<(u32, u32), ContentStoreError> {
+    if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+        return Err(ContentStoreError::Invalid("invalid JPEG header".into()));
+    }
+    let mut pos = 2usize;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut saw_sos = false;
+    let mut saw_eoi = false;
+
+    while pos < raw.len() {
+        if raw[pos] != 0xFF {
+            return Err(ContentStoreError::Invalid("malformed JPEG marker".into()));
+        }
+        while pos < raw.len() && raw[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= raw.len() {
+            break;
+        }
+        let marker = raw[pos];
+        pos += 1;
+
+        match marker {
+            // Standalone markers with no payload.
+            0x01 | 0xD0..=0xD7 | 0xD8 => continue,
+            0xD9 => {
+                saw_eoi = true;
+                break;
+            }
+            // Start Of Frame markers (baseline, progressive, etc., excluding DHT/DAC/JPG).
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                if pos + 2 > raw.len() {
+                    return Err(ContentStoreError::Invalid("truncated JPEG SOF".into()));
+                }
+                let seg_len = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+                if seg_len < 8 || pos + seg_len > raw.len() {
+                    return Err(ContentStoreError::Invalid("invalid JPEG SOF length".into()));
+                }
+                let h = u32::from(u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]));
+                let w = u32::from(u16::from_be_bytes([raw[pos + 5], raw[pos + 6]]));
+                let components = raw[pos + 7];
+                if components == 0 {
+                    return Err(ContentStoreError::Invalid(
+                        "invalid JPEG SOF components".into(),
+                    ));
+                }
+                dims = Some((w, h));
+                pos += seg_len;
+            }
+            // Start Of Scan: skip header then scan entropy-coded data until next marker.
+            0xDA => {
+                if pos + 2 > raw.len() {
+                    return Err(ContentStoreError::Invalid("truncated JPEG SOS".into()));
+                }
+                let seg_len = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > raw.len() {
+                    return Err(ContentStoreError::Invalid("invalid JPEG SOS length".into()));
+                }
+                saw_sos = true;
+                pos += seg_len;
+                while pos < raw.len() {
+                    if raw[pos] == 0xFF {
+                        if pos + 1 >= raw.len() {
+                            return Err(ContentStoreError::Invalid("truncated JPEG scan".into()));
+                        }
+                        let next = raw[pos + 1];
+                        if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                            pos += 2;
+                            continue;
+                        }
+                        if next == 0xFF {
+                            pos += 1;
+                            continue;
+                        }
+                        // Real marker encountered; let outer loop handle it.
+                        break;
+                    }
+                    pos += 1;
+                }
+            }
+            _ => {
+                if pos + 2 > raw.len() {
+                    return Err(ContentStoreError::Invalid("truncated JPEG segment".into()));
+                }
+                let seg_len = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > raw.len() {
+                    return Err(ContentStoreError::Invalid(
+                        "invalid JPEG segment length".into(),
+                    ));
+                }
+                pos += seg_len;
+            }
+        }
+    }
+
+    if !saw_sos || !saw_eoi {
+        return Err(ContentStoreError::Invalid("incomplete JPEG image".into()));
+    }
+    dims.ok_or_else(|| ContentStoreError::Invalid("JPEG missing frame dimensions".into()))
+}
+
+fn validate_webp(raw: &[u8]) -> Result<(u32, u32), ContentStoreError> {
+    if raw.len() < 20 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WEBP" {
+        return Err(ContentStoreError::Invalid("invalid WebP header".into()));
+    }
+    let riff_size = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    let expected_end = riff_size
+        .checked_add(8)
+        .ok_or_else(|| ContentStoreError::Invalid("invalid WebP RIFF size".into()))?;
+    if riff_size < 12 || expected_end > raw.len() {
+        return Err(ContentStoreError::Invalid(
+            "truncated WebP RIFF container".into(),
+        ));
+    }
+    let chunk_fourcc = &raw[12..16];
+    let chunk_size = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+    let payload_end = 20usize
+        .checked_add(chunk_size)
+        .ok_or_else(|| ContentStoreError::Invalid("invalid WebP chunk size".into()))?;
+    if payload_end > expected_end {
+        return Err(ContentStoreError::Invalid("truncated WebP chunk".into()));
+    }
+    let payload = &raw[20..payload_end];
+    match chunk_fourcc {
+        b"VP8 " => {
+            if payload.len() < 10 {
+                return Err(ContentStoreError::Invalid(
+                    "truncated VP8 WebP chunk".into(),
+                ));
+            }
+            // Bit 0 of frame tag must be 0 (keyframe) and sync code 9d 01 2a must match.
+            if (payload[0] & 0x01) != 0 || payload[3..6] != [0x9D, 0x01, 0x2A] {
+                return Err(ContentStoreError::Invalid(
+                    "invalid VP8 WebP bitstream".into(),
+                ));
+            }
+            let w = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+            Ok((w, h))
+        }
+        b"VP8L" => {
+            if payload.len() < 5 || payload[0] != 0x2F {
+                return Err(ContentStoreError::Invalid(
+                    "invalid VP8L WebP bitstream".into(),
+                ));
+            }
+            let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Ok((w, h))
+        }
+        b"VP8X" => {
+            if payload.len() < 10 {
+                return Err(ContentStoreError::Invalid(
+                    "truncated VP8X WebP chunk".into(),
+                ));
+            }
+            let w = (u32::from(payload[4])
+                | (u32::from(payload[5]) << 8)
+                | (u32::from(payload[6]) << 16))
+                + 1;
+            let h = (u32::from(payload[7])
+                | (u32::from(payload[8]) << 8)
+                | (u32::from(payload[9]) << 16))
+                + 1;
+            Ok((w, h))
+        }
+        _ => Err(ContentStoreError::Invalid("unsupported WebP chunk".into())),
+    }
 }
 
 fn content_type_for_ext(ext: &str) -> Option<&'static str> {
@@ -1224,6 +1544,7 @@ fn valid_asset_segment(seg: &str) -> bool {
 /// Filesystem-backed emoji/icon storage confined to `root_dir`.
 pub struct FsEmojiAssetStore {
     root_dir: PathBuf,
+    io_mu: Mutex<()>,
 }
 
 impl FsEmojiAssetStore {
@@ -1231,6 +1552,18 @@ impl FsEmojiAssetStore {
     pub fn new(root_dir: impl AsRef<Path>) -> Self {
         Self {
             root_dir: root_dir.as_ref().to_path_buf(),
+            io_mu: Mutex::new(()),
+        }
+    }
+
+    fn reject_symlink(path: &Path) -> Result<(), ContentStoreError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Err(ContentStoreError::Invalid("unsafe asset symlink".into()))
+            }
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ContentStoreError::Unavailable(err.to_string())),
         }
     }
 
@@ -1238,17 +1571,32 @@ impl FsEmojiAssetStore {
         if self.root_dir.as_os_str().is_empty() || !valid_asset_segment(dir) {
             return Err(ContentStoreError::Invalid("unsafe asset path".into()));
         }
-        Ok(self.root_dir.join(dir))
+        Self::reject_symlink(&self.root_dir)?;
+        let dir_path = self.root_dir.join(dir);
+        Self::reject_symlink(&dir_path)?;
+        Ok(dir_path)
     }
 
-    fn find_existing(&self, dir_path: &Path, base: &str) -> Option<(PathBuf, EmojiAssetInfo)> {
+    fn find_existing(
+        &self,
+        dir_path: &Path,
+        base: &str,
+    ) -> Result<Option<(PathBuf, EmojiAssetInfo)>, ContentStoreError> {
         for ext in [".png", ".jpg", ".gif", ".webp"] {
             let file_name = format!("{base}{ext}");
             let candidate = dir_path.join(&file_name);
-            if candidate.is_file()
+            let meta = match fs::symlink_metadata(&candidate) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(ContentStoreError::Unavailable(err.to_string())),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(ContentStoreError::Invalid("unsafe asset symlink".into()));
+            }
+            if meta.is_file()
                 && let Some(ct) = content_type_for_ext(ext)
             {
-                return Some((
+                return Ok(Some((
                     candidate,
                     EmojiAssetInfo {
                         base: base.to_string(),
@@ -1256,10 +1604,34 @@ impl FsEmojiAssetStore {
                         content_type: ct.to_string(),
                         extension: ext.to_string(),
                     },
-                ));
+                )));
             }
         }
-        None
+        Ok(None)
+    }
+
+    fn create_temp_file(
+        dir_path: &Path,
+        base: &str,
+    ) -> Result<(PathBuf, fs::File), ContentStoreError> {
+        for _ in 0..8 {
+            let mut rnd = [0u8; 8];
+            getrandom::fill(&mut rnd).map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
+            let tmp_name = format!(".{base}.{}.tmp", hex::encode(rnd));
+            let tmp_path = dir_path.join(tmp_name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => return Ok((tmp_path, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(ContentStoreError::Unavailable(err.to_string())),
+            }
+        }
+        Err(ContentStoreError::Unavailable(
+            "failed to allocate temporary asset file".into(),
+        ))
     }
 }
 
@@ -1274,17 +1646,37 @@ impl EmojiAssetStore for FsEmojiAssetStore {
         if !valid_asset_segment(base) || content_type_for_ext(extension).is_none() {
             return Err(ContentStoreError::Invalid("unsafe asset path".into()));
         }
+        let _guard = self.io_mu.lock().unwrap_or_else(|e| e.into_inner());
         let dir_path = self.safe_dir(dir)?;
         fs::create_dir_all(&dir_path).map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
-        // Remove any prior extension variant for this base.
+        Self::reject_symlink(&dir_path)?;
+
+        let file_name = format!("{base}{extension}");
+        let target_path = dir_path.join(&file_name);
+        Self::reject_symlink(&target_path)?;
+
+        // Write to a unique temp file, sync, and atomically rename BEFORE
+        // removing prior extension variants so a failure never destroys the
+        // existing asset or leaves a truncated file.
+        let (tmp_path, mut tmp_file) = Self::create_temp_file(&dir_path, base)?;
+        if let Err(err) = tmp_file.write_all(data).and_then(|()| tmp_file.sync_all()) {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ContentStoreError::Unavailable(err.to_string()));
+        }
+        drop(tmp_file);
+        if let Err(err) = fs::rename(&tmp_path, &target_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ContentStoreError::Unavailable(err.to_string()));
+        }
         for ext in [".png", ".jpg", ".gif", ".webp"] {
             if ext != extension {
-                let _ = fs::remove_file(dir_path.join(format!("{base}{ext}")));
+                let old_path = dir_path.join(format!("{base}{ext}"));
+                if Self::reject_symlink(&old_path).is_ok() {
+                    let _ = fs::remove_file(old_path);
+                }
             }
         }
-        let file_name = format!("{base}{extension}");
-        fs::write(dir_path.join(&file_name), data)
-            .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
         Ok(file_name)
     }
 
@@ -1292,8 +1684,9 @@ impl EmojiAssetStore for FsEmojiAssetStore {
         if !valid_asset_segment(base) {
             return Err(ContentStoreError::Invalid("unsafe asset path".into()));
         }
+        let _guard = self.io_mu.lock().unwrap_or_else(|e| e.into_inner());
         let dir_path = self.safe_dir(dir)?;
-        let Some((path, _)) = self.find_existing(&dir_path, base) else {
+        let Some((path, _)) = self.find_existing(&dir_path, base)? else {
             return Err(ContentStoreError::NotFound);
         };
         fs::remove_file(path).map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
@@ -1309,16 +1702,40 @@ impl EmojiAssetStore for FsEmojiAssetStore {
         if !valid_asset_segment(base) || !valid_asset_segment(new_base) {
             return Err(ContentStoreError::Invalid("unsafe asset path".into()));
         }
+        let _guard = self.io_mu.lock().unwrap_or_else(|e| e.into_inner());
         let dir_path = self.safe_dir(dir)?;
-        let Some((src_path, info)) = self.find_existing(&dir_path, base) else {
+        let Some((src_path, info)) = self.find_existing(&dir_path, base)? else {
             return Err(ContentStoreError::NotFound);
         };
-        if self.find_existing(&dir_path, new_base).is_some() {
+        if self.find_existing(&dir_path, new_base)?.is_some() {
             return Err(ContentStoreError::AlreadyExists);
         }
         let file_name = format!("{new_base}{}", info.extension);
-        fs::rename(src_path, dir_path.join(&file_name))
-            .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
+        let dst_path = dir_path.join(&file_name);
+        Self::reject_symlink(&dst_path)?;
+        // Collision-safe non-overwriting rename via hard_link + remove_file.
+        match fs::hard_link(&src_path, &dst_path) {
+            Ok(()) => {
+                if let Err(err) = fs::remove_file(&src_path) {
+                    let _ = fs::remove_file(&dst_path);
+                    return Err(ContentStoreError::Unavailable(err.to_string()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(ContentStoreError::AlreadyExists);
+            }
+            Err(_) => {
+                // Fallback when filesystem does not support hard links: still
+                // serialized under io_mu with an explicit non-existence check.
+                match fs::symlink_metadata(&dst_path) {
+                    Ok(_) => return Err(ContentStoreError::AlreadyExists),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(ContentStoreError::Unavailable(e.to_string())),
+                }
+                fs::rename(&src_path, &dst_path)
+                    .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
+            }
+        }
         Ok(file_name)
     }
 
@@ -1331,6 +1748,12 @@ impl EmojiAssetStore for FsEmojiAssetStore {
         };
         let mut by_base = BTreeMap::new();
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -1364,7 +1787,7 @@ impl EmojiAssetStore for FsEmojiAssetStore {
             return Err(ContentStoreError::Invalid("unsafe asset path".into()));
         }
         let dir_path = self.safe_dir(dir)?;
-        let Some((path, info)) = self.find_existing(&dir_path, base) else {
+        let Some((path, info)) = self.find_existing(&dir_path, base)? else {
             return Err(ContentStoreError::NotFound);
         };
         let raw = fs::read(path).map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;

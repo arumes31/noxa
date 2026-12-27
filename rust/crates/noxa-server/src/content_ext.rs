@@ -1,7 +1,7 @@
 //! Wave 6C-1 [`ExtensionDispatcher`] implementation (`ChatContentExtension`)
 //! and composable multi-extension router (`CompositeExtensionDispatcher`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -61,6 +61,7 @@ pub struct ChatContentExtension {
     pub(crate) spool_await: StdMutex<HashMap<i64, SpoolWait>>,
     pub(crate) spool_delivery: [AsyncMutex<()>; 64],
     pub(crate) exclusive_mod_mu: AsyncMutex<()>,
+    pub(crate) rot_pending: Arc<StdMutex<HashSet<i64>>>,
 }
 
 impl Default for ChatContentExtension {
@@ -99,6 +100,7 @@ impl ChatContentExtension {
             spool_await: StdMutex::new(HashMap::new()),
             spool_delivery: std::array::from_fn(|_| AsyncMutex::new(())),
             exclusive_mod_mu: AsyncMutex::new(()),
+            rot_pending: Arc::new(StdMutex::new(HashSet::new())),
         }
     }
 
@@ -247,7 +249,7 @@ impl ExtensionDispatcher for ChatContentExtension {
                 Ok(true)
             }
             MSG_EMOJI_LIST => {
-                self.handle_emoji_list(server, client).await?;
+                self.handle_emoji_list(server, client, msg_type).await?;
                 Ok(true)
             }
             MSG_EMOJI_GET => {
@@ -303,6 +305,14 @@ impl ExtensionDispatcher for ChatContentExtension {
             return Some(self.conversation_activity_deliverable(&client.unique_id(), data));
         }
         None
+    }
+
+    async fn on_authenticated(&self, server: &TcpServer, client: &Arc<Client>, user_id: i64) {
+        self.deliver_spooled(server, client, user_id).await;
+    }
+
+    async fn on_disconnect(&self, _server: &TcpServer, client: &Arc<Client>) {
+        self.forget_spool_waits(client);
     }
 }
 
@@ -360,5 +370,17 @@ impl ExtensionDispatcher for CompositeExtensionDispatcher {
             }
         }
         None
+    }
+
+    async fn on_authenticated(&self, server: &TcpServer, client: &Arc<Client>, user_id: i64) {
+        for ext in &self.extensions {
+            ext.on_authenticated(server, client, user_id).await;
+        }
+    }
+
+    async fn on_disconnect(&self, server: &TcpServer, client: &Arc<Client>) {
+        for ext in &self.extensions {
+            ext.on_disconnect(server, client).await;
+        }
     }
 }

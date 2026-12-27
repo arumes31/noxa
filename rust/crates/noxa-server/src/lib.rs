@@ -123,17 +123,19 @@ pub use chat_keys::{
 pub use chatx_handlers::{
     CHAT_FILTERS_KEY, ChatFilterCache, ChatFilters, EVENT_CHAT_DELETED, EVENT_CHAT_EDITED,
     EVENT_CHAT_PINNED, EVENT_CHAT_REACTION, EVENT_CHAT_UNPINNED, EVENT_DM_DELIVERED, EVENT_DM_READ,
-    EVENT_EMOJI_ADDED, EVENT_EMOJI_REMOVED, EVENT_EMOJI_RENAMED, EVENT_TYPING, SlowReservation,
-    SlowTracker, SpamTracker, TypingEvent, TypingTracker, body_digest, canonical_link_host,
-    chat_history_entry, host_in_list, link_hosts, mentions_nickname, normalize_list,
-    sealed_setting, split_list, strip_attachment_refs, valid_emoji_name,
+    EVENT_EMOJI_ADDED, EVENT_EMOJI_REMOVED, EVENT_EMOJI_RENAMED, EVENT_TYPING,
+    OwnedSlowReservation, SlowReservation, SlowTracker, SpamTracker, TypingEvent, TypingTracker,
+    body_digest, canonical_link_host, chat_history_entry, host_in_list, link_hosts,
+    mentions_nickname, normalize_list, sealed_setting, split_list, strip_attachment_refs,
+    valid_emoji_name,
 };
 pub use content_ext::{ChatContentExtension, CompositeExtensionDispatcher};
 pub use content_store::{
     BanWriteStore, ChannelInviteStore, ChatStore, ContentServerHooks, ContentStoreError,
     ConversationStore, DiscussionStore, EmojiAssetInfo, EmojiAssetStore, FsEmojiAssetStore,
     InMemoryEmojiAssetStore, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
-    PgContentStore, PollStore, SpoolStore, WebhookAuthorizeFn, WebhookStore, decode_asset_image,
+    PgContentStore, PollStore, SpoolStore, WebhookAuthorizeFn, WebhookDeliveryError, WebhookStore,
+    decode_asset_image, decode_asset_image_bounded,
 };
 pub use conversations::{
     CONVERSATION_ACTIVITY_REVOCATION_WINDOW, CONVERSATION_FILE_ACCESS_TTL, CONVERSATION_FILE_ROOT,
@@ -144,8 +146,8 @@ pub use conversations::{
     hide_foreign_sealed_files, valid_conversation_attachment_name,
 };
 pub use polls_webhooks::{
-    EVENT_POLL_CHANGED, IncomingWebhookProcessor, IncomingWebhookRequest, IncomingWebhookResponse,
-    MAX_CONCURRENT_WEBHOOKS, MAX_WEBHOOK_BODY_BYTES, port_from_address,
+    EVENT_POLL_CHANGED, INCOMING_WEBHOOK_TIMEOUT, IncomingWebhookProcessor, IncomingWebhookRequest,
+    IncomingWebhookResponse, MAX_CONCURRENT_WEBHOOKS, MAX_WEBHOOK_BODY_BYTES, port_from_address,
     validate_webhook_resolved_ip, validate_webhook_url,
 };
 pub use rules_moderation::{
