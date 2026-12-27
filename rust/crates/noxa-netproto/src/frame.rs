@@ -161,6 +161,9 @@ fn read_full<R: Read>(
                 buf = &mut buf[n..];
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                return Err(FrameError::UnexpectedEof { stage });
+            }
             Err(e) => return Err(FrameError::Io { stage, source: e }),
         }
     }
