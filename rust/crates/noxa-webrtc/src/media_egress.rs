@@ -453,12 +453,23 @@ pub struct EgressWriteResult {
     pub error: Option<WriteErrorKind>,
 }
 
+/// Lookup result for a sender binding in [`MediaEgressRegistry`].
+pub enum EgressLookup {
+    /// Sender binding was never registered as a managed egress stream.
+    Unmanaged,
+    /// Sender binding is currently active and must pass ticket/scope checks.
+    Active(Arc<MediaEgressStream>),
+    /// Sender binding was retired while transport removal may still be pending;
+    /// callers must fail closed and drop any packet/retransmission.
+    Retired,
+}
+
 /// Process-local registry associating sender binding IDs with egress streams
 /// and issuing monotonically increasing non-reused ticket IDs (`media_egress.go`).
 #[derive(Default)]
 pub struct MediaEgressRegistry {
     next: AtomicU64,
-    streams: RwLock<HashMap<String, Arc<MediaEgressStream>>>,
+    streams: RwLock<HashMap<String, Option<Arc<MediaEgressStream>>>>,
 }
 
 impl MediaEgressRegistry {
@@ -491,23 +502,64 @@ impl MediaEgressRegistry {
         stream: Arc<MediaEgressStream>,
     ) -> Result<(), &'static str> {
         let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = streams.get(binding_id)
+        if let Some(Some(prev)) = streams.get(binding_id)
             && !Arc::ptr_eq(prev, &stream)
         {
             return Err("webrtc: media sender binding already in use");
         }
-        streams.insert(binding_id.to_owned(), stream);
+        streams.insert(binding_id.to_owned(), Some(stream));
         Ok(())
     }
 
-    /// Unbinds `binding_id` if currently bound to `stream`.
+    /// Unbinds `binding_id` if currently bound to `stream`, removing the entry.
     pub fn unbind(&self, binding_id: &str, stream: &Arc<MediaEgressStream>) {
         let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
         if streams
             .get(binding_id)
+            .and_then(Option::as_ref)
             .is_some_and(|cur| Arc::ptr_eq(cur, stream))
         {
             streams.remove(binding_id);
+        }
+    }
+
+    /// Retires `binding_id` if currently bound to `stream`, leaving a fail-closed
+    /// tombstone so any deferred transport retransmissions are dropped until
+    /// [`Self::release_retired`] runs on transport unbind.
+    pub fn retire(&self, binding_id: &str, stream: &Arc<MediaEgressStream>) {
+        let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = streams.get_mut(binding_id)
+            && slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, stream))
+        {
+            *slot = None;
+        }
+    }
+
+    /// Removes a retired tombstone once the underlying transport sender has been
+    /// unbound, leaving active bindings untouched.
+    pub fn release_retired(&self, binding_id: &str) {
+        let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
+        if matches!(streams.get(binding_id), Some(None)) {
+            streams.remove(binding_id);
+        }
+    }
+
+    /// Removes all retired tombstones matching `prefix` (used on peer teardown).
+    pub fn release_retired_prefix(&self, prefix: &str) {
+        let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
+        streams.retain(|k, v| !(v.is_none() && k.starts_with(prefix)));
+    }
+
+    pub fn lookup(&self, binding_id: &str) -> EgressLookup {
+        match self
+            .streams
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(binding_id)
+        {
+            None => EgressLookup::Unmanaged,
+            Some(Some(stream)) => EgressLookup::Active(Arc::clone(stream)),
+            Some(None) => EgressLookup::Retired,
         }
     }
 
@@ -516,7 +568,7 @@ impl MediaEgressRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(binding_id)
-            .cloned()
+            .and_then(|s| s.as_ref().map(Arc::clone))
     }
 
     /// Returns the RTT measured from SRs sent on `output_ssrc` if fresh.
@@ -526,7 +578,7 @@ impl MediaEgressRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .filter_map(|s| s.as_ref().map(Arc::clone))
             .collect();
         for s in streams {
             if s.output_ssrc() != output_ssrc {

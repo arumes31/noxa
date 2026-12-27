@@ -958,6 +958,166 @@ func GoldenRun() []string {
 		emit("rtp_wire\t%s\t%s", hex.EncodeToString(rawP), hex.EncodeToString(bye))
 	}
 
+	// 20. SDP extension stabilization, budget checks, ICE restart & DTLS fingerprint
+	{
+		remoteSDP := "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:ufrag1\r\na=fingerprint:sha-256 AA:BB:CC\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n"
+		offerSDP := "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=extmap:2 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=extmap:3 http://www.ietf.org/experiments/rtp-hdrext/abs-send-time\r\n"
+		stab, err := stabilizeOfferExtensions(offerSDP, remoteSDP)
+		emit("stab_ext\t%t\t%s", err == nil, strings.ReplaceAll(stab, "\r\n", "|"))
+
+		var bSSRC, bSec, bCand, bRID strings.Builder
+		for i := 0; i <= maxRemoteSSRCAttributes; i++ {
+			bSSRC.WriteString("a=ssrc:1 cname:x\r\n")
+		}
+		for i := 0; i <= maxRemoteMediaSections; i++ {
+			bSec.WriteString("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")
+		}
+		for i := 0; i <= maxRemoteICECandidates; i++ {
+			bCand.WriteString("a=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n")
+		}
+		for i := 0; i <= maxRemoteRIDs; i++ {
+			bRID.WriteString("a=rid:f send\r\n")
+		}
+		emit("sdp_budget\t%v\t%v\t%v\t%v\t%v",
+			checkRemoteSDPBudget(remoteSDP) == nil,
+			errors.Is(checkRemoteSDPBudget(bSSRC.String()), ErrSDPTooManySSRCs),
+			errors.Is(checkRemoteSDPBudget(bSec.String()), ErrSDPTooManyMediaSections),
+			errors.Is(checkRemoteSDPBudget(bCand.String()), ErrTooManyICECandidates),
+			errors.Is(checkRemoteSDPBudget(bRID.String()), ErrSDPTooManyRIDs),
+		)
+
+		cands := descriptionCandidates("a=candidate:1 1 udp 10 127.0.0.1 5000 typ host\r\na=candidate:2 1 udp 20 127.0.0.1 5001 typ host\n")
+		emit("desc_cands\t%d\t%s", len(cands), strings.Join(cands, "|"))
+
+		restartSame := offerRestartsICE(pion.SessionDescription{Type: pion.SDPTypeOffer, SDP: remoteSDP}, "ufrag1")
+		restartDiff := offerRestartsICE(pion.SessionDescription{Type: pion.SDPTypeOffer, SDP: remoteSDP}, "old-ufrag")
+		restartEmpty := offerRestartsICE(pion.SessionDescription{Type: pion.SDPTypeOffer, SDP: remoteSDP}, "")
+		emit("ice_restart\t%t\t%t\t%t", restartSame, restartDiff, restartEmpty)
+
+		fpOK, errOK := remoteFingerprint(remoteSDP)
+		_, errMissing := remoteFingerprint("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+		_, errConflict := remoteFingerprint("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 AA:BB\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 CC:DD\r\n")
+		emit("remote_fp\t%t:%s\t%t\t%t", errOK == nil, fpOK, errMissing != nil, errConflict != nil)
+	}
+
+	// 21. Published video SDP inspection
+	{
+		pubOffer := strings.Join([]string{
+			"v=0",
+			"o=- 1 1 IN IP4 127.0.0.1",
+			"s=-",
+			"t=0 0",
+			"m=video 9 UDP/TLS/RTP/SAVPF 96 102",
+			"a=mid:1",
+			"a=sendonly",
+			"a=msid:noxa-pub track-cam",
+			"a=rtpmap:96 VP8/90000",
+			"a=rtpmap:102 H264/90000",
+			"a=fmtp:102 profile-level-id=42001f",
+			"m=video 9 UDP/TLS/RTP/SAVPF 96",
+			"a=mid:2",
+			"a=sendrecv",
+			"a=ssrc:99 msid:noxa-pub track-scr",
+			"a=rtpmap:96 VP8/90000",
+			"",
+		}, "\r\n")
+		pubAnswer := strings.Join([]string{
+			"v=0",
+			"o=- 2 2 IN IP4 127.0.0.1",
+			"s=-",
+			"t=0 0",
+			"m=video 9 UDP/TLS/RTP/SAVPF 96",
+			"a=mid:1",
+			"a=recvonly",
+			"a=rtpmap:96 VP8/90000",
+			"m=video 0 UDP/TLS/RTP/SAVPF 96",
+			"a=mid:2",
+			"a=inactive",
+			"a=rtpmap:96 VP8/90000",
+			"",
+		}, "\r\n")
+		secs, err := publishedVideoSections(pubOffer, pubAnswer)
+		emit("pub_vid_cnt\t%t\t%d", err == nil, len(secs))
+		for i, s := range secs {
+			emit("pub_vid_sec\t%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%t",
+				i, s.mid, s.trackID, s.offerDirection, strings.Join(s.offerFormats, ","),
+				s.answerPort, s.answerDirection, strings.Join(s.answerFormats, ","), s.rejected())
+		}
+	}
+
+	// 22. Native offer validation, usable ICE interface & isVoiceRTP
+	{
+		natOffer := strings.Join([]string{
+			"v=0",
+			"o=- 1 1 IN IP4 127.0.0.1",
+			"s=-",
+			"t=0 0",
+			"m=video 9 UDP/TLS/RTP/SAVPF 96",
+			"a=sendonly",
+			"a=msid:s1 scr-vid",
+			"m=audio 9 UDP/TLS/RTP/SAVPF 111",
+			"a=sendonly",
+			"a=msid:s2 scr-aud",
+			"",
+		}, "\r\n")
+		okNative := checkNativeOffer(natOffer, map[string]string{"scr-vid": SlotScreen, "scr-aud": SlotScreenAudio}) == nil
+		badSlot := errors.Is(checkNativeOffer(natOffer, map[string]string{"scr-vid": SlotCam, "scr-aud": SlotScreenAudio}), ErrNativeSlot)
+		wrongKind := errors.Is(checkNativeOffer(natOffer, map[string]string{"scr-vid": SlotScreenAudio, "scr-aud": SlotScreen}), ErrNativeSlot)
+		emit("native_offer\t%t\t%t\t%t", okNative, badSlot, wrongKind)
+
+		for _, iface := range []string{"eth0", "lo", "wg0", "docker0", "veth123", "virbr0", "br-abc", "VMNET1"} {
+			emit("ice_iface\t%s\t%t", iface, usableICEInterface(iface))
+		}
+
+		opusPkt := make([]byte, 12)
+		opusPkt[0] = 0x80
+		opusPkt[1] = 0x80 | mediaOpusPayloadType
+		vp8Pkt := make([]byte, 12)
+		vp8Pkt[0] = 0x80
+		vp8Pkt[1] = 96
+		emit("is_voice_rtp\t%t\t%t\t%t", isVoiceRTP(opusPkt), isVoiceRTP(vp8Pkt), isVoiceRTP(opusPkt[:11]))
+	}
+
+	// 23. Slot naming, diffing & nativePeerID
+	{
+		for _, slot := range []string{SlotMic, SlotCam, SlotScreen, SlotScreenAudio} {
+			emit("slot_id\t%s\t%s\t%s\t%t", slot, slotTrackID("u1", slot), slotStreamID("u1", slot), isDefaultSlot(slot))
+		}
+		added, removed := slotDiff([]string{SlotMic, SlotCam, SlotScreen}, []string{SlotMic, SlotCam, SlotScreenAudio})
+		emit("slot_diff\t%s\t%s\t%s", strings.Join(added, ","), strings.Join(removed, ","), NativePeerID("u1"))
+	}
+
+	// 24. VAD + audioLevel + videoRepairRTTFromStats
+	{
+		var v vad
+		s1, c1 := v.Update(60, base)
+		s2, c2 := v.Update(40, base.Add(20*time.Millisecond))
+		s3, c3 := v.Update(80, base.Add(200*time.Millisecond))
+		s4, c4 := v.Update(80, base.Add(320*time.Millisecond))
+		emit("vad\t%t:%t\t%t:%t\t%t:%t\t%t:%t", s1, c1, s2, c2, s3, c3, s4, c4)
+
+		p := mkH264(1, 1, 0, false, 1)
+		_ = p.Header.SetExtension(5, []byte{0x80 | 33})
+		lvl, hasLvl := audioLevel(p, 5)
+		_, noLvl := audioLevel(p, 6)
+		emit("audio_level\t%t:%d\t%t", hasLvl, lvl, noLvl)
+
+		nowMS := pion.StatsTimestamp(float64(base.UnixNano()) / float64(time.Millisecond))
+		pair := pion.ICECandidatePairStats{
+			LocalCandidateID:      "lc1",
+			RemoteCandidateID:     "rc1",
+			State:                 pion.StatsICECandidatePairStateSucceeded,
+			ResponsesReceived:     3,
+			CurrentRoundTripTime:  0.045,
+			LastResponseTimestamp: nowMS - 500,
+		}
+		rtt, _ := videoRepairRTTFromStats(pair, pair, pion.StatsReport{"p": pair}, base)
+		stalePair := pair
+		stalePair.LastResponseTimestamp = nowMS - 15000
+		rttStale, _ := videoRepairRTTFromStats(stalePair, stalePair, pion.StatsReport{"p": stalePair}, base)
+		emit("repair_rtt\t%d\t%d", rtt, rttStale)
+	}
+
 	return out
 }
 

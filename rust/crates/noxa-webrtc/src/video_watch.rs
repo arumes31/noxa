@@ -900,6 +900,63 @@ impl VideoWatchManager {
         self.layer_pref(subscriber).to_owned()
     }
 
+    /// Reports whether `(publisher, slot)`'s active publication supports H.265
+    /// at exact `level` (`video_codec.go:setVideoCodec`).
+    pub fn publication_supports_h265(&self, publisher: &str, slot: &str, level: u8) -> bool {
+        let key = PublicationKey {
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        };
+        let caps = self.publication_codec_caps.get(&key).copied().unwrap_or(0);
+        let stored_level = self.publication_hevc_levels.get(&key).copied().unwrap_or(0);
+        caps & VIDEO_CODEC_H265 != 0 && stored_level == level
+    }
+
+    /// Reports whether `subscriber`'s current watch session declares H.264
+    /// support for `(publisher, slot)` (`video_codec.go:subscriberVideoCodecLocked`).
+    pub fn watch_supports_h264(&self, subscriber: &str, publisher: &str, slot: &str) -> bool {
+        let key = WatchKey {
+            subscriber: subscriber.to_owned(),
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        };
+        let Some(watch) = self.watches.get(&key) else {
+            return false;
+        };
+        watch.session != 0
+            && Some(watch.session) == self.watch_sessions.get(subscriber).copied()
+            && watch.codecs & VIDEO_CODEC_H264 != 0
+    }
+
+    /// Reports whether `subscriber`'s active watch declares H.265 support at
+    /// `level` or higher for `(publisher, slot)` (`video_codec.go:subscriberVideoCodecLocked`).
+    pub fn watch_supports_h265(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        level: u8,
+    ) -> bool {
+        let key = WatchKey {
+            subscriber: subscriber.to_owned(),
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        };
+        let pub_key = PublicationKey {
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        };
+        let Some(watch) = self.watches.get(&key) else {
+            return false;
+        };
+        watch.active
+            && watch.session != 0
+            && Some(watch.session) == self.watch_sessions.get(subscriber).copied()
+            && self.publications.get(&pub_key).copied() == Some(watch.publication)
+            && watch.codecs & VIDEO_CODEC_H265 != 0
+            && watch.hevc_level >= level
+    }
+
     /// Reports whether `subscriber` has any pending startup watch.
     pub fn watch_startup_pending(&self, subscriber: &str) -> bool {
         self.watches
