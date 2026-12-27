@@ -1714,6 +1714,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-client"
+version = "0.7.1"
+dependencies = [
+ "base64 0.23.1",
+ "cap-std",
+ "getrandom 0.4.4",
+ "hex",
+ "image",
+ "noxa-auth",
+ "noxa-e2ee",
+ "noxa-netproto",
+ "noxa-tlscert",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "time",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "noxa-client-internal-nativecapture"
 version = "0.7.1"
 dependencies = [

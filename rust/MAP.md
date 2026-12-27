@@ -879,6 +879,29 @@ feature `deterministic-for-parity` outside a dev-dependency.
   (`EventBusHook`, `DeviceProofHook`, `FileTransferBackend`,
   `ExtensionDispatcher`) let Waves 5B/5C and 6B–6E drop in without modifying
   Wave 6A.
+- `noxa-client` (Wave 7A, `part` of `client/`): ports core client data,
+  identity (`identity`, `identity_settings`, `identity_local_data`,
+  `keyprotect`), TOFU certificate pinning (`tofu`), settings schema,
+  migrations, normalization, validation, atomic persistence and 3-way
+  conflict-detecting edit merge (`settings`, `config_migration`,
+  `gaming_overlay_colors`, `camera_background`), credential storage
+  (`login_passwords`, `login_memory`), bookmark export with default secret
+  stripping (`bookmark_export`), and security/session helpers (`external_url`,
+  `download_destination`, `download_folder`, `log_redaction`, `logrotate`,
+  `safety_qr`, `srv`, `hotkeyspec`, `lobby_privacy`, `display_name`,
+  `spoken_names`, `positional`) with zero `unsafe` and zero `ring`. OS key
+  protection uses a pluggable `KeyProtector` trait whose default
+  `NoopKeyProtector` mirrors `keyprotect_other.go` so Windows DPAPI plugs in
+  without `unsafe` in portable code. `safety_qr_image` encodes real ISO/IEC
+  18004 byte-mode EC-M QR codes (versions 1–15, scale 6) to PNG data URLs via
+  `image` (exact PNG bytes differ from `rsc.io/qr`, while payload formatting
+  and account-pair digests match Go byte-for-byte). `DailyLogWriter` formats
+  rotation timestamps in UTC via `time::OffsetDateTime` and confines writes
+  with `cap-std::fs::Dir`; OS error wording is Rust's. Bidirectional Go↔Rust
+  disk format compatibility for `settings.json`, `known_servers.json`,
+  `identity.json`, and stripped `bookmarks.json` is verified by
+  `rust/golden/client/gen.go -verify`. Wave 7B+ client runtime, networking,
+  E2EE orchestration, voice/video, and desktop UI bindings wait.
 
 ## Verification crates
 
@@ -965,7 +988,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
-| 7 | `client/` | 30658 | - | todo |
+| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data, identity, TOFU, settings, storage & security helpers ported; Wave 7B+ runtime, networking, E2EE orchestration, voice/video, and desktop UI wait |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | part (41 lines): Wave 6A core hub, transport, auth, sessions & presence; Waves 6B–6E devices/chat/voice/roles wait |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |

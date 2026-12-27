@@ -1,0 +1,93 @@
+tofu_addr| Example.COM.:12333 |ok=true|example.com:12333
+tofu_addr|127.0.0.1:12|ok=true|127.0.0.1:12
+tofu_addr|[2001:0db8::1]:443|ok=true|[2001:db8::1]:443
+tofu_addr|[::ffff:127.0.0.1]:8443|ok=true|127.0.0.1:8443
+tofu_addr|host|ok=false|
+tofu_addr|host:0|ok=false|
+tofu_addr|host:65536|ok=false|
+tofu_addr|[::1]|ok=false|
+tofu_addr|:123|ok=false|
+tofu_fp|03:D6:6D:D0:88:35:C1:CA:3F:12:8C:CE:AC:D1:F3:1A:C9:41:63:09:6B:20:F4:45:AE:84:28:5B:C0:83:2D:72|ok=true|03:d6:6d:d0:88:35:c1:ca:3f:12:8c:ce:ac:d1:f3:1a:c9:41:63:09:6b:20:f4:45:ae:84:28:5b:c0:83:2d:72
+tofu_fp|  03:d6:6d:d0:88:35:c1:ca:3f:12:8c:ce:ac:d1:f3:1a:c9:41:63:09:6b:20:f4:45:ae:84:28:5b:c0:83:2d:72  |ok=true|03:d6:6d:d0:88:35:c1:ca:3f:12:8c:ce:ac:d1:f3:1a:c9:41:63:09:6b:20:f4:45:ae:84:28:5b:c0:83:2d:72
+tofu_fp||ok=false|
+tofu_fp|aa:bb|ok=false|
+tofu_fp|gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg:gg|ok=false|
+ext_url|"https://example.com/a?b=c#d"|ok=true|https://example.com/a?b=c#d
+ext_url|"HTTP://example.com"|ok=true|http://example.com
+ext_url|"http://[::1]:8080/"|ok=true|http://[::1]:8080/
+ext_url|"file:///C:/Windows/calc.exe"|ok=false|
+ext_url|"\\\\host\\share\\x.exe"|ok=false|
+ext_url|"ms-settings:"|ok=false|
+ext_url|"javascript:alert(1)"|ok=false|
+ext_url|"https:///nohost"|ok=false|
+ext_url|"https:example.com"|ok=false|
+ext_url|"//example.com"|ok=false|
+ext_url|"https://example.com/\x00"|ok=false|
+ext_url|""|ok=false|
+redact|device link https://chat.example.test/link#[redacted] created
+redact|typed code [redacted] for the phone
+redact|resolution 2345-6789 stays
+redact|result {"link_id":"abc","secret":"[redacted]","code":"[redacted]","qr":"[redacted]"}
+redact|https://x.test/app/?token=[redacted]&page=2
+redact|img data:image/png;base64,[redacted]
+redact|avatar override upload failed: timeout
+rotname|client-20260801.log|true
+rotname|client-20260801-120000.log|true
+rotname|client-20260801-.log|false
+rotname|client-unrelated.log|false
+rotname|client.log|false
+rotname|other-20260801.log|false
+sqr_payload|o|ok=true|noxa-sn:v1:o:me+/=:peer_-:47d8bd46877831ccd61c1cfac962cd4143bc818c7d5fd0989de4f061ce60351e
+sqr_payload|k|ok=true|noxa-sn:v1:k:me:peer:0000000000000000000000000000000000000000000000000000000000000000
+sqr_payload|f|ok=false
+sqr_digest|e200abab4ea245b1e2afa3bdc19ebcddc989198272cf2106175570f259e85684
+srv_addr|voice.example|ok=true|voice.example:12333|voice.example|canon_ok=true|voice.example:12333
+srv_addr|Voice.Example.|ok=true|Voice.Example.:12333|Voice.Example.|canon_ok=true|voice.example:12333
+srv_addr|voice.example:12333|ok=true|voice.example:12333||canon_ok=true|voice.example:12333
+srv_addr|127.0.0.1|ok=true|127.0.0.1:12333||canon_ok=true|127.0.0.1:12333
+srv_addr|2001:db8::1|ok=true|[2001:db8::1]:12333||canon_ok=true|[2001:db8::1]:12333
+srv_addr|[::1]|ok=true|[::1]:12333||canon_ok=true|[::1]:12333
+srv_addr|fe80::1%eth0|ok=true|[fe80::1%eth0]:12333||canon_ok=true|[fe80::1%eth0]:12333
+srv_addr|[::1]:23456|ok=true|[::1]:23456||canon_ok=true|[::1]:23456
+srv_addr|[::1|ok=false|||canon_ok=false|
+srv_addr|https://voice.example|ok=false|||canon_ok=false|
+srv_addr| |ok=false|||canon_ok=false|
+srv_resolve|ok=true|voice.example:12333|first.example:23456,backup.example:34567
+srv_nx|ok=true|voice.example:12333|voice.example:12333
+credkey|password|true
+credkey|server_password|true
+credkey|apiKey|true
+credkey|api_key|true
+credkey|privateKey|true
+credkey|credentials|true
+credkey|pw|true
+credkey|spw|true
+credkey|server_pw|true
+credkey|account_pw|true
+credkey|password123|false
+credkey|my2password|false
+credkey|color|false
+credkey|nickname|false
+pwkey|one:12333|Alice|dccae0da5ee6b1d0701ac52b1dc4f25a434d6101330c71b7d16ff5a846e2e206
+pwkey|a<b&c>d:12333|user|bf2be1bd5f94c43e19217245d6d1502cc68082dbbc636d7ef9d9498a8fc9ccbb
+pow|0
+pow100|0
+ratchet_key|6fcbb9484367589fccf749007f13a55d
+local_owner|cdedc41c5b2173da7af1991c8eda022365e48e845b927f9ee86255e445bd9164
+tab_layout|da3667c766b16844ab281b4908f1aec699e1658fbf367ea24f7ed7d369ed7a7b
+pin_owner|ac85017b8bc2686027696a1eb01b1dc1623149b69a68c6ec03acad53395998e7
+id_slug|My Work Profile!|my-work-profile
+id_slug|  |identity
+id_slug|___|identity
+id_slug|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+id_valid|default|true
+id_valid|work-2|true
+id_valid||false
+id_valid|../x|false
+id_valid|A|false
+id_valid|a.b|false
+settings_mig|v=15|ps=true|away=auto-away|op=100|ptt=""|rec=true|spk=false|scale=80|pos=center-left|theme=midnight|undo=0|ocj=false|ban=false
+overlay_blue|180|#36e0e0
+overlay_blue|195|#36b6e0
+overlay_blue|220|#366fe0
+overlay_blue|235|#3644e0
