@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -58,7 +58,7 @@ use tracing::{debug, info, warn};
 
 use crate::codec::{VideoBounds, admitted_video_formats};
 use crate::media_delivery::{MediaWriteError, TrackWriter};
-use crate::media_egress::{MediaEgressRegistry, MediaPacketKind};
+use crate::media_egress::{EgressLookup, MediaEgressRegistry, MediaPacketKind};
 use crate::media_pacer::{MEDIA_INITIAL_BITRATE, MediaPacer};
 use crate::media_socket::{MEDIA_OPUS_PAYLOAD_TYPE, MediaUdpSocket};
 use crate::peer_video_repair_rtt::{
@@ -72,9 +72,23 @@ use crate::rtp::{
 };
 use crate::sdp_helpers::{
     MAX_REMOTE_ICE_CANDIDATES, MAX_REMOTE_RIDS, PeerError, candidate_ip, check_remote_sdp_budget,
-    description_candidates, extract_sdp_ufrag, filter_sdp_candidates,
+    description_candidates, extract_sdp_pwd, extract_sdp_ufrag, filter_sdp_candidates,
     inspect_offered_video_sections, offer_restarts_ice, stabilize_offer_extensions,
 };
+
+/// Monotonic per-instance peer ID used to namespace egress registry bindings.
+static NEXT_PEER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+/// Process-wide collision-free SSRC allocator for local outbound tracks.
+static NEXT_GLOBAL_SSRC: AtomicU32 = AtomicU32::new(0x4e58_0001);
+
+fn allocate_global_ssrc() -> u32 {
+    loop {
+        let ssrc = NEXT_GLOBAL_SSRC.fetch_add(1, Ordering::Relaxed);
+        if ssrc != 0 {
+            return ssrc;
+        }
+    }
+}
 
 /// Maximum locally emitted ICE candidates cached for replay on late callbacks.
 const MAX_LOCAL_EMITTED_CANDIDATES: usize = 128;
@@ -231,6 +245,7 @@ type SeqTicketEntry = (HashMap<u16, (u32, u32)>, VecDeque<u16>);
 /// NACK/RTX retransmissions, feeding [`SendSideBwe`] on outbound sends &
 /// inbound TWCC feedback, and recording SR/RR timing into [`EgressTiming`].
 struct EgressGuardInterceptor {
+    peer_instance_id: u64,
     egress: Option<Arc<MediaEgressRegistry>>,
     bwe: Arc<SendSideBwe>,
     pacer: Arc<MediaPacer>,
@@ -243,11 +258,13 @@ struct EgressGuardInterceptor {
 
 impl EgressGuardInterceptor {
     fn new(
+        peer_instance_id: u64,
         egress: Option<Arc<MediaEgressRegistry>>,
         bwe: Arc<SendSideBwe>,
         pacer: Arc<MediaPacer>,
     ) -> Self {
         Self {
+            peer_instance_id,
             egress,
             bwe,
             pacer,
@@ -257,6 +274,10 @@ impl EgressGuardInterceptor {
             read: VecDeque::new(),
             write: VecDeque::new(),
         }
+    }
+
+    fn binding_id(&self, ssrc: u32) -> String {
+        format!("{}:{ssrc}", self.peer_instance_id)
     }
 
     fn record_seq_ticket(&mut self, ssrc: u32, seq: u16, ticket_words: (u32, u32)) {
@@ -344,7 +365,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
                 } else if let Some(rr) = pkt.as_any().downcast_ref::<RtcReceiverReport>() {
                     if let Some(ref reg) = self.egress {
                         for r in &rr.reports {
-                            if let Some(stream) = reg.stream(&r.ssrc.to_string()) {
+                            if let Some(stream) = reg.stream(&self.binding_id(r.ssrc)) {
                                 stream.timing().observe_reception(
                                     &ReceptionReport {
                                         ssrc: r.ssrc,
@@ -363,7 +384,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
                     && let Some(ref reg) = self.egress
                 {
                     for r in &sr.reports {
-                        if let Some(stream) = reg.stream(&r.ssrc.to_string()) {
+                        if let Some(stream) = reg.stream(&self.binding_id(r.ssrc)) {
                             stream.timing().observe_reception(
                                 &ReceptionReport {
                                     ssrc: r.ssrc,
@@ -395,63 +416,73 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
                 let ssrc = rtc_pkt.header.ssrc;
                 let rtx_primary = self.rtx_to_primary.get(&ssrc).copied();
                 let primary_ssrc = rtx_primary.unwrap_or(ssrc);
-                let bound_stream = self
+                let lookup = self
                     .egress
                     .as_ref()
-                    .and_then(|reg| reg.stream(&primary_ssrc.to_string()));
+                    .map(|reg| reg.lookup(&self.binding_id(primary_ssrc)));
 
-                if let Some(stream) = bound_stream {
-                    let kind = if rtc_pkt.header.padding && rtc_pkt.payload.is_empty() {
-                        MediaPacketKind::Padding
-                    } else if rtx_primary.is_some() || is_retransmit {
-                        MediaPacketKind::Rtx
-                    } else {
-                        MediaPacketKind::Primary
-                    };
-
-                    let mut crate_hdr = from_rtc_rtp(rtc_pkt).header;
-                    if kind == MediaPacketKind::Primary && crate_hdr.csrc.len() == 2 {
-                        self.record_seq_ticket(
-                            primary_ssrc,
-                            crate_hdr.sequence_number,
-                            (crate_hdr.csrc[0], crate_hdr.csrc[1]),
-                        );
-                    } else if rtx_primary.is_some() && rtc_pkt.payload.len() >= 2 {
-                        let orig_seq = u16::from_be_bytes([rtc_pkt.payload[0], rtc_pkt.payload[1]]);
-                        if let Some((hi, lo)) = self.lookup_seq_ticket(primary_ssrc, orig_seq) {
-                            crate_hdr.csrc = vec![hi, lo];
-                        }
-                    } else if is_retransmit
-                        && crate_hdr.csrc.len() != 2
-                        && let Some((hi, lo)) =
-                            self.lookup_seq_ticket(primary_ssrc, crate_hdr.sequence_number)
-                    {
-                        crate_hdr.csrc = vec![hi, lo];
-                    }
-
-                    let mut allowed = false;
-                    let mut restored_csrc: Vec<u32> = Vec::new();
-                    let payload_bytes = rtc_pkt.payload.to_vec();
-                    let _ = stream.write_result_kind_with_clock(
-                        &crate_hdr,
-                        &payload_bytes,
-                        kind,
-                        &now_time,
-                        |restored, payload| {
-                            allowed = true;
-                            restored_csrc = restored.csrc.clone();
-                            Ok(restored.marshal_size() + payload.len())
-                        },
-                    );
-                    if !allowed {
+                match lookup {
+                    Some(EgressLookup::Retired) => {
+                        // Managed egress stream was retired while transport
+                        // sender removal is still pending: fail closed so no
+                        // cached NACK/RTX retransmission can leak.
                         return Ok(());
                     }
-                    // Strip internal ticket CSRCs before SRTP encryption.
-                    rtc_pkt.header.csrc = if rtx_primary.is_some() {
-                        Vec::new()
-                    } else {
-                        restored_csrc
-                    };
+                    Some(EgressLookup::Active(stream)) => {
+                        let kind = if rtc_pkt.header.padding && rtc_pkt.payload.is_empty() {
+                            MediaPacketKind::Padding
+                        } else if rtx_primary.is_some() || is_retransmit {
+                            MediaPacketKind::Rtx
+                        } else {
+                            MediaPacketKind::Primary
+                        };
+
+                        let mut crate_hdr = from_rtc_rtp(rtc_pkt).header;
+                        if kind == MediaPacketKind::Primary && crate_hdr.csrc.len() == 2 {
+                            self.record_seq_ticket(
+                                primary_ssrc,
+                                crate_hdr.sequence_number,
+                                (crate_hdr.csrc[0], crate_hdr.csrc[1]),
+                            );
+                        } else if rtx_primary.is_some() && rtc_pkt.payload.len() >= 2 {
+                            let orig_seq =
+                                u16::from_be_bytes([rtc_pkt.payload[0], rtc_pkt.payload[1]]);
+                            if let Some((hi, lo)) = self.lookup_seq_ticket(primary_ssrc, orig_seq) {
+                                crate_hdr.csrc = vec![hi, lo];
+                            }
+                        } else if is_retransmit
+                            && crate_hdr.csrc.len() != 2
+                            && let Some((hi, lo)) =
+                                self.lookup_seq_ticket(primary_ssrc, crate_hdr.sequence_number)
+                        {
+                            crate_hdr.csrc = vec![hi, lo];
+                        }
+
+                        let mut allowed = false;
+                        let mut restored_csrc: Vec<u32> = Vec::new();
+                        let payload_bytes = rtc_pkt.payload.to_vec();
+                        let _ = stream.write_result_kind_with_clock(
+                            &crate_hdr,
+                            &payload_bytes,
+                            kind,
+                            &now_time,
+                            |restored, payload| {
+                                allowed = true;
+                                restored_csrc = restored.csrc.clone();
+                                Ok(restored.marshal_size() + payload.len())
+                            },
+                        );
+                        if !allowed {
+                            return Ok(());
+                        }
+                        // Strip internal ticket CSRCs before SRTP encryption.
+                        rtc_pkt.header.csrc = if rtx_primary.is_some() {
+                            Vec::new()
+                        } else {
+                            restored_csrc
+                        };
+                    }
+                    Some(EgressLookup::Unmanaged) | None => {}
                 }
 
                 let cc_hdr = to_cc_header(&rtc_pkt.header);
@@ -466,7 +497,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
                     let now = now_time();
                     for pkt in pkts {
                         if let Some(sr) = pkt.as_any().downcast_ref::<RtcSenderReport>()
-                            && let Some(stream) = reg.stream(&sr.ssrc.to_string())
+                            && let Some(stream) = reg.stream(&self.binding_id(sr.ssrc))
                         {
                             let timing_gen = stream.timing().generation();
                             if timing_gen > 0 {
@@ -532,6 +563,9 @@ impl Interceptor for EgressGuardInterceptor {
         if let Some(rtx) = info.ssrc_rtx {
             self.twcc_ext_by_ssrc.remove(&rtx);
             self.rtx_to_primary.remove(&rtx);
+        }
+        if let Some(ref reg) = self.egress {
+            reg.release_retired(&self.binding_id(info.ssrc));
         }
     }
 
@@ -648,6 +682,7 @@ pub fn register_media_engine_codecs(
 /// ICE servers, codec policy, egress guard, BWE, pacer, and `aws-lc-rs` crypto provider.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_rtc_peer_connection(
+    peer_instance_id: u64,
     certificate: RTCCertificate,
     ice_servers: Vec<RTCIceServer>,
     enable_av1: bool,
@@ -663,7 +698,7 @@ pub(crate) fn build_rtc_peer_connection(
     let registry = Registry::new()
         .with(
             Slot::from(500),
-            EgressGuardInterceptor::new(egress, bwe, pacer),
+            EgressGuardInterceptor::new(peer_instance_id, egress, bwe, pacer),
         )
         .with(Slot::from(14_000), DeliverRtcp::default());
     let registry = configure_nack(registry, &mut media);
@@ -917,12 +952,13 @@ impl RemoteTrack {
         self.queue.1.notify_all();
     }
 
-    /// Blocks until the next RTP packet arrives or the track closes.
-    pub fn read_rtp(&self) -> Option<RtpPacket> {
+    /// Blocks until the next RTP packet arrives or the track closes, returning
+    /// the packet together with the codec snapshot captured at enqueue time.
+    pub fn read_rtp_with_codec(&self) -> Option<(RtpPacket, RtpCodecParameters)> {
         let mut q = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some((pkt, _)) = q.packets.pop_front() {
-                return Some(pkt);
+            if let Some(item) = q.packets.pop_front() {
+                return Some(item);
             }
             if q.closed {
                 return None;
@@ -931,14 +967,23 @@ impl RemoteTrack {
         }
     }
 
-    /// Waits up to `timeout` for the next RTP packet. Returns `Ok(Some(pkt))`,
-    /// `Ok(None)` on timeout, or `Err(PeerError)` when closed.
-    pub fn read_rtp_timeout(&self, timeout: Duration) -> Result<Option<RtpPacket>, PeerError> {
+    /// Blocks until the next RTP packet arrives or the track closes.
+    pub fn read_rtp(&self) -> Option<RtpPacket> {
+        self.read_rtp_with_codec().map(|(pkt, _)| pkt)
+    }
+
+    /// Waits up to `timeout` for the next RTP packet and its stored codec
+    /// snapshot. Returns `Ok(Some((pkt, codec)))`, `Ok(None)` on timeout, or
+    /// `Err(PeerError)` when closed.
+    pub fn read_rtp_timeout_with_codec(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<(RtpPacket, RtpCodecParameters)>, PeerError> {
         let deadline = Instant::now() + timeout;
         let mut q = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some((pkt, _)) = q.packets.pop_front() {
-                return Ok(Some(pkt));
+            if let Some(item) = q.packets.pop_front() {
+                return Ok(Some(item));
             }
             if q.closed {
                 return Err(PeerError::Other("track closed".to_owned()));
@@ -954,6 +999,13 @@ impl RemoteTrack {
                 .unwrap_or_else(|e| e.into_inner());
             q = next;
         }
+    }
+
+    /// Waits up to `timeout` for the next RTP packet. Returns `Ok(Some(pkt))`,
+    /// `Ok(None)` on timeout, or `Err(PeerError)` when closed.
+    pub fn read_rtp_timeout(&self, timeout: Duration) -> Result<Option<RtpPacket>, PeerError> {
+        self.read_rtp_timeout_with_codec(timeout)
+            .map(|opt| opt.map(|(pkt, _)| pkt))
     }
 }
 
@@ -1027,8 +1079,7 @@ impl LocalTrack {
             }
             st.drain_writes()
         };
-        self.inner.send_datagrams(outbound);
-        Ok(())
+        self.inner.send_datagrams(outbound)
     }
 }
 
@@ -1060,6 +1111,8 @@ struct RtcPeerState {
     connection_state: ConnectionState,
     local_ufrag: String,
     remote_ufrag: String,
+    local_pwd: String,
+    remote_pwd: String,
     local_sdp: Option<String>,
     remote_sdp: Option<String>,
     current_remote_sdp: Option<String>,
@@ -1072,7 +1125,6 @@ struct RtcPeerState {
     own_transceivers: HashMap<RTCRtpTransceiverId, bool>,
     kinds: HashMap<String, bool>,
     client_sendonly: HashSet<String>,
-    next_ssrc: u32,
     signaling_busy: bool,
     deferred_removals: Vec<RTCRtpSenderId>,
 }
@@ -1203,10 +1255,12 @@ struct PeerCallbacks {
 }
 
 pub(crate) struct PeerInner {
+    pub(crate) peer_instance_id: u64,
     pub(crate) client_id: String,
     pc: Mutex<RtcPeerState>,
     signal_mu: Mutex<()>,
     socket: Arc<MediaUdpSocket>,
+    owns_socket: bool,
     local_candidate_lines: Vec<String>,
     local_candidate_addrs: Vec<SocketAddr>,
     remote_policy: RemoteIcePolicy,
@@ -1224,13 +1278,26 @@ pub(crate) struct PeerInner {
 }
 
 impl PeerInner {
-    fn send_datagrams(&self, datagrams: Vec<(BytesMut, SocketAddr)>) {
+    fn send_datagrams(&self, datagrams: Vec<(BytesMut, SocketAddr)>) -> Result<(), PeerError> {
+        let mut first_err: Option<PeerError> = None;
         for (data, to) in datagrams {
             if !self.remote_policy.permits(to.ip()) {
                 continue;
             }
-            let _ = self.socket.send_to(&data, to);
+            if let Err(e) = self.socket.send_to(&data, to)
+                && first_err.is_none()
+            {
+                first_err = Some(PeerError::Other(format!("send_to: {e}")));
+            }
         }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn send_datagrams_best_effort(&self, datagrams: Vec<(BytesMut, SocketAddr)>) {
+        let _ = self.send_datagrams(datagrams);
     }
 
     fn resolve_local_addr_for(&self, from: SocketAddr) -> SocketAddr {
@@ -1268,6 +1335,22 @@ impl PeerInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remote_ufrag
+            .clone()
+    }
+
+    pub(crate) fn local_pwd(&self) -> String {
+        self.pc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_pwd
+            .clone()
+    }
+
+    pub(crate) fn remote_pwd(&self) -> String {
+        self.pc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remote_pwd
             .clone()
     }
 
@@ -1549,7 +1632,7 @@ impl PeerInner {
             outbound = st.drain_writes();
         }
 
-        self.send_datagrams(outbound);
+        self.send_datagrams_best_effort(outbound);
 
         if !ice_candidates.is_empty() {
             let cb = {
@@ -1801,10 +1884,7 @@ impl PeerConnectionWrapper {
         state_hook: Option<OnStateFn>,
         spawn_own_driver: bool,
     ) -> Result<Self, PeerError> {
-        let initial_ssrc = 0x4e58_0000u32
-            ^ (client_id.bytes().fold(0u32, |acc, b| {
-                acc.wrapping_mul(31).wrapping_add(u32::from(b))
-            }) & 0x00ff_ff00);
+        let peer_instance_id = NEXT_PEER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         let pacer = Arc::new(MediaPacer::new(None));
         let bwe = Arc::new(SendSideBwe::new(SendSideBweConfig {
             initial_bitrate: MEDIA_INITIAL_BITRATE,
@@ -1820,6 +1900,7 @@ impl PeerConnectionWrapper {
             }
         });
         let pc = build_rtc_peer_connection(
+            peer_instance_id,
             certificate,
             ice_servers,
             enable_av1,
@@ -1843,6 +1924,7 @@ impl PeerConnectionWrapper {
             })
             .collect();
         let inner = Arc::new(PeerInner {
+            peer_instance_id,
             client_id,
             pc: Mutex::new(RtcPeerState {
                 pc,
@@ -1850,6 +1932,8 @@ impl PeerConnectionWrapper {
                 connection_state: ConnectionState::New,
                 local_ufrag: String::new(),
                 remote_ufrag: String::new(),
+                local_pwd: String::new(),
+                remote_pwd: String::new(),
                 local_sdp: None,
                 remote_sdp: None,
                 current_remote_sdp: None,
@@ -1862,12 +1946,12 @@ impl PeerConnectionWrapper {
                 own_transceivers: HashMap::new(),
                 kinds: HashMap::new(),
                 client_sendonly: HashSet::new(),
-                next_ssrc: initial_ssrc,
                 signaling_busy: false,
                 deferred_removals: Vec::new(),
             }),
             signal_mu: Mutex::new(()),
             socket,
+            owns_socket: spawn_own_driver,
             local_candidate_lines,
             local_candidate_addrs,
             remote_policy,
@@ -1914,6 +1998,11 @@ impl PeerConnectionWrapper {
 
     pub fn client_id(&self) -> &str {
         &self.inner.client_id
+    }
+
+    /// Returns the peer-namespaced [`MediaEgressRegistry`] binding key for `ssrc`.
+    pub fn egress_binding_id(&self, ssrc: u32) -> String {
+        format!("{}:{ssrc}", self.inner.peer_instance_id)
     }
 
     pub fn local_udp_addr(&self) -> SocketAddr {
@@ -2125,6 +2214,9 @@ impl PeerConnectionWrapper {
                 if !new_ufrag.is_empty() {
                     st.remote_ufrag = new_ufrag;
                 }
+                if let Some(pwd) = extract_sdp_pwd(sdp) {
+                    st.remote_pwd = pwd;
+                }
                 if !st.local_candidates_added {
                     for line in &self.inner.local_candidate_lines {
                         let _ = st.pc.add_local_candidate(RTCIceCandidateInit {
@@ -2158,6 +2250,9 @@ impl PeerConnectionWrapper {
                 let local_sdp = st.pc.local_description().map(|d| d.sdp).unwrap_or_default();
                 if let Some(ufrag) = extract_sdp_ufrag(&local_sdp) {
                     st.local_ufrag = ufrag;
+                }
+                if let Some(pwd) = extract_sdp_pwd(&local_sdp) {
+                    st.local_pwd = pwd;
                 }
                 st.local_sdp = Some(local_sdp.clone());
                 st.current_remote_sdp = Some(sdp.to_owned());
@@ -2223,6 +2318,9 @@ impl PeerConnectionWrapper {
                 .map_err(|e| PeerError::Other(format!("setting remote answer: {e}")))?;
             if let Some(ufrag) = extract_sdp_ufrag(sdp) {
                 st.remote_ufrag = ufrag;
+            }
+            if let Some(pwd) = extract_sdp_pwd(sdp) {
+                st.remote_pwd = pwd;
             }
             st.remote_sdp = Some(sdp.to_owned());
             st.current_remote_sdp = Some(sdp.to_owned());
@@ -2310,6 +2408,9 @@ impl PeerConnectionWrapper {
             if let Some(ufrag) = extract_sdp_ufrag(&local_sdp) {
                 st.local_ufrag = ufrag;
             }
+            if let Some(pwd) = extract_sdp_pwd(&local_sdp) {
+                st.local_pwd = pwd;
+            }
             st.local_sdp = Some(local_sdp);
             st.signaling_state = SignalingState::HaveLocalOffer;
             Ok(wire_sdp)
@@ -2384,11 +2485,7 @@ impl PeerConnectionWrapper {
         strip_extensions: bool,
     ) -> Result<Arc<LocalTrack>, PeerError> {
         let mut st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());
-        st.next_ssrc = st.next_ssrc.wrapping_add(1);
-        if st.next_ssrc == 0 {
-            st.next_ssrc = 1;
-        }
-        let ssrc = st.next_ssrc;
+        let ssrc = allocate_global_ssrc();
         let track = MediaStreamTrack::new(
             stream_id.to_owned(),
             track_id.to_owned(),
@@ -2473,8 +2570,7 @@ impl PeerConnectionWrapper {
             .map_err(|e| PeerError::Other(format!("write PLI: {e}")))?;
             st.drain_writes()
         };
-        self.inner.send_datagrams(outbound);
-        Ok(())
+        self.inner.send_datagrams(outbound)
     }
 
     /// Sends an RTCP Full Intra Request (FIR) for `media_ssrc`.
@@ -2514,8 +2610,7 @@ impl PeerConnectionWrapper {
             .map_err(|e| PeerError::Other(format!("write FIR: {e}")))?;
             st.drain_writes()
         };
-        self.inner.send_datagrams(outbound);
-        Ok(())
+        self.inner.send_datagrams(outbound)
     }
 
     /// Reads per-outbound-track RTCP Receiver Report measurements
@@ -2610,12 +2705,25 @@ impl PeerConnectionWrapper {
         })
     }
 
-    /// Closes the peer connection, stops any per-peer driver thread, and wakes
-    /// all blocked remote track readers (`peer.go:Close`).
+    /// Closes the peer connection, clears retained callbacks, stops any
+    /// per-peer driver thread, releases any owned UDP socket, and wakes all
+    /// blocked remote track readers (`peer.go:Close`).
     pub fn close(&self) {
         if self.inner.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Clear callbacks first to break any strong-reference cycles immediately.
+        *self
+            .inner
+            .callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = PeerCallbacks::default();
+        self.inner
+            .candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_local_candidate = None;
+
         self.inner.rtt_tracker.close();
         self.inner.pacer.close();
         let _ = self.inner.bwe.close();
@@ -2632,11 +2740,17 @@ impl PeerConnectionWrapper {
             }
             st.drain_writes()
         };
-        self.inner.send_datagrams(outbound);
+        self.inner.send_datagrams_best_effort(outbound);
         if let Some(handle) = self.driver.lock().unwrap_or_else(|e| e.into_inner()).take()
             && handle.thread().id() != thread::current().id()
         {
             let _ = handle.join();
+        }
+        if self.inner.owns_socket {
+            self.inner.socket.close();
+        }
+        if let Some(ref reg) = self.inner.egress {
+            reg.release_retired_prefix(&format!("{}:", self.inner.peer_instance_id));
         }
     }
 }
@@ -2644,5 +2758,176 @@ impl PeerConnectionWrapper {
 impl Drop for PeerConnectionWrapper {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Engine, NetworkConfig};
+    use crate::media_egress::{MediaDelivery, MediaEgressStream, MediaTicket};
+    use crate::rtp::{MIME_TYPE_VP8, SLOT_CAM};
+    use rtc::rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
+
+    #[test]
+    fn retired_egress_drops_real_nack_retransmission_while_removal_deferred() {
+        let srv_engine = Engine::new_with_network(
+            &[],
+            false,
+            NetworkConfig {
+                udp_addr: "127.0.0.1:0".to_owned(),
+                ..NetworkConfig::default()
+            },
+        )
+        .expect("srv engine");
+        let cli_engine = Engine::new_with_network(
+            &[],
+            false,
+            NetworkConfig {
+                udp_addr: "127.0.0.1:0".to_owned(),
+                ..NetworkConfig::default()
+            },
+        )
+        .expect("cli engine");
+
+        let srv_pc = srv_engine.new_peer_connection("srv").expect("srv pc");
+        let cli_pc = cli_engine.new_peer_connection("cli").expect("cli pc");
+
+        let received = Arc::new(Mutex::new(Vec::<RtpPacket>::new()));
+        let recv_clone = Arc::clone(&received);
+        cli_pc.set_on_track(Arc::new(move |track: Arc<RemoteTrack>| {
+            let dst = Arc::clone(&recv_clone);
+            std::thread::spawn(move || {
+                while let Some(pkt) = track.read_rtp() {
+                    dst.lock().unwrap().push(pkt);
+                }
+            });
+        }));
+
+        let srv_video = srv_pc
+            .add_track(
+                "srv-stream",
+                "srv-video",
+                true,
+                RtpCodecCapability {
+                    mime_type: MIME_TYPE_VP8.to_owned(),
+                    clock_rate: 90_000,
+                    ..RtpCodecCapability::default()
+                },
+                true,
+            )
+            .expect("srv video track");
+        let ssrc = srv_video.ssrc();
+        let binding_id = srv_pc.egress_binding_id(ssrc);
+        let reg = srv_pc.egress().expect("srv egress").clone();
+        let egress = Arc::new(MediaEgressStream::new(Arc::clone(&reg)));
+        egress.set_output_ssrc(ssrc);
+        reg.bind(&binding_id, Arc::clone(&egress))
+            .expect("bind egress");
+
+        let offer = srv_pc.create_offer().expect("srv offer");
+        let answer = cli_pc.handle_offer(&offer).expect("cli answer");
+        srv_pc.handle_answer(&answer).expect("srv handle_answer");
+        for c in srv_pc.local_candidates() {
+            let _ =
+                cli_pc.add_ice_candidate(&c.candidate, Some(&c.sdp_mid), Some(c.sdp_mline_index));
+        }
+        for c in cli_pc.local_candidates() {
+            let _ =
+                srv_pc.add_ice_candidate(&c.candidate, Some(&c.sdp_mid), Some(c.sdp_mline_index));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && (srv_pc.connection_state() != ConnectionState::Connected
+                || cli_pc.connection_state() != ConnectionState::Connected)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(srv_pc.connection_state(), ConnectionState::Connected);
+
+        // Transmit ticketed packet seq=500 so NackResponder caches it.
+        let now = now_time();
+        let raw = RtpPacket {
+            header: RtpHeader {
+                version: 2,
+                marker: true,
+                payload_type: 96,
+                sequence_number: 500,
+                timestamp: 500 * 3000,
+                ssrc,
+                ..RtpHeader::default()
+            },
+            payload: vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xe0, 0x00],
+            padding_size: 0,
+        };
+        let ticket = MediaTicket {
+            id: reg.ticket_id(),
+            delivery: MediaDelivery {
+                sender_id: "alice".to_owned(),
+                recipient_id: "bob".to_owned(),
+                slot: SLOT_CAM.to_owned(),
+                ..MediaDelivery::default()
+            },
+            ..MediaTicket::default()
+        };
+        let ticketed = egress.prepare(&raw, ticket, now).expect("prepare ticket");
+        srv_video
+            .write_rtp_packet(&ticketed)
+            .expect("write primary packet");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && received.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(received.lock().unwrap().len(), 1);
+
+        // Keep a local offer outstanding so remove_sender() is deferred.
+        let _reneg = srv_pc.create_offer().expect("outstanding offer");
+        assert_eq!(srv_pc.signaling_state(), SignalingState::HaveLocalOffer);
+
+        // Retire egress (simulating Router::stop_egress) and defer sender removal.
+        egress.stop();
+        reg.retire(&binding_id, &egress);
+        srv_pc.remove_sender(srv_video.sender_id());
+
+        // Send a REAL RTCP TransportLayerNack for seq=500 from client to server.
+        let outbound = {
+            let mut st = cli_pc.inner.pc.lock().unwrap();
+            let recv_id = st
+                .receivers
+                .values()
+                .find(|m| m.track.is_video())
+                .map(|m| m.receiver_id)
+                .expect("client video receiver");
+            let mut recv = st.pc.rtp_receiver(recv_id).expect("rtp_receiver");
+            recv.write_rtcp(
+                Instant::now(),
+                vec![Box::new(TransportLayerNack {
+                    sender_ssrc: 0,
+                    media_ssrc: ssrc,
+                    nacks: vec![NackPair {
+                        packet_id: 500,
+                        lost_packets: 0,
+                    }],
+                })],
+            )
+            .expect("write NACK");
+            st.drain_writes()
+        };
+        cli_pc
+            .inner
+            .send_datagrams(outbound)
+            .expect("send NACK datagram");
+
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            received.lock().unwrap().len(),
+            1,
+            "retired managed egress stream MUST drop NACK retransmissions while sender removal is deferred"
+        );
+
+        cli_pc.close();
+        srv_pc.close();
+        cli_engine.close();
+        srv_engine.close();
     }
 }

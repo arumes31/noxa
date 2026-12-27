@@ -259,6 +259,20 @@ pub fn extract_sdp_ufrag(sdp: &str) -> Option<String> {
     None
 }
 
+/// Extracts the first `ice-pwd` from an SDP description.
+pub fn extract_sdp_pwd(sdp: &str) -> Option<String> {
+    for line in sdp_lines(sdp) {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("a=ice-pwd:") {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Extracts the single unambiguous remote DTLS fingerprint from an SDP
 /// description (`voice.go:remoteFingerprint`).
 pub fn remote_fingerprint(raw: &str) -> Result<String, PeerError> {
@@ -574,14 +588,190 @@ pub fn stun_username(datagram: &[u8]) -> Option<(&str, &str)> {
     None
 }
 
+/// Reports whether a valid STUN header represents a response (success or error).
+pub fn stun_is_response(datagram: &[u8]) -> bool {
+    datagram.len() >= 20
+        && (datagram[0] & 0xC0) == 0
+        && datagram[4..8] == [0x21, 0x12, 0xA4, 0x42]
+        && (u16::from_be_bytes([datagram[0], datagram[1]]) & 0x0100) != 0
+}
+
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((input.len() + 9 + 63) & !63);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+pub(crate) fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        k[..20].copy_from_slice(&hashed);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(data);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = [0u8; 84];
+    outer[..64].copy_from_slice(&opad);
+    outer[64..].copy_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}
+
+/// Verifies RFC 5389 §15.4 `MESSAGE-INTEGRITY` (HMAC-SHA1) on a STUN datagram
+/// using `key` (the peer's short-term ICE password), rejecting messages with
+/// missing/invalid MACs or unexpected attributes after `MESSAGE-INTEGRITY`.
+pub fn verify_stun_message_integrity(datagram: &[u8], key: &[u8]) -> bool {
+    if key.is_empty() || datagram.len() < 20 {
+        return false;
+    }
+    if (datagram[0] & 0xC0) != 0 || datagram[4..8] != [0x21, 0x12, 0xA4, 0x42] {
+        return false;
+    }
+    let msg_len = u16::from_be_bytes([datagram[2], datagram[3]]) as usize;
+    if !msg_len.is_multiple_of(4) || 20 + msg_len > datagram.len() {
+        return false;
+    }
+    let body = &datagram[..20 + msg_len];
+    let mut at = 20;
+    while at + 4 <= body.len() {
+        let attr_type = u16::from_be_bytes([body[at], body[at + 1]]);
+        let attr_len = u16::from_be_bytes([body[at + 2], body[at + 3]]) as usize;
+        let Some(value_end) = at.checked_add(4).and_then(|v| v.checked_add(attr_len)) else {
+            return false;
+        };
+        if value_end > body.len() {
+            return false;
+        }
+        let Some(padded) = attr_len.checked_add(3).map(|v| v & !3) else {
+            return false;
+        };
+        let Some(next_at) = at.checked_add(4).and_then(|v| v.checked_add(padded)) else {
+            return false;
+        };
+        if attr_type == 0x0008 {
+            if attr_len != 20 {
+                return false;
+            }
+            // Per RFC 5389 §15.4, only a single trailing FINGERPRINT (0x8028,
+            // 4 bytes) may follow MESSAGE-INTEGRITY.
+            if next_at != body.len() {
+                if next_at + 8 != body.len() {
+                    return false;
+                }
+                let trail_type = u16::from_be_bytes([body[next_at], body[next_at + 1]]);
+                let trail_len = u16::from_be_bytes([body[next_at + 2], body[next_at + 3]]);
+                if trail_type != 0x8028 || trail_len != 4 {
+                    return false;
+                }
+            }
+            let Ok(adjusted_len) = u16::try_from((at - 20) + 24) else {
+                return false;
+            };
+            let mut signed = Vec::with_capacity(at);
+            signed.extend_from_slice(&body[0..2]);
+            signed.extend_from_slice(&adjusted_len.to_be_bytes());
+            signed.extend_from_slice(&body[4..at]);
+            let expected = hmac_sha1(key, &signed);
+            let actual = &body[at + 4..at + 24];
+            let mut diff = 0u8;
+            for i in 0..20 {
+                diff |= expected[i] ^ actual[i];
+            }
+            return diff == 0;
+        }
+        at = next_at;
+    }
+    false
+}
+
 /// Removes embedded `a=candidate:` lines whose IP address is rejected by
-/// `permits`, preserving original line endings.
+/// `permits`, recognizing `\r\n`, `\n`, and bare `\r` separators while
+/// preserving original line endings.
 pub fn filter_sdp_candidates<F>(sdp: &str, mut permits: F) -> String
 where
     F: FnMut(IpAddr) -> bool,
 {
     let mut out = String::with_capacity(sdp.len());
-    for raw in sdp.split_inclusive('\n') {
+    let bytes = sdp.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
+            end += 1;
+        }
+        if end < bytes.len() {
+            if bytes[end] == b'\r' && end + 1 < bytes.len() && bytes[end + 1] == b'\n' {
+                end += 2;
+            } else {
+                end += 1;
+            }
+        }
+        let raw = &sdp[start..end];
+        start = end;
         let trimmed = raw.trim();
         if trimmed.starts_with("a=candidate:")
             && let Some(ip) = candidate_ip(trimmed)
@@ -803,5 +993,52 @@ mod tests {
         let filtered = filter_sdp_candidates(sdp, |ip| !ip.to_string().starts_with("169.254."));
         assert!(!filtered.contains("169.254.169.254"));
         assert!(filtered.contains("203.0.113.10"));
+
+        // Bare CR line endings must also be parsed and filtered.
+        let cr_sdp = "v=0\rm=audio 9 UDP/TLS/RTP/SAVPF 111\ra=candidate:1 1 udp 2122260223 169.254.169.254 5000 typ host\ra=candidate:2 1 udp 2122260223 203.0.113.10 5001 typ host\r";
+        let cr_filtered =
+            filter_sdp_candidates(cr_sdp, |ip| !ip.to_string().starts_with("169.254."));
+        assert!(!cr_filtered.contains("169.254.169.254"));
+        assert!(cr_filtered.contains("203.0.113.10"));
+        assert!(cr_filtered.contains("v=0\rm=audio"));
+    }
+
+    #[test]
+    fn sha1_and_stun_message_integrity_verification() {
+        // FIPS 180-4 SHA-1("abc") vector.
+        let digest = sha1_digest(b"abc");
+        assert_eq!(
+            digest,
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+            ]
+        );
+
+        let key = b"ice-password-secret-1234";
+        let mut attr = vec![0x00, 0x06, 0x00, 0x09];
+        attr.extend_from_slice(b"loc1:rem1");
+        attr.extend_from_slice(&[0, 0, 0]);
+        let mi_len = (attr.len() + 24) as u16;
+        let mut pkt = build_stun([0x00, 0x01], mi_len, &attr);
+        let mac = hmac_sha1(key, &pkt);
+        pkt.extend_from_slice(&[0x00, 0x08, 0x00, 0x14]);
+        pkt.extend_from_slice(&mac);
+
+        assert!(verify_stun_message_integrity(&pkt, key));
+        assert!(!verify_stun_message_integrity(&pkt, b"wrong-key"));
+
+        // Appending a FINGERPRINT (0x8028, len 4) after MESSAGE-INTEGRITY stays valid.
+        let mut with_fp = pkt.clone();
+        let fp_len = (attr.len() + 24 + 8) as u16;
+        with_fp[2..4].copy_from_slice(&fp_len.to_be_bytes());
+        with_fp.extend_from_slice(&[0x80, 0x28, 0x00, 0x04, 1, 2, 3, 4]);
+        assert!(verify_stun_message_integrity(&with_fp, key));
+
+        // Appending a non-FINGERPRINT attribute after MESSAGE-INTEGRITY must fail.
+        let mut with_extra = pkt.clone();
+        with_extra[2..4].copy_from_slice(&fp_len.to_be_bytes());
+        with_extra.extend_from_slice(&[0x00, 0x24, 0x00, 0x04, 1, 2, 3, 4]);
+        assert!(!verify_stun_message_integrity(&with_extra, key));
     }
 }

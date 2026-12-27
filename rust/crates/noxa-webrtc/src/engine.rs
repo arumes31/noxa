@@ -23,7 +23,9 @@ use crate::peer::{
     ConnectionState, MediaPolicy, OnStateFn, PeerConnectionWrapper, format_host_candidate,
 };
 use crate::remote_ice_policy::RemoteIcePolicy;
-use crate::sdp_helpers::{PeerError, stun_username, usable_ice_interface};
+use crate::sdp_helpers::{
+    PeerError, stun_is_response, stun_username, usable_ice_interface, verify_stun_message_integrity,
+};
 
 /// Maximum source UDP addresses retained per peer in the shared demux table.
 pub const MAX_DEMUX_ADDRS_PER_PEER: usize = 8;
@@ -657,6 +659,11 @@ impl Engine {
             st.closed = true;
             std::mem::take(&mut st.peers)
         };
+        let count = peers.len();
+        for (id, wrapper) in peers {
+            wrapper.close();
+            info!(client_id = %id, "webrtc peer connection closed on engine shutdown");
+        }
         if let Some(ref demux) = self.shared_demux {
             demux.closed.store(true, Ordering::SeqCst);
             if let Some(handle) = demux
@@ -673,11 +680,7 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
-        }
-        let count = peers.len();
-        for (id, wrapper) in peers {
-            wrapper.close();
-            info!(client_id = %id, "webrtc peer connection closed on engine shutdown");
+            demux.socket.close();
         }
         info!(peers_closed = count, "webrtc engine closed");
     }
@@ -721,8 +724,10 @@ fn run_shared_demux_loop(demux: Arc<SharedDemux>, state: Arc<Mutex<EngineMutable
     }
 }
 
-/// Demultiplexes an incoming datagram on the shared UDP socket without letting
-/// an unauthenticated STUN username hijack a connecting or connected peer's address.
+/// Demultiplexes an incoming datagram on the shared UDP socket, requiring
+/// RFC 5389 `MESSAGE-INTEGRITY` authentication before any STUN packet can
+/// insert or evict entries in the address table, and refusing to hijack a
+/// connecting or connected peer's active route.
 fn resolve_demux_peer(
     demux: &SharedDemux,
     state: &Mutex<EngineMutable>,
@@ -745,6 +750,19 @@ fn resolve_demux_peer(
             })
         };
         if let Some((id, peer)) = matched {
+            let pwd = if stun_is_response(data) {
+                peer.inner.remote_pwd()
+            } else {
+                peer.inner.local_pwd()
+            };
+            if !verify_stun_message_integrity(data, pwd.as_bytes()) {
+                warn!(
+                    %from,
+                    client_id = %id,
+                    "webrtc shared UDP demux rejected STUN packet with invalid or missing MESSAGE-INTEGRITY"
+                );
+                return None;
+            }
             let mut addrs = demux.addrs.lock().unwrap_or_else(|e| e.into_inner());
             // Do not hijack a SocketAddr that is already actively bound to a
             // different connecting or connected peer.
@@ -929,24 +947,34 @@ mod tests {
         assert_eq!(table.len(), 0);
     }
 
-    fn build_stun_binding_request(username: &str) -> Vec<u8> {
+    fn build_stun_binding_request(username: &str, password: Option<&str>) -> Vec<u8> {
         let ubytes = username.as_bytes();
         let padded = (ubytes.len() + 3) & !3;
-        let msg_len = (4 + padded) as u16;
-        let mut pkt = Vec::with_capacity(20 + msg_len as usize);
+        let base_len = 4 + padded;
+        let total_len = if password.is_some() {
+            base_len + 24
+        } else {
+            base_len
+        };
+        let mut pkt = Vec::with_capacity(20 + total_len);
         pkt.extend_from_slice(&[0x00, 0x01]);
-        pkt.extend_from_slice(&msg_len.to_be_bytes());
+        pkt.extend_from_slice(&(total_len as u16).to_be_bytes());
         pkt.extend_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
         pkt.extend_from_slice(&[1u8; 12]);
         pkt.extend_from_slice(&[0x00, 0x06]);
         pkt.extend_from_slice(&(ubytes.len() as u16).to_be_bytes());
         pkt.extend_from_slice(ubytes);
-        pkt.resize(20 + msg_len as usize, 0);
+        pkt.resize(20 + base_len, 0);
+        if let Some(pwd) = password {
+            let mac = crate::sdp_helpers::hmac_sha1(pwd.as_bytes(), &pkt);
+            pkt.extend_from_slice(&[0x00, 0x08, 0x00, 0x14]);
+            pkt.extend_from_slice(&mac);
+        }
         pkt
     }
 
     #[test]
-    fn shared_demux_refuses_hijacking_connecting_or_connected_peer() {
+    fn shared_demux_refuses_hijacking_and_unauthenticated_eviction() {
         let engine = Engine::new_with_network(
             &[],
             false,
@@ -970,27 +998,50 @@ mod tests {
         let _ = attacker
             .add_track("s-a", "t-a", false, opus, false)
             .expect("attacker track");
-        // Populate local ufrags via create_offer.
+        // Populate local ufrags & passwords via create_offer.
         let _ = victim.create_offer().expect("victim offer");
         let _ = attacker.create_offer().expect("attacker offer");
 
         let victim_ufrag = victim.inner.local_ufrag();
+        let victim_pwd = victim.inner.local_pwd();
         let attacker_ufrag = attacker.inner.local_ufrag();
-        assert!(!victim_ufrag.is_empty());
-        assert!(!attacker_ufrag.is_empty());
+        let attacker_pwd = attacker.inner.local_pwd();
+        assert!(!victim_ufrag.is_empty() && !victim_pwd.is_empty());
+        assert!(!attacker_ufrag.is_empty() && !attacker_pwd.is_empty());
         assert_ne!(victim_ufrag, attacker_ufrag);
 
         let demux = engine.shared_demux.as_ref().expect("shared demux");
         let victim_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 44444));
-        let victim_stun = build_stun_binding_request(&format!("{victim_ufrag}:rem1"));
+        let victim_stun =
+            build_stun_binding_request(&format!("{victim_ufrag}:rem1"), Some(&victim_pwd));
         let resolved = resolve_demux_peer(demux, &engine.state, &victim_stun, victim_addr);
         assert!(resolved.is_some_and(|p| Arc::ptr_eq(&p, &victim)));
 
-        // Mark victim Connecting (then Connected) and verify attacker's STUN packet from
-        // victim_addr is DROPPED (returns None) and does NOT overwrite the binding!
+        // Unauthenticated spoofed STUN requests carrying victim's ufrag from
+        // >MAX_DEMUX_ADDRS_PER_PEER ports MUST NOT evict victim's live binding.
+        let spoof_unsigned = build_stun_binding_request(&format!("{victim_ufrag}:rem1"), None);
+        let spoof_bad_mac =
+            build_stun_binding_request(&format!("{victim_ufrag}:rem1"), Some("wrong-password"));
+        for i in 0..(MAX_DEMUX_ADDRS_PER_PEER + 4) {
+            let spoof_addr =
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50000 + i as u16));
+            assert!(
+                resolve_demux_peer(demux, &engine.state, &spoof_unsigned, spoof_addr).is_none()
+            );
+            assert!(resolve_demux_peer(demux, &engine.state, &spoof_bad_mac, spoof_addr).is_none());
+        }
+        assert_eq!(
+            demux.addrs.lock().unwrap().get(&victim_addr),
+            Some("victim"),
+            "unauthenticated STUN flood must not evict legitimate media route"
+        );
+
+        // Even an authenticated STUN packet for attacker from victim_addr MUST
+        // NOT hijack victim while victim is Connecting or Connected.
         for protected_state in [ConnectionState::Connecting, ConnectionState::Connected] {
             victim.inner.set_connection_state_for_test(protected_state);
-            let hijack_stun = build_stun_binding_request(&format!("{attacker_ufrag}:rem2"));
+            let hijack_stun =
+                build_stun_binding_request(&format!("{attacker_ufrag}:rem2"), Some(&attacker_pwd));
             let hijacked = resolve_demux_peer(demux, &engine.state, &hijack_stun, victim_addr);
             assert!(
                 hijacked.is_none(),
@@ -1003,5 +1054,51 @@ mod tests {
         }
 
         engine.close();
+    }
+
+    #[test]
+    fn engine_close_releases_udp_port_while_arc_retained() {
+        let engine = Engine::new_with_network(
+            &[],
+            false,
+            NetworkConfig {
+                udp_addr: "127.0.0.1:0".to_owned(),
+                ..NetworkConfig::default()
+            },
+        )
+        .expect("engine");
+        let bound = engine
+            .shared_demux
+            .as_ref()
+            .expect("shared demux")
+            .socket
+            .local_addr();
+        let retained_peer = engine.new_peer_connection("p1").expect("peer");
+
+        engine.close();
+
+        // While both `engine` and `retained_peer` Arcs remain alive, a new
+        // Engine must be able to immediately rebind the exact same UDP port.
+        let replacement = Engine::new_with_network(
+            &[],
+            false,
+            NetworkConfig {
+                udp_addr: bound.to_string(),
+                ..NetworkConfig::default()
+            },
+        )
+        .expect("replacement engine must rebind released UDP port");
+        assert_eq!(
+            replacement
+                .shared_demux
+                .as_ref()
+                .expect("replacement demux")
+                .socket
+                .local_addr(),
+            bound
+        );
+        replacement.close();
+        drop(retained_peer);
+        drop(engine);
     }
 }

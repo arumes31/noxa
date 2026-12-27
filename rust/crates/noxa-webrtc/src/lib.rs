@@ -109,9 +109,9 @@ pub use media_delivery::{
     build_media_commit,
 };
 pub use media_egress::{
-    EgressScopeMode, EgressWriteResult, MEDIA_AUDIO_TICKET_COUNT, MEDIA_EGRESS_RETRY_MAX,
-    MEDIA_TICKET_COUNT, MEDIA_TICKET_LIFETIME, MEDIA_VIDEO_TICKET_LIFETIME, MediaDelivery,
-    MediaEgressRegistry, MediaEgressStream, MediaGuardFn, MediaPacketKind,
+    EgressLookup, EgressScopeMode, EgressWriteResult, MEDIA_AUDIO_TICKET_COUNT,
+    MEDIA_EGRESS_RETRY_MAX, MEDIA_TICKET_COUNT, MEDIA_TICKET_LIFETIME, MEDIA_VIDEO_TICKET_LIFETIME,
+    MediaDelivery, MediaEgressRegistry, MediaEgressStream, MediaGuardFn, MediaPacketKind,
     MediaTerminalDropCounters, MediaTerminalDropReason, MediaTicket, PolicyCheckFn,
     PolicyCheckOutcome, ScopeCheckFn, VideoH264RejectDiagnostics, VideoPacerDiagnostics,
     VideoRepairTicketDiagnostic, VideoRtxRepairDiagnostics, VideoStageCounter, VideoStageSnapshot,
@@ -175,11 +175,12 @@ pub use sdp_helpers::{
     MAX_LOGGED_VIDEO_FORMATS, MAX_REMOTE_ICE_CANDIDATES, MAX_REMOTE_MEDIA_SECTIONS,
     MAX_REMOTE_RIDS, MAX_REMOTE_SSRC_ATTRIBUTES, OfferedVideoSections, PeerError,
     PublishedVideoSection, SLOT_SEP, candidate_ip, check_native_offer, check_remote_sdp_budget,
-    default_slot, description_candidates, extract_sdp_ufrag, filter_sdp_candidates,
-    inspect_offered_video_sections, is_default_slot, native_peer_id, native_slot,
-    offer_restarts_ice, published_video_sections, publisher_stream_id, remote_fingerprint,
-    slot_diff, slot_is_video, slot_stream_id, slot_track_id, stabilize_offer_extensions,
-    stun_username, usable_ice_interface,
+    default_slot, description_candidates, extract_sdp_pwd, extract_sdp_ufrag,
+    filter_sdp_candidates, inspect_offered_video_sections, is_default_slot, native_peer_id,
+    native_slot, offer_restarts_ice, published_video_sections, publisher_stream_id,
+    remote_fingerprint, slot_diff, slot_is_video, slot_stream_id, slot_track_id,
+    stabilize_offer_extensions, stun_is_response, stun_username, usable_ice_interface,
+    verify_stun_message_integrity,
 };
 pub use upstream_timing_diagnostic::{
     StreamRouteRequest, StreamTimingDiagnostics, StreamTimingFeedback, StreamTimingReadStage,

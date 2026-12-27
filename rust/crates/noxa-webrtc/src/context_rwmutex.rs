@@ -2,13 +2,13 @@
 //! non-blocking `try_rlock` (`context_rwmutex.go`).
 
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Instant;
 
 #[derive(Default)]
 struct CancelFlagInner {
     canceled: bool,
-    waiters: Vec<Arc<Condvar>>,
+    waiters: Vec<(Weak<Mutex<State>>, Arc<Condvar>)>,
 }
 
 /// Lightweight cancellation predicate / token for [`ContextRwMutex::lock_with_cancel`].
@@ -31,8 +31,13 @@ impl CancelFlag {
             st.canceled = true;
             std::mem::take(&mut st.waiters)
         };
-        for cv in waiters {
-            cv.notify_all();
+        // Acquire each waiter's mutex before notifying so no cancellation can
+        // fire in the window between checking `is_canceled()` and entering `wait`.
+        for (weak_mu, cv) in waiters {
+            if let Some(mu) = weak_mu.upgrade() {
+                let _guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                cv.notify_all();
+            }
         }
     }
 
@@ -43,18 +48,18 @@ impl CancelFlag {
             .canceled
     }
 
-    fn register_waiter(&self, cv: &Arc<Condvar>) -> bool {
+    fn register_waiter(&self, mu: &Arc<Mutex<State>>, cv: &Arc<Condvar>) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.canceled {
             return false;
         }
-        st.waiters.push(Arc::clone(cv));
+        st.waiters.push((Arc::downgrade(mu), Arc::clone(cv)));
         true
     }
 
     fn unregister_waiter(&self, cv: &Arc<Condvar>) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = st.waiters.iter().position(|w| Arc::ptr_eq(w, cv)) {
+        if let Some(pos) = st.waiters.iter().position(|(_, w)| Arc::ptr_eq(w, cv)) {
             st.waiters.swap_remove(pos);
         }
     }
@@ -100,7 +105,7 @@ struct State {
 /// Writer-preferring RWMutex with cancellable writer acquisition and
 /// non-blocking `try_rlock` (`context_rwmutex.go:contextRWMutex`).
 pub struct ContextRwMutex {
-    mu: Mutex<State>,
+    mu: Arc<Mutex<State>>,
     changed: Arc<Condvar>,
 }
 
@@ -119,7 +124,7 @@ impl fmt::Debug for ContextRwMutex {
 impl ContextRwMutex {
     pub fn new() -> Self {
         Self {
-            mu: Mutex::new(State::default()),
+            mu: Arc::new(Mutex::new(State::default())),
             changed: Arc::new(Condvar::new()),
         }
     }
@@ -145,7 +150,7 @@ impl ContextRwMutex {
         deadline: Option<Instant>,
     ) -> Result<ContextWriteGuard<'_>, LockError> {
         let _cancel_guard = if let Some(flag) = cancel {
-            if !flag.register_waiter(&self.changed) {
+            if !flag.register_waiter(&self.mu, &self.changed) {
                 return Err(LockError::Canceled);
             }
             Some(CancelWaiterGuard {

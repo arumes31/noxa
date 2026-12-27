@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use noxa_traffic::Counter;
@@ -179,7 +179,7 @@ pub type MediaSocketShapeFn = Arc<
 /// Shared or per-peer UDP media socket with voice-priority serialization,
 /// traffic metering, and chaos fault/shape hooks.
 pub struct MediaUdpSocket {
-    socket: UdpSocket,
+    socket: RwLock<Option<UdpSocket>>,
     local_addr: SocketAddr,
     traffic: Option<Arc<Counter>>,
     gate: SocketWriteGate,
@@ -195,7 +195,7 @@ impl MediaUdpSocket {
         let local_addr = socket.local_addr()?;
         socket.set_read_timeout(Some(Duration::from_millis(5)))?;
         Ok(Self {
-            socket,
+            socket: RwLock::new(Some(socket)),
             local_addr,
             traffic,
             gate: SocketWriteGate::new(),
@@ -209,8 +209,23 @@ impl MediaUdpSocket {
         self.local_addr
     }
 
+    /// Explicitly closes and drops the underlying OS UDP socket so its bound
+    /// port is released immediately even while `Arc<MediaUdpSocket>` handles
+    /// are still retained.
+    pub fn close(&self) {
+        let _ = self
+            .socket
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        self.socket.set_read_timeout(dur)
+        let guard = self.socket.read().unwrap_or_else(|e| e.into_inner());
+        let sock = guard
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "udp socket closed"))?;
+        sock.set_read_timeout(dur)
     }
 
     pub fn set_fault(&self, fault: Option<MediaSocketFaultFn>) {
@@ -222,7 +237,13 @@ impl MediaUdpSocket {
     }
 
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (n, from) = self.socket.recv_from(buf)?;
+        let (n, from) = {
+            let guard = self.socket.read().unwrap_or_else(|e| e.into_inner());
+            let sock = guard
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "udp socket closed"))?;
+            sock.recv_from(buf)?
+        };
         if let Some(ref counter) = self.traffic {
             counter.record_in(n as i64);
         }
@@ -246,6 +267,10 @@ impl MediaUdpSocket {
     fn send_raw(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
         let voice = is_voice_rtp(data);
         let n = self.gate.write_priority(voice, |remaining| {
+            let guard = self.socket.read().unwrap_or_else(|e| e.into_inner());
+            let sock = guard
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "udp socket closed"))?;
             // Quantize to millisecond granularity so uncontended writes reuse
             // the cached socket write timeout without a per-packet setsockopt.
             let quantized = Duration::from_millis(remaining.as_millis().max(1) as u64);
@@ -253,12 +278,11 @@ impl MediaUdpSocket {
                 .last_write_timeout
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if *cached != Some(quantized) && self.socket.set_write_timeout(Some(quantized)).is_ok()
-            {
+            if *cached != Some(quantized) && sock.set_write_timeout(Some(quantized)).is_ok() {
                 *cached = Some(quantized);
             }
             drop(cached);
-            self.socket.send_to(data, addr)
+            sock.send_to(data, addr)
         })?;
         if let Some(ref counter) = self.traffic {
             counter.record_out(n as i64);

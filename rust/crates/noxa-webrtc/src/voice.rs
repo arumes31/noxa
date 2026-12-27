@@ -517,8 +517,10 @@ impl Voice {
         let mut answer = match wrapper.handle_offer(offer_sdp) {
             Ok(a) => a,
             Err(e) => {
-                self.router.detach_peer_keep_channel(client_id);
-                self.engine.close_peer_connection(client_id);
+                self.router.detach_peer_keep_channel_if(client_id, &wrapper);
+                if !self.engine.close_peer_if(client_id, &wrapper) {
+                    wrapper.close();
+                }
                 return Err(e);
             }
         };

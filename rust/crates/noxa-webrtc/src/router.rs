@@ -154,6 +154,16 @@ pub trait VideoTrackReader: TrackReader {
             payload_type: 96,
         }
     }
+    fn read_rtp_with_codec(&self) -> Option<(RtpPacket, RtpCodecParameters)> {
+        self.read_rtp().map(|pkt| (pkt, self.codec()))
+    }
+    fn read_rtp_timeout_with_codec(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<(RtpPacket, RtpCodecParameters)>, PeerError> {
+        self.read_rtp_timeout(timeout)
+            .map(|opt| opt.map(|pkt| (pkt, self.codec())))
+    }
 }
 
 /// RTCP feedback writer (PLI/FIR) matching Go's `RTCPWriter`.
@@ -186,6 +196,17 @@ impl VideoTrackReader for RemoteTrack {
 
     fn codec(&self) -> RtpCodecParameters {
         RemoteTrack::codec(self)
+    }
+
+    fn read_rtp_with_codec(&self) -> Option<(RtpPacket, RtpCodecParameters)> {
+        RemoteTrack::read_rtp_with_codec(self)
+    }
+
+    fn read_rtp_timeout_with_codec(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<(RtpPacket, RtpCodecParameters)>, PeerError> {
+        RemoteTrack::read_rtp_timeout_with_codec(self, timeout)
     }
 }
 
@@ -232,6 +253,7 @@ struct PubSlot {
     sender_id: RTCRtpSenderId,
     egress: Option<Arc<MediaEgressStream>>,
     egress_registry: Option<Arc<MediaEgressRegistry>>,
+    egress_binding_id: String,
     pacer: Option<Arc<MediaPacer>>,
     audio_mu: Mutex<AudioContinuity>,
     video_mu: Mutex<PubSlotVideoState>,
@@ -263,6 +285,7 @@ impl PubSlot {
         track: Arc<LocalTrack>,
         egress: Option<Arc<MediaEgressStream>>,
         egress_registry: Option<Arc<MediaEgressRegistry>>,
+        egress_binding_id: String,
         pacer: Option<Arc<MediaPacer>>,
     ) -> Self {
         let sender_id = track.sender_id();
@@ -271,6 +294,7 @@ impl PubSlot {
             sender_id,
             egress,
             egress_registry,
+            egress_binding_id,
             pacer,
             audio_mu: Mutex::new(AudioContinuity::new()),
             video_mu: Mutex::new(PubSlotVideoState {
@@ -325,7 +349,9 @@ impl PubSlot {
         if let Some(ref egress) = self.egress {
             egress.stop();
             if let Some(ref reg) = self.egress_registry {
-                reg.unbind(&ssrc.to_string(), egress);
+                // Leave a fail-closed tombstone until rtc actually unbinds the
+                // sender so deferred removals cannot emit cached retransmissions.
+                reg.retire(&self.egress_binding_id, egress);
             }
         }
         if let Some(ref pacer) = self.pacer {
@@ -492,13 +518,16 @@ impl Router {
     }
 
     pub fn set_media_policy(&self, policy: MediaPolicy) {
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.media_policy = policy;
-        let bounds = self.video_limits.policy_snapshot().bounds;
-        self.watch_mgr
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_video_policy(bounds, policy.e2ee);
+        // Lock `video_limits.policy_mu` BEFORE `self.state` to match
+        // `Voice::commit_video_limits` and keep bounds coherent with `watch_mgr`.
+        self.video_limits.with_policy_read(|snap| {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.media_policy = policy;
+            self.watch_mgr
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_video_policy(snap.bounds, policy.e2ee);
+        });
     }
 
     pub fn set_renegotiate_hook(&self, hook: Option<OnRenegotiateFn>) {
@@ -1055,36 +1084,46 @@ impl Router {
                 .insert(client_id.to_owned(), Arc::clone(&pc) as Arc<dyn RtcpWriter>);
         }
 
-        let router_for_track = Arc::clone(self);
+        let router_for_track = Arc::downgrade(self);
         let cid_for_track = client_id.to_owned();
-        let pc_for_track = Arc::clone(&pc);
+        let pc_for_track = Arc::downgrade(&pc);
         pc.set_on_track(Arc::new(move |remote: Arc<RemoteTrack>| {
-            let router = Arc::clone(&router_for_track);
+            let (Some(router), Some(pc_clone)) =
+                (router_for_track.upgrade(), pc_for_track.upgrade())
+            else {
+                return;
+            };
             let cid = cid_for_track.clone();
-            let pc_clone = Arc::clone(&pc_for_track);
             thread::spawn(move || {
                 router.browser_track_loop(&cid, &pc_clone, remote);
             });
         }));
 
-        let router_for_rtcp = Arc::clone(self);
+        let router_for_rtcp = Arc::downgrade(self);
         let cid_for_rtcp = client_id.to_owned();
-        pc.set_on_rtcp(Arc::new(move |rtcp: InboundRtcp| match rtcp {
-            InboundRtcp::Pli { media_ssrc } => {
-                router_for_rtcp.relay_keyframe_by_ssrc(&cid_for_rtcp, media_ssrc);
-            }
-            InboundRtcp::Fir { media_ssrcs } => {
-                for ssrc in media_ssrcs {
-                    router_for_rtcp.relay_keyframe_by_ssrc(&cid_for_rtcp, ssrc);
+        pc.set_on_rtcp(Arc::new(move |rtcp: InboundRtcp| {
+            let Some(router) = router_for_rtcp.upgrade() else {
+                return;
+            };
+            match rtcp {
+                InboundRtcp::Pli { media_ssrc } => {
+                    router.relay_keyframe_by_ssrc(&cid_for_rtcp, media_ssrc);
                 }
+                InboundRtcp::Fir { media_ssrcs } => {
+                    for ssrc in media_ssrcs {
+                        router.relay_keyframe_by_ssrc(&cid_for_rtcp, ssrc);
+                    }
+                }
+                InboundRtcp::ReceiverReports(_) => {}
             }
-            InboundRtcp::ReceiverReports(_) => {}
         }));
 
-        let router_for_startup = Arc::clone(self);
+        let router_for_startup = Arc::downgrade(self);
         let cid_for_startup = client_id.to_owned();
         pc.set_video_startup_handler(Arc::new(move || {
-            router_for_startup.flush_watch_startup_for(&cid_for_startup);
+            if let Some(router) = router_for_startup.upgrade() {
+                router.flush_watch_startup_for(&cid_for_startup);
+            }
         }));
         debug!(client_id, "router: peer attached");
     }
@@ -1188,13 +1227,16 @@ impl Router {
             st.native_slots.remove(publisher_id);
         }
 
-        let router_for_track = Arc::clone(self);
+        let router_for_track = Arc::downgrade(self);
         let pid = publisher_id.to_owned();
-        let pc_for_track = Arc::clone(&pc);
+        let pc_for_track = Arc::downgrade(&pc);
         pc.set_on_track(Arc::new(move |remote: Arc<RemoteTrack>| {
-            let router = Arc::clone(&router_for_track);
+            let (Some(router), Some(pc_clone)) =
+                (router_for_track.upgrade(), pc_for_track.upgrade())
+            else {
+                return;
+            };
             let publisher = pid.clone();
-            let pc_clone = Arc::clone(&pc_for_track);
             thread::spawn(move || {
                 router.native_track_loop(&publisher, &pc_clone, remote);
             });
@@ -1717,20 +1759,35 @@ impl Router {
         };
 
         let ssrc = local_track.ssrc();
-        let binding_id = ssrc.to_string();
+        let binding_id = pc.egress_binding_id(ssrc);
         let egress_registry = pc.egress().cloned();
-        let egress = egress_registry.as_ref().map(|reg| {
+        let egress = if let Some(ref reg) = egress_registry {
             let stream = Arc::new(MediaEgressStream::new(Arc::clone(reg)));
             stream.set_output_ssrc(ssrc);
-            let _ = reg.bind(&binding_id, Arc::clone(&stream));
-            stream
-        });
+            if let Err(err) = reg.bind(&binding_id, Arc::clone(&stream)) {
+                warn!(
+                    subscriber_id,
+                    publisher_id,
+                    slot,
+                    ssrc,
+                    binding_id,
+                    error = err,
+                    "router: failed to bind egress stream for output track"
+                );
+                local_track.close();
+                pc.remove_sender(local_track.sender_id());
+                return false;
+            }
+            Some(stream)
+        } else {
+            None
+        };
         let pacer = Arc::clone(pc.pacer());
         let weak_track = Arc::downgrade(&local_track);
         pacer.add_stream(
             ssrc,
             PacedStreamConfig {
-                binding_id,
+                binding_id: binding_id.clone(),
                 twcc_id: 0,
                 audio: !is_video,
                 rtx_ssrc: 0,
@@ -1747,13 +1804,21 @@ impl Router {
                 track
                     .write_rtp_packet(&pkt)
                     .map(|()| hdr.marshal_size() + payload.len())
-                    .map_err(|_| WriteErrorKind::Other)
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        if msg.contains("timed out") || msg.contains("i/o timeout") {
+                            WriteErrorKind::Timeout
+                        } else {
+                            WriteErrorKind::Other
+                        }
+                    })
             }),
         );
         let pub_slot = Arc::new(PubSlot::new(
             local_track,
             egress,
             egress_registry,
+            binding_id,
             Some(pacer),
         ));
         let entry = st
@@ -3756,24 +3821,23 @@ impl Router {
                 dispatch.discard_recovery(discarded as usize);
             }
             let read_res = if reorder.pending_count() > 0 {
-                track.read_rtp_timeout(repair_poll)
+                track.read_rtp_timeout_with_codec(repair_poll)
             } else {
-                match track.read_rtp() {
-                    Some(pkt) => Ok(Some(pkt)),
+                match track.read_rtp_with_codec() {
+                    Some(item) => Ok(Some(item)),
                     None => Err(PeerError::Other("track closed".to_owned())),
                 }
             };
             let now = now_time();
             match read_res {
-                Ok(Some(pkt)) => {
+                Ok(Some((pkt, codec_params))) => {
                     if !live.load(Ordering::Acquire) {
                         break;
                     }
                     if let Some(ref diag) = ingress {
                         diag.observe(&pkt, now);
                     }
-                    let codec_cap = track.codec().capability;
-                    reorder.push_formats(&pkt, codec_cap, now, |ordered, cap| {
+                    reorder.push_formats(&pkt, codec_params.capability, now, |ordered, cap| {
                         dispatch.enqueue(&ordered, &cap);
                     });
                 }

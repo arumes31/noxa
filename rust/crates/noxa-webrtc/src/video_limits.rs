@@ -52,9 +52,14 @@ impl VideoLimitsState {
         Self::default()
     }
 
-    pub fn policy_snapshot(&self) -> VideoPolicySnapshot {
+    pub fn with_policy_read<R>(&self, f: impl FnOnce(VideoPolicySnapshot) -> R) -> R {
         let _g = self.policy_mu.rlock();
-        *self.policy.read().unwrap_or_else(|e| e.into_inner())
+        let snap = *self.policy.read().unwrap_or_else(|e| e.into_inner());
+        f(snap)
+    }
+
+    pub fn policy_snapshot(&self) -> VideoPolicySnapshot {
+        self.with_policy_read(|snap| snap)
     }
 
     pub fn bitrate_limit(&self) -> i64 {

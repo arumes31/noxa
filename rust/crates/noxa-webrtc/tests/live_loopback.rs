@@ -14,11 +14,12 @@ use noxa_traffic::Counter;
 use noxa_webrtc::{
     AUDIO_LEVEL_URI, CancelFlag, ChannelAudio, ConnectionState, Engine, LocalTrack,
     MAX_REMOTE_ICE_CANDIDATES, MEDIA_OPUS_PAYLOAD_TYPE, MIME_TYPE_H264, MIME_TYPE_H265,
-    MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaCommit, MediaDelivery, MediaPolicy, MediaWriteError,
-    NetworkConfig, PeerConnectionWrapper, PeerError, RemoteIcePolicy, RemoteTrack, Router,
-    RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket, SLOT_CAM, SLOT_MIC, SLOT_SCREEN,
-    SLOT_SCREEN_AUDIO, ScopedTrackWriter, TrackReader, TrackWriter, VideoBounds, VideoTrackReader,
-    Voice,
+    MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaCommit, MediaDelivery, MediaEgressStream, MediaPolicy,
+    MediaTicket, MediaWriteError, NetworkConfig, PeerConnectionWrapper, PeerError, RemoteIcePolicy,
+    RemoteTrack, Router, RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket, SLOT_CAM,
+    SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, ScopedTrackWriter, SignalingState, TrackReader,
+    TrackWriter, VideoBounds, VideoTrackReader, Voice, extract_sdp_ufrag, now_time,
+    offer_restarts_ice,
 };
 
 struct RecordingTap {
@@ -410,14 +411,15 @@ fn live_loopback_two_peer_audio_video_fanout_and_recorder_tap() {
     let alice_ext_id = alice
         .pc
         .remote_description()
-        .and_then(|s| find_ext_id(&s, AUDIO_LEVEL_URI));
+        .and_then(|s| find_ext_id(&s, AUDIO_LEVEL_URI))
+        .expect("expected RFC 6464 audio-level header extension to be negotiated in SDP");
 
     for i in 0u16..20 {
         let pkt = make_opus_packet(
             100 + i,
             4800 + u32::from(i) * 960,
             &[0xf8, 0xff, 0xfe, i as u8],
-            alice_ext_id.map(|id| (id, 20)),
+            Some((alice_ext_id, 20)),
         );
         let _ = alice.audio_tx.write_rtp_packet(&pkt);
         std::thread::sleep(Duration::from_millis(10));
@@ -432,18 +434,16 @@ fn live_loopback_two_peer_audio_video_fanout_and_recorder_tap() {
         audio_tap.count()
     );
 
-    if alice_ext_id.is_some() {
-        assert!(
-            wait_until(Duration::from_secs(2), || {
-                speaking_events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(id, spk)| id == "alice" && *spk)
-            }),
-            "expected VAD speaking event for alice"
-        );
-    }
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            speaking_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, spk)| id == "alice" && *spk)
+        }),
+        "expected VAD speaking event for alice"
+    );
 
     // Verify traffic counter recorded real UDP bytes on both directions.
     let counts = traffic.snapshot();
@@ -1593,18 +1593,29 @@ fn h1_rejected_offer_with_new_ufrag_does_not_reset_ice_candidate_budget() {
     }
     assert!(hit_limit, "expected candidate budget to be exhausted");
 
-    // Send an INVALID offer carrying a brand-new ice-ufrag; set_remote_description MUST fail
-    // and MUST NOT clear the candidate budget!
+    // Send a PARSEABLE offer with a brand-new ice-ufrag (so offer_restarts_ice
+    // returns true and enters the ICE-restart path!) that set_remote_description
+    // rejects (invalid setup), and verify candidate budget stays exhausted.
+    let current_ufrag = extract_sdp_ufrag(&srv_pc.remote_description().expect("remote desc"))
+        .expect("current remote ufrag");
     let bad_offer = "v=0\r\n\
-        o=- 1 2 IN IP4 127.0.0.1\r\n\
+        o=invalid\r\n\
         s=-\r\n\
         t=0 0\r\n\
         a=ice-ufrag:brandnewufrag999\r\n\
         a=ice-pwd:brandnewpwd999999999999999\r\n\
-        m=audio notaport INVALID/PROTO 111\r\n";
+        m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+        c=IN IP4 0.0.0.0\r\n\
+        a=mid:0\r\n\
+        a=sendrecv\r\n\
+        a=rtpmap:111 opus/48000/2\r\n";
+    assert!(
+        offer_restarts_ice(bad_offer, &current_ufrag),
+        "fixture must enter the ICE restart path"
+    );
     assert!(
         srv_pc.handle_offer(bad_offer).is_err(),
-        "malformed offer must be rejected"
+        "invalid ICE-restart offer must be rejected by set_remote_description"
     );
 
     // Candidate budget must STILL be exhausted!
@@ -1680,4 +1691,229 @@ fn h4_voice_drop_no_timer_cycle_h5_unshared_bind_and_m2_cancel() {
         weak.upgrade().is_none(),
         "Voice must drop cleanly when caller drops Arc<Voice> (no strong timer cycle)"
     );
+}
+
+#[test]
+fn coderabbit_distinct_ssrcs_for_client_1_and_client_2_and_no_callback_cycle() {
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("engine");
+    let router = Router::new();
+
+    let pc1 = engine.new_peer_connection("client-1").expect("client-1");
+    let pc2 = engine.new_peer_connection("client-2").expect("client-2");
+    router.attach_peer("client-1", Arc::clone(&pc1));
+    router.attach_peer("client-2", Arc::clone(&pc2));
+
+    let opus = RtpCodecCapability {
+        mime_type: MIME_TYPE_OPUS.to_owned(),
+        clock_rate: 48_000,
+        channels: 2,
+        ..RtpCodecCapability::default()
+    };
+    let t1 = pc1
+        .add_track("s1", "t1", false, opus.clone(), true)
+        .expect("t1");
+    let t2 = pc2.add_track("s2", "t2", false, opus, true).expect("t2");
+    assert_ne!(
+        t1.ssrc(),
+        t2.ssrc(),
+        "client-1 and client-2 must never collide on SSRC"
+    );
+    assert_ne!(
+        pc1.egress_binding_id(t1.ssrc()),
+        pc2.egress_binding_id(t2.ssrc())
+    );
+
+    let reg = pc1.egress().expect("shared egress registry");
+    let s1 = Arc::new(MediaEgressStream::new(Arc::clone(reg)));
+    let s2 = Arc::new(MediaEgressStream::new(Arc::clone(reg)));
+    reg.bind(&pc1.egress_binding_id(t1.ssrc()), Arc::clone(&s1))
+        .expect("bind client-1");
+    reg.bind(&pc2.egress_binding_id(t2.ssrc()), Arc::clone(&s2))
+        .expect("bind client-2");
+
+    // Verify detaching & closing breaks all Arc<PeerConnectionWrapper> callback cycles.
+    let weak_pc1 = Arc::downgrade(&pc1);
+    let weak_pc2 = Arc::downgrade(&pc2);
+    drop(t1);
+    drop(t2);
+    router.detach_peer("client-1");
+    router.detach_peer("client-2");
+    engine.close_peer_connection("client-1");
+    engine.close_peer_connection("client-2");
+    drop(pc1);
+    drop(pc2);
+    assert!(
+        weak_pc1.upgrade().is_none(),
+        "client-1 PeerConnectionWrapper leaked via callback cycle"
+    );
+    assert!(
+        weak_pc2.upgrade().is_none(),
+        "client-2 PeerConnectionWrapper leaked via callback cycle"
+    );
+    engine.close();
+}
+
+#[test]
+fn coderabbit_retired_egress_fails_closed_while_sender_removal_deferred() {
+    let srv_engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("srv engine");
+    let cli_engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("cli engine");
+
+    let srv_pc = srv_engine.new_peer_connection("srv").expect("srv pc");
+    let cli_pc = cli_engine.new_peer_connection("cli").expect("cli pc");
+
+    let received = Arc::new(Mutex::new(Vec::<RtpPacket>::new()));
+    let recv_clone = Arc::clone(&received);
+    cli_pc.set_on_track(Arc::new(move |track: Arc<RemoteTrack>| {
+        let dst = Arc::clone(&recv_clone);
+        std::thread::spawn(move || {
+            while let Some(pkt) = track.read_rtp() {
+                dst.lock().unwrap().push(pkt);
+            }
+        });
+    }));
+
+    // Server creates a managed video track bound in MediaEgressRegistry.
+    let srv_video = srv_pc
+        .add_track(
+            "srv-stream",
+            "srv-video",
+            true,
+            RtpCodecCapability {
+                mime_type: MIME_TYPE_VP8.to_owned(),
+                clock_rate: 90_000,
+                ..RtpCodecCapability::default()
+            },
+            true,
+        )
+        .expect("srv video track");
+    let ssrc = srv_video.ssrc();
+    let binding_id = srv_pc.egress_binding_id(ssrc);
+    let reg = srv_pc.egress().expect("srv egress").clone();
+    let egress = Arc::new(MediaEgressStream::new(Arc::clone(&reg)));
+    egress.set_output_ssrc(ssrc);
+    reg.bind(&binding_id, Arc::clone(&egress))
+        .expect("bind egress");
+
+    // Negotiate SDP (server offers video so NACK is negotiated on the video sender).
+    let offer = srv_pc.create_offer().expect("srv offer");
+    let answer = cli_pc.handle_offer(&offer).expect("cli answer");
+    srv_pc.handle_answer(&answer).expect("srv handle_answer");
+    for c in srv_pc.local_candidates() {
+        let _ = cli_pc.add_ice_candidate(&c.candidate, Some(&c.sdp_mid), Some(c.sdp_mline_index));
+    }
+    for c in cli_pc.local_candidates() {
+        let _ = srv_pc.add_ice_candidate(&c.candidate, Some(&c.sdp_mid), Some(c.sdp_mline_index));
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            srv_pc.connection_state() == ConnectionState::Connected
+                && cli_pc.connection_state() == ConnectionState::Connected
+        }),
+        "expected connected loopback peers"
+    );
+
+    // Send 2 ticketed packets so NackResponder caches them, and verify client receives them.
+    let now = now_time();
+    for seq in [100u16, 102u16] {
+        let raw = RtpPacket {
+            header: RtpHeader {
+                version: 2,
+                marker: true,
+                payload_type: 96,
+                sequence_number: seq,
+                timestamp: u32::from(seq) * 3000,
+                ssrc,
+                ..RtpHeader::default()
+            },
+            payload: vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xe0, 0x00],
+            padding_size: 0,
+        };
+        let ticket = MediaTicket {
+            id: reg.ticket_id(),
+            delivery: MediaDelivery {
+                sender_id: "alice".to_owned(),
+                recipient_id: "bob".to_owned(),
+                slot: SLOT_CAM.to_owned(),
+                ..MediaDelivery::default()
+            },
+            ..MediaTicket::default()
+        };
+        let ticketed = egress.prepare(&raw, ticket, now).expect("prepare ticket");
+        srv_video
+            .write_rtp_packet(&ticketed)
+            .expect("write primary packet");
+    }
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            received.lock().unwrap().len() >= 2
+        }),
+        "client should receive initial ticketed packets"
+    );
+
+    // Put server into HaveLocalOffer so remove_sender() is DEFERRED!
+    let _reneg_offer = srv_pc.create_offer().expect("outstanding local offer");
+    assert_eq!(srv_pc.signaling_state(), SignalingState::HaveLocalOffer);
+
+    // Stop and retire egress, and defer sender removal.
+    egress.stop();
+    reg.retire(&binding_id, &egress);
+    srv_pc.remove_sender(srv_video.sender_id());
+
+    // Record baseline received count; now even if a raw packet write or cached
+    // NACK retransmission hits EgressGuardInterceptor for this SSRC while the
+    // sender is still alive in rtc, it MUST fail closed and emit nothing.
+    std::thread::sleep(Duration::from_millis(50));
+    let count_after_retire = received.lock().unwrap().len();
+
+    let probe = RtpPacket {
+        header: RtpHeader {
+            version: 2,
+            marker: true,
+            payload_type: 96,
+            sequence_number: 103,
+            timestamp: 103 * 3000,
+            ssrc,
+            ..RtpHeader::default()
+        },
+        payload: vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xe0, 0x00],
+        padding_size: 0,
+    };
+    let _ = srv_video.write_rtp_packet(&probe);
+    let _ = cli_pc.write_rtcp_pli(ssrc);
+    std::thread::sleep(Duration::from_millis(200));
+
+    assert_eq!(
+        received.lock().unwrap().len(),
+        count_after_retire,
+        "retired egress stream must fail closed and drop all packets/retransmissions while sender removal is deferred"
+    );
+
+    cli_pc.close();
+    srv_pc.close();
+    cli_engine.close();
+    srv_engine.close();
 }
