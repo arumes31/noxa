@@ -2021,6 +2021,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-webrtc"
+version = "0.7.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "noxa-gocompat-time",
+ "noxa-safecast",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "noxa-webrtc-nackgen"
 version = "0.7.1"
 
