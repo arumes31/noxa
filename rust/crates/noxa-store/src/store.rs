@@ -20,6 +20,7 @@ use crate::migration_legacy::{
     repair_legacy_chat_consistency,
 };
 use crate::migration_sql::{canonical_migration_sql, no_transaction_migration};
+use crate::olm_pending::OlmPendingBudgets;
 use crate::pii::PIICipher;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_migrations.rs"));
@@ -123,6 +124,33 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Generates an RFC 4122 version 4 UUID string matching `uuid.NewString()`.
+pub(crate) fn new_uuid_v4() -> Result<String, Error> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| Error::message(format!("generating UUID: {e}")))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    ))
+}
+
 /// Returns every embedded migration in lexical filename order with canonical LF
 /// bytes and SHA-256 checksums.
 #[must_use]
@@ -156,6 +184,9 @@ pub struct Store {
     max_idle: usize,
     max_pending_per_mailbox: AtomicI64,
     max_pending_per_sender: AtomicI64,
+    idle_expiry_batch: AtomicI64,
+    pending_warned_at: AtomicI64,
+    olm_pending_budgets: RwLock<OlmPendingBudgets>,
 }
 
 impl Store {
@@ -218,6 +249,9 @@ impl Store {
             max_idle,
             max_pending_per_mailbox: AtomicI64::new(DEFAULT_MAX_PENDING_PER_MAILBOX),
             max_pending_per_sender: AtomicI64::new(DEFAULT_MAX_PENDING_PER_SENDER),
+            idle_expiry_batch: AtomicI64::new(100),
+            pending_warned_at: AtomicI64::new(0),
+            olm_pending_budgets: RwLock::new(OlmPendingBudgets::default()),
         };
 
         match tokio::time::timeout(PING_TIMEOUT, store.ping()).await {
@@ -250,6 +284,38 @@ impl Store {
     pub(crate) fn pii_cipher(&self) -> Option<std::sync::Arc<PIICipher>> {
         let guard = self.pii.read().unwrap_or_else(|e| e.into_inner());
         guard.clone()
+    }
+
+    /// Overrides the per-transaction account batch limit used by
+    /// [`Self::expire_idle_devices`] (default 100; values `<= 0` lock all).
+    pub fn set_idle_expiry_batch(&self, batch: i64) {
+        self.idle_expiry_batch.store(batch, Ordering::Relaxed);
+    }
+
+    pub(crate) fn idle_expiry_batch(&self) -> i64 {
+        self.idle_expiry_batch.load(Ordering::Relaxed)
+    }
+
+    /// Overrides the Olm pending ciphertext budgets for this store instance.
+    pub fn set_olm_pending_budgets(&self, budgets: OlmPendingBudgets) {
+        let mut guard = self
+            .olm_pending_budgets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = budgets;
+    }
+
+    /// Returns the active Olm pending ciphertext budgets for this store instance.
+    #[must_use]
+    pub fn olm_pending_budgets(&self) -> OlmPendingBudgets {
+        *self
+            .olm_pending_budgets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn pending_warned_at(&self) -> &AtomicI64 {
+        &self.pending_warned_at
     }
 
     /// Returns a reference to the underlying `deadpool_postgres::Pool`.
@@ -597,17 +663,6 @@ impl Store {
             .await
             .map_err(|e| Error::database("marking offline messages delivered", e))?;
         Ok(())
-    }
-
-    /// Reports how many chat scope key generations exist across all scopes
-    /// (from `chatkeys.go`, used by `role-setup` activation).
-    pub async fn count_scope_keys(&self) -> Result<i64, Error> {
-        let client = self.get_client("counting scope keys").await?;
-        let row = client
-            .query_one("SELECT count(*) FROM chat_scope_keys", &[])
-            .await
-            .map_err(|e| Error::database("counting scope keys", e))?;
-        Ok(row.get(0))
     }
 }
 
