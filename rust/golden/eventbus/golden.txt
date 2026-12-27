@@ -1,0 +1,32 @@
+const	DefaultBuffer	256
+const	DefaultMaxDrops	64
+const	DeviceChangedType	device_changed
+const	CloseReasonOpen	0
+const	CloseReasonUnsubscribed	1
+const	CloseReasonSlowConsumer	2
+const	CloseReasonBusClosed	3
+bus	all	1:user_joined:{"id":1}	2:user_left:{"id":2}	3:user_joined:{"id":3}
+bus	filt	2:user_left:{"id":2}
+bus	slow	1:user_joined	open=false	dropped=2	reason=2
+bus	stats_after_evict	subs=2	pub=3	del=5	drop=2	evict=1
+bus	filt_unsub	reason=1
+bus	all_closed	reason=3
+bus	all_after_unsub	reason=3
+bus	sub_after_close	true
+bus	pub_after_close	4
+http	unavail_nil	503		roles-v1 integration backend unavailable
+http	unavail_disabled	503		roles-v1 integration backend unavailable
+http	unavail_nobus	503	roles-v1	event stream unavailable
+http	post_method	405	roles-v1	method not allowed
+http	big_auth	431	roles-v1	request header too large
+http	big_query	414	roles-v1	request URI too long
+http	missing_model	412	roles-v1	roles-v1 authorization required
+http	legacy_model	412	roles-v1	roles-v1 authorization required
+http	dup_model	412	roles-v1	roles-v1 authorization required
+http	bad_filter_raw	400	roles-v1	roles-v1 requires role_snapshot, optionally speaking_changed
+http	bad_filter_speaking_only	400	roles-v1	roles-v1 requires role_snapshot, optionally speaking_changed
+http	bad_filter_dup_param	400	roles-v1	roles-v1 requires role_snapshot, optionally speaking_changed
+http	missing_auth	401	roles-v1	authentication required
+http	plain_http_no_upgrade	400	roles-v1	websocket upgrade required
+http	cross_origin	403	roles-v1	websocket origin rejected
+http	denied_creds	401	roles-v1	invalid credentials

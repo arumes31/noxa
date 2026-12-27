@@ -1,0 +1,31 @@
+[package]
+name = "noxa-eventbus"
+description = "Server-side publish/subscribe event bus and roles-v1 WebSocket integration event stream (port of internal/eventbus)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs = "1"
+base64 = "0.23.1"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+noxa-auth = { path = "../noxa-auth" }
+noxa-broadcast = { path = "../noxa-broadcast" }
+noxa-integrationevents = { path = "../noxa-integrationevents" }
+serde_json = "1"
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+url = "2.5.9"
+
+[dev-dependencies]
+noxa-state = { path = "../noxa-state" }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

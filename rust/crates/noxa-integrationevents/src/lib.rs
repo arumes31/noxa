@@ -45,6 +45,33 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 
 impl<E: fmt::Debug + fmt::Display> std::error::Error for Error<E> {}
 
+/// Staged delivery produced by [`DeliveryState::prepare`] /
+/// [`DeliveryState::prepare_at`] and finalized via [`DeliveryState::commit`]
+/// once the transport write succeeds.
+#[derive(Debug)]
+pub struct PreparedDelivery {
+    message: Event,
+    kind: PreparedKind,
+    digest: [u8; 32],
+    activity: HashSet<[u8; 32]>,
+    speaking: Option<(String, bool)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PreparedKind {
+    Snapshot,
+    Speaking,
+    Device,
+}
+
+impl PreparedDelivery {
+    /// Returns the wire event ready to serialize and transmit.
+    #[must_use]
+    pub const fn event(&self) -> &Event {
+        &self.message
+    }
+}
+
 /// Belongs to one subscription and must be used serially. It retains only
 /// hashes and a local sequence, never protected projection data.
 #[derive(Debug, Default)]
@@ -59,6 +86,150 @@ impl DeliveryState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Prepares a projection for delivery without advancing state yet, stamping
+    /// `Event::timestamp` from `SystemTime::now()`. Returns `Ok(None)` when an
+    /// unchanged snapshot or empty projection is suppressed.
+    pub fn prepare(
+        &self,
+        projection: &IntegrationEvent,
+        want_speaking: bool,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Option<PreparedDelivery>, Error<()>> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        self.prepare_at(projection, want_speaking, now_ms, is_cancelled)
+    }
+
+    /// Like [`Self::prepare`] with an explicit Unix-millisecond timestamp.
+    pub fn prepare_at(
+        &self,
+        projection: &IntegrationEvent,
+        want_speaking: bool,
+        timestamp_ms: i64,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Option<PreparedDelivery>, Error<()>> {
+        if is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let mut message;
+        let mut digest = [0u8; 32];
+        let mut activity = HashSet::new();
+        let mut speaking_delta = None;
+        let kind;
+
+        if let Some(snap) = &projection.snapshot {
+            let mut snapshot = snapshot_proto(snap, &is_cancelled)?;
+            if snapshot.encoded_len() > MAX_MESSAGE_BYTES {
+                return Err(Error::ResponseTooLarge);
+            }
+            activity.reserve(snapshot.speaking_client_ids.len());
+            for id in &snapshot.speaking_client_ids {
+                activity.insert(sha256(id.as_bytes()));
+            }
+            // Track topology separately so speaking deltas can update the known
+            // baseline without exposing the next hidden structural event's timing.
+            let speaking_ids = std::mem::take(&mut snapshot.speaking_client_ids);
+            let data = snapshot.encode_to_vec();
+            snapshot.speaking_client_ids = speaking_ids;
+            digest = sha256(&data);
+            if self.known && digest == self.topology && activity == self.activity {
+                return Ok(None);
+            }
+            kind = PreparedKind::Snapshot;
+            message = Event {
+                id: String::new(),
+                r#type: EventType::RoleSnapshot as i32,
+                timestamp: 0,
+                payload: Some(event::Payload::RoleSnapshot(snapshot)),
+            };
+        } else if let (Some(speaking), true) = (&projection.speaking, want_speaking) {
+            let id_hash = sha256(speaking.client_id.as_bytes());
+            if !self.known
+                || (speaking.speaking
+                    && self.activity.len() >= MAX_ITEMS
+                    && !self.activity.contains(&id_hash))
+            {
+                return Err(Error::ResponseTooLarge);
+            }
+            kind = PreparedKind::Speaking;
+            speaking_delta = Some((speaking.client_id.clone(), speaking.speaking));
+            message = Event {
+                id: String::new(),
+                r#type: EventType::UserSpeaking as i32,
+                timestamp: 0,
+                payload: Some(event::Payload::UserSpeaking(UserSpeakingEvent {
+                    channel_id: speaking.channel_id.to_string(),
+                    user_id: speaking.client_id.clone(),
+                    speaking: speaking.speaking,
+                })),
+            };
+        } else if let Some(d) = &projection.device {
+            kind = PreparedKind::Device;
+            message = Event {
+                id: String::new(),
+                r#type: EventType::DeviceChanged as i32,
+                timestamp: 0,
+                payload: Some(event::Payload::DeviceChanged(DeviceChangedEvent {
+                    action: d.action.clone(),
+                    unique_id: d.unique_id.clone(),
+                    reason: d.reason.clone(),
+                    device: Some(DeviceRecord {
+                        device_id: d.device_id.clone(),
+                        kind: d.kind.clone(),
+                        name: d.name.clone(),
+                        fingerprint: d.fingerprint.clone(),
+                        first_device: d.first_device,
+                        approved_by: d.approved_by.clone(),
+                        created_at: d.created_at,
+                        last_seen_at: d.last_seen_at,
+                        revoked_at: d.revoked_at,
+                    }),
+                })),
+            };
+        } else {
+            return Ok(None);
+        }
+
+        message.id = self.sequence.wrapping_add(1).to_string();
+        message.timestamp = timestamp_ms;
+        if message.encoded_len() > MAX_MESSAGE_BYTES {
+            return Err(Error::ResponseTooLarge);
+        }
+
+        Ok(Some(PreparedDelivery {
+            message,
+            kind,
+            digest,
+            activity,
+            speaking: speaking_delta,
+        }))
+    }
+
+    /// Commits a [`PreparedDelivery`] after its wire write succeeds.
+    pub fn commit(&mut self, prepared: PreparedDelivery) {
+        self.sequence = self.sequence.wrapping_add(1);
+        match prepared.kind {
+            PreparedKind::Snapshot => {
+                self.topology = prepared.digest;
+                self.known = true;
+                self.activity = prepared.activity;
+            }
+            PreparedKind::Speaking => {
+                if let Some((client_id, speaking)) = prepared.speaking {
+                    let id = sha256(client_id.as_bytes());
+                    if speaking {
+                        self.activity.insert(id);
+                    } else {
+                        self.activity.remove(&id);
+                    }
+                }
+            }
+            PreparedKind::Device => {}
+        }
     }
 
     /// Converts a current-policy projection and suppresses unchanged snapshots,
@@ -87,121 +258,16 @@ impl DeliveryState {
         is_cancelled: impl Fn() -> bool,
         mut deliver: impl FnMut(&Event) -> Result<(), E>,
     ) -> Result<(), Error<E>> {
-        if is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-
-        #[derive(Clone, Copy)]
-        enum DeliveredKind {
-            Snapshot,
-            Speaking,
-            Device,
-        }
-
-        let mut message;
-        let mut digest = [0u8; 32];
-        let mut activity = HashSet::new();
-        let delivered_kind;
-
-        if let Some(snap) = &projection.snapshot {
-            let mut snapshot = snapshot_proto(snap, &is_cancelled)?;
-            if snapshot.encoded_len() > MAX_MESSAGE_BYTES {
-                return Err(Error::ResponseTooLarge);
-            }
-            activity.reserve(snapshot.speaking_client_ids.len());
-            for id in &snapshot.speaking_client_ids {
-                activity.insert(sha256(id.as_bytes()));
-            }
-            // Track topology separately so speaking deltas can update the known
-            // baseline without exposing the next hidden structural event's timing.
-            let speaking_ids = std::mem::take(&mut snapshot.speaking_client_ids);
-            let data = snapshot.encode_to_vec();
-            snapshot.speaking_client_ids = speaking_ids;
-            digest = sha256(&data);
-            if self.known && digest == self.topology && activity == self.activity {
-                return Ok(());
-            }
-            delivered_kind = DeliveredKind::Snapshot;
-            message = Event {
-                id: String::new(),
-                r#type: EventType::RoleSnapshot as i32,
-                timestamp: 0,
-                payload: Some(event::Payload::RoleSnapshot(snapshot)),
-            };
-        } else if let (Some(speaking), true) = (&projection.speaking, want_speaking) {
-            let id_hash = sha256(speaking.client_id.as_bytes());
-            if !self.known
-                || (speaking.speaking
-                    && self.activity.len() >= MAX_ITEMS
-                    && !self.activity.contains(&id_hash))
-            {
-                return Err(Error::ResponseTooLarge);
-            }
-            delivered_kind = DeliveredKind::Speaking;
-            message = Event {
-                id: String::new(),
-                r#type: EventType::UserSpeaking as i32,
-                timestamp: 0,
-                payload: Some(event::Payload::UserSpeaking(UserSpeakingEvent {
-                    channel_id: speaking.channel_id.to_string(),
-                    user_id: speaking.client_id.clone(),
-                    speaking: speaking.speaking,
-                })),
-            };
-        } else if let Some(d) = &projection.device {
-            delivered_kind = DeliveredKind::Device;
-            message = Event {
-                id: String::new(),
-                r#type: EventType::DeviceChanged as i32,
-                timestamp: 0,
-                payload: Some(event::Payload::DeviceChanged(DeviceChangedEvent {
-                    action: d.action.clone(),
-                    unique_id: d.unique_id.clone(),
-                    reason: d.reason.clone(),
-                    device: Some(DeviceRecord {
-                        device_id: d.device_id.clone(),
-                        kind: d.kind.clone(),
-                        name: d.name.clone(),
-                        fingerprint: d.fingerprint.clone(),
-                        first_device: d.first_device,
-                        approved_by: d.approved_by.clone(),
-                        created_at: d.created_at,
-                        last_seen_at: d.last_seen_at,
-                        revoked_at: d.revoked_at,
-                    }),
-                })),
-            };
-        } else {
-            return Ok(());
-        }
-
-        message.id = self.sequence.wrapping_add(1).to_string();
-        message.timestamp = timestamp_ms;
-        if message.encoded_len() > MAX_MESSAGE_BYTES {
-            return Err(Error::ResponseTooLarge);
-        }
-
-        deliver(&message).map_err(Error::Deliver)?;
-
-        self.sequence = self.sequence.wrapping_add(1);
-        match delivered_kind {
-            DeliveredKind::Snapshot => {
-                self.topology = digest;
-                self.known = true;
-                self.activity = activity;
-            }
-            DeliveredKind::Speaking => {
-                if let Some(speaking) = &projection.speaking {
-                    let id = sha256(speaking.client_id.as_bytes());
-                    if speaking.speaking {
-                        self.activity.insert(id);
-                    } else {
-                        self.activity.remove(&id);
-                    }
-                }
-            }
-            DeliveredKind::Device => {}
-        }
+        let prepared = match self.prepare_at(projection, want_speaking, timestamp_ms, is_cancelled)
+        {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(()),
+            Err(Error::ResponseTooLarge) => return Err(Error::ResponseTooLarge),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(Error::Deliver(())) => unreachable!(),
+        };
+        deliver(prepared.event()).map_err(Error::Deliver)?;
+        self.commit(prepared);
         Ok(())
     }
 }
