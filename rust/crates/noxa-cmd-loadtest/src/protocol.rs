@@ -3,7 +3,9 @@
 
 use std::fmt;
 use std::io::{self, Read};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use noxa_netproto::{
@@ -11,8 +13,15 @@ use noxa_netproto::{
     MSG_ICE_CANDIDATE, MSG_PING, MSG_PONG, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER, MessageType, Pong,
     WebRTCAnswer, WireEncode, decode, encode,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{Mutex, watch};
+
+/// Upper bound on a single control-channel frame write before treating the
+/// connection as stalled.
+pub const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on graceful TCP/TLS write-half shutdown.
+pub const CONTROL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Typed protocol errors used to classify authentication failures safely
 /// without leaking credentials, peer messages, or decoded payloads.
@@ -70,12 +79,16 @@ impl From<io::Error> for ProtocolError {
 /// and periodic traffic writer so header and payload bytes never interleave.
 pub struct ControlWriter<W> {
     inner: Arc<Mutex<W>>,
+    write_timeout: Duration,
+    cancel_rx: Option<watch::Receiver<bool>>,
 }
 
 impl<W> Clone for ControlWriter<W> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            write_timeout: self.write_timeout,
+            cancel_rx: self.cancel_rx.clone(),
         }
     }
 }
@@ -84,12 +97,45 @@ impl<W: AsyncWrite + Unpin> ControlWriter<W> {
     pub fn new(writer: W) -> Self {
         Self {
             inner: Arc::new(Mutex::new(writer)),
+            write_timeout: CONTROL_WRITE_TIMEOUT,
+            cancel_rx: None,
         }
     }
 
+    /// Constructs a [`ControlWriter`] whose writes also abort promptly when
+    /// `cancel_rx` signals `true` (e.g. when `-duration` expires).
+    pub fn with_cancel(writer: W, cancel_rx: watch::Receiver<bool>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(writer)),
+            write_timeout: CONTROL_WRITE_TIMEOUT,
+            cancel_rx: Some(cancel_rx),
+        }
+    }
+
+    /// Overrides the per-frame write timeout (primarily for tests).
+    #[must_use]
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = timeout;
+        self
+    }
+
     pub async fn write_frame(&self, frame: &Frame) -> Result<(), ProtocolError> {
-        let mut w = self.inner.lock().await;
-        write_frame_async(&mut *w, frame).await
+        let write_op = async {
+            let mut w = self.inner.lock().await;
+            write_frame_async(&mut *w, frame).await
+        };
+        let timed = tokio::time::timeout(self.write_timeout, write_op);
+        if let Some(mut cancel_rx) = self.cancel_rx.clone() {
+            if *cancel_rx.borrow() {
+                return Err(ProtocolError::Timeout);
+            }
+            tokio::select! {
+                res = timed => res.map_err(|_| ProtocolError::Timeout)?,
+                _ = cancel_rx.changed() => Err(ProtocolError::Timeout),
+            }
+        } else {
+            timed.await.map_err(|_| ProtocolError::Timeout)?
+        }
     }
 
     pub async fn write_msg<T: WireEncode>(
@@ -102,8 +148,82 @@ impl<W: AsyncWrite + Unpin> ControlWriter<W> {
     }
 
     pub async fn shutdown(&self) {
-        let mut w = self.inner.lock().await;
-        let _ = w.shutdown().await;
+        let _ = tokio::time::timeout(CONTROL_SHUTDOWN_TIMEOUT, async {
+            let mut w = self.inner.lock().await;
+            let _ = w.shutdown().await;
+        })
+        .await;
+    }
+}
+
+/// Cancel-safe buffered async reader for length-prefixed `noxa-netproto`
+/// frames. Partially received bytes remain buffered across cancelled/timed-out
+/// reads so subsequent reads never lose frame alignment.
+pub struct FrameReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Reads one complete length-prefixed frame without losing buffered bytes
+    /// if the returned future is dropped on timeout or cancellation.
+    pub async fn read_frame(&mut self) -> Result<Frame, ProtocolError> {
+        loop {
+            let want = if self.buf.len() >= 4 {
+                let length =
+                    u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+                if length < 2 {
+                    return Err(ProtocolError::Message(format!(
+                        "netproto: invalid frame length {length} (must be >= 2)"
+                    )));
+                }
+                if length > MAX_FRAME_SIZE {
+                    return Err(ProtocolError::Message("netproto: frame too large".into()));
+                }
+                let total = 4 + length as usize;
+                if self.buf.len() >= total {
+                    let msg_type = u16::from_be_bytes([self.buf[4], self.buf[5]]);
+                    let payload = self.buf[6..total].to_vec();
+                    self.buf.drain(..total);
+                    return Ok(Frame::new(msg_type, payload));
+                }
+                (total - self.buf.len()).min(4096)
+            } else {
+                4096
+            };
+            let mut tmp = [0u8; 4096];
+            let n = self.inner.read(&mut tmp[..want]).await?;
+            if n == 0 {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading frame",
+                )));
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for FrameReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.buf.is_empty() {
+            let n = self.buf.len().min(buf.remaining());
+            buf.put_slice(&self.buf[..n]);
+            self.buf.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
@@ -228,6 +348,12 @@ where
                 }
                 MSG_ICE_CANDIDATE => {
                     if let Ok(candidate) = decode::<IceCandidate>(Some(&frame)) {
+                        if candidates.len() >= noxa_webrtc::MAX_REMOTE_ICE_CANDIDATES {
+                            return Err(ProtocolError::Message(
+                                "too many remote ICE candidates before the initial answer"
+                                    .to_owned(),
+                            ));
+                        }
                         candidates.push(candidate);
                     }
                 }

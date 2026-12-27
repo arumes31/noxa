@@ -3,7 +3,7 @@
 //! plus health/UDP checks in `cmd/e2e/main.go`).
 
 use std::io::Write;
-use std::net::UdpSocket;
+use std::net::{ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 
 use http_body_util::{BodyExt, Empty};
@@ -94,9 +94,9 @@ pub const ROLE_CHECK_NAMES: [&str; 11] = [
     "role-policy-restored",
 ];
 
-/// Executes a bounded (1 MiB, 5s) HTTP/1.1 GET over HTTP or HTTPS (TLS 1.3
-/// via `noxa_tlscert::provider()`, zero `ring`).
-pub fn http_get(raw_url: &str) -> Result<(u16, String), String> {
+/// Parses an HTTP/HTTPS URL into `(is_https, authority, path_and_query)`
+/// without double-bracketing IPv6 literals already bracketed by `url::Url`.
+pub fn parse_http_target(raw_url: &str) -> Result<(bool, String, String), String> {
     let parsed = Url::parse(raw_url).map_err(|e| e.to_string())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
@@ -109,7 +109,7 @@ pub fn http_get(raw_url: &str) -> Result<(u16, String), String> {
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| format!("URL {raw_url:?} missing port"))?;
-    let authority = if host.contains(':') {
+    let authority = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
@@ -119,7 +119,18 @@ pub fn http_get(raw_url: &str) -> Result<(u16, String), String> {
         path.push('?');
         path.push_str(q);
     }
-    let is_https = scheme == "https";
+    Ok((scheme == "https", authority, path))
+}
+
+/// Executes a bounded (1 MiB, 5s) HTTP/1.1 GET over HTTP or HTTPS (TLS 1.3
+/// via `noxa_tlscert::provider()`, zero `ring`).
+pub fn http_get(raw_url: &str) -> Result<(u16, String), String> {
+    let (is_https, authority, path) = parse_http_target(raw_url)?;
+    let tls_server_name = if is_https {
+        Some(server_name_for_address(&authority)?)
+    } else {
+        None
+    };
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -137,10 +148,10 @@ pub fn http_get(raw_url: &str) -> Result<(u16, String), String> {
             .body(Empty::<hyper::body::Bytes>::new())
             .map_err(|e| e.to_string())?;
 
-        let resp = if is_https {
+        let resp = if let Some(server_name) = tls_server_name {
             let connector = TlsConnector::from(Arc::new(system_verified_tls_config()));
             let tls = connector
-                .connect(server_name_for_address(&authority), tcp)
+                .connect(server_name, tcp)
                 .await
                 .map_err(|e| e.to_string())?;
             let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
@@ -207,10 +218,38 @@ pub fn check_metrics(c: &mut CheckCtx) -> Result<(), String> {
 }
 
 pub fn check_udp(c: &mut CheckCtx) -> Result<(), String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let addrs: Vec<_> = c
+        .opts
+        .udp_addr
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .collect();
+    let mut sock = None;
+    let mut last_err = None;
+    for target in addrs {
+        let bind_addr = if target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        match UdpSocket::bind(bind_addr).and_then(|s| {
+            s.connect(target)?;
+            Ok(s)
+        }) {
+            Ok(s) => {
+                sock = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let sock = sock.ok_or_else(|| {
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| format!("unable to resolve {}", c.opts.udp_addr))
+    })?;
     sock.set_read_timeout(Some(READ_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    sock.connect(&c.opts.udp_addr).map_err(|e| e.to_string())?;
     sock.send(&[UDP_MSG_PING]).map_err(|e| e.to_string())?;
     let mut buf = [0u8; 64];
     let n = sock.recv(&mut buf).map_err(|e| e.to_string())?;

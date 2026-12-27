@@ -12,17 +12,23 @@ use noxa_authorization::{
     RolePolicy,
 };
 use noxa_broadcast::{ChannelNode, ClientInfo, TreeSnapshot};
-use noxa_cmd_e2e::nacl::{box_seal_anonymous, random_bytes};
+use noxa_cmd_e2e::nacl::{
+    box_open, box_open_anonymous, box_precompute, box_seal, box_seal_anonymous, generate_keypair,
+    random_bytes,
+};
 use noxa_cmd_e2e::{
-    Client, ControlStream, ControlTlsMode, Options, QueryEncode, QuerySession, READ_TIMEOUT,
-    RoleScenario, chaos_join, check_chaos_outage_reply, check_denied_role_channel_delete,
+    Client, ControlStream, ControlTlsMode, FT_CHUNK, LineReader, MAX_DOWNLOAD_FILE_BYTES, Options,
+    ParsedArgs, QueryEncode, QuerySession, READ_TIMEOUT, RoleScenario, TcpControlStream,
+    chaos_join, check_chaos_outage_reply, check_denied_role_channel_delete,
     check_role_channel_lifecycle, check_role_lifecycle, check_role_profile_baseline,
-    control_tls_config, dial_auth, dial_file_transfer, dial_guest, dial_query,
-    e2e_advertised_models, e2e_query_json, e2e_seal_scope, escape_e2e_query,
-    expect_role_native_error, fingerprint_verified_tls_config, parse_tls_fingerprint,
-    prepare_role_scenario, query_response_timeout, read_event_raw, read_of_type_raw,
-    read_role_chat, read_role_chat_rejection, read_role_file_denial, role_scenario_history,
-    run_checks, verify_pinned_certs, verify_role_policy_restored, wait_for_role_membership,
+    control_tls_config, dial_auth, dial_file_transfer, dial_guest, dial_query, download_file,
+    e2e_advertised_models, e2e_query_json, e2e_seal_dm, e2e_seal_scope, escape_e2e_query,
+    expect_role_native_error, fetch_pub, fingerprint_verified_tls_config, parse_args,
+    parse_http_target, parse_tls_fingerprint, prepare_role_scenario, query_response_timeout,
+    read_event_raw, read_of_type_raw, read_role_chat, read_role_chat_rejection,
+    read_role_file_denial, role_scenario_history, run_checks, server_name_for_address,
+    server_name_for_host, split_host_port, verify_pinned_certs, verify_role_policy_restored,
+    wait_for_role_membership,
 };
 use noxa_netproto::{
     AuthResponse, Authenticate, ChannelKey, ChatBroadcast, ChatHistoryResponse, ChatSend,
@@ -344,7 +350,7 @@ fn test_pinned_tls_handshake() {
         let mut sock = TcpStream::connect(addr).expect("connect");
         let mut conn = rustls::ClientConnection::new(
             Arc::new(client_cfg),
-            noxa_cmd_e2e::server_name_for_address(&addr.to_string()),
+            noxa_cmd_e2e::server_name_for_address(&addr.to_string()).expect("server name"),
         )
         .expect("client conn");
         let res = conn.complete_io(&mut sock);
@@ -1322,4 +1328,184 @@ fn test_scope_and_dm_crypto_roundtrip() {
     );
     assert!(noxa_cmd_e2e::e2e_open_dm(&dm, &pub_b, &priv_b).is_err());
     let _ = HashMap::<i64, i64>::new();
+}
+
+#[test]
+fn test_server_name_for_host_rejects_invalid_names() {
+    assert!(server_name_for_host("bad_host").is_err());
+    assert!(server_name_for_host("[fe80::1%eth0]").is_err());
+    assert!(server_name_for_host("").is_err());
+    assert!(server_name_for_host("localhost").is_ok());
+    assert!(server_name_for_host("::1").is_ok());
+    assert!(server_name_for_address("[::1]:12337").is_ok());
+
+    let mode = ControlTlsMode {
+        verify: true,
+        ..ControlTlsMode::default()
+    };
+    assert!(control_tls_config("bad_host:12333", &mode).is_err());
+}
+
+#[test]
+fn test_tcp_control_stream_absolute_deadline_and_slow_drip() {
+    // Part 1: Already-expired deadline fails immediately with TimedOut.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = thread::spawn(move || {
+        let (_sock, _) = listener.accept().expect("accept");
+        thread::sleep(Duration::from_secs(2));
+    });
+    let tcp = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpControlStream::new(tcp);
+    stream
+        .set_read_deadline(Some(Instant::now() - Duration::from_millis(10)))
+        .expect("set deadline");
+    let start = Instant::now();
+    let mut buf = [0u8; 8];
+    let err = stream
+        .read(&mut buf)
+        .expect_err("expired deadline must fail");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_millis(100));
+    drop(stream);
+
+    // Part 2: Slow-drip peer (1 byte every 30ms) hits a 100ms absolute deadline cleanly.
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind2");
+    let addr2 = listener2.local_addr().expect("addr2");
+    let srv2 = thread::spawn(move || {
+        let (mut sock, _) = listener2.accept().expect("accept2");
+        for _ in 0..30 {
+            if sock.write_all(b"a").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    });
+    let tcp2 = TcpStream::connect(addr2).expect("connect2");
+    let mut lr = LineReader::new(Box::new(TcpControlStream::new(tcp2)));
+    let start2 = Instant::now();
+    let err2 = lr
+        .read_line(Duration::from_millis(100))
+        .expect_err("slow drip must hit 100ms absolute deadline");
+    let elapsed2 = start2.elapsed();
+    assert!(
+        elapsed2 >= Duration::from_millis(80) && elapsed2 < Duration::from_millis(500),
+        "slow drip elapsed={elapsed2:?} err={err2}"
+    );
+    drop(lr);
+    let _ = srv2.join();
+    drop(srv);
+
+    // Part 3: Buffered LineReader preserves unread tail bytes and counts \r accurately.
+    let conn = SharedBuf::new();
+    conn.push_input(b"first\r\nsecond\r\n");
+    let mut lr = LineReader::new(Box::new(conn));
+    assert_eq!(lr.read_line(Duration::from_secs(1)).unwrap(), "first");
+    assert_eq!(lr.read_bytes, 7);
+    assert_eq!(lr.read_line(Duration::from_secs(1)).unwrap(), "second");
+    assert_eq!(lr.read_bytes, 15);
+}
+
+#[test]
+fn test_parse_http_target_ipv6_not_double_bracketed() {
+    let (https, authority, path) =
+        parse_http_target("http://[::1]:12337/healthz").expect("parse ipv6 http");
+    assert!(!https);
+    assert_eq!(authority, "[::1]:12337");
+    assert_eq!(path, "/healthz");
+
+    let (https2, authority2, path2) =
+        parse_http_target("https://[::1]/readyz?v=1").expect("parse ipv6 https");
+    assert!(https2);
+    assert_eq!(authority2, "[::1]:443");
+    assert_eq!(path2, "/readyz?v=1");
+    assert!(server_name_for_address(&authority2).is_ok());
+}
+
+#[test]
+fn test_nacl_and_fetch_pub_reject_low_order_keys() {
+    let (pub_k, priv_k) = generate_keypair().expect("keypair");
+    let zero_key = [0u8; 32];
+    let mut low_order_one = [0u8; 32];
+    low_order_one[0] = 1;
+    let nonce = [9u8; 24];
+
+    assert!(box_precompute(&zero_key, &priv_k).is_none());
+    assert!(box_precompute(&low_order_one, &priv_k).is_none());
+    assert!(box_seal(b"msg", &nonce, &zero_key, &priv_k).is_err());
+    assert!(box_seal_anonymous(b"msg", &zero_key).is_err());
+    assert!(e2e_seal_dm("dm", &zero_key, &priv_k).is_err());
+    assert!(box_open(&[0u8; 32], &nonce, &zero_key, &priv_k).is_none());
+
+    let mut fake_anon = vec![0u8; 64];
+    fake_anon[..32].copy_from_slice(&zero_key);
+    assert!(box_open_anonymous(&fake_anon, &pub_k, &priv_k).is_none());
+
+    let conn = SharedBuf::new();
+    conn.queue_msg(
+        noxa_netproto::MSG_KEY_RESPONSE,
+        &noxa_netproto::KeyResponse {
+            unique_id: "peer".to_owned(),
+            public_key: STANDARD.encode(zero_key),
+            ..noxa_netproto::KeyResponse::default()
+        },
+    );
+    let mut cl = Client::new(Box::new(conn), "self".to_owned()).expect("client");
+    assert!(
+        fetch_pub(&mut cl, "peer").is_err(),
+        "fetch_pub must reject all-zero Curve25519 key"
+    );
+}
+
+#[test]
+fn test_download_file_enforces_size_cap() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let _init = read_frame(&mut sock).expect("read FT_INIT");
+        let chunk = vec![0xABu8; 256 * 1024];
+        let frames_needed = (MAX_DOWNLOAD_FILE_BYTES / chunk.len()) + 2;
+        for _ in 0..frames_needed {
+            if write_frame(&mut sock, &Frame::new(FT_CHUNK, chunk.clone())).is_err() {
+                break;
+            }
+        }
+    });
+
+    let init = FileTransferInitResponse {
+        transfer_id: "t1".to_owned(),
+        token: "tok".to_owned(),
+        tls: false,
+        ..FileTransferInitResponse::default()
+    };
+    let err = download_file(&addr, &init).expect_err("oversized download must fail");
+    assert!(err.contains("maximum size limit"), "got {err}");
+    let _ = srv.join();
+}
+
+#[test]
+fn test_split_host_port_and_go_int_parsing() {
+    assert!(split_host_port("127.0.0.1:").is_err());
+    assert!(split_host_port("[::1]:").is_err());
+    assert_eq!(split_host_port(":12333").unwrap(), ("", "12333"));
+    assert_eq!(split_host_port("[::1]:12333").unwrap(), ("::1", "12333"));
+
+    for (raw, want) in [
+        ("0100", 64),
+        ("0o100", 64),
+        ("0b1000_0000", 128),
+        ("65_536", 65536),
+        ("0x_100", 256),
+    ] {
+        let args = vec!["-file-payload".to_owned(), raw.to_owned()];
+        match parse_args(&args).expect(raw) {
+            ParsedArgs::Run { options, .. } => assert_eq!(options.file_payload, want, "raw={raw}"),
+            ParsedArgs::Help => panic!("unexpected help"),
+        }
+    }
+    for bad in ["_10", "10_", "1__0", "0x", "0x_"] {
+        let args = vec!["-file-payload".to_owned(), bad.to_owned()];
+        assert!(parse_args(&args).is_err(), "expected error for {bad}");
+    }
 }

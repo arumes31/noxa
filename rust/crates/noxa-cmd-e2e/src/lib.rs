@@ -28,9 +28,9 @@ pub use client::{
     read_event_raw, read_of_type, read_of_type_raw, wait_for_move, write_enc_channel_chat,
 };
 pub use files::{
-    FT_CHUNK, FT_DIGEST, FT_INIT, FT_STATUS, check_files, check_role_files, dial_file_transfer,
-    download_file, expect_revoked_role_transfer, file_transfer_addr, read_role_file_denial,
-    read_status_frame, upload_file, write_ft_json,
+    FT_CHUNK, FT_DIGEST, FT_INIT, FT_STATUS, MAX_DOWNLOAD_FILE_BYTES, check_files,
+    check_role_files, dial_file_transfer, download_file, expect_revoked_role_transfer,
+    file_transfer_addr, read_role_file_denial, read_status_frame, upload_file, write_ft_json,
 };
 pub use query::{
     LineReader, MAX_QUERY_RESPONSE_BYTES, QueryDecode, QueryEncode, QuerySession, dial_query,
@@ -44,8 +44,8 @@ pub use role_native::{
 };
 pub use role_profile::{
     CheckCtx, ROLE_CHECK_NAMES, canonical_role_policy, check_healthz, check_metrics, check_readyz,
-    check_role_profile_baseline, check_udp, format_check_failure, http_get, run_role_checks,
-    validate_e2e_profile, verify_role_policy_restored,
+    check_role_profile_baseline, check_udp, format_check_failure, http_get, parse_http_target,
+    run_role_checks, validate_e2e_profile, verify_role_policy_restored,
 };
 pub use role_protocol::{
     e2e_advertised_models, e2e_authorization_model, e2e_check_authorization_model,
@@ -63,7 +63,7 @@ pub use stream::{
 pub use tls::{
     ControlTlsConfig, ControlTlsMode, control_tls_config, dial_tcp,
     fingerprint_verified_tls_config, is_loopback_endpoint, join_host_port, parse_tls_fingerprint,
-    server_name_for_address, split_host_port, verify_pinned_certs,
+    server_name_for_address, server_name_for_host, split_host_port, verify_pinned_certs,
 };
 
 /// Default per-operation read timeout matching `cmd/e2e`'s `readTimeout`.
@@ -163,18 +163,62 @@ fn parse_go_bool(s: &str) -> Option<bool> {
 }
 
 fn parse_go_int64(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if let Some(rest) = s.strip_prefix("-0x").or_else(|| s.strip_prefix("-0X")) {
-        let v = i64::from_str_radix(rest, 16).ok()?;
-        return v.checked_neg();
+    if s.is_empty() {
+        return None;
     }
-    if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return i64::from_str_radix(rest, 16).ok();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    if rest.is_empty() {
+        return None;
     }
-    if let Some(rest) = s.strip_prefix("+0x").or_else(|| s.strip_prefix("+0X")) {
-        return i64::from_str_radix(rest, 16).ok();
+    let (radix, digits, saw_prefix) =
+        if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16u32, r, true)
+        } else if let Some(r) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            (2u32, r, true)
+        } else if let Some(r) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            (8u32, r, true)
+        } else if rest.starts_with('0') && rest.len() > 1 {
+            (8u32, &rest[1..], true)
+        } else {
+            (10u32, rest, false)
+        };
+    if digits.is_empty() {
+        return None;
     }
-    s.parse::<i64>().ok()
+    let mut clean = String::with_capacity(digits.len());
+    let mut prev_underscore = false;
+    for (idx, b) in digits.bytes().enumerate() {
+        if b == b'_' {
+            if (idx == 0 && !saw_prefix) || prev_underscore || idx + 1 == digits.len() {
+                return None;
+            }
+            prev_underscore = true;
+        } else {
+            prev_underscore = false;
+            clean.push(b as char);
+        }
+    }
+    if clean.is_empty() {
+        return None;
+    }
+    let mag = u64::from_str_radix(&clean, radix).ok()?;
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else if mag <= i64::MAX as u64 {
+            Some(-(mag as i64))
+        } else {
+            None
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
 }
 
 /// Parses `noxa-e2e` CLI flags matching Go's `flag.CommandLine` syntax and

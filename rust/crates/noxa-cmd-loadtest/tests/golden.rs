@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use noxa_cmd_loadtest::nacl::{box_seal_anonymous, generate_keypair, random_bytes, secretbox_seal};
+use noxa_cmd_loadtest::nacl::{
+    box_open_anonymous, box_seal_anonymous, generate_keypair, random_bytes, secretbox_open,
+    secretbox_seal,
+};
 use noxa_cmd_loadtest::{
     LoadChat, Stats, is_loopback_endpoint, parse_tls_fingerprint, read_rtp_identifiers,
 };
@@ -167,6 +170,35 @@ fn golden() {
             other => panic!("line {}: unknown kind {other}", index + 1),
         }
         count += 1;
+    }
+
+    // Verify Rust opens Go-generated NaCl ciphertexts when NOXA_GOLDEN_IN is set.
+    if let Some(in_dir) = std::env::var_os("NOXA_GOLDEN_IN").map(PathBuf::from) {
+        let raw = fs::read_to_string(in_dir.join("go_nacl.txt"))
+            .expect("NOXA_GOLDEN_IN set but go_nacl.txt is missing");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 Go NaCl vectors");
+
+        let p0: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(p0.len(), 4);
+        let pub_k: [u8; 32] = hex_decode(p0[0]).try_into().expect("32-byte pub");
+        let priv_k: [u8; 32] = hex_decode(p0[1]).try_into().expect("32-byte priv");
+        let sealed_anon = hex_decode(p0[2]);
+        let want_key = hex_decode(p0[3]);
+        let opened =
+            box_open_anonymous(&sealed_anon, &pub_k, &priv_k).expect("open Go anonymous box");
+        assert_eq!(opened, want_key);
+
+        let p1: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(p1.len(), 3);
+        let sk: [u8; 32] = hex_decode(p1[0]).try_into().expect("32-byte scope key");
+        let blob = STANDARD.decode(p1[1]).expect("base64 secretbox blob");
+        let want_plain = hex_decode(p1[2]);
+        assert!(blob.len() >= 24 + noxa_cmd_loadtest::nacl::SECRETBOX_OVERHEAD);
+        let nonce: [u8; 24] = blob[..24].try_into().expect("24-byte nonce");
+        let opened_plain =
+            secretbox_open(&blob[24..], &nonce, &sk).expect("open Go secretbox ciphertext");
+        assert_eq!(opened_plain, want_plain);
     }
 
     // Export Rust-generated NaCl ciphertexts and wire ChatSend for Go `-verify`.

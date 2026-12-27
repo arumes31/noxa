@@ -28,8 +28,8 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_rustls::TlsConnector;
 
 pub use protocol::{
-    ControlWriter, ProtocolError, read_frame_async, read_of_type, read_rtp_identifiers,
-    read_webrtc_answer, write_frame_async,
+    ControlWriter, FrameReader, ProtocolError, read_frame_async, read_of_type,
+    read_rtp_identifiers, read_webrtc_answer, write_frame_async,
 };
 pub use role_protocol::{
     LoadChat, await_role_join, await_role_join_with_timeouts, selected_authorization_model,
@@ -37,9 +37,12 @@ pub use role_protocol::{
 };
 pub use tls::{
     ControlTlsConfig, control_tls_config, fingerprint_verified_tls_config, is_loopback_endpoint,
-    parse_tls_fingerprint, split_host_port, verify_pinned_certs,
+    parse_tls_fingerprint, server_name_for_address, server_name_for_host, split_host_port,
+    verify_pinned_certs,
 };
-pub use webrtc_client::{OpusPublisher, answer_renegotiation, start_opus_publisher};
+pub use webrtc_client::{
+    OpusPublisher, RELAY_ONLY_UNSUPPORTED_ERR, answer_renegotiation, start_opus_publisher,
+};
 
 /// Load-test parameters matching `cmd/loadtest`'s CLI flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,18 +104,62 @@ fn parse_go_bool(s: &str) -> Option<bool> {
 }
 
 fn parse_go_int64(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if let Some(rest) = s.strip_prefix("-0x").or_else(|| s.strip_prefix("-0X")) {
-        let v = i64::from_str_radix(rest, 16).ok()?;
-        return v.checked_neg();
+    if s.is_empty() {
+        return None;
     }
-    if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return i64::from_str_radix(rest, 16).ok();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    if rest.is_empty() {
+        return None;
     }
-    if let Some(rest) = s.strip_prefix("+0x").or_else(|| s.strip_prefix("+0X")) {
-        return i64::from_str_radix(rest, 16).ok();
+    let (radix, digits, saw_prefix) =
+        if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16u32, r, true)
+        } else if let Some(r) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            (2u32, r, true)
+        } else if let Some(r) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            (8u32, r, true)
+        } else if rest.starts_with('0') && rest.len() > 1 {
+            (8u32, &rest[1..], true)
+        } else {
+            (10u32, rest, false)
+        };
+    if digits.is_empty() {
+        return None;
     }
-    s.parse::<i64>().ok()
+    let mut clean = String::with_capacity(digits.len());
+    let mut prev_underscore = false;
+    for (idx, b) in digits.bytes().enumerate() {
+        if b == b'_' {
+            if (idx == 0 && !saw_prefix) || prev_underscore || idx + 1 == digits.len() {
+                return None;
+            }
+            prev_underscore = true;
+        } else {
+            prev_underscore = false;
+            clean.push(b as char);
+        }
+    }
+    if clean.is_empty() {
+        return None;
+    }
+    let mag = u64::from_str_radix(&clean, radix).ok()?;
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else if mag <= i64::MAX as u64 {
+            Some(-(mag as i64))
+        } else {
+            None
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
 }
 
 /// Parses `noxa-loadtest` CLI flags matching Go's `flag.CommandLine` syntax
@@ -276,6 +323,9 @@ pub fn validate_cli_options(opts: &Options) -> Result<(), String> {
     }
     if opts.clients < 1 {
         return Err("-clients must be >= 1".to_owned());
+    }
+    if opts.relay_only {
+        return Err(RELAY_ONLY_UNSUPPORTED_ERR.to_owned());
     }
     Ok(())
 }
@@ -556,17 +606,24 @@ static LOGGED_FP: AtomicBool = AtomicBool::new(false);
 /// over `opts.ramp`, runs for `opts.duration`, and checks `stats.result`.
 pub async fn run(opts: Options, stats: Arc<Stats>) -> Result<(), String> {
     validate_authorization_model(&opts.authorization_model)?;
+    if opts.relay_only {
+        return Err(RELAY_ONLY_UNSUPPORTED_ERR.to_owned());
+    }
 
     let duration_ns = opts.duration.as_nanos().max(0) as u64;
     let duration = Duration::from_nanos(duration_ns);
     let ramp_ns = opts.ramp.as_nanos().max(0) as u64;
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let timeout_tx = cancel_tx.clone();
-    let timer_handle = tokio::spawn(async move {
-        tokio::time::sleep(duration).await;
-        let _ = timeout_tx.send(true);
-    });
+    let (cancel_tx, cancel_rx) = watch::channel(duration_ns == 0);
+    let timer_handle = if duration_ns > 0 {
+        let timeout_tx = cancel_tx.clone();
+        Some(tokio::spawn(async move {
+            tokio::time::sleep(duration).await;
+            let _ = timeout_tx.send(true);
+        }))
+    } else {
+        None
+    };
 
     // Account clients share an IP and principal. Serialize only authentication
     // so their in-flight verifications respect the server's login limiter.
@@ -604,7 +661,9 @@ pub async fn run(opts: Options, stats: Arc<Stats>) -> Result<(), String> {
         let _ = handle.await;
     }
     let _ = cancel_tx.send(true);
-    timer_handle.abort();
+    if let Some(h) = timer_handle {
+        h.abort();
+    }
     stats.result(&opts)
 }
 
@@ -746,7 +805,7 @@ struct SimpleEvent {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_client_session<R, W>(
-    mut reader: R,
+    reader: R,
     writer: W,
     mut cancel_rx: watch::Receiver<bool>,
     opts: &Options,
@@ -759,7 +818,8 @@ async fn run_client_session<R, W>(
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let ctrl_writer = ControlWriter::new(writer);
+    let mut reader = FrameReader::new(reader);
+    let ctrl_writer = ControlWriter::with_cancel(writer, cancel_rx.clone());
 
     let mut auth_msg = if opts.anonymous {
         Authenticate {
@@ -937,7 +997,7 @@ async fn run_client_session<R, W>(
     let reader_handle = tokio::spawn(async move {
         let res: Result<(), ProtocolError> = async {
             loop {
-                let frame = read_frame_async(&mut reader).await?;
+                let frame = reader.read_frame().await?;
                 match MessageType(frame.msg_type) {
                     MSG_PONG => {
                         reader_stats.pongs.fetch_add(1, Ordering::Relaxed);
@@ -1074,22 +1134,39 @@ async fn run_client_session<R, W>(
     let _ = udp_stop_tx.send(true);
     if let Some(h) = udp_handle {
         h.abort();
+        let _ = h.await;
     }
-    ctrl_writer.shutdown().await;
+    // Abort and await the reader BEFORE shutting down the writer so a stalled
+    // reader write cannot hold `ctrl_writer`'s mutex across shutdown.
     reader_handle.abort();
     let _ = reader_handle.await;
+    ctrl_writer.shutdown().await;
     if let Some(p) = publisher {
-        p.close();
+        p.close().await;
     }
 }
 
 async fn udp_pinger(addr: String, mut stop_rx: watch::Receiver<bool>) {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+    let Ok(resolved) = tokio::net::lookup_host(&addr).await else {
         return;
     };
-    if sock.connect(&addr).await.is_err() {
-        return;
+    let mut connected = None;
+    for target in resolved {
+        let bind_addr = if target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        if let Ok(sock) = UdpSocket::bind(bind_addr).await
+            && sock.connect(target).await.is_ok()
+        {
+            connected = Some(sock);
+            break;
+        }
     }
+    let Some(sock) = connected else {
+        return;
+    };
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await;

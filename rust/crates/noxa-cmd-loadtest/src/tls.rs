@@ -31,6 +31,9 @@ pub fn split_host_port(addr: &str) -> Result<(&str, &str), String> {
     if host.contains(':') {
         return Err(format!("too many colons in address {addr}"));
     }
+    if port.is_empty() {
+        return Err(format!("missing port in address {addr}"));
+    }
     Ok((host, port))
 }
 
@@ -155,7 +158,7 @@ pub fn control_tls_config(opts: &Options) -> Result<Option<ControlTlsConfig>, St
         let config = fingerprint_verified_tls_config(&opts.tls_pin)?;
         return Ok(Some(ControlTlsConfig {
             config,
-            server_name: server_name_for_address(&opts.addr),
+            server_name: server_name_for_address(&opts.addr)?,
             insecure_loopback: false,
         }));
     }
@@ -168,7 +171,7 @@ pub fn control_tls_config(opts: &Options) -> Result<Option<ControlTlsConfig>, St
         }
         return Ok(Some(ControlTlsConfig {
             config: loopback_insecure_tls_config(),
-            server_name: server_name_for_address(&opts.addr),
+            server_name: server_name_for_address(&opts.addr)?,
             insecure_loopback: true,
         }));
     }
@@ -187,30 +190,37 @@ pub fn control_tls_config(opts: &Options) -> Result<Option<ControlTlsConfig>, St
         }
         return Ok(Some(ControlTlsConfig {
             config: system_verified_tls_config(),
-            server_name: server_name_for_host(host),
+            server_name: server_name_for_host(host)?,
             insecure_loopback: false,
         }));
     }
     Ok(None)
 }
 
-/// Converts a `host:port` string to a `ServerName` for TLS SNI.
-#[must_use]
-pub fn server_name_for_address(addr: &str) -> ServerName<'static> {
+/// Converts a `host:port` string to a validated `ServerName` for TLS SNI.
+pub fn server_name_for_address(addr: &str) -> Result<ServerName<'static>, String> {
     let host = split_host_port(addr).map_or(addr, |(h, _)| h);
     server_name_for_host(host)
 }
 
-fn server_name_for_host(host: &str) -> ServerName<'static> {
+/// Converts a hostname or IP address to a validated `ServerName` for TLS SNI,
+/// failing closed on invalid names instead of substituting a fallback.
+pub fn server_name_for_host(host: &str) -> Result<ServerName<'static>, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         let pki = match ip {
             IpAddr::V4(v4) => PkiIpAddr::V4(v4.into()),
             IpAddr::V6(v6) => PkiIpAddr::V6(v6.into()),
         };
-        ServerName::IpAddress(pki)
+        Ok(ServerName::IpAddress(pki))
     } else {
+        if host.contains('_') {
+            return Err(format!(
+                "invalid TLS server name {}",
+                quote(host.as_bytes())
+            ));
+        }
         ServerName::try_from(host.to_owned())
-            .unwrap_or_else(|_| ServerName::try_from("localhost".to_owned()).expect("localhost"))
+            .map_err(|e| format!("invalid TLS server name {}: {e}", quote(host.as_bytes())))
     }
 }
 

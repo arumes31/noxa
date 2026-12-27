@@ -1780,6 +1780,7 @@ dependencies = [
  "url",
  "webpki-roots",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -1811,6 +1812,7 @@ dependencies = [
  "tokio-rustls",
  "webpki-roots",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

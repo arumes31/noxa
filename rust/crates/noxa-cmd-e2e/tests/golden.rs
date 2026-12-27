@@ -7,10 +7,11 @@ use noxa_authorization::{
     RoleMember, RoleOverride, RolePolicy,
 };
 use noxa_broadcast::{ChannelNode, ClientInfo, TreeSnapshot};
-use noxa_cmd_e2e::nacl::{box_seal_anonymous, generate_keypair, random_bytes};
+use noxa_cmd_e2e::nacl::{box_open_anonymous, box_seal_anonymous, generate_keypair, random_bytes};
 use noxa_cmd_e2e::{
-    canonical_role_policy, e2e_query_command, e2e_seal_dm, e2e_seal_scope, escape_e2e_query,
-    file_transfer_addr, query_response_timeout, role_snapshot_contains, unescape_e2e_query,
+    canonical_role_policy, e2e_open_dm, e2e_open_scope, e2e_query_command, e2e_seal_dm,
+    e2e_seal_scope, escape_e2e_query, file_transfer_addr, query_response_timeout,
+    role_snapshot_contains, unescape_e2e_query,
 };
 use noxa_netproto::{AccessCheck, RoleChannelQuery};
 use noxa_state::Channel;
@@ -270,6 +271,53 @@ fn golden() {
             other => panic!("line {}: unknown kind {other}", index + 1),
         }
         count += 1;
+    }
+
+    // Verify Rust opens Go-generated NaCl scope, DM, and anonymous ciphertexts.
+    if let Some(in_dir) = std::env::var_os("NOXA_GOLDEN_IN").map(PathBuf::from) {
+        let raw = fs::read_to_string(in_dir.join("go_nacl.txt"))
+            .expect("NOXA_GOLDEN_IN set but go_nacl.txt is missing");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 Go NaCl vectors");
+
+        let p0: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(p0.len(), 3);
+        let sk: [u8; 32] = hex::decode(p0[0])
+            .expect("hex")
+            .try_into()
+            .expect("32-byte scope key");
+        let want0 = hex_decode_str(p0[2]);
+        let got0 = e2e_open_scope(p0[1], &sk).expect("open Go scope ciphertext");
+        assert_eq!(got0, want0);
+
+        let p1: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(p1.len(), 4);
+        let spub: [u8; 32] = hex::decode(p1[0])
+            .expect("hex")
+            .try_into()
+            .expect("32-byte sender pub");
+        let rpriv: [u8; 32] = hex::decode(p1[1])
+            .expect("hex")
+            .try_into()
+            .expect("32-byte recip priv");
+        let want1 = hex_decode_str(p1[3]);
+        let got1 = e2e_open_dm(p1[2], &spub, &rpriv).expect("open Go DM ciphertext");
+        assert_eq!(got1, want1);
+
+        let p2: Vec<&str> = lines[2].split('\t').collect();
+        assert_eq!(p2.len(), 4);
+        let rpub: [u8; 32] = hex::decode(p2[0])
+            .expect("hex")
+            .try_into()
+            .expect("32-byte recip pub");
+        let rpriv2: [u8; 32] = hex::decode(p2[1])
+            .expect("hex")
+            .try_into()
+            .expect("32-byte recip priv");
+        let sealed = hex::decode(p2[2]).expect("hex");
+        let want2 = hex::decode(p2[3]).expect("hex");
+        let got2 = box_open_anonymous(&sealed, &rpub, &rpriv2).expect("open Go anonymous box");
+        assert_eq!(got2, want2);
     }
 
     // Export Rust-generated NaCl scope, DM, and anonymous ciphertexts for Go `-verify`.

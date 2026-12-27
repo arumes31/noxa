@@ -18,6 +18,7 @@ package main
 
 import (
 	"cmp"
+	crypto_rand "crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -79,8 +80,14 @@ func runVerify(dir string) {
 	}
 	k0, err := hex.DecodeString(p0[0])
 	must(err)
+	if len(k0) != 32 {
+		panic("malformed scope key length")
+	}
 	b0, err := base64.StdEncoding.DecodeString(p0[1])
 	must(err)
+	if len(b0) < 24+secretbox.Overhead {
+		panic("scope secretbox blob too short")
+	}
 	w0, err := hex.DecodeString(p0[2])
 	must(err)
 	var sk [32]byte
@@ -101,8 +108,14 @@ func runVerify(dir string) {
 	must(err)
 	rpriv, err := hex.DecodeString(p1[1])
 	must(err)
+	if len(spub) != 32 || len(rpriv) != 32 {
+		panic("malformed DM key length")
+	}
 	b1, err := base64.StdEncoding.DecodeString(p1[2])
 	must(err)
+	if len(b1) < 24+box.Overhead {
+		panic("DM box blob too short")
+	}
 	w1, err := hex.DecodeString(p1[3])
 	must(err)
 	var senderPub, recipPriv [32]byte
@@ -124,8 +137,14 @@ func runVerify(dir string) {
 	must(err)
 	rpriv2, err := hex.DecodeString(p2[1])
 	must(err)
+	if len(rpub) != 32 || len(rpriv2) != 32 {
+		panic("malformed anon key length")
+	}
 	sealed, err := hex.DecodeString(p2[2])
 	must(err)
+	if len(sealed) < box.AnonymousOverhead {
+		panic("anonymous box too short")
+	}
 	w2, err := hex.DecodeString(p2[3])
 	must(err)
 	var rp, rk [32]byte
@@ -135,6 +154,48 @@ func runVerify(dir string) {
 	if !ok || hex.EncodeToString(plain2) != hex.EncodeToString(w2) {
 		panic("Go box.OpenAnonymous failed on Rust e2e anonymous box")
 	}
+}
+
+func writeGoNaclVectors(inDir string) {
+	var scopeKey [32]byte
+	_, err := crypto_rand.Read(scopeKey[:])
+	must(err)
+	var scopeNonce [24]byte
+	_, err = crypto_rand.Read(scopeNonce[:])
+	must(err)
+	scopePlain := []byte("go-to-rust e2e scope chat")
+	scopeBlob := secretbox.Seal(scopeNonce[:], scopePlain, &scopeNonce, &scopeKey)
+
+	senderPub, senderPriv, err := box.GenerateKey(crypto_rand.Reader)
+	must(err)
+	recipPub, recipPriv, err := box.GenerateKey(crypto_rand.Reader)
+	must(err)
+	var dmNonce [24]byte
+	_, err = crypto_rand.Read(dmNonce[:])
+	must(err)
+	dmPlain := []byte("go-to-rust e2e direct message")
+	dmBlob := box.Seal(dmNonce[:], dmPlain, &dmNonce, recipPub, senderPriv)
+
+	var anonPlain [32]byte
+	_, err = crypto_rand.Read(anonPlain[:])
+	must(err)
+	anonSealed, err := box.SealAnonymous(nil, anonPlain[:], recipPub, crypto_rand.Reader)
+	must(err)
+
+	content := fmt.Sprintf("%s\t%s\t%s\n%s\t%s\t%s\t%s\n%s\t%s\t%s\t%s\n",
+		hex.EncodeToString(scopeKey[:]),
+		base64.StdEncoding.EncodeToString(scopeBlob),
+		hex.EncodeToString(scopePlain),
+		hex.EncodeToString(senderPub[:]),
+		hex.EncodeToString(recipPriv[:]),
+		base64.StdEncoding.EncodeToString(dmBlob),
+		hex.EncodeToString(dmPlain),
+		hex.EncodeToString(recipPub[:]),
+		hex.EncodeToString(recipPriv[:]),
+		hex.EncodeToString(anonSealed),
+		hex.EncodeToString(anonPlain[:]),
+	)
+	must(os.WriteFile(filepath.Join(inDir, "go_nacl.txt"), []byte(content), 0o600))
 }
 
 var queryEscaper = strings.NewReplacer(`\`, `\\`, ` `, `\s`, `|`, `\p`, `/`, `\/`, "\n", `\n`, "\r", `\r`, "\t", `\t`)
@@ -246,6 +307,9 @@ func main() {
 	if *verify != "" {
 		runVerify(*verify)
 		return
+	}
+	if inDir := os.Getenv("NOXA_GOLDEN_IN"); inDir != "" {
+		writeGoNaclVectors(inDir)
 	}
 
 	tmp, err := os.MkdirTemp("", "golden-cmd-e2e-*")

@@ -28,9 +28,13 @@ use crate::stream::{
     write_frame_sync, write_msg,
 };
 use crate::tls::{
-    connect_tcp_timeout, fingerprint_verified_tls_config, join_host_port, server_name_for_address,
-    split_host_port,
+    complete_tls_handshake, connect_tcp_timeout, fingerprint_verified_tls_config, join_host_port,
+    server_name_for_address, split_host_port,
 };
+
+/// Maximum bytes accepted by [`download_file`] (16 MiB, matching the E2E
+/// file-payload profile cap).
+pub const MAX_DOWNLOAD_FILE_BYTES: usize = 16 << 20;
 
 /// File-transfer frame types mirroring `internal/filetransfer`.
 pub const FT_INIT: u16 = 1;
@@ -122,16 +126,15 @@ pub fn dial_file_transfer(
     }
     let tls_cfg = fingerprint_verified_tls_config(&init.tls_fingerprint)
         .map_err(|e| format!("file transfer TLS fingerprint: {e}"))?;
-    let mut sock =
-        connect_tcp_timeout(addr, READ_TIMEOUT).map_err(|e| format!("file transfer TLS: {e}"))?;
-    let mut conn = ClientConnection::new(Arc::new(tls_cfg), server_name_for_address(addr))
+    let server_name =
+        server_name_for_address(addr).map_err(|e| format!("file transfer TLS: {e}"))?;
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let mut sock = connect_tcp_timeout(addr, deadline.saturating_duration_since(Instant::now()))
         .map_err(|e| format!("file transfer TLS: {e}"))?;
-    let _ = sock.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = sock.set_write_timeout(Some(READ_TIMEOUT));
-    conn.complete_io(&mut sock)
+    let mut conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
         .map_err(|e| format!("file transfer TLS: {e}"))?;
-    let _ = sock.set_read_timeout(None);
-    let _ = sock.set_write_timeout(None);
+    complete_tls_handshake(&mut conn, &mut sock, deadline)
+        .map_err(|e| format!("file transfer TLS: {e}"))?;
     Ok(Box::new(TlsControlStream::new(StreamOwned::new(
         conn, sock,
     ))))
@@ -192,7 +195,12 @@ pub fn download_file(addr: &str, init: &FileTransferInitResponse) -> Result<Vec<
             loop {
                 let f = read_frame_sync(conn.as_mut())?;
                 match f.msg_type {
-                    FT_CHUNK => got.extend_from_slice(&f.payload),
+                    FT_CHUNK => {
+                        if got.len().saturating_add(f.payload.len()) > MAX_DOWNLOAD_FILE_BYTES {
+                            return Err("downloaded file exceeds maximum size limit".to_owned());
+                        }
+                        got.extend_from_slice(&f.payload);
+                    }
                     FT_DIGEST => {
                         let d: FtDigestReply =
                             serde_json::from_slice(&f.payload).map_err(|e| e.to_string())?;

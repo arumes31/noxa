@@ -6,12 +6,17 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use noxa_broadcast::{ChannelNode, ClientInfo, TreeSnapshot};
-use noxa_cmd_loadtest::nacl::{box_seal_anonymous, random_bytes};
+use noxa_cmd_loadtest::nacl::{
+    box_open, box_open_anonymous, box_precompute, box_seal, box_seal_anonymous, generate_keypair,
+    random_bytes,
+};
 use noxa_cmd_loadtest::{
-    ControlWriter, LoadChat, Options, ProtocolError, Stats, answer_renegotiation,
-    await_role_join_with_timeouts, control_tls_config, fingerprint_verified_tls_config,
-    read_frame_async, read_of_type, read_rtp_identifiers, read_webrtc_answer, run, simulate_client,
-    start_opus_publisher, verify_pinned_certs, write_frame_async,
+    ControlWriter, FrameReader, LoadChat, Options, ParsedArgs, ProtocolError, Stats,
+    answer_renegotiation, await_role_join_with_timeouts, control_tls_config,
+    fingerprint_verified_tls_config, parse_args, read_frame_async, read_of_type,
+    read_rtp_identifiers, read_webrtc_answer, run, server_name_for_host, simulate_client,
+    split_host_port, start_opus_publisher, validate_cli_options, verify_pinned_certs,
+    write_frame_async,
 };
 use noxa_config::GoDuration;
 use noxa_netproto::{
@@ -119,7 +124,8 @@ async fn test_pinned_tls_handshake() {
 
         let client_tcp = TcpStream::connect(addr).await.expect("connect");
         let connector = TlsConnector::from(Arc::new(client_cfg));
-        let server_name = noxa_cmd_loadtest::tls::server_name_for_address(&addr.to_string());
+        let server_name = noxa_cmd_loadtest::tls::server_name_for_address(&addr.to_string())
+            .expect("server name");
         let res = connector.connect(server_name, client_tcp).await;
         if want_err {
             let err = res.expect_err(name);
@@ -417,7 +423,7 @@ async fn test_loadtest_requires_selected_authorization_model() {
 #[tokio::test]
 async fn test_role_join_requires_exact_membership() {
     let (conn, peer) = tokio::io::duplex(8192);
-    let (mut c_r, c_w) = tokio::io::split(conn);
+    let (c_r, c_w) = tokio::io::split(conn);
     let (_p_r, mut p_w) = tokio::io::split(peer);
     let writer = ControlWriter::new(c_w);
     let chat = LoadChat::new().expect("chat");
@@ -469,6 +475,7 @@ async fn test_role_join_requires_exact_membership() {
         .expect("write err");
     });
 
+    let mut c_r = FrameReader::new(c_r);
     assert!(
         await_role_join_with_timeouts(
             &mut c_r,
@@ -488,7 +495,8 @@ async fn test_role_join_requires_exact_membership() {
 #[tokio::test]
 async fn test_await_role_join_accepts_acknowledged_home_lobby() {
     let (conn, peer) = tokio::io::duplex(4096);
-    let (mut c_r, c_w) = tokio::io::split(conn);
+    let (c_r, c_w) = tokio::io::split(conn);
+    let mut c_r = FrameReader::new(c_r);
     let (_p_r, mut p_w) = tokio::io::split(peer);
     let writer = ControlWriter::new(c_w);
     let chat = LoadChat::new().expect("chat");
@@ -943,7 +951,7 @@ async fn test_opus_publisher_answers_offer_arriving_before_initial_answer() {
     );
 
     let _ = cancel_tx.send(true);
-    pub_handle.close();
+    pub_handle.close().await;
     remote.close();
     srv_engine.close();
 }
@@ -1184,5 +1192,304 @@ async fn test_role_loadtest_uses_encrypted_authorized_chat() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn test_server_name_for_host_rejects_invalid_names() {
+    assert!(server_name_for_host("bad_host").is_err());
+    assert!(server_name_for_host("[fe80::1%eth0]").is_err());
+    assert!(server_name_for_host("").is_err());
+    assert!(server_name_for_host("localhost").is_ok());
+    assert!(server_name_for_host("127.0.0.1").is_ok());
+    assert!(server_name_for_host("::1").is_ok());
+
+    let bad_tls = Options {
+        addr: "bad_host:12333".to_owned(),
+        tls_verify: true,
+        ..Options::default()
+    };
+    assert!(control_tls_config(&bad_tls).is_err());
+}
+
+#[tokio::test]
+async fn test_control_writer_write_timeout_and_stalled_server_shutdown() {
+    // Part 1: ControlWriter bounds stalled writes instead of hanging forever.
+    let (_reader, writer) = tokio::io::duplex(16);
+    let cw = ControlWriter::new(writer).with_write_timeout(Duration::from_millis(80));
+    let big = Frame::new(MSG_CHAT_SEND.raw(), vec![b'x'; 256]);
+    let start = Instant::now();
+    let err = cw
+        .write_frame(&big)
+        .await
+        .expect_err("stalled write must time out");
+    assert!(err.is_timeout(), "got {err}");
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    // Part 2: Zero-read stalled server after auth/join must not deadlock shutdown.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    let srv = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.expect("accept");
+        let (mut r, mut w) = tokio::io::split(sock);
+        let auth_f = read_frame_async(&mut r).await.expect("auth");
+        let auth: Authenticate = decode(Some(&auth_f)).expect("decode auth");
+        let pub_raw = STANDARD.decode(&auth.x25519_public_key).expect("b64");
+        let pub_arr: [u8; 32] = pub_raw.try_into().expect("32 bytes");
+        let scope_key = [42u8; 32];
+        let sealed = box_seal_anonymous(&scope_key, &pub_arr).expect("seal");
+        let _ = send_msg(
+            &mut w,
+            MSG_AUTH_RESPONSE,
+            &AuthResponse {
+                ok: true,
+                client_id: "c-stall".to_owned(),
+                unique_id: "guest:c-stall".to_owned(),
+                nickname: "loadtest-0".to_owned(),
+                authorization_model: AUTHORIZATION_MODEL_ROLES_V1.to_owned(),
+                chat_keys: vec![ChannelKey {
+                    channel_id: 0,
+                    key_id: 1,
+                    sealed_key: STANDARD.encode(sealed),
+                }],
+                ..AuthResponse::default()
+            },
+        )
+        .await;
+        let snap = serde_json::to_vec(&TreeSnapshot::default()).unwrap();
+        let _ = write_frame_async(&mut w, &Frame::new(MSG_SNAPSHOT.raw(), snap)).await;
+        let _join = read_frame_async(&mut r).await.expect("join");
+        let _ = send_msg(
+            &mut w,
+            MSG_CHANNEL_JOINED,
+            &ChannelJoined {
+                client_id: "c-stall".to_owned(),
+                channel_id: 1,
+            },
+        )
+        .await;
+        let snap = TreeSnapshot {
+            root_channels: vec![ChannelNode {
+                channel: Channel {
+                    channel_id: 1,
+                    ..Channel::default()
+                },
+                clients: vec![ClientInfo {
+                    client_id: "c-stall".to_owned(),
+                    channel_id: 1,
+                    ..ClientInfo::default()
+                }],
+                ..ChannelNode::default()
+            }],
+            ..TreeSnapshot::default()
+        };
+        let _ = write_frame_async(
+            &mut w,
+            &Frame::new(MSG_SNAPSHOT.raw(), serde_json::to_vec(&snap).unwrap()),
+        )
+        .await;
+        // Stop reading completely and send pings to exercise reader->writer contention.
+        for _ in 0..5 {
+            let _ = send_msg(&mut w, noxa_netproto::MSG_PING, &noxa_netproto::Ping).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let st = Arc::new(Stats::new());
+    let opts = Options {
+        addr,
+        clients: 1,
+        duration: GoDuration::from_nanos(200_000_000),
+        ramp: GoDuration::from_secs(0),
+        anonymous: true,
+        channel: 1,
+        ..Options::default()
+    };
+    let start = Instant::now();
+    let _ = run(opts, st).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "shutdown against stalled server took {:?}",
+        start.elapsed()
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_relay_only_fails_closed() {
+    let opts = Options {
+        anonymous: true,
+        webrtc: true,
+        relay_only: true,
+        clients: 1,
+        duration: GoDuration::from_nanos(100_000_000),
+        ramp: GoDuration::from_secs(0),
+        ..Options::default()
+    };
+    let cli_err = validate_cli_options(&opts).expect_err("CLI must reject -ice-relay-only");
+    assert!(cli_err.contains("relay-only"), "got {cli_err}");
+
+    let st = Arc::new(Stats::new());
+    let run_err = run(opts, st)
+        .await
+        .expect_err("run must reject -ice-relay-only");
+    assert!(run_err.contains("relay-only"), "got {run_err}");
+
+    let (conn, _peer) = tokio::io::duplex(1024);
+    let (mut c_r, c_w) = tokio::io::split(conn);
+    let writer = ControlWriter::new(c_w);
+    let (_tx, rx) = watch::channel(false);
+    let pub_err = match start_opus_publisher(
+        &mut c_r,
+        &writer,
+        &[],
+        true,
+        true,
+        rx,
+        Arc::new(Stats::new()),
+        0,
+        |_| Ok(()),
+    )
+    .await
+    {
+        Ok(_) => panic!("start_opus_publisher must reject relay_only"),
+        Err(e) => e,
+    };
+    assert!(pub_err.to_string().contains("relay-only"), "got {pub_err}");
+}
+
+#[tokio::test]
+async fn test_await_role_join_cancel_safe_no_frame_desync() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (conn, peer) = tokio::io::duplex(4096);
+    let (c_r, c_w) = tokio::io::split(conn);
+    let mut reader = FrameReader::new(c_r);
+    let (_p_r, mut p_w) = tokio::io::split(peer);
+    let writer = ControlWriter::new(c_w);
+    let chat = LoadChat::new().expect("chat");
+
+    let pong_frame = encode(noxa_netproto::MSG_PONG, &noxa_netproto::Pong).expect("encode pong");
+    let mut pong_wire = Vec::new();
+    let total = (2 + pong_frame.payload.len()) as u32;
+    pong_wire.extend_from_slice(&total.to_be_bytes());
+    pong_wire.extend_from_slice(&pong_frame.msg_type.to_be_bytes());
+    pong_wire.extend_from_slice(&pong_frame.payload);
+
+    let srv = tokio::spawn(async move {
+        send_msg(
+            &mut p_w,
+            MSG_CHANNEL_JOINED,
+            &ChannelJoined {
+                client_id: "self".to_owned(),
+                channel_id: 1,
+            },
+        )
+        .await
+        .expect("write joined");
+        // Write ONLY the first 2 bytes of the next frame before ack_timeout fires.
+        p_w.write_all(&pong_wire[..2]).await.expect("partial write");
+        p_w.flush().await.expect("flush");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Finish the frame after await_role_join_with_timeouts has returned.
+        p_w.write_all(&pong_wire[2..]).await.expect("rest write");
+        p_w.flush().await.expect("flush");
+    });
+
+    await_role_join_with_timeouts(
+        &mut reader,
+        &writer,
+        &chat,
+        "self",
+        1,
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+    )
+    .await
+    .expect("acknowledged home join succeeds despite mid-frame timeout");
+
+    let next = reader
+        .read_frame()
+        .await
+        .expect("subsequent frame remains synchronized");
+    assert_eq!(MessageType(next.msg_type), noxa_netproto::MSG_PONG);
+    srv.await.expect("server");
+}
+
+#[test]
+fn test_nacl_rejects_low_order_public_keys() {
+    let (pub_k, priv_k) = generate_keypair().expect("keypair");
+    let zero_key = [0u8; 32];
+    let mut low_order_one = [0u8; 32];
+    low_order_one[0] = 1;
+    let nonce = [7u8; 24];
+
+    assert!(box_precompute(&zero_key, &priv_k).is_none());
+    assert!(box_precompute(&low_order_one, &priv_k).is_none());
+    assert!(box_seal(b"msg", &nonce, &zero_key, &priv_k).is_err());
+    assert!(box_seal_anonymous(b"msg", &zero_key).is_err());
+    assert!(box_open(&[0u8; 32], &nonce, &zero_key, &priv_k).is_none());
+
+    let mut fake_anon = vec![0u8; 64];
+    fake_anon[..32].copy_from_slice(&zero_key);
+    assert!(box_open_anonymous(&fake_anon, &pub_k, &priv_k).is_none());
+}
+
+#[tokio::test]
+async fn test_read_webrtc_answer_caps_remote_ice_candidates() {
+    let (conn, peer) = tokio::io::duplex(64 * 1024);
+    let (mut c_r, c_w) = tokio::io::split(conn);
+    let (_p_r, mut p_w) = tokio::io::split(peer);
+    let writer = ControlWriter::new(c_w);
+
+    let srv = tokio::spawn(async move {
+        let cand = noxa_netproto::IceCandidate {
+            candidate: "candidate:1 1 UDP 1 127.0.0.1 9 typ host".to_owned(),
+            sdp_mid: "0".to_owned(),
+            sdp_mline_index: 0,
+            ..noxa_netproto::IceCandidate::default()
+        };
+        for _ in 0..=noxa_webrtc::MAX_REMOTE_ICE_CANDIDATES {
+            if send_msg(&mut p_w, noxa_netproto::MSG_ICE_CANDIDATE, &cand)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let err = read_webrtc_answer(&mut c_r, &writer, Duration::from_secs(5), |_| Ok(()))
+        .await
+        .expect_err("excessive ICE candidates must be rejected");
+    assert!(err.to_string().contains("too many remote ICE candidates"));
+    let _ = srv.await;
+}
+
+#[test]
+fn test_split_host_port_and_go_int_parsing() {
+    assert!(split_host_port("127.0.0.1:").is_err());
+    assert!(split_host_port("[::1]:").is_err());
+    assert_eq!(split_host_port(":12333").unwrap(), ("", "12333"));
+    assert_eq!(split_host_port("[::1]:12333").unwrap(), ("::1", "12333"));
+
+    for (raw, want) in [
+        ("010", 8),
+        ("0o75", 61),
+        ("0b1010_0001", 0b1010_0001),
+        ("1_000", 1000),
+        ("0x_1f", 0x1f),
+        ("-010", -8),
+    ] {
+        let args = vec!["-channel".to_owned(), raw.to_owned()];
+        match parse_args(&args).expect(raw) {
+            ParsedArgs::Run(o) => assert_eq!(o.channel, want, "raw={raw}"),
+            ParsedArgs::Help => panic!("unexpected help"),
+        }
+    }
+    for bad in ["_10", "10_", "1__0", "0x", "0x_"] {
+        let args = vec!["-channel".to_owned(), bad.to_owned()];
+        assert!(parse_args(&args).is_err(), "expected error for {bad}");
     }
 }

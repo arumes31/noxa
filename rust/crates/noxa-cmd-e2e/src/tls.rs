@@ -2,10 +2,11 @@
 //! certificate pinning, and loopback-only insecure test mode
 //! (`noxa_tlscert::provider()`, zero `ring`).
 
+use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use noxa_gocompat_strconv::quote;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -54,6 +55,9 @@ pub fn split_host_port(addr: &str) -> Result<(&str, &str), String> {
     };
     if host.contains(':') {
         return Err(format!("too many colons in address {addr}"));
+    }
+    if port.is_empty() {
+        return Err(format!("missing port in address {addr}"));
     }
     Ok((host, port))
 }
@@ -184,7 +188,7 @@ pub fn control_tls_config(
         let config = fingerprint_verified_tls_config(&mode.pin)?;
         return Ok(Some(ControlTlsConfig {
             config,
-            server_name: server_name_for_address(addr),
+            server_name: server_name_for_address(addr)?,
             insecure_loopback: false,
         }));
     }
@@ -197,7 +201,7 @@ pub fn control_tls_config(
         }
         return Ok(Some(ControlTlsConfig {
             config: loopback_insecure_tls_config(),
-            server_name: server_name_for_address(addr),
+            server_name: server_name_for_address(addr)?,
             insecure_loopback: true,
         }));
     }
@@ -216,39 +220,52 @@ pub fn control_tls_config(
         }
         return Ok(Some(ControlTlsConfig {
             config: system_verified_tls_config(),
-            server_name: server_name_for_host(host),
+            server_name: server_name_for_host(host)?,
             insecure_loopback: false,
         }));
     }
     Ok(None)
 }
 
-/// Converts a `host:port` string to a `ServerName` for TLS SNI.
-#[must_use]
-pub fn server_name_for_address(addr: &str) -> ServerName<'static> {
+/// Converts a `host:port` string to a validated `ServerName` for TLS SNI.
+pub fn server_name_for_address(addr: &str) -> Result<ServerName<'static>, String> {
     let host = split_host_port(addr).map_or(addr, |(h, _)| h);
     server_name_for_host(host)
 }
 
-fn server_name_for_host(host: &str) -> ServerName<'static> {
+/// Converts a hostname or IP address to a validated `ServerName` for TLS SNI,
+/// failing closed on invalid names instead of substituting a fallback.
+pub fn server_name_for_host(host: &str) -> Result<ServerName<'static>, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         let pki = match ip {
             IpAddr::V4(v4) => PkiIpAddr::V4(v4.into()),
             IpAddr::V6(v6) => PkiIpAddr::V6(v6.into()),
         };
-        ServerName::IpAddress(pki)
+        Ok(ServerName::IpAddress(pki))
     } else {
+        if host.contains('_') {
+            return Err(format!(
+                "invalid TLS server name {}",
+                quote(host.as_bytes())
+            ));
+        }
         ServerName::try_from(host.to_owned())
-            .unwrap_or_else(|_| ServerName::try_from("localhost".to_owned()).expect("localhost"))
+            .map_err(|e| format!("invalid TLS server name {}: {e}", quote(host.as_bytes())))
     }
 }
 
-/// Connects a TCP socket with timeout `timeout`.
+/// Connects a TCP socket within a single shared `timeout` deadline across all
+/// resolved addresses.
 pub fn connect_tcp_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
+    let deadline = Instant::now() + timeout;
     let addrs: Vec<SocketAddr> = addr.to_socket_addrs().map_err(|e| e.to_string())?.collect();
     let mut last_err = None;
     for sa in addrs {
-        match TcpStream::connect_timeout(&sa, timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("connect timeout".to_owned());
+        }
+        match TcpStream::connect_timeout(&sa, remaining) {
             Ok(sock) => return Ok(sock),
             Err(e) => last_err = Some(e),
         }
@@ -258,21 +275,49 @@ pub fn connect_tcp_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, S
         .unwrap_or_else(|| format!("unable to resolve {addr}")))
 }
 
+/// Drives a blocking rustls client handshake to completion within a single
+/// absolute `deadline`.
+pub(crate) fn complete_tls_handshake(
+    conn: &mut ClientConnection,
+    sock: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(), String> {
+    let res = (|| {
+        while conn.is_handshaking() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("TLS handshake timeout".to_owned());
+            }
+            let bounded = remaining.max(Duration::from_millis(1));
+            sock.set_read_timeout(Some(bounded))
+                .map_err(|e| e.to_string())?;
+            sock.set_write_timeout(Some(bounded))
+                .map_err(|e| e.to_string())?;
+            match conn.complete_io(sock) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    })();
+    let _ = sock.set_read_timeout(None);
+    let _ = sock.set_write_timeout(None);
+    res
+}
+
 /// Dials the control channel in plaintext or the selected TLS 1.3 mode.
 pub fn dial_tcp(addr: &str, mode: &ControlTlsMode) -> Result<Box<dyn ControlStream>, String> {
     let tls_cfg = control_tls_config(addr, mode)?;
-    let tcp = connect_tcp_timeout(addr, READ_TIMEOUT)?;
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let tcp = connect_tcp_timeout(addr, deadline.saturating_duration_since(Instant::now()))?;
     let Some(tls_cfg) = tls_cfg else {
         return Ok(Box::new(TcpControlStream::new(tcp)));
     };
     let mut conn = ClientConnection::new(Arc::new(tls_cfg.config), tls_cfg.server_name)
         .map_err(|e| e.to_string())?;
     let mut sock = tcp;
-    let _ = sock.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = sock.set_write_timeout(Some(READ_TIMEOUT));
-    conn.complete_io(&mut sock).map_err(|e| e.to_string())?;
-    let _ = sock.set_read_timeout(None);
-    let _ = sock.set_write_timeout(None);
+    complete_tls_handshake(&mut conn, &mut sock, deadline)?;
     if !LOGGED_FP.swap(true, Ordering::AcqRel)
         && let Some(certs) = conn.peer_certificates()
         && let Some(leaf) = certs.first()

@@ -15,11 +15,12 @@ use noxa_netproto::{
     MessageType, Pong, WireDecode, decode,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::READ_TIMEOUT;
 use crate::nacl::{
-    box_open, box_open_anonymous, box_seal, generate_keypair, random_bytes, secretbox_open,
-    secretbox_seal,
+    box_open, box_open_anonymous, box_seal, generate_keypair, is_contributory_public_key,
+    random_bytes, secretbox_open, secretbox_seal,
 };
 use crate::role_protocol::{
     e2e_advertised_models, e2e_authorization_model, e2e_check_authorization_model,
@@ -82,6 +83,12 @@ impl Client {
 
     /// Re-initializes the client's X25519 key pair and clears scope caches.
     pub fn init_keys(&mut self) -> Result<(), String> {
+        self.e2e_priv.zeroize();
+        for scope in self.scope_keys.values_mut() {
+            for key in scope.values_mut() {
+                key.zeroize();
+            }
+        }
         self.scope_keys.clear();
         self.scope_latest.clear();
         let (pub_k, priv_k) = generate_keypair()?;
@@ -150,6 +157,17 @@ impl Client {
     }
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.e2e_priv.zeroize();
+        for scope in self.scope_keys.values_mut() {
+            for key in scope.values_mut() {
+                key.zeroize();
+            }
+        }
+    }
+}
+
 /// Opens one history entry, enforcing that the server never supplies plaintext
 /// `Body` on the wire.
 pub fn history_body(c: &Client, scope: i64, m: &ChatHistoryEntry) -> Result<String, String> {
@@ -199,7 +217,7 @@ pub fn e2e_seal_dm(
     sender_priv: &[u8; 32],
 ) -> Result<String, String> {
     let nonce = random_bytes::<24>()?;
-    let sealed = box_seal(text.as_bytes(), &nonce, recipient_pub, sender_priv);
+    let sealed = box_seal(text.as_bytes(), &nonce, recipient_pub, sender_priv)?;
     let mut out = Vec::with_capacity(24 + sealed.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&sealed);
@@ -228,7 +246,7 @@ pub fn e2e_open_dm(
 #[must_use]
 pub fn rand_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
-    let _ = getrandom::fill(&mut b);
+    getrandom::fill(&mut b).expect("OS CSPRNG unavailable");
     hex::encode(b)
 }
 
@@ -417,6 +435,9 @@ pub fn fetch_pub(client: &mut Client, uid: &str) -> Result<[u8; 32], String> {
     let out: [u8; 32] = raw
         .try_into()
         .map_err(|_| format!("invalid public key for {uid}"))?;
+    if !is_contributory_public_key(&out) {
+        return Err(format!("invalid public key for {uid}"));
+    }
     Ok(out)
 }
 

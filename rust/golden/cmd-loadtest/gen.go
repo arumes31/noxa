@@ -17,6 +17,7 @@ package main
 
 import (
 	"bytes"
+	crypto_rand "crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -70,6 +71,9 @@ func runVerify(dir string) {
 	must(err)
 	wantKey, err := hex.DecodeString(p0[3])
 	must(err)
+	if len(pubSlice) != 32 || len(privSlice) != 32 {
+		panic("malformed anonymous box key length")
+	}
 	var pub, priv [32]byte
 	copy(pub[:], pubSlice)
 	copy(priv[:], privSlice)
@@ -85,6 +89,9 @@ func runVerify(dir string) {
 	}
 	keySlice, err := hex.DecodeString(p1[0])
 	must(err)
+	if len(keySlice) != 32 {
+		panic("malformed secretbox key length")
+	}
 	blob, err := base64.StdEncoding.DecodeString(p1[1])
 	must(err)
 	wantMsg, err := hex.DecodeString(p1[2])
@@ -106,6 +113,9 @@ func runVerify(dir string) {
 	if len(p2) != 2 {
 		panic("malformed chat frame vector")
 	}
+	if p2[0] != strconv.Itoa(int(netproto.MsgChatSend)) {
+		panic(fmt.Sprintf("unexpected chat frame type: got %q want %d", p2[0], netproto.MsgChatSend))
+	}
 	payload, err := hex.DecodeString(p2[1])
 	must(err)
 	var chatSend netproto.ChatSend
@@ -113,6 +123,45 @@ func runVerify(dir string) {
 	if !chatSend.Enc || chatSend.KeyID != 7 || !strings.HasPrefix(chatSend.ClientMsgID, "loadtest-") {
 		panic(fmt.Sprintf("unexpected decoded ChatSend from Rust: %+v", chatSend))
 	}
+	chatBlob, err := base64.StdEncoding.DecodeString(chatSend.Text)
+	must(err)
+	if len(chatBlob) < 24+secretbox.Overhead {
+		panic("ChatSend ciphertext too short")
+	}
+	var chatNonce [24]byte
+	copy(chatNonce[:], chatBlob[:24])
+	chatPlain, ok := secretbox.Open(nil, chatBlob[24:], &chatNonce, &sk)
+	wantChatPlain := "loadtest ping " + chatSend.ClientMsgID
+	if !ok || string(chatPlain) != wantChatPlain {
+		panic(fmt.Sprintf("Go secretbox.Open failed on Rust ChatSend.Text: ok=%v got=%q want=%q", ok, string(chatPlain), wantChatPlain))
+	}
+}
+
+func writeGoNaclVectors(inDir string) {
+	pub, priv, err := box.GenerateKey(crypto_rand.Reader)
+	must(err)
+	var scopeKey [32]byte
+	_, err = crypto_rand.Read(scopeKey[:])
+	must(err)
+	sealedAnon, err := box.SealAnonymous(nil, scopeKey[:], pub, crypto_rand.Reader)
+	must(err)
+
+	var nonce [24]byte
+	_, err = crypto_rand.Read(nonce[:])
+	must(err)
+	plain := []byte("go-to-rust loadtest secretbox interop")
+	sealedSB := secretbox.Seal(nonce[:], plain, &nonce, &scopeKey)
+
+	content := fmt.Sprintf("%s\t%s\t%s\t%s\n%s\t%s\t%s\n",
+		hex.EncodeToString(pub[:]),
+		hex.EncodeToString(priv[:]),
+		hex.EncodeToString(sealedAnon),
+		hex.EncodeToString(scopeKey[:]),
+		hex.EncodeToString(scopeKey[:]),
+		base64.StdEncoding.EncodeToString(sealedSB),
+		hex.EncodeToString(plain),
+	)
+	must(os.WriteFile(filepath.Join(inDir, "go_nacl.txt"), []byte(content), 0o600))
 }
 
 func isLoopback(addr string) bool {
@@ -144,6 +193,9 @@ func main() {
 	if *verify != "" {
 		runVerify(*verify)
 		return
+	}
+	if inDir := os.Getenv("NOXA_GOLDEN_IN"); inDir != "" {
+		writeGoNaclVectors(inDir)
 	}
 
 	tmp, err := os.MkdirTemp("", "golden-cmd-loadtest-*")

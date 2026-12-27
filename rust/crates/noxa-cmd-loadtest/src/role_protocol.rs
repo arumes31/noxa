@@ -15,13 +15,14 @@ use noxa_netproto::{
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::Zeroizing;
 
 use crate::Options;
 use crate::nacl::{
     SECRETBOX_OVERHEAD, box_open_anonymous, generate_keypair, random_bytes, secretbox_open,
     secretbox_seal,
 };
-use crate::protocol::{ControlWriter, ProtocolError, read_frame_async};
+use crate::protocol::{ControlWriter, FrameReader, ProtocolError};
 
 /// Validates `-authorization-model`, permitting empty (default) or `roles-v1`.
 pub fn validate_authorization_model(model: &str) -> Result<(), String> {
@@ -40,7 +41,7 @@ pub fn selected_authorization_model(_opts: &Options) -> &'static str {
 struct KeyCache {
     current: u32,
     previous: u32,
-    keys: HashMap<u32, [u8; 32]>,
+    keys: HashMap<u32, Zeroizing<[u8; 32]>>,
 }
 
 /// Owns a session X25519 key pair and a bounded current/previous global key
@@ -48,7 +49,7 @@ struct KeyCache {
 /// writer seals messages.
 pub struct LoadChat {
     public: [u8; 32],
-    private: [u8; 32],
+    private: Zeroizing<[u8; 32]>,
     cache: Mutex<KeyCache>,
     prefix: String,
     sequence: Mutex<u64>,
@@ -69,7 +70,7 @@ impl LoadChat {
         let nonce = random_bytes::<16>()?;
         Ok(Self {
             public,
-            private,
+            private: Zeroizing::new(private),
             cache: Mutex::new(KeyCache {
                 current: 0,
                 previous: 0,
@@ -131,6 +132,7 @@ impl LoadChat {
         let value: [u8; 32] = plain
             .try_into()
             .map_err(|_| "cannot open global key".to_owned())?;
+        let value = Zeroizing::new(value);
         let mut cache = self.cache.lock().expect("lock");
         if key.key_id < cache.current {
             return Ok(());
@@ -150,7 +152,7 @@ impl LoadChat {
         let (id, key) = {
             let cache = self.cache.lock().expect("lock");
             let id = cache.current;
-            let key = cache.keys.get(&id).copied();
+            let key = cache.keys.get(&id).cloned();
             (id, key)
         };
         let Some(key) = key.filter(|_| id != 0) else {
@@ -197,7 +199,7 @@ impl LoadChat {
         }
         let key = {
             let cache = self.cache.lock().expect("lock");
-            cache.keys.get(&message.key_id).copied()
+            cache.keys.get(&message.key_id).cloned()
         };
         let sealed = STANDARD
             .decode(&message.text)
@@ -244,7 +246,7 @@ pub fn snapshot_has_member(nodes: &[ChannelNode], client_id: &str, channel_id: i
 /// Confirms role-mode channel membership from the server's filtered tree
 /// snapshot (or an acknowledged home-lobby join where no member entry is listed).
 pub async fn await_role_join<R, W>(
-    reader: &mut R,
+    reader: &mut FrameReader<R>,
     writer: &ControlWriter<W>,
     chat: &LoadChat,
     client_id: &str,
@@ -267,8 +269,10 @@ where
 }
 
 /// Configurable-timeout variant of [`await_role_join`] for deterministic tests.
+/// Uses [`FrameReader::read_frame`] so a timeout firing mid-frame never drops
+/// already-received bytes or desynchronizes subsequent reads.
 pub async fn await_role_join_with_timeouts<R, W>(
-    reader: &mut R,
+    reader: &mut FrameReader<R>,
     writer: &ControlWriter<W>,
     chat: &LoadChat,
     client_id: &str,
@@ -290,7 +294,7 @@ where
             }
             return Err(ProtocolError::Timeout);
         }
-        let frame = match tokio::time::timeout(remaining, read_frame_async(reader)).await {
+        let frame = match tokio::time::timeout(remaining, reader.read_frame()).await {
             Ok(Ok(f)) => f,
             Ok(Err(e)) => return Err(e),
             Err(_) => {

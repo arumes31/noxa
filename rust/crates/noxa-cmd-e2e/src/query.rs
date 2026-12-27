@@ -28,10 +28,16 @@ pub fn query_response_timeout(command: &str) -> Duration {
     }
 }
 
-/// Wraps a [`ControlStream`] for line-based reads with a raw-byte counter.
+const LINE_READER_BUF_SIZE: usize = 8192;
+
+/// Wraps a [`ControlStream`] for buffered line-based reads with an exact
+/// raw-byte counter (including `\r` and `\n`, excluding unread tail bytes).
 pub struct LineReader {
     pub conn: Box<dyn ControlStream>,
     buf: Vec<u8>,
+    read_buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
     pub read_bytes: u64,
 }
 
@@ -40,6 +46,9 @@ impl LineReader {
         Self {
             conn,
             buf: Vec::new(),
+            read_buf: vec![0u8; LINE_READER_BUF_SIZE],
+            pos: 0,
+            filled: 0,
             read_bytes: 0,
         }
     }
@@ -47,24 +56,46 @@ impl LineReader {
     /// Reads one `\n`-terminated line (stripping trailing `\r`), clearing the
     /// read deadline on every exit.
     pub fn read_line(&mut self, timeout: Duration) -> Result<String, String> {
-        let _ = self.conn.set_read_deadline(Some(Instant::now() + timeout));
+        let deadline = Instant::now() + timeout;
+        let _ = self.conn.set_read_deadline(Some(deadline));
         let res = (|| {
-            let mut one = [0u8; 1];
             loop {
-                let n = self.conn.read(&mut one).map_err(|e| e.to_string())?;
+                if self.pos < self.filled {
+                    let slice = &self.read_buf[self.pos..self.filled];
+                    if let Some(nl_offset) = slice.iter().position(|&b| b == b'\n') {
+                        let chunk = &slice[..nl_offset];
+                        if self.buf.len() + chunk.len() > MAX_QUERY_RESPONSE_BYTES as usize {
+                            return Err("query line exceeds response limit".to_owned());
+                        }
+                        self.buf.extend_from_slice(chunk);
+                        let consumed = nl_offset + 1;
+                        self.pos += consumed;
+                        self.read_bytes += consumed as u64;
+                        let raw = std::mem::take(&mut self.buf);
+                        let line = String::from_utf8(raw).map_err(|e| e.to_string())?;
+                        return Ok(line.trim_end_matches('\r').to_owned());
+                    }
+                    if self.buf.len() + slice.len() > MAX_QUERY_RESPONSE_BYTES as usize {
+                        return Err("query line exceeds response limit".to_owned());
+                    }
+                    self.buf.extend_from_slice(slice);
+                    let consumed = slice.len();
+                    self.pos = self.filled;
+                    self.read_bytes += consumed as u64;
+                }
+                if Instant::now() >= deadline {
+                    return Err("i/o timeout".to_owned());
+                }
+                self.pos = 0;
+                self.filled = 0;
+                let n = self
+                    .conn
+                    .read(&mut self.read_buf)
+                    .map_err(|e| e.to_string())?;
                 if n == 0 {
                     return Err("EOF".to_owned());
                 }
-                self.read_bytes += n as u64;
-                if one[0] == b'\n' {
-                    let raw = std::mem::take(&mut self.buf);
-                    let line = String::from_utf8(raw).map_err(|e| e.to_string())?;
-                    return Ok(line.trim_end_matches('\r').to_owned());
-                }
-                if self.buf.len() >= MAX_QUERY_RESPONSE_BYTES as usize {
-                    return Err("query line exceeds response limit".to_owned());
-                }
-                self.buf.push(one[0]);
+                self.filled = n;
             }
         })();
         clear_e2e_read_deadline(self.conn.as_mut());

@@ -807,11 +807,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `ring`, ADR-012) with constant-time SHA-256 certificate pinning and
   loopback-only `-tls-insecure`, framed control protocol (`noxa-netproto`),
   pure-Rust NaCl `secretbox` / `box.OpenAnonymous` (bidirectional Go↔Rust
-  interop verified via `rust/golden/cmd-loadtest/gen.go -verify`), and live
-  WebRTC Opus RTP publishing + renegotiation via `noxa-webrtc` (`rtc` 0.21.5,
-  `crypto-aws-lc-rs`, zero `ring`). `-ice-relay-only` is parsed and accepted
-  in CLI options, while `noxa-webrtc`'s sans-IO `Engine` currently gathers host
-  candidates without TURN relay allocation.
+  interop verified via `NOXA_GOLDEN_IN` and `rust/golden/cmd-loadtest/gen.go -verify`),
+  and live WebRTC Opus RTP publishing + renegotiation via `noxa-webrtc`
+  (`rtc` 0.21.5, `crypto-aws-lc-rs`, zero `ring`). `-ice-relay-only` fails
+  closed with an explicit error because `noxa-webrtc`'s sans-IO `Engine` does
+  not yet implement TURN relay-only ICE transport policy.
 - `noxa-cmd-e2e`: ports all 8 non-test Go files of `cmd/e2e` (`main.go`,
   `role_chat_rejection.go`, `role_files.go`, `role_hierarchy.go`,
   `role_native.go`, `role_profile.go`, `role_protocol.go`, `role_scenarios.go`)
@@ -821,7 +821,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
   HTTP/HTTPS health/metrics probes, UDP ping/pong, ServerQuery line protocol
   (8 MiB raw-byte limit counting `\r`, command-aware timeouts, query escaping),
   pure-Rust NaCl scope/DM/anonymous E2EE (bidirectional Go↔Rust interop
-  verified via `rust/golden/cmd-e2e/gen.go -verify`), canonical role policy
+  verified via `NOXA_GOLDEN_IN` and `rust/golden/cmd-e2e/gen.go -verify`), canonical role policy
   comparison (`noxa-authorization` + `noxa-netproto::WireEncode`), and the
   11-stage `roles-v1` checklist. OS/transport error wording uses Rust's
   `io::Error` / `rustls` strings where Go surfaces `net` / `crypto/tls` text.
