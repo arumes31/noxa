@@ -1223,6 +1223,10 @@ impl Client {
         self.role_action_mu.write().await
     }
 
+    pub async fn read_role_action(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.role_action_mu.read().await
+    }
+
     /// Writes `frame` to the underlying async writer with an optional timeout.
     pub async fn write_frame_with_timeout(
         &self,
@@ -1522,6 +1526,10 @@ impl TcpServer {
             .server_short_version_override
             .write()
             .unwrap_or_else(|e| e.into_inner()) = version;
+    }
+
+    pub(crate) fn self_arc(&self) -> Option<Arc<Self>> {
+        self.self_weak.get().and_then(Weak::upgrade)
     }
 
     #[must_use]

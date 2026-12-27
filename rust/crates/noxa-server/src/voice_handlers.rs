@@ -1,0 +1,2996 @@
+//! Voice signaling, native publish-only peer, connecting indicator, voice
+//! telemetry & diagnostics, voice hand-raise queue, self audio state, whisper,
+//! priority speaker, screen share, 3D position relay, recording control, and
+//! role publisher guard (port of `voice.go`, `voice_connecting.go`,
+//! `voice_diagnostics.go`, `voice_queue.go`, `audio_state.go`,
+//! `native_peer.go`, `role_media_controls.go`, and `role_publishers.go`).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use noxa_authorization::{Capability, Error as AuthzError, RoleEvaluator};
+use noxa_broadcast::{ChannelNode, TreeSnapshot};
+use noxa_netproto::{
+    AudioStateSaved, AudioStateSet, Frame, IceCandidate, MAX_VOICE_TELEMETRY_BYTES,
+    MAX_WHISPER_TARGETS, MEDIA_E2EE_REASON_RECORDING, MEDIA_E2EE_REASON_WHISPER,
+    MSG_AUDIO_STATE_SAVED, MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER, MSG_SCREEN_SHARE,
+    MSG_VIDEO_QUALITY, MSG_VOICE_QUEUE_RESULT, MSG_WEBRTC_ANSWER, MSG_WHISPER_SET,
+    MediaControlSaved, MediaE2eeChannelFull, MessageType, PEER_NATIVE, PositionUpdate,
+    PrioritySpeaker, RecordingControl, ScreenShare, VideoOperatorDiagnostics, VideoQuality,
+    VideoStreamDiagnostics, VoiceClientReport, VoiceCorrelatedPath, VoiceDiagnostics,
+    VoiceHistoryPoint, VoiceMediaPath, VoiceQueueRequest, VoiceQueueResult,
+    VoiceReceiverDiagnostics, VoiceTelemetry, VoiceTransportDiagnostics, WebRTCAnswer, WebRTCOffer,
+    WhisperSet, WireEncode, decode,
+};
+use noxa_state::Client as StateClient;
+use noxa_webrtc::{
+    LocalCandidateCallback, PeerError, PublisherAccess, PublisherGuardFn, SLOT_SCREEN,
+    StreamRouteDiagnostics, StreamRouteRequest, StreamTimingDiagnostics, StreamTimingRequest,
+    VideoPublication, Voice as WebRtcVoice, native_peer_id, now_time,
+};
+use serde::Serialize;
+
+use crate::deps::BackendError;
+use crate::hub::{
+    Client, DispatchError, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
+    ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, ROLE_RESYNC_DELIVERY, TcpServer,
+    event_envelope,
+};
+use crate::media_e2ee::{
+    MediaE2eeConfig, MediaSeats, RecordingNoticeManager, acknowledge_media_control,
+    media_e2ee_error,
+};
+use crate::stream_diagnostics::DiagnosticHttpResponse;
+
+// --- Broadcast Event Constants ---
+
+pub const EVENT_SPEAKING_CHANGED: &str = "speaking_changed";
+pub const EVENT_POSITION: &str = "position";
+pub const EVENT_PRIORITY_SPEAKER_CHANGED: &str = "priority_speaker_changed";
+pub const EVENT_WHISPER: &str = "whisper";
+pub const EVENT_AUDIO_STATE_CHANGED: &str = "audio_state_changed";
+pub const EVENT_VOICE_QUEUE_CHANGED: &str = "voice_queue_changed";
+pub const EVENT_SCREENSHARE_CHANGED: &str = "screenshare_changed";
+
+/// Grace window after which an unestablished voice peer clears its
+/// `"connecting"` mark (`voiceConnectGrace` in `voice_connecting.go`).
+pub const VOICE_CONNECT_GRACE: Duration = Duration::from_secs(15);
+
+/// Minimum interval between voice telemetry reports per channel epoch.
+pub const VOICE_TELEMETRY_MIN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Maximum voice history samples retained per session.
+pub const MAX_VOICE_HISTORY_POINTS: usize = 60;
+
+/// Retention window for voice history samples (5 minutes).
+pub const VOICE_HISTORY_WINDOW_MS: i64 = 300_000;
+
+/// Staleness threshold for client voice reports (15 seconds).
+pub const VOICE_REPORT_STALE_MS: i64 = 15_000;
+
+/// Minimum interval between 3D position updates per client (150 ms).
+pub const POSITION_UPDATE_MIN_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Maximum clients returned in a single `/debug/voice` response.
+pub const MAX_VOICE_DIAGNOSTICS_CLIENTS: usize = 256;
+
+// --- Event Payloads ---
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WhisperEvent {
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub channel_id: i64,
+    pub from_client_id: String,
+    pub from_unique_id: String,
+    pub from_nickname: String,
+    pub speaking: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrioritySpeakerEvent {
+    pub client_id: String,
+    pub channel_id: i64,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpeakingEvent {
+    pub client_id: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub channel_id: i64,
+    pub speaking: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub whisper: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PositionEvent {
+    pub context: String,
+    pub channel_id: i64,
+    pub client_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ScreenshareEvent {
+    client_id: String,
+    channel_id: i64,
+    active: bool,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    max_height: i64,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+// --- Voice / Recorder Backend Traits for Wave 6D ---
+
+/// Signaling error kinds returned by [`MediaVoiceBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceBackendError {
+    OfferCollision,
+    PeerReset,
+    NoPeer,
+    NativeSlot(String),
+    Other(String),
+}
+
+impl std::fmt::Display for VoiceBackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OfferCollision => f.write_str("offer collision"),
+            Self::PeerReset => f.write_str("peer reset"),
+            Self::NoPeer => f.write_str("no active peer"),
+            Self::NativeSlot(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for VoiceBackendError {}
+
+impl From<PeerError> for VoiceBackendError {
+    fn from(err: PeerError) -> Self {
+        match err {
+            PeerError::OfferCollision => Self::OfferCollision,
+            PeerError::PeerReset(_) => Self::PeerReset,
+            PeerError::NoPeer => Self::NoPeer,
+            PeerError::NativeSlot => Self::NativeSlot(err.to_string()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+/// Full WebRTC signaling, video stream, preview, and diagnostics backend
+/// consumed by Wave 6D handlers. Implemented by [`WebRtcMediaVoiceBackend`]
+/// over `Arc<noxa_webrtc::Voice>`.
+#[allow(clippy::too_many_arguments)]
+pub trait MediaVoiceBackend: Send + Sync {
+    fn handle_offer(
+        &self,
+        client_id: &str,
+        offer_sdp: &str,
+        on_local_candidate: Option<LocalCandidateCallback>,
+    ) -> Result<String, VoiceBackendError>;
+
+    fn handle_answer(&self, client_id: &str, answer_sdp: &str) -> Result<(), VoiceBackendError>;
+
+    fn add_ice_candidate(
+        &self,
+        peer_id: &str,
+        candidate: &str,
+        sdp_mid: &str,
+        mline_index: u16,
+    ) -> Result<(), VoiceBackendError>;
+
+    fn declare_track_slots(&self, _client_id: &str, _slots: &HashMap<String, String>) {}
+
+    fn set_whisper(&self, client_id: &str, client_ids: &[&str], channel_ids: &[i64], active: bool);
+
+    fn whisper_targets(&self, _client_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn set_video_quality(&self, client_id: &str, quality: &str) -> Result<(), String>;
+
+    fn set_stream_video_quality(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
+        quality: &str,
+    ) -> Result<(), String>;
+
+    fn set_publisher_guard(&self, guard: Option<PublisherGuardFn>);
+
+    fn close_peer(&self, client_id: &str);
+
+    // --- Native media peer (native_peer.go) ---
+
+    fn supports_native_peer(&self) -> bool {
+        false
+    }
+
+    fn handle_native_offer(
+        &self,
+        _client_id: &str,
+        _offer_sdp: &str,
+        _slots: &HashMap<String, String>,
+        _on_local_candidate: Option<LocalCandidateCallback>,
+    ) -> Result<String, VoiceBackendError> {
+        Err(VoiceBackendError::Other(
+            "native media peer unavailable".to_string(),
+        ))
+    }
+
+    fn close_native_peer(&self, _client_id: &str) -> Result<(), VoiceBackendError> {
+        Ok(())
+    }
+
+    // --- Video stream publications, watches & previews ---
+
+    fn video_publications(&self, subscriber: &str) -> Vec<VideoPublication>;
+
+    fn video_watch_session(&self, subscriber: &str) -> u64;
+
+    fn publish_video(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        active: bool,
+    ) -> Result<u64, String>;
+
+    fn supports_source_quality(&self) -> bool {
+        false
+    }
+
+    fn publish_video_with_mode(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        active: bool,
+        _mode: &str,
+    ) -> Result<u64, String> {
+        self.publish_video(publisher, slot, generation, active)
+    }
+
+    fn supports_single_codec(&self) -> bool {
+        false
+    }
+
+    fn publish_video_with_codecs(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        active: bool,
+        mode: &str,
+        _codecs: &[&str],
+    ) -> Result<u64, String> {
+        self.publish_video_with_mode(publisher, slot, generation, active, mode)
+    }
+
+    fn watch_video(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        revision: u64,
+        session: u64,
+        active: bool,
+    ) -> Result<bool, String>;
+
+    fn watch_video_with_codecs(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        revision: u64,
+        session: u64,
+        active: bool,
+        _codecs: &[&str],
+    ) -> Result<bool, String> {
+        self.watch_video(
+            subscriber, publisher, slot, generation, revision, session, active,
+        )
+    }
+
+    fn supports_hevc(&self) -> bool {
+        false
+    }
+
+    fn publish_video_with_formats(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        active: bool,
+        mode: &str,
+        codecs: &[&str],
+        _hevc_level: u8,
+        _codec_revision: u64,
+    ) -> Result<u64, String> {
+        self.publish_video_with_codecs(publisher, slot, generation, active, mode, codecs)
+    }
+
+    fn watch_video_with_formats(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        revision: u64,
+        session: u64,
+        active: bool,
+        codecs: &[&str],
+        _hevc_level: u8,
+    ) -> Result<bool, String> {
+        self.watch_video_with_codecs(
+            subscriber, publisher, slot, generation, revision, session, active, codecs,
+        )
+    }
+
+    fn supports_receiver_recovery(&self) -> bool {
+        false
+    }
+
+    fn reset_stream_receiver(
+        &self,
+        _subscriber: &str,
+        _publisher: &str,
+        _slot: &str,
+        _generation: u64,
+        _session: u64,
+        _revision: u64,
+    ) -> Result<(), String> {
+        Err("receiver recovery is unavailable".to_string())
+    }
+
+    fn request_viewer_keyframe(&self, _subscriber: &str, _publisher: &str, _slot: &str) -> bool {
+        false
+    }
+
+    fn set_video_preview(
+        &self,
+        _publisher: &str,
+        _slot: &str,
+        _generation: u64,
+        _jpeg: &[u8],
+    ) -> Result<(), String> {
+        Err("video preview unavailable".to_string())
+    }
+
+    fn video_preview(
+        &self,
+        _subscriber: &str,
+        _publisher: &str,
+        _slot: &str,
+        _generation: u64,
+    ) -> Result<(Vec<u8>, i64), String> {
+        Err("video preview unavailable".to_string())
+    }
+
+    // --- Diagnostics ---
+
+    fn supports_stream_diagnostics(&self) -> bool {
+        false
+    }
+
+    fn stream_diagnostics(
+        &self,
+        _subscriber: &str,
+        _publisher: &str,
+        _slot: &str,
+        _generation: u64,
+        _session: u64,
+    ) -> Result<VideoStreamDiagnostics, String> {
+        Err("stream diagnostics unavailable".to_string())
+    }
+
+    fn video_operator_diagnostics(&self) -> Option<VideoOperatorDiagnostics> {
+        None
+    }
+
+    fn voice_diagnostics(&self, _client_id: &str) -> Option<VoiceTransportDiagnostics> {
+        None
+    }
+
+    fn stream_route_diagnostics(
+        &self,
+        _req: &StreamRouteRequest,
+    ) -> Result<StreamRouteDiagnostics, String> {
+        Err("route unavailable".to_string())
+    }
+
+    fn stream_timing_diagnostics(
+        &self,
+        _req: &StreamTimingRequest,
+        _action: &str,
+    ) -> Result<StreamTimingDiagnostics, String> {
+        Err("timing unavailable".to_string())
+    }
+}
+
+/// Production [`MediaVoiceBackend`] adapter wrapping `Arc<noxa_webrtc::Voice>`.
+pub struct WebRtcMediaVoiceBackend {
+    voice: Arc<WebRtcVoice>,
+}
+
+impl WebRtcMediaVoiceBackend {
+    #[must_use]
+    pub fn new(voice: Arc<WebRtcVoice>) -> Self {
+        Self { voice }
+    }
+
+    #[must_use]
+    pub fn inner(&self) -> &Arc<WebRtcVoice> {
+        &self.voice
+    }
+}
+
+impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
+    fn handle_offer(
+        &self,
+        client_id: &str,
+        offer_sdp: &str,
+        on_local_candidate: Option<LocalCandidateCallback>,
+    ) -> Result<String, VoiceBackendError> {
+        self.voice
+            .handle_offer(client_id, offer_sdp, on_local_candidate)
+            .map_err(VoiceBackendError::from)
+    }
+
+    fn handle_answer(&self, client_id: &str, answer_sdp: &str) -> Result<(), VoiceBackendError> {
+        self.voice
+            .handle_answer(client_id, answer_sdp)
+            .map_err(VoiceBackendError::from)
+    }
+
+    fn add_ice_candidate(
+        &self,
+        peer_id: &str,
+        candidate: &str,
+        sdp_mid: &str,
+        mline_index: u16,
+    ) -> Result<(), VoiceBackendError> {
+        self.voice
+            .add_ice_candidate(peer_id, candidate, sdp_mid, mline_index)
+            .map_err(VoiceBackendError::from)
+    }
+
+    fn declare_track_slots(&self, client_id: &str, slots: &HashMap<String, String>) {
+        self.voice.declare_track_slots(client_id, slots);
+    }
+
+    fn set_whisper(&self, client_id: &str, client_ids: &[&str], channel_ids: &[i64], active: bool) {
+        self.voice
+            .set_whisper(client_id, client_ids, channel_ids, active);
+    }
+
+    fn whisper_targets(&self, client_id: &str) -> Vec<String> {
+        self.voice.whisper_targets(client_id)
+    }
+
+    fn set_video_quality(&self, client_id: &str, quality: &str) -> Result<(), String> {
+        self.voice.set_video_quality(client_id, quality)
+    }
+
+    fn set_stream_video_quality(
+        &self,
+        subscriber: &str,
+        _publisher: &str,
+        _slot: &str,
+        _generation: u64,
+        _session: u64,
+        quality: &str,
+    ) -> Result<(), String> {
+        // Fallback to global quality when per-stream router method is not exposed.
+        self.voice.set_video_quality(subscriber, quality)
+    }
+
+    fn set_publisher_guard(&self, guard: Option<PublisherGuardFn>) {
+        self.voice.router().set_publisher_guard(guard);
+    }
+
+    fn close_peer(&self, client_id: &str) {
+        self.voice.close_peer(client_id);
+    }
+
+    fn supports_native_peer(&self) -> bool {
+        true
+    }
+
+    fn handle_native_offer(
+        &self,
+        client_id: &str,
+        offer_sdp: &str,
+        slots: &HashMap<String, String>,
+        on_local_candidate: Option<LocalCandidateCallback>,
+    ) -> Result<String, VoiceBackendError> {
+        self.voice
+            .handle_native_offer(client_id, offer_sdp, slots, on_local_candidate)
+            .map_err(VoiceBackendError::from)
+    }
+
+    fn close_native_peer(&self, client_id: &str) -> Result<(), VoiceBackendError> {
+        self.voice.close_native_peer(client_id);
+        Ok(())
+    }
+
+    fn video_publications(&self, subscriber: &str) -> Vec<VideoPublication> {
+        self.voice.video_publications(subscriber)
+    }
+
+    fn video_watch_session(&self, subscriber: &str) -> u64 {
+        self.voice.video_watch_session(subscriber)
+    }
+
+    fn publish_video(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        active: bool,
+    ) -> Result<u64, String> {
+        self.voice
+            .publish_video(publisher, slot, generation, active)
+            .map_err(|e| e.to_string())
+    }
+
+    fn supports_source_quality(&self) -> bool {
+        true
+    }
+
+    fn publish_video_with_mode(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        active: bool,
+        mode: &str,
+    ) -> Result<u64, String> {
+        self.voice
+            .publish_video_with_mode(publisher, slot, generation, active, mode)
+            .map_err(|e| e.to_string())
+    }
+
+    fn supports_single_codec(&self) -> bool {
+        true
+    }
+
+    fn supports_hevc(&self) -> bool {
+        true
+    }
+
+    fn publish_video_with_formats(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        active: bool,
+        mode: &str,
+        codecs: &[&str],
+        hevc_level: u8,
+        codec_revision: u64,
+    ) -> Result<u64, String> {
+        self.voice
+            .publish_video_with_formats(
+                publisher,
+                slot,
+                generation,
+                active,
+                mode,
+                codecs,
+                hevc_level,
+                codec_revision,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn watch_video(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        revision: u64,
+        session: u64,
+        active: bool,
+    ) -> Result<bool, String> {
+        self.voice
+            .watch_video(
+                subscriber, publisher, slot, generation, revision, session, active,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn watch_video_with_formats(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        revision: u64,
+        session: u64,
+        active: bool,
+        codecs: &[&str],
+        hevc_level: u8,
+    ) -> Result<bool, String> {
+        self.voice
+            .watch_video_with_formats(
+                subscriber, publisher, slot, generation, revision, session, active, codecs,
+                hevc_level,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn request_viewer_keyframe(&self, subscriber: &str, publisher: &str, slot: &str) -> bool {
+        self.voice
+            .request_viewer_keyframe(subscriber, publisher, slot)
+    }
+
+    fn set_video_preview(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        jpeg: &[u8],
+    ) -> Result<(), String> {
+        let pubs = self.voice.video_publications(publisher);
+        let active = |p: &str, s: &str, g: u64| {
+            pubs.iter()
+                .any(|item| item.publisher_id == p && item.slot == s && item.generation == g)
+        };
+        let cache = self
+            .voice
+            .router()
+            .video_previews()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .set_video_preview(publisher, slot, generation, jpeg, now_time(), active)
+            .map_err(|e| e.to_string())
+    }
+
+    fn video_preview(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+    ) -> Result<(Vec<u8>, i64), String> {
+        let authorized = self
+            .voice
+            .video_publications(subscriber)
+            .iter()
+            .any(|item| {
+                item.publisher_id == publisher && item.slot == slot && item.generation == generation
+            });
+        let cache = self
+            .voice
+            .router()
+            .video_previews()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache
+            .video_preview(publisher, slot, generation, authorized)
+            .map_err(|e| e.to_string())?
+        {
+            Some(pair) => Ok(pair),
+            None => Ok((Vec::new(), 0)),
+        }
+    }
+}
+
+/// Started channel recording session returned by [`MediaRecorderBackend::start`].
+pub struct StartedRecording {
+    pub file_path: String,
+    pub done: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// Recording start/stop backend for `handle_recording_control`.
+#[async_trait]
+pub trait MediaRecorderBackend: Send + Sync {
+    async fn start(&self, channel_id: i64) -> Result<StartedRecording, BackendError>;
+    fn stop(&self, channel_id: i64) -> Result<(), BackendError>;
+}
+
+/// Channel existence / lifecycle lock hook (`WithChannelLifecycle` in `voice.go`).
+#[async_trait]
+pub trait ChannelLifecycleBackend: Send + Sync {
+    /// Checks whether `channel_id` currently exists and executes `f` serialized
+    /// against channel deletion. Returns `Err(ChannelNotFound)` if absent.
+    async fn channel_exists(&self, channel_id: i64) -> bool;
+}
+
+// --- Role Channel Lease Helpers (role_media_controls.go + role_publishers.go) ---
+
+/// Acquires `role_metadata_mu` and either shared (`read_only`) or exclusive
+/// `client.role_action_mu`, validates channel membership & `capability` (when
+/// `active` is true), and executes `effect`.
+pub async fn with_role_channel_lease<F, Fut>(
+    server: &TcpServer,
+    client: &Client,
+    origin: MessageType,
+    capability: &Capability,
+    active: bool,
+    read_only: bool,
+    effect: F,
+) -> Result<(), DispatchError>
+where
+    F: FnOnce(Option<RoleEvaluator>, i64) -> Fut,
+    Fut: Future<Output = Result<(), DispatchError>>,
+{
+    let evaluator = if server.deps.authority.is_some() {
+        match server.require_role_session(client) {
+            Ok(e) => Some(e),
+            Err(err) => return server.send_role_error(client, origin, err).await,
+        }
+    } else {
+        None
+    };
+
+    let _meta = server.role_metadata_mu.lock().await;
+    let _read_guard;
+    let _write_guard;
+    if read_only {
+        _read_guard = client.read_role_action().await;
+    } else {
+        _write_guard = client.lock_role_action().await;
+    }
+
+    let Some(state) = server.deps.state.as_ref() else {
+        return server
+            .send_role_error(client, origin, AuthzError::Unavailable(None))
+            .await;
+    };
+    let Some((channel_id, _)) = state.client_channel_state(&client.id()) else {
+        return server
+            .send_role_error(client, origin, AuthzError::RoleForbidden)
+            .await;
+    };
+    if active {
+        if channel_id <= 0 || client.rules_blocked() {
+            return server
+                .send_role_error(client, origin, AuthzError::RoleForbidden)
+                .await;
+        }
+        if let Some(ref eval) = evaluator
+            && !eval
+                .evaluate(client.user_id(), channel_id, capability)
+                .allowed
+        {
+            return server
+                .send_role_error(client, origin, AuthzError::RoleForbidden)
+                .await;
+        }
+    }
+    effect(evaluator, channel_id).await
+}
+
+/// Sends an asynchronous signaling frame (`ICECandidate`, renegotiation offer)
+/// after re-acquiring a fresh shared channel lease (`writeVoiceSignal` in
+/// `role_media_controls.go`).
+pub async fn write_voice_signal<T: WireEncode>(
+    server: &TcpServer,
+    client: &Client,
+    kind: MessageType,
+    body: &T,
+) -> Result<(), DispatchError> {
+    if server.deps.authority.is_some() && server.require_role_session(client).is_err() {
+        return Ok(());
+    }
+    let _meta = server.role_metadata_mu.lock().await;
+    let _action = client.read_role_action().await;
+    let Some(state) = server.deps.state.as_ref() else {
+        return Ok(());
+    };
+    let Some((channel_id, _)) = state.client_channel_state(&client.id()) else {
+        return Ok(());
+    };
+    if channel_id <= 0 || client.rules_blocked() {
+        return Ok(());
+    }
+    if server.deps.authority.is_some() {
+        let Ok(eval) = server.require_role_session(client) else {
+            return Ok(());
+        };
+        if !eval
+            .evaluate(client.user_id(), channel_id, &Capability::CONNECT)
+            .allowed
+        {
+            return Ok(());
+        }
+    }
+    server.write_message(client, kind, body).await
+}
+
+#[derive(Debug, Clone)]
+struct RoleMediaIdentity {
+    user_id: i64,
+    unique_id: String,
+    channel_id: i64,
+    invisible: bool,
+    blocked: bool,
+}
+
+/// Installs an immutable memoized `PublisherGuardFn` onto `voice` serialized
+/// by `publisher_guard_mu` (`refreshRolePublishers` in `role_publishers.go`).
+pub fn refresh_role_publishers(
+    server: &TcpServer,
+    voice: &dyn MediaVoiceBackend,
+    publisher_guard_mu: &Mutex<()>,
+    evaluator: &RoleEvaluator,
+) {
+    let Some(state) = server.deps.state.as_ref() else {
+        return;
+    };
+    let _guard = publisher_guard_mu.lock().unwrap_or_else(|e| e.into_inner());
+    let mut identities = HashMap::new();
+    for member in state.list_clients() {
+        let Some(client) = server.client_by_id(&member.client_id) else {
+            continue;
+        };
+        if !client.is_authed() {
+            continue;
+        }
+        identities.insert(
+            client.id(),
+            RoleMediaIdentity {
+                user_id: client.user_id(),
+                unique_id: client.unique_id(),
+                channel_id: member.channel_id,
+                invisible: state.presence_hidden(&member),
+                blocked: client.rules_blocked(),
+            },
+        );
+    }
+
+    type EvalCache = RwLock<HashMap<(i64, i64, String), bool>>;
+    let eval = evaluator.clone();
+    let cache: Arc<EvalCache> = Arc::new(RwLock::new(HashMap::new()));
+    let guard_fn: PublisherGuardFn = Arc::new(move |pair: PublisherAccess| {
+        let Some(sender) = identities.get(&pair.publisher_id) else {
+            return false;
+        };
+        let Some(receiver) = identities.get(&pair.subscriber_id) else {
+            return false;
+        };
+        if sender.blocked || receiver.blocked || pair.channel_id <= 0 || receiver.channel_id <= 0 {
+            return false;
+        }
+        let allowed = |uid: i64, ch: i64, cap: &Capability| -> bool {
+            let key = (uid, ch, cap.as_str().to_string());
+            if let Some(&res) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                return res;
+            }
+            let res = eval.evaluate(uid, ch, cap).allowed;
+            cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, res);
+            res
+        };
+        if !allowed(sender.user_id, pair.channel_id, &Capability::CONNECT)
+            || !allowed(receiver.user_id, receiver.channel_id, &Capability::CONNECT)
+            || !allowed(receiver.user_id, pair.channel_id, &Capability::VIEW_CHANNEL)
+        {
+            return false;
+        }
+        if sender.invisible
+            && sender.unique_id != receiver.unique_id
+            && !allowed(receiver.user_id, 0, &Capability::VIEW_CONNECTION_INFO)
+        {
+            return false;
+        }
+        pair.channel_id == receiver.channel_id
+            || (allowed(sender.user_id, pair.channel_id, &Capability::WHISPER)
+                && allowed(sender.user_id, receiver.channel_id, &Capability::WHISPER))
+    });
+    voice.set_publisher_guard(Some(guard_fn));
+}
+
+// --- Talk / Video Per-Packet Cached Decisions (voice.go) ---
+
+/// Cached per-packet authorization decision reused only while the policy gate
+/// is momentarily busy (`talkDecision` in `voice.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TalkDecision {
+    pub channel_id: i64,
+    pub allowed: bool,
+}
+
+/// Evaluates one `Speak`/`Video` decision with busy-gate caching (`resolveTalk`
+/// in `voice.go`).
+pub fn resolve_talk(
+    last: &mut Option<TalkDecision>,
+    channel_id: i64,
+    allowed: bool,
+    err: Option<&AuthzError>,
+) -> bool {
+    match err {
+        None => {
+            *last = Some(TalkDecision {
+                channel_id,
+                allowed,
+            });
+            allowed
+        }
+        Some(AuthzError::Unavailable(_)) => {
+            last.is_some_and(|prev| prev.channel_id == channel_id && prev.allowed)
+        }
+        Some(_) => {
+            *last = None;
+            false
+        }
+    }
+}
+
+// --- Voice Connecting Indicator (voice_connecting.go) ---
+
+/// Tracks which channel members are still connecting their WebRTC voice peer
+/// (`voiceConnecting` in `voice_connecting.go`).
+#[derive(Debug, Clone, Default)]
+pub struct VoiceConnecting {
+    since: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl VoiceConnecting {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `client_id` as connecting and schedules automatic expiry after
+    /// [`VOICE_CONNECT_GRACE`].
+    pub fn mark(&self, server: &Arc<TcpServer>, client_id: &str, announce: bool) {
+        self.mark_with_grace(server, client_id, announce, VOICE_CONNECT_GRACE);
+    }
+
+    /// Marks `client_id` as connecting with a custom grace duration (useful for
+    /// fast deterministic tests).
+    pub fn mark_with_grace(
+        &self,
+        server: &Arc<TcpServer>,
+        client_id: &str,
+        announce: bool,
+        grace: Duration,
+    ) {
+        let now = Instant::now();
+        {
+            let mut map = self.since.lock().unwrap_or_else(|e| e.into_inner());
+            if map.contains_key(client_id) {
+                return;
+            }
+            map.insert(client_id.to_string(), now);
+        }
+        if announce {
+            announce_connecting_flip_for(server, client_id);
+        }
+        let since = Arc::clone(&self.since);
+        let srv_weak = Arc::downgrade(server);
+        let cid = client_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(grace).await;
+                let cleared = {
+                    let mut map = since.lock().unwrap_or_else(|e| e.into_inner());
+                    if map.get(&cid).copied() == Some(now) {
+                        map.remove(&cid);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cleared && let Some(srv) = srv_weak.upgrade() {
+                    announce_connecting_flip_for(&srv, &cid);
+                }
+            });
+        }
+    }
+
+    /// Clears `client_id`'s connecting mark (matching `expected_since` if
+    /// provided) and announces the snapshot refresh.
+    pub fn clear(&self, server: &TcpServer, client_id: &str, expected_since: Option<Instant>) {
+        let cleared = {
+            let mut map = self.since.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(client_id).copied() {
+                Some(at) if expected_since.is_none_or(|exp| exp == at) => {
+                    map.remove(client_id);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if cleared {
+            announce_connecting_flip_for(server, client_id);
+        }
+    }
+
+    /// Drops `client_id`'s mark silently without emitting a resync.
+    pub fn forget(&self, client_id: &str) {
+        self.since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(client_id);
+    }
+
+    /// Reports whether `client_id` is currently marked connecting.
+    #[must_use]
+    pub fn is_connecting(&self, client_id: &str) -> bool {
+        self.since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(client_id)
+    }
+
+    /// Handles an SFU peer state transition (`onPeerState` in `voice_connecting.go`).
+    pub fn on_peer_state(&self, server: &Arc<TcpServer>, client_id: &str, connected: bool) {
+        if connected {
+            self.clear(server, client_id, None);
+            return;
+        }
+        if let Some(state) = server.deps.state.as_ref()
+            && let Some(member) = state.get_client(client_id)
+            && member.channel_id > 0
+        {
+            self.mark(server, client_id, true);
+        }
+    }
+
+    /// Marks channel members currently connecting in `snapshot`
+    /// (`decorateConnecting` in `voice_connecting.go`).
+    pub fn decorate(&self, snapshot: &mut TreeSnapshot) {
+        let map = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        fn walk(nodes: &mut [ChannelNode], map: &HashMap<String, Instant>) {
+            for node in nodes {
+                for member in &mut node.clients {
+                    if member.channel_id > 0 && map.contains_key(&member.client_id) {
+                        member.connecting = true;
+                    }
+                }
+                walk(&mut node.children, map);
+            }
+        }
+        walk(&mut snapshot.root_channels, &map);
+    }
+}
+
+fn announce_connecting_flip_for(server: &TcpServer, client_id: &str) {
+    let Some(bc) = server.deps.broadcast.as_ref() else {
+        return;
+    };
+    if let Some(state) = server.deps.state.as_ref() {
+        let Some(member) = state.get_client(client_id) else {
+            return;
+        };
+        if state.presence_hidden(&member) {
+            server.broadcast_to_admins(
+                ROLE_RESYNC_DELIVERY,
+                &serde_json::json!({}),
+                &member.unique_id,
+                None,
+            );
+            return;
+        }
+    }
+    bc.broadcast_event(ROLE_RESYNC_DELIVERY, b"{}");
+}
+
+// --- Voice History & State Container ---
+
+#[derive(Debug, Default)]
+struct ClientVoiceHistory {
+    epoch: u64,
+    session_id: String,
+    points: Vec<VoiceHistoryPoint>,
+}
+
+/// Runtime state shared across voice handlers, telemetry, diagnostics, and
+/// per-packet authorization decisions.
+#[derive(Default)]
+pub struct VoiceState {
+    pub publisher_guard_mu: Mutex<()>,
+    pub connecting: VoiceConnecting,
+    talk_decisions: Mutex<HashMap<String, Option<TalkDecision>>>,
+    video_decisions: Mutex<HashMap<String, Option<TalkDecision>>>,
+    last_position_at: Mutex<HashMap<String, Instant>>,
+    voice_history: Mutex<HashMap<String, ClientVoiceHistory>>,
+}
+
+impl VoiceState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Removes per-client voice state on disconnect.
+    pub fn remove_client(&self, client_id: &str) {
+        self.connecting.forget(client_id);
+        self.talk_decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(client_id);
+        self.video_decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(client_id);
+        self.last_position_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(client_id);
+        self.voice_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(client_id);
+    }
+
+    /// Per-packet ingress pre-filter for microphone audio (`canTalk` in `voice.go`).
+    #[must_use]
+    pub fn can_talk(&self, server: &TcpServer, client_id: &str) -> bool {
+        let Some(client) = server.client_by_id(client_id) else {
+            return false;
+        };
+        if server.deps.authority.is_none() {
+            return false;
+        }
+        let Some(state) = server.deps.state.as_ref() else {
+            return false;
+        };
+        let Some(member) = state.get_client(client_id) else {
+            return false;
+        };
+        if member.channel_id <= 0
+            || member.server_muted
+            || client.rules_blocked()
+            || client.session_revoked()
+        {
+            return false;
+        }
+        let eval_res = server.role_evaluator();
+        let (allowed, err) = match &eval_res {
+            Ok(e) => (
+                e.evaluate(client.user_id(), member.channel_id, &Capability::SPEAK)
+                    .allowed,
+                None,
+            ),
+            Err(err) => (false, Some(err)),
+        };
+        let mut map = self
+            .talk_decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(client_id.to_string()).or_insert(None);
+        resolve_talk(slot, member.channel_id, allowed, err)
+    }
+
+    /// Per-packet ingress pre-filter for video tracks (`canPublishVideo` in `voice.go`).
+    #[must_use]
+    pub fn can_publish_video(&self, server: &TcpServer, client_id: &str) -> bool {
+        let Some(client) = server.client_by_id(client_id) else {
+            return false;
+        };
+        if server.deps.authority.is_none() {
+            return false;
+        }
+        let Some(state) = server.deps.state.as_ref() else {
+            return false;
+        };
+        let Some((channel_id, _)) = state.client_channel_state(client_id) else {
+            return false;
+        };
+        if channel_id <= 0 || client.rules_blocked() || client.session_revoked() {
+            return false;
+        }
+        let eval_res = server.role_evaluator();
+        let (allowed, err) = match &eval_res {
+            Ok(e) => (
+                e.evaluate(client.user_id(), channel_id, &Capability::SHARE_CAMERA)
+                    .allowed
+                    || e.evaluate(client.user_id(), channel_id, &Capability::SHARE_SCREEN)
+                        .allowed,
+                None,
+            ),
+            Err(err) => (false, Some(err)),
+        };
+        let mut map = self
+            .video_decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(client_id.to_string()).or_insert(None);
+        resolve_talk(slot, channel_id, allowed, err)
+    }
+
+    /// Router VAD callback updating state and emitting `speaking_changed` plus
+    /// directed `whisper` events (`onSpeakingChanged` in `voice.go`).
+    pub fn on_speaking_changed(
+        &self,
+        server: &TcpServer,
+        voice: Option<&dyn MediaVoiceBackend>,
+        client_id: &str,
+        speaking: bool,
+    ) {
+        let Some(state) = server.deps.state.as_ref() else {
+            return;
+        };
+        state.set_speaking(client_id, speaking);
+        let Some(member) = state.get_client(client_id) else {
+            return;
+        };
+        let speaking = member.is_speaking;
+        let targets = voice
+            .map(|v| v.whisper_targets(client_id))
+            .unwrap_or_default();
+        server.broadcast_event(
+            EVENT_SPEAKING_CHANGED,
+            &SpeakingEvent {
+                client_id: client_id.to_string(),
+                channel_id: member.channel_id,
+                speaking,
+                whisper: !targets.is_empty(),
+            },
+        );
+        if targets.is_empty() {
+            return;
+        }
+        let Some(bc) = server.deps.broadcast.as_ref() else {
+            return;
+        };
+        let (from_unique_id, from_nickname) = server
+            .client_by_id(client_id)
+            .map(|c| (c.unique_id(), c.nickname()))
+            .unwrap_or_default();
+        let ev = WhisperEvent {
+            channel_id: member.channel_id,
+            from_client_id: client_id.to_string(),
+            from_unique_id,
+            from_nickname,
+            speaking,
+        };
+        let Ok(payload) = event_envelope(EVENT_WHISPER, &ev) else {
+            return;
+        };
+        for target in targets {
+            if target == client_id {
+                continue;
+            }
+            let _ = bc.broadcast_to_client(&target, &payload);
+        }
+    }
+
+    fn allow_position(&self, client_id: &str, now: Instant) -> bool {
+        let mut map = self
+            .last_position_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(client_id)
+            .is_some_and(|&prev| now.saturating_duration_since(prev) < POSITION_UPDATE_MIN_INTERVAL)
+        {
+            return false;
+        }
+        map.insert(client_id.to_string(), now);
+        true
+    }
+
+    /// Appends one summarized telemetry point to the client's bounded history
+    /// (at most 60 samples and 5 minutes) (`retainVoiceHistory` in
+    /// `voice_diagnostics.go`).
+    pub fn retain_voice_history(
+        &self,
+        client_id: &str,
+        report: &VoiceTelemetry,
+        epoch: u64,
+        now: SystemTime,
+    ) {
+        let now_ms = system_time_millis(now);
+        let mut point = VoiceHistoryPoint {
+            observed_at: now_ms,
+            track_count: report.tracks.len() as i64,
+            rtt_ms: report.rtt_ms,
+            output_state: report.output_state.clone(),
+            ..Default::default()
+        };
+        let take_max = |cur: &mut Option<f64>, val: Option<f64>| {
+            if let Some(v) = val
+                && cur.is_none_or(|c| v > c)
+            {
+                *cur = Some(v);
+            }
+        };
+        for track in &report.tracks {
+            take_max(&mut point.loss_percent, track.loss_percent);
+            take_max(&mut point.discard_percent, track.discard_percent);
+            take_max(
+                &mut point.concealment_percent,
+                track.non_silent_concealment_percent,
+            );
+            take_max(&mut point.buffer_ms, track.buffer_ms);
+        }
+
+        let mut map = self.voice_history.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(client_id.to_string()).or_default();
+        if entry.epoch != epoch || entry.session_id != report.session_id {
+            entry.points.clear();
+        }
+        entry.epoch = epoch;
+        entry.session_id = report.session_id.clone();
+        entry
+            .points
+            .retain(|p| now_ms.saturating_sub(p.observed_at) <= VOICE_HISTORY_WINDOW_MS);
+        if entry.points.len() >= MAX_VOICE_HISTORY_POINTS {
+            let drop_n = entry.points.len() - (MAX_VOICE_HISTORY_POINTS - 1);
+            entry.points.drain(..drop_n);
+        }
+        entry.points.push(point);
+    }
+
+    /// Builds a correlated [`VoiceDiagnostics`] snapshot for `client`
+    /// (`voiceDiagnostics` in `voice_diagnostics.go`).
+    #[must_use]
+    pub fn voice_diagnostics(
+        &self,
+        server: &TcpServer,
+        voice: Option<&dyn MediaVoiceBackend>,
+        client: &Client,
+    ) -> Option<VoiceDiagnostics> {
+        let state = server.deps.state.as_ref()?;
+        if !client.is_authed() {
+            return None;
+        }
+        let cid = client.id();
+        let member = state.get_client(&cid)?;
+        let now = SystemTime::now();
+        let now_ms = system_time_millis(now);
+        let sample = client.overview_sample();
+        let ping_ms = if sample.rtt_known {
+            sample.rtt_ns / 1_000_000
+        } else {
+            -1
+        };
+        let mut result = VoiceDiagnostics {
+            client_version: client.client_version(),
+            server_version: server.server_short_version(),
+            observed_at: now_ms,
+            client_id: cid.clone(),
+            nickname: member.nickname,
+            channel_id: member.channel_id,
+            ping_ms,
+            client_report: None,
+            transport: None,
+            history: Vec::new(),
+            paths: Vec::new(),
+        };
+        if let (Some(report), Some(received_at)) =
+            (sample.voice_telemetry, sample.voice_telemetry_at)
+            && report.channel_id == member.channel_id
+            && sample.voice_telemetry_epoch == member.channel_epoch
+        {
+            let age = now
+                .duration_since(received_at)
+                .unwrap_or(Duration::ZERO)
+                .as_millis() as i64;
+            result.client_report = Some(VoiceClientReport {
+                received_at: system_time_millis(received_at),
+                age_ms: age,
+                stale: age > VOICE_REPORT_STALE_MS,
+                report,
+            });
+            if let Some(hist) = self
+                .voice_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cid)
+                && hist.epoch == member.channel_epoch
+            {
+                result.history = hist
+                    .points
+                    .iter()
+                    .filter(|p| now_ms.saturating_sub(p.observed_at) <= VOICE_HISTORY_WINDOW_MS)
+                    .cloned()
+                    .collect();
+            }
+        }
+        if let Some(v) = voice {
+            result.transport = v.voice_diagnostics(&cid);
+        }
+        correlate_voice_diagnostics(server, &mut result);
+        Some(result)
+    }
+}
+
+fn system_time_millis(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as i64
+}
+
+/// Correlates one voice media path against receiver track stats and publisher
+/// sender stats (`correlateVoicePath` in `voice_diagnostics.go`).
+#[must_use]
+pub fn correlate_voice_path(
+    receiver: Option<&VoiceReceiverDiagnostics>,
+    receiver_at: i64,
+    path: &VoiceMediaPath,
+    publisher: Option<&VoiceClientReport>,
+) -> VoiceCorrelatedPath {
+    let mut result = VoiceCorrelatedPath {
+        publisher_id: path.publisher_id.clone(),
+        slot: path.slot.clone(),
+        output_ssrc: path.output_ssrc,
+        ingress: path.ingress.clone(),
+        sender: None,
+        sender_age_ms: None,
+        receiver: None,
+        feedback: None,
+    };
+    if let (Some(recv), Some(ingress)) = (receiver, path.ingress.as_ref())
+        && recv.ssrc == Some(path.output_ssrc)
+        && receiver_at >= ingress.started_at
+    {
+        result.receiver = Some(recv.clone());
+    }
+    let Some(ingress) = path.ingress.as_ref() else {
+        return result;
+    };
+    if ingress.stale {
+        return result;
+    }
+    let Some(pub_report) = publisher else {
+        return result;
+    };
+    if pub_report.stale || pub_report.received_at < ingress.started_at {
+        return result;
+    }
+    for sender in &pub_report.report.senders {
+        if sender.ssrc == ingress.ssrc {
+            result.sender = Some(sender.clone());
+            result.sender_age_ms = Some(pub_report.age_ms);
+            break;
+        }
+    }
+    result
+}
+
+fn correlate_voice_diagnostics(server: &TcpServer, result: &mut VoiceDiagnostics) {
+    let Some(transport) = result.transport.as_ref() else {
+        return;
+    };
+    let state = server.deps.state.as_ref();
+    let now = SystemTime::now();
+    let mut paths = Vec::with_capacity(transport.paths.len());
+    for path in &transport.paths {
+        let mut receiver: Option<&VoiceReceiverDiagnostics> = None;
+        let mut receiver_at = 0i64;
+        if let Some(cr) = result.client_report.as_ref()
+            && !cr.stale
+        {
+            receiver_at = cr.received_at;
+            receiver = cr
+                .report
+                .tracks
+                .iter()
+                .find(|t| t.ssrc == Some(path.output_ssrc));
+        }
+        let publisher_report = server
+            .client_by_id(&path.publisher_id)
+            .zip(state.and_then(|s| s.get_client(&path.publisher_id)))
+            .and_then(|(pub_client, member)| {
+                let sample = pub_client.overview_sample();
+                let report = sample.voice_telemetry?;
+                let at = sample.voice_telemetry_at?;
+                if sample.voice_telemetry_epoch != member.channel_epoch
+                    || report.channel_id != member.channel_id
+                {
+                    return None;
+                }
+                let age = now.duration_since(at).unwrap_or(Duration::ZERO).as_millis() as i64;
+                Some(VoiceClientReport {
+                    received_at: system_time_millis(at),
+                    age_ms: age,
+                    stale: age > VOICE_REPORT_STALE_MS,
+                    report,
+                })
+            });
+        let mut correlated =
+            correlate_voice_path(receiver, receiver_at, path, publisher_report.as_ref());
+        if let Some(fb) = transport
+            .receiver_reports
+            .iter()
+            .find(|r| r.ssrc == path.output_ssrc && !r.stale)
+        {
+            correlated.feedback = Some(fb.clone());
+        }
+        paths.push(correlated);
+    }
+    result.paths = paths;
+}
+
+/// Evaluates an HTTP GET request for `/debug/voice`
+/// (`VoiceDiagnosticsHandler` in `voice_diagnostics.go`).
+#[must_use]
+pub fn handle_voice_diagnostics_http(
+    server: &TcpServer,
+    voice_state: &VoiceState,
+    voice: Option<&dyn MediaVoiceBackend>,
+    method: &str,
+    client_id_filter: &str,
+    nickname_filter: &str,
+) -> DiagnosticHttpResponse {
+    if method != "GET" {
+        return DiagnosticHttpResponse {
+            status: 405,
+            content_type: "text/plain; charset=utf-8",
+            allow: Some("GET"),
+            body: Vec::new(),
+        };
+    }
+    if client_id_filter.len() > 80
+        || nickname_filter.len() > 128
+        || (!client_id_filter.is_empty() && !nickname_filter.is_empty())
+    {
+        return DiagnosticHttpResponse {
+            status: 400,
+            content_type: "text/plain; charset=utf-8",
+            allow: None,
+            body: b"invalid diagnostic filter".to_vec(),
+        };
+    }
+    let clients: Vec<Arc<Client>> = if !client_id_filter.is_empty() {
+        server.client_by_id(client_id_filter).into_iter().collect()
+    } else {
+        let mut list: Vec<Arc<Client>> = server
+            .all_clients()
+            .into_iter()
+            .filter(|c| c.is_authed())
+            .collect();
+        list.sort_by_key(|c| c.id());
+        list
+    };
+
+    let mut results = Vec::new();
+    let mut truncated = false;
+    for client in clients {
+        let Some(diag) = voice_state.voice_diagnostics(server, voice, &client) else {
+            continue;
+        };
+        if !nickname_filter.is_empty() && !diag.nickname.eq_ignore_ascii_case(nickname_filter) {
+            continue;
+        }
+        if results.len() == MAX_VOICE_DIAGNOSTICS_CLIENTS {
+            truncated = true;
+            break;
+        }
+        results.push(diag);
+    }
+    if (!client_id_filter.is_empty() || !nickname_filter.is_empty()) && results.is_empty() {
+        return DiagnosticHttpResponse {
+            status: 404,
+            content_type: "text/plain; charset=utf-8",
+            allow: None,
+            body: b"client not found".to_vec(),
+        };
+    }
+
+    // Encode each `VoiceDiagnostics` using its canonical wire JSON encoder.
+    let mut items = Vec::with_capacity(results.len());
+    for diag in &results {
+        let mut raw = Vec::new();
+        if diag.wire_encode(&mut raw).is_ok()
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+        {
+            items.push(val);
+        }
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "clients": items,
+        "truncated": truncated,
+    }))
+    .unwrap_or_default();
+    DiagnosticHttpResponse {
+        status: 200,
+        content_type: "application/json",
+        allow: None,
+        body,
+    }
+}
+
+// --- Signaling & Control Handlers ---
+
+/// Handles `MsgWebRTCOffer` (browser and native peer) (`handleWebRTCOffer` in
+/// `voice.go` and `handleNativeOffer` in `native_peer.go`).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_webrtc_offer(
+    server: &Arc<TcpServer>,
+    voice: Option<&Arc<dyn MediaVoiceBackend>>,
+    voice_state: &VoiceState,
+    e2ee: &MediaE2eeConfig,
+    seats: &MediaSeats,
+    client: &Arc<Client>,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: WebRTCOffer = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(err) => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("malformed webrtc_offer: {err}"),
+                )
+                .await;
+        }
+    };
+    let Some(voice) = voice else {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "voice backend unavailable",
+            )
+            .await;
+    };
+    if !msg.peer.is_empty() {
+        return handle_native_offer(server, voice, e2ee, client, origin, msg).await;
+    }
+    if let Some(reason) = e2ee.offer_rejection(server, client, &msg) {
+        return server
+            .send_error_for(client, origin, ERR_CODE_PERMISSION_DENIED, &reason)
+            .await;
+    }
+
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::CONNECT,
+        true,
+        false,
+        |evaluator, channel_id| async move {
+            let Some(undo) = seats.take_media_seat(e2ee, server, client, channel_id) else {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        &MediaE2eeChannelFull.to_string(),
+                    )
+                    .await;
+            };
+            if let Some(ref eval) = evaluator {
+                refresh_role_publishers(
+                    server,
+                    voice.as_ref(),
+                    &voice_state.publisher_guard_mu,
+                    eval,
+                );
+            }
+            let (answered, res) =
+                apply_webrtc_offer(server, voice.as_ref(), e2ee, client, origin, &msg).await;
+            if !answered {
+                undo.undo();
+            }
+            res
+        },
+    )
+    .await
+}
+
+async fn apply_webrtc_offer(
+    server: &Arc<TcpServer>,
+    voice: &dyn MediaVoiceBackend,
+    e2ee: &MediaE2eeConfig,
+    client: &Arc<Client>,
+    origin: MessageType,
+    msg: &WebRTCOffer,
+) -> (bool, Result<(), DispatchError>) {
+    let cid = client.id();
+    let mut slots = HashMap::with_capacity(msg.tracks.len());
+    for t in &msg.tracks {
+        if !t.track_id.is_empty() {
+            slots.insert(t.track_id.clone(), t.slot.clone());
+        }
+    }
+    voice.declare_track_slots(&cid, &slots);
+
+    let on_candidate = make_ice_candidate_callback(server, client, "");
+    let offer_res = voice.handle_offer(&cid, &msg.sdp, Some(on_candidate));
+
+    // Reconcile sharing state even after a failed rebuild.
+    let sharing = voice
+        .video_publications(&cid)
+        .iter()
+        .any(|s| s.publisher_id == cid && s.slot == SLOT_SCREEN);
+    if let Some(state) = server.deps.state.as_ref() {
+        state.set_sharing(&cid, sharing);
+    }
+
+    match offer_res {
+        Ok(answer) => {
+            let res = server
+                .write_message(
+                    client,
+                    MSG_WEBRTC_ANSWER,
+                    &WebRTCAnswer {
+                        sdp: answer,
+                        peer: String::new(),
+                    },
+                )
+                .await;
+            if res.is_err() {
+                return (false, res);
+            }
+            e2ee.announce_media_device(server, client);
+            (true, Ok(()))
+        }
+        Err(VoiceBackendError::OfferCollision) => (
+            false,
+            server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    &PeerError::OfferCollision.to_string(),
+                )
+                .await,
+        ),
+        Err(VoiceBackendError::PeerReset) => {
+            tracing::warn!(client_id = %cid, "webrtc offer failed with peer reset");
+            (
+                false,
+                Err(DispatchError::Protocol(
+                    PeerError::PeerReset(String::new()).to_string(),
+                )),
+            )
+        }
+        Err(err) => {
+            tracing::warn!(client_id = %cid, error = %err, "webrtc offer failed");
+            (
+                false,
+                server
+                    .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "webrtc offer failed")
+                    .await,
+            )
+        }
+    }
+}
+
+async fn handle_native_offer(
+    server: &Arc<TcpServer>,
+    voice: &Arc<dyn MediaVoiceBackend>,
+    e2ee: &MediaE2eeConfig,
+    client: &Arc<Client>,
+    origin: MessageType,
+    msg: WebRTCOffer,
+) -> Result<(), DispatchError> {
+    if !voice.supports_native_peer() || msg.peer != PEER_NATIVE {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_MALFORMED,
+                "webrtc_offer for an unknown peer",
+            )
+            .await;
+    }
+    let cid = client.id();
+    if msg.sdp.is_empty() {
+        let _ = voice.close_native_peer(&cid);
+        return Ok(());
+    }
+    if let Some(reason) = e2ee.offer_rejection(server, client, &msg) {
+        return server
+            .send_error_for(client, origin, ERR_CODE_PERMISSION_DENIED, &reason)
+            .await;
+    }
+
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::SHARE_SCREEN,
+        true,
+        false,
+        |_eval, _channel_id| async move {
+            let mut slots = HashMap::with_capacity(msg.tracks.len());
+            for t in &msg.tracks {
+                if !t.track_id.is_empty() {
+                    slots.insert(t.track_id.clone(), t.slot.clone());
+                }
+            }
+            let on_candidate = make_ice_candidate_callback(server, client, PEER_NATIVE);
+            match voice.handle_native_offer(&cid, &msg.sdp, &slots, Some(on_candidate)) {
+                Ok(answer) => {
+                    server
+                        .write_message(
+                            client,
+                            MSG_WEBRTC_ANSWER,
+                            &WebRTCAnswer {
+                                sdp: answer,
+                                peer: PEER_NATIVE.to_string(),
+                            },
+                        )
+                        .await
+                }
+                Err(VoiceBackendError::NativeSlot(err_msg)) => {
+                    server
+                        .send_error_for(client, origin, ERR_CODE_MALFORMED, &err_msg)
+                        .await
+                }
+                Err(VoiceBackendError::NoPeer) => {
+                    server
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "the native media peer needs an established voice session",
+                        )
+                        .await
+                }
+                Err(err) => {
+                    if matches!(err, VoiceBackendError::PeerReset) {
+                        let _ = voice.close_native_peer(&cid);
+                    }
+                    tracing::warn!(client_id = %cid, error = %err, "native webrtc offer failed");
+                    server
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "native webrtc offer failed",
+                        )
+                        .await
+                }
+            }
+        },
+    )
+    .await
+}
+
+fn make_ice_candidate_callback(
+    server: &Arc<TcpServer>,
+    client: &Arc<Client>,
+    peer_label: &'static str,
+) -> LocalCandidateCallback {
+    let srv_weak = Arc::downgrade(server);
+    let client_weak = Arc::downgrade(client);
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
+    Arc::new(move |candidate: &str, sdp_mid: &str, mline_index: u16| {
+        let (Some(srv), Some(c), Some(handle)) = (
+            srv_weak.upgrade(),
+            client_weak.upgrade(),
+            rt_handle.as_ref(),
+        ) else {
+            return;
+        };
+        let msg = IceCandidate {
+            candidate: candidate.to_string(),
+            sdp_mid: sdp_mid.to_string(),
+            sdp_mline_index: mline_index,
+            peer: peer_label.to_string(),
+        };
+        handle.spawn(async move {
+            let _ = write_voice_signal(&srv, &c, MSG_ICE_CANDIDATE, &msg).await;
+        });
+    })
+}
+
+/// Handles `MsgWebRTCAnswer` (`handleWebRTCAnswer` in `voice.go`).
+pub async fn handle_webrtc_answer(
+    server: &TcpServer,
+    voice: Option<&dyn MediaVoiceBackend>,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: WebRTCAnswer = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(err) => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("malformed webrtc_answer: {err}"),
+                )
+                .await;
+        }
+    };
+    let Some(voice) = voice else {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "voice backend unavailable",
+            )
+            .await;
+    };
+    if !msg.peer.is_empty() {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_MALFORMED,
+                "webrtc_answer for an unknown peer",
+            )
+            .await;
+    }
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::CONNECT,
+        true,
+        true,
+        |_eval, _ch| async move {
+            if voice.handle_answer(&client.id(), &msg.sdp).is_err() {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_NOT_FOUND,
+                        "webrtc answer failed: no active session",
+                    )
+                    .await;
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Handles `MsgICECandidate` (`handleICECandidate` in `voice.go`).
+pub async fn handle_ice_candidate(
+    server: &TcpServer,
+    voice: Option<&dyn MediaVoiceBackend>,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: IceCandidate = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(err) => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("malformed ice_candidate: {err}"),
+                )
+                .await;
+        }
+    };
+    let Some(voice) = voice else {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "voice backend unavailable",
+            )
+            .await;
+    };
+    let peer_id = if msg.peer == PEER_NATIVE && voice.supports_native_peer() {
+        native_peer_id(&client.id())
+    } else if !msg.peer.is_empty() {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_MALFORMED,
+                "ice_candidate for an unknown peer",
+            )
+            .await;
+    } else {
+        client.id()
+    };
+
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::CONNECT,
+        true,
+        true,
+        |_eval, _ch| async move {
+            if let Err(err) =
+                voice.add_ice_candidate(&peer_id, &msg.candidate, &msg.sdp_mid, msg.sdp_mline_index)
+            {
+                tracing::debug!(client_id = %client.id(), error = %err, "ice candidate rejected");
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Handles `MsgWhisperSet` (`handleWhisperSet` in `voice.go` + `roleWhisperSet`
+/// in `role_media_controls.go`).
+pub async fn handle_whisper_set(
+    server: &TcpServer,
+    voice: Option<&dyn MediaVoiceBackend>,
+    voice_state: &VoiceState,
+    e2ee: &MediaE2eeConfig,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: WhisperSet = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(err) => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("malformed whisper_set: {err}"),
+                )
+                .await;
+        }
+    };
+    if msg.unique_ids.len() > MAX_WHISPER_TARGETS || msg.channel_ids.len() > MAX_WHISPER_TARGETS {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_MALFORMED,
+                "too many whisper targets",
+            )
+            .await;
+    }
+    let Some(voice) = voice else {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "voice backend unavailable",
+            )
+            .await;
+    };
+    if msg.active && e2ee.required() {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_PERMISSION_DENIED,
+                &media_e2ee_error(
+                    MEDIA_E2EE_REASON_WHISPER,
+                    "whisper is unavailable while channel media is end-to-end encrypted",
+                ),
+            )
+            .await;
+    }
+
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::WHISPER,
+        msg.active,
+        false,
+        |evaluator, source_channel| async move {
+            if let Some(ref eval) = evaluator {
+                refresh_role_publishers(server, voice, &voice_state.publisher_guard_mu, eval);
+            }
+            if !msg.active {
+                voice.set_whisper(&client.id(), &[], &[], false);
+                return acknowledge_media_control(
+                    server,
+                    client,
+                    msg.ack_requested,
+                    MediaControlSaved {
+                        operation: MSG_WHISPER_SET,
+                        active: msg.active,
+                        unique_ids: msg.unique_ids,
+                        channel_ids: msg.channel_ids,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            }
+            let Some(state) = server.deps.state.as_ref() else {
+                return server
+                    .send_role_error(client, origin, AuthzError::Unavailable(None))
+                    .await;
+            };
+            let mut client_ids = Vec::with_capacity(msg.unique_ids.len());
+            for uid in &msg.unique_ids {
+                let mut picked: Option<Arc<Client>> = None;
+                for target in server.all_clients() {
+                    if !target.is_authed() || target.unique_id() != *uid || target.rules_blocked() {
+                        continue;
+                    }
+                    if let Some(ref eval) = evaluator
+                        && !server.role_poke_target_visible(eval, client, &target.id())
+                    {
+                        continue;
+                    }
+                    let Some((dest, _)) = state.client_channel_state(&target.id()) else {
+                        continue;
+                    };
+                    if dest <= 0 {
+                        continue;
+                    }
+                    if let Some(ref eval) = evaluator {
+                        let can_whisper_dest = eval
+                            .evaluate(client.user_id(), dest, &Capability::WHISPER)
+                            .allowed;
+                        let target_connect = eval
+                            .evaluate(target.user_id(), dest, &Capability::CONNECT)
+                            .allowed;
+                        let target_view_src = eval
+                            .evaluate(target.user_id(), source_channel, &Capability::VIEW_CHANNEL)
+                            .allowed;
+                        if !can_whisper_dest || !target_connect || !target_view_src {
+                            continue;
+                        }
+                    }
+                    picked = Some(target);
+                    break;
+                }
+                let Some(target) = picked else {
+                    return server
+                        .send_role_error(client, origin, AuthzError::RoleForbidden)
+                        .await;
+                };
+                client_ids.push(target.id());
+            }
+            for &dest in &msg.channel_ids {
+                if dest <= 0 || state.get_channel(dest).is_none() {
+                    return server
+                        .send_role_error(client, origin, AuthzError::RoleForbidden)
+                        .await;
+                }
+                if let Some(ref eval) = evaluator
+                    && !eval
+                        .evaluate(client.user_id(), dest, &Capability::WHISPER)
+                        .allowed
+                {
+                    return server
+                        .send_role_error(client, origin, AuthzError::RoleForbidden)
+                        .await;
+                }
+            }
+            let cid_refs: Vec<&str> = client_ids.iter().map(String::as_str).collect();
+            voice.set_whisper(&client.id(), &cid_refs, &msg.channel_ids, true);
+            acknowledge_media_control(
+                server,
+                client,
+                msg.ack_requested,
+                MediaControlSaved {
+                    operation: MSG_WHISPER_SET,
+                    active: msg.active,
+                    unique_ids: msg.unique_ids,
+                    channel_ids: msg.channel_ids,
+                    ..Default::default()
+                },
+            )
+            .await
+        },
+    )
+    .await
+}
+
+/// Handles `MsgPositionUpdate` (`handlePositionUpdate` in `voice.go` +
+/// `rolePositionUpdate` in `role_media_controls.go`).
+pub async fn handle_position_update(
+    server: &TcpServer,
+    voice_state: &VoiceState,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: PositionUpdate = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(err) => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("malformed position_update: {err}"),
+                )
+                .await;
+        }
+    };
+    if server.deps.state.is_none() || server.deps.broadcast.is_none() {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "state backend unavailable",
+            )
+            .await;
+    }
+    if msg.channel_id <= 0 || !msg.valid_position() {
+        return server
+            .send_error_for(client, origin, ERR_CODE_MALFORMED, "invalid position")
+            .await;
+    }
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::CONNECT,
+        true,
+        true,
+        |_eval, channel_id| async move {
+            if msg.channel_id != channel_id {
+                return Ok(());
+            }
+            if !voice_state.allow_position(&client.id(), Instant::now()) {
+                return Ok(());
+            }
+            let payload = event_envelope(
+                EVENT_POSITION,
+                &PositionEvent {
+                    context: msg.context,
+                    channel_id,
+                    client_id: client.id(),
+                    x: msg.x,
+                    y: msg.y,
+                    z: msg.z,
+                },
+            )
+            .map_err(|e| DispatchError::Protocol(e.to_string()))?;
+            if let Some(bc) = server.deps.broadcast.as_ref() {
+                bc.broadcast_to_channel(channel_id, &payload);
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Handles `MsgPrioritySpeaker` (`handlePrioritySpeaker` in `voice.go` +
+/// `rolePrioritySpeaker` in `role_media_controls.go`).
+pub async fn handle_priority_speaker(
+    server: &TcpServer,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: PrioritySpeaker = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(err) => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("malformed priority_speaker: {err}"),
+                )
+                .await;
+        }
+    };
+    if server.deps.state.is_none() {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "state backend unavailable",
+            )
+            .await;
+    }
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::PRIORITY_SPEAKER,
+        msg.active,
+        false,
+        |_eval, channel_id| async move {
+            if let Some(state) = server.deps.state.as_ref() {
+                state.set_priority_speaker(&client.id(), msg.active);
+            }
+            server.broadcast_event(
+                EVENT_PRIORITY_SPEAKER_CHANGED,
+                &PrioritySpeakerEvent {
+                    client_id: client.id(),
+                    channel_id,
+                    active: msg.active,
+                },
+            );
+            acknowledge_media_control(
+                server,
+                client,
+                msg.ack_requested,
+                MediaControlSaved {
+                    operation: MSG_PRIORITY_SPEAKER,
+                    active: msg.active,
+                    ..Default::default()
+                },
+            )
+            .await
+        },
+    )
+    .await
+}
+
+/// Handles `MsgScreenShare` (`roleScreenShare` in `role_media_controls.go`).
+pub async fn handle_screen_share(
+    server: &TcpServer,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: ScreenShare = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(err) => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("malformed screen_share: {err}"),
+                )
+                .await;
+        }
+    };
+    if server.deps.state.is_none() {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "state backend unavailable",
+            )
+            .await;
+    }
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::SHARE_SCREEN,
+        msg.active,
+        false,
+        |_eval, channel_id| async move {
+            if let Some(state) = server.deps.state.as_ref() {
+                state.set_sharing(&client.id(), msg.active);
+            }
+            let payload = event_envelope(
+                EVENT_SCREENSHARE_CHANGED,
+                &ScreenshareEvent {
+                    client_id: client.id(),
+                    channel_id,
+                    active: msg.active,
+                    max_height: msg.max_height,
+                },
+            )
+            .map_err(|e| DispatchError::Protocol(e.to_string()))?;
+            if let Some(bc) = server.deps.broadcast.as_ref() {
+                bc.broadcast_to_channel(channel_id, &payload);
+            }
+            acknowledge_media_control(
+                server,
+                client,
+                msg.ack_requested,
+                MediaControlSaved {
+                    operation: MSG_SCREEN_SHARE,
+                    active: msg.active,
+                    max_height: msg.max_height,
+                    ..Default::default()
+                },
+            )
+            .await
+        },
+    )
+    .await
+}
+
+/// Handles `MsgVideoQuality` (`handleVideoQuality` in `voice.go`).
+pub async fn handle_video_quality(
+    server: &TcpServer,
+    voice: Option<&dyn MediaVoiceBackend>,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: VideoQuality = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(err) => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("malformed video_quality: {err}"),
+                )
+                .await;
+        }
+    };
+    let Some(voice) = voice else {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "voice backend unavailable",
+            )
+            .await;
+    };
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::CONNECT,
+        true,
+        true,
+        |_eval, _ch| async move {
+            let res = if !msg.publisher_id.is_empty()
+                || !msg.slot.is_empty()
+                || msg.generation != 0
+                || msg.session != 0
+            {
+                voice.set_stream_video_quality(
+                    &client.id(),
+                    &msg.publisher_id,
+                    &msg.slot,
+                    msg.generation,
+                    msg.session,
+                    &msg.quality,
+                )
+            } else {
+                voice.set_video_quality(&client.id(), &msg.quality)
+            };
+            if let Err(err) = res {
+                return server
+                    .send_error_for(client, origin, ERR_CODE_MALFORMED, &err)
+                    .await;
+            }
+            acknowledge_media_control(
+                server,
+                client,
+                msg.ack_requested,
+                MediaControlSaved {
+                    operation: MSG_VIDEO_QUALITY,
+                    quality: msg.quality,
+                    publisher_id: msg.publisher_id,
+                    slot: msg.slot,
+                    generation: msg.generation,
+                    session: msg.session,
+                    ..Default::default()
+                },
+            )
+            .await
+        },
+    )
+    .await
+}
+
+/// Handles `MsgRecordingControl` (`handleRecordingControl` in `voice.go` +
+/// `recording_notice.go`).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_recording_control(
+    server: &Arc<TcpServer>,
+    voice_available: bool,
+    recorder: Option<&Arc<dyn MediaRecorderBackend>>,
+    channel_lifecycle: Option<&Arc<dyn ChannelLifecycleBackend>>,
+    recordings: &RecordingNoticeManager,
+    e2ee: &MediaE2eeConfig,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: RecordingControl = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(err) => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("malformed recording_control: {err}"),
+                )
+                .await;
+        }
+    };
+    let Some(recorder) = recorder else {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "recording backend unavailable",
+            )
+            .await;
+    };
+    if !voice_available {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "recording backend unavailable",
+            )
+            .await;
+    }
+
+    let evaluator =
+        match server.require_role_access(client, msg.channel_id, &Capability::RECORD_CHANNEL) {
+            Ok(e) => e,
+            Err(err) => return server.send_role_error(client, origin, err).await,
+        };
+    if msg.channel_id <= 0 || client.user_id() <= 0 || client.rules_blocked() {
+        return server
+            .send_role_error(client, origin, AuthzError::RoleForbidden)
+            .await;
+    }
+    let _rec_guard = recordings.lock_handle().lock().await;
+    match msg.action.as_str() {
+        "start" => {
+            if e2ee.required() {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        &media_e2ee_error(
+                            MEDIA_E2EE_REASON_RECORDING,
+                            "server recording is disabled because channel media is end-to-end encrypted",
+                        ),
+                    )
+                    .await;
+            }
+            if let Some(lc) = channel_lifecycle {
+                if !lc.channel_exists(msg.channel_id).await {
+                    return server
+                        .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
+                        .await;
+                }
+            } else if server.deps.channels.is_none() {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_UNAVAILABLE,
+                        "channel backend unavailable",
+                    )
+                    .await;
+            } else if server
+                .deps
+                .state
+                .as_ref()
+                .and_then(|s| s.get_channel(msg.channel_id))
+                .is_none()
+            {
+                return server
+                    .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
+                    .await;
+            }
+            let started = match recorder.start(msg.channel_id).await {
+                Ok(s) => s,
+                Err(_) => {
+                    return server
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "recording start failed",
+                        )
+                        .await;
+                }
+            };
+            recordings
+                .start_notice(server, msg.channel_id, client.unique_id(), started.done)
+                .await;
+            recordings.set_owner(msg.channel_id, client.user_id());
+            tracing::info!(
+                client_id = %client.id(),
+                channel_id = msg.channel_id,
+                output = %started.file_path,
+                "recording started"
+            );
+            Ok(())
+        }
+        "stop" => {
+            if let Some(owner) = recordings.owner(msg.channel_id)
+                && owner != client.user_id()
+                && !evaluator.can_manage_member(client.user_id(), owner)
+            {
+                return server
+                    .send_role_error(client, origin, AuthzError::RoleForbidden)
+                    .await;
+            }
+            if recorder.stop(msg.channel_id).is_err() {
+                return server
+                    .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "recording stop failed")
+                    .await;
+            }
+            recordings.set_stop_actor(msg.channel_id, client.unique_id());
+            recordings.finish_notice(server, msg.channel_id, None).await;
+            recordings.clear_owner(msg.channel_id);
+            tracing::info!(
+                client_id = %client.id(),
+                channel_id = msg.channel_id,
+                "recording stopped"
+            );
+            Ok(())
+        }
+        other => {
+            server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    &format!("unknown recording action: {other}"),
+                )
+                .await
+        }
+    }
+}
+
+/// Handles `MsgAudioStateSet` (`handleAudioStateSet` in `audio_state.go`).
+pub async fn handle_audio_state_set(
+    server: &TcpServer,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let msg: AudioStateSet = match decode(Some(frame)) {
+        Ok(m) => m,
+        Err(_) => {
+            return server
+                .send_error_for(client, origin, ERR_CODE_MALFORMED, "malformed audio state")
+                .await;
+        }
+    };
+    let Some(state) = server.deps.state.as_ref() else {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_UNAVAILABLE,
+                "state backend unavailable",
+            )
+            .await;
+    };
+    if server.deps.authority.is_some()
+        && let Err(err) = server.require_role_session(client)
+    {
+        return server.send_role_error(client, origin, err).await;
+    }
+    let _meta = server.role_metadata_mu.lock().await;
+    let _action = client.lock_role_action().await;
+    let muted = msg.muted || msg.deafened;
+    let (changed, ok) = state.set_audio_state(&client.id(), muted, msg.deafened);
+    if !ok {
+        return server
+            .send_metadata_error_for(client, origin, ERR_CODE_UNAVAILABLE, "session unavailable")
+            .await;
+    }
+    let saved = AudioStateSaved {
+        client_id: client.id(),
+        muted,
+        deafened: msg.deafened,
+    };
+    if changed {
+        server.broadcast_event(
+            EVENT_AUDIO_STATE_CHANGED,
+            &serde_json::json!({
+                "client_id": saved.client_id,
+                "muted": saved.muted,
+                "deafened": saved.deafened,
+            }),
+        );
+    }
+    server
+        .write_metadata_reply(client, MSG_AUDIO_STATE_SAVED, &saved)
+        .await
+}
+
+/// Handles `MsgVoiceTelemetry` (`handleVoiceTelemetry` in `voice_diagnostics.go`).
+pub async fn handle_voice_telemetry(
+    server: &TcpServer,
+    voice_state: &VoiceState,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let report: VoiceTelemetry = if frame.payload.len() > MAX_VOICE_TELEMETRY_BYTES {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_MALFORMED,
+                "invalid voice diagnostics",
+            )
+            .await;
+    } else {
+        match decode::<VoiceTelemetry>(Some(frame)) {
+            Ok(r) if r.valid() => r,
+            _ => {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_MALFORMED,
+                        "invalid voice diagnostics",
+                    )
+                    .await;
+            }
+        }
+    };
+
+    with_role_channel_lease(
+        server,
+        client,
+        origin,
+        &Capability::CONNECT,
+        true,
+        true,
+        |_eval, channel_id| async move {
+            if channel_id != report.channel_id {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_CONFLICT,
+                        "voice diagnostics channel changed",
+                    )
+                    .await;
+            }
+            let Some(state) = server.deps.state.as_ref() else {
+                return Ok(());
+            };
+            let Some(member) = state.get_client(&client.id()) else {
+                return Ok(());
+            };
+            let sample = client.overview_sample();
+            if sample.voice_telemetry_epoch == member.channel_epoch
+                && sample
+                    .voice_telemetry_at
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|e| e < VOICE_TELEMETRY_MIN_INTERVAL)
+            {
+                return Ok(());
+            }
+            let now = SystemTime::now();
+            voice_state.retain_voice_history(&client.id(), &report, member.channel_epoch, now);
+            client.set_voice_telemetry(report, member.channel_epoch, now);
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Handles `MsgVoiceQueueRequest` (`handleVoiceQueue` in `voice_queue.go`).
+pub async fn handle_voice_queue(
+    server: &TcpServer,
+    client: &Client,
+    origin: MessageType,
+    frame: &Frame,
+) -> Result<(), DispatchError> {
+    let request: VoiceQueueRequest = match decode::<VoiceQueueRequest>(Some(frame)) {
+        Ok(r)
+            if r.channel_id > 0
+                && matches!(r.action.as_str(), "raise" | "lower" | "next" | "clear") =>
+        {
+            r
+        }
+        _ => {
+            return server
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "invalid voice queue action",
+                )
+                .await;
+        }
+    };
+    let Some(state) = server.deps.state.as_ref() else {
+        return server
+            .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "state unavailable")
+            .await;
+    };
+    let evaluator = match server.require_role_session(client) {
+        Ok(e) => e,
+        Err(err) => return server.send_role_error(client, origin, err).await,
+    };
+
+    let _meta = server.role_metadata_mu.lock().await;
+    let cid = client.id();
+    let uid = client.unique_id();
+    let Some(self_member) = state.get_client(&cid) else {
+        return server
+            .send_metadata_error_for(
+                client,
+                origin,
+                ERR_CODE_PERMISSION_DENIED,
+                "join this voice channel first",
+            )
+            .await;
+    };
+    if self_member.channel_id != request.channel_id
+        || !evaluator
+            .evaluate(client.user_id(), request.channel_id, &Capability::CONNECT)
+            .allowed
+    {
+        return server
+            .send_metadata_error_for(
+                client,
+                origin,
+                ERR_CODE_PERMISSION_DENIED,
+                "join this voice channel first",
+            )
+            .await;
+    }
+
+    let target = if request.client_id.is_empty() {
+        cid.clone()
+    } else {
+        request.client_id.clone()
+    };
+    let moderating = request.action == "next" || request.action == "clear" || target != cid;
+    let can_mute = evaluator
+        .evaluate(
+            client.user_id(),
+            request.channel_id,
+            &Capability::MUTE_MEMBERS,
+        )
+        .allowed;
+    if (request.action == "raise" && target != cid) || (moderating && !can_mute) {
+        return server
+            .send_metadata_error_for(
+                client,
+                origin,
+                ERR_CODE_PERMISSION_DENIED,
+                "queue moderation requires Mute members",
+            )
+            .await;
+    }
+
+    let can_view_conn = evaluator
+        .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
+        .allowed;
+    if target != cid && request.action == "lower" {
+        let Some(member) = state.get_client(&target) else {
+            return server
+                .send_metadata_error_for(client, origin, ERR_CODE_NOT_FOUND, "member not found")
+                .await;
+        };
+        if member.channel_id != request.channel_id
+            || (member.status == "invisible" && member.unique_id != uid && !can_view_conn)
+        {
+            return server
+                .send_metadata_error_for(client, origin, ERR_CODE_NOT_FOUND, "member not found")
+                .await;
+        }
+    }
+
+    let members = state.channel_members(request.channel_id);
+    let mut first_id = String::new();
+    let mut first_order = 0u64;
+    if request.action == "next" {
+        for member in &members {
+            if member.hand_raised_order > 0
+                && (first_order == 0 || member.hand_raised_order < first_order)
+            {
+                first_id = member.client_id.clone();
+                first_order = member.hand_raised_order;
+            }
+        }
+    }
+    for member in &members {
+        if member.client_id == cid {
+            continue;
+        }
+        let affected = (request.action == "lower" && member.client_id == target)
+            || (request.action == "clear" && (member.hand_raised_order > 0 || member.hand_called))
+            || (request.action == "next"
+                && !first_id.is_empty()
+                && (member.client_id == first_id || member.hand_called));
+        if affected
+            && (!evaluator.can_manage_member(client.user_id(), member.user_id)
+                || (member.status == "invisible" && member.unique_id != uid && !can_view_conn))
+        {
+            return server
+                .send_metadata_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_PERMISSION_DENIED,
+                    "queue moderation denied",
+                )
+                .await;
+        }
+    }
+
+    let mut chosen = match state.update_voice_queue(request.channel_id, &target, &request.action) {
+        Ok(c) => c,
+        Err(_) => {
+            return server
+                .send_metadata_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_NOT_FOUND,
+                    "voice queue member unavailable",
+                )
+                .await;
+        }
+    };
+
+    let after_members = state.channel_members(request.channel_id);
+    if !same_voice_queue(&members, &after_members, request.channel_id) {
+        let actor_hidden = state
+            .get_client(&cid)
+            .is_some_and(|a| state.presence_hidden(&a));
+        if actor_hidden && request.action != "clear" {
+            server.broadcast_to_admins(
+                EVENT_VOICE_QUEUE_CHANGED,
+                &serde_json::json!({}),
+                &uid,
+                Some(&evaluator),
+            );
+        } else {
+            server.broadcast_event(EVENT_VOICE_QUEUE_CHANGED, &serde_json::json!({}));
+        }
+    }
+
+    if moderating && let Some(audit) = server.deps.audit.as_ref() {
+        let detail = format!("action={}", request.action);
+        audit
+            .audit_scoped(
+                &uid,
+                "voice_queue_moderated",
+                &target,
+                &detail,
+                &[request.channel_id],
+            )
+            .await;
+    }
+
+    // A moderation acknowledgement must not disclose an invisible next speaker.
+    if request.action == "next" || request.action == "clear" {
+        chosen.clear();
+    }
+    server
+        .write_metadata_reply(
+            client,
+            MSG_VOICE_QUEUE_RESULT,
+            &VoiceQueueResult {
+                channel_id: request.channel_id,
+                action: request.action,
+                client_id: chosen,
+            },
+        )
+        .await
+}
+
+/// Reports whether the voice queue state of `channel_id`'s members is identical
+/// in `before` and `after` (`sameVoiceQueue` in `voice_queue.go`).
+#[must_use]
+pub fn same_voice_queue(before: &[StateClient], after: &[StateClient], channel_id: i64) -> bool {
+    fn extract(list: &[StateClient], channel_id: i64) -> HashMap<&str, (u64, bool)> {
+        list.iter()
+            .filter(|m| m.channel_id == channel_id)
+            .map(|m| (m.client_id.as_str(), (m.hand_raised_order, m.hand_called)))
+            .collect()
+    }
+    extract(before, channel_id) == extract(after, channel_id)
+}
