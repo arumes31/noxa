@@ -1,0 +1,11 @@
+[package]
+name = "noxa-client-internal-wintoast"
+description = "Windows Action Center toast notifications and activation metadata (port of client/internal/wintoast)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

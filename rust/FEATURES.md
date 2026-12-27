@@ -58,7 +58,7 @@ Note: most of `docs/` is git-ignored in this repository (`/docs/*` in `.gitignor
 | Text chat | `CHAT` | 66 |
 | Direct messages, private groups and message encryption | `DM` | 40 |
 | Voice | `VOICE` | 38 |
-| Video, camera and screen share | `VID` | 37 |
+| Video, camera and screen share | `VID` | 39 |
 | Streams and watching | `STRM` | 24 |
 | Studio (desktop only) | `STUDIO` | 12 |
 | Private calls | `CALL` | 14 |
@@ -70,7 +70,7 @@ Note: most of `docs/` is git-ignored in this repository (`/docs/*` in `.gitignor
 | Administration and server operation | `ADMIN` | 35 |
 | Integrations, bots and webhooks | `INTG` | 19 |
 | Settings | `SET` | 21 |
-| Desktop integration | `DESK` | 30 |
+| Desktop integration | `DESK` | 31 |
 | Updater | `UPD` | 30 |
 | Accessibility and keyboard | `A11Y` | 16 |
 | Diagnostics | `DIAG` | 17 |
@@ -80,21 +80,21 @@ Note: most of `docs/` is git-ignored in this repository (`/docs/*` in `.gitignor
 | Speech | `SPCH` | 45 |
 | Start, login and screens before the main window | `START` | 19 |
 | Screens and dialogs | `SCR` | 107 |
-| Desktop client settings, one by one | `OPT` | 354 |
+| Desktop client settings, one by one | `OPT` | 356 |
 | Mobile settings, one by one | `MOPT` | 84 |
 | Server options, one by one | `SOPT` | 264 |
 | Themes and appearance | `THEME` | 33 |
 | Protocol and API surface, one by one | `API` | 584 |
-| **Total** | | **2424** |
+| **Total** | | **2429** |
 
 | Layer | Features |
 | --- | ---: |
 | server | 534 |
-| client core | 921 |
-| client media | 175 |
-| desktop UI | 590 |
+| client core | 923 |
+| client media | 177 |
+| desktop UI | 591 |
 | mobile | 204 |
-| **Total** | **2424** |
+| **Total** | **2429** |
 
 
 ## Accounts and identities
@@ -431,6 +431,8 @@ Note: most of `docs/` is git-ignored in this repository (`/docs/*` in `.gitignor
 | VID-035 | Remote ICE policy and allowed remote networks for media | `internal/webrtc/remote_ice_policy.go`, `internal/config` | `internal/config/webrtc_network_test.go`, `internal/webrtc/remote_ice_policy_test.go` | server | todo |
 | VID-036 | Screen shares from mobile (browser capture) are shown on the desktop | `client/frontend/src/remote-media.js`, `client/frontend/src/video.js` | `client/frontend/unit/remote-media.test.mjs` | client media | todo |
 | VID-037 | Track identity: a remote track is matched to its publisher by the negotiated identity, also when a receiver is reused | `client/frontend/src/media-track-id.js`, `client/frontend/src/remote-receivers.js` | `client/frontend/unit/video-track-identity.test.mjs`, `client/frontend/unit/video-publication-recovery.test.mjs`, `client/frontend/tests/stream-controls.spec.js` | client media | todo |
+| VID-038 | Exclusive-fullscreen screen share fallback on Windows (from PR #428): while an exclusive-fullscreen Direct3D app owns the shared monitor (`SHQueryUserNotificationState`), switch monitor capture from Windows Graphics Capture to DXGI Desktop Duplication with cursor compositing and bounded reopen backoff, returning to WGC once the game leaves; no game process injection | `client/internal/nativecapture` (PR #428) | `client/internal/nativecapture/duplication_test.go`, `client/internal/nativecapture/duplication_windows_test.go` (PR #428) | client media | in progress |
+| VID-039 | Experimental HDR-to-SDR tone mapping for monitor screen shares (from PR #428): when `share_hdr_tone_map` is enabled (off by default) and the shared monitor is in HDR mode, capture in scRGB (`R16G16B16A16_FLOAT`), read the Windows SDR content white level, and apply the hue-preserving Reinhard-shoulder curve to sRGB before encoding | `client/internal/nativecapture`, `client/native_share.go`, `client/native_call_share.go` (PR #428) | `client/internal/nativecapture/tonemap_test.go`, `client/internal/nativecapture/hdr_windows_test.go` (PR #428) | client media | in progress |
 
 ## Streams and watching
 
@@ -768,6 +770,7 @@ Note: most of `docs/` is git-ignored in this repository (`/docs/*` in `.gitignor
 | DESK-028 | Crash record: the last crash is kept and shown at next start | `client/meta.go`, `client/main.go` | `client/meta_test.go`, `client/main_test.go` | client core | todo |
 | DESK-029 | About: version, both build identities, copy without identity or address; What's new after an update | `client/app.go`, `client/frontend/src/update-announcement.js` | `client/frontend/unit/update-announcement.test.mjs`, `client/frontend/tests/selected-quick-wins.spec.js`, `client/app_test.go` | desktop UI | todo |
 | DESK-030 | Platform support: Windows is the published target; Linux and macOS build from source with reduced native features | `client/desktop_other.go`, `client/notify_other.go`, `client/gaming_overlay_other.go` | `client/gaming_overlay_other_test.go` | client core | todo |
+| DESK-031 | Gaming overlay exclusive-fullscreen fallback (from PR #428): while an exclusive-fullscreen game covers the overlay's monitor, move the overlay to another monitor (preferring primary) and return it when the game leaves; with a single monitor, show a one-time-per-run hint on window focus suggesting borderless or windowed-fullscreen mode | `client/gaming_overlay.go`, `client/gaming_overlay_windows.go`, `client/frontend/src/gaming-overlay.js` (PR #428) | `client/gaming_overlay_test.go` (PR #428) | client core | todo |
 
 ## Updater
 
@@ -1714,6 +1717,8 @@ One row per key of the desktop settings file (`settings.json` in the noXa profil
 | OPT-352 | Settings control: "Channel joins and leaves" | `client/frontend/src/settings-ui.js:1432` | `client/frontend/tests/settings-redesign.spec.js` | desktop UI | todo |
 | OPT-353 | Settings button: "Test all sounds" | `client/frontend/src/settings-ui.js:1449` | `client/frontend/tests/settings-redesign.spec.js` | desktop UI | todo |
 | OPT-354 | Settings button: "Play" | `client/frontend/src/settings-ui.js:1506` | `client/frontend/tests/settings-redesign.spec.js` | desktop UI | todo |
+| OPT-355 | Setting `share_hdr_tone_map` (bool, from PR #428). Experimental, default off: a shared monitor in HDR mode is captured in scRGB and tone-mapped to SDR (`nativecapture.Config.HDRToneMap`). Default false. Settings page: streams (group "Screen sharing"). Stored in settings.json | `client/settings.go`, `client/frontend/src/settings-catalog.js`, `client/frontend/src/settings-search.js` (PR #428) | none (PR #428) | client core | todo |
+| OPT-356 | Settings control: "Tone-map HDR screens (experimental)" (saves `share_hdr_tone_map`, under "Screen sharing" group on Streams page, from PR #428) | `client/frontend/src/settings-ui.js`, `client/frontend/src/settings-messages.js`, `client/frontend/src/settings-shell-messages.js` (PR #428) | none (PR #428) | desktop UI | todo |
 
 ## Mobile settings, one by one
 
