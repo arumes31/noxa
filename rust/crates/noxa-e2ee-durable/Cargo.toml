@@ -1,0 +1,39 @@
+[package]
+name = "noxa-e2ee-durable"
+description = "Durable local Olm transaction store (port of internal/e2ee/durable)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT OR Apache-2.0.
+aes-gcm = "0.11.1"
+# MIT OR Apache-2.0.
+base64 = "0.23.1"
+# MIT OR Apache-2.0.
+getrandom = "0.4.4"
+noxa-admission = { path = "../noxa-admission" }
+noxa-gocompat-json = { path = "../noxa-gocompat-json" }
+noxa-olmdir = { path = "../noxa-olmdir" }
+# MIT OR Apache-2.0; pure-Rust single-file ACID B-tree replacing bbolt.
+redb = "5.0.1"
+# MIT OR Apache-2.0.
+serde = { version = "1", features = ["derive"] }
+# MIT OR Apache-2.0.
+serde_json = "1"
+# MIT OR Apache-2.0.
+sha2 = "0.11.3"
+# BSD-3-Clause.
+subtle = "2.6.1"
+# Apache-2.0 OR MIT.
+zeroize = "1.9"
+
+[dev-dependencies]
+ed25519-dalek = "3.0.0"
+noxa-e2ee-ratchet = { path = "../noxa-e2ee-ratchet" }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[lints]
+workspace = true
