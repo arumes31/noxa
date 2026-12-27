@@ -1,0 +1,1245 @@
+//! E2EE public-key directory, per-scope chat key manager (`ChatKeyManager`),
+//! scope key rotation/sealing, and asynchronous X3DH prekey handlers
+//! (port of `internal/server/e2e.go`, `prekeys.go`, and `chatkeys.go`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use blake2::digest::consts::U24;
+use blake2::{Blake2b, Digest};
+use crypto_secretbox::aead::{Aead, KeyInit};
+use crypto_secretbox::{Nonce, XSalsa20Poly1305};
+use noxa_auth::{load_public_key, source_address_key};
+use noxa_authorization::{Capability, Error as AuthzError};
+use noxa_chatcrypto::KekRing;
+use noxa_e2ee::{
+    PreKeyBundle as E2eePreKeyBundle, equal_fingerprint, parse_key_record, verify_pre_key_bundle,
+};
+use noxa_netproto::{
+    ChannelKey, ChatKeyBundle, ChatKeyRequest, Error as WireError, Frame, KeyPublish, KeyRequest,
+    KeyResponse, MSG_CHANNEL_KEY, MSG_CHAT_KEY_BUNDLE, MSG_ERROR, MSG_KEY_RESPONSE,
+    MSG_PRE_KEY_BUNDLE, MessageType, PreKeyBundle, PreKeyPublish, PreKeyQuery, decode,
+};
+use noxa_store::{PreKey as StorePreKey, PreKeyBundle as StorePreKeyBundle};
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::deps::{BackendError, ChatKeySealer, ScopeKeyStore};
+use crate::hub::{
+    Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
+    ERR_CODE_UNAVAILABLE, GLOBAL_CHAT_SCOPE, ROLE_WRITE_CEILING, TcpServer,
+};
+
+/// Maximum retired generations cached in RAM per scope (`maxArchivalGenerations`).
+pub const MAX_ARCHIVAL_GENERATIONS: usize = 64;
+
+/// Maximum key IDs served in one `ChatKeyRequest` (`maxKeysPerResponse`).
+pub const MAX_KEYS_PER_RESPONSE: usize = 64;
+
+/// Maximum one-time prekeys accepted in a single `PreKeyPublish`.
+pub const MAX_PUBLISHED_ONE_TIME_PREKEYS: usize = 100;
+
+/// Public-key lookup budget per source `/64` per 10-second window (`keyLookups`).
+pub const KEY_LOOKUPS_PER_WINDOW: usize = 60;
+
+/// Window duration for public-key lookup rate limiting.
+pub const KEY_LOOKUP_WINDOW: Duration = Duration::from_secs(10);
+
+// --- Pure-Rust NaCl box.SealAnonymous & secretbox (zero new crates) ---
+
+fn anonymous_nonce(ephemeral_public: &[u8; 32], recipient_public: &[u8; 32]) -> [u8; 24] {
+    let mut hasher = Blake2b::<U24>::new();
+    hasher.update(ephemeral_public);
+    hasher.update(recipient_public);
+    let digest = hasher.finalize();
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&digest);
+    nonce
+}
+
+/// Seals `plaintext` anonymously to `recipient_public` (`nacl/box.SealAnonymous`).
+pub fn box_seal_anonymous(
+    plaintext: &[u8],
+    recipient_public: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let mut eph_priv_raw = Zeroizing::new([0u8; 32]);
+    getrandom::fill(eph_priv_raw.as_mut()).map_err(|e| format!("generating ephemeral key: {e}"))?;
+    let eph_secret = StaticSecret::from(*eph_priv_raw);
+    let eph_pub = *PublicKey::from(&eph_secret).as_bytes();
+    let shared = eph_secret.diffie_hellman(&PublicKey::from(*recipient_public));
+    if !shared.was_contributory() {
+        return Err("non-contributory X25519 public key".to_string());
+    }
+    let zero_nonce = [0u8; 16];
+    let mut derived = salsa20::hsalsa::<salsa20::cipher::consts::U10>(
+        shared.as_bytes().into(),
+        (&zero_nonce).into(),
+    );
+    let mut sym = Zeroizing::new([0u8; 32]);
+    sym.copy_from_slice(&derived);
+    derived.as_mut_slice().zeroize();
+
+    let nonce = anonymous_nonce(&eph_pub, recipient_public);
+    let cipher = XSalsa20Poly1305::new((&*sym).into());
+    let sealed = cipher
+        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .map_err(|_| "anonymous box seal failed".to_string())?;
+    let mut out = Vec::with_capacity(32 + sealed.len());
+    out.extend_from_slice(&eph_pub);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// Encrypts `plaintext` with XSalsa20-Poly1305 (`nacl/secretbox.Seal`).
+pub fn secretbox_seal(plaintext: &[u8], nonce: &[u8; 24], key: &[u8; 32]) -> Vec<u8> {
+    let cipher = XSalsa20Poly1305::new(key.into());
+    cipher
+        .encrypt(Nonce::from_slice(nonce), plaintext)
+        .expect("secretbox encryption does not fail for bounded messages")
+}
+
+/// Decrypts `ciphertext` with XSalsa20-Poly1305 (`nacl/secretbox.Open`).
+#[must_use]
+pub fn secretbox_open(ciphertext: &[u8], nonce: &[u8; 24], key: &[u8; 32]) -> Option<Vec<u8>> {
+    if ciphertext.len() < 16 {
+        return None;
+    }
+    let cipher = XSalsa20Poly1305::new(key.into());
+    cipher.decrypt(Nonce::from_slice(nonce), ciphertext).ok()
+}
+
+// --- Per-scope ChatKeyManager (port of chatkeys.go) ---
+
+struct ScopeEntry {
+    loaded: bool,
+    deleted: bool,
+    cur_id: u32,
+    cur_key: Zeroizing<[u8; 32]>,
+    old: HashMap<u32, Zeroizing<[u8; 32]>>,
+    old_lru: VecDeque<u32>,
+}
+
+impl Default for ScopeEntry {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            deleted: false,
+            cur_id: 0,
+            cur_key: Zeroizing::new([0u8; 32]),
+            old: HashMap::new(),
+            old_lru: VecDeque::new(),
+        }
+    }
+}
+
+impl fmt::Debug for ScopeEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopeEntry")
+            .field("loaded", &self.loaded)
+            .field("deleted", &self.deleted)
+            .field("cur_id", &self.cur_id)
+            .field("cur_key", &"[REDACTED]")
+            .field("old_count", &self.old.len())
+            .finish()
+    }
+}
+
+/// Generates, wraps with `KekRing`, persists in `ScopeKeyStore`, rotates, and
+/// seals per-scope symmetric chat keys (`chatKeyManager` in `chatkeys.go`).
+pub struct ChatKeyManager {
+    scopes: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<ScopeEntry>>>>,
+    store: Arc<dyn ScopeKeyStore>,
+    kek: Arc<KekRing>,
+}
+
+impl fmt::Debug for ChatKeyManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatKeyManager")
+            .field("kek_newest_id", &self.kek.newest_id())
+            .finish()
+    }
+}
+
+impl ChatKeyManager {
+    #[must_use]
+    pub fn new(store: Arc<dyn ScopeKeyStore>, kek: Arc<KekRing>) -> Self {
+        Self {
+            scopes: Mutex::new(HashMap::new()),
+            store,
+            kek,
+        }
+    }
+
+    fn entry(&self, scope: i64) -> Arc<tokio::sync::Mutex<ScopeEntry>> {
+        let mut map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(scope)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(ScopeEntry::default()))),
+        )
+    }
+
+    async fn load_locked(&self, e: &mut ScopeEntry, scope: i64) -> Result<(), BackendError> {
+        if e.deleted {
+            return Err(BackendError::NotFound);
+        }
+        if e.loaded {
+            return Ok(());
+        }
+        let row = self.store.current_scope_key(scope).await?;
+        if let Some(row) = row {
+            let unwrapped = self.kek.unwrap(row.kek_id, &row.wrapped).map_err(|err| {
+                BackendError::Internal(format!("unwrapping scope {scope}: {err}"))
+            })?;
+            e.cur_id = row.key_id;
+            *e.cur_key = unwrapped;
+        }
+        e.loaded = true;
+        Ok(())
+    }
+
+    async fn mint_locked(
+        &self,
+        e: &mut ScopeEntry,
+        scope: i64,
+    ) -> Result<(u32, Zeroizing<[u8; 32]>), BackendError> {
+        if e.deleted {
+            return Err(BackendError::NotFound);
+        }
+        let id = self.store.alloc_scope_key_id(scope).await?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(key.as_mut())
+            .map_err(|err| BackendError::Internal(format!("generating scope key: {err}")))?;
+        let (kek_id, wrapped) = self
+            .kek
+            .wrap(&key)
+            .map_err(|err| BackendError::Internal(format!("wrapping scope key: {err}")))?;
+        self.store
+            .insert_scope_key(scope, id, &wrapped, kek_id)
+            .await?;
+        e.cur_id = id;
+        *e.cur_key = *key;
+        e.loaded = true;
+        Ok((id, key))
+    }
+
+    fn cache_old_locked(e: &mut ScopeEntry, id: u32, key: [u8; 32]) {
+        if id == 0 {
+            return;
+        }
+        if !e.old.contains_key(&id) {
+            e.old_lru.push_back(id);
+        }
+        e.old.insert(id, Zeroizing::new(key));
+        while e.old_lru.len() > MAX_ARCHIVAL_GENERATIONS {
+            if let Some(oldest) = e.old_lru.pop_front() {
+                e.old.remove(&oldest);
+            }
+        }
+    }
+
+    /// Returns the scope's current generation, minting generation 1 if absent.
+    pub async fn ensure_scope(
+        &self,
+        scope: i64,
+    ) -> Result<(u32, Zeroizing<[u8; 32]>), BackendError> {
+        let entry = self.entry(scope);
+        let mut e = entry.lock().await;
+        self.load_locked(&mut e, scope).await?;
+        if e.cur_id != 0 {
+            return Ok((e.cur_id, e.cur_key.clone()));
+        }
+        self.mint_locked(&mut e, scope).await
+    }
+
+    /// Returns the scope's current generation without minting.
+    pub async fn current(&self, scope: i64) -> Result<(u32, Zeroizing<[u8; 32]>), BackendError> {
+        let entry = self.entry(scope);
+        let mut e = entry.lock().await;
+        self.load_locked(&mut e, scope).await?;
+        if e.cur_id == 0 {
+            return Err(BackendError::NotFound);
+        }
+        Ok((e.cur_id, e.cur_key.clone()))
+    }
+
+    /// Returns a specific generation of `scope`, loading from store on cache miss.
+    pub async fn at(
+        &self,
+        scope: i64,
+        generation: u32,
+    ) -> Result<Zeroizing<[u8; 32]>, BackendError> {
+        if generation == 0 {
+            return Err(BackendError::NotFound);
+        }
+        let entry = self.entry(scope);
+        let mut e = entry.lock().await;
+        self.load_locked(&mut e, scope).await?;
+        if e.cur_id == generation {
+            return Ok(e.cur_key.clone());
+        }
+        if let Some(cached) = e.old.get(&generation) {
+            return Ok(cached.clone());
+        }
+        let Some(row) = self.store.get_scope_key(scope, generation).await? else {
+            return Err(BackendError::NotFound);
+        };
+        let key = self
+            .kek
+            .unwrap(row.kek_id, &row.wrapped)
+            .map_err(|err| BackendError::Internal(format!("unwrapping scope {scope}: {err}")))?;
+        Self::cache_old_locked(&mut e, generation, key);
+        Ok(Zeroizing::new(key))
+    }
+
+    /// Rotates `scope` to a new key generation and caches the retired one.
+    pub async fn rotate(&self, scope: i64) -> Result<(u32, Zeroizing<[u8; 32]>), BackendError> {
+        let entry = self.entry(scope);
+        let mut e = entry.lock().await;
+        self.load_locked(&mut e, scope).await?;
+        if e.cur_id == 0 {
+            return self.mint_locked(&mut e, scope).await;
+        }
+        let id = self.store.alloc_scope_key_id(scope).await?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(key.as_mut())
+            .map_err(|err| BackendError::Internal(format!("generating scope key: {err}")))?;
+        let (kek_id, wrapped) = self
+            .kek
+            .wrap(&key)
+            .map_err(|err| BackendError::Internal(format!("wrapping scope key: {err}")))?;
+        self.store
+            .rotate_scope_key(scope, id, &wrapped, kek_id)
+            .await?;
+        let old_id = e.cur_id;
+        let old_key = *e.cur_key;
+        Self::cache_old_locked(&mut e, old_id, old_key);
+        e.cur_id = id;
+        *e.cur_key = *key;
+        Ok((id, key))
+    }
+
+    /// Seals one specific generation of `scope` for `member_pub_b64` via
+    /// `box_seal_anonymous`.
+    pub async fn seal_for(
+        &self,
+        scope: i64,
+        generation: u32,
+        member_pub_b64: &str,
+    ) -> Result<ChannelKey, BackendError> {
+        let pub_raw = STANDARD
+            .decode(member_pub_b64)
+            .map_err(|_| BackendError::Internal("invalid X25519 public key".into()))?;
+        let pub_arr: [u8; 32] = pub_raw
+            .try_into()
+            .map_err(|_| BackendError::Internal("invalid X25519 public key".into()))?;
+        let key = self.at(scope, generation).await?;
+        let sealed = box_seal_anonymous(&*key, &pub_arr).map_err(BackendError::Internal)?;
+        Ok(ChannelKey {
+            channel_id: scope,
+            key_id: generation,
+            sealed_key: STANDARD.encode(sealed),
+        })
+    }
+
+    /// Encrypts plaintext with the scope's current generation.
+    pub async fn seal(&self, scope: i64, plain: &str) -> Result<(u32, String), BackendError> {
+        let (id, key) = self.current(scope).await?;
+        let mut nonce = [0u8; 24];
+        getrandom::fill(&mut nonce)
+            .map_err(|err| BackendError::Internal(format!("generating nonce: {err}")))?;
+        let sealed = secretbox_seal(plain.as_bytes(), &nonce, &key);
+        let mut combined = Vec::with_capacity(24 + sealed.len());
+        combined.extend_from_slice(&nonce);
+        combined.extend_from_slice(&sealed);
+        Ok((id, STANDARD.encode(combined)))
+    }
+
+    /// Decrypts a scope-encrypted message body (`base64(nonce || secretbox)`).
+    pub async fn open(
+        &self,
+        scope: i64,
+        generation: u32,
+        blob_b64: &str,
+    ) -> Result<String, BackendError> {
+        let key = self.at(scope, generation).await?;
+        let raw = STANDARD
+            .decode(blob_b64)
+            .map_err(|_| BackendError::Internal("invalid scope ciphertext".into()))?;
+        if raw.len() < 24 {
+            return Err(BackendError::Internal("invalid scope ciphertext".into()));
+        }
+        let nonce: [u8; 24] = raw[..24].try_into().expect("24 bytes");
+        let plain = secretbox_open(&raw[24..], &nonce, &key)
+            .ok_or_else(|| BackendError::Internal("scope decryption failed".into()))?;
+        String::from_utf8(plain)
+            .map_err(|_| BackendError::Internal("scope decryption failed".into()))
+    }
+
+    /// Zeroizes and marks a deleted channel scope as unavailable.
+    pub async fn forget_deleted_scope(&self, scope: i64) {
+        if scope <= 0 {
+            return;
+        }
+        let entry = {
+            let map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&scope).cloned()
+        };
+        if let Some(entry) = entry {
+            let mut e = entry.lock().await;
+            e.deleted = true;
+            e.cur_id = 0;
+            e.cur_key.zeroize();
+            e.old.clear();
+            e.old_lru.clear();
+            e.loaded = true;
+        }
+    }
+}
+
+#[async_trait]
+impl ChatKeySealer for ChatKeyManager {
+    fn configured(&self) -> bool {
+        true
+    }
+
+    async fn seal_current_for(
+        &self,
+        scope: i64,
+        x25519_public_key: &str,
+    ) -> Result<Option<ChannelKey>, BackendError> {
+        let (generation, _) = self.ensure_scope(scope).await?;
+        let ck = self.seal_for(scope, generation, x25519_public_key).await?;
+        Ok(Some(ck))
+    }
+
+    async fn rotate_scope_key(&self, scope: i64) {
+        let _ = self.rotate(scope).await;
+    }
+}
+
+impl TcpServer {
+    /// Handles `MsgKeyPublish` (`handleKeyPublish` in `e2e.go`).
+    pub async fn handle_key_publish(
+        &self,
+        client: &Client,
+        origin: MessageType,
+        frame: &Frame,
+    ) -> Result<(), DispatchError> {
+        if self.deps.authority.is_some()
+            && let Err(err) = self.require_role_session(client)
+        {
+            return self.send_role_error(client, origin, err).await;
+        }
+        let mut msg = match decode::<KeyPublish>(Some(frame)) {
+            Ok(m) => m,
+            Err(err) => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_MALFORMED,
+                        &format!("malformed key_publish: {err}"),
+                    )
+                    .await;
+            }
+        };
+        let published = msg.public_key.clone();
+        let mut signed = String::new();
+        if let Ok(record) = parse_key_record(&published, &client.unique_id()) {
+            let (signer, _) = client.auth_signing_key();
+            let authenticated = load_public_key(&signer);
+            if !matches!(
+                authenticated,
+                Ok(auth_key) if auth_key.as_slice() == record.signing_key.as_slice()
+            ) {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        "encryption identity does not match authenticated identity",
+                    )
+                    .await;
+            }
+            signed = published.clone();
+            msg.public_key = STANDARD.encode(&record.encryption_key);
+        }
+        let Ok(raw) = STANDARD.decode(&msg.public_key) else {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "invalid public key (want 32-byte base64 X25519)",
+                )
+                .await;
+        };
+        if raw.len() != 32 {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "invalid public key (want 32-byte base64 X25519)",
+                )
+                .await;
+        }
+        let Some(sm) = self.deps.state.as_ref() else {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "state backend unavailable",
+                )
+                .await;
+        };
+
+        if client.user_id() != 0
+            && !client.is_web_transport()
+            && let Some(auth_backend) = self.deps.auth.as_ref()
+            && auth_backend
+                .set_e2e_public_key(client.user_id(), &published)
+                .await
+                .is_err()
+        {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "encryption directory unavailable",
+                )
+                .await;
+        }
+        client.set_dm_key_record(signed);
+        client.set_x25519(&msg.public_key);
+        sm.set_e2e_public_key(&client.id(), &msg.public_key);
+
+        // Automatic scope delivery is optional; denied scopes send no key.
+        self.deliver_scope_key_optional(client, GLOBAL_CHAT_SCOPE)
+            .await?;
+        if let Some(sc) = sm.get_client(&client.id())
+            && sc.channel_id != 0
+        {
+            self.deliver_scope_key_optional(client, sc.channel_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn deliver_scope_key_optional(
+        &self,
+        client: &Client,
+        scope: i64,
+    ) -> Result<(), DispatchError> {
+        if self.deps.authority.is_some()
+            && self
+                .require_role_access(client, scope, &Capability::VIEW_CHANNEL)
+                .is_err()
+        {
+            return Ok(());
+        }
+        let pub_key = self
+            .deps
+            .state
+            .as_ref()
+            .and_then(|sm| sm.get_client(&client.id()))
+            .map(|c| c.e2e_public_key)
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| client.x25519());
+        if pub_key.is_empty() {
+            return Ok(());
+        }
+        if let Some(ck) = self.seal_current_scope_key(scope, &pub_key).await? {
+            self.write_message(client, MSG_CHANNEL_KEY, &ck).await?;
+        }
+        Ok(())
+    }
+
+    /// Seals the current scope key using either `deps.chat_key_sealer` or the
+    /// built-in `ChatKeyManager` (wired from `deps.scope_keys` + `deps.chat_kek`).
+    pub(crate) async fn seal_current_scope_key(
+        &self,
+        scope: i64,
+        x25519_pub: &str,
+    ) -> Result<Option<ChannelKey>, DispatchError> {
+        if let Some(sealer) = self.deps.chat_key_sealer.as_ref() {
+            if !sealer.configured() {
+                return Ok(None);
+            }
+            return sealer
+                .seal_current_for(scope, x25519_pub)
+                .await
+                .map_err(|e| DispatchError::Protocol(e.to_string()));
+        }
+        if let Some(mgr) = self.chat_keys.as_ref() {
+            return mgr
+                .seal_current_for(scope, x25519_pub)
+                .await
+                .map_err(|e| DispatchError::Protocol(e.to_string()));
+        }
+        Ok(None)
+    }
+
+    /// Handles `MsgKeyRequest` (`handleKeyRequest` in `e2e.go`).
+    pub async fn handle_key_request(
+        &self,
+        client: &Client,
+        origin: MessageType,
+        frame: &Frame,
+    ) -> Result<(), DispatchError> {
+        let evaluator = if self.deps.authority.is_some() {
+            match self.require_role_session(client) {
+                Ok(e) => Some(e),
+                Err(err) => return self.send_role_error(client, origin, err).await,
+            }
+        } else {
+            None
+        };
+        let msg = match decode::<KeyRequest>(Some(frame)) {
+            Ok(m) => m,
+            Err(err) => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_MALFORMED,
+                        &format!("malformed key_request: {err}"),
+                    )
+                    .await;
+            }
+        };
+        if msg.unique_id.is_empty() {
+            return self
+                .send_error_for(client, origin, ERR_CODE_MALFORMED, "unique_id is required")
+                .await;
+        }
+        let rate_key = format!("key:{}", source_address_key(&client.remote_ip()));
+        if let Err(retry) = self
+            .key_lookup_rate
+            .allow_with_retry(&rate_key, Instant::now())
+        {
+            return self
+                .write_message(
+                    client,
+                    MSG_ERROR,
+                    &WireError {
+                        code: ERR_CODE_MALFORMED,
+                        message: "key lookup rate limit exceeded \u{2014} slow down".to_string(),
+                        origin_type: origin.raw(),
+                        retry_after_ms: retry.as_millis() as i64 + 1,
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+
+        // Anti-harvesting gate: a device-less anonymous guest may resolve only
+        // itself or an online visible co-member.
+        if client.user_id() == 0
+            && client.current_device_id().is_empty()
+            && msg.unique_id != client.unique_id()
+            && !self.guest_shares_scope(evaluator.as_ref(), client, &msg.unique_id)
+        {
+            return self
+                .write_message(
+                    client,
+                    MSG_KEY_RESPONSE,
+                    &KeyResponse {
+                        unique_id: msg.unique_id,
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+
+        let mut pub_key = String::new();
+        if let Some(auth_backend) = self.deps.auth.as_ref() {
+            match auth_backend.get_e2e_public_key(&msg.unique_id).await {
+                Ok(key) => pub_key = key,
+                Err(BackendError::UserNotFound) => {}
+                Err(_) => {
+                    return self
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "encryption directory unavailable",
+                        )
+                        .await;
+                }
+            }
+        }
+        if pub_key.is_empty()
+            && self.deps.state.is_some()
+            && let Some(session) = self.client_by_unique_id(&msg.unique_id)
+            && session.user_id() == 0
+        {
+            pub_key = self.sender_dm_key(&session).unwrap_or_default();
+        }
+
+        let mut devices = Vec::new();
+        let mut revocations = Vec::new();
+        if msg.devices && (client.user_id() != 0 || !client.current_device_id().is_empty()) {
+            devices = match self.dm_devices(&msg.unique_id).await {
+                Ok(d) => d,
+                Err(_) => {
+                    return self
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "encryption directory unavailable",
+                        )
+                        .await;
+                }
+            };
+            revocations = match self.dm_revocations(&msg.unique_id).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return self
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "encryption directory unavailable",
+                        )
+                        .await;
+                }
+            };
+        }
+
+        self.write_message(
+            client,
+            MSG_KEY_RESPONSE,
+            &KeyResponse {
+                unique_id: msg.unique_id,
+                public_key: pub_key,
+                devices,
+                revocations,
+            },
+        )
+        .await
+    }
+
+    fn guest_shares_scope(
+        &self,
+        evaluator: Option<&noxa_authorization::RoleEvaluator>,
+        guest: &Client,
+        target_unique_id: &str,
+    ) -> bool {
+        if self.deps.state.is_none() {
+            return false;
+        }
+        let Some(eval) = evaluator else {
+            return false;
+        };
+        for id in self.session_ids_by_unique_id(target_unique_id) {
+            if self.role_poke_target_visible(eval, guest, &id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rotates a channel's scope chat key and redistributes the new generation
+    /// to all current members and subscribers, coalescing rapid leaves within
+    /// `cfg.chat_key_rotate_min_secs` (`rotateScopeKey` in `e2e.go`).
+    pub async fn rotate_scope_key(self: &Arc<Self>, channel_id: i64) {
+        if channel_id == 0 || self.deps.state.is_none() {
+            return;
+        }
+        let has_manager = self.chat_keys.is_some()
+            || self
+                .deps
+                .chat_key_sealer
+                .as_ref()
+                .is_some_and(|s| s.configured());
+        if !has_manager {
+            return;
+        }
+        let window_secs = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .chat_key_rotate_min_secs;
+        if window_secs <= 0 {
+            self.do_rotate_scope_key(channel_id).await;
+            return;
+        }
+        let already_pending = {
+            let mut pending = self.rot_pending.lock().unwrap_or_else(|e| e.into_inner());
+            !pending.insert(channel_id)
+        };
+        if already_pending {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let delay = Duration::from_secs(window_secs as u64);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(delay).await;
+                if let Some(srv) = weak.upgrade() {
+                    srv.rot_pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&channel_id);
+                    srv.do_rotate_scope_key(channel_id).await;
+                }
+            });
+        }
+    }
+
+    /// Performs one scope key rotation and fans out the sealed generation to
+    /// remaining channel members and subscribers (`doRotateScopeKey`).
+    pub async fn do_rotate_scope_key(&self, channel_id: i64) {
+        if self.is_stopping() || channel_id == 0 {
+            return;
+        }
+        let Some(sm) = self.deps.state.as_ref() else {
+            return;
+        };
+        if let Some(mgr) = self.chat_keys.as_ref() {
+            if let Err(err) = mgr.rotate(channel_id).await {
+                tracing::warn!(channel_id, error = %err, "chat key rotation failed");
+                return;
+            }
+        } else if let Some(sealer) = self.deps.chat_key_sealer.as_ref() {
+            sealer.rotate_scope_key(channel_id).await;
+        } else {
+            return;
+        }
+
+        let mut seen = HashSet::new();
+        let mut recipients = Vec::new();
+        for member in sm.channel_members(channel_id) {
+            if seen.insert(member.client_id.clone())
+                && let Some(client) = self.client_by_id(&member.client_id)
+            {
+                recipients.push(client);
+            }
+        }
+        for client in self.channel_subscribers(channel_id).await {
+            if seen.insert(client.id()) {
+                recipients.push(client);
+            }
+        }
+        for client in recipients {
+            if let Ok(Some(ck)) = self
+                .seal_current_scope_key(channel_id, &client.x25519())
+                .await
+            {
+                let _ = tokio::time::timeout(
+                    ROLE_WRITE_CEILING,
+                    self.write_message(&client, MSG_CHANNEL_KEY, &ck),
+                )
+                .await;
+            }
+        }
+        tracing::debug!(channel_id, "chat key rotated");
+    }
+
+    /// Handles `MsgChatKeyRequest` (`handleChatKeyRequest` in `e2e.go`).
+    pub async fn handle_chat_key_request(
+        &self,
+        client: &Client,
+        origin: MessageType,
+        frame: &Frame,
+    ) -> Result<(), DispatchError> {
+        let msg = match decode::<ChatKeyRequest>(Some(frame)) {
+            Ok(m) => m,
+            Err(err) => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_MALFORMED,
+                        &format!("malformed chat_key_request: {err}"),
+                    )
+                    .await;
+            }
+        };
+        let _action_guard = if self.deps.authority.is_some() {
+            if let Err(err) =
+                self.require_role_access(client, msg.channel_id, &Capability::READ_HISTORY)
+            {
+                return self.send_role_error(client, origin, err).await;
+            }
+            Some(client.lock_role_action().await)
+        } else {
+            None
+        };
+        if msg.key_ids.is_empty() || msg.key_ids.len() > MAX_KEYS_PER_RESPONSE {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "key_ids count must be 1..64",
+                )
+                .await;
+        }
+        if !self.chat_rate.allow(&client.unique_id(), Instant::now()) {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "chat rate limit exceeded \u{2014} slow down",
+                )
+                .await;
+        }
+        let Some(sm) = self.deps.state.as_ref() else {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "chat key manager unavailable",
+                )
+                .await;
+        };
+        let Some(mgr) = self.chat_keys.as_ref() else {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "chat key manager unavailable",
+                )
+                .await;
+        };
+        let sc = sm.get_client(&client.id());
+        let pub_key = sc.map(|c| c.e2e_public_key).unwrap_or_default();
+        if pub_key.is_empty() {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_PERMISSION_DENIED,
+                    "e2e public key not published",
+                )
+                .await;
+        }
+        let readable = if self.deps.authority.is_some() {
+            self.require_role_access(client, msg.channel_id, &Capability::VIEW_CHANNEL)
+                .is_ok()
+        } else {
+            true
+        };
+        if !readable {
+            return self
+                .write_message(
+                    client,
+                    MSG_CHAT_KEY_BUNDLE,
+                    &ChatKeyBundle {
+                        channel_id: msg.channel_id,
+                        keys: Vec::new(),
+                        refused: msg.key_ids,
+                        truncated: false,
+                    },
+                )
+                .await;
+        }
+        let mut bundle = ChatKeyBundle {
+            channel_id: msg.channel_id,
+            keys: Vec::new(),
+            refused: Vec::new(),
+            truncated: false,
+        };
+        for id in msg.key_ids {
+            match mgr.seal_for(msg.channel_id, id, &pub_key).await {
+                Ok(ck) => bundle.keys.push(ck),
+                Err(_) => bundle.refused.push(id),
+            }
+        }
+        self.write_message(client, MSG_CHAT_KEY_BUNDLE, &bundle)
+            .await
+    }
+
+    /// Handles `MsgPreKeyPublish` (`handlePreKeyPublish` in `prekeys.go`).
+    pub async fn handle_prekey_publish(
+        &self,
+        client: &Client,
+        origin: MessageType,
+        frame: &Frame,
+    ) -> Result<(), DispatchError> {
+        if self.deps.authority.is_some()
+            && let Err(err) = self.require_role_session(client)
+        {
+            return self.send_role_error(client, origin, err).await;
+        }
+        let msg = match decode::<PreKeyPublish>(Some(frame)) {
+            Ok(m) => m,
+            Err(_) => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_MALFORMED,
+                        "malformed prekey publish",
+                    )
+                    .await;
+            }
+        };
+        if client.user_id() <= 0 {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_PERMISSION_DENIED,
+                    "registered account required for asynchronous prekeys",
+                )
+                .await;
+        }
+        let Some(prekeys) = self.deps.prekeys.as_ref() else {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "prekey store unavailable",
+                )
+                .await;
+        };
+        let bundle = E2eePreKeyBundle {
+            identity_dh: msg.identity_dh.clone(),
+            signing_public: msg.signing_public.clone(),
+            signed_pre_key_id: msg.signed_prekey_id,
+            signed_pre_key: msg.signed_prekey.clone(),
+            signature: msg.signature.clone(),
+            ..Default::default()
+        };
+        if msg.signed_prekey_id == 0
+            || !verify_pre_key_bundle(&bundle)
+            || msg.one_time_prekeys.len() > MAX_PUBLISHED_ONE_TIME_PREKEYS
+        {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "invalid signed prekey bundle",
+                )
+                .await;
+        }
+        let auth_key = client.device_session_key();
+        if !auth_key.is_empty() {
+            let bound = load_public_key(&auth_key);
+            if !matches!(bound, Ok(k) if k.as_slice() == msg.signing_public.as_slice()) {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        "prekey signing key does not match authenticated identity",
+                    )
+                    .await;
+            }
+        }
+        let rate_key = format!("{}:prekey-publish", client.unique_id());
+        if !self.chat_rate.allow(&rate_key, Instant::now()) {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "prekey publish rate limit exceeded",
+                )
+                .await;
+        }
+        let mut seen = HashSet::with_capacity(msg.one_time_prekeys.len());
+        let mut one_time = Vec::with_capacity(msg.one_time_prekeys.len());
+        for key in &msg.one_time_prekeys {
+            if key.key_id == 0 || key.public_key.len() != 32 || !seen.insert(key.key_id) {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_MALFORMED,
+                        "invalid or duplicate one-time prekey",
+                    )
+                    .await;
+            }
+            one_time.push(StorePreKey {
+                key_id: key.key_id,
+                public_key: key.public_key.clone(),
+                signature: Vec::new(),
+                one_time: true,
+            });
+        }
+        match prekeys.prekey_identity(client.user_id()).await {
+            Ok(prev) if !prev.is_empty() && !equal_fingerprint(&prev, &msg.identity_dh) => {
+                self.audit(
+                    &client.unique_id(),
+                    "e2ee_identity_changed",
+                    &client.unique_id(),
+                    "signed prekey identity changed",
+                )
+                .await;
+            }
+            Ok(_) | Err(BackendError::NoPreKeyBundle) => {}
+            Err(_) => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_UNAVAILABLE,
+                        "loading stored prekey identity failed",
+                    )
+                    .await;
+            }
+        }
+        let store_bundle = StorePreKeyBundle {
+            identity_dh: msg.identity_dh,
+            signing_public: msg.signing_public,
+            signed_prekey_id: msg.signed_prekey_id,
+            signed_prekey: msg.signed_prekey,
+            signature: msg.signature,
+            one_time_prekey: None,
+        };
+        if prekeys
+            .publish_prekey_bundle(client.user_id(), &store_bundle, &one_time)
+            .await
+            .is_err()
+        {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "publishing prekeys failed",
+                )
+                .await;
+        }
+        self.audit(
+            &client.unique_id(),
+            "e2ee_prekeys_publish",
+            &client.unique_id(),
+            &format!("one_time={}", one_time.len()),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Handles `MsgPreKeyQuery` (`handlePreKeyQuery` in `prekeys.go`).
+    pub async fn handle_prekey_query(
+        &self,
+        client: &Client,
+        origin: MessageType,
+        frame: &Frame,
+    ) -> Result<(), DispatchError> {
+        if self.deps.authority.is_some()
+            && let Err(err) = self.require_role_session(client)
+        {
+            return self.send_role_error(client, origin, err).await;
+        }
+        let msg = match decode::<PreKeyQuery>(Some(frame)) {
+            Ok(m) if !m.unique_id.is_empty() => m,
+            _ => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_MALFORMED,
+                        "target unique ID is required",
+                    )
+                    .await;
+            }
+        };
+        if client.user_id() <= 0 {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_PERMISSION_DENIED,
+                    "registered account required for asynchronous prekeys",
+                )
+                .await;
+        }
+        let rate_key = format!("{}:prekey", client.unique_id());
+        if !self.chat_rate.allow(&rate_key, Instant::now()) {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_MALFORMED,
+                    "prekey query rate limit exceeded",
+                )
+                .await;
+        }
+        let (Some(prekeys), Some(auth_backend)) =
+            (self.deps.prekeys.as_ref(), self.deps.auth.as_ref())
+        else {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "prekey directory unavailable",
+                )
+                .await;
+        };
+        let target = match auth_backend.lookup_user(&msg.unique_id).await {
+            Ok(u) => u,
+            Err(_) => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_NOT_FOUND,
+                        "prekey bundle not found",
+                    )
+                    .await;
+            }
+        };
+        let bundle = match prekeys.consume_prekey_bundle(target.id).await {
+            Ok(b) => b,
+            Err(BackendError::NoPreKeyBundle) => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_NOT_FOUND,
+                        "prekey bundle not found",
+                    )
+                    .await;
+            }
+            Err(_) => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_UNAVAILABLE,
+                        "loading prekey bundle failed",
+                    )
+                    .await;
+            }
+        };
+        let mut response = PreKeyBundle {
+            unique_id: msg.unique_id,
+            identity_dh: bundle.identity_dh,
+            signing_public: bundle.signing_public,
+            signed_prekey_id: bundle.signed_prekey_id,
+            signed_prekey: bundle.signed_prekey,
+            signature: bundle.signature,
+            one_time_key_id: 0,
+            one_time_prekey: Vec::new(),
+        };
+        if let Some(otk) = bundle.one_time_prekey {
+            response.one_time_key_id = otk.key_id;
+            response.one_time_prekey = otk.public_key;
+        }
+        self.write_message(client, MSG_PRE_KEY_BUNDLE, &response)
+            .await
+    }
+}
+
+#[allow(dead_code)]
+fn _authz_err_type(_: AuthzError) {}

@@ -107,17 +107,13 @@ impl TcpServer {
                 )
                 .await;
         };
-        let Some(sealer) = self.deps.chat_key_sealer.as_ref() else {
-            return self
-                .send_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_UNAVAILABLE,
-                    "chat key manager unavailable",
-                )
-                .await;
-        };
-        if !sealer.configured() {
+        let has_key_manager = self.chat_keys.is_some()
+            || self
+                .deps
+                .chat_key_sealer
+                .as_ref()
+                .is_some_and(|s| s.configured());
+        if !has_key_manager {
             return self
                 .send_error_for(
                     client,
@@ -188,12 +184,13 @@ impl TcpServer {
         {
             return Err(DispatchError::Protocol("permission denied".into()));
         }
-        let Some(sealer) = self.deps.chat_key_sealer.as_ref() else {
-            return Err(DispatchError::Protocol(
-                "chat key manager unavailable".into(),
-            ));
-        };
-        if !sealer.configured() {
+        let has_key_manager = self.chat_keys.is_some()
+            || self
+                .deps
+                .chat_key_sealer
+                .as_ref()
+                .is_some_and(|s| s.configured());
+        if !has_key_manager {
             return Err(DispatchError::Protocol(
                 "chat key manager unavailable".into(),
             ));
@@ -209,7 +206,7 @@ impl TcpServer {
         if pub_key.is_empty() {
             return Ok(());
         }
-        match sealer.seal_current_for(scope, &pub_key).await {
+        match self.seal_current_scope_key(scope, &pub_key).await {
             Ok(Some(key)) => {
                 if self.deps.authority.is_some() {
                     // Re-verify VIEW_CHANNEL under role_metadata_mu after the async
@@ -229,7 +226,7 @@ impl TcpServer {
                 }
             }
             Ok(None) => Ok(()),
-            Err(err) => Err(DispatchError::Protocol(err.to_string())),
+            Err(err) => Err(err),
         }
     }
 

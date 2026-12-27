@@ -39,10 +39,15 @@ use crate::config_overview::{
     SPEECH_SYNTHESIS_WINDOW,
 };
 use crate::deps::{Deps, RoleAuthorityBackend};
+use crate::devices::{DeviceLinks, DeviceSessionIndex};
+use crate::e2e_handlers::{ChatKeyManager, KEY_LOOKUP_WINDOW, KEY_LOOKUPS_PER_WINDOW};
+use crate::olm::{MediaSeatTracker, OlmBudgets, OlmDoorbells};
+use crate::passkeys::PasskeyCeremony;
 use crate::presence::{
     EVENT_POKE, EVENT_STATUS_CHANGED, PRESENCE_UPDATE_WINDOW, PokeTracker, PresenceTracker,
     classify_departure_reason, updating_ghost,
 };
+use crate::push_extras::PushState;
 use crate::session_resume::{
     DEFAULT_HANDOVER_COMMIT_WINDOW, DEFAULT_HANDOVER_STANDBY_WINDOW, EVENT_STREAM_WATCH_RESUME,
     HandoverStandby, ResumeStore,
@@ -278,6 +283,9 @@ struct ClientMutable {
     auth_signing_key: String,
     auth_key_proven: bool,
     device_id: String,
+    passkey: Option<PasskeyCeremony>,
+    input_at: Option<Instant>,
+    web_hidden: bool,
     resume_offer: String,
     announces_resume: bool,
     handover: Option<HandoverStandby>,
@@ -381,6 +389,9 @@ impl Client {
                 auth_signing_key: String::new(),
                 auth_key_proven: false,
                 device_id: String::new(),
+                passkey: None,
+                input_at: None,
+                web_hidden: false,
                 resume_offer: String::new(),
                 announces_resume: false,
                 handover: None,
@@ -699,6 +710,26 @@ impl Client {
         }
     }
 
+    /// Returns the session's identity signing key (authenticated key if present,
+    /// otherwise verified guest key), matching Go's `Client.sessionKey()`.
+    #[must_use]
+    pub fn device_session_key(&self) -> String {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if !st.auth_signing_key.is_empty() {
+            st.auth_signing_key.clone()
+        } else {
+            st.verified_guest_key.clone()
+        }
+    }
+
+    /// Reports whether the session proved possession of its identity key
+    /// (`Client.keyProven()` in `devices.go`).
+    #[must_use]
+    pub fn key_proven(&self) -> bool {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        st.auth_signing_key.is_empty() || st.auth_key_proven
+    }
+
     pub fn set_verified_guest_key(&self, key: String) {
         self.state
             .write()
@@ -738,6 +769,66 @@ impl Client {
             .clone()
     }
 
+    #[must_use]
+    pub fn current_device_id(&self) -> String {
+        self.device_id()
+    }
+
+    pub fn set_passkey_ceremony(&self, ceremony: Option<PasskeyCeremony>) {
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .passkey = ceremony;
+    }
+
+    pub fn take_passkey_ceremony(&self, action: &str) -> Option<PasskeyCeremony> {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let ceremony = st.passkey.take()?;
+        if ceremony.action == action {
+            Some(ceremony)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn passkey_login_deadline(&self) -> Option<SystemTime> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        st.passkey
+            .as_ref()
+            .filter(|c| c.action == noxa_netproto::DEVICE_ACTION_PASSKEY_LOGIN_FINISH)
+            .map(|c| c.expires)
+    }
+
+    pub fn note_desktop_input(&self, at: Instant) {
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .input_at = Some(at);
+    }
+
+    #[must_use]
+    pub fn last_input_at(&self) -> Option<Instant> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .input_at
+    }
+
+    pub fn set_web_hidden(&self, hidden: bool) {
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .web_hidden = hidden;
+    }
+
+    #[must_use]
+    pub fn web_hidden(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .web_hidden
+    }
     /// Identifies one device of an account across sessions (`presenceSessionKey`).
     #[must_use]
     pub fn presence_session_key(&self) -> (String, bool) {
@@ -1273,7 +1364,16 @@ pub struct TcpServer {
     pub(crate) login_limiter: Arc<LoginFailureLimiter>,
     pub(crate) verified_secrets: VerifiedSecrets,
     pub(crate) chat_rate: SlidingRateLimiter,
+    pub(crate) key_lookup_rate: SlidingRateLimiter,
     pub(crate) speech_synth_rate: SlidingRateLimiter,
+    pub(crate) links: DeviceLinks,
+    pub(crate) device_sessions: DeviceSessionIndex,
+    pub(crate) chat_keys: Option<Arc<ChatKeyManager>>,
+    pub(crate) rot_pending: Mutex<HashSet<i64>>,
+    pub(crate) olm_budget: OlmBudgets,
+    pub(crate) olm_doorbell: OlmDoorbells,
+    pub(crate) media_seats: MediaSeatTracker,
+    pub(crate) push: PushState,
     pub(crate) preauth: Arc<PreauthAdmission>,
     pub(crate) started_at: Instant,
     pub(crate) shutdown_at_nanos: AtomicI64,
@@ -1311,6 +1411,13 @@ impl TcpServer {
         let (active_conns_tx, _) = watch::channel(0usize);
         let (shield_audits_tx, _) = watch::channel(0usize);
 
+        let chat_keys = match (deps.scope_keys.as_ref(), deps.chat_kek.as_ref()) {
+            (Some(sk), Some(kek)) => Some(Arc::new(ChatKeyManager::new(
+                Arc::clone(sk),
+                Arc::clone(kek),
+            ))),
+            _ => None,
+        };
         let server = Arc::new(Self {
             self_weak: OnceLock::new(),
             cfg: RwLock::new(cfg),
@@ -1324,10 +1431,19 @@ impl TcpServer {
             login_limiter,
             verified_secrets: VerifiedSecrets::new(),
             chat_rate: SlidingRateLimiter::new(chat_rate_msgs, chat_rate_window),
+            key_lookup_rate: SlidingRateLimiter::new(KEY_LOOKUPS_PER_WINDOW, KEY_LOOKUP_WINDOW),
             speech_synth_rate: SlidingRateLimiter::new(
                 SPEECH_SYNTHESIS_BURST,
                 SPEECH_SYNTHESIS_WINDOW,
             ),
+            links: DeviceLinks::new(),
+            device_sessions: DeviceSessionIndex::new(),
+            chat_keys,
+            rot_pending: Mutex::new(HashSet::new()),
+            olm_budget: OlmBudgets::new(),
+            olm_doorbell: OlmDoorbells::new(),
+            media_seats: MediaSeatTracker::new(),
+            push: PushState::new(),
             preauth: Arc::new(PreauthAdmission::default()),
             started_at: Instant::now(),
             shutdown_at_nanos: AtomicI64::new(0),
@@ -1487,6 +1603,34 @@ impl TcpServer {
     #[must_use]
     pub fn deps(&self) -> &Deps {
         &self.deps
+    }
+
+    pub(crate) fn weak_self(&self) -> Option<Weak<TcpServer>> {
+        self.self_weak.get().cloned()
+    }
+
+    /// Accesses the built-in `ChatKeyManager` (when `scope_keys` + `chat_kek` are wired).
+    #[must_use]
+    pub fn chat_key_manager(&self) -> Option<&Arc<ChatKeyManager>> {
+        self.chat_keys.as_ref()
+    }
+
+    /// Accesses the Web Push state (for tests and inspection).
+    #[must_use]
+    pub fn push_state(&self) -> &PushState {
+        &self.push
+    }
+
+    /// Accesses the pending device links registry (for tests and inspection).
+    #[must_use]
+    pub fn device_links(&self) -> &DeviceLinks {
+        &self.links
+    }
+
+    /// Accesses the encrypted voice media seat tracker (for Wave 6D and tests).
+    #[must_use]
+    pub fn media_seats(&self) -> &MediaSeatTracker {
+        &self.media_seats
     }
 
     /// Returns the metrics sink, or a no-op sink when none is wired.
@@ -2735,6 +2879,9 @@ impl TcpServer {
             self.resume.end_handover(&handover_cid, client);
         }
         let cid = client.id();
+        self.device_sessions
+            .remove_client_id(&client.current_device_id(), &cid);
+        self.media_seats.remove_client(&cid);
         if let Some(relay) = self.deps.relay.as_ref() {
             relay.remove(&cid);
         }
@@ -2887,10 +3034,8 @@ impl TcpServer {
             }
         }
 
-        if channel_id != 0
-            && let Some(sealer) = self.deps.chat_key_sealer.as_ref()
-        {
-            sealer.rotate_scope_key(channel_id).await;
+        if channel_id != 0 {
+            self.rotate_scope_key(channel_id).await;
         }
     }
 

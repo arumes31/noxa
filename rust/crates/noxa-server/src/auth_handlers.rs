@@ -808,9 +808,19 @@ impl TcpServer {
 
         client.set_auth_signing_key(msg.public_key.clone(), true);
 
-        // Linked device lookup (Wave 5B/6B hook).
-        if let Some(dev) = self.deps.device_proof.as_ref() {
-            match dev.device_login_principal(&msg.public_key).await {
+        // Linked device lookup (Wave 5B/6B hook or built-in DeviceStore).
+        let device_lookup = if let Some(dev) = self.deps.device_proof.as_ref() {
+            Some(dev.device_login_principal(&msg.public_key).await)
+        } else if self.deps.devices.is_some() {
+            Some(
+                self.device_login_principal_from_store(&msg.public_key)
+                    .await,
+            )
+        } else {
+            None
+        };
+        if let Some(res) = device_lookup {
+            match res {
                 Err(BackendError::DeviceRevoked) => {
                     attempt.fail();
                     self.metrics_sink()
@@ -948,11 +958,13 @@ impl TcpServer {
         client: &Client,
         unique_id: &str,
     ) -> Result<Option<String>, BackendError> {
-        let Some(dev) = self.deps.device_proof.as_ref() else {
-            return Ok(None);
-        };
-        let (key, proven) = client.auth_signing_key();
-        dev.session_device_rejection(unique_id, &key, proven, client.is_web_transport())
+        if let Some(dev) = self.deps.device_proof.as_ref() {
+            let (key, proven) = client.auth_signing_key();
+            return dev
+                .session_device_rejection(unique_id, &key, proven, client.is_web_transport())
+                .await;
+        }
+        self.session_device_rejection_from_store(client, unique_id)
             .await
     }
 
@@ -1322,7 +1334,7 @@ impl TcpServer {
             capabilities.push(CAPABILITY_NATIVE_MEDIA_PEER.to_string());
         }
         let mut device_id = String::new();
-        if let Some(dev) = self.deps.device_proof.as_ref() {
+        if self.deps.device_proof.is_some() || self.deps.devices.is_some() {
             let web_enabled = self
                 .cfg
                 .read()
@@ -1332,12 +1344,35 @@ impl TcpServer {
             if web_enabled {
                 capabilities.push(CAPABILITY_WEB_LOGIN.to_string());
             }
-            let (sig_key, proven) = client.auth_signing_key();
-            device_id = dev
-                .attach_session_device(&client.id(), &id.unique_id, &sig_key, proven)
-                .await;
-            if !device_id.is_empty() {
-                client.set_device_id(&device_id);
+            capabilities.push(CAPABILITY_DEVICES.to_string());
+            capabilities.push(CAPABILITY_DM_DEVICES.to_string());
+            let olm_avail = self
+                .deps
+                .device_proof
+                .as_ref()
+                .is_some_and(|d| d.olm_directory_available())
+                || self.olm_directory().is_some();
+            if olm_avail {
+                capabilities.push(CAPABILITY_OLM_DIRECTORY.to_string());
+                if self.deps.olm_admission_enabled || self.deps.device_proof.is_some() {
+                    capabilities.push(CAPABILITY_OLM_ADMISSION.to_string());
+                }
+                if self.media_e2ee_available() || self.deps.device_proof.is_some() {
+                    capabilities.push(CAPABILITY_MEDIA_E2EE.to_string());
+                }
+            }
+            if let Some(dev) = self.deps.device_proof.as_ref() {
+                let (sig_key, proven) = client.auth_signing_key();
+                device_id = dev
+                    .attach_session_device(&client.id(), &id.unique_id, &sig_key, proven)
+                    .await;
+                if !device_id.is_empty() {
+                    self.set_client_device_id(client, &device_id);
+                }
+            } else {
+                device_id = self
+                    .attach_session_device_from_store(client, &id.unique_id)
+                    .await;
             }
         }
         if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
@@ -1548,13 +1583,10 @@ impl TcpServer {
         if pub_key.is_empty() {
             return;
         }
-        let Some(sealer) = self.deps.chat_key_sealer.as_ref() else {
-            return;
-        };
-        if !sealer.configured() {
-            return;
-        }
-        if let Ok(Some(ck)) = sealer.seal_current_for(GLOBAL_CHAT_SCOPE, &pub_key).await {
+        if let Ok(Some(ck)) = self
+            .seal_current_scope_key(GLOBAL_CHAT_SCOPE, &pub_key)
+            .await
+        {
             resp.chat_keys = vec![ck];
         } else {
             return;

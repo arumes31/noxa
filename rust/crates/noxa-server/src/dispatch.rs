@@ -6,9 +6,14 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use noxa_netproto::{
-    Frame, MSG_AUTH_SIGNATURE, MSG_AUTHENTICATE, MSG_BAN_LIST, MSG_CHANNEL_SUBSCRIBE,
+    Frame, MSG_AUTH_SIGNATURE, MSG_AUTHENTICATE, MSG_AVATAR_GET, MSG_AVATAR_SET, MSG_BAN_LIST,
+    MSG_CHANNEL_ICON_GET, MSG_CHANNEL_ICON_SET, MSG_CHANNEL_SUBSCRIBE, MSG_CHAT_KEY_REQUEST,
+    MSG_CLIENT_INFO_QUERY, MSG_COMPLAINT, MSG_COMPLAINT_CLEAR, MSG_COMPLAINT_LIST,
     MSG_DEVICE_REQUEST, MSG_DISPLAY_NAME_SET, MSG_GOODBYE, MSG_HANDOVER_COMMIT, MSG_INGRESS_SHIELD,
-    MSG_PING, MSG_POKE, MSG_PONG, MSG_SERVER_CONFIG_QUERY, MSG_SERVER_CONFIG_SET,
+    MSG_KEY_PUBLISH, MSG_KEY_REQUEST, MSG_OLM_ADMISSION_REQUEST, MSG_OLM_DIRECTORY_REQUEST,
+    MSG_PING, MSG_POKE, MSG_PONG, MSG_PRE_KEY_PUBLISH, MSG_PRE_KEY_QUERY,
+    MSG_ROLE_CHANNEL_ICON_SET, MSG_SCREEN_SHARE, MSG_SERVER_BANNER_GET, MSG_SERVER_BANNER_SET,
+    MSG_SERVER_CONFIG_QUERY, MSG_SERVER_CONFIG_SET, MSG_SERVER_ICON_GET, MSG_SERVER_ICON_SET,
     MSG_SERVER_INFO_QUERY, MSG_SERVER_RULES_ACCEPT, MSG_SET_STATUS, MSG_SPOKEN_NAME_GET,
     MessageType, Pong, REQUEST_RATE_LIMIT_MESSAGE,
 };
@@ -115,6 +120,28 @@ impl TcpServer {
             MSG_INGRESS_SHIELD => self.handle_ingress_shield(client, mt, frame).await,
             MSG_BAN_LIST => self.handle_ban_list(client, mt, frame).await,
             MSG_SERVER_RULES_ACCEPT => self.handle_server_rules_accept(client, mt, frame).await,
+            MSG_DEVICE_REQUEST => self.handle_device_request(client, mt, frame).await,
+            MSG_KEY_PUBLISH => self.handle_key_publish(client, mt, frame).await,
+            MSG_KEY_REQUEST => self.handle_key_request(client, mt, frame).await,
+            MSG_CHAT_KEY_REQUEST => self.handle_chat_key_request(client, mt, frame).await,
+            MSG_PRE_KEY_PUBLISH => self.handle_prekey_publish(client, mt, frame).await,
+            MSG_PRE_KEY_QUERY => self.handle_prekey_query(client, mt, frame).await,
+            MSG_OLM_DIRECTORY_REQUEST => self.handle_olm_directory(client, frame).await,
+            MSG_OLM_ADMISSION_REQUEST => self.handle_olm_admission(client, frame).await,
+            MSG_AVATAR_SET => self.handle_avatar_set(client, mt, frame).await,
+            MSG_AVATAR_GET => self.handle_avatar_get(client, mt, frame).await,
+            MSG_CHANNEL_ICON_SET => self.handle_channel_icon_set(client, mt, frame).await,
+            MSG_ROLE_CHANNEL_ICON_SET => self.handle_role_channel_icon_set(client, mt, frame).await,
+            MSG_CHANNEL_ICON_GET => self.handle_channel_icon_get(client, mt, frame).await,
+            MSG_SERVER_BANNER_SET => self.handle_server_banner_set(client, mt, frame).await,
+            MSG_SERVER_BANNER_GET => self.handle_server_banner_get(client, mt, frame).await,
+            MSG_SERVER_ICON_SET => self.handle_server_icon_set(client, mt, frame).await,
+            MSG_SERVER_ICON_GET => self.handle_server_icon_get(client, mt, frame).await,
+            MSG_CLIENT_INFO_QUERY => self.handle_client_info_query(client, mt, frame).await,
+            MSG_COMPLAINT => self.handle_complaint(client, mt, frame).await,
+            MSG_COMPLAINT_LIST => self.handle_complaint_list(client, mt, frame).await,
+            MSG_COMPLAINT_CLEAR => self.handle_complaint_clear(client, mt, frame).await,
+            MSG_SCREEN_SHARE => self.handle_screen_share(client, mt, frame).await,
             _ => {
                 if let Some(ext) = self.deps.extension_dispatcher.as_ref()
                     && ext.dispatch(self, client, mt, frame).await?
