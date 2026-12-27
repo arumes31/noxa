@@ -1927,6 +1927,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-recorder"
+version = "0.7.1"
+dependencies = [
+ "cap-std",
+ "getrandom 0.4.4",
+ "noxa-gocompat-time",
+ "noxa-webrtc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "noxa-retention"
 version = "0.7.1"
 dependencies = [
@@ -2109,10 +2123,15 @@ name = "noxa-webrtc"
 version = "0.7.1"
 dependencies = [
  "getrandom 0.4.4",
+ "image",
+ "noxa-cc",
  "noxa-gocompat-time",
  "noxa-safecast",
+ "noxa-traffic",
+ "noxa-webrtc-nackgen",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

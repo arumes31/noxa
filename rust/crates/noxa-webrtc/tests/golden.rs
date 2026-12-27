@@ -1,23 +1,33 @@
 //! Repeats every line of `rust/golden/webrtc/golden.txt`, which the Go
 //! original printed via `rust/golden/webrtc/gen.go`.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
+use noxa_cc::{PacketStatusChunk, TransportLayerCc};
 use noxa_webrtc::{
-    AudioContinuity, GOP_CACHE_LIVENESS, GopCache, GopUnit, H264_FORWARD_IDLE_WAIT,
-    H264BoundsInspector, H264ForwardFrame, H265ForwardFrame, MEDIA_INPUT_BIN, MILLISECOND,
-    MIME_TYPE_H264, MIME_TYPE_H265, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaDelivery,
-    MediaEgressRegistry, MediaEgressStream, MediaPacer, MediaPacketKind, MediaTicket,
-    PacedStreamConfig, ReceptionReport, RtpCodecCapability, RtpHeader, RtpPacket, SECOND, SLOT_CAM,
-    SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, SenderReport, SourceTimingTable, StreamRouteRequest,
-    StreamTimingRequest, TIMING_GENERATION_HOLDOFF, TIMING_TRANSPORT_URI, Time, TwccChunk,
-    TwccFeedback, TwccRecvDelta, UpstreamTimingSession, VideoBounds, VideoContinuity, VideoReorder,
-    VideoWatchError, VideoWatchManager, Vp8BoundsInspector, adaptive_video_repair_wait,
-    admitted_h264_codec, admitted_h265_level, copy_timing_feedback, h265_unit_vcl_type, inject_gop,
-    layer_fallback, ntp_add, ntp_duration, parse_h264_pps, parse_h264_sps, preflight_h264_sps,
-    queued_repair_key, repair_format_payload, rtp_sequence_delta, rtp_ticks, server_ntp,
-    timing_extension_id, valid_h264_temporal_prefix, video_format_capabilities, watch_slot,
+    AudioContinuity, AudioIngressDiagnostic, ChannelAudio, EchoScope, GOP_CACHE_LIVENESS, GopCache,
+    GopUnit, H264_FORWARD_IDLE_WAIT, H264BoundsInspector, H264ForwardFrame, H265ForwardFrame,
+    KeyframeRequestOutcome, KeyframeRequestReason, MEDIA_INPUT_BIN, MILLISECOND, MIME_TYPE_H264,
+    MIME_TYPE_H265, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaDelivery, MediaEgressRegistry,
+    MediaEgressStream, MediaPacer, MediaPacketKind, MediaTicket, PacedStreamConfig,
+    ReceptionReport, RemoteIcePolicy, RepairNackFilter, RtcpGoodbye, RtpCodecCapability, RtpHeader,
+    RtpPacket, SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, SelectedStreamRoute,
+    SenderReport, SourceTimingTable, StreamRouteRequest, StreamTimingRequest,
+    TIMING_GENERATION_HOLDOFF, TIMING_TRANSPORT_URI, Time, TwccChunk, TwccFeedback, TwccRecvDelta,
+    UpstreamTimingSession, VideoBounds, VideoContinuity, VideoIngressDiagnostic, VideoLimitsState,
+    VideoReorder, VideoWatchError, VideoWatchManager, Vp8BoundsInspector, WhisperConfig,
+    WhisperScopeTable, adaptive_video_repair_wait, admitted_h264_codec, admitted_h265_level,
+    bounded_transport_feedback, copy_timing_feedback, evaluate_stream_route, h265_unit_vcl_type,
+    inject_gop, layer_fallback, ntp_add, ntp_duration, observe_repair_receipt, parse_h264_pps,
+    parse_h264_sps, preflight_h264_sps, queued_repair_key, repair_format_payload,
+    rewrite_opus_fmtp, rtp_sequence_delta, rtp_ticks, sanitize_offer, server_ntp,
+    timing_extension_id, unannounced_outputs, valid_h264_temporal_prefix,
+    validate_stream_route_candidate, validate_video_limits, video_format_capabilities,
+    voice_server_track_from_report, watch_slot,
 };
+use noxa_webrtc_nackgen::{NackPair, TransportLayerNack};
 
 const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -1094,6 +1104,7 @@ fn run_rust_golden() -> Vec<String> {
                 ssrc: 99,
                 last_sender_report: ((sr1.ntp_time >> 16) & 0xffff_ffff) as u32,
                 delay: 6554,
+                ..ReceptionReport::default()
             },
             base.add(150 * MILLISECOND),
         );
@@ -1614,6 +1625,510 @@ fn run_rust_golden() -> Vec<String> {
             fmt_go_slice(layer_fallback("f")),
             fmt_go_slice(layer_fallback("h")),
             fmt_go_slice(layer_fallback("q")),
+        ));
+    }
+
+    // 12. Opus per-channel SDP fmtp rewriting
+    {
+        let cfgs = [
+            ChannelAudio::default(),
+            ChannelAudio {
+                bitrate: 0,
+                fec: true,
+                dtx: false,
+                stereo: false,
+            },
+            ChannelAudio {
+                bitrate: 64_000,
+                fec: true,
+                dtx: true,
+                stereo: false,
+            },
+            ChannelAudio {
+                bitrate: 96_000,
+                fec: false,
+                dtx: false,
+                stereo: true,
+            },
+            ChannelAudio {
+                bitrate: 128_000,
+                fec: true,
+                dtx: false,
+                stereo: true,
+            },
+        ];
+        for (i, c) in cfgs.iter().enumerate() {
+            out.push(format!(
+                "opus_cfg\t{i}\t{}\t{}\t{}",
+                c.is_zero(),
+                c.is_music(),
+                c.fmtp()
+            ));
+        }
+        let sdp_crlf = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 9\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=rtpmap:9 G722/8000\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n";
+        let sdp_insert = "v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 111\na=rtpmap:111 opus/48000/2\nm=audio 9 UDP/TLS/RTP/SAVPF 109\na=rtpmap:109 opus/48000/2\na=fmtp:109 old=1\n";
+        let r1 = rewrite_opus_fmtp(
+            sdp_crlf,
+            ChannelAudio {
+                bitrate: 128_000,
+                fec: true,
+                dtx: false,
+                stereo: true,
+            },
+        );
+        let r2 = rewrite_opus_fmtp(
+            sdp_insert,
+            ChannelAudio {
+                bitrate: 48_000,
+                fec: false,
+                dtx: true,
+                stereo: false,
+            },
+        );
+        let esc = |s: String| s.replace('\r', "\\r").replace('\n', "\\n");
+        out.push(format!("opus_sdp\t0\t{}", esc(r1)));
+        out.push(format!("opus_sdp\t1\t{}", esc(r2)));
+    }
+
+    // 13. Remote ICE SSRF policy
+    {
+        for (i, bad) in ["not-a-cidr", "10.0.0.0/33", "::ffff:10.0.0.0/104"]
+            .iter()
+            .enumerate()
+        {
+            out.push(format!(
+                "ice_bad_cidr\t{i}\t{}",
+                RemoteIcePolicy::new(&[*bad], false).is_err()
+            ));
+        }
+        let pol_default = RemoteIcePolicy::new(&[], false).unwrap();
+        let pol_loop = RemoteIcePolicy::new(&[], true).unwrap();
+        let pol_allow =
+            RemoteIcePolicy::new(&["10.0.0.0/8", "fc00::/7", "100.64.0.0/10"], false).unwrap();
+        let ips = [
+            "8.8.8.8",
+            "127.0.0.1",
+            "10.1.2.3",
+            "100.64.0.1",
+            "169.254.169.254",
+            "224.0.0.1",
+            "240.0.0.1",
+            "0.0.0.1",
+            "2606:4700:4700::1111",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "ff02::1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::808:808",
+            "2002:a00:1::1",
+            "2002:808:808::1",
+            "2001:0::ffff:ffff:80ff:fffe",
+            "2001:0::ffff:ffff:f7f7:f7f7",
+        ];
+        for ip_str in ips {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            out.push(format!(
+                "ice_ip\t{ip_str}\t{}\t{}\t{}",
+                pol_default.permits(ip),
+                pol_loop.permits(ip),
+                pol_allow.permits(ip)
+            ));
+        }
+    }
+
+    // 14. Echo scope & Whisper scope
+    {
+        let mut echo = EchoScope::new();
+        echo.set_echo_channel(99);
+        let mut members: HashMap<i64, BTreeSet<String>> = HashMap::new();
+        members.insert(99, BTreeSet::from(["echoA".to_owned(), "echoB".to_owned()]));
+        members.insert(1, BTreeSet::from(["alice".to_owned(), "bob".to_owned()]));
+        members.insert(2, BTreeSet::from(["carol".to_owned()]));
+        let mut client_chan = HashMap::new();
+        client_chan.insert("echoA".to_owned(), 99);
+        client_chan.insert("echoB".to_owned(), 99);
+        client_chan.insert("alice".to_owned(), 1);
+        client_chan.insert("bob".to_owned(), 1);
+        client_chan.insert("carol".to_owned(), 2);
+        echo.refresh(&members, &client_chan);
+
+        let ep_a = echo.member_epoch("echoA");
+        let ep_b = echo.member_epoch("echoB");
+        let pub_same = echo.echo_publisher_allowed("echoA", "echoA", &client_chan);
+        let pub_cross = echo.echo_publisher_allowed("echoA", "echoB", &client_chan);
+        let pub_norm = echo.echo_publisher_allowed("alice", "bob", &client_chan);
+        let allow_res = [
+            echo.echo_allowed(&MediaDelivery {
+                sender_id: "echoA".to_owned(),
+                recipient_id: "echoA".to_owned(),
+                echo_epoch: ep_a,
+                ..MediaDelivery::default()
+            }),
+            echo.echo_allowed(&MediaDelivery {
+                sender_id: "echoA".to_owned(),
+                recipient_id: "echoB".to_owned(),
+                echo_epoch: ep_a,
+                ..MediaDelivery::default()
+            }),
+            echo.echo_allowed(&MediaDelivery {
+                sender_id: "echoA".to_owned(),
+                recipient_id: "echoA".to_owned(),
+                echo_epoch: ep_a,
+                tap: true,
+                ..MediaDelivery::default()
+            }),
+            echo.echo_allowed(&MediaDelivery {
+                sender_id: "echoA".to_owned(),
+                recipient_id: "echoA".to_owned(),
+                echo_epoch: ep_a + 1,
+                ..MediaDelivery::default()
+            }),
+            echo.echo_allowed(&MediaDelivery {
+                sender_id: "alice".to_owned(),
+                recipient_id: "bob".to_owned(),
+                echo_epoch: 0,
+                ..MediaDelivery::default()
+            }),
+            echo.echo_allowed(&MediaDelivery {
+                sender_id: "alice".to_owned(),
+                recipient_id: "echoA".to_owned(),
+                echo_epoch: 0,
+                ..MediaDelivery::default()
+            }),
+        ];
+        out.push(format!(
+            "echo_scope\t{}:{}\t{pub_same}:{pub_cross}:{pub_norm}\t{}",
+            ep_a > 0,
+            ep_b > 0 && ep_b != ep_a,
+            fmt_go_slice(&allow_res)
+        ));
+
+        let mut wt = WhisperScopeTable::new();
+        let mut whispers = BTreeMap::new();
+        whispers.insert(
+            "alice".to_owned(),
+            WhisperConfig {
+                active: true,
+                clients: BTreeSet::from(["carol".to_owned()]),
+                ..WhisperConfig::default()
+            },
+        );
+        wt.refresh(&mut whispers, &echo, &members, &client_chan);
+        whispers.insert(
+            "echoA".to_owned(),
+            WhisperConfig {
+                active: true,
+                clients: BTreeSet::from(["carol".to_owned()]),
+                ..WhisperConfig::default()
+            },
+        );
+        wt.refresh(&mut whispers, &echo, &members, &client_chan);
+        let w_alice = wt.scope_of("alice").unwrap();
+        let w_echo = wt.scope_of("echoA").unwrap();
+        let w_checks = [
+            wt.whisper_allowed(&MediaDelivery {
+                sender_id: "alice".to_owned(),
+                recipient_id: "carol".to_owned(),
+                slot: SLOT_MIC.to_owned(),
+                whisper: true,
+                whisper_revision: w_alice.revision,
+                ..MediaDelivery::default()
+            }),
+            wt.whisper_allowed(&MediaDelivery {
+                sender_id: "alice".to_owned(),
+                recipient_id: "bob".to_owned(),
+                slot: SLOT_MIC.to_owned(),
+                whisper: true,
+                whisper_revision: w_alice.revision,
+                ..MediaDelivery::default()
+            }),
+            wt.whisper_allowed(&MediaDelivery {
+                sender_id: "alice".to_owned(),
+                recipient_id: "carol".to_owned(),
+                slot: SLOT_MIC.to_owned(),
+                whisper: true,
+                whisper_revision: w_alice.revision,
+                tap: true,
+                ..MediaDelivery::default()
+            }),
+            wt.whisper_allowed(&MediaDelivery {
+                sender_id: "alice".to_owned(),
+                recipient_id: "carol".to_owned(),
+                slot: SLOT_MIC.to_owned(),
+                whisper: true,
+                whisper_revision: w_alice.revision + 1,
+                ..MediaDelivery::default()
+            }),
+            wt.whisper_allowed(&MediaDelivery {
+                sender_id: "echoA".to_owned(),
+                recipient_id: "carol".to_owned(),
+                slot: SLOT_MIC.to_owned(),
+                whisper: false,
+                whisper_revision: w_echo.revision,
+                ..MediaDelivery::default()
+            }),
+        ];
+        out.push(format!(
+            "whisper_scope\t{}:{}\t{}:{}\t{}",
+            w_alice.active,
+            w_alice.revision,
+            w_echo.active,
+            w_echo.revision,
+            fmt_go_slice(&w_checks)
+        ));
+    }
+
+    // 15. Publisher access SDP sanitizeOffer
+    {
+        let offer = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:noxa-stream-keep noxa-track-keep\r\na=ssrc:1 msid:noxa-stream-keep noxa-track-keep\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:noxa-stream-stale noxa-track-stale\r\na=ssrc:2 msid:noxa-stream-stale noxa-track-stale\r\na=ssrc-group:FID 2 3\r\na=sendonly\r\n";
+        let unann = unannounced_outputs([("noxa-stream-keep", "noxa-track-keep")], offer);
+        let current = HashSet::from(["noxa-stream-keep noxa-track-keep".to_owned()]);
+        let (san, removed) = sanitize_offer(&current, offer);
+        let esc = san.replace('\r', "\\r").replace('\n', "\\n");
+        out.push(format!("sanitize_offer\t{unann}\t{removed}\t{esc}"));
+    }
+
+    // 16. Video limits validation & token bucket
+    {
+        let cases = [
+            (0i64, VideoBounds::default()),
+            (-1, VideoBounds::default()),
+            (100_000_001, VideoBounds::default()),
+            (
+                8_000_000,
+                VideoBounds {
+                    width: 1280,
+                    height: 720,
+                },
+            ),
+            (
+                8_000_000,
+                VideoBounds {
+                    width: 1280,
+                    height: 0,
+                },
+            ),
+        ];
+        for (i, (bps, b)) in cases.iter().enumerate() {
+            out.push(format!(
+                "video_limits_val\t{i}\t{}",
+                validate_video_limits(*bps, *b).is_ok()
+            ));
+        }
+        let lim = VideoLimitsState::new();
+        lim.set_video_limits(
+            8000,
+            VideoBounds {
+                width: 1280,
+                height: 720,
+            },
+        )
+        .unwrap();
+        let pol1 = lim.policy_snapshot();
+        let ok_a = lim.allow_video_packet("pub", true, 600, base);
+        let ok_b = lim.allow_video_packet("pub", true, 500, base);
+        let ok_c = lim.allow_video_packet("pub", true, 500, base.add(200 * MILLISECOND));
+        let ok_d = lim.allow_video_packet("ghost", false, 10, base);
+        out.push(format!(
+            "video_limits_bkt\t{}:{}\t{ok_a}\t{ok_b}\t{ok_c}\t{ok_d}",
+            pol1.revision, pol1.bounds_revision
+        ));
+    }
+
+    // 17. Bounded TWCC feedback & NACK receipt filter
+    {
+        let fb = TransportLayerCc {
+            base_sequence_number: 65534,
+            packet_status_count: 4,
+            packet_chunks: vec![
+                PacketStatusChunk::RunLength {
+                    packet_status_symbol: 1,
+                    run_length: 2,
+                },
+                PacketStatusChunk::StatusVector {
+                    symbol_list: vec![1, 0, 2, 1],
+                },
+            ],
+            ..TransportLayerCc::default()
+        };
+        let b_zero = bounded_transport_feedback(&fb, 0);
+        let b_short = bounded_transport_feedback(&fb, 3);
+        let b_wrap = bounded_transport_feedback(&fb, 65538);
+        let vec_len = match b_wrap.as_ref().and_then(|v| v.packet_chunks.get(1)) {
+            Some(PacketStatusChunk::StatusVector { symbol_list }) => symbol_list.len(),
+            _ => 0,
+        };
+        out.push(format!(
+            "bounded_twcc\t{}\t{}\t{}:{vec_len}",
+            b_zero.is_none(),
+            b_short.is_none(),
+            b_wrap.is_some()
+        ));
+
+        let f = RepairNackFilter::new();
+        let tok = f.bind_remote_stream(77, MIME_TYPE_VP8).unwrap();
+        let mut cur = None;
+        observe_repair_receipt(&mut cur, &mk_pkt(77, 100, 90, false, &[1]), Some(&tok), 0);
+        observe_repair_receipt(&mut cur, &mk_pkt(77, 102, 180, false, &[1]), None, 88);
+        let rem = f
+            .filter_nack(&TransportLayerNack {
+                sender_ssrc: 0,
+                media_ssrc: 77,
+                nacks: vec![NackPair {
+                    packet_id: 100,
+                    lost_packets: 0b11,
+                }],
+            })
+            .unwrap()
+            .nacks[0];
+        let suppressed = f.filter_nack(&TransportLayerNack {
+            sender_ssrc: 0,
+            media_ssrc: 77,
+            nacks: vec![NackPair {
+                packet_id: 100,
+                lost_packets: 0b10,
+            }],
+        });
+        out.push(format!(
+            "nack_receipt\t{}:{}\t{}",
+            rem.packet_id,
+            rem.lost_packets,
+            usize::from(suppressed.is_some())
+        ));
+    }
+
+    // 18. Keyframe, audio ingress, voice receiver report & stream route diagnostics
+    {
+        let vd = VideoIngressDiagnostic::new(55, base);
+        vd.record_keyframe_request(
+            KeyframeRequestReason::WatchStart,
+            KeyframeRequestOutcome::Requested,
+            None,
+        );
+        vd.record_keyframe_request(
+            KeyframeRequestReason::WatchStart,
+            KeyframeRequestOutcome::WriteSucceeded,
+            Some(base),
+        );
+        vd.record_keyframe_request(
+            KeyframeRequestReason::WatchStart,
+            KeyframeRequestOutcome::WriteFailed,
+            Some(base.add(SECOND)),
+        );
+        vd.record_keyframe_request(
+            KeyframeRequestReason::ViewerFeedback,
+            KeyframeRequestOutcome::Deferred,
+            Some(base),
+        );
+        let ks = vd.keyframe_request_snapshot().unwrap();
+        out.push(format!(
+            "kf_diag\t{}:{}:{}\t{}",
+            ks.watch_start.requests,
+            ks.watch_start.write_succeeded,
+            ks.watch_start.write_failed,
+            ks.viewer_feedback.deferred
+        ));
+
+        let ad = AudioIngressDiagnostic::new(9, base);
+        ad.observe(&mk_pkt(500, 1, 0, false, &[1, 2, 3, 4]), base);
+        ad.observe(
+            &mk_pkt(500, 2, 960, false, &[1, 2, 3, 4]),
+            base.add(20 * MILLISECOND),
+        );
+        ad.observe(
+            &mk_pkt(500, 3, 1920, false, &[1, 2, 3, 4]),
+            base.add(21 * MILLISECOND),
+        );
+        let asnap = ad.snapshot(base.add(50 * MILLISECOND)).unwrap();
+        out.push(format!(
+            "audio_diag\t{}\t{}\t{}\t{}\t{:.4}\t{:.1}\t{}",
+            asnap.publication,
+            asnap.packets,
+            asnap.bytes,
+            asnap.age_ms,
+            asnap.jitter_ms,
+            asnap.max_gap_ms,
+            asnap.burst_packets
+        ));
+
+        for raw_lost in [0u32, 12, 0x00ff_ffff, 0x0080_0000] {
+            let track = voice_server_track_from_report(
+                "pub",
+                SLOT_MIC,
+                &ReceptionReport {
+                    ssrc: 1,
+                    total_lost: raw_lost,
+                    ..ReceptionReport::default()
+                },
+                base,
+                base,
+            );
+            out.push(format!(
+                "voice_lost24\t{raw_lost:06x}\t{}",
+                track.packets_lost
+            ));
+        }
+
+        let cand_l = validate_stream_route_candidate(1, "198.51.100.1", 5000, "udp", "host");
+        let cand_r = validate_stream_route_candidate(1, "203.0.113.2", 6000, "udp", "srflx");
+        let cand_bad = validate_stream_route_candidate(1, "0.0.0.0", 5000, "udp", "host");
+        let req = StreamRouteRequest {
+            publisher_id: "pub".to_owned(),
+            slot: SLOT_SCREEN.to_owned(),
+            generation: 3,
+            ssrc: 777,
+            route_token: String::new(),
+        };
+        let route =
+            evaluate_stream_route(&req, 7, "f", base.unix_nano() / MILLISECOND, base, || {
+                Ok(SelectedStreamRoute {
+                    peer_id: "pc-1".to_owned(),
+                    local_ufrag: "lu".to_owned(),
+                    remote_ufrag: "ru".to_owned(),
+                    local: cand_l.clone().unwrap(),
+                    remote: cand_r.clone().unwrap(),
+                })
+            });
+        out.push(format!(
+            "stream_route\t{}:{}:{}\t{}\t{}",
+            cand_l.is_some(),
+            cand_r.is_some(),
+            cand_bad.is_some(),
+            route.is_ok(),
+            route.unwrap().route_token
+        ));
+    }
+
+    // 19. RTP packet & RTCP Goodbye wire marshaling parity
+    {
+        let mut p = RtpPacket {
+            header: RtpHeader {
+                version: 2,
+                marker: true,
+                payload_type: 111,
+                sequence_number: 42,
+                timestamp: 48_000,
+                ssrc: 9001,
+                csrc: vec![10, 20],
+                ..RtpHeader::default()
+            },
+            payload: vec![0xde, 0xad, 0xbe, 0xef],
+            padding_size: 0,
+        };
+        p.header.set_extension(3, vec![0x12, 0x34]).unwrap();
+        let raw_p = p.marshal().unwrap();
+        let bye = RtcpGoodbye {
+            sources: vec![9001],
+            reason: "recording stopped".to_owned(),
+        }
+        .marshal()
+        .unwrap();
+        out.push(format!(
+            "rtp_wire\t{}\t{}",
+            hex_lower(&raw_p),
+            hex_lower(&bye)
         ));
     }
 

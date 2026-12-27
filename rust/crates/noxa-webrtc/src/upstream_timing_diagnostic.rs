@@ -515,6 +515,22 @@ impl UpstreamTimingSession {
         self.stopped.load(Ordering::Relaxed)
     }
 
+    /// Returns a copy of this session's immutable request scope.
+    pub fn scope(&self) -> StreamTimingRequest {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scope
+            .clone()
+    }
+
+    /// Records the end-of-capture route re-verification result (`streamTiming` read action).
+    pub fn record_route_end(&self, matches: bool, now: Time) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.route_end = Some(matches);
+        inner.route_end_at = Some(now.unix_nano() / MILLISECOND);
+    }
+
     /// Stops recording with `reason` at `now` if not already stopped.
     pub fn stop(&self, reason: &str, now: Time) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

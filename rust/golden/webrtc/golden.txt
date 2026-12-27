@@ -127,3 +127,52 @@ media_pacer_drain	11:1:0	22:500:1	33:7	2:80:1
 watch_pub	1:true	2:3	true:true	false:true	true:true	true:true
 watch_view	2:true:h264:0	true:[subA subB]	0:2	true:true	h265:120	true
 watch_helpers	cam	screen	screen		[f h q]	[h q f]	[q h f]
+opus_cfg	0	true	false	minptime=10;maxaveragebitrate=32000;useinbandfec=0;usedtx=0;stereo=0;sprop-stereo=0
+opus_cfg	1	false	false	minptime=10;maxaveragebitrate=32000;useinbandfec=1;usedtx=0;stereo=0;sprop-stereo=0
+opus_cfg	2	false	false	minptime=10;maxaveragebitrate=64000;useinbandfec=1;usedtx=1;stereo=0;sprop-stereo=0
+opus_cfg	3	false	true	minptime=10;maxaveragebitrate=96000;useinbandfec=0;usedtx=0;stereo=1;sprop-stereo=1
+opus_cfg	4	false	true	minptime=10;maxaveragebitrate=128000;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1
+opus_sdp	0	v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 9\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;maxaveragebitrate=128000;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1\r\na=rtpmap:9 G722/8000\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n
+opus_sdp	1	v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 111\na=rtpmap:111 opus/48000/2\na=fmtp:111 minptime=10;maxaveragebitrate=48000;useinbandfec=0;usedtx=1;stereo=0;sprop-stereo=0\nm=audio 9 UDP/TLS/RTP/SAVPF 109\na=rtpmap:109 opus/48000/2\na=fmtp:109 minptime=10;maxaveragebitrate=48000;useinbandfec=0;usedtx=1;stereo=0;sprop-stereo=0\n
+ice_bad_cidr	0	true
+ice_bad_cidr	1	true
+ice_bad_cidr	2	true
+ice_ip	8.8.8.8	true	true	true
+ice_ip	127.0.0.1	false	true	false
+ice_ip	10.1.2.3	false	false	true
+ice_ip	100.64.0.1	false	false	true
+ice_ip	169.254.169.254	false	false	false
+ice_ip	224.0.0.1	false	false	false
+ice_ip	240.0.0.1	false	false	false
+ice_ip	0.0.0.1	false	false	false
+ice_ip	2606:4700:4700::1111	true	true	true
+ice_ip	::1	false	true	false
+ice_ip	fd00::1	false	false	true
+ice_ip	fe80::1	false	false	false
+ice_ip	ff02::1	false	false	false
+ice_ip	64:ff9b::7f00:1	false	false	false
+ice_ip	64:ff9b::808:808	true	true	true
+ice_ip	64:ff9b:1::808:808	false	false	false
+ice_ip	2002:a00:1::1	false	false	true
+ice_ip	2002:808:808::1	true	true	true
+ice_ip	2001:0::ffff:ffff:80ff:fffe	false	false	false
+ice_ip	2001:0::ffff:ffff:f7f7:f7f7	true	true	true
+echo_scope	true:true	true:false:true	[true false false false true false]
+whisper_scope	true:1	false:2	[true false false false true]
+sanitize_offer	0	true	v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:noxa-stream-keep noxa-track-keep\r\na=ssrc:1 msid:noxa-stream-keep noxa-track-keep\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n
+video_limits_val	0	true
+video_limits_val	1	false
+video_limits_val	2	false
+video_limits_val	3	true
+video_limits_val	4	false
+video_limits_bkt	1:1	true	false	true	false
+bounded_twcc	true	true	true:2
+nack_receipt	101:0	0
+kf_diag	1:1:0	1
+audio_diag	9	3	48	29	1.1875	20.0	1
+voice_lost24	000000	0
+voice_lost24	00000c	12
+voice_lost24	ffffff	-1
+voice_lost24	800000	-8388608
+stream_route	true:true:false	true	1f84eed14dc3f0940771d1e76c5c88c47a0b5d35550edb771742d2a7e9c4e410
+rtp_wire	92ef002a0000bb80000023290000000a00000014bede000131123400deadbeef	81cb000600002329117265636f7264696e672073746f707065640000
