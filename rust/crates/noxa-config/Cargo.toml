@@ -1,0 +1,17 @@
+[package]
+name = "noxa-config"
+description = "Server configuration loading and validation (port of internal/config)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ipnet = "2"
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+noxa-version = { path = "../noxa-version" }
+saphyr = { version = "0.5", default-features = false }
+
+[lints]
+workspace = true
