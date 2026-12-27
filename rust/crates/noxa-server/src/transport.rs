@@ -6,8 +6,9 @@
 
 use std::fmt;
 use std::io::ErrorKind;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_auth::source_address_key;
@@ -23,9 +24,9 @@ use noxa_tlscert::{
 };
 use noxa_traffic::CountedIo;
 use rustls::ServerConfig;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use crate::budget::{PREAUTH_FRAME_LIMIT, PreauthPermit};
@@ -215,6 +216,51 @@ pub fn build_tls13_server_config(cert: &TlsCertificate) -> Result<Arc<ServerConf
     Ok(Arc::new(config))
 }
 
+/// Wraps an `AsyncRead` and refreshes `client.note_read_wait()` whenever
+/// `poll_read` reads `n > 0` bytes so slow valid 4 MiB frames do not trip
+/// fast-heartbeat inactivity disconnects.
+struct ActivityReader<R> {
+    inner: R,
+    client: Arc<Client>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ActivityReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.client.note_read_wait();
+        }
+        poll
+    }
+}
+
+/// RAII guard resetting `LifecycleState::Starting` back to `New` if `start()`
+/// returns an error or is cancelled before binding completes.
+struct StartingResetGuard<'a> {
+    server: &'a TcpServer,
+    armed: bool,
+}
+
+impl Drop for StartingResetGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut lc = self
+                .server
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if lc.state == LifecycleState::Starting {
+                lc.state = LifecycleState::New;
+            }
+        }
+    }
+}
+
 /// RAII guard decrementing `lifecycle.active_conns` when a connection exits.
 struct ActiveConnGuard {
     server: Arc<TcpServer>,
@@ -222,18 +268,13 @@ struct ActiveConnGuard {
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        let remaining = {
-            let mut lc = self
-                .server
-                .lifecycle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            lc.active_conns = lc.active_conns.saturating_sub(1);
-            lc.active_conns
-        };
-        if remaining == 0 {
-            self.server.conns_zero_notify.notify_waiters();
-        }
+        let mut lc = self
+            .server
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lc.active_conns = lc.active_conns.saturating_sub(1);
+        let _ = self.server.active_conns_tx.send_replace(lc.active_conns);
     }
 }
 
@@ -246,8 +287,7 @@ impl TcpServer {
         if lc.state == LifecycleState::New {
             lc.state = LifecycleState::Running;
         }
-        self.started_flag.store(true, Ordering::Release);
-        self.started_notify.notify_waiters();
+        let _ = self.started_tx.send_replace(true);
     }
 
     /// Binds the TCP control listener (with TLS 1.3 when `cfg.tls_enabled`),
@@ -269,6 +309,10 @@ impl TcpServer {
                 cfg.tls_key_file.clone(),
                 cfg.server_name.clone(),
             )
+        };
+        let mut start_guard = StartingResetGuard {
+            server: self,
+            armed: true,
         };
 
         let (tls_acceptor, tls_fingerprint) = if tls_enabled {
@@ -316,15 +360,16 @@ impl TcpServer {
 
         {
             let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-            if lc.state != LifecycleState::Starting || self.stop_flag.load(Ordering::Acquire) {
+            if lc.state != LifecycleState::Starting || self.is_stopping() {
+                start_guard.armed = false;
                 return Ok(());
             }
             lc.state = LifecycleState::Running;
             lc.local_addr = Some(bound_addr);
             lc.tls_fingerprint = tls_fingerprint.clone();
         }
-        self.started_flag.store(true, Ordering::Release);
-        self.started_notify.notify_waiters();
+        start_guard.armed = false;
+        let _ = self.started_tx.send_replace(true);
 
         if tls_enabled {
             tracing::info!(
@@ -336,18 +381,19 @@ impl TcpServer {
             tracing::info!(addr = %bound_addr, "TCP control listener started (plaintext!)");
         }
 
+        let mut stop_rx = self.stop_tx.subscribe();
         loop {
-            if self.stop_flag.load(Ordering::Acquire) {
+            if *stop_rx.borrow() {
                 break;
             }
             let accepted = tokio::select! {
-                _ = self.stop_notify.notified() => break,
+                _ = stop_rx.wait_for(|&s| s) => break,
                 res = listener.accept() => res,
             };
             let (tcp_stream, remote) = match accepted {
                 Ok(pair) => pair,
                 Err(err) => {
-                    if self.stop_flag.load(Ordering::Acquire) {
+                    if self.is_stopping() {
                         break;
                     }
                     return Err(format!("tcp accept: {err}"));
@@ -367,16 +413,22 @@ impl TcpServer {
             let srv = Arc::clone(self);
             let acceptor = tls_acceptor.clone();
             let traffic = self.deps.traffic.clone();
+            let auth_deadline = tokio::time::Instant::now() + self.auth_timeout();
             tokio::spawn(async move {
                 let counted = CountedIo::new(tcp_stream, traffic);
                 let info = ExternalConnInfo::tcp(remote_str);
                 if let Some(acceptor) = acceptor {
-                    // Bound the TLS handshake inside the pre-auth timeout.
-                    let handshake_timeout = srv.auth_timeout();
-                    match tokio::time::timeout(handshake_timeout, acceptor.accept(counted)).await {
+                    // Enforce one shared pre-auth deadline across TLS handshake and auth frames.
+                    match tokio::time::timeout_at(auth_deadline, acceptor.accept(counted)).await {
                         Ok(Ok(tls_stream)) => {
-                            srv.serve_admitted_stream(tls_stream, info, permit, conn_guard)
-                                .await;
+                            srv.serve_admitted_stream(
+                                tls_stream,
+                                info,
+                                permit,
+                                conn_guard,
+                                auth_deadline,
+                            )
+                            .await;
                         }
                         Ok(Err(_)) => {
                             srv.metrics_sink()
@@ -392,7 +444,7 @@ impl TcpServer {
                         }
                     }
                 } else {
-                    srv.serve_admitted_stream(counted, info, permit, conn_guard)
+                    srv.serve_admitted_stream(counted, info, permit, conn_guard, auth_deadline)
                         .await;
                 }
             });
@@ -415,7 +467,8 @@ impl TcpServer {
         let ip_key = source_address_key(noxa_auth::host_only(&info.remote_addr));
         let (permit, conn_guard) = self.admit_connection(&ip_key, info.transport_label)?;
         let counted = CountedIo::new(stream, self.deps.traffic.clone());
-        self.serve_admitted_stream(counted, info, permit, conn_guard)
+        let auth_deadline = tokio::time::Instant::now() + self.auth_timeout();
+        self.serve_admitted_stream(counted, info, permit, conn_guard, auth_deadline)
             .await;
         Ok(())
     }
@@ -426,7 +479,7 @@ impl TcpServer {
         transport_label: &'static str,
     ) -> Result<(PreauthPermit, ActiveConnGuard), ConnectionRejectedError> {
         let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        if lc.state != LifecycleState::Running || self.stop_flag.load(Ordering::Acquire) {
+        if lc.state != LifecycleState::Running || self.is_stopping() {
             return Err(ConnectionRejectedError);
         }
         let Some(permit) = self.preauth.try_acquire(ip_key) else {
@@ -436,6 +489,7 @@ impl TcpServer {
             return Err(ConnectionRejectedError);
         };
         lc.active_conns += 1;
+        let _ = self.active_conns_tx.send_replace(lc.active_conns);
         drop(lc);
         self.note_ingress_arrival(ip_key, system_time_to_go(SystemTime::now()));
         self.metrics_sink().inc_tcp_connections();
@@ -462,10 +516,11 @@ impl TcpServer {
         info: ExternalConnInfo,
         mut preauth_permit: PreauthPermit,
         _conn_guard: ActiveConnGuard,
+        initial_auth_deadline: tokio::time::Instant,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut reader, writer) = tokio::io::split(stream);
+        let (raw_reader, writer) = tokio::io::split(stream);
         let client = Client::new(
             new_client_id(),
             info.remote_addr.clone(),
@@ -474,10 +529,13 @@ impl TcpServer {
             info.transport_label,
             Some(Box::new(writer)),
         );
+        let mut reader = ActivityReader {
+            inner: raw_reader,
+            client: Arc::clone(&client),
+        };
         self.register_client(&client);
 
-        let mut auth_deadline: Option<tokio::time::Instant> =
-            Some(tokio::time::Instant::now() + self.auth_timeout());
+        let mut auth_deadline: Option<tokio::time::Instant> = Some(initial_auth_deadline);
         let mut pow_window_granted = false;
         let mut standby_window_granted = false;
 
@@ -487,24 +545,25 @@ impl TcpServer {
             "client connected"
         );
 
-        let ping_stop = Arc::new(Notify::new());
+        let (ping_stop_tx, ping_stop_rx) = watch::channel(false);
         let ping_task = {
             let srv = Arc::clone(self);
             let client_ping = Arc::clone(&client);
-            let stop = Arc::clone(&ping_stop);
             tokio::spawn(async move {
-                srv.ping_loop(client_ping, stop).await;
+                srv.ping_loop(client_ping, ping_stop_rx).await;
             })
         };
 
+        let mut conn_stop_rx = self.conn_stop_tx.subscribe();
+        let mut close_rx = client.subscribe_closed();
         let close_reason: Option<ControlCloseReason>;
 
         loop {
-            if self.stop_flag.load(Ordering::Acquire) {
+            if *conn_stop_rx.borrow() {
                 close_reason = Some(CONTROL_CLOSE_SHUTDOWN);
                 break;
             }
-            if client.is_closed() {
+            if *close_rx.borrow() {
                 close_reason = Some(CONTROL_CLOSE_LOCAL);
                 break;
             }
@@ -518,11 +577,11 @@ impl TcpServer {
             let read_res = match auth_deadline {
                 Some(deadline) => {
                     tokio::select! {
-                        _ = self.stop_notify.notified() => {
+                        _ = conn_stop_rx.wait_for(|&s| s) => {
                             close_reason = Some(CONTROL_CLOSE_SHUTDOWN);
                             break;
                         }
-                        _ = client.wait_closed() => {
+                        _ = close_rx.wait_for(|&c| c) => {
                             close_reason = Some(CONTROL_CLOSE_LOCAL);
                             break;
                         }
@@ -539,11 +598,11 @@ impl TcpServer {
                 }
                 None => {
                     tokio::select! {
-                        _ = self.stop_notify.notified() => {
+                        _ = conn_stop_rx.wait_for(|&s| s) => {
                             close_reason = Some(CONTROL_CLOSE_SHUTDOWN);
                             break;
                         }
-                        _ = client.wait_closed() => {
+                        _ = close_rx.wait_for(|&c| c) => {
                             close_reason = Some(CONTROL_CLOSE_LOCAL);
                             break;
                         }
@@ -643,10 +702,13 @@ impl TcpServer {
             }
         }
 
-        // Shutdown ping loop and close connection cleanly.
+        // Shutdown ping loop and drop both halves of the socket immediately so
+        // parked ResumeEntries holding Arc<Client> never keep sockets open.
         client.close_connection();
-        ping_stop.notify_waiters();
+        let _ = ping_stop_tx.send_replace(true);
         let _ = ping_task.await;
+        drop(reader);
+        client.drop_writer().await;
 
         let final_reason = client
             .close_cause()
@@ -667,20 +729,22 @@ impl TcpServer {
         preauth_permit.release();
     }
 
-    async fn ping_loop(&self, client: Arc<Client>, stop: Arc<Notify>) {
+    async fn ping_loop(&self, client: Arc<Client>, mut stop_rx: watch::Receiver<bool>) {
         let mut ticker = tokio::time::interval(FAST_HEARTBEAT_CHECK);
         ticker.tick().await;
         let mut last_ping = Instant::now();
         let mut last_tick = last_ping;
+        let mut conn_stop_rx = self.conn_stop_tx.subscribe();
+        let mut close_rx = client.subscribe_closed();
 
         loop {
             tokio::select! {
-                _ = stop.notified() => return,
-                _ = self.stop_notify.notified() => return,
-                _ = client.wait_closed() => return,
+                _ = stop_rx.wait_for(|&s| s) => return,
+                _ = conn_stop_rx.wait_for(|&s| s) => return,
+                _ = close_rx.wait_for(|&c| c) => return,
                 _ = ticker.tick() => {}
             }
-            if client.is_closed() || self.stop_flag.load(Ordering::Acquire) {
+            if *close_rx.borrow() || *conn_stop_rx.borrow() || *stop_rx.borrow() {
                 return;
             }
             let now = Instant::now();

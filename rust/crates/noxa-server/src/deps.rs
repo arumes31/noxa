@@ -474,7 +474,7 @@ pub trait SpeechNamesBackend: Send + Sync {
         language: &str,
         nickname: &str,
         allow_synthesis: &dyn Fn() -> bool,
-    ) -> Result<(String, Vec<u8>), SpeechError>;
+    ) -> (String, Result<Vec<u8>, SpeechError>);
 }
 
 /// Concrete [`SpeechNamesBackend`] wrapping `noxa_speechnames::Service<S>`.
@@ -503,11 +503,9 @@ impl<S: Synthesizer> SpeechNamesBackend for SpeechNamesServiceBackend<S> {
         language: &str,
         nickname: &str,
         allow_synthesis: &dyn Fn() -> bool,
-    ) -> Result<(String, Vec<u8>), SpeechError> {
-        let (key, res) = self
-            .service
-            .clip(language, nickname.as_bytes(), Some(allow_synthesis));
-        res.map(|wav| (key, wav))
+    ) -> (String, Result<Vec<u8>, SpeechError>) {
+        self.service
+            .clip(language, nickname.as_bytes(), Some(allow_synthesis))
     }
 }
 

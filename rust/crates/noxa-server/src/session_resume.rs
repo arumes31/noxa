@@ -432,6 +432,39 @@ pub struct HandoverStandby {
     pub slot_held: bool,
 }
 
+/// RAII guard that abandons a claimed resume entry if `claim_resume` is
+/// dropped/cancelled before `take_parked` succeeds.
+struct ResumeClaimGuard<'a> {
+    store: &'a ResumeStore,
+    client_id: Option<String>,
+}
+
+impl Drop for ResumeClaimGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(cid) = self.client_id.take() {
+            self.store.abandon(&cid);
+        }
+    }
+}
+
+/// RAII guard releasing handover reservations and standby markers on drop or
+/// cancellation of `handle_handover_commit`.
+struct HandoverCommitGuard<'a> {
+    server: &'a TcpServer,
+    client: &'a Arc<Client>,
+    standby_client_id: Option<String>,
+}
+
+impl Drop for HandoverCommitGuard<'_> {
+    fn drop(&mut self) {
+        self.server.release_handover_slot(self.client);
+        self.client.drop_handover();
+        if let Some(cid) = self.standby_client_id.take() {
+            self.server.resume.end_handover(&cid, self.client);
+        }
+    }
+}
+
 impl TcpServer {
     /// Spends the client's presented resume token before session publication.
     /// Closes any half-open old connection silently and awaits its cleanup.
@@ -442,8 +475,11 @@ impl TcpServer {
         }
         let binding = resume_binding(unique_id, &client.session_key());
         let (client_id, owner) = self.resume.claim(&token, &binding)?;
+        let mut claim_guard = ResumeClaimGuard {
+            store: &self.resume,
+            client_id: Some(client_id.clone()),
+        };
         if Arc::ptr_eq(&owner, client) {
-            self.resume.abandon(&client_id);
             return None;
         }
         owner.mark_resume_takeover();
@@ -452,12 +488,11 @@ impl TcpServer {
             .await
             .is_err()
         {
-            self.resume.abandon(&client_id);
             return None;
         }
         let entry = self.resume.take_parked(&client_id);
-        if entry.is_none() {
-            self.resume.abandon(&client_id);
+        if entry.is_some() {
+            claim_guard.client_id = None;
         }
         entry
     }
@@ -799,14 +834,19 @@ impl TcpServer {
             return Err(DispatchError::HandoverUnavailable);
         };
 
+        let mut commit_guard = HandoverCommitGuard {
+            server: self,
+            client,
+            standby_client_id: Some(standby.client_id.clone()),
+        };
+
         // Pre-check admission before closing the live old session.
         let admission = self
             .handover_admission(client, &standby.identity.unique_id)
             .await;
         match admission {
             Ok(Some(reason)) => {
-                client.drop_handover();
-                self.resume.end_handover(&standby.client_id, client);
+                drop(commit_guard);
                 let _ = self
                     .write_message(
                         client,
@@ -820,8 +860,7 @@ impl TcpServer {
                 return Err(DispatchError::HandoverUnavailable);
             }
             Err(_) => {
-                client.drop_handover();
-                self.resume.end_handover(&standby.client_id, client);
+                drop(commit_guard);
                 let _ = self
                     .write_message(
                         client,
@@ -838,13 +877,13 @@ impl TcpServer {
         }
 
         self.resume.end_handover(&standby.client_id, client);
+        commit_guard.standby_client_id = None;
         client.set_resume_offer(standby.token, true);
         client.set_handover_slot_held(true);
         self.reserve_handover_slot(&standby.client_id);
 
         let result = self.finish_auth(client, standby.identity).await;
-        self.release_handover_slot(client);
-        client.drop_handover();
+        drop(commit_guard);
         result
     }
 

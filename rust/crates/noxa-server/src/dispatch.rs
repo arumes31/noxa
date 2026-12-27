@@ -114,6 +114,7 @@ impl TcpServer {
             MSG_SERVER_CONFIG_SET => self.handle_server_config_set(client, mt, frame).await,
             MSG_INGRESS_SHIELD => self.handle_ingress_shield(client, mt, frame).await,
             MSG_BAN_LIST => self.handle_ban_list(client, mt, frame).await,
+            MSG_SERVER_RULES_ACCEPT => self.handle_server_rules_accept(client, mt, frame).await,
             _ => {
                 if let Some(ext) = self.deps.extension_dispatcher.as_ref()
                     && ext.dispatch(self, client, mt, frame).await?

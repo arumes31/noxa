@@ -24,9 +24,9 @@ use noxa_netproto::{
     CAPABILITY_STREAM_VIDEO_QUALITY, CAPABILITY_VOICE_TELEMETRY, CAPABILITY_WEB_LOGIN,
     CLIENT_FEATURE_BOUND_LOGIN, CLIENT_FEATURE_BUSY, CLIENT_FEATURE_FAST_HEARTBEAT,
     CLIENT_FEATURE_GOODBYE, CLIENT_FEATURE_RESUME, Frame, MAX_DISPLAY_NAME_LENGTH,
-    MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MessageType, REASON_HANDOVER_UNAVAILABLE,
-    REASON_NO_SERVER_BINDING, REASON_SERVER_BUSY, decode, login_binding_origin,
-    normalize_display_name, valid_client_version,
+    MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MSG_SERVER_RULES, MessageType,
+    REASON_HANDOVER_UNAVAILABLE, REASON_NO_SERVER_BINDING, REASON_SERVER_BUSY, ServerRules,
+    ServerRulesAccept, decode, login_binding_origin, normalize_display_name, valid_client_version,
 };
 use noxa_olmdir::server_binding;
 use noxa_state::Client as StateClient;
@@ -1267,6 +1267,10 @@ impl TcpServer {
                 .await;
         }
 
+        if client.session_revoked() {
+            return Err(DispatchError::Protocol("session revoked".into()));
+        }
+
         if !id.guest
             && let Some(auth_backend) = self.deps.auth.as_ref()
         {
@@ -1276,6 +1280,10 @@ impl TcpServer {
             {
                 tracing::warn!(error = %err, "recording encrypted login IP failed");
             }
+        }
+
+        if client.session_revoked() {
+            return Err(DispatchError::Protocol("session revoked".into()));
         }
 
         tracing::info!(
@@ -1352,6 +1360,9 @@ impl TcpServer {
                 client.set_device_id(&device_id);
             }
         }
+        if client.session_revoked() {
+            return Err(DispatchError::Protocol("session revoked".into()));
+        }
         let resume_token = if !kept_token.is_empty() {
             kept_token
         } else {
@@ -1395,18 +1406,30 @@ impl TcpServer {
         if can_view {
             self.attach_chat_keys_and_motd(client, &mut resp).await;
         }
+        if client.session_revoked() {
+            return Err(DispatchError::Protocol("session revoked".into()));
+        }
         self.write_message(client, MSG_AUTH_RESPONSE, &resp).await?;
 
         self.send_snapshot(client).await?;
         self.send_subscription_state(client).await?;
 
+        if client.session_revoked() {
+            return Err(DispatchError::Protocol("session revoked".into()));
+        }
         if let Some(payload) = self.pending_shutdown_event(SystemTime::now()) {
             self.write_role_broadcast(client, &payload).await?;
         }
 
+        if client.session_revoked() {
+            return Err(DispatchError::Protocol("session revoked".into()));
+        }
         if let Some((ann, key_gen)) = self.server_setting_sealed("announcement").await
             && !ann.is_empty()
         {
+            if client.session_revoked() {
+                return Err(DispatchError::Protocol("session revoked".into()));
+            }
             #[derive(serde::Serialize)]
             struct AnnData<'a> {
                 text: &'a str,
@@ -1423,6 +1446,15 @@ impl TcpServer {
             ) {
                 self.write_role_broadcast(client, &payload).await?;
             }
+        }
+
+        if client.session_revoked() {
+            return Err(DispatchError::Protocol("session revoked".into()));
+        }
+        // Arm the rules gate after identity and the tree reach the client.
+        self.send_pending_rules(client, id.guest).await;
+        if client.is_closed() || client.session_revoked() {
+            return Err(DispatchError::Protocol("session revoked".into()));
         }
 
         // Announce join / resume.
@@ -1544,5 +1576,173 @@ impl TcpServer {
             resp.motd_enc = true;
             resp.motd_key_id = motd_gen;
         }
+    }
+
+    /// Delivers the operator's server rules when `client` still owes an answer
+    /// and arms the session rules gate (`sendPendingRules` in `handlers_rules.go`).
+    /// Fails closed by closing the connection if the rules lookup fails.
+    pub async fn send_pending_rules(&self, client: &Client, guest: bool) {
+        let Some(rules) = self.deps.rules.as_ref() else {
+            return;
+        };
+        let (text, hash, pending) = if guest {
+            match rules.text().await {
+                Ok((text, hash)) => {
+                    let pending = !hash.is_empty();
+                    (text, hash, pending)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        client_id = %client.id(),
+                        error = %err,
+                        "reading the server rules failed"
+                    );
+                    client.close_connection();
+                    return;
+                }
+            }
+        } else {
+            match rules.pending(client.user_id()).await {
+                Ok(p) => (p.text, p.hash, p.pending),
+                Err(err) => {
+                    tracing::warn!(
+                        client_id = %client.id(),
+                        error = %err,
+                        "reading the server rules failed"
+                    );
+                    client.close_connection();
+                    return;
+                }
+            }
+        };
+        if !pending {
+            return;
+        }
+        if self.set_session_rules_pending(client, true).await.is_err() {
+            client.close_connection();
+            return;
+        }
+        if let Err(err) = self
+            .write_message(client, MSG_SERVER_RULES, &ServerRules { text, hash })
+            .await
+        {
+            tracing::warn!(
+                client_id = %client.id(),
+                error = %err,
+                "sending the server rules failed"
+            );
+        }
+    }
+
+    /// Handles `MsgServerRulesAccept` (`handleServerRulesAccept` in `handlers_rules.go`).
+    pub async fn handle_server_rules_accept(
+        &self,
+        client: &Client,
+        origin: MessageType,
+        frame: &Frame,
+    ) -> Result<(), DispatchError> {
+        let msg = match decode::<ServerRulesAccept>(Some(frame)) {
+            Ok(m) => m,
+            Err(err) => {
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_MALFORMED,
+                        &format!("malformed server_rules_accept: {err}"),
+                    )
+                    .await;
+            }
+        };
+        if self.deps.authority.is_some()
+            && let Err(err) = self.require_role_session(client)
+        {
+            return self.send_role_error(client, origin, err).await;
+        }
+        let Some(rules) = self.deps.rules.as_ref() else {
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "server rules unavailable",
+                )
+                .await;
+        };
+        let (text, hash) = match rules.text().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(
+                    client_id = %client.id(),
+                    error = %err,
+                    "reading the server rules failed"
+                );
+                return self
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_UNAVAILABLE,
+                        "server rules unavailable",
+                    )
+                    .await;
+            }
+        };
+        if hash.is_empty() || msg.hash != hash {
+            self.send_error_for(
+                client,
+                origin,
+                ERR_CODE_MALFORMED,
+                "the server rules changed since they were shown",
+            )
+            .await?;
+            if let Err(err) = self
+                .set_session_rules_pending(client, !hash.is_empty())
+                .await
+            {
+                return self.send_role_error(client, origin, err).await;
+            }
+            return self
+                .write_message(client, MSG_SERVER_RULES, &ServerRules { text, hash })
+                .await;
+        }
+        if client.user_id() != 0
+            && let Err(err) = rules.accept(client.user_id(), &msg.hash).await
+        {
+            tracing::warn!(
+                client_id = %client.id(),
+                error = %err,
+                "recording the rules acceptance failed"
+            );
+            return self
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "recording the acceptance failed",
+                )
+                .await;
+        }
+        if let Err(err) = self.set_session_rules_pending(client, false).await {
+            return self.send_role_error(client, origin, err).await;
+        }
+        self.write_message(client, MSG_SERVER_RULES, &ServerRules::default())
+            .await
+    }
+
+    async fn set_session_rules_pending(
+        &self,
+        client: &Client,
+        pending: bool,
+    ) -> Result<(), AuthzError> {
+        let _meta = self.role_metadata_mu.lock().await;
+        let _action = client.lock_role_action().await;
+        if self.deps.authority.is_some() {
+            let _ = self.require_role_session(client)?;
+        }
+        client.set_rules_pending(pending);
+        if pending && let Some(relay) = self.deps.relay.as_ref() {
+            relay.authorize(&client.id(), false);
+        }
+        Ok(())
     }
 }

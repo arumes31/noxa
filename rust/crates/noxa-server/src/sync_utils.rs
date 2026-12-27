@@ -100,12 +100,21 @@ impl VerifiedSecrets {
         }
     }
 
-    fn digest_locked(inner: &mut VerifiedSecretsInner, hash: &str, secret: &str) -> [u8; 32] {
-        let key = inner.key.get_or_insert_with(|| {
-            let mut raw = [0u8; 32];
-            let _ = getrandom::fill(&mut raw);
-            hmac::Key::new(hmac::HMAC_SHA256, &raw)
-        });
+    fn digest_locked(
+        inner: &mut VerifiedSecretsInner,
+        hash: &str,
+        secret: &str,
+    ) -> Option<[u8; 32]> {
+        let key = match inner.key.as_ref() {
+            Some(k) => k,
+            None => {
+                let mut raw = [0u8; 32];
+                if getrandom::fill(&mut raw).is_err() {
+                    return None;
+                }
+                inner.key.insert(hmac::Key::new(hmac::HMAC_SHA256, &raw))
+            }
+        };
         let mut ctx = hmac::Context::with_key(key);
         ctx.update(hash.as_bytes());
         ctx.update(&[0u8]);
@@ -113,20 +122,24 @@ impl VerifiedSecrets {
         let tag = ctx.sign();
         let mut out = [0u8; 32];
         out.copy_from_slice(tag.as_ref());
-        out
+        Some(out)
     }
 
     /// Reports whether `(hash, secret)` was previously remembered.
     pub fn known(&self, hash: &str, secret: &str) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let digest = Self::digest_locked(&mut inner, hash, secret);
+        let Some(digest) = Self::digest_locked(&mut inner, hash, secret) else {
+            return false;
+        };
         inner.seen.contains(&digest)
     }
 
     /// Remembers a verified `(hash, secret)` pair.
     pub fn remember(&self, hash: &str, secret: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let digest = Self::digest_locked(&mut inner, hash, secret);
+        let Some(digest) = Self::digest_locked(&mut inner, hash, secret) else {
+            return;
+        };
         if inner.seen.len() >= VERIFIED_SECRETS_MAX {
             inner.seen.clear();
         }

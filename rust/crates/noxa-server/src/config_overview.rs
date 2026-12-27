@@ -687,9 +687,10 @@ impl TcpServer {
             nickname: nickname.clone(),
             ..Default::default()
         };
-        match sn.clip(&msg.language, &nickname, &allow_cb) {
-            Ok((key, wav)) => {
-                reply.key = key;
+        let (key, clip_res) = sn.clip(&msg.language, &nickname, &allow_cb);
+        reply.key = key;
+        match clip_res {
+            Ok(wav) => {
                 reply.data_base64 = BASE64_STANDARD.encode(wav);
             }
             Err(SpeechError::Pending) => {

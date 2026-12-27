@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +14,7 @@ use noxa_metrics::{Noop as NoopMetrics, Sink as MetricsSink};
 use noxa_netproto::{UDP_MSG_PING, UDP_MSG_PONG, parse_udp_header};
 use noxa_traffic::Counter as TrafficCounter;
 use tokio::net::UdpSocket;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, watch};
 
 use crate::hub::system_time_to_go;
 
@@ -96,7 +96,7 @@ impl IpRateLimiter {
         };
         bucket.seen = now;
         if let Some(last) = bucket.last {
-            let elapsed_secs = now.sub(last) as f64 / 1e9;
+            let elapsed_secs = (now.sub(last) as f64 / 1e9).max(0.0);
             bucket.tokens += elapsed_secs * self.pps;
             if bucket.tokens > self.burst {
                 bucket.tokens = self.burst;
@@ -152,10 +152,8 @@ pub struct UdpServer {
     metrics: Mutex<Option<Arc<dyn MetricsSink>>>,
     rate_limiter: Option<Arc<IpRateLimiter>>,
     local_addr: Mutex<Option<SocketAddr>>,
-    stop: AtomicBool,
-    stop_notify: Notify,
-    started_notify: Notify,
-    started: AtomicBool,
+    stop_tx: watch::Sender<bool>,
+    started_tx: watch::Sender<bool>,
     inbound_depth: AtomicU64,
     packets_received: AtomicU64,
     packets_dropped: AtomicU64,
@@ -170,16 +168,16 @@ impl UdpServer {
     pub fn new(cfg: Config) -> Arc<Self> {
         let rate_limiter =
             IpRateLimiter::new(cfg.udp_rate_limit_pps, cfg.udp_rate_burst).map(Arc::new);
+        let (stop_tx, _) = watch::channel(false);
+        let (started_tx, _) = watch::channel(false);
         Arc::new(Self {
             cfg,
             traffic: Mutex::new(None),
             metrics: Mutex::new(None),
             rate_limiter,
             local_addr: Mutex::new(None),
-            stop: AtomicBool::new(false),
-            stop_notify: Notify::new(),
-            started_notify: Notify::new(),
-            started: AtomicBool::new(false),
+            stop_tx,
+            started_tx,
             inbound_depth: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             packets_dropped: AtomicU64::new(0),
@@ -207,21 +205,21 @@ impl UdpServer {
 
     /// Waits until the UDP socket is bound (or shutdown is triggered).
     pub async fn wait_started(&self) {
-        if self.started.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
-            return;
+        let mut started_rx = self.started_tx.subscribe();
+        let mut stop_rx = self.stop_tx.subscribe();
+        tokio::select! {
+            _ = started_rx.wait_for(|&s| s) => {}
+            _ = stop_rx.wait_for(|&s| s) => {}
         }
-        let notified = self.started_notify.notified();
-        if self.started.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
-            return;
-        }
-        notified.await;
     }
 
     /// Signals the UDP server to shut down. Idempotent.
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.stop_notify.notify_waiters();
-        self.started_notify.notify_waiters();
+        let _ = self.stop_tx.send_replace(true);
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stop_tx.borrow()
     }
 
     /// Returns a snapshot of UDP server counters.
@@ -285,32 +283,30 @@ impl UdpServer {
     /// sweeper, and runs until [`Self::shutdown`] is called.
     pub async fn start(self: &Arc<Self>) -> Result<(), std::io::Error> {
         let socket = Arc::new(UdpSocket::bind(&self.cfg.udp_addr).await?);
-        if self.stop.load(Ordering::Acquire) {
+        if self.is_stopped() {
             return Ok(());
         }
         let bound = socket.local_addr()?;
         *self.local_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
-        self.started.store(true, Ordering::Release);
-        self.started_notify.notify_waiters();
+        let _ = self.started_tx.send_replace(true);
         tracing::info!(addr = %bound, "UDP probe listener started");
 
         // Optional idle-bucket sweeper task.
         let sweeper = self.rate_limiter.as_ref().map(|limiter| {
             let limiter = Arc::clone(limiter);
-            let server = Arc::clone(self);
+            let mut stop_rx = self.stop_tx.subscribe();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(UDP_SWEEP_INTERVAL);
                 ticker.tick().await;
                 loop {
                     tokio::select! {
-                        _ = server.stop_notify.notified() => break,
-                        _ = ticker.tick() => {
-                            if server.stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            limiter.sweep(system_time_to_go(SystemTime::now()));
-                        }
+                        _ = stop_rx.wait_for(|&s| s) => break,
+                        _ = ticker.tick() => {}
                     }
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    limiter.sweep(system_time_to_go(SystemTime::now()));
                 }
             })
         });
@@ -340,18 +336,19 @@ impl UdpServer {
         }
 
         let mut buf = vec![0u8; UDP_MTU];
+        let mut stop_rx = self.stop_tx.subscribe();
         loop {
-            if self.stop.load(Ordering::Acquire) {
+            if *stop_rx.borrow() {
                 break;
             }
             let recv = tokio::select! {
-                _ = self.stop_notify.notified() => break,
+                _ = stop_rx.wait_for(|&s| s) => break,
                 res = socket.recv_from(&mut buf) => res,
             };
             let (n, remote) = match recv {
                 Ok(pair) => pair,
                 Err(err) => {
-                    if self.stop.load(Ordering::Acquire) {
+                    if self.is_stopped() {
                         break;
                     }
                     tracing::warn!(error = %err, "udp read error");
@@ -426,7 +423,7 @@ impl UdpServer {
                 match socket.send_to(&[UDP_MSG_PONG], pkt.remote).await {
                     Ok(n) => self.traffic_out(n),
                     Err(err) => {
-                        if !self.stop.load(Ordering::Acquire) {
+                        if !self.is_stopped() {
                             tracing::warn!(remote = %pkt.remote, error = %err, "udp pong write error");
                         }
                     }

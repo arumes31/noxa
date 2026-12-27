@@ -272,8 +272,9 @@ impl PresenceTracker {
             return false;
         }
         let kept = inner.updating.remove(key).expect("checked");
-        inner.departures.insert(
-            kept.ghost.client_id.clone(),
+        Self::add_departure_locked(
+            &mut inner,
+            &kept.ghost.client_id,
             PresenceDeparture {
                 reason: DEPARTURE_REPLACED.to_string(),
                 channel_id: kept.ghost.channel_id,
@@ -910,51 +911,74 @@ impl TcpServer {
             Ok(e) => e,
             Err(err) => return self.send_role_error(client, origin, err).await,
         };
-        let resp = self
-            .build_role_server_info(&evaluator, client.user_id(), &client.unique_id())
+        let settings = self
+            .fetch_server_info_settings(&evaluator, client.user_id())
             .await;
         let _meta = self.role_metadata_mu.lock().await;
+        let evaluator = match self.require_role_session(client) {
+            Ok(e) => e,
+            Err(err) => return self.send_role_error(client, origin, err).await,
+        };
+        let resp = self.build_role_server_info_locked(
+            &evaluator,
+            client.user_id(),
+            &client.unique_id(),
+            settings,
+        );
         self.write_metadata_reply(client, MSG_SERVER_INFO_RESPONSE, &resp)
             .await
     }
 
-    /// Builds a role-filtered `ServerInfoResponse`.
-    pub async fn build_role_server_info(
+    async fn fetch_server_info_settings(
+        &self,
+        evaluator: &RoleEvaluator,
+        actor_id: i64,
+    ) -> (Option<String>, Option<String>) {
+        let public_motd = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .server_info_motd;
+        let server_name = self
+            .server_setting_plain("server_name")
+            .await
+            .filter(|n| !n.is_empty());
+        let motd = if public_motd
+            && evaluator
+                .evaluate(actor_id, 0, &Capability::VIEW_CHANNEL)
+                .allowed
+        {
+            self.server_setting_plain("motd").await
+        } else {
+            None
+        };
+        (server_name, motd)
+    }
+
+    fn build_role_server_info_locked(
         &self,
         evaluator: &RoleEvaluator,
         actor_id: i64,
         actor_uid: &str,
+        settings: (Option<String>, Option<String>),
     ) -> ServerInfoResponse {
-        let (server_name, max_clients, chat_max_bytes, public_motd) = {
+        let (server_name, max_clients, chat_max_bytes) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             (
                 cfg.server_name.clone(),
                 cfg.max_clients,
                 cfg.chat_max_length,
-                cfg.server_info_motd,
             )
         };
         let mut resp = ServerInfoResponse {
-            name: server_name,
+            name: settings.0.unwrap_or(server_name),
             version: self.server_short_version(),
             platform: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
             max_clients,
             chat_max_bytes,
+            motd: settings.1.unwrap_or_default(),
             ..Default::default()
         };
-        if let Some(name) = self.server_setting_plain("server_name").await
-            && !name.is_empty()
-        {
-            resp.name = name;
-        }
-        if public_motd
-            && evaluator
-                .evaluate(actor_id, 0, &Capability::VIEW_CHANNEL)
-                .allowed
-            && let Some(motd) = self.server_setting_plain("motd").await
-        {
-            resp.motd = motd;
-        }
         if let Some(sm) = self.deps.state.as_ref() {
             if let Some(voice) = self.deps.voice.as_ref() {
                 let echo_id = voice.echo_channel();
@@ -980,5 +1004,17 @@ impl TcpServer {
             resp.overview = self.server_overview(SystemTime::now());
         }
         resp
+    }
+
+    /// Builds a role-filtered `ServerInfoResponse`.
+    pub async fn build_role_server_info(
+        &self,
+        evaluator: &RoleEvaluator,
+        actor_id: i64,
+        actor_uid: &str,
+    ) -> ServerInfoResponse {
+        let settings = self.fetch_server_info_settings(evaluator, actor_id).await;
+        let _meta = self.role_metadata_mu.lock().await;
+        self.build_role_server_info_locked(evaluator, actor_id, actor_uid, settings)
     }
 }

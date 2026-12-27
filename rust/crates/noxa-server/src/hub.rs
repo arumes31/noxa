@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_auth::{LoginFailureLimiter, LoginFailureLimiterConfig, source_address_key};
@@ -19,7 +19,7 @@ use noxa_config::Config;
 use noxa_gocompat_time::Time;
 use noxa_metrics::{Noop as NoopMetrics, Sink as MetricsSink};
 use noxa_netproto::{
-    CONTROL_CLOSE_LOCAL, CONTROL_CLOSE_SHUTDOWN, CONTROL_CLOSE_WRITE_TIMEOUT, ControlCloseReason,
+    CONTROL_CLOSE_SHUTDOWN, CONTROL_CLOSE_WRITE_TIMEOUT, ControlCloseReason,
     DEPARTURE_RECONNECTING, DEPARTURE_UPDATING, Error as WireError, FAST_HEARTBEAT_TIMEOUT, Frame,
     FrameError, GOODBYE_REASON_UPDATE, Goodbye, MSG_ERROR, MSG_EVENT, MSG_SNAPSHOT, MessageType,
     PowChallenge, VoiceTelemetry, WireEncode, encode,
@@ -28,14 +28,15 @@ use noxa_tlscert::Certificate as TlsCertificate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, watch};
 
 use crate::budget::{
     DEFAULT_GUEST_SESSIONS_PER_ADDRESS, MAX_PREAUTH_AUTH_REQUESTS, PreauthAdmission,
     SessionRequestBudget,
 };
 use crate::config_overview::{
-    EVENT_NICKNAME_CHANGED, SPEECH_SYNTHESIS_BURST, SPEECH_SYNTHESIS_WINDOW,
+    EVENT_NICKNAME_CHANGED, EVENT_SHUTDOWN_SCHEDULED, SPEECH_SYNTHESIS_BURST,
+    SPEECH_SYNTHESIS_WINDOW,
 };
 use crate::deps::{Deps, RoleAuthorityBackend};
 use crate::presence::{
@@ -303,10 +304,8 @@ pub struct Client {
     updating: AtomicBool,
     replaced: AtomicBool,
     resume_takeover: AtomicBool,
-    closed: AtomicBool,
-    close_notify: Notify,
-    gone: AtomicBool,
-    gone_notify: Notify,
+    close_tx: watch::Sender<bool>,
+    gone_tx: watch::Sender<bool>,
     request_budget: SessionRequestBudget,
     pub(crate) wmu: ContextMutex,
     writer: tokio::sync::Mutex<Option<BoxedAsyncWrite>>,
@@ -325,6 +324,8 @@ impl Client {
         writer: Option<BoxedAsyncWrite>,
     ) -> Arc<Self> {
         let remote_ip = noxa_auth::host_only(&remote_addr).to_string();
+        let (close_tx, _) = watch::channel(false);
+        let (gone_tx, _) = watch::channel(false);
         let client = Arc::new(Self {
             remote_addr,
             remote_ip,
@@ -339,10 +340,8 @@ impl Client {
             updating: AtomicBool::new(false),
             replaced: AtomicBool::new(false),
             resume_takeover: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            close_notify: Notify::new(),
-            gone: AtomicBool::new(false),
-            gone_notify: Notify::new(),
+            close_tx,
+            gone_tx,
             request_budget: SessionRequestBudget::new(),
             wmu: ContextMutex::new(),
             writer: tokio::sync::Mutex::new(writer),
@@ -1086,18 +1085,33 @@ impl Client {
         frame: &Frame,
         timeout: Duration,
     ) -> Result<(), DispatchError> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.is_closed() {
             return Err(DispatchError::Write(FrameError::Closed {
                 stage: "writing frame",
             }));
         }
+        let mut close_rx = self.close_tx.subscribe();
         let mut guard = self.writer.lock().await;
+        if *close_rx.borrow() {
+            *guard = None;
+            return Err(DispatchError::Write(FrameError::Closed {
+                stage: "writing frame",
+            }));
+        }
         let Some(writer) = guard.as_mut() else {
             return Err(DispatchError::Write(FrameError::Closed {
                 stage: "writing frame",
             }));
         };
-        let res = tokio::time::timeout(timeout, write_frame_async(writer, frame)).await;
+        let res = tokio::select! {
+            _ = close_rx.wait_for(|&c| c) => {
+                *guard = None;
+                return Err(DispatchError::Write(FrameError::Closed {
+                    stage: "writing frame",
+                }));
+            }
+            r = tokio::time::timeout(timeout, write_frame_async(writer, frame)) => r,
+        };
         match res {
             Ok(Ok(())) => {
                 self.note_sent(frame.payload.len());
@@ -1122,41 +1136,42 @@ impl Client {
     }
 
     /// Signals connection close so the read loop, ping loop, and writer exit promptly.
+    /// Drops the underlying write half immediately if it is not currently locked.
     pub fn close_connection(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.close_notify.notify_waiters();
+        let _ = self.close_tx.send_replace(true);
+        if let Ok(mut guard) = self.writer.try_lock() {
+            *guard = None;
+        }
+    }
+
+    /// Explicitly drops the underlying write half during transport teardown so
+    /// sockets close immediately even when a parked `ResumeEntry` retains `Arc<Client>`.
+    pub async fn drop_writer(&self) {
+        let mut guard = self.writer.lock().await;
+        *guard = None;
     }
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        *self.close_tx.borrow()
+    }
+
+    pub(crate) fn subscribe_closed(&self) -> watch::Receiver<bool> {
+        self.close_tx.subscribe()
     }
 
     pub async fn wait_closed(&self) {
-        if self.closed.load(Ordering::Acquire) {
-            return;
-        }
-        let notified = self.close_notify.notified();
-        if self.closed.load(Ordering::Acquire) {
-            return;
-        }
-        notified.await;
+        let mut rx = self.close_tx.subscribe();
+        let _ = rx.wait_for(|&closed| closed).await;
     }
 
     pub fn mark_gone(&self) {
-        self.gone.store(true, Ordering::Release);
-        self.gone_notify.notify_waiters();
+        let _ = self.gone_tx.send_replace(true);
     }
 
     pub async fn wait_gone(&self) {
-        if self.gone.load(Ordering::Acquire) {
-            return;
-        }
-        let notified = self.gone_notify.notified();
-        if self.gone.load(Ordering::Acquire) {
-            return;
-        }
-        notified.await;
+        let mut rx = self.gone_tx.subscribe();
+        let _ = rx.wait_for(|&gone| gone).await;
     }
 
     pub(crate) fn stage_snapshot_digest(&self, digest: [u8; 32]) -> bool {
@@ -1166,6 +1181,11 @@ impl Client {
         }
         st.staged_snapshot_digest = Some(digest);
         true
+    }
+
+    pub(crate) fn stage_snapshot_digest_unconditional(&self, digest: [u8; 32]) {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.staged_snapshot_digest = Some(digest);
     }
 
     pub(crate) fn commit_staged_snapshot(&self) {
@@ -1203,20 +1223,18 @@ pub(crate) struct LifecycleInner {
 
 /// Guard tracking an in-flight asynchronous shield transition audit task.
 pub(crate) struct ShieldAuditGuard {
-    pending: Arc<AtomicUsize>,
-    done: Arc<Notify>,
+    pending: Arc<watch::Sender<usize>>,
 }
 
 impl Drop for ShieldAuditGuard {
     fn drop(&mut self) {
-        if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.done.notify_waiters();
-        }
+        self.pending.send_modify(|n| *n = n.saturating_sub(1));
     }
 }
 
 /// Core TCP/TLS control-channel server (`TCPServer` in `tcp.go`).
 pub struct TcpServer {
+    self_weak: OnceLock<Weak<TcpServer>>,
     pub(crate) cfg: RwLock<Config>,
     pub(crate) deps: Deps,
     pub(crate) config_save_mu: ContextMutex,
@@ -1233,18 +1251,16 @@ pub struct TcpServer {
     pub(crate) started_at: Instant,
     pub(crate) shutdown_at_nanos: AtomicI64,
     pub(crate) lifecycle: Mutex<LifecycleInner>,
-    pub(crate) started_flag: AtomicBool,
-    pub(crate) started_notify: Notify,
-    pub(crate) stop_flag: AtomicBool,
-    pub(crate) stop_notify: Notify,
-    pub(crate) conns_zero_notify: Notify,
+    pub(crate) started_tx: watch::Sender<bool>,
+    pub(crate) stop_tx: watch::Sender<bool>,
+    pub(crate) conn_stop_tx: watch::Sender<bool>,
+    pub(crate) active_conns_tx: watch::Sender<usize>,
     pub(crate) clients: RwLock<HashMap<String, Arc<Client>>>,
     pub(crate) handover_reserved: Mutex<HashMap<String, usize>>,
     pub(crate) handover_standby_window: Mutex<Duration>,
     pub(crate) handover_commit_window: Mutex<Duration>,
     pub(crate) server_short_version_override: RwLock<Option<String>>,
-    shield_audits_pending: Arc<AtomicUsize>,
-    shield_audits_done: Arc<Notify>,
+    shield_audits_pending: Arc<watch::Sender<usize>>,
 }
 
 /// Alias matching the workspace naming (`Server`).
@@ -1262,8 +1278,14 @@ impl TcpServer {
         let chat_rate_msgs = usize::try_from(cfg.chat_rate_msgs).unwrap_or(0);
         let chat_rate_window =
             Duration::from_secs(u64::try_from(cfg.chat_rate_window_seconds).unwrap_or(0));
+        let (started_tx, _) = watch::channel(false);
+        let (stop_tx, _) = watch::channel(false);
+        let (conn_stop_tx, _) = watch::channel(false);
+        let (active_conns_tx, _) = watch::channel(0usize);
+        let (shield_audits_tx, _) = watch::channel(0usize);
 
         let server = Arc::new(Self {
+            self_weak: OnceLock::new(),
             cfg: RwLock::new(cfg),
             deps,
             config_save_mu: ContextMutex::new(),
@@ -1289,19 +1311,18 @@ impl TcpServer {
                 tls_cert: None,
                 active_conns: 0,
             }),
-            started_flag: AtomicBool::new(false),
-            started_notify: Notify::new(),
-            stop_flag: AtomicBool::new(false),
-            stop_notify: Notify::new(),
-            conns_zero_notify: Notify::new(),
+            started_tx,
+            stop_tx,
+            conn_stop_tx,
+            active_conns_tx,
             clients: RwLock::new(HashMap::new()),
             handover_reserved: Mutex::new(HashMap::new()),
             handover_standby_window: Mutex::new(DEFAULT_HANDOVER_STANDBY_WINDOW),
             handover_commit_window: Mutex::new(DEFAULT_HANDOVER_COMMIT_WINDOW),
             server_short_version_override: RwLock::new(None),
-            shield_audits_pending: Arc::new(AtomicUsize::new(0)),
-            shield_audits_done: Arc::new(Notify::new()),
+            shield_audits_pending: Arc::new(shield_audits_tx),
         });
+        let _ = server.self_weak.set(Arc::downgrade(&server));
 
         if let Some(bc) = server.deps.broadcast.as_ref() {
             let weak = Arc::downgrade(&server);
@@ -1397,16 +1418,18 @@ impl TcpServer {
             .local_addr
     }
 
+    pub(crate) fn is_stopping(&self) -> bool {
+        *self.stop_tx.borrow()
+    }
+
     /// Waits until the TCP listener is bound (or shutdown starts).
     pub async fn wait_started(&self) {
-        if self.started_flag.load(Ordering::Acquire) || self.stop_flag.load(Ordering::Acquire) {
-            return;
+        let mut started_rx = self.started_tx.subscribe();
+        let mut stop_rx = self.stop_tx.subscribe();
+        tokio::select! {
+            _ = started_rx.wait_for(|&s| s) => {}
+            _ = stop_rx.wait_for(|&s| s) => {}
         }
-        let notified = self.started_notify.notified();
-        if self.started_flag.load(Ordering::Acquire) || self.stop_flag.load(Ordering::Acquire) {
-            return;
-        }
-        notified.await;
     }
 
     /// Reports whether `client` is an authenticated bot account (`bot_account.go`).
@@ -1449,27 +1472,15 @@ impl TcpServer {
     }
 
     pub(crate) fn shield_audit_tracker(&self) -> ShieldAuditGuard {
-        self.shield_audits_pending.fetch_add(1, Ordering::SeqCst);
+        self.shield_audits_pending.send_modify(|n| *n += 1);
         ShieldAuditGuard {
             pending: Arc::clone(&self.shield_audits_pending),
-            done: Arc::clone(&self.shield_audits_done),
         }
     }
 
     pub(crate) async fn drain_shield_audits(&self, timeout: Duration) {
-        let _ = tokio::time::timeout(timeout, async {
-            loop {
-                if self.shield_audits_pending.load(Ordering::SeqCst) == 0 {
-                    break;
-                }
-                let notified = self.shield_audits_done.notified();
-                if self.shield_audits_pending.load(Ordering::SeqCst) == 0 {
-                    break;
-                }
-                notified.await;
-            }
-        })
-        .await;
+        let mut rx = self.shield_audits_pending.subscribe();
+        let _ = tokio::time::timeout(timeout, rx.wait_for(|&n| n == 0)).await;
     }
 
     // --- Client registry helpers ---
@@ -1775,12 +1786,19 @@ impl TcpServer {
         frame: &Frame,
         ceiling: Duration,
     ) -> Result<(), DispatchError> {
+        let deadline = Instant::now() + ceiling;
         let Some(_guard) = client.wmu.lock_timeout(ceiling).await else {
             client.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
             client.close_connection();
             return Err(DispatchError::WriteTimeout);
         };
-        client.write_frame_with_timeout(frame, ceiling).await
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            client.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
+            client.close_connection();
+            return Err(DispatchError::WriteTimeout);
+        }
+        client.write_frame_with_timeout(frame, remaining).await
     }
 
     pub async fn send_error_for(
@@ -2133,27 +2151,56 @@ impl TcpServer {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        // Clone Arc references needed to pump broadcasts without cyclic ownership.
-        let bc = self.deps.broadcast.clone();
-        let authority = self.deps.authority.clone();
-        let state = self.deps.state.clone();
-        let presence_ptr_server = None::<()>;
-        let _ = (bc, presence_ptr_server);
+        let weak = self.self_weak.get().cloned().unwrap_or_default();
+        let role_mode = self.deps.authority.is_some();
         handle.spawn(async move {
+            let mut close_rx = client.subscribe_closed();
             let mut next: Option<Vec<u8>> = None;
             loop {
-                let payload = match next.take() {
-                    Some(p) => p,
-                    None => match rx.recv().await {
-                        Some(p) => p,
-                        None => return,
-                    },
-                };
-                if client.is_closed() {
+                if *close_rx.borrow() {
                     return;
                 }
+                let payload = match next.take() {
+                    Some(p) => p,
+                    None => {
+                        tokio::select! {
+                            _ = close_rx.wait_for(|&c| c) => return,
+                            item = rx.recv() => match item {
+                                Some(p) => p,
+                                None => return,
+                            },
+                        }
+                    }
+                };
+                if *close_rx.borrow() {
+                    return;
+                }
+                if !role_mode {
+                    // Legacy / no-authority mode: deliver every queued event in order without
+                    // coalescing or discarding consecutive structural events.
+                    let frame = Frame::new(MSG_EVENT.raw(), payload);
+                    let deadline = Instant::now() + ROLE_WRITE_CEILING;
+                    let Some(_guard) = client.wmu.lock_timeout(ROLE_WRITE_CEILING).await else {
+                        client.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
+                        client.close_connection();
+                        return;
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero()
+                        || client
+                            .write_frame_with_timeout(&frame, remaining)
+                            .await
+                            .is_err()
+                    {
+                        client.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
+                        client.close_connection();
+                        return;
+                    }
+                    continue;
+                }
+
                 let cid = client.id();
-                // Coalesce consecutive structural events.
+                // Coalesce consecutive structural events in role mode (each becomes a fresh snapshot).
                 if structural_payload(&cid, &payload) {
                     while let Ok(peeked) = rx.try_recv() {
                         if !structural_payload(&cid, &peeked) {
@@ -2162,35 +2209,438 @@ impl TcpServer {
                         }
                     }
                 }
-                let frame = if payload.as_slice() == ROLE_RESYNC_PAYLOAD.as_bytes() {
-                    client.resync_pending.store(false, Ordering::SeqCst);
-                    build_snapshot_frame_for_writer(&client, authority.as_deref(), state.as_deref())
-                } else if authority.is_some() && structural_payload(&cid, &payload) {
-                    build_snapshot_frame_for_writer(&client, authority.as_deref(), state.as_deref())
-                } else {
-                    Some(Frame::new(MSG_EVENT.raw(), payload))
-                };
-                let Some(frame) = frame else {
-                    continue;
-                };
-                let Some(_guard) = client.wmu.lock_timeout(ROLE_WRITE_CEILING).await else {
-                    client.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
-                    client.close_connection();
+                let Some(srv) = weak.upgrade() else {
                     return;
                 };
-                if client
-                    .write_frame_with_timeout(&frame, ROLE_WRITE_CEILING)
+                if !srv
+                    .deliver_role_broadcast_from_writer(&client, &payload)
                     .await
-                    .is_err()
                 {
-                    client.close_connection();
                     return;
-                }
-                if frame.msg_type == MSG_SNAPSHOT.raw() {
-                    client.commit_staged_snapshot();
                 }
             }
         });
+    }
+
+    /// Evaluates, filters, and writes one queued role-mode broadcast payload.
+    /// Returns `true` to continue pumping, or `false` to exit the writer task.
+    async fn deliver_role_broadcast_from_writer(&self, client: &Client, payload: &[u8]) -> bool {
+        let is_resync = payload == ROLE_RESYNC_PAYLOAD.as_bytes();
+        if is_resync {
+            client.resync_pending.store(false, Ordering::SeqCst);
+            // Wait for a busy writer outside role_metadata_mu (role_delivery.go).
+            if client.wmu.lock_timeout(ROLE_WRITE_CEILING).await.is_none() {
+                self.request_resync(&client.id());
+                return true;
+            }
+        }
+        if client.session_revoked() || client.is_closed() {
+            return false;
+        }
+        let Ok(env) = serde_json::from_slice::<EnvelopeHeader>(payload) else {
+            return true;
+        };
+        let presence_type = if env.kind == ROLE_CHANNEL_DELIVERY {
+            serde_json::from_str::<RoleChannelEnvelope>(env.data_str())
+                .ok()
+                .and_then(|w| serde_json::from_str::<EnvelopeHeader>(w.payload.get()).ok())
+                .map(|inner| inner.kind)
+                .unwrap_or("")
+        } else {
+            env.kind
+        };
+        let metadata = is_presence_signal(presence_type)
+            || role_snapshot_event(env.kind)
+            || matches!(
+                env.kind,
+                "speaking_changed"
+                    | "whisper"
+                    | "avatar_changed"
+                    | EVENT_POKE
+                    | "priority_speaker_changed"
+                    | "screenshare_changed"
+                    | "stream_watch_started"
+                    | "stream_upload_changed"
+                    | "position"
+            );
+
+        let _meta = if metadata {
+            Some(self.role_metadata_mu.lock().await)
+        } else {
+            None
+        };
+        if client.session_revoked() || client.is_closed() {
+            return false;
+        }
+        let evaluator = match self.role_evaluator() {
+            Ok(e) => e,
+            Err(_) => {
+                if is_resync {
+                    self.close_overflowed_client(&client.id());
+                    return false;
+                }
+                return true;
+            }
+        };
+        let Some(frame) = self.role_broadcast_frame(client, payload, &evaluator) else {
+            return true;
+        };
+        let ceiling = if metadata {
+            METADATA_WRITE_CEILING
+        } else {
+            ROLE_WRITE_CEILING
+        };
+        let deadline = Instant::now() + ceiling;
+        let Some(_guard) = client.wmu.lock_timeout(ceiling).await else {
+            if metadata && snapshot_recovers(&client.id(), payload) {
+                self.request_resync(&client.id());
+                return true;
+            }
+            self.close_overflowed_client(&client.id());
+            return false;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if metadata && snapshot_recovers(&client.id(), payload) {
+                self.request_resync(&client.id());
+                return true;
+            }
+            self.close_overflowed_client(&client.id());
+            return false;
+        }
+        if client
+            .write_frame_with_timeout(&frame, remaining)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        if frame.msg_type == MSG_SNAPSHOT.raw() {
+            client.commit_staged_snapshot();
+        }
+        true
+    }
+
+    fn build_decorated_role_snapshot(
+        &self,
+        client: &Client,
+        evaluator: &RoleEvaluator,
+    ) -> TreeSnapshot {
+        let mut snap = self.build_role_snapshot(evaluator, client.user_id(), &client.unique_id());
+        let (recipient_key, _) = client.presence_session_key();
+        let uid = client.user_id();
+        self.presence.decorate(
+            &mut snap,
+            |ch_id| {
+                ch_id <= 0
+                    || evaluator
+                        .evaluate(uid, ch_id, &Capability::VIEW_CHANNEL)
+                        .allowed
+            },
+            &recipient_key,
+            system_time_to_go(SystemTime::now()),
+        );
+        snap
+    }
+
+    /// Always encodes a filtered, presence-decorated snapshot and stages its digest
+    /// without suppressing unchanged digests (`roleSnapshotFullFrame` in Go).
+    fn role_snapshot_full_frame(
+        &self,
+        client: &Client,
+        evaluator: &RoleEvaluator,
+    ) -> Option<Frame> {
+        let mut snap = self.build_decorated_role_snapshot(client, evaluator);
+        let digest = snapshot_digest(&mut snap);
+        let payload = serde_json::to_vec(&snap).ok()?;
+        client.stage_snapshot_digest_unconditional(digest);
+        Some(Frame::new(MSG_SNAPSHOT.raw(), payload))
+    }
+
+    /// Encodes a filtered, presence-decorated snapshot only when its digest differs
+    /// from the last written snapshot (`roleSnapshotFrame` in Go, for `status_changed`).
+    fn role_snapshot_dedup_frame(
+        &self,
+        client: &Client,
+        evaluator: &RoleEvaluator,
+    ) -> Option<Frame> {
+        let mut snap = self.build_decorated_role_snapshot(client, evaluator);
+        let digest = snapshot_digest(&mut snap);
+        if !client.stage_snapshot_digest(digest) {
+            return None;
+        }
+        let payload = serde_json::to_vec(&snap).ok()?;
+        Some(Frame::new(MSG_SNAPSHOT.raw(), payload))
+    }
+
+    fn presence_signal_visible(
+        &self,
+        viewer: &Client,
+        evaluator: &RoleEvaluator,
+        data: &[u8],
+    ) -> bool {
+        #[derive(Deserialize)]
+        struct Signal<'a> {
+            #[serde(default)]
+            client_id: &'a str,
+            #[serde(default)]
+            from_unique_id: &'a str,
+            #[serde(default)]
+            unique_id: &'a str,
+        }
+        let Ok(sig) = serde_json::from_slice::<Signal>(data) else {
+            return false;
+        };
+        if !sig.client_id.is_empty() {
+            return self.role_poke_target_visible(evaluator, viewer, sig.client_id);
+        }
+        let uid = if !sig.from_unique_id.is_empty() {
+            sig.from_unique_id
+        } else {
+            sig.unique_id
+        };
+        if uid.is_empty() {
+            return false;
+        }
+        self.all_clients()
+            .into_iter()
+            .filter(|c| c.is_authed() && c.unique_id() == uid)
+            .any(|c| self.role_poke_target_visible(evaluator, viewer, &c.id()))
+    }
+
+    /// Filters and transforms one queued broadcast event for `client` in role mode
+    /// (`roleBroadcastFrame` in `role_delivery.go`). Default-denies unknown events.
+    pub(crate) fn role_broadcast_frame(
+        &self,
+        client: &Client,
+        payload: &[u8],
+        evaluator: &RoleEvaluator,
+    ) -> Option<Frame> {
+        let env = serde_json::from_slice::<EnvelopeHeader>(payload).ok()?;
+        let cid = client.id();
+        if env.kind == ROLE_RESYNC_DELIVERY || structural_event(&cid, env.kind, env.data_bytes()) {
+            return self.role_snapshot_full_frame(client, evaluator);
+        }
+
+        let mut out_payload: Option<Vec<u8>> = None;
+        match env.kind {
+            EVENT_STATUS_CHANGED => {
+                return self.role_snapshot_dedup_frame(client, evaluator);
+            }
+            ROLE_CHANNEL_DELIVERY => {
+                let wrapper = serde_json::from_str::<RoleChannelEnvelope>(env.data_str()).ok()?;
+                if !evaluator
+                    .evaluate(
+                        client.user_id(),
+                        wrapper.channel_id,
+                        &Capability::VIEW_CHANNEL,
+                    )
+                    .allowed
+                {
+                    return None;
+                }
+                let inner_bytes = wrapper.payload.get().as_bytes();
+                let inner = serde_json::from_slice::<EnvelopeHeader>(inner_bytes).ok()?;
+                if inner.kind == "typing"
+                    && !self.presence_signal_visible(client, evaluator, inner.data_bytes())
+                {
+                    return None;
+                }
+                if inner.kind == "discussion_changed"
+                    && !evaluator
+                        .evaluate(
+                            client.user_id(),
+                            wrapper.channel_id,
+                            &Capability::READ_HISTORY,
+                        )
+                        .allowed
+                {
+                    return None;
+                }
+                if inner.kind == EVENT_CHAT {
+                    let filtered =
+                        recipient_chat_payload(inner.data_bytes(), &client.unique_id(), false)?;
+                    out_payload = Some(filtered);
+                } else {
+                    out_payload = Some(inner_bytes.to_vec());
+                }
+            }
+            EVENT_POKE => {
+                #[derive(Deserialize)]
+                struct PokeData<'a> {
+                    #[serde(default)]
+                    from_client_id: &'a str,
+                }
+                let ev = serde_json::from_str::<PokeData>(env.data_str()).ok()?;
+                let sender = self.client_by_id(ev.from_client_id)?;
+                if !sender.is_authed()
+                    || !evaluator
+                        .evaluate(sender.user_id(), 0, &Capability::POKE_MEMBERS)
+                        .allowed
+                    || !self.role_poke_target_visible(evaluator, &sender, &cid)
+                {
+                    return None;
+                }
+            }
+            EVENT_STREAM_WATCH_RESUME => {
+                if !self.stream_watch_resume_visible(client, evaluator, env.data_bytes()) {
+                    return None;
+                }
+            }
+            EVENT_ANNOUNCEMENT => {
+                if !evaluator
+                    .evaluate(client.user_id(), 0, &Capability::VIEW_CHANNEL)
+                    .allowed
+                {
+                    return None;
+                }
+            }
+            EVENT_KICKED => {
+                // Only the kicked target reaches here; bystanders got a full snapshot above.
+                #[derive(Deserialize)]
+                struct KickCheck {
+                    #[serde(default)]
+                    client_id: String,
+                }
+                let kick = serde_json::from_str::<KickCheck>(env.data_str()).ok()?;
+                if kick.client_id != cid {
+                    return None;
+                }
+            }
+            EVENT_CHAT => {
+                // Channel/global messages must travel inside ROLE_CHANNEL_DELIVERY.
+                // Only direct messages arrive unwrapped.
+                let filtered = recipient_chat_payload(env.data_bytes(), &client.unique_id(), true)?;
+                out_payload = Some(filtered);
+            }
+            "avatar_changed"
+            | "speaking_changed"
+            | "priority_speaker_changed"
+            | "position"
+            | "screenshare_changed" => {
+                #[derive(Deserialize)]
+                struct MemberSignal<'a> {
+                    #[serde(default)]
+                    client_id: &'a str,
+                    #[serde(default)]
+                    channel_id: Option<i64>,
+                    #[serde(default)]
+                    speaking: bool,
+                    #[serde(default)]
+                    active: bool,
+                }
+                let ev = serde_json::from_str::<MemberSignal>(env.data_str()).ok()?;
+                let sm = self.deps.state.as_ref()?;
+                let member = sm.get_client(ev.client_id)?;
+                if !evaluator
+                    .evaluate(
+                        client.user_id(),
+                        member.channel_id,
+                        &Capability::VIEW_CHANNEL,
+                    )
+                    .allowed
+                {
+                    return None;
+                }
+                if env.kind == "speaking_changed"
+                    && ev.speaking
+                    && (member.server_muted || !member.is_speaking)
+                {
+                    return None;
+                }
+                if env.kind == "position" {
+                    let recipient = sm.get_client(&cid)?;
+                    if recipient.channel_id <= 0
+                        || recipient.channel_id != member.channel_id
+                        || !evaluator
+                            .evaluate(
+                                recipient.user_id,
+                                recipient.channel_id,
+                                &Capability::CONNECT,
+                            )
+                            .allowed
+                    {
+                        return None;
+                    }
+                }
+                if (env.kind == "priority_speaker_changed" && ev.active != member.priority_speaker)
+                    || (env.kind == "screenshare_changed" && ev.active != member.sharing)
+                {
+                    return None;
+                }
+                if ev.active
+                    && ((env.kind == "priority_speaker_changed"
+                        && (member.channel_id <= 0
+                            || !evaluator
+                                .evaluate(
+                                    member.user_id,
+                                    member.channel_id,
+                                    &Capability::PRIORITY_SPEAKER,
+                                )
+                                .allowed))
+                        || (env.kind == "screenshare_changed"
+                            && (member.channel_id <= 0
+                                || !evaluator
+                                    .evaluate(
+                                        member.user_id,
+                                        member.channel_id,
+                                        &Capability::SHARE_SCREEN,
+                                    )
+                                    .allowed)))
+                {
+                    return None;
+                }
+                if env.kind != "avatar_changed"
+                    && ev.channel_id.is_none_or(|ch| ch != member.channel_id)
+                {
+                    return None;
+                }
+                if sm.presence_hidden(&member)
+                    && member.unique_id != client.unique_id()
+                    && !evaluator
+                        .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
+                        .allowed
+                {
+                    return None;
+                }
+            }
+            "channel_icon_changed" => {
+                #[derive(Deserialize)]
+                struct ChannelEv {
+                    #[serde(default)]
+                    channel_id: i64,
+                }
+                let ev = serde_json::from_str::<ChannelEv>(env.data_str()).ok()?;
+                if !evaluator
+                    .evaluate(client.user_id(), ev.channel_id, &Capability::VIEW_CHANNEL)
+                    .allowed
+                {
+                    return None;
+                }
+            }
+            "typing" | "dm_delivered" | "dm_read" => {
+                if !self.presence_signal_visible(client, evaluator, env.data_bytes()) {
+                    return None;
+                }
+            }
+            "emoji_added"
+            | "emoji_removed"
+            | "emoji_renamed"
+            | "server_banner_changed"
+            | "olm_pending"
+            | EVENT_SHUTDOWN_SCHEDULED
+            | "server_shutdown"
+            | "private_call"
+            | "conversation_changed" => {}
+            _ => {
+                // Default-deny unknown event types in role mode.
+                return None;
+            }
+        }
+        Some(Frame::new(
+            MSG_EVENT.raw(),
+            out_payload.unwrap_or_else(|| payload.to_vec()),
+        ))
     }
 
     /// Writes a role-filtered broadcast payload directly to `client` (used for
@@ -2200,38 +2650,30 @@ impl TcpServer {
         client: &Client,
         payload: &[u8],
     ) -> Result<(), DispatchError> {
-        if let Some(authority) = self.deps.authority.as_ref() {
-            let evaluator = authority
-                .evaluator()
+        let frame = if self.deps.authority.is_some() {
+            let evaluator = self
+                .require_role_session(client)
                 .map_err(|e| DispatchError::Protocol(e.to_string()))?;
-            if client.session_revoked() {
-                return Err(DispatchError::Protocol("session revoked".into()));
-            }
-            let Ok(env) = serde_json::from_slice::<EnvelopeHeader>(payload) else {
+            let Some(frame) = self.role_broadcast_frame(client, payload, &evaluator) else {
                 return Ok(());
             };
-            if env.kind == EVENT_ANNOUNCEMENT
-                && !evaluator
-                    .evaluate(client.user_id(), 0, &Capability::VIEW_CHANNEL)
-                    .allowed
-            {
-                return Ok(());
-            }
-            if env.kind == EVENT_STREAM_WATCH_RESUME
-                && !self.stream_watch_resume_visible(client, &evaluator, env.data.get().as_bytes())
-            {
-                return Ok(());
-            }
-        }
-        let frame = Frame::new(MSG_EVENT.raw(), payload.to_vec());
+            frame
+        } else {
+            Frame::new(MSG_EVENT.raw(), payload.to_vec())
+        };
         self.write_frame_with_ceiling(client, &frame, ROLE_WRITE_CEILING)
-            .await
+            .await?;
+        if frame.msg_type == MSG_SNAPSHOT.raw() {
+            client.commit_staged_snapshot();
+        }
+        Ok(())
     }
 
     // --- Disconnect cleanup (tcp.go onDisconnect) ---
 
     /// Performs idempotent post-disconnect cleanup for `client`.
     pub async fn on_disconnect(self: &Arc<Self>, client: &Arc<Client>) {
+        self.release_handover_slot(client);
         if let Some(handover_cid) = client.drop_handover() {
             self.resume.end_handover(&handover_cid, client);
         }
@@ -2390,6 +2832,7 @@ impl TcpServer {
     /// drains active handlers up to `timeout`, closes the recorder, and drains
     /// shield transition audits (`Shutdown` in `tcp.go`).
     pub async fn shutdown(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
         let already_stopping = {
             let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             let prev = lc.state >= LifecycleState::Stopping;
@@ -2398,6 +2841,9 @@ impl TcpServer {
             }
             prev
         };
+
+        // Stop accepting new connections immediately while flushing terminal events.
+        let _ = self.stop_tx.send_replace(true);
 
         if !already_stopping {
             let clients = self.all_clients();
@@ -2409,7 +2855,7 @@ impl TcpServer {
                 }
             }
             // Send terminal server_shutdown events in parallel with bounded deadlines
-            // BEFORE closing sockets or signalling stop_flag to read loops.
+            // BEFORE closing sockets or signalling conn_stop_tx to read loops.
             let mut handles = Vec::with_capacity(authed.len());
             for c in authed {
                 let frame_payload = event_envelope("server_shutdown", &serde_json::json!({}));
@@ -2427,61 +2873,41 @@ impl TcpServer {
                     }
                 }));
             }
-            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            let flush_budget =
+                Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now()));
+            let _ = tokio::time::timeout(flush_budget, async {
                 for h in handles {
                     let _ = h.await;
                 }
             })
             .await;
 
-            self.stop_flag.store(true, Ordering::SeqCst);
-            self.stop_notify.notify_waiters();
-            self.started_notify.notify_waiters();
-
+            let _ = self.conn_stop_tx.send_replace(true);
             for c in clients {
                 c.close_connection();
             }
         } else {
-            self.stop_flag.store(true, Ordering::SeqCst);
-            self.stop_notify.notify_waiters();
-            self.started_notify.notify_waiters();
+            let _ = self.conn_stop_tx.send_replace(true);
         }
 
-        // Wait for all active connections to finish cleanup, bounded by timeout.
-        let drained = tokio::time::timeout(timeout, async {
-            loop {
-                let remaining = self
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .active_conns;
-                if remaining == 0 {
-                    break;
-                }
-                let notified = self.conns_zero_notify.notified();
-                let remaining = self
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .active_conns;
-                if remaining == 0 {
-                    break;
-                }
-                notified.await;
-            }
-        })
-        .await;
+        // Wait for all active connections to finish cleanup, bounded by remaining budget.
+        let mut active_rx = self.active_conns_tx.subscribe();
+        let drain_budget = deadline.saturating_duration_since(Instant::now());
+        let drained_ok = tokio::time::timeout(drain_budget, active_rx.wait_for(|&n| n == 0))
+            .await
+            .is_ok();
 
         if let Some(rec) = self.deps.recorder.as_ref() {
             let _ = rec.close();
         }
-        self.drain_shield_audits(Duration::from_secs(2)).await;
+        let audit_budget = deadline.saturating_duration_since(Instant::now());
+        self.drain_shield_audits(audit_budget).await;
 
         {
             let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             lc.state = LifecycleState::Stopped;
         }
-        if drained.is_err() {
+        if !drained_ok {
             Err("context deadline exceeded".to_string())
         } else {
             Ok(())
@@ -2507,8 +2933,25 @@ impl TcpServer {
 struct EnvelopeHeader<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
+    #[serde(default, borrow)]
+    data: Option<&'a serde_json::value::RawValue>,
+}
+
+impl EnvelopeHeader<'_> {
+    fn data_str(&self) -> &str {
+        self.data.map_or("", serde_json::value::RawValue::get)
+    }
+
+    fn data_bytes(&self) -> &[u8] {
+        self.data_str().as_bytes()
+    }
+}
+
+#[derive(Deserialize)]
+struct RoleChannelEnvelope<'a> {
+    channel_id: i64,
     #[serde(borrow)]
-    data: &'a serde_json::value::RawValue,
+    payload: &'a serde_json::value::RawValue,
 }
 
 fn snapshot_digest(snapshot: &mut TreeSnapshot) -> [u8; 32] {
@@ -2518,27 +2961,61 @@ fn snapshot_digest(snapshot: &mut TreeSnapshot) -> [u8; 32] {
     Sha256::digest(&bytes).into()
 }
 
-fn build_snapshot_frame_for_writer(
-    client: &Client,
-    authority: Option<&dyn RoleAuthorityBackend>,
-    state: Option<&noxa_state::Manager>,
-) -> Option<Frame> {
-    let sm = state?;
-    let mut snapshot = if let Some(auth) = authority {
-        let evaluator = auth.evaluator().ok()?;
-        let show_stats = evaluator
-            .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
-            .allowed;
-        build_snapshot(Some(sm), show_stats, &client.unique_id())
-    } else {
-        build_snapshot(Some(sm), true, &client.unique_id())
-    };
-    let digest = snapshot_digest(&mut snapshot);
-    if !client.stage_snapshot_digest(digest) {
+fn is_presence_signal(kind: &str) -> bool {
+    matches!(
+        kind,
+        "typing" | "dm_delivered" | "dm_read" | "conversation_typing" | "conversation_read"
+    )
+}
+
+fn role_snapshot_event(kind: &str) -> bool {
+    structural_event_kind(kind)
+        || matches!(
+            kind,
+            EVENT_STATUS_CHANGED | EVENT_KICKED | ROLE_RESYNC_DELIVERY
+        )
+}
+
+fn recipient_chat_payload(data: &[u8], unique_id: &str, require_direct: bool) -> Option<Vec<u8>> {
+    let mut obj =
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(data).ok()?;
+    if require_direct
+        && !obj
+            .get("direct")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
         return None;
     }
-    let payload = serde_json::to_vec(&snapshot).ok()?;
-    Some(Frame::new(MSG_SNAPSHOT.raw(), payload))
+    for field in ["mentions", "role_mentions"] {
+        if let Some(val) = obj.remove(field)
+            && !unique_id.is_empty()
+            && let Some(arr) = val.as_array()
+            && arr.iter().any(|v| v.as_str() == Some(unique_id))
+        {
+            obj.insert(
+                field.to_string(),
+                serde_json::Value::Array(vec![serde_json::Value::String(unique_id.to_string())]),
+            );
+        }
+    }
+    event_envelope(EVENT_CHAT, &obj).ok()
+}
+
+fn structural_event(recipient_id: &str, kind: &str, data: &[u8]) -> bool {
+    if structural_event_kind(kind) {
+        return true;
+    }
+    if kind == EVENT_KICKED {
+        #[derive(Deserialize)]
+        struct KickTarget<'a> {
+            #[serde(default)]
+            client_id: &'a str,
+        }
+        return serde_json::from_slice::<KickTarget>(data)
+            .is_ok_and(|k| k.client_id != recipient_id);
+    }
+    false
 }
 
 /// Reports whether a fresh snapshot recovers a missed broadcast delivery
@@ -2554,7 +3031,7 @@ pub fn snapshot_recovers(recipient_id: &str, payload: &[u8]) -> bool {
             #[serde(borrow)]
             payload: &'a serde_json::value::RawValue,
         }
-        let Ok(w) = serde_json::from_str::<Wrapper>(env.data.get()) else {
+        let Ok(w) = serde_json::from_str::<Wrapper>(env.data_str()) else {
             return false;
         };
         let Ok(inner) = serde_json::from_str::<EnvelopeHeader>(w.payload.get()) else {
@@ -2572,10 +3049,10 @@ pub fn snapshot_recovers(recipient_id: &str, payload: &[u8]) -> bool {
                 #[serde(default)]
                 client_id: &'a str,
             }
-            serde_json::from_str::<KickTarget>(env.data.get())
+            serde_json::from_str::<KickTarget>(env.data_str())
                 .is_ok_and(|k| k.client_id != recipient_id)
         }
-        _ => structural_event_kind(kind) || kind == EVENT_STATUS_CHANGED,
+        _ => role_snapshot_event(kind),
     }
 }
 
@@ -2602,18 +3079,5 @@ pub fn structural_payload(recipient_id: &str, payload: &[u8]) -> bool {
     let Ok(env) = serde_json::from_slice::<EnvelopeHeader>(payload) else {
         return false;
     };
-    if structural_event_kind(env.kind) {
-        return true;
-    }
-    if env.kind == EVENT_KICKED {
-        #[derive(Deserialize)]
-        struct KickTarget<'a> {
-            #[serde(default)]
-            client_id: &'a str,
-        }
-        return serde_json::from_str::<KickTarget>(env.data.get())
-            .is_ok_and(|k| k.client_id != recipient_id);
-    }
-    let _ = (EVENT_POKE, CONTROL_CLOSE_LOCAL);
-    false
+    structural_event(recipient_id, env.kind, env.data_bytes())
 }

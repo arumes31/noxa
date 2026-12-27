@@ -11,8 +11,10 @@ use noxa_auth::{
     generate_identity_key_pair, hash_password_with_params, sign_login_challenge,
     unique_id_from_public_key,
 };
-use noxa_authorization::{Capability, RolePolicy};
-use noxa_broadcast::{Broadcaster, Observers};
+use noxa_authorization::{
+    Capability, ChannelPolicy, OverrideEffect, Role, RoleOverride, RolePolicy,
+};
+use noxa_broadcast::{Broadcaster, Observers, TreeSnapshot};
 use noxa_channels::ChannelManager;
 use noxa_config::{Config, GoDuration, INGRESS_SHIELD_AUTO};
 use noxa_gocompat_time::Time;
@@ -22,32 +24,39 @@ use noxa_netproto::{
     BanList, BanListResponse, CLIENT_FEATURE_BOUND_LOGIN, CLIENT_FEATURE_GOODBYE,
     CLIENT_FEATURE_RESUME, CONTROL_CLOSE_EOF, CONTROL_CLOSE_KICKED, CONTROL_CLOSE_READ_ERROR,
     ChannelKey, ChannelSubscribe, DEPARTURE_CONNECTION_LOST, DEPARTURE_REPLACED,
-    DEPARTURE_UPDATING, DisplayNameSaved, DisplayNameSet, Frame, GOODBYE_REASON_UPDATE, Goodbye,
-    MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MSG_AUTH_SIGNATURE, MSG_AUTHENTICATE, MSG_BAN_LIST,
-    MSG_CHANNEL_KEY, MSG_CHANNEL_SUBSCRIBE, MSG_DISPLAY_NAME_SET, MSG_EVENT, MSG_GOODBYE,
-    MSG_HANDOVER_COMMIT, MSG_PING, MSG_POKE, MSG_PONG, MSG_SERVER_CONFIG_QUERY,
-    MSG_SERVER_CONFIG_SET, MSG_SERVER_INFO_QUERY, MSG_SERVER_INFO_RESPONSE, MSG_SET_STATUS,
-    MSG_SNAPSHOT, MSG_SUBSCRIPTION_STATE, MessageType, Ping, Poke, PokeAccepted, ServerConfig,
-    ServerConfigQuery, ServerInfoQuery, ServerInfoResponse, SubscriptionState, UDP_MSG_PING,
-    UDP_MSG_PONG, VoiceReceiverDiagnostics, VoiceTelemetry, WireEncode, decode, encode, solve_pow,
+    DEPARTURE_UPDATING, DisplayNameSaved, DisplayNameSet, Error as WireError, Frame, FrameError,
+    GOODBYE_REASON_UPDATE, Goodbye, MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MSG_AUTH_SIGNATURE,
+    MSG_AUTHENTICATE, MSG_BAN_LIST, MSG_CHANNEL_KEY, MSG_CHANNEL_SUBSCRIBE, MSG_DISPLAY_NAME_SET,
+    MSG_ERROR, MSG_EVENT, MSG_GOODBYE, MSG_HANDOVER_COMMIT, MSG_PING, MSG_POKE, MSG_PONG,
+    MSG_SERVER_CONFIG_QUERY, MSG_SERVER_CONFIG_SET, MSG_SERVER_INFO_QUERY,
+    MSG_SERVER_INFO_RESPONSE, MSG_SERVER_RULES, MSG_SERVER_RULES_ACCEPT, MSG_SET_STATUS,
+    MSG_SNAPSHOT, MSG_SPOKEN_NAME_DATA, MSG_SPOKEN_NAME_GET, MSG_SUBSCRIPTION_STATE, MessageType,
+    Ping, Poke, PokeAccepted, ServerConfig, ServerConfigQuery, ServerInfoQuery, ServerInfoResponse,
+    ServerRules, ServerRulesAccept, SetStatus, SpokenNameData, SpokenNameGet, StatusSaved,
+    SubscriptionState, UDP_MSG_PING, UDP_MSG_PONG, VoiceReceiverDiagnostics, VoiceTelemetry,
+    WireEncode, decode, encode, solve_pow,
 };
 use noxa_olmdir::server_binding;
+use noxa_rules::Pending as RulesPending;
 use noxa_server::{
     AuthBackend, AuthServiceBackend, BackendError, BanAdminStore, ChannelManagerBackend,
-    ChatKeySealer, ContextMutex, Deps, ExternalConnInfo, IngressShield, IpRateLimiter,
-    MAX_IP_RATE_BUCKETS, MAX_PREAUTH_PER_IP, PgStoreBackend, PokeTracker, PowState,
-    PreauthAdmission, PresenceTracker, ResumeParked, ResumeStore, ServerSettingsStore,
-    SessionRequestBudget, StaticRoleAuthority, TcpServer, UdpServer, VERIFIED_SECRETS_MAX,
-    VerifiedSecrets, ban_value_for, classify_departure_reason, dedupe_nickname_against, ewma_rtt,
+    ChatKeySealer, Client, ContextMutex, Deps, ERR_CODE_PERMISSION_DENIED, EVENT_CHANNEL_CREATED,
+    EVENT_USER_JOINED, ExternalConnInfo, HandoverStandby, IngressShield, IpRateLimiter,
+    MAX_IP_RATE_BUCKETS, MAX_PREAUTH_PER_IP, PRESENCE_TRACKER_MAX, PgStoreBackend, PokeTracker,
+    PowState, PreauthAdmission, PresenceTracker, ROLE_CHANNEL_DELIVERY, ResumeParked, ResumeStore,
+    RulesBackend, ServerSettingsStore, SessionRequestBudget, SpeechNamesBackend,
+    StaticRoleAuthority, TcpServer, UdpServer, UserEvent, VERIFIED_SECRETS_MAX, VerifiedSecrets,
+    ban_value_for, classify_departure_reason, dedupe_nickname_against, event_envelope, ewma_rtt,
     goodbye_is_update, load_persisted_server_config, read_frame_limit_async, resume_binding,
     shutdown_seconds, write_frame_async,
 };
+use noxa_speechnames::Error as SpeechError;
 use noxa_state::{Channel, Manager as StateManager};
 use noxa_store::{BanRecord, Store};
 use noxa_tlscert::{ensure as ensure_tls_cert, provider as tls_provider};
 use noxa_traffic::Counter as TrafficCounter;
 use tokio::io::{AsyncRead, AsyncWrite, duplex};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
 
 // --- Test Helpers & Fakes ---
@@ -1299,4 +1308,995 @@ async fn live_postgres_auth_channels_config_and_bans() {
     srv.shutdown(Duration::from_secs(5)).await.unwrap();
     ch_mgr.close();
     store.close();
+}
+
+// --- Regression Tests for Wave 6A Review Findings ---
+
+struct FakeRules {
+    text: String,
+    hash: String,
+    accepted: Mutex<HashMap<i64, String>>,
+}
+
+impl FakeRules {
+    fn new(text: &str, hash: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            hash: hash.to_string(),
+            accepted: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl RulesBackend for FakeRules {
+    async fn pending(&self, user_id: i64) -> Result<RulesPending, BackendError> {
+        let already = self
+            .accepted
+            .lock()
+            .unwrap()
+            .get(&user_id)
+            .is_some_and(|h| h == &self.hash);
+        Ok(RulesPending {
+            text: self.text.clone(),
+            hash: self.hash.clone(),
+            pending: !self.hash.is_empty() && !already,
+        })
+    }
+
+    async fn text(&self) -> Result<(String, String), BackendError> {
+        Ok((self.text.clone(), self.hash.clone()))
+    }
+
+    async fn accept(&self, user_id: i64, hash: &str) -> Result<(), BackendError> {
+        self.accepted
+            .lock()
+            .unwrap()
+            .insert(user_id, hash.to_string());
+        Ok(())
+    }
+}
+
+struct PendingSpeechNames;
+
+impl SpeechNamesBackend for PendingSpeechNames {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn touch(&self, _nickname: &str) {}
+
+    fn clip(
+        &self,
+        _language: &str,
+        _nickname: &str,
+        _allow_synthesis: &dyn Fn() -> bool,
+    ) -> (String, Result<Vec<u8>, SpeechError>) {
+        ("en:speaker".to_string(), Err(SpeechError::Pending))
+    }
+}
+
+#[tokio::test]
+async fn role_broadcast_filters_restricted_channels_invisible_status_and_revoked_channel_delivery()
+{
+    let auth = Arc::new(InMemoryAuth::new());
+    auth.add_user(
+        User {
+            id: 1,
+            unique_id: "uid-admin".into(),
+            nickname: "admin".into(),
+            display_name: "Admin".into(),
+            is_bot: false,
+        },
+        "admin-pw",
+        None,
+    );
+    auth.add_user(
+        User {
+            id: 2,
+            unique_id: "uid-member".into(),
+            nickname: "member".into(),
+            display_name: "Member".into(),
+            is_bot: false,
+        },
+        "member-pw",
+        None,
+    );
+
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 10,
+        name: "Public".into(),
+        ..Default::default()
+    });
+    sm.add_channel(Channel {
+        channel_id: 20,
+        name: "Secret".into(),
+        ..Default::default()
+    });
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let policy_initial = RolePolicy {
+        revision: 1,
+        owner_id: 1,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".into(),
+            permissions: vec![Capability::VIEW_CHANNEL, Capability::CONNECT],
+            ..Default::default()
+        }],
+        channels: vec![
+            ChannelPolicy {
+                channel_id: 10,
+                ..Default::default()
+            },
+            ChannelPolicy {
+                channel_id: 20,
+                overrides: vec![RoleOverride {
+                    role_id: 1,
+                    capability: Capability::VIEW_CHANNEL,
+                    effect: OverrideEffect::DENY,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let authority = Arc::new(StaticRoleAuthority::new(policy_initial));
+
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(bc.clone()),
+            authority: Some(authority.clone()),
+            ..Deps::default()
+        },
+    );
+    srv.mark_running_for_external();
+
+    let (mut admin_cli, admin_srv) = duplex(65536);
+    let (mut member_cli, member_srv) = duplex(65536);
+    let s1 = Arc::clone(&srv);
+    let s2 = Arc::clone(&srv);
+    let admin_task = tokio::spawn(async move {
+        let _ = s1
+            .serve_external_conn(admin_srv, ExternalConnInfo::tcp("192.0.2.10:5000"))
+            .await;
+    });
+    let member_task = tokio::spawn(async move {
+        let _ = s2
+            .serve_external_conn(member_srv, ExternalConnInfo::tcp("192.0.2.11:5001"))
+            .await;
+    });
+
+    // Authenticate admin (owner)
+    send_msg(
+        &mut admin_cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "admin".into(),
+            password: "admin-pw".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let admin_auth = decode::<AuthResponse>(Some(&recv_frame(&mut admin_cli).await)).unwrap();
+    assert!(admin_auth.ok);
+    let _ = recv_frame(&mut admin_cli).await; // Snapshot
+    let _ = recv_frame(&mut admin_cli).await; // SubscriptionState
+
+    // Authenticate regular member
+    send_msg(
+        &mut member_cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "member".into(),
+            password: "member-pw".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let member_auth = decode::<AuthResponse>(Some(&recv_frame(&mut member_cli).await)).unwrap();
+    assert!(member_auth.ok);
+    let _ = recv_frame(&mut member_cli).await; // Initial Snapshot
+    let _ = recv_frame(&mut member_cli).await; // Initial SubscriptionState
+    // Drain the structural snapshot triggered by member's own join broadcast.
+    let join_snap_frame = recv_frame(&mut member_cli).await;
+    assert_eq!(MessageType(join_snap_frame.msg_type), MSG_SNAPSHOT);
+
+    // (a) Structural broadcast in role mode hides restricted channel 20 from member.
+    srv.broadcast_event(
+        EVENT_CHANNEL_CREATED,
+        &serde_json::json!({ "channel_id": 20, "name": "Secret" }),
+    );
+    let struct_frame = recv_frame(&mut member_cli).await;
+    assert_eq!(MessageType(struct_frame.msg_type), MSG_SNAPSHOT);
+    let snap: TreeSnapshot = serde_json::from_slice(&struct_frame.payload).unwrap();
+    let ch_ids: Vec<i64> = snap
+        .root_channels
+        .iter()
+        .map(|c| c.channel.channel_id)
+        .collect();
+    assert_eq!(
+        ch_ids,
+        vec![10],
+        "restricted channel 20 must be hidden from member"
+    );
+
+    // (b) Admin goes invisible -> member sees snapshot without admin, then subsequent
+    // status_changed from invisible admin MUST NOT leak a frame to member!
+    send_msg(
+        &mut admin_cli,
+        MSG_SET_STATUS,
+        &SetStatus {
+            status: "invisible".into(),
+            message: "secret".into(),
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let ack = recv_reply(&mut admin_cli).await;
+    let saved = decode::<StatusSaved>(Some(&ack)).unwrap();
+    assert_eq!(saved.status, "invisible");
+    // Member receives one snapshot removing admin from visible list.
+    let gone_snap = recv_frame(&mut member_cli).await;
+    assert_eq!(MessageType(gone_snap.msg_type), MSG_SNAPSHOT);
+    let parsed_gone: TreeSnapshot = serde_json::from_slice(&gone_snap.payload).unwrap();
+    assert!(
+        parsed_gone
+            .unassigned_clients
+            .iter()
+            .all(|c| c.client_id != admin_auth.client_id)
+    );
+
+    // Now invisible admin changes status_message while staying invisible:
+    send_msg(
+        &mut admin_cli,
+        MSG_SET_STATUS,
+        &SetStatus {
+            status: "invisible".into(),
+            message: "still hidden".into(),
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let _ = recv_reply(&mut admin_cli).await;
+    // Member must NOT receive any snapshot or event for invisible admin's status update!
+    let leaked = tokio::time::timeout(
+        Duration::from_millis(150),
+        read_frame_limit_async(&mut member_cli, noxa_netproto::MAX_FRAME_SIZE),
+    )
+    .await;
+    assert!(
+        leaked.is_err(),
+        "invisible admin status_changed leaked to unprivileged member"
+    );
+
+    // (c) _role_channel_delivery: unwrapped when allowed, dropped when VIEW_CHANNEL revoked,
+    // and unknown event types default-denied.
+    let inner_chat = event_envelope(
+        "chat",
+        &serde_json::json!({
+            "channel_id": "10",
+            "from": "Admin",
+            "text": "hello public",
+            "mentions": ["uid-admin", "uid-member"],
+        }),
+    )
+    .unwrap();
+    let wrapped_ok = event_envelope(
+        ROLE_CHANNEL_DELIVERY,
+        &serde_json::json!({
+            "channel_id": 10,
+            "payload": serde_json::from_slice::<serde_json::Value>(&inner_chat).unwrap(),
+        }),
+    )
+    .unwrap();
+    bc.broadcast_to_client(&member_auth.client_id, &wrapped_ok)
+        .unwrap();
+    let chat_frame = recv_frame(&mut member_cli).await;
+    assert_eq!(MessageType(chat_frame.msg_type), MSG_EVENT);
+    let chat_json: serde_json::Value = serde_json::from_slice(&chat_frame.payload).unwrap();
+    assert_eq!(chat_json["type"], "chat");
+    assert_eq!(chat_json["data"]["text"], "hello public");
+    assert_eq!(
+        chat_json["data"]["mentions"],
+        serde_json::json!(["uid-member"]),
+        "mentions must be filtered to recipient only"
+    );
+
+    // Revoke VIEW_CHANNEL on channel 10 and queue another _role_channel_delivery + unknown event.
+    authority.set_policy(RolePolicy {
+        revision: 2,
+        owner_id: 1,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".into(),
+            permissions: vec![],
+            ..Default::default()
+        }],
+        channels: vec![ChannelPolicy {
+            channel_id: 10,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    bc.broadcast_to_client(&member_auth.client_id, &wrapped_ok)
+        .unwrap();
+    let unknown_ev = event_envelope(
+        "unknown_internal_secret_event",
+        &serde_json::json!({"x": 1}),
+    )
+    .unwrap();
+    bc.broadcast_to_client(&member_auth.client_id, &unknown_ev)
+        .unwrap();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(150),
+        read_frame_limit_async(&mut member_cli, noxa_netproto::MAX_FRAME_SIZE),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "revoked _role_channel_delivery and unknown events must be dropped"
+    );
+
+    drop(admin_cli);
+    drop(member_cli);
+    srv.shutdown(Duration::from_secs(5)).await.unwrap();
+    let _ = admin_task.await;
+    let _ = member_task.await;
+}
+
+#[tokio::test]
+async fn legacy_mode_delivers_all_queued_structural_events_without_coalescing() {
+    let auth = Arc::new(InMemoryAuth::new());
+    auth.add_user(
+        User {
+            id: 1,
+            unique_id: "uid-legacy".into(),
+            nickname: "legacy".into(),
+            display_name: "Legacy".into(),
+            is_bot: false,
+        },
+        "pw",
+        None,
+    );
+    let sm = Arc::new(StateManager::new());
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    // authority: None -> legacy mode!
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(bc.clone()),
+            authority: None,
+            ..Deps::default()
+        },
+    );
+    srv.mark_running_for_external();
+
+    let (mut cli, srv_conn) = duplex(65536);
+    let s = Arc::clone(&srv);
+    let task = tokio::spawn(async move {
+        let _ = s
+            .serve_external_conn(srv_conn, ExternalConnInfo::tcp("192.0.2.20:5000"))
+            .await;
+    });
+
+    send_msg(
+        &mut cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "legacy".into(),
+            password: "pw".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let resp = decode::<AuthResponse>(Some(&recv_frame(&mut cli).await)).unwrap();
+    assert!(resp.ok);
+    let _ = recv_frame(&mut cli).await; // Snapshot
+    let _ = recv_frame(&mut cli).await; // SubscriptionState
+    let _ = recv_frame(&mut cli).await; // Own user_joined event
+
+    // Queue 3 consecutive structural events back-to-back without yielding.
+    for i in 1..=3 {
+        let ev = event_envelope(
+            EVENT_USER_JOINED,
+            &UserEvent {
+                client_id: format!("c-other-{i}"),
+                nickname: format!("User{i}"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        bc.broadcast_to_client(&resp.client_id, &ev).unwrap();
+    }
+
+    let mut received_ids = Vec::new();
+    for _ in 0..3 {
+        let f = recv_frame(&mut cli).await;
+        assert_eq!(MessageType(f.msg_type), MSG_EVENT);
+        let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(v["type"], EVENT_USER_JOINED);
+        received_ids.push(v["data"]["client_id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(received_ids, vec!["c-other-1", "c-other-2", "c-other-3"]);
+
+    drop(cli);
+    srv.shutdown(Duration::from_secs(5)).await.unwrap();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn cancelled_handover_commit_and_claim_resume_do_not_leak() {
+    let auth = Arc::new(InMemoryAuth::new());
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::new(StateManager::new())),
+            ..Deps::default()
+        },
+    );
+
+    // 1. Cancelled claim_resume releases claim in ResumeStore via RAII Drop guard.
+    let old_owner = Client::new(
+        "c-old-live".into(),
+        "127.0.0.1:4100".into(),
+        false,
+        String::new(),
+        "tcp",
+        None,
+    );
+    let new_client = Client::new(
+        "c-new-claim".into(),
+        "127.0.0.1:4101".into(),
+        false,
+        String::new(),
+        "tcp",
+        None,
+    );
+    let token =
+        srv.resume_store()
+            .issue(&old_owner, "uid-cancel", &resume_binding("uid-cancel", ""));
+    assert_eq!(srv.resume_store().len(), 1);
+    new_client.set_resume_offer(token, true);
+
+    // Start claim_resume; old_owner never calls mark_gone(), so claim_resume suspends on wait_gone().
+    // Cancelling the future must invoke abandon() via ResumeClaimGuard!
+    let claim_fut = srv.claim_resume(&new_client, "uid-cancel");
+    let timed_out = tokio::time::timeout(Duration::from_millis(40), claim_fut).await;
+    assert!(timed_out.is_err());
+    assert!(old_owner.is_closed());
+    // Live entry was abandoned and deleted — zero leak!
+    assert_eq!(srv.resume_store().len(), 0);
+
+    // 2. Cancelled handle_handover_commit releases handover slot & standby state via RAII Drop guard.
+    let live_owner = Client::new(
+        "c-handover-owner".into(),
+        "127.0.0.1:4200".into(),
+        false,
+        String::new(),
+        "tcp",
+        None,
+    );
+    let standby_client = Client::new(
+        "c-handover-standby".into(),
+        "127.0.0.1:4201".into(),
+        false,
+        String::new(),
+        "tcp",
+        None,
+    );
+    let h_token = srv
+        .resume_store()
+        .issue(&live_owner, "uid-h", &resume_binding("uid-h", ""));
+    let target_cid = srv
+        .resume_store()
+        .begin_handover(&h_token, &resume_binding("uid-h", ""), &standby_client)
+        .expect("begin_handover");
+    assert_eq!(target_cid, "c-handover-owner");
+    standby_client.set_handover_standby(HandoverStandby {
+        token: h_token,
+        client_id: target_cid,
+        identity: noxa_server::AuthIdentity {
+            unique_id: "uid-h".into(),
+            nickname: "HandoverUser".into(),
+            user_id: 7,
+            bot: false,
+            guest: false,
+            custom_name: false,
+        },
+        deadline: Some(SystemTime::now() + Duration::from_secs(30)),
+        committing: false,
+        slot_held: false,
+    });
+
+    // handle_handover_commit reserves the handover slot then suspends inside claim_resume -> wait_gone().
+    // Cancelling it must drop the reserved slot AND abandon the resume claim!
+    let commit_fut = srv.handle_handover_commit(&standby_client);
+    let commit_cancelled = tokio::time::timeout(Duration::from_millis(40), commit_fut).await;
+    assert!(commit_cancelled.is_err());
+    assert_eq!(
+        srv.session_count(""),
+        0,
+        "handover slot reservation must not leak on cancellation"
+    );
+    assert!(!standby_client.handover_committing());
+    assert_eq!(srv.resume_store().len(), 0);
+}
+
+#[tokio::test]
+async fn server_disconnect_closes_socket_immediately_even_while_parked_for_resume() {
+    let auth = Arc::new(InMemoryAuth::new());
+    auth.add_user(
+        User {
+            id: 5,
+            unique_id: "uid-park".into(),
+            nickname: "parker".into(),
+            display_name: "Parker".into(),
+            is_bot: false,
+        },
+        "pw",
+        None,
+    );
+    let sm = Arc::new(StateManager::new());
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(bc),
+            authority: Some(Arc::new(StaticRoleAuthority::with_everyone_caps(
+                5,
+                &[Capability::VIEW_CHANNEL, Capability::CONNECT],
+            ))),
+            ..Deps::default()
+        },
+    );
+    srv.mark_running_for_external();
+
+    let (mut cli, srv_conn) = duplex(65536);
+    let s = Arc::clone(&srv);
+    let task = tokio::spawn(async move {
+        let _ = s
+            .serve_external_conn(srv_conn, ExternalConnInfo::tcp("192.0.2.30:5000"))
+            .await;
+    });
+
+    send_msg(
+        &mut cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            client_features: vec![CLIENT_FEATURE_GOODBYE.into(), CLIENT_FEATURE_RESUME.into()],
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "parker".into(),
+            password: "pw".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let resp = decode::<AuthResponse>(Some(&recv_frame(&mut cli).await)).unwrap();
+    assert!(resp.ok);
+    let _ = recv_frame(&mut cli).await; // Snapshot
+    let _ = recv_frame(&mut cli).await; // SubscriptionState
+
+    // Trigger server-initiated disconnect while session is eligible to park for resume.
+    let server_client = srv.client_by_id(&resp.client_id).expect("client present");
+    server_client.mark_close_cause(CONTROL_CLOSE_READ_ERROR);
+    server_client.close_connection();
+    task.await.unwrap();
+
+    // Session is still parked in ResumeStore holding Arc<Client>, yet peer MUST see EOF immediately!
+    assert_eq!(srv.resume_store().len(), 1);
+    let eof_res = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match read_frame_limit_async(&mut cli, noxa_netproto::MAX_FRAME_SIZE).await {
+                Ok(_) => continue, // drain any frame buffered before close (e.g. join snapshot)
+                Err(err) => return err,
+            }
+        }
+    })
+    .await
+    .expect("peer must observe EOF immediately rather than waiting 120s");
+    assert!(
+        matches!(eof_res, FrameError::Eof { .. }),
+        "expected immediate EOF, got {eof_res:?}"
+    );
+    srv.shutdown(Duration::from_secs(5)).await.unwrap();
+}
+
+#[tokio::test]
+async fn deliver_scope_key_uses_fresh_state_e2e_key_and_enforces_view_channel() {
+    let auth = Arc::new(InMemoryAuth::new());
+    auth.add_user(
+        User {
+            id: 2,
+            unique_id: "uid-e2e".into(),
+            nickname: "e2e".into(),
+            display_name: "E2E".into(),
+            is_bot: false,
+        },
+        "pw",
+        None,
+    );
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 10,
+        name: "Open".into(),
+        ..Default::default()
+    });
+    sm.add_channel(Channel {
+        channel_id: 20,
+        name: "Restricted".into(),
+        ..Default::default()
+    });
+    let authority = Arc::new(StaticRoleAuthority::new(RolePolicy {
+        revision: 1,
+        owner_id: 1,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".into(),
+            permissions: vec![Capability::VIEW_CHANNEL],
+            ..Default::default()
+        }],
+        channels: vec![
+            ChannelPolicy {
+                channel_id: 10,
+                ..Default::default()
+            },
+            ChannelPolicy {
+                channel_id: 20,
+                overrides: vec![RoleOverride {
+                    role_id: 1,
+                    capability: Capability::VIEW_CHANNEL,
+                    effect: OverrideEffect::DENY,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }));
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            authority: Some(authority),
+            chat_key_sealer: Some(Arc::new(FakeChatKeySealer)),
+            ..Deps::default()
+        },
+    );
+    srv.mark_running_for_external();
+
+    let (mut cli, srv_conn) = duplex(65536);
+    let s = Arc::clone(&srv);
+    let task = tokio::spawn(async move {
+        let _ = s
+            .serve_external_conn(srv_conn, ExternalConnInfo::tcp("192.0.2.40:5000"))
+            .await;
+    });
+
+    // Authenticate WITHOUT an X25519 key initially.
+    send_msg(
+        &mut cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "e2e".into(),
+            password: "pw".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let resp = decode::<AuthResponse>(Some(&recv_frame(&mut cli).await)).unwrap();
+    assert!(resp.ok);
+    let _ = recv_frame(&mut cli).await; // Snapshot
+    let _ = recv_frame(&mut cli).await; // SubscriptionState
+
+    // Publish X25519 key post-auth into StateManager only (Client.x25519() remains empty!).
+    sm.set_e2e_public_key(&resp.client_id, "post-auth-x25519-key");
+    let client = srv.client_by_id(&resp.client_id).unwrap();
+    assert!(client.x25519().is_empty());
+
+    // Restricted channel 20 must be denied by VIEW_CHANNEL check.
+    assert!(srv.deliver_scope_key(&client, 20).await.is_err());
+
+    // Open channel 10 must read the fresh StateManager E2E key and send MSG_CHANNEL_KEY!
+    srv.deliver_scope_key(&client, 10).await.unwrap();
+    let key_frame = recv_frame(&mut cli).await;
+    assert_eq!(MessageType(key_frame.msg_type), MSG_CHANNEL_KEY);
+    let ck = decode::<ChannelKey>(Some(&key_frame)).unwrap();
+    assert_eq!(ck.channel_id, 10);
+
+    drop(cli);
+    srv.shutdown(Duration::from_secs(5)).await.unwrap();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn failed_start_resets_lifecycle_state_allowing_retry() {
+    let occupant = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = occupant.local_addr().unwrap();
+
+    let mut cfg = Config::default();
+    cfg.tcp_addr = addr.to_string();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    let srv = TcpServer::new(cfg, Deps::default());
+
+    // First start fails because `occupant` already holds the port.
+    let first = srv.start().await;
+    assert!(first.is_err(), "expected bind failure while port occupied");
+    assert!(srv.local_addr().is_none());
+
+    // Release port and retry start() on the SAME TcpServer — must bind cleanly!
+    drop(occupant);
+    let srv_run = Arc::clone(&srv);
+    let task = tokio::spawn(async move { srv_run.start().await });
+    srv.wait_started().await;
+    assert_eq!(srv.local_addr(), Some(addr));
+
+    srv.shutdown(Duration::from_secs(5)).await.unwrap();
+    task.await.unwrap().expect("retry start exited cleanly");
+}
+
+#[tokio::test]
+async fn pending_rules_gate_arms_on_login_and_unblocks_on_accept() {
+    let auth = Arc::new(InMemoryAuth::new());
+    auth.add_user(
+        User {
+            id: 10,
+            unique_id: "uid-rules".into(),
+            nickname: "ruleuser".into(),
+            display_name: "RuleUser".into(),
+            is_bot: false,
+        },
+        "pw",
+        None,
+    );
+    let sm = Arc::new(StateManager::new());
+    let rules = Arc::new(FakeRules::new("Be kind.", "hash-v1"));
+
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            rules: Some(rules),
+            authority: Some(Arc::new(StaticRoleAuthority::with_everyone_caps(
+                10,
+                &[Capability::VIEW_CHANNEL, Capability::CONNECT],
+            ))),
+            ..Deps::default()
+        },
+    );
+    srv.mark_running_for_external();
+
+    let (mut cli, srv_conn) = duplex(65536);
+    let s = Arc::clone(&srv);
+    let task = tokio::spawn(async move {
+        let _ = s
+            .serve_external_conn(srv_conn, ExternalConnInfo::tcp("192.0.2.50:5000"))
+            .await;
+    });
+
+    send_msg(
+        &mut cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "ruleuser".into(),
+            password: "pw".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let resp = decode::<AuthResponse>(Some(&recv_frame(&mut cli).await)).unwrap();
+    assert!(resp.ok);
+    let _ = recv_frame(&mut cli).await; // Snapshot
+    let _ = recv_frame(&mut cli).await; // SubscriptionState
+    let rules_frame = recv_frame(&mut cli).await;
+    assert_eq!(MessageType(rules_frame.msg_type), MSG_SERVER_RULES);
+    let sr = decode::<ServerRules>(Some(&rules_frame)).unwrap();
+    assert_eq!(sr.text, "Be kind.");
+    assert_eq!(sr.hash, "hash-v1");
+
+    // Client must have rules_blocked() armed and non-exempt command rejected!
+    let client = srv.client_by_id(&resp.client_id).unwrap();
+    assert!(client.rules_blocked());
+
+    send_msg(
+        &mut cli,
+        MSG_SET_STATUS,
+        &SetStatus {
+            status: "away".into(),
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let err_frame = recv_reply(&mut cli).await;
+    assert_eq!(MessageType(err_frame.msg_type), MSG_ERROR);
+    let wire_err = decode::<WireError>(Some(&err_frame)).unwrap();
+    assert_eq!(wire_err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // Accept the rules -> empty ServerRules ack, gate cleared, SetStatus succeeds!
+    send_msg(
+        &mut cli,
+        MSG_SERVER_RULES_ACCEPT,
+        &ServerRulesAccept {
+            hash: "hash-v1".into(),
+        },
+    )
+    .await;
+    let accept_ack = recv_reply(&mut cli).await;
+    assert_eq!(MessageType(accept_ack.msg_type), MSG_SERVER_RULES);
+    let cleared = decode::<ServerRules>(Some(&accept_ack)).unwrap();
+    assert!(cleared.hash.is_empty());
+    assert!(!client.rules_blocked());
+
+    send_msg(
+        &mut cli,
+        MSG_SET_STATUS,
+        &SetStatus {
+            status: "away".into(),
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let status_ack = recv_reply(&mut cli).await;
+    let saved = decode::<StatusSaved>(Some(&status_ack)).unwrap();
+    assert_eq!(saved.status, "away");
+
+    drop(cli);
+    srv.shutdown(Duration::from_secs(5)).await.unwrap();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn udp_backward_clock_presence_cap_and_spoken_name_pending_key() {
+    // 1. Backward NTP clock jump does not drive IpRateLimiter tokens negative.
+    let limiter = IpRateLimiter::new(10, 2).unwrap();
+    let t1 = Time::from_unix(1_700_000_100, 0);
+    assert!(limiter.allow("192.0.2.9", t1));
+    // Clock jumps backwards by 60 seconds -> second burst token must still be available!
+    let t_back = Time::from_unix(1_700_000_040, 0);
+    assert!(limiter.allow("192.0.2.9", t_back));
+
+    // 2. PresenceTracker::note_return respects PRESENCE_TRACKER_MAX.
+    let pt = PresenceTracker::new();
+    let t0 = Time::from_unix(1_700_000_000, 0);
+    for i in 0..(PRESENCE_TRACKER_MAX + 50) {
+        pt.note_departure(&format!("d-{i}"), "", "disconnected", 0, false, t0);
+    }
+    let ghost = noxa_broadcast::ClientInfo {
+        client_id: "g-return".into(),
+        unique_id: "uid-ret".into(),
+        nickname: "Ret".into(),
+        channel_id: 0,
+        ..Default::default()
+    };
+    pt.note_updating("uid-ret|dev", ghost, DEPARTURE_UPDATING, false, t0);
+    assert!(pt.note_return("c-new", "uid-ret|dev", t0.add(1_000_000_000)));
+    let mut snap = TreeSnapshot::default();
+    pt.decorate(&mut snap, |_| true, "viewer|dev", t0.add(2_000_000_000));
+    assert!(snap.departures.len() <= PRESENCE_TRACKER_MAX);
+    assert_eq!(
+        snap.departures.get("g-return").map(String::as_str),
+        Some(DEPARTURE_REPLACED)
+    );
+
+    // 3. handle_spoken_name_get preserves reply.key on SpeechError::Pending.
+    let auth = Arc::new(InMemoryAuth::new());
+    auth.add_user(
+        User {
+            id: 1,
+            unique_id: "uid-sp".into(),
+            nickname: "speaker".into(),
+            display_name: "Speaker".into(),
+            is_bot: false,
+        },
+        "pw",
+        None,
+    );
+    let sm = Arc::new(StateManager::new());
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            speech_names: Some(Arc::new(PendingSpeechNames)),
+            authority: Some(Arc::new(StaticRoleAuthority::with_everyone_caps(
+                1,
+                &[Capability::VIEW_CHANNEL],
+            ))),
+            ..Deps::default()
+        },
+    );
+    srv.mark_running_for_external();
+    let (mut cli, srv_conn) = duplex(65536);
+    let s = Arc::clone(&srv);
+    let task = tokio::spawn(async move {
+        let _ = s
+            .serve_external_conn(srv_conn, ExternalConnInfo::tcp("192.0.2.60:5000"))
+            .await;
+    });
+    send_msg(
+        &mut cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "speaker".into(),
+            password: "pw".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let resp = decode::<AuthResponse>(Some(&recv_frame(&mut cli).await)).unwrap();
+    assert!(resp.ok);
+    let _ = recv_frame(&mut cli).await; // Snapshot
+    let _ = recv_frame(&mut cli).await; // SubscriptionState
+
+    send_msg(
+        &mut cli,
+        MSG_SPOKEN_NAME_GET,
+        &SpokenNameGet {
+            client_id: resp.client_id.clone(),
+            language: "en".into(),
+        },
+    )
+    .await;
+    let sp_frame = recv_reply(&mut cli).await;
+    assert_eq!(MessageType(sp_frame.msg_type), MSG_SPOKEN_NAME_DATA);
+    let sp = decode::<SpokenNameData>(Some(&sp_frame)).unwrap();
+    assert!(sp.pending);
+    assert_eq!(sp.key, "en:speaker");
+
+    drop(cli);
+    srv.shutdown(Duration::from_secs(5)).await.unwrap();
+    let _ = task.await;
 }

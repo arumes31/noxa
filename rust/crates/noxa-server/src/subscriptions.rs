@@ -181,12 +181,31 @@ impl TcpServer {
         client: &Client,
         scope: i64,
     ) -> Result<(), DispatchError> {
+        if self.deps.authority.is_some()
+            && self
+                .require_role_access(client, scope, &Capability::VIEW_CHANNEL)
+                .is_err()
+        {
+            return Err(DispatchError::Protocol("permission denied".into()));
+        }
         let Some(sealer) = self.deps.chat_key_sealer.as_ref() else {
             return Err(DispatchError::Protocol(
                 "chat key manager unavailable".into(),
             ));
         };
-        let pub_key = client.x25519();
+        if !sealer.configured() {
+            return Err(DispatchError::Protocol(
+                "chat key manager unavailable".into(),
+            ));
+        }
+        let pub_key = self
+            .deps
+            .state
+            .as_ref()
+            .and_then(|sm| sm.get_client(&client.id()))
+            .map(|c| c.e2e_public_key)
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| client.x25519());
         if pub_key.is_empty() {
             return Ok(());
         }
