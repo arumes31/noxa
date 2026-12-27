@@ -370,6 +370,13 @@ impl Store {
 
             let _ = lock_olm_rosters(&tx, &rosters).await?;
 
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('user_devices_key:' || $1, 0))",
+                &[&d.ed25519_public],
+            )
+            .await
+            .map_err(|e| Error::database("adding device: locking key", e))?;
+
             if let Some(ref cred_id) = d.require_credential_id {
                 let present: bool = tx
                     .query_one(

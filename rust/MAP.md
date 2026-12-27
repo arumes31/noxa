@@ -725,6 +725,45 @@ feature `deterministic-for-parity` outside a dev-dependency.
   verified via `rust/golden/recorder/gen.go -verify`, alongside SDP, RTP, and
   RTCP BYE wire packets). OS filesystem error details use Rust's `io::Error`
   wording.
+- `noxa-auth`: ports all 7 Go files of `internal/auth/` (`password`, `identity`,
+  `source`, `integration_scopes`, `integration`, `limiter`, `service`) with
+  zero `unsafe` and zero `ring`. Uses `argon2 0.5.3` (`m=65536,t=3,p=4`,
+  16-byte CSPRNG salt, 32-byte key, `subtle::ConstantTimeEq`, zeroizing
+  password/secret buffers, and clamping `memory = max(memory, 8*threads)` on
+  verification to match Go's `golang.org/x/crypto/argon2.IDKey`; `argon2 0.5.3`
+  also enforces tighter minimum bounds `MIN_SALT_LEN = 8` and
+  `MIN_OUTPUT_LEN = 4` than Go's `IDKey`, rejecting non-standard hashes with
+  shorter salts or outputs),
+  `noxa-gocompat-ed25519` + `noxa-devicetrust` for Ed25519 identity/login
+  challenge signatures and small-order key filtering (bidirectional Go↔Rust
+  Argon2id + Ed25519 + unique-ID + bound login challenge interop verified via
+  `rust/golden/auth/gen.go -verify`), and a monotonic clock + high-water clamp
+  in `LoginFailureLimiter` so backwards NTP wall-clock jumps cannot bypass
+  lockouts. `AuthService` is async on tokio over `noxa-store::Store::pool()`,
+  offloads Argon2id hashing/verification via `tokio::task::spawn_blocking`,
+  logs through `tracing` instead of `*zap.Logger`, and tracks issuer identity
+  with a unique atomic `issuer_id` per `AuthService` instance.
+- `noxa-channels`: ports all 5 Go files of `internal/channels/` (`types`,
+  `persisted`, `manager`, `roles`, `home_channels`) with zero `unsafe` and
+  zero `ring`, using a safe refcounted keyed-lock pool (`SafeKeyedPool`) and
+  `RoleAuthority` / `AuthorityAdapter` bridging synchronous
+  `noxa-authorization::Authority` with async `noxa-store::Store` via
+  `tokio::task::spawn_blocking`. Cleanup timers use cancellable tokio tasks
+  when running inside a tokio runtime (and a cancellable `Condvar` fallback
+  in synchronous callers) and log through `tracing` rather than `*zap.Logger`.
+- `noxa-turn`: ports all 5 Go files of `internal/turn/` (`turn`, `listener`,
+  `proxy_listener`, `tcp_listener`, `managed`) plus a pure-Rust RFC 5389/5766/
+  8656 STUN/TURN UDP+TCP relay server (`stun_turn`) with zero `unsafe` and
+  zero `ring`. Uses `aws-lc-rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY` for
+  coturn REST credentials and STUN `MESSAGE-INTEGRITY`, `md-5` for RFC 5389
+  long-term credential keys, `crc32fast` for STUN `FINGERPRINT`, and a custom
+  strictly bounded PROXY protocol v1/v2 parser (bidirectional Go↔Rust interop
+  with `turn.Credentials`, `github.com/pires/go-proxyproto`, and
+  `github.com/pion/stun/v4` verified via `rust/golden/turn/gen.go -verify`).
+  UDP/TCP/PROXY listeners and relay sockets are async on tokio, metered via
+  `noxa-traffic::Counter`, enforce `DestinationPolicy` SSRF filtering,
+  per-source `/64` pre-auth TCP quotas, fixed pre-auth deadlines, and
+  same-process NAT-hairpin local endpoint translation.
 
 ## Verification crates
 
@@ -804,13 +843,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 4 | `internal/store/` | 9287 | C | golden (268 lines) |
 | 5 | `cmd/migrate/` | 94 | C | golden (13 lines) |
 | 5 | `cmd/role-setup/` | 173 | C | golden (18 lines) |
-| 5 | `internal/auth/` | 1290 | - | todo |
-| 5 | `internal/channels/` | 662 | - | todo |
+| 5 | `internal/auth/` | 1290 | C | golden (87 lines) |
+| 5 | `internal/channels/` | 662 | C | golden (30 lines) |
 | 6 | `cmd/adduser/` | 154 | C | golden (18 lines) |
 | 6 | `internal/deviceproof/` | 211 | - | todo |
 | 6 | `internal/eventbus/` | 775 | - | todo |
 | 6 | `internal/filetransfer/` | 3157 | - | todo |
-| 6 | `internal/turn/` | 875 | - | todo |
+| 6 | `internal/turn/` | 875 | C | golden (43 lines) |
 | 7 | `client/` | 30658 | - | todo |
 | 7 | `internal/query/` | 2160 | - | todo |
 | 7 | `internal/server/` | 23231 | - | todo |
