@@ -2,9 +2,9 @@
 //! original printed (see gen.go there for the format). A line this test
 //! does not know fails it.
 
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use noxa_rules::{Acceptance, SETTING_KEY, Service, Settings, StoreError, hash};
 
@@ -12,45 +12,53 @@ const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../golden/rules/go
 
 #[derive(Clone, Default)]
 struct Store {
-    values: Rc<RefCell<HashMap<String, String>>>,
-    fail: Rc<Cell<bool>>,
+    values: Arc<Mutex<HashMap<String, String>>>,
+    fail: Arc<AtomicBool>,
 }
 
 impl Settings for Store {
-    fn get_server_setting(&self, key: &str) -> Result<(String, u32), StoreError> {
-        if self.fail.get() {
+    async fn get_server_setting(&self, key: &str) -> Result<(String, u32), StoreError> {
+        if self.fail.load(Ordering::Relaxed) {
             return Err("settings down".into());
         }
         Ok((
-            self.values.borrow().get(key).cloned().unwrap_or_default(),
+            self.values
+                .lock()
+                .expect("lock")
+                .get(key)
+                .cloned()
+                .unwrap_or_default(),
             0,
         ))
     }
 
-    fn set_server_setting(
-        &mut self,
+    async fn set_server_setting(
+        &self,
         key: &str,
         value: &str,
         key_id: u32,
     ) -> Result<(), StoreError> {
-        if self.fail.get() {
+        if self.fail.load(Ordering::Relaxed) {
             return Err("settings down".into());
         }
         assert_eq!(key_id, 0, "the rules are stored in the clear");
-        self.values.borrow_mut().insert(key.into(), value.into());
+        self.values
+            .lock()
+            .expect("lock")
+            .insert(key.into(), value.into());
         Ok(())
     }
 }
 
 #[derive(Clone, Default)]
 struct Table {
-    accepted: Rc<RefCell<HashMap<i64, String>>>,
-    fail: Rc<Cell<bool>>,
+    accepted: Arc<Mutex<HashMap<i64, String>>>,
+    fail: Arc<AtomicBool>,
 }
 
 impl Table {
     fn check(&self) -> Result<(), StoreError> {
-        if self.fail.get() {
+        if self.fail.load(Ordering::Relaxed) {
             Err("db down".into())
         } else {
             Ok(())
@@ -59,22 +67,26 @@ impl Table {
 }
 
 impl Acceptance for Table {
-    fn accepted(&self, user_id: i64) -> Result<Option<String>, StoreError> {
+    async fn accepted(&self, user_id: i64) -> Result<Option<String>, StoreError> {
         self.check()?;
-        Ok(self.accepted.borrow().get(&user_id).cloned())
+        Ok(self.accepted.lock().expect("lock").get(&user_id).cloned())
     }
 
-    fn accept(&mut self, user_id: i64, hash: &str) -> Result<(), StoreError> {
+    async fn accept(&self, user_id: i64, hash: &str) -> Result<(), StoreError> {
         self.check()?;
-        self.accepted.borrow_mut().insert(user_id, hash.into());
+        self.accepted
+            .lock()
+            .expect("lock")
+            .insert(user_id, hash.into());
         Ok(())
     }
 
-    fn count(&self, hash: &str) -> Result<usize, StoreError> {
+    async fn count(&self, hash: &str) -> Result<usize, StoreError> {
         self.check()?;
         Ok(self
             .accepted
-            .borrow()
+            .lock()
+            .expect("lock")
             .values()
             .filter(|accepted| *accepted == hash)
             .count())
@@ -104,11 +116,11 @@ fn result<T>(got: Result<T, noxa_rules::Error>, ok: impl Fn(T) -> Vec<String>) -
     }
 }
 
-#[test]
-fn every_line_of_the_golden_file() {
+#[tokio::test]
+async fn every_line_of_the_golden_file() {
     let golden = std::fs::read_to_string(GOLDEN).expect("golden file");
     let (store, table) = (Store::default(), Table::default());
-    let mut service = Service::new(store.clone(), table.clone());
+    let service = Service::new(store.clone(), table.clone());
     let mut read = 0;
     for (at, line) in golden.lines().enumerate() {
         let line_number = at + 1;
@@ -117,24 +129,26 @@ fn every_line_of_the_golden_file() {
         let got = match fields[..] {
             ["hash", value] => hash(unhex(value)),
             ["fail", "settings", on] => {
-                store.fail.set(on.parse().expect("on"));
+                store.fail.store(on.parse().expect("on"), Ordering::Relaxed);
                 String::new()
             }
             ["fail", "db", on] => {
-                table.fail.set(on.parse().expect("on"));
+                table.fail.store(on.parse().expect("on"), Ordering::Relaxed);
                 String::new()
             }
-            ["set", value] => result(service.set(&text(value)), |()| vec![]),
-            ["text"] => result(service.text(), |(value, hash)| vec![h(&value), hash]),
-            ["pending", user] => result(service.pending(user.parse().expect("user")), |p| {
+            ["set", value] => result(service.set(&text(value)).await, |()| vec![]),
+            ["text"] => result(service.text().await, |(value, hash)| vec![h(&value), hash]),
+            ["pending", user] => result(service.pending(user.parse().expect("user")).await, |p| {
                 vec![h(&p.text), p.hash, p.pending.to_string()]
             }),
             ["accept", user, hash] => result(
-                service.accept(user.parse().expect("user"), &text(hash)),
+                service
+                    .accept(user.parse().expect("user"), &text(hash))
+                    .await,
                 |()| vec![],
             ),
-            ["count"] => result(service.accepted_count(), |n| vec![n.to_string()]),
-            ["inspect"] => result(service.inspect(), |(value, hash, n)| {
+            ["count"] => result(service.accepted_count().await, |n| vec![n.to_string()]),
+            ["inspect"] => result(service.inspect().await, |(value, hash, n)| {
                 vec![h(&value), hash, n.to_string()]
             }),
             _ => panic!("line {line_number}: not a line this test knows"),
@@ -143,7 +157,12 @@ fn every_line_of_the_golden_file() {
         read += 1;
     }
     assert_eq!(
-        store.values.borrow().get(SETTING_KEY).map(String::as_str),
+        store
+            .values
+            .lock()
+            .expect("lock")
+            .get(SETTING_KEY)
+            .map(String::as_str),
         Some("")
     );
     assert_eq!(read, golden.bytes().filter(|&byte| byte == b'\n').count());

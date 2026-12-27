@@ -80,15 +80,17 @@ wire_name! {
 }
 
 /// Drives validation and the localized permission editor.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct CapabilityInfo {
     pub key: Capability,
     pub group: &'static str,
+    #[serde(rename = "en")]
     pub english: &'static str,
+    #[serde(rename = "de")]
     pub german: &'static str,
-    /// Whether a channel override may name it.
     pub channel: bool,
     /// Without these the capability is not granted either.
+    #[serde(skip_serializing_if = "<[Capability]>::is_empty")]
     pub requires: &'static [Capability],
 }
 

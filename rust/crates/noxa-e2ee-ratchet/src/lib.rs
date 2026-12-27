@@ -9,8 +9,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
+use noxa_gocompat_json::{RawMessage, decode_struct};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use vodozemac::{
     Curve25519PublicKey,
     olm::{Account, AccountPickle, OlmMessage, Session, SessionConfig, SessionPickle},
@@ -69,26 +69,56 @@ impl Binding {
     }
 }
 
+mod raw_message {
+    use noxa_gocompat_json::RawMessage;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::value::RawValue;
+
+    pub fn serialize<S: Serializer>(raw: &RawMessage, serializer: S) -> Result<S::Ok, S::Error> {
+        match raw {
+            None => serializer.serialize_none(),
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes).map_err(serde::ser::Error::custom)?;
+                let value =
+                    RawValue::from_string(text.to_owned()).map_err(serde::ser::Error::custom)?;
+                value.serialize(serializer)
+            }
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RawMessage, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Ok(Some(raw.get().as_bytes().to_vec()))
+    }
+}
+
 /// Encrypted Olm wire envelope carrying its authenticated [`Binding`].
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
     pub version: String,
     pub session_id: String,
     pub binding: Binding,
-    pub message: Box<RawValue>,
+    #[serde(default, with = "raw_message")]
+    pub message: RawMessage,
 }
 
-impl PartialEq for Envelope {
-    fn eq(&self, other: &Self) -> bool {
-        self.version == other.version
-            && self.session_id == other.session_id
-            && self.binding == other.binding
-            && self.message.get() == other.message.get()
-    }
-}
-
-impl Eq for Envelope {}
+decode_struct!(Binding {
+    server: "server",
+    conversation: "conversation",
+    sender: "sender",
+    sender_device: "sender_device",
+    recipient: "recipient",
+    recipient_device: "recipient_device",
+    message_id: "message_id",
+    purpose: "purpose",
+});
+decode_struct!(Envelope {
+    version: "version",
+    session_id: "session_id",
+    binding: "binding",
+    message: "message",
+});
 
 /// One published one-time Curve25519 prekey.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -384,13 +414,18 @@ fn encrypt_into_envelope(req: &Request, session: &mut Session) -> Result<Envelop
     };
     let bytes = Zeroizing::new(serde_json::to_vec(&plain).map_err(|_| "encoding failed")?);
     let message = session.encrypt(&bytes).map_err(|_| "encryption failed")?;
-    let raw = serde_json::value::to_raw_value(&message).map_err(|_| "encoding failed")?;
+    let raw = serde_json::to_vec(&message).map_err(|_| "encoding failed")?;
     Ok(Envelope {
         version: VERSION.to_owned(),
         session_id: id,
         binding,
-        message: raw,
+        message: Some(raw),
     })
+}
+
+fn parse_olm_message(env: &Envelope) -> Result<OlmMessage, &'static str> {
+    let bytes = env.message.as_deref().ok_or("invalid request")?;
+    serde_json::from_slice::<OlmMessage>(bytes).map_err(|_| "invalid request")
 }
 
 fn checked_envelope(req: &Request) -> Result<(&Envelope, OlmMessage), &'static str> {
@@ -398,17 +433,17 @@ fn checked_envelope(req: &Request) -> Result<(&Envelope, OlmMessage), &'static s
     // decoding (before checked_envelope runs), so an invalid OlmMessage returns
     // "invalid request".
     let env_msg = match &req.envelope {
-        Some(e) => Some(
-            serde_json::from_str::<OlmMessage>(e.message.get()).map_err(|_| "invalid request")?,
-        ),
+        Some(e) => Some(parse_olm_message(e)?),
         None => None,
     };
     let binding = checked_binding(req)?;
-    let env = req.envelope.as_ref().ok_or("missing envelope")?;
+    let Some((env, msg)) = req.envelope.as_ref().zip(env_msg) else {
+        return Err("missing envelope");
+    };
     if env.version != VERSION || env.binding != *binding || env.session_id.len() > 128 {
         return Err("envelope binding mismatch");
     }
-    Ok((env, env_msg.expect("envelope present")))
+    Ok((env, msg))
 }
 
 fn verify_decrypted(bytes: Vec<u8>, env: &Envelope, id: &str) -> Result<String, &'static str> {
@@ -429,7 +464,7 @@ fn verify_decrypted(bytes: Vec<u8>, env: &Envelope, id: &str) -> Result<String, 
 fn process(req: &Request, key: &[u8; 32]) -> Result<Response, &'static str> {
     // Validate envelope.message eagerly just as core.wasm's serde Request parse does.
     if let Some(env) = &req.envelope {
-        serde_json::from_str::<OlmMessage>(env.message.get()).map_err(|_| "invalid request")?;
+        parse_olm_message(env)?;
     }
     match req.op.as_str() {
         OP_NEW_ACCOUNT | OP_PRE_KEYS => {
@@ -552,5 +587,65 @@ fn process(req: &Request, key: &[u8; 32]) -> Result<Response, &'static str> {
             })
         }
         _ => Err("unsupported operation"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noxa_gocompat_json::Decode as _;
+
+    #[test]
+    fn envelope_message_null_matches_gocompat_json() {
+        let with_null = r#"{"version":"noxa-olm-v1","session_id":"s","binding":{"server":"srv","conversation":"c","sender":"a","sender_device":"d1","recipient":"b","recipient_device":"d2","message_id":"m1","purpose":"message"},"message":null}"#;
+        let serde_env: Envelope = serde_json::from_str(with_null).expect("serde null message");
+        let mut go_env = Envelope::default();
+        go_env
+            .decode(with_null.as_bytes())
+            .expect("gocompat null message");
+        assert_eq!(serde_env.message.as_deref(), Some(&b"null"[..]));
+        assert_eq!(serde_env, go_env);
+
+        let omitted = r#"{"version":"noxa-olm-v1","session_id":"s","binding":{"server":"srv","conversation":"c","sender":"a","sender_device":"d1","recipient":"b","recipient_device":"d2","message_id":"m1","purpose":"message"}}"#;
+        let omitted_env: Envelope = serde_json::from_str(omitted).expect("serde omitted message");
+        let mut go_omitted = Envelope::default();
+        go_omitted
+            .decode(omitted.as_bytes())
+            .expect("gocompat omitted message");
+        assert_eq!(omitted_env.message, None);
+        assert_eq!(omitted_env, go_omitted);
+
+        let engine = Engine::new();
+        for env in [serde_env, omitted_env] {
+            let mut req = Request::new(OP_DECRYPT, vec![1u8; 32]);
+            req.envelope = Some(env);
+            let err = engine.apply(&req).unwrap_err();
+            assert_eq!(err.to_string(), "ratchet: invalid request");
+        }
+
+        let mut bad_env = Envelope {
+            version: VERSION.to_owned(),
+            session_id: "s".to_owned(),
+            binding: Binding {
+                server: "srv".to_owned(),
+                conversation: "c".to_owned(),
+                sender: "a".to_owned(),
+                sender_device: "d1".to_owned(),
+                recipient: "b".to_owned(),
+                recipient_device: "d2".to_owned(),
+                message_id: "m1".to_owned(),
+                purpose: "message".to_owned(),
+            },
+            message: Some(b"{not-json".to_vec()),
+        };
+        let mut req = Request::new(OP_DECRYPT, vec![1u8; 32]);
+        req.envelope = Some(bad_env.clone());
+        let err = engine.apply(&req).unwrap_err();
+        assert_eq!(err.to_string(), "invalid ratchet request");
+
+        bad_env.message = Some(b"{\"type\":0}".to_vec());
+        let encoded = serde_json::to_string(&bad_env).expect("serialize");
+        let roundtrip: Envelope = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(roundtrip, bad_env);
     }
 }

@@ -2,40 +2,11 @@
 //! binds it to its manifest and target, and the public binding of the
 //! envelope around it.
 
-use noxa_gocompat_json::{self as json, RawMessage, Shape, decode_struct};
+use noxa_gocompat_json::{self as json, Shape, decode_struct};
+
+pub use noxa_e2ee_ratchet::{Binding, Envelope, MAX_PLAINTEXT, VERSION as RATCHET_VERSION};
 
 use crate::{Copy, Error, MAX_ENVELOPE_BYTES, Manifest, Object, Target, VERSION, decode};
-
-// shortcut: the four items below belong to internal/e2ee/ratchet, which is
-// not ported; move them to its crate when it is.
-
-/// `ratchet.Version`.
-pub const RATCHET_VERSION: &str = "noxa-olm-v1";
-
-/// `ratchet.MaxPlaintext`.
-pub const MAX_PLAINTEXT: usize = 65536;
-
-/// `ratchet.Binding`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Binding {
-    pub server: String,
-    pub conversation: String,
-    pub sender: String,
-    pub sender_device: String,
-    pub recipient: String,
-    pub recipient_device: String,
-    pub message_id: String,
-    pub purpose: String,
-}
-
-/// `ratchet.Envelope`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Envelope {
-    pub version: String,
-    pub session_id: String,
-    pub binding: Binding,
-    pub message: RawMessage,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PayloadContext {
@@ -58,22 +29,6 @@ pub struct PayloadContext {
     pub target_epoch: i64,
 }
 
-decode_struct!(Binding {
-    server: "server",
-    conversation: "conversation",
-    sender: "sender",
-    sender_device: "sender_device",
-    recipient: "recipient",
-    recipient_device: "recipient_device",
-    message_id: "message_id",
-    purpose: "purpose",
-});
-decode_struct!(Envelope {
-    version: "version",
-    session_id: "session_id",
-    binding: "binding",
-    message: "message",
-});
 decode_struct!(PayloadContext {
     version: "version",
     server: "server",

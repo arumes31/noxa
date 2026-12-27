@@ -8,7 +8,6 @@ use noxa_e2ee_ratchet::{
     VERSION,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 
 const NORMAL_OLM_MSG: &str = r#"{"type":1,"body":"AwoguUoOgkrHYdOyVmic4HxkufyRVOYnUicuuzWC9kJDeCYQACLgAkYsbf2Sd6WirWgtUQu9Tqc7dnahjGCXH7hojv8asFT69QnFjOJXyajaydayNTHIpQRgUvc4lPvMv9yyONYzuHozLeF1C0rTqzoJT3D36BQuObqMJglkYpTNDrKXdkh+Q0P3e4y3ATVvi8omneITthbz+060Dxs+sh6NitTpBvlrCkyRNNu05JRnJusnSRTMrAkmC6xHbY3yPDfYxerfy0hjjzvmPonRmCwu25dI25UCijtOtn94U4NwHkLc3kaZyUWV7h9DcpZEUQ0b7YjYPGWouMV+AXU62FKGoqSX9CaXql5mkLCzP1rNRk8TUXf4+bmxU3JUQB/ExGnNdcrnqJPc45nQxuxD/Owlpeo37nShbWH25Ce0vtYvZqjJwVVfP6mSwpzCLgPwfIYZ06sEoJgDOmMprzEnElN7+5N3UrDR9mlrt8ZRngkgovmBVKnt2sltLCQHwul4JsI8UOjvDI6oh6gPiFoREw"}"#;
 
@@ -357,7 +356,7 @@ fn build_error_case(case: &str) -> Request {
                 version: VERSION.into(),
                 session_id: "s".into(),
                 binding: valid_binding,
-                message: RawValue::from_string("{\"NotOlm\":1}".into()).unwrap(),
+                message: Some(br#"{"NotOlm":1}"#.to_vec()),
             });
             r
         }
@@ -368,7 +367,7 @@ fn build_error_case(case: &str) -> Request {
                 version: "wrong-v".into(),
                 session_id: "s".into(),
                 binding: valid_binding,
-                message: RawValue::from_string(NORMAL_OLM_MSG.into()).unwrap(),
+                message: Some(NORMAL_OLM_MSG.as_bytes().to_vec()),
             });
             r
         }
@@ -379,7 +378,7 @@ fn build_error_case(case: &str) -> Request {
                 version: VERSION.into(),
                 session_id: "s".into(),
                 binding: valid_binding,
-                message: RawValue::from_string(NORMAL_OLM_MSG.into()).unwrap(),
+                message: Some(NORMAL_OLM_MSG.as_bytes().to_vec()),
             });
             r
         }

@@ -65,6 +65,7 @@ dependencies = [
  "noxa-gocompat-base64",
  "noxa-gocompat-png",
  "noxa-gocompat-strconv",
+ "serde",
 ]
 
 [[package]]

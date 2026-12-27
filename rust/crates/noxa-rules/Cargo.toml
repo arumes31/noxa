@@ -11,5 +11,8 @@ publish.workspace = true
 noxa-gocompat-strings = { path = "../noxa-gocompat-strings" }
 sha2 = "0.11"
 
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
 [lints]
 workspace = true

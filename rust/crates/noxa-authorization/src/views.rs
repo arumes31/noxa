@@ -3,18 +3,37 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use crate::capabilities::Capability;
 use crate::error::{Context, Error};
+use crate::go_json;
 use crate::roles::{Role, RoleEvaluator, RolePolicy};
 
 /// Public cosmetics only, never grants or overrides.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RoleAppearance {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub name: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub position: i64,
+    #[serde(
+        deserialize_with = "go_json::null_is_zero",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub color: String,
+    #[serde(
+        deserialize_with = "go_json::null_is_zero",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub icon: String,
+    #[serde(
+        deserialize_with = "go_json::null_is_zero",
+        skip_serializing_if = "go_json::is_false"
+    )]
     pub hoist: bool,
 }
 
@@ -22,27 +41,45 @@ pub struct RoleAppearance {
 /// go by the immutable user id; role assignments share the revision. An exact
 /// native lookup may also return one online key-verified guest with user id
 /// zero, who can be enrolled through `MEMBER_ROLES_SET`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemberQuery {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub channel_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub expected_revision: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub search: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub after_id: i64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemberIdentity {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub user_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub unique_id: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub nickname: String,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub role_ids: Vec<i64>,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub manageable: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemberPage {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub revision: i64,
+    #[serde(deserialize_with = "go_json::list")]
     pub entries: Vec<MemberIdentity>,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub more: bool,
 }
 

@@ -2,8 +2,11 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+
 use crate::capabilities::{Capability, wire_name};
 use crate::error::Error;
+use crate::go_json;
 use crate::role_changes::{
     authorize_changed_channel_access, authorize_override_changes, authorize_override_gains,
 };
@@ -23,16 +26,25 @@ wire_name! {
 /// the revision together; passwords and other settings are never part of it.
 /// A created channel has an id allocated by the store and an explicit first
 /// access policy. A move keeps the effective access unless `sync_to_parent`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelTreeChange {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub kind: ChannelChangeKind,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub expected_revision: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub channel_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub parent_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub temporary: bool,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub access: ChannelPolicy,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub sync_to_parent: bool,
     /// Changes the placement in the same move transaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub order_index: Option<i32>,
 }
 
