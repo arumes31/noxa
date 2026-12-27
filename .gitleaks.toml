@@ -52,3 +52,11 @@ paths = [
   '''^rust/[a-z0-9]+-rs/(recorded-from\.json|cases\.jsonl|inputs/[a-z]+\.jsonl|proof/constants\.txt)$''',
   '''^rust/crates/noxa-[a-z0-9-]+/tests/(vectors|corpus)\.txt$''',
 ]
+
+# Workspace crate names in rust/Cargo.lock (e.g. "noxa-auth" followed by
+# "noxa-gocompat-ed25519") are package dependency entries, never credentials.
+[[rules.allowlists]]
+description = "Workspace crate names in rust/Cargo.lock"
+condition = "AND"
+paths = ['''^rust/Cargo\.lock$''']
+regexes = ['''^noxa-[a-z0-9-]+$''']
