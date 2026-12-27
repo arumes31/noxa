@@ -1,0 +1,15 @@
+[package]
+name = "noxa-metrics"
+description = "Prometheus and OpenMetrics registry, bounded label allowlists and Sink trait (port of internal/metrics)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-netproto = { path = "../noxa-netproto" }
+noxa-version = { path = "../noxa-version" }
+
+[lints]
+workspace = true

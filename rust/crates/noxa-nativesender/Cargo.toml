@@ -1,0 +1,20 @@
+[package]
+name = "noxa-nativesender"
+description = "Native H.264/Opus E2EE screen sender, quality ladder and RFC 6184 packetizer (port of internal/nativesender)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-framecrypt = { path = "../noxa-framecrypt" }
+noxa-gocompat-time = { path = "../noxa-gocompat-time" }
+noxa-netproto = { path = "../noxa-netproto" }
+
+[dev-dependencies]
+getrandom = "0.4"
+noxa-nativesender-sendertest = { path = "../noxa-nativesender-sendertest" }
+
+[lints]
+workspace = true
