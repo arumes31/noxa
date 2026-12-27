@@ -1750,6 +1750,40 @@ name = "noxa-client-internal-wintoast"
 version = "0.7.1"
 
 [[package]]
+name = "noxa-client-updater"
+version = "0.7.1"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "cap-std",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "noxa-devicetrust",
+ "noxa-tlscert",
+ "noxa-update",
+ "noxa-updatepatch",
+ "noxa-version",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "noxa-cmd-adduser"
 version = "0.7.1"
 dependencies = [
