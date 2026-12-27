@@ -604,6 +604,30 @@ feature `deterministic-for-parity` outside a dev-dependency.
   file responses is not individually observable on buffered in-memory
   handlers, and ACME automatic TLS (`cfg.acme = true`, Go's `autocert`)
   returns `Error::AcmeUnsupported` until a Rust ACME client is wired.
+- `noxa-store`: runs on `tokio` + `tokio-postgres` + `deadpool-postgres` +
+  `tokio-postgres-rustls` backed by `noxa-tlscert::provider()` (`aws-lc-rs`,
+  zero `ring`, ADR-012) rather than `database/sql` + `github.com/lib/pq`,
+  and logs through `tracing` rather than a `*zap.Logger` parameter. Embedded
+  SQL migrations are included directly from `internal/store/migrations/*.sql`
+  via `build.rs` with zero SQL duplication. Migrations and `RoleProcessLease`
+  open dedicated non-pooled physical connections that close on drop so
+  hardened session GUCs and advisory locks never leak into the application
+  pool. `Store::new` enforces `conn_max_lifetime` on connection recycle via a
+  `deadpool` `pre_recycle` hook (reporting retired connections in
+  `DbPoolStats::max_lifetime_closed`); `deadpool` has no separate idle-count
+  cap distinct from `max_size`, so `max_idle` is retained for configuration
+  inspection (`Store::max_idle_conns`) and `max_idle_closed` /
+  `max_idle_time_closed` remain 0. `PIICipher` uses `aes-gcm` with identical 12-byte nonce +
+  ciphertext + 16-byte tag format and `voicx:pii:<user_id>:<field>` AAD
+  (bidirectional Go↔Rust interop verified via `golden.sh -verify`); OS
+  filesystem error wording on key files is Rust's, and `PIICipher::open`
+  requires valid UTF-8 plaintext.
+- `noxa-cmd-migrate`: CLI flag parsing (`-timeout`, `-h`/`-help`), usage
+  text, exit codes, timeout validation, and config/logger error prefixes
+  match Go's `cmd/migrate` (verified against the compiled Go binary in
+  `rust/golden/cmd-migrate/`). Logger sync is handled by `tracing` directly
+  without a separate `logger.Sync()` stderr fallback, and `Store::close`
+  does not return an error.
 
 ## Verification crates
 
@@ -680,8 +704,8 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
 | 3 | `internal/webrtc/` | 13709 | - | todo |
 | 4 | `internal/recorder/` | 2672 | - | todo |
-| 4 | `internal/store/` | 9287 | - | todo |
-| 5 | `cmd/migrate/` | 94 | - | todo |
+| 4 | `internal/store/` | 9287 | C | part (181 lines): domain repository queries (users, channels, chat, chatkeys, conversations, devices, device_messages, device_trust, discussions, files, bans, complaints, custom, echo_channel, home_channels, olm_*, passkeys, polls, prekeys, push, retention, role_*, traffic, webhooks, audit reads/writes, and spool methods) wait for Wave 3D-2 |
+| 5 | `cmd/migrate/` | 94 | C | golden (13 lines) |
 | 5 | `cmd/role-setup/` | 173 | - | todo |
 | 5 | `internal/auth/` | 1290 | - | todo |
 | 5 | `internal/channels/` | 662 | - | todo |

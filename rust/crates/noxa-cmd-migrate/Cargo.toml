@@ -1,0 +1,25 @@
+[package]
+name = "noxa-cmd-migrate"
+description = "Offline database schema migration CLI for noXa (port of cmd/migrate)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "noxa-migrate"
+path = "src/main.rs"
+
+[dependencies]
+noxa-config = { path = "../noxa-config" }
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+noxa-logging = { path = "../noxa-logging" }
+noxa-store = { path = "../noxa-store" }
+time = "0.3"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["registry", "std"] }
+
+[lints]
+workspace = true
