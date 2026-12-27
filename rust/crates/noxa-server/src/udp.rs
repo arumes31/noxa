@@ -282,11 +282,23 @@ impl UdpServer {
     /// Binds the UDP socket, spawns the bounded worker pool and idle bucket
     /// sweeper, and runs until [`Self::shutdown`] is called.
     pub async fn start(self: &Arc<Self>) -> Result<(), std::io::Error> {
-        let socket = Arc::new(UdpSocket::bind(&self.cfg.udp_addr).await?);
+        let socket = match UdpSocket::bind(&self.cfg.udp_addr).await {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                let _ = self.stop_tx.send_replace(true);
+                return Err(err);
+            }
+        };
         if self.is_stopped() {
             return Ok(());
         }
-        let bound = socket.local_addr()?;
+        let bound = match socket.local_addr() {
+            Ok(addr) => addr,
+            Err(err) => {
+                let _ = self.stop_tx.send_replace(true);
+                return Err(err);
+            }
+        };
         *self.local_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
         let _ = self.started_tx.send_replace(true);
         tracing::info!(addr = %bound, "UDP probe listener started");
@@ -371,11 +383,11 @@ impl UdpServer {
                 remote,
                 payload: buf[..n].to_vec(),
             };
+            self.inbound_depth.fetch_add(1, Ordering::Relaxed);
             match tx.try_send(pkt) {
-                Ok(()) => {
-                    self.inbound_depth.fetch_add(1, Ordering::Relaxed);
-                }
+                Ok(()) => {}
                 Err(_) => {
+                    self.inbound_depth.fetch_sub(1, Ordering::Relaxed);
                     self.packets_dropped.fetch_add(1, Ordering::Relaxed);
                     self.metric().inc_udp_packets_dropped();
                     tracing::debug!(remote = %remote, "udp inbound queue full, dropping packet");

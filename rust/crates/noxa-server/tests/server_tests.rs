@@ -560,19 +560,45 @@ fn presence_tracker_reconnect_and_update_ghosts() {
     // Second join is not a reconnect (lost cue consumed)
     assert!(!pt.note_join("c3", "uid1|dev1", false, t0.add(6_000_000_000)));
 
-    // Updating ghost + quiet return
+    // Updating ghost + quiet return + connection-info masking for non-privileged viewers
+    let ghost_connected_at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let ghost = noxa_broadcast::ClientInfo {
         client_id: "c4".into(),
         unique_id: "uid2".into(),
         nickname: "Bob".into(),
         channel_id: 0,
+        connected_at: Some(ghost_connected_at),
         ..Default::default()
     };
     pt.note_updating("uid2|dev2", ghost, DEPARTURE_UPDATING, false, t0);
-    let mut snap = noxa_broadcast::TreeSnapshot::default();
-    pt.decorate(&mut snap, |_| true, "other|dev", t0.add(1_000_000_000));
-    assert_eq!(snap.unassigned_clients.len(), 1);
-    assert!(snap.unassigned_clients[0].updating);
+    let mut snap_hidden = noxa_broadcast::TreeSnapshot::default();
+    pt.decorate(
+        &mut snap_hidden,
+        |_| true,
+        "other|dev",
+        false,
+        "uid-viewer",
+        t0.add(1_000_000_000),
+    );
+    assert_eq!(snap_hidden.unassigned_clients.len(), 1);
+    assert!(snap_hidden.unassigned_clients[0].updating);
+    assert!(
+        snap_hidden.unassigned_clients[0].connected_at.is_none(),
+        "viewer without VIEW_CONNECTION_INFO must not see ghost connected_at"
+    );
+    let mut snap_priv = noxa_broadcast::TreeSnapshot::default();
+    pt.decorate(
+        &mut snap_priv,
+        |_| true,
+        "other|dev",
+        true,
+        "uid-admin",
+        t0.add(1_000_000_000),
+    );
+    assert_eq!(
+        snap_priv.unassigned_clients[0].connected_at,
+        Some(ghost_connected_at)
+    );
     assert!(pt.note_return("c5", "uid2|dev2", t0.add(2_000_000_000)));
 }
 
@@ -1153,7 +1179,21 @@ async fn live_udp_ping_pong_rate_limit_and_traffic_metering() {
     client.send_to(&[UDP_MSG_PING], addr).await.unwrap();
     client.send_to(&[UDP_MSG_PING], addr).await.unwrap();
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait boundedly for all 5 datagrams to be accounted for by the UDP workers.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let st = udp.stats();
+        if st.packets_received + st.packets_rate_limited >= 5
+            && st.packets_processed >= st.packets_received
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for UDP packet processing: {st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let st = udp.stats();
     assert_eq!(st.packets_received, 3);
     assert!(st.packets_rate_limited >= 2);
@@ -2219,7 +2259,14 @@ async fn udp_backward_clock_presence_cap_and_spoken_name_pending_key() {
     pt.note_updating("uid-ret|dev", ghost, DEPARTURE_UPDATING, false, t0);
     assert!(pt.note_return("c-new", "uid-ret|dev", t0.add(1_000_000_000)));
     let mut snap = TreeSnapshot::default();
-    pt.decorate(&mut snap, |_| true, "viewer|dev", t0.add(2_000_000_000));
+    pt.decorate(
+        &mut snap,
+        |_| true,
+        "viewer|dev",
+        true,
+        "uid-viewer",
+        t0.add(2_000_000_000),
+    );
     assert!(snap.departures.len() <= PRESENCE_TRACKER_MAX);
     assert_eq!(
         snap.departures.get("g-return").map(String::as_str),
@@ -2299,4 +2346,168 @@ async fn udp_backward_clock_presence_cap_and_spoken_name_pending_key() {
     drop(cli);
     srv.shutdown(Duration::from_secs(5)).await.unwrap();
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn coderabbit_wave6a_regressions_udp_resume_disconnect_cancel_and_authz() {
+    // 1. UDP bind failure wakes wait_started() immediately instead of hanging.
+    let occupier = UdpSocket::bind("127.0.0.1:0").await.expect("occupy port");
+    let occupied_addr = occupier.local_addr().unwrap();
+    let mut ucfg = Config::default();
+    ucfg.udp_addr = occupied_addr.to_string();
+    let bad_udp = UdpServer::new(ucfg);
+    let bad_udp_run = Arc::clone(&bad_udp);
+    let start_task = tokio::spawn(async move { bad_udp_run.start().await });
+    tokio::time::timeout(Duration::from_secs(2), bad_udp.wait_started())
+        .await
+        .expect("wait_started must wake on bind failure");
+    assert!(start_task.await.unwrap().is_err());
+    drop(occupier);
+
+    // 2. ResumeStore::abandon on a parked claim restores by_hash so retries succeed.
+    let store = ResumeStore::new();
+    let t0 = Time::from_unix(1_700_000_000, 0);
+    store.set_clock(Some(Arc::new(move || t0)));
+    let owner = noxa_server::Client::new(
+        "c-park".into(),
+        "127.0.0.1:4100".into(),
+        false,
+        String::new(),
+        "tcp",
+        None,
+    );
+    let token = store.issue(&owner, "uid-p", "uid-p|key");
+    assert!(store.park(
+        &owner,
+        noxa_server::ResumeParked {
+            client_id: "c-park".into(),
+            unique_id: "uid-p".into(),
+            channel_id: 0,
+            channel_password: String::new(),
+            self_muted: false,
+            self_deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            status: String::new(),
+            status_message: String::new(),
+            watching: Vec::new(),
+            watchers: Vec::new(),
+            silent: false,
+        },
+        t0,
+    ));
+    let (claimed_cid, _) = store.claim(&token, "uid-p|key").expect("first claim");
+    assert_eq!(claimed_cid, "c-park");
+    store.abandon(&claimed_cid);
+    let (reclaimed_cid, _) = store
+        .claim(&token, "uid-p|key")
+        .expect("parked entry must remain claimable after abandon");
+    assert_eq!(reclaimed_cid, "c-park");
+
+    // 3. Cancelled serve_external_conn runs full teardown and drops active_conns to 0.
+    let auth = Arc::new(InMemoryAuth::new());
+    auth.add_user(
+        User {
+            id: 1,
+            unique_id: "uid-cancel".into(),
+            nickname: "canceluser".into(),
+            display_name: "CancelUser".into(),
+            is_bot: false,
+        },
+        "pw",
+        None,
+    );
+    let sm = Arc::new(StateManager::new());
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            authority: Some(Arc::new(StaticRoleAuthority::with_everyone_caps(
+                1,
+                &[Capability::VIEW_CHANNEL],
+            ))),
+            ..Deps::default()
+        },
+    );
+    srv.mark_running_for_external();
+    let (mut cli, srv_conn) = duplex(65536);
+    let s = Arc::clone(&srv);
+    let conn_task = tokio::spawn(async move {
+        let _ = s
+            .serve_external_conn(srv_conn, ExternalConnInfo::tcp("192.0.2.88:5000"))
+            .await;
+    });
+    send_msg(
+        &mut cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "canceluser".into(),
+            password: "pw".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let resp = decode::<AuthResponse>(Some(&recv_frame(&mut cli).await)).unwrap();
+    assert!(resp.ok);
+    assert!(sm.get_client(&resp.client_id).is_some());
+
+    // Cancel the external connection task externally while still connected.
+    conn_task.abort();
+    let _ = conn_task.await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while sm.get_client(&resp.client_id).is_some() || srv.client_by_id(&resp.client_id).is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancelled serve_external_conn leaked client state"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // shutdown() drains active_conns to 0 immediately because teardown completed.
+    srv.shutdown(Duration::from_secs(2))
+        .await
+        .expect("shutdown drains cleanly after cancelled external conn");
+
+    // 4. Repeat on_disconnect preserves a parked resume token instead of revoking it.
+    let sm2 = Arc::new(StateManager::new());
+    let mut cfg2 = Config::default();
+    cfg2.tls_enabled = false;
+    cfg2.quic_enabled = false;
+    let srv2 = TcpServer::new(
+        cfg2,
+        Deps {
+            state: Some(Arc::clone(&sm2)),
+            ..Deps::default()
+        },
+    );
+    let c = noxa_server::Client::new(
+        "c-rep".into(),
+        "127.0.0.1:4200".into(),
+        false,
+        String::new(),
+        "tcp",
+        None,
+    );
+    c.set_identity("uid-rep", "Rep", 7, false);
+    c.mark_goodbye(true); // updating departure -> eligible for parking
+    sm2.add_client(noxa_state::Client {
+        client_id: "c-rep".into(),
+        user_id: 7,
+        unique_id: "uid-rep".into(),
+        nickname: "Rep".into(),
+        ..Default::default()
+    });
+    let tok = srv2.resume_store().issue(&c, "uid-rep", "uid-rep|");
+    srv2.on_disconnect(&c).await;
+    // Second call must be a no-op and preserve the parked token.
+    srv2.on_disconnect(&c).await;
+    assert!(
+        srv2.resume_store().claim(&tok, "uid-rep|").is_some(),
+        "repeat on_disconnect must not revoke a parked resume token"
+    );
 }

@@ -2031,6 +2031,9 @@ impl TcpServer {
                 self.build_role_snapshot(&evaluator, client.user_id(), &client.unique_id());
             let (recipient_key, _) = client.presence_session_key();
             let uid = client.user_id();
+            let show_stats = evaluator
+                .evaluate(uid, 0, &Capability::VIEW_CONNECTION_INFO)
+                .allowed;
             self.presence.decorate(
                 &mut snap,
                 |ch_id| {
@@ -2040,6 +2043,8 @@ impl TcpServer {
                             .allowed
                 },
                 &recipient_key,
+                show_stats,
+                &client.unique_id(),
                 system_time_to_go(SystemTime::now()),
             );
             snap
@@ -2329,6 +2334,9 @@ impl TcpServer {
         let mut snap = self.build_role_snapshot(evaluator, client.user_id(), &client.unique_id());
         let (recipient_key, _) = client.presence_session_key();
         let uid = client.user_id();
+        let show_stats = evaluator
+            .evaluate(uid, 0, &Capability::VIEW_CONNECTION_INFO)
+            .allowed;
         self.presence.decorate(
             &mut snap,
             |ch_id| {
@@ -2338,6 +2346,8 @@ impl TcpServer {
                         .allowed
             },
             &recipient_key,
+            show_stats,
+            &client.unique_id(),
             system_time_to_go(SystemTime::now()),
         );
         snap
@@ -2682,7 +2692,8 @@ impl TcpServer {
             relay.remove(&cid);
         }
         if !client.needs_disconnect_cleanup() {
-            self.resume.revoke(client);
+            // Preserve any resume token intentionally parked by the first
+            // cleanup pass; unauthenticated sessions never held one.
             return;
         }
         if self.deps.authority.is_some()
@@ -2718,7 +2729,17 @@ impl TcpServer {
                 }
                 if let Some(sm) = self.deps.state.as_ref() {
                     let removed = if let Some(channels) = self.deps.channels.as_ref() {
-                        channels.remove_client(&cid).await.ok().flatten()
+                        match channels.remove_client(&cid).await {
+                            Ok(removed) => removed,
+                            Err(err) => {
+                                tracing::warn!(
+                                    client_id = %cid,
+                                    error = %err,
+                                    "channel backend remove_client failed; falling back to state removal"
+                                );
+                                sm.remove_client(&cid)
+                            }
+                        }
                     } else {
                         sm.remove_client(&cid)
                     };
@@ -2795,7 +2816,6 @@ impl TcpServer {
         }
 
         if already_cleaned {
-            self.resume.revoke(client);
             return;
         }
         if !kept {

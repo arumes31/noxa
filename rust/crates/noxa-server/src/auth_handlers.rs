@@ -14,17 +14,11 @@ use noxa_auth::{
 use noxa_authorization::{Capability, Error as AuthzError};
 use noxa_netproto::{
     AUTH_CHALLENGE_SCHEME_V2, AuthChallenge, AuthResponse, AuthSignature, Authenticate,
-    CAPABILITY_AUDIO_STATE, CAPABILITY_CONVERSATION_ACTIVITY, CAPABILITY_DEVICES,
-    CAPABILITY_DM_DEVICES, CAPABILITY_FAST_HEARTBEAT, CAPABILITY_HANDOVER,
-    CAPABILITY_INGRESS_SHIELD, CAPABILITY_LINK_PREVIEW, CAPABILITY_LOBBY_PRIVACY,
-    CAPABILITY_MANAGED_RELAY, CAPABILITY_MEDIA_E2EE, CAPABILITY_NATIVE_MEDIA_PEER,
-    CAPABILITY_OLM_ADMISSION, CAPABILITY_OLM_DIRECTORY, CAPABILITY_SPOKEN_NAMES,
-    CAPABILITY_STREAM_CODEC, CAPABILITY_STREAM_CODEC_REFRESH, CAPABILITY_STREAM_DIAGNOSTICS,
-    CAPABILITY_STREAM_HEVC, CAPABILITY_STREAM_RECEIVER_RECOVERY, CAPABILITY_STREAM_SOURCE_QUALITY,
-    CAPABILITY_STREAM_VIDEO_QUALITY, CAPABILITY_VOICE_TELEMETRY, CAPABILITY_WEB_LOGIN,
-    CLIENT_FEATURE_BOUND_LOGIN, CLIENT_FEATURE_BUSY, CLIENT_FEATURE_FAST_HEARTBEAT,
-    CLIENT_FEATURE_GOODBYE, CLIENT_FEATURE_RESUME, Frame, MAX_DISPLAY_NAME_LENGTH,
-    MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MSG_SERVER_RULES, MessageType,
+    CAPABILITY_FAST_HEARTBEAT, CAPABILITY_HANDOVER, CAPABILITY_INGRESS_SHIELD,
+    CAPABILITY_LOBBY_PRIVACY, CAPABILITY_MANAGED_RELAY, CAPABILITY_NATIVE_MEDIA_PEER,
+    CAPABILITY_SPOKEN_NAMES, CAPABILITY_WEB_LOGIN, CLIENT_FEATURE_BOUND_LOGIN, CLIENT_FEATURE_BUSY,
+    CLIENT_FEATURE_FAST_HEARTBEAT, CLIENT_FEATURE_GOODBYE, CLIENT_FEATURE_RESUME, Frame,
+    MAX_DISPLAY_NAME_LENGTH, MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MSG_SERVER_RULES, MessageType,
     REASON_HANDOVER_UNAVAILABLE, REASON_NO_SERVER_BINDING, REASON_SERVER_BUSY, ServerRules,
     ServerRulesAccept, decode, login_binding_origin, normalize_display_name, valid_client_version,
 };
@@ -1132,11 +1126,6 @@ impl TcpServer {
         let mut kept_token = String::new();
 
         let admission_result: Result<(), AuthzError> = async {
-            let evaluator = if self.deps.authority.is_some() {
-                Some(self.role_evaluator()?)
-            } else {
-                None
-            };
             let _meta = self.role_metadata_mu.lock().await;
             if client.session_revoked() {
                 return Err(AuthzError::RoleForbidden);
@@ -1236,6 +1225,13 @@ impl TcpServer {
                 );
             }
             if let Some(ref p) = parked {
+                // Evaluate resumed channel access against a fresh policy snapshot
+                // after all ban/device/store awaits under role_metadata_mu.
+                let evaluator = if self.deps.authority.is_some() {
+                    Some(self.role_evaluator()?)
+                } else {
+                    None
+                };
                 self.restore_resumed_session(client, p, id.guest, evaluator.as_ref())
                     .await;
                 let (key, _) = client.presence_session_key();
@@ -1294,20 +1290,11 @@ impl TcpServer {
             "client authenticated"
         );
 
+        // Advertise only capabilities whose handlers are wired in this server
+        // build; extension Waves 6B–6E declare their own via ExtensionDispatcher.
         let mut capabilities: Vec<String> = vec![
             CAPABILITY_INGRESS_SHIELD,
             CAPABILITY_LOBBY_PRIVACY,
-            CAPABILITY_LINK_PREVIEW,
-            CAPABILITY_AUDIO_STATE,
-            CAPABILITY_VOICE_TELEMETRY,
-            CAPABILITY_STREAM_VIDEO_QUALITY,
-            CAPABILITY_STREAM_DIAGNOSTICS,
-            CAPABILITY_STREAM_SOURCE_QUALITY,
-            CAPABILITY_STREAM_CODEC,
-            CAPABILITY_STREAM_HEVC,
-            CAPABILITY_STREAM_CODEC_REFRESH,
-            CAPABILITY_STREAM_RECEIVER_RECOVERY,
-            CAPABILITY_CONVERSATION_ACTIVITY,
             CAPABILITY_HANDOVER,
             CAPABILITY_FAST_HEARTBEAT,
         ]
@@ -1345,19 +1332,19 @@ impl TcpServer {
             if web_enabled {
                 capabilities.push(CAPABILITY_WEB_LOGIN.to_string());
             }
-            capabilities.push(CAPABILITY_DEVICES.to_string());
-            capabilities.push(CAPABILITY_DM_DEVICES.to_string());
-            if dev.olm_directory_available() {
-                capabilities.push(CAPABILITY_OLM_DIRECTORY.to_string());
-                capabilities.push(CAPABILITY_OLM_ADMISSION.to_string());
-                capabilities.push(CAPABILITY_MEDIA_E2EE.to_string());
-            }
             let (sig_key, proven) = client.auth_signing_key();
             device_id = dev
                 .attach_session_device(&client.id(), &id.unique_id, &sig_key, proven)
                 .await;
             if !device_id.is_empty() {
                 client.set_device_id(&device_id);
+            }
+        }
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            for cap in ext.capabilities(self) {
+                if !capabilities.iter().any(|existing| existing == cap) {
+                    capabilities.push(cap.to_string());
+                }
             }
         }
         if client.session_revoked() {

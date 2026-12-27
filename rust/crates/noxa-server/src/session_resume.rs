@@ -276,6 +276,8 @@ impl ResumeStore {
             Self::delete_by_client_locked(&mut inner, client_id);
         } else if let Some(entry) = inner.by_client.get_mut(client_id) {
             entry.claimed = false;
+            let hash = entry.hash;
+            inner.by_hash.insert(hash, client_id.to_owned());
         }
     }
 

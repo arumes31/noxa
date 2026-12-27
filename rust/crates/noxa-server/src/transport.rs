@@ -278,6 +278,66 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+/// RAII guard guaranteeing connection teardown if `serve_admitted_stream`
+/// (e.g. via `serve_external_conn`) is cancelled or dropped mid-flight.
+struct AdmittedStreamGuard {
+    server: Arc<TcpServer>,
+    client: Arc<Client>,
+    ping_stop_tx: watch::Sender<bool>,
+    ping_abort: tokio::task::AbortHandle,
+    preauth_permit: Option<PreauthPermit>,
+    conn_guard: Option<ActiveConnGuard>,
+    transport_label: &'static str,
+    metrics_recorded: bool,
+    armed: bool,
+}
+
+impl Drop for AdmittedStreamGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.client.close_connection();
+        let _ = self.ping_stop_tx.send_replace(true);
+        self.ping_abort.abort();
+        if !self.metrics_recorded {
+            let final_reason = self.client.close_cause().unwrap_or(CONTROL_CLOSE_LOCAL);
+            self.client.set_read_close(final_reason);
+            self.server
+                .metrics_sink()
+                .inc_control_disconnect(self.transport_label, final_reason.as_str());
+        }
+        let srv = Arc::clone(&self.server);
+        let client = Arc::clone(&self.client);
+        let mut preauth_permit = self.preauth_permit.take();
+        let conn_guard = self.conn_guard.take();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                client.drop_writer().await;
+                if srv.deps.authority.is_some() {
+                    srv.on_disconnect(&client).await;
+                    srv.unregister_client(&client);
+                } else {
+                    srv.unregister_client(&client);
+                    srv.on_disconnect(&client).await;
+                }
+                client.mark_gone();
+                if let Some(p) = preauth_permit.as_mut() {
+                    p.release();
+                }
+                drop(conn_guard);
+            });
+        } else {
+            srv.unregister_client(&client);
+            client.mark_gone();
+            if let Some(p) = preauth_permit.as_mut() {
+                p.release();
+            }
+            drop(conn_guard);
+        }
+    }
+}
+
 impl TcpServer {
     /// Marks the server as running without binding a TCP listener — used when
     /// serving only external connections (e.g. WebSocket or in-memory `duplex`
@@ -514,8 +574,8 @@ impl TcpServer {
         self: &Arc<Self>,
         stream: S,
         info: ExternalConnInfo,
-        mut preauth_permit: PreauthPermit,
-        _conn_guard: ActiveConnGuard,
+        preauth_permit: PreauthPermit,
+        conn_guard: ActiveConnGuard,
         initial_auth_deadline: tokio::time::Instant,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -552,6 +612,17 @@ impl TcpServer {
             tokio::spawn(async move {
                 srv.ping_loop(client_ping, ping_stop_rx).await;
             })
+        };
+        let mut guard = AdmittedStreamGuard {
+            server: Arc::clone(self),
+            client: Arc::clone(&client),
+            ping_stop_tx,
+            ping_abort: ping_task.abort_handle(),
+            preauth_permit: Some(preauth_permit),
+            conn_guard: Some(conn_guard),
+            transport_label: info.transport_label,
+            metrics_recorded: false,
+            armed: true,
         };
 
         let mut conn_stop_rx = self.conn_stop_tx.subscribe();
@@ -697,7 +768,9 @@ impl TcpServer {
 
             // Authentication completed: release pre-auth slot & clear auth deadline.
             if auth_deadline.is_some() && client.is_authed() {
-                preauth_permit.release();
+                if let Some(p) = guard.preauth_permit.as_mut() {
+                    p.release();
+                }
                 auth_deadline = None;
             }
         }
@@ -705,7 +778,7 @@ impl TcpServer {
         // Shutdown ping loop and drop both halves of the socket immediately so
         // parked ResumeEntries holding Arc<Client> never keep sockets open.
         client.close_connection();
-        let _ = ping_stop_tx.send_replace(true);
+        let _ = guard.ping_stop_tx.send_replace(true);
         let _ = ping_task.await;
         drop(reader);
         client.drop_writer().await;
@@ -717,6 +790,7 @@ impl TcpServer {
         client.set_read_close(final_reason);
         self.metrics_sink()
             .inc_control_disconnect(info.transport_label, final_reason.as_str());
+        guard.metrics_recorded = true;
 
         if self.deps.authority.is_some() {
             self.on_disconnect(&client).await;
@@ -726,7 +800,11 @@ impl TcpServer {
             self.on_disconnect(&client).await;
         }
         client.mark_gone();
-        preauth_permit.release();
+        if let Some(p) = guard.preauth_permit.as_mut() {
+            p.release();
+        }
+        guard.armed = false;
+        drop(guard);
     }
 
     async fn ping_loop(&self, client: Arc<Client>, mut stop_rx: watch::Receiver<bool>) {

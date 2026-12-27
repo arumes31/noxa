@@ -246,15 +246,23 @@ impl TcpServer {
                     .await;
             }
         };
+        // Serialize config saves and re-verify MANAGE_SERVER under config_save_mu
+        // so a queued save cannot commit after the actor's role is revoked.
+        let _save_guard = self.config_save_mu.lock().await;
         if let Err(err) = self.require_role_access(client, 0, &Capability::MANAGE_SERVER) {
             return self.send_role_error(client, origin, err).await;
         }
-        match self.save_server_config(&client.unique_id(), msg).await {
+        match self
+            .save_server_config_locked(&client.unique_id(), msg)
+            .await
+        {
             Ok(saved) => {
+                drop(_save_guard);
                 self.write_committed_reply(client, MSG_SERVER_CONFIG_RESPONSE, &saved)
                     .await
             }
             Err(AuthzError::RoleInvalid(_)) => {
+                drop(_save_guard);
                 self.send_error_for(
                     client,
                     origin,
@@ -264,6 +272,7 @@ impl TcpServer {
                 .await
             }
             Err(_) => {
+                drop(_save_guard);
                 self.send_error_for(
                     client,
                     origin,
@@ -277,6 +286,15 @@ impl TcpServer {
 
     /// Persists, publishes, and audits runtime server configuration changes.
     pub async fn save_server_config(
+        &self,
+        actor: &str,
+        msg: ServerConfig,
+    ) -> Result<ServerConfig, AuthzError> {
+        let _save_guard = self.config_save_mu.lock().await;
+        self.save_server_config_locked(actor, msg).await
+    }
+
+    async fn save_server_config_locked(
         &self,
         actor: &str,
         mut msg: ServerConfig,
@@ -298,7 +316,6 @@ impl TcpServer {
         values.insert("default_opus_dtx".into(), msg.opus_dtx.to_string());
         values.insert("default_opus_stereo".into(), msg.opus_stereo.to_string());
 
-        let _save_guard = self.config_save_mu.lock().await;
         settings
             .set_server_settings(&values, 0)
             .await

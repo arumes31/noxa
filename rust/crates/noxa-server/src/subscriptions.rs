@@ -210,7 +210,24 @@ impl TcpServer {
             return Ok(());
         }
         match sealer.seal_current_for(scope, &pub_key).await {
-            Ok(Some(key)) => self.write_message(client, MSG_CHANNEL_KEY, &key).await,
+            Ok(Some(key)) => {
+                if self.deps.authority.is_some() {
+                    // Re-verify VIEW_CHANNEL under role_metadata_mu after the async
+                    // seal operation so a revoked client cannot receive the key.
+                    let _meta = self.role_metadata_mu.lock().await;
+                    if client.session_revoked()
+                        || self
+                            .require_role_access(client, scope, &Capability::VIEW_CHANNEL)
+                            .is_err()
+                    {
+                        return Err(DispatchError::Protocol("permission denied".into()));
+                    }
+                    self.write_metadata_reply(client, MSG_CHANNEL_KEY, &key)
+                        .await
+                } else {
+                    self.write_message(client, MSG_CHANNEL_KEY, &key).await
+                }
+            }
             Ok(None) => Ok(()),
             Err(err) => Err(DispatchError::Protocol(err.to_string())),
         }

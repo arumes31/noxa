@@ -125,6 +125,9 @@ impl IngressShield {
                 break;
             }
         }
+        // Intentional Go parity (`internal/server/ingress_shield.go`): the
+        // window keeps at most `arrivals` entries so once `arrivals` connections
+        // arrive within 1s, distinct addresses among the newest `arrivals` decide.
         while arrivals > 0 && inner.window.len() >= arrivals {
             let old = inner.window.pop_front().expect("window non-empty");
             if let Some(count) = inner.ips.get_mut(&old.ip) {

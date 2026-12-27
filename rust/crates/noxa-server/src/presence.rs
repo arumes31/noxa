@@ -349,6 +349,8 @@ impl PresenceTracker {
         snapshot: &mut TreeSnapshot,
         visible: impl Fn(i64) -> bool,
         recipient_key: &str,
+        show_connection_info: bool,
+        recipient_unique_id: &str,
         now: Time,
     ) {
         let mut present = HashSet::new();
@@ -376,7 +378,10 @@ impl PresenceTracker {
                 );
                 continue;
             }
-            let ghost = kept.ghost.clone();
+            let mut ghost = kept.ghost.clone();
+            if !show_connection_info && ghost.unique_id != recipient_unique_id {
+                ghost.connected_at = None;
+            }
             let ghost_id = ghost.client_id.clone();
             if ghost.channel_id <= 0 {
                 snapshot.unassigned_clients.push(ghost);

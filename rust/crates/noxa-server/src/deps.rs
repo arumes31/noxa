@@ -222,6 +222,14 @@ impl AuthBackend for AuthServiceBackend {
             .await
             .map_err(BackendError::from)
     }
+
+    async fn is_integration_only(&self, unique_id: &str) -> Result<bool, BackendError> {
+        match self.inner.get_integration_scopes(unique_id).await {
+            Ok(state) => Ok(!state.full),
+            Err(noxa_auth::Error::IntegrationNotFound) => Ok(false),
+            Err(err) => Err(BackendError::from(err)),
+        }
+    }
 }
 
 /// Subset of `noxa_channels::ChannelManager` consumed by the control server.
@@ -825,6 +833,11 @@ pub trait ExtensionDispatcher: Send + Sync {
         msg_type: MessageType,
         frame: &Frame,
     ) -> Result<bool, crate::hub::DispatchError>;
+
+    /// Additional `AuthResponse.capabilities` tokens backed by this extension.
+    fn capabilities(&self, _server: &TcpServer) -> Vec<&'static str> {
+        Vec::new()
+    }
 }
 
 /// Server password verifier callback type.
