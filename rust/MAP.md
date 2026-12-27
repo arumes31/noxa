@@ -379,6 +379,25 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `.0` for whole `f64` coordinates; `gen.go -verify` confirms Go's
   `encoding/json` unmarshals every Rust JSON payload back into the exact Go
   struct.
+- `noxa-netproto`: strings are `&str` / `String`, so text that is not valid
+  UTF-8 cannot be passed (Go's validators refuse it). `read_frame_limit_pooled`
+  returns an owned `Frame` whose buffer returns to a bounded tier pool (and is
+  filled with `0xA5` when poisoning is enabled) on `Frame::release`; under
+  `unsafe_code = "forbid"` no dangling slice alias exists after release.
+  `control_read_close_reason` and `control_write_close_reason` classify
+  `FrameError` (`FrameError::Closed` for `net.ErrClosed`, `ErrorKind::TimedOut`
+  for deadline timeouts) without formatting the error. `solve_pow` takes a
+  cancellation predicate checked every `nonce & 0xfff == 0` instead of
+  `context.Context`. `PollDefinition::validate` takes Unix seconds (`i64`)
+  instead of `time.Time`, and `encode_poll` always encodes `options` as a JSON
+  array (`[]` when empty; Go writes `null` for a nil slice).
+  `encode_history_chunk` writes `null` for an empty signature slice (Go writes
+  `""` for non-nil empty); real signatures match Go byte for byte.
+  `decode_olm_directory_request` returns `OlmDirectoryError::Invalid` or
+  `OlmDirectoryError::Json` rather than Go's `encoding/json` error text.
+  `IntegrationScopesSet::scopes` is `Option<Vec<String>>` so omitted (`None`)
+  stays distinct from an explicit empty ceiling (`Some(vec![])`). Go's `int`
+  fields and arguments are `i64` (matching 64-bit Go).
 
 ## Verification crates
 
@@ -442,7 +461,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 2 | `internal/e2ee/durable/` | 2149 | C | todo |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
-| 2 | `internal/netproto/` | 4277 | C | todo; nothing ported, decided by reading, the pure file groups not tried: constant names and limits (`literals`), `encoding/json` over 264 structs, and it imports units that are not ported (`rust/BRIDGE.md`) |
+| 2 | `internal/netproto/` | 4277 | C | part (773 lines): JSON Encode/Decode and the wire-only message structs (codec.go and the authorization/diagnostics/media struct-only files) wait for JSON support in noxa-authorization and full Marshal/Unmarshal in noxa-gocompat-json |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
 | 3 | `internal/botvoice/` | 214 | - | todo |
