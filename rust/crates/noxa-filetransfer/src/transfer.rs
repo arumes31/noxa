@@ -3,8 +3,7 @@
 //! with rollback, SHA-256 hard-link deduplication, and resumed downloads (port
 //! of `internal/filetransfer/transfer.go`).
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -13,7 +12,7 @@ use noxa_netproto::FrameError;
 use noxa_store::FileRecord;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::authorization::RequestContext;
@@ -27,8 +26,17 @@ use crate::protocol::{
     decode_json, read_frame_async, read_frame_limit_async, write_frame_async, write_json_async,
     write_status_async,
 };
+use crate::ratelimit::local_hour_now;
 use crate::server::{CONN_TIMEOUT, ConnectionGuard, Server, Transfer};
 use crate::store_trait::FileStore;
+
+/// Bounds final status frame writes and half-close shutdowns so stalled or
+/// unresponsive peers can never wedge connection slots or `Server::close()`.
+const STATUS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounds DB rollback/cleanup calls in version rotation so a stalled store
+/// cannot hold `file_ops_mu` indefinitely.
+const ROTATION_STORE_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl<S: FileStore> Server<S> {
     pub(crate) async fn serve_stream<IO>(
@@ -44,14 +52,13 @@ impl<S: FileStore> Server<S> {
         let init_frame = tokio::select! {
             biased;
             _ = wait_true(&mut cancel_rx) => {
-                let _ = stream.shutdown().await;
                 return;
             }
             res = tokio::time::timeout(Duration::from_secs(10), read_frame_limit_async(&mut stream, INIT_FRAME_LIMIT)) => {
                 match res {
                     Ok(Ok(f)) => f,
                     Ok(Err(_)) | Err(_) => {
-                        let _ = stream.shutdown().await;
+                        shutdown_bounded(&mut stream, &mut cancel_rx).await;
                         return;
                     }
                 }
@@ -59,21 +66,22 @@ impl<S: FileStore> Server<S> {
         };
 
         if init_frame.msg_type != FRAME_INIT {
-            write_status_async(&mut stream, false, "expected init frame").await;
-            let _ = stream.shutdown().await;
+            write_status_bounded(&mut stream, &mut cancel_rx, false, "expected init frame").await;
+            shutdown_bounded(&mut stream, &mut cancel_rx).await;
             return;
         }
         let init: InitMsg = match decode_json(&init_frame) {
             Ok(m) => m,
             Err(_) => {
-                write_status_async(&mut stream, false, "malformed init frame").await;
-                let _ = stream.shutdown().await;
+                write_status_bounded(&mut stream, &mut cancel_rx, false, "malformed init frame")
+                    .await;
+                shutdown_bounded(&mut stream, &mut cancel_rx).await;
                 return;
             }
         };
 
         let Some(cancel_tx) = guard.cancel_sender() else {
-            let _ = stream.shutdown().await;
+            shutdown_bounded(&mut stream, &mut cancel_rx).await;
             return;
         };
 
@@ -83,8 +91,8 @@ impl<S: FileStore> Server<S> {
         {
             Ok(pair) => pair,
             Err(err) => {
-                write_status_async(&mut stream, false, &err.to_string()).await;
-                let _ = stream.shutdown().await;
+                write_status_bounded(&mut stream, &mut cancel_rx, false, &err.to_string()).await;
+                shutdown_bounded(&mut stream, &mut cancel_rx).await;
                 return;
             }
         };
@@ -126,9 +134,16 @@ impl<S: FileStore> Server<S> {
             hook(&tr.direction, result_label);
         }
 
+        // Skip status frame and graceful shutdown when already cancelled or
+        // when the transfer failed due to a socket write timeout / I/O error;
+        // dropping `stream` immediately releases `ConnectionGuard`.
+        if *cancel_rx.borrow() {
+            return;
+        }
         match transfer_result {
             Ok(()) => {
-                write_status_async(&mut stream, true, "").await;
+                write_status_bounded(&mut stream, &mut cancel_rx, true, "").await;
+                shutdown_bounded(&mut stream, &mut cancel_rx).await;
             }
             Err(err) => {
                 tracing::warn!(
@@ -137,10 +152,54 @@ impl<S: FileStore> Server<S> {
                     error = %err,
                     "transfer failed"
                 );
-                write_status_async(&mut stream, false, &err.to_string()).await;
+                if !err.is_interrupted() {
+                    write_status_bounded(&mut stream, &mut cancel_rx, false, &err.to_string())
+                        .await;
+                    shutdown_bounded(&mut stream, &mut cancel_rx).await;
+                }
             }
         }
-        let _ = stream.shutdown().await;
+    }
+
+    fn cancel_error(&self, tr: &Transfer, fallback: &str) -> Error {
+        if self.channel_deleted(tr.channel_id) {
+            Error::ChannelDeleted(None)
+        } else if tr.revoked.load(Ordering::SeqCst) {
+            Error::AccessRevoked
+        } else {
+            Error::Interrupted(fallback.to_owned())
+        }
+    }
+
+    async fn discard_partial(&self, root: &Arc<BlobRoot>, tmp_path: &str, resumable: bool) {
+        let root_rm = Arc::clone(root);
+        let path_rm = tmp_path.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = root_rm.remove_file(&path_rm);
+        })
+        .await;
+        if resumable {
+            self.forget_partial(tmp_path);
+        }
+    }
+
+    async fn fail_upload(
+        &self,
+        mut file: tokio::fs::File,
+        root: &Arc<BlobRoot>,
+        tmp_path: &str,
+        resumable: bool,
+        err: Error,
+    ) -> Error {
+        if resumable && err.is_interrupted() {
+            let _ = file.sync_all().await;
+            drop(file);
+            return err;
+        }
+        let _ = file.flush().await;
+        drop(file);
+        self.discard_partial(root, tmp_path, resumable).await;
+        err
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -156,7 +215,7 @@ impl<S: FileStore> Server<S> {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let root = self.open_blob_root()?;
+        let root = self.open_blob_root_async().await?;
         let final_path = blob_path(tr.channel_id, &tr.folder, &tr.name);
         let res = self
             .receive_upload_inner(
@@ -172,7 +231,9 @@ impl<S: FileStore> Server<S> {
             .await;
         if res.is_err() {
             let _ops_write = self.file_ops_mu.write().await;
-            root.prune_empty_dirs(rel_parent(&final_path));
+            let parent = rel_parent(&final_path).to_owned();
+            let root_prune = Arc::clone(&root);
+            let _ = tokio::task::spawn_blocking(move || root_prune.prune_empty_dirs(&parent)).await;
         }
         res
     }
@@ -181,7 +242,7 @@ impl<S: FileStore> Server<S> {
     async fn receive_upload_inner<IO>(
         self: &Arc<Self>,
         stream: &mut IO,
-        root: &BlobRoot,
+        root: &Arc<BlobRoot>,
         tr: &Arc<Transfer>,
         final_path: &str,
         offset: i64,
@@ -210,43 +271,26 @@ impl<S: FileStore> Server<S> {
             let (f, h) = self
                 .open_resumable_partial(root, tr.channel_id, &tmp_path, offset)
                 .await?;
-            (f, h, tmp_path, offset)
+            (tokio::fs::File::from_std(f), h, tmp_path, offset)
         } else {
             if offset != 0 {
                 return Err(Error::other("this upload cannot resume"));
             }
             let tmp_id = random_hex(8)?;
             let tmp_path = format!("{final_path}{LEGACY_PARTIAL_PREFIX}{tmp_id}");
+            let tmp_open = tmp_path.clone();
+            let root_open = Arc::clone(root);
             let f = self
-                .mkdir_open(root, tr.channel_id, &tmp_path, || {
-                    root.create_exclusive(&tmp_path)
+                .mkdir_open(root, tr.channel_id, &tmp_path, move || {
+                    root_open
+                        .create_exclusive(&tmp_open)
                         .map_err(|e| Error::other(format!("creating temp file: {e}")))
                 })
                 .await?;
-            (f, Sha256::new(), tmp_path, 0i64)
+            (tokio::fs::File::from_std(f), Sha256::new(), tmp_path, 0i64)
         };
 
-        let discard = |root: &BlobRoot, tmp_path: &str| {
-            let _ = root.remove_file(tmp_path);
-            if resumable {
-                self.forget_partial(tmp_path);
-            }
-        };
-
-        let fail = |mut f: File, err: Error| -> Error {
-            if resumable && err.is_interrupted() {
-                let _ = f.sync_all();
-                drop(f);
-                return err;
-            }
-            let _ = f.flush();
-            drop(f);
-            discard(root, &tmp_path);
-            err
-        };
-
-        let now_hour = i32::from(OffsetDateTime::now_utc().hour());
-        let limiter = self.limiter_for(now_hour);
+        let limiter = self.limiter_for(local_hour_now());
         let idle_timeout = self
             .mu
             .lock()
@@ -258,23 +302,19 @@ impl<S: FileStore> Server<S> {
             let frame = tokio::select! {
                 biased;
                 _ = wait_true(cancel_rx) => {
-                    let err = if tr.revoked.load(Ordering::SeqCst) {
-                        Error::AccessRevoked
-                    } else if self.channel_deleted(tr.channel_id) {
-                        Error::ChannelDeleted(None)
-                    } else {
-                        Error::Interrupted("reading chunk: connection closed".into())
-                    };
-                    return Err(fail(file, err));
+                    let err = self.cancel_error(tr, "reading chunk: connection closed");
+                    return Err(self.fail_upload(file, root, &tmp_path, resumable, err).await);
                 }
                 res = tokio::time::timeout_at(read_deadline, read_frame_async(stream)) => {
                     match res {
                         Ok(Ok(f)) => f,
                         Ok(Err(err)) => {
-                            return Err(fail(file, frame_err_to_transfer_err("reading chunk", err)));
+                            let err = frame_err_to_transfer_err("reading chunk", err);
+                            return Err(self.fail_upload(file, root, &tmp_path, resumable, err).await);
                         }
                         Err(_) => {
-                            return Err(fail(file, Error::Interrupted("reading chunk: i/o timeout".into())));
+                            let err = Error::Interrupted("reading chunk: i/o timeout".into());
+                            return Err(self.fail_upload(file, root, &tmp_path, resumable, err).await);
                         }
                     }
                 }
@@ -285,77 +325,135 @@ impl<S: FileStore> Server<S> {
                     let chunk_len = i64::try_from(frame.payload.len()).unwrap_or(i64::MAX);
                     received = received.saturating_add(chunk_len);
                     if received > tr.size {
-                        return Err(fail(
-                            file,
-                            Error::other("received more bytes than the declared size"),
-                        ));
+                        return Err(self
+                            .fail_upload(
+                                file,
+                                root,
+                                &tmp_path,
+                                resumable,
+                                Error::other("received more bytes than the declared size"),
+                            )
+                            .await);
                     }
                     let payload = frame.payload;
-                    // Run access check and write synchronously inside lease.
+                    let file_ref = &mut file;
+                    let payload_ref = payload.as_slice();
+                    // Check authorization and write via tokio::fs::File (blocking pool).
                     let write_res = self
-                        .with_transfer_access(RequestContext::new(), tr, |_| {
-                            let res = file.write_all(&payload);
+                        .with_transfer_access(RequestContext::new(), tr, move |_| {
                             Box::pin(async move {
-                                res.map_err(|e| Error::other(format!("writing file: {e}")))
+                                file_ref
+                                    .write_all(payload_ref)
+                                    .await
+                                    .map_err(|e| Error::other(format!("writing file: {e}")))
                             })
                         })
                         .await;
                     if let Err(err) = write_res {
-                        return Err(fail(file, err));
+                        return Err(self
+                            .fail_upload(file, root, &tmp_path, resumable, err)
+                            .await);
                     }
                     hasher.update(&payload);
                     if !limiter.wait(payload.len(), cancel_rx).await {
-                        let err = if tr.revoked.load(Ordering::SeqCst) {
-                            Error::AccessRevoked
-                        } else {
-                            Error::Interrupted("context canceled".into())
-                        };
-                        return Err(fail(file, err));
+                        let err = self.cancel_error(tr, "context canceled");
+                        return Err(self
+                            .fail_upload(file, root, &tmp_path, resumable, err)
+                            .await);
                     }
                 }
                 FRAME_DIGEST => {
+                    if *cancel_rx.borrow()
+                        || tr.revoked.load(Ordering::SeqCst)
+                        || self.channel_deleted(tr.channel_id)
+                    {
+                        let err = self.cancel_error(tr, "connection closed");
+                        return Err(self
+                            .fail_upload(file, root, &tmp_path, resumable, err)
+                            .await);
+                    }
                     let digest: DigestMsg = match decode_json(&frame) {
                         Ok(d) => d,
-                        Err(_) => return Err(fail(file, Error::other("malformed digest frame"))),
+                        Err(_) => {
+                            return Err(self
+                                .fail_upload(
+                                    file,
+                                    root,
+                                    &tmp_path,
+                                    resumable,
+                                    Error::other("malformed digest frame"),
+                                )
+                                .await);
+                        }
                     };
                     if received != tr.size {
-                        return Err(fail(
-                            file,
-                            Error::other(format!(
-                                "size mismatch: got {received} bytes, declared {}",
-                                tr.size
-                            )),
-                        ));
+                        return Err(self
+                            .fail_upload(
+                                file,
+                                root,
+                                &tmp_path,
+                                resumable,
+                                Error::other(format!(
+                                    "size mismatch: got {received} bytes, declared {}",
+                                    tr.size
+                                )),
+                            )
+                            .await);
                     }
                     let sum_bytes: [u8; 32] = hasher.finalize().into();
                     let sum = hex_encode(&sum_bytes);
                     if digest.sha256 != sum || (resumable && tr.sha256 != sum) {
-                        return Err(fail(file, Error::other("checksum mismatch")));
+                        return Err(self
+                            .fail_upload(
+                                file,
+                                root,
+                                &tmp_path,
+                                resumable,
+                                Error::other("checksum mismatch"),
+                            )
+                            .await);
                     }
-                    if let Err(e) = file.sync_all() {
+                    if let Err(e) = file.sync_all().await {
                         drop(file);
-                        discard(root, &tmp_path);
+                        self.discard_partial(root, &tmp_path, resumable).await;
                         return Err(Error::other(format!("syncing file: {e}")));
                     }
                     drop(file);
 
+                    if *cancel_rx.borrow()
+                        || tr.revoked.load(Ordering::SeqCst)
+                        || self.channel_deleted(tr.channel_id)
+                    {
+                        self.discard_partial(root, &tmp_path, resumable).await;
+                        return Err(self.cancel_error(tr, "connection closed"));
+                    }
+
                     let this = Arc::clone(self);
                     let tr_fin = Arc::clone(tr);
+                    let root_fin = Arc::clone(root);
                     let tmp_fin = tmp_path.clone();
                     let final_fin = final_path.to_owned();
                     let sum_fin = sum.clone();
+                    let cancel_fin = cancel_rx.clone();
                     let finalize_res = self
                         .with_transfer_access(RequestContext::new(), tr, move |ctx| {
                             Box::pin(async move {
                                 this.finalize_upload(
-                                    &ctx, &tr_fin, root, &tmp_fin, &final_fin, received, &sum_fin,
+                                    &ctx,
+                                    &tr_fin,
+                                    &root_fin,
+                                    &tmp_fin,
+                                    &final_fin,
+                                    received,
+                                    &sum_fin,
+                                    &cancel_fin,
                                 )
                                 .await
                             })
                         })
                         .await;
                     if let Err(err) = finalize_res {
-                        discard(root, &tmp_path);
+                        self.discard_partial(root, &tmp_path, resumable).await;
                         return Err(err);
                     }
                     if resumable {
@@ -372,10 +470,15 @@ impl<S: FileStore> Server<S> {
                     return Ok(());
                 }
                 other => {
-                    return Err(fail(
-                        file,
-                        Error::other(format!("unexpected frame type {other}")),
-                    ));
+                    return Err(self
+                        .fail_upload(
+                            file,
+                            root,
+                            &tmp_path,
+                            resumable,
+                            Error::other(format!("unexpected frame type {other}")),
+                        )
+                        .await);
                 }
             }
         }
@@ -383,75 +486,91 @@ impl<S: FileStore> Server<S> {
 
     async fn open_resumable_partial(
         &self,
-        root: &BlobRoot,
+        root: &Arc<BlobRoot>,
         channel_id: i64,
         path: &str,
         offset: i64,
-    ) -> Result<(File, Sha256), Error> {
+    ) -> Result<(std::fs::File, Sha256), Error> {
         if offset < 0 {
             return Err(Error::other("negative resume offset"));
         }
-        let mut f = self
-            .mkdir_open(root, channel_id, path, || {
-                root.open_resumable_partial_file(path)
+        let path_open = path.to_owned();
+        let root_open = Arc::clone(root);
+        let f = self
+            .mkdir_open(root, channel_id, path, move || {
+                root_open
+                    .open_resumable_partial_file(&path_open)
                     .map_err(|e| Error::other(format!("opening partial upload: {e}")))
             })
             .await?;
-        let meta = f
-            .metadata()
-            .map_err(|_| Error::other("partial upload is not a regular file"))?;
-        if !meta.is_file() {
-            return Err(Error::other("partial upload is not a regular file"));
-        }
-        let held = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-        if offset > held {
-            return Err(Error::other(format!(
-                "resume offset {offset} is beyond the {held} bytes the server holds"
-            )));
-        }
-        let offset_u64 = u64::try_from(offset).unwrap_or(0);
-        f.set_len(offset_u64)
-            .map_err(|e| Error::other(format!("truncating partial upload: {e}")))?;
-        f.seek(SeekFrom::Start(0))
-            .map_err(|e| Error::other(format!("seeking partial upload: {e}")))?;
-        let mut h = Sha256::new();
-        let mut remaining = offset_u64;
-        let mut buf = [0u8; 32 * 1024];
-        while remaining > 0 {
-            let want = usize::try_from(remaining)
-                .unwrap_or(buf.len())
-                .min(buf.len());
-            let n = f
-                .read(&mut buf[..want])
-                .map_err(|e| Error::other(format!("reading partial upload: {e}")))?;
-            if n == 0 {
-                break;
+
+        tokio::task::spawn_blocking(move || -> Result<(std::fs::File, Sha256), Error> {
+            let mut f = f;
+            let meta = f
+                .metadata()
+                .map_err(|_| Error::other("partial upload is not a regular file"))?;
+            if !meta.is_file() {
+                return Err(Error::other("partial upload is not a regular file"));
             }
-            h.update(&buf[..n]);
-            remaining -= n as u64;
-        }
-        f.seek(SeekFrom::Start(offset_u64))
-            .map_err(|e| Error::other(format!("seeking partial upload: {e}")))?;
-        Ok((f, h))
+            let held = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            if offset > held {
+                return Err(Error::other(format!(
+                    "resume offset {offset} is beyond the {held} bytes the server holds"
+                )));
+            }
+            let offset_u64 = u64::try_from(offset).unwrap_or(0);
+            f.set_len(offset_u64)
+                .map_err(|e| Error::other(format!("truncating partial upload: {e}")))?;
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| Error::other(format!("seeking partial upload: {e}")))?;
+            let mut h = Sha256::new();
+            let mut remaining = offset_u64;
+            let mut buf = [0u8; 32 * 1024];
+            while remaining > 0 {
+                let want = usize::try_from(remaining)
+                    .unwrap_or(buf.len())
+                    .min(buf.len());
+                let n = f
+                    .read(&mut buf[..want])
+                    .map_err(|e| Error::other(format!("reading partial upload: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                remaining -= n as u64;
+            }
+            f.seek(SeekFrom::Start(offset_u64))
+                .map_err(|e| Error::other(format!("seeking partial upload: {e}")))?;
+            Ok((f, h))
+        })
+        .await
+        .map_err(|e| Error::other(format!("opening partial upload task failed: {e}")))?
     }
 
     async fn mkdir_open<F>(
         &self,
-        root: &BlobRoot,
+        root: &Arc<BlobRoot>,
         channel_id: i64,
         path: &str,
         open: F,
-    ) -> Result<File, Error>
+    ) -> Result<std::fs::File, Error>
     where
-        F: FnOnce() -> Result<File, Error>,
+        F: FnOnce() -> Result<std::fs::File, Error> + Send + 'static,
     {
         let _ops_read = self.file_ops_mu.read().await;
         if self.channel_deleted(channel_id) {
             return Err(Error::ChannelDeleted(None));
         }
-        root.mkdir_all(rel_parent(path))
-            .map_err(|e| Error::other(format!("creating channel dir: {e}")))?;
-        open()
+        let parent = rel_parent(path).to_owned();
+        let root_mk = Arc::clone(root);
+        tokio::task::spawn_blocking(move || {
+            root_mk
+                .mkdir_all(&parent)
+                .map_err(|e| Error::other(format!("creating channel dir: {e}")))?;
+            open()
+        })
+        .await
+        .map_err(|e| Error::other(format!("creating channel dir task failed: {e}")))?
     }
 
     /// Finalizes a verified upload under `file_ops_mu`: ownership check, `.vcx`
@@ -463,25 +582,31 @@ impl<S: FileStore> Server<S> {
         &self,
         ctx: &RequestContext,
         tr: &Transfer,
-        root: &BlobRoot,
+        root: &Arc<BlobRoot>,
         tmp_path: &str,
         final_path: &str,
         size: i64,
         sum: &str,
+        cancel_rx: &watch::Receiver<bool>,
     ) -> Result<(), Error> {
         let _ops_write = self.file_ops_mu.write().await;
+        if self.channel_deleted(tr.channel_id) {
+            remove_file_async(root, tmp_path).await;
+            return Err(Error::ChannelDeleted(None));
+        }
         if tr.revoked.load(Ordering::SeqCst) {
+            remove_file_async(root, tmp_path).await;
             return Err(Error::AccessRevoked);
         }
-        if self.channel_deleted(tr.channel_id) {
-            let _ = root.remove_file(tmp_path);
-            return Err(Error::ChannelDeleted(None));
+        if *cancel_rx.borrow() {
+            remove_file_async(root, tmp_path).await;
+            return Err(Error::Interrupted("connection closed".into()));
         }
         let encrypted = is_encrypted_attachment(&tr.name);
         self.check_file_owner(ctx, tr.channel_id, &tr.folder, &tr.name)
             .await?;
         if encrypted && tr.name != format!("{}{ENCRYPTED_SUFFIX}", &sum[..ENCRYPTED_NAME_LEN]) {
-            let _ = root.remove_file(tmp_path);
+            remove_file_async(root, tmp_path).await;
             return Err(Error::other(
                 "encrypted attachment name is not its content digest",
             ));
@@ -496,42 +621,57 @@ impl<S: FileStore> Server<S> {
             Ok(rec) => Some(rec),
             Err(e) if e.is_file_not_found() => None,
             Err(e) => {
-                let _ = root.remove_file(tmp_path);
+                remove_file_async(root, tmp_path).await;
                 return Err(Error::other(format!("looking up {:?}: {e}", tr.name)));
             }
         };
         let replaces = cur.is_some();
         if let Some(ref cur_rec) = cur
             && cur_rec.sha256 == sum
-            && let Ok(info) = root.lstat(final_path)
-            && !info.file_type().is_symlink()
-            && info.is_file()
         {
-            let _ = root.remove_file(tmp_path);
-            return self
-                .store
-                .add_file(FileRecord {
-                    id: 0,
-                    channel_id: tr.channel_id,
-                    folder: tr.folder.clone(),
-                    name: tr.name.clone(),
-                    size,
-                    sha256: sum.to_owned(),
-                    uploader: tr.uploader.clone(),
-                    encrypted,
-                    uploaded_at: OffsetDateTime::now_utc(),
-                })
-                .await;
+            let root_stat = Arc::clone(root);
+            let fp = final_path.to_owned();
+            let same_regular = tokio::task::spawn_blocking(move || {
+                root_stat
+                    .lstat(&fp)
+                    .is_ok_and(|info| !info.file_type().is_symlink() && info.is_file())
+            })
+            .await
+            .unwrap_or(false);
+            if same_regular {
+                remove_file_async(root, tmp_path).await;
+                return self
+                    .store
+                    .add_file(FileRecord {
+                        id: 0,
+                        channel_id: tr.channel_id,
+                        folder: tr.folder.clone(),
+                        name: tr.name.clone(),
+                        size,
+                        sha256: sum.to_owned(),
+                        uploader: tr.uploader.clone(),
+                        encrypted,
+                        uploaded_at: OffsetDateTime::now_utc(),
+                    })
+                    .await;
+            }
         }
 
-        match root.blob_alias(final_path, None) {
+        let alias_check = {
+            let root_alias = Arc::clone(root);
+            let fp = final_path.to_owned();
+            tokio::task::spawn_blocking(move || root_alias.blob_alias(&fp, None))
+                .await
+                .map_err(|e| Error::other(format!("checking destination alias: {e}")))?
+        };
+        match alias_check {
             Ok(true) => {
-                let _ = root.remove_file(tmp_path);
+                remove_file_async(root, tmp_path).await;
                 return Err(Error::NameAliasesExistingFile);
             }
             Ok(false) => {}
             Err(e) => {
-                let _ = root.remove_file(tmp_path);
+                remove_file_async(root, tmp_path).await;
                 return Err(e);
             }
         }
@@ -550,7 +690,7 @@ impl<S: FileStore> Server<S> {
             match self.rotate_versions(tr, root).await {
                 Ok(rot) => rotation = Some(rot),
                 Err(e) => {
-                    let _ = root.remove_file(tmp_path);
+                    remove_file_async(root, tmp_path).await;
                     return Err(e);
                 }
             }
@@ -564,21 +704,38 @@ impl<S: FileStore> Server<S> {
             .await
         {
             let existing_path = blob_path(tr.channel_id, &ex.folder, &ex.name);
-            if let Ok(info) = root.lstat(&existing_path)
-                && !info.file_type().is_symlink()
-                && info.is_file()
-                && root.hard_link(&existing_path, final_path).is_ok()
-            {
-                linked = true;
-                let _ = root.remove_file(tmp_path);
-            }
+            let root_dedup = Arc::clone(root);
+            let fp = final_path.to_owned();
+            let tp = tmp_path.to_owned();
+            linked = tokio::task::spawn_blocking(move || {
+                if let Ok(info) = root_dedup.lstat(&existing_path)
+                    && !info.file_type().is_symlink()
+                    && info.is_file()
+                    && root_dedup.hard_link(&existing_path, &fp).is_ok()
+                {
+                    let _ = root_dedup.remove_file(&tp);
+                    true
+                } else {
+                    false
+                }
+            })
+            .await
+            .unwrap_or(false);
         }
-        if !linked && let Err(e) = root.rename(tmp_path, final_path) {
-            let _ = root.remove_file(tmp_path);
-            if let Some(rot) = rotation {
-                self.undo_rotation(tr, root, rot).await;
+        if !linked {
+            let root_mv = Arc::clone(root);
+            let tp = tmp_path.to_owned();
+            let fp = final_path.to_owned();
+            let mv_res = tokio::task::spawn_blocking(move || root_mv.rename(&tp, &fp))
+                .await
+                .map_err(|e| Error::other(format!("finalizing file: {e}")))?;
+            if let Err(e) = mv_res {
+                remove_file_async(root, tmp_path).await;
+                if let Some(rot) = rotation {
+                    self.undo_rotation(tr, root, rot).await;
+                }
+                return Err(Error::other(format!("finalizing file: {e}")));
             }
-            return Err(Error::other(format!("finalizing file: {e}")));
         }
 
         if let Err(err) = self
@@ -596,7 +753,7 @@ impl<S: FileStore> Server<S> {
             })
             .await
         {
-            let _ = root.remove_file(final_path);
+            remove_file_async(root, final_path).await;
             if let Some(rot) = rotation {
                 self.undo_rotation(tr, root, rot).await;
             }
@@ -644,24 +801,36 @@ impl<S: FileStore> Server<S> {
         Ok(())
     }
 
-    fn do_rotate_rename(&self, root: &BlobRoot, old_path: &str, new_path: &str) -> io::Result<()> {
+    async fn do_rotate_rename(
+        &self,
+        root: &Arc<BlobRoot>,
+        old_path: &str,
+        new_path: &str,
+    ) -> io::Result<()> {
         let hook = self
             .mu
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .rotate_rename_hook
             .clone();
-        if let Some(h) = hook {
-            h(root, old_path, new_path)
-        } else {
-            root.rename(old_path, new_path)
-        }
+        let root_mv = Arc::clone(root);
+        let old_owned = old_path.to_owned();
+        let new_owned = new_path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some(h) = hook {
+                h(&root_mv, &old_owned, &new_owned)
+            } else {
+                root_mv.rename(&old_owned, &new_owned)
+            }
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("rotate rename task failed: {e}")))?
     }
 
     async fn rotate_versions(
         &self,
         tr: &Transfer,
-        root: &BlobRoot,
+        root: &Arc<BlobRoot>,
     ) -> Result<RotationState, Error> {
         let mut rot = RotationState::default();
         let oldest = format!("{}.v{MAX_FILE_VERSIONS}", tr.name);
@@ -702,7 +871,7 @@ impl<S: FileStore> Server<S> {
     async fn rotate_step(
         &self,
         tr: &Transfer,
-        root: &BlobRoot,
+        root: &Arc<BlobRoot>,
         from: &str,
         to: &str,
         rot: &mut RotationState,
@@ -714,7 +883,14 @@ impl<S: FileStore> Server<S> {
         }
         let old_path = blob_path(tr.channel_id, &tr.folder, from);
         let new_path = blob_path(tr.channel_id, &tr.folder, to);
-        match root.lstat(&old_path) {
+        let stat_res = {
+            let root_stat = Arc::clone(root);
+            let op = old_path.clone();
+            tokio::task::spawn_blocking(move || root_stat.lstat(&op))
+                .await
+                .map_err(|e| Error::other(format!("rotating {from:?}: {e}")))?
+        };
+        match stat_res {
             Ok(info) if info.file_type().is_symlink() || !info.is_file() => {
                 return Err(Error::other(format!(
                     "rotating {from:?}: not a regular file"
@@ -729,15 +905,23 @@ impl<S: FileStore> Server<S> {
             .rename_file(tr.channel_id, &tr.folder, from, &tr.folder, to)
             .await
             .map_err(|e| Error::other(format!("rotating {from:?} to {to:?}: {e}")))?;
-        if let Err(e) = self.do_rotate_rename(root, &old_path, &new_path)
+        if let Err(e) = self.do_rotate_rename(root, &old_path, &new_path).await
             && e.kind() != io::ErrorKind::NotFound
         {
-            if let Err(rb_err) = self
-                .store
-                .rename_file(tr.channel_id, &tr.folder, to, &tr.folder, from)
-                .await
+            match tokio::time::timeout(
+                ROTATION_STORE_TIMEOUT,
+                self.store
+                    .rename_file(tr.channel_id, &tr.folder, to, &tr.folder, from),
+            )
+            .await
             {
-                tracing::error!(from, error = %rb_err, "version rotate rollback (db) failed");
+                Ok(Ok(())) => {}
+                Ok(Err(rb_err)) => {
+                    tracing::error!(from, error = %rb_err, "version rotate rollback (db) failed");
+                }
+                Err(_) => {
+                    tracing::error!(from, "version rotate rollback (db) timed out");
+                }
             }
             return Err(Error::other(format!("rotating {from:?} to {to:?}: {e}")));
         }
@@ -745,38 +929,54 @@ impl<S: FileStore> Server<S> {
         Ok(())
     }
 
-    async fn undo_rotation(&self, tr: &Transfer, root: &BlobRoot, rot: RotationState) {
+    async fn undo_rotation(&self, tr: &Transfer, root: &Arc<BlobRoot>, rot: RotationState) {
         for (from, to) in rot.done.into_iter().rev() {
             let to_path = blob_path(tr.channel_id, &tr.folder, &to);
             let from_path = blob_path(tr.channel_id, &tr.folder, &from);
-            if let Err(e) = self.do_rotate_rename(root, &to_path, &from_path)
+            if let Err(e) = self.do_rotate_rename(root, &to_path, &from_path).await
                 && e.kind() != io::ErrorKind::NotFound
             {
                 tracing::error!(from = to, error = %e, "version rotate undo (disk) failed");
             }
-            if let Err(e) = self
-                .store
-                .rename_file(tr.channel_id, &tr.folder, &to, &tr.folder, &from)
-                .await
+            match tokio::time::timeout(
+                ROTATION_STORE_TIMEOUT,
+                self.store
+                    .rename_file(tr.channel_id, &tr.folder, &to, &tr.folder, &from),
+            )
+            .await
             {
-                tracing::error!(from = to, error = %e, "version rotate undo (db) failed");
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::error!(from = to, error = %e, "version rotate undo (db) failed");
+                }
+                Err(_) => {
+                    tracing::error!(from = to, "version rotate undo (db) timed out");
+                }
             }
         }
     }
 
-    async fn finish_rotation(&self, tr: &Transfer, root: &BlobRoot, rot: RotationState) {
+    async fn finish_rotation(&self, tr: &Transfer, root: &Arc<BlobRoot>, rot: RotationState) {
         let Some(aside) = rot.aside else {
             return;
         };
-        if let Err(e) = self
-            .store
-            .delete_file(tr.channel_id, &tr.folder, &aside)
-            .await
+        match tokio::time::timeout(
+            ROTATION_STORE_TIMEOUT,
+            self.store.delete_file(tr.channel_id, &tr.folder, &aside),
+        )
+        .await
         {
-            tracing::warn!(name = aside, error = %e, "dropping oldest version (db) failed");
-            return;
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(name = aside, error = %e, "dropping oldest version (db) failed");
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(name = aside, "dropping oldest version (db) timed out");
+                return;
+            }
         }
-        let _ = root.remove_file(&blob_path(tr.channel_id, &tr.folder, &aside));
+        remove_file_async(root, &blob_path(tr.channel_id, &tr.folder, &aside)).await;
     }
 
     async fn send_download<IO>(
@@ -790,46 +990,54 @@ impl<S: FileStore> Server<S> {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let root = self.open_blob_root()?;
-        let mut file = root
-            .open_regular_blob(&blob_path(tr.channel_id, &tr.folder, &tr.name))
-            .map_err(|e| Error::other(format!("opening file: {e}")))?;
-
-        let mut hasher = Sha256::new();
         if offset < 0 {
             return Err(Error::other("negative resume offset"));
         }
-        if offset > 0 {
-            if offset > tr.size {
-                return Err(Error::other(format!(
-                    "resume offset {offset} is past the end of {} ({} bytes)",
-                    tr.name, tr.size
-                )));
-            }
-            let mut remaining = u64::try_from(offset).unwrap_or(0);
-            let mut buf = vec![0u8; CHUNK_SIZE];
-            while remaining > 0 {
-                let want = usize::try_from(remaining)
-                    .unwrap_or(buf.len())
-                    .min(buf.len());
-                let n = file
-                    .read(&mut buf[..want])
-                    .map_err(|e| Error::other(format!("hashing resumed prefix: {e}")))?;
-                if n == 0 {
-                    return Err(Error::other("hashing resumed prefix: unexpected EOF"));
-                }
-                hasher.update(&buf[..n]);
-                remaining -= n as u64;
-            }
+        if offset > tr.size {
+            return Err(Error::other(format!(
+                "resume offset {offset} is past the end of {} ({} bytes)",
+                tr.name, tr.size
+            )));
         }
 
-        let now_hour = i32::from(OffsetDateTime::now_utc().hour());
-        let limiter = self.limiter_for(now_hour);
+        let root = self.open_blob_root_async().await?;
+        let rel = blob_path(tr.channel_id, &tr.folder, &tr.name);
+        let (std_file, mut hasher) =
+            tokio::task::spawn_blocking(move || -> Result<(std::fs::File, Sha256), Error> {
+                let mut file = root
+                    .open_regular_blob(&rel)
+                    .map_err(|e| Error::other(format!("opening file: {e}")))?;
+                let mut hasher = Sha256::new();
+                if offset > 0 {
+                    let mut remaining = u64::try_from(offset).unwrap_or(0);
+                    let mut buf = vec![0u8; CHUNK_SIZE];
+                    while remaining > 0 {
+                        let want = usize::try_from(remaining)
+                            .unwrap_or(buf.len())
+                            .min(buf.len());
+                        let n = file
+                            .read(&mut buf[..want])
+                            .map_err(|e| Error::other(format!("hashing resumed prefix: {e}")))?;
+                        if n == 0 {
+                            return Err(Error::other("hashing resumed prefix: unexpected EOF"));
+                        }
+                        hasher.update(&buf[..n]);
+                        remaining -= n as u64;
+                    }
+                }
+                Ok((file, hasher))
+            })
+            .await
+            .map_err(|e| Error::other(format!("opening download file task failed: {e}")))??;
+
+        let mut file = tokio::fs::File::from_std(std_file);
+        let limiter = self.limiter_for(local_hour_now());
         let mut buf = vec![0u8; CHUNK_SIZE];
 
         loop {
             let n = file
                 .read(&mut buf)
+                .await
                 .map_err(|e| Error::other(format!("reading file: {e}")))?;
             if n == 0 {
                 break;
@@ -839,14 +1047,10 @@ impl<S: FileStore> Server<S> {
                 write_frame_async(stream, FRAME_CHUNK, chunk)
             })
             .await
-            .map_err(|e| Error::other(format!("writing chunk: {e}")))?;
+            .map_err(|e| wrap_write_err("writing chunk", e))?;
             hasher.update(chunk);
             if !limiter.wait(n, cancel_rx).await {
-                return Err(if tr.revoked.load(Ordering::SeqCst) {
-                    Error::AccessRevoked
-                } else {
-                    Error::Interrupted("context canceled".into())
-                });
+                return Err(self.cancel_error(tr, "context canceled"));
             }
         }
 
@@ -860,7 +1064,7 @@ impl<S: FileStore> Server<S> {
                 })
         })
         .await
-        .map_err(|e| Error::other(format!("writing digest: {e}")))?;
+        .map_err(|e| wrap_write_err("writing digest", e))?;
 
         tracing::info!(
             transfer_id = %tr.id,
@@ -886,8 +1090,14 @@ impl<S: FileStore> Server<S> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), FrameError>>,
     {
+        if self.channel_deleted(tr.channel_id) {
+            return Err(Error::ChannelDeleted(None));
+        }
         self.with_transfer_access(RequestContext::new(), tr, |_| Box::pin(async { Ok(()) }))
             .await?;
+        if self.channel_deleted(tr.channel_id) {
+            return Err(Error::ChannelDeleted(None));
+        }
         if tr.revoked.load(Ordering::SeqCst) {
             return Err(Error::AccessRevoked);
         }
@@ -898,11 +1108,7 @@ impl<S: FileStore> Server<S> {
         };
         tokio::select! {
             biased;
-            _ = wait_true(cancel_rx) => Err(if tr.revoked.load(Ordering::SeqCst) {
-                Error::AccessRevoked
-            } else {
-                Error::Interrupted("connection closed".into())
-            }),
+            _ = wait_true(cancel_rx) => Err(self.cancel_error(tr, "connection closed")),
             res = tokio::time::timeout_at(write_deadline, write_fn()) => {
                 match res {
                     Ok(Ok(())) => Ok(()),
@@ -918,6 +1124,53 @@ impl<S: FileStore> Server<S> {
 struct RotationState {
     done: Vec<(String, String)>,
     aside: Option<String>,
+}
+
+async fn remove_file_async(root: &Arc<BlobRoot>, path: &str) {
+    let root_rm = Arc::clone(root);
+    let p = path.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = root_rm.remove_file(&p);
+    })
+    .await;
+}
+
+async fn write_status_bounded<IO: AsyncWrite + Unpin>(
+    stream: &mut IO,
+    cancel_rx: &mut watch::Receiver<bool>,
+    ok: bool,
+    err_msg: &str,
+) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_true(cancel_rx) => {}
+        _ = tokio::time::timeout(STATUS_SHUTDOWN_TIMEOUT, write_status_async(stream, ok, err_msg)) => {}
+    };
+}
+
+async fn shutdown_bounded<IO: AsyncWrite + Unpin>(
+    stream: &mut IO,
+    cancel_rx: &mut watch::Receiver<bool>,
+) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_true(cancel_rx) => {}
+        _ = tokio::time::timeout(STATUS_SHUTDOWN_TIMEOUT, stream.shutdown()) => {}
+    };
+}
+
+fn wrap_write_err(stage: &str, err: Error) -> Error {
+    match err {
+        Error::AccessRevoked | Error::ChannelDeleted(_) => err,
+        Error::Interrupted(msg) => Error::Interrupted(format!("{stage}: {msg}")),
+        other => Error::other(format!("{stage}: {other}")),
+    }
 }
 
 fn frame_err_to_transfer_err(context: &str, err: FrameError) -> Error {

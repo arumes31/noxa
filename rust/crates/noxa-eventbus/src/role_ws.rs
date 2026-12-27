@@ -172,15 +172,57 @@ pub async fn serve_role_stream<S>(
     let cancelled = Arc::new(AtomicBool::new(false));
     let (peer_tx, mut peer_rx) = watch::channel(false);
 
-    // Drain incoming frames to detect peer disconnects and enforce
-    // WS_MAX_INCOMING_BYTES (4 KiB).
+    // Drain incoming frames, reply to Ping with Pong, enforce cumulative
+    // WS_MAX_INCOMING_BYTES (4 KiB) across fragmented frames, and detect peer
+    // disconnects or protocol violations.
     let cancelled_reader = Arc::clone(&cancelled);
+    let writer_reader = Arc::clone(&writer);
+    let mut shutdown_reader = shutdown.clone();
     let reader_task = tokio::spawn(async move {
-        while let Ok(Some((_fin, opcode, _payload))) =
+        let mut in_fragment = false;
+        let mut frag_bytes: usize = 0;
+        while let Ok(Some((fin, opcode, payload))) =
             read_ws_frame(&mut reader, true, WS_MAX_INCOMING_BYTES).await
         {
-            if opcode == 0x8 {
-                break;
+            match opcode {
+                0x8 => break,
+                0x9 => {
+                    let pong_ok = tokio::select! {
+                        biased;
+                        _ = wait_true(&mut shutdown_reader) => false,
+                        res = tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+                            let mut w = writer_reader.lock().await;
+                            write_ws_frame(&mut *w, 0x8A, &payload, None).await
+                        }) => matches!(res, Ok(Ok(()))),
+                    };
+                    if !pong_ok {
+                        break;
+                    }
+                }
+                0xA => {}
+                0x1 | 0x2 => {
+                    if in_fragment {
+                        break;
+                    }
+                    if !fin {
+                        in_fragment = true;
+                        frag_bytes = payload.len();
+                    }
+                }
+                0x0 => {
+                    if !in_fragment {
+                        break;
+                    }
+                    frag_bytes = frag_bytes.saturating_add(payload.len());
+                    if frag_bytes > WS_MAX_INCOMING_BYTES {
+                        break;
+                    }
+                    if fin {
+                        in_fragment = false;
+                        frag_bytes = 0;
+                    }
+                }
+                _ => break,
             }
         }
         cancelled_reader.store(true, Ordering::SeqCst);
@@ -230,6 +272,7 @@ pub async fn serve_role_stream<S>(
         .await?;
 
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await; // consume immediate first tick
 
         loop {
@@ -296,17 +339,16 @@ pub async fn serve_role_stream<S>(
     let _ = run_result;
     sub.unsubscribe();
     cancelled.store(true, Ordering::SeqCst);
-    {
-        let mut w = writer.lock().await;
+    reader_task.abort();
+    let _ = reader_task.await;
+    if let Ok(mut w) = tokio::time::timeout(Duration::from_millis(250), writer.lock()).await {
         let _ = tokio::time::timeout(
             Duration::from_millis(250),
             write_ws_frame(&mut *w, 0x88, &[], None),
         )
         .await;
-        let _ = w.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), w.shutdown()).await;
     }
-    reader_task.abort();
-    let _ = reader_task.await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -323,34 +365,49 @@ async fn deliver_snapshot<W: AsyncWrite + Unpin + Send + 'static>(
 ) -> Result<(), RoleBackendError> {
     let delivery_state = Arc::clone(delivery_state);
     let writer = Arc::clone(writer);
-    let cancelled = Arc::clone(cancelled);
+    let cancelled_cb = Arc::clone(cancelled);
     let mut shutdown_cb = shutdown.clone();
     let mut peer_cb = peer_rx.clone();
 
-    backend
-        .with_integration_snapshot(
-            principal,
-            Box::new(move |snapshot| {
-                let projection = IntegrationEvent {
-                    snapshot: Some(snapshot.clone()),
-                    ..IntegrationEvent::default()
-                };
-                Box::pin(async move {
-                    send_projection(
-                        &delivery_state,
-                        &projection,
-                        speaking,
-                        &writer,
-                        &cancelled,
-                        deadline,
-                        &mut shutdown_cb,
-                        &mut peer_cb,
-                    )
-                    .await
-                })
-            }),
-        )
-        .await
+    let fut = backend.with_integration_snapshot(
+        principal,
+        Box::new(move |snapshot| {
+            let projection = IntegrationEvent {
+                snapshot: Some(snapshot.clone()),
+                ..IntegrationEvent::default()
+            };
+            Box::pin(async move {
+                send_projection(
+                    &delivery_state,
+                    &projection,
+                    speaking,
+                    &writer,
+                    &cancelled_cb,
+                    deadline,
+                    &mut shutdown_cb,
+                    &mut peer_cb,
+                )
+                .await
+            })
+        }),
+    );
+
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => {
+            cancelled.store(true, Ordering::SeqCst);
+            Err(RoleBackendError::Cancelled)
+        }
+        _ = wait_true(shutdown) => {
+            cancelled.store(true, Ordering::SeqCst);
+            Err(RoleBackendError::Cancelled)
+        }
+        _ = wait_true(peer_rx) => {
+            cancelled.store(true, Ordering::SeqCst);
+            Err(RoleBackendError::Cancelled)
+        }
+        res = fut => res,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -368,32 +425,47 @@ async fn deliver_event<W: AsyncWrite + Unpin + Send + 'static>(
 ) -> Result<(), RoleBackendError> {
     let delivery_state = Arc::clone(delivery_state);
     let writer = Arc::clone(writer);
-    let cancelled = Arc::clone(cancelled);
+    let cancelled_cb = Arc::clone(cancelled);
     let mut shutdown_cb = shutdown.clone();
     let mut peer_cb = peer_rx.clone();
 
-    backend
-        .with_integration_event(
-            principal,
-            event,
-            Box::new(move |projection| {
-                let projection = projection.clone();
-                Box::pin(async move {
-                    send_projection(
-                        &delivery_state,
-                        &projection,
-                        speaking,
-                        &writer,
-                        &cancelled,
-                        deadline,
-                        &mut shutdown_cb,
-                        &mut peer_cb,
-                    )
-                    .await
-                })
-            }),
-        )
-        .await
+    let fut = backend.with_integration_event(
+        principal,
+        event,
+        Box::new(move |projection| {
+            let projection = projection.clone();
+            Box::pin(async move {
+                send_projection(
+                    &delivery_state,
+                    &projection,
+                    speaking,
+                    &writer,
+                    &cancelled_cb,
+                    deadline,
+                    &mut shutdown_cb,
+                    &mut peer_cb,
+                )
+                .await
+            })
+        }),
+    );
+
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => {
+            cancelled.store(true, Ordering::SeqCst);
+            Err(RoleBackendError::Cancelled)
+        }
+        _ = wait_true(shutdown) => {
+            cancelled.store(true, Ordering::SeqCst);
+            Err(RoleBackendError::Cancelled)
+        }
+        _ = wait_true(peer_rx) => {
+            cancelled.store(true, Ordering::SeqCst);
+            Err(RoleBackendError::Cancelled)
+        }
+        res = fut => res,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -410,33 +482,19 @@ async fn send_projection<W: AsyncWrite + Unpin + Send + 'static>(
     let mut state = delivery_state.lock().await;
     let is_cancelled = || cancelled.load(Ordering::SeqCst);
 
-    // Serialize into an encoded payload inside DeliveryState::send so state
-    // only advances if the synchronous/async write actually succeeds.
-    // Because DeliveryState::send takes a synchronous FnMut callback, we drive
-    // it with an async write by encoding first, writing, and committing state
-    // only on write success.
-    enum Staged {
-        Ready(String),
-        TooLarge,
-    }
-    let stage = state.send(projection, want_speaking, is_cancelled, |msg| {
-        let json = event_to_protojson(msg);
-        if json.len() > MAX_MESSAGE_BYTES {
-            return Err(Staged::TooLarge);
-        }
-        Err(Staged::Ready(json))
-    });
-    let encoded = match stage {
-        Ok(()) => return Ok(()), // suppressed unchanged snapshot or empty projection
+    let prepared = match state.prepare(projection, want_speaking, is_cancelled) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(()), // suppressed unchanged snapshot or empty projection
         Err(noxa_integrationevents::Error::Cancelled) => return Err(RoleBackendError::Cancelled),
         Err(noxa_integrationevents::Error::ResponseTooLarge) => {
             return Err(RoleBackendError::ResponseTooLarge);
         }
-        Err(noxa_integrationevents::Error::Deliver(Staged::TooLarge)) => {
-            return Err(RoleBackendError::ResponseTooLarge);
-        }
-        Err(noxa_integrationevents::Error::Deliver(Staged::Ready(json))) => json,
+        Err(noxa_integrationevents::Error::Deliver(())) => unreachable!(),
     };
+    let encoded = event_to_protojson(prepared.event());
+    if encoded.len() > MAX_MESSAGE_BYTES {
+        return Err(RoleBackendError::ResponseTooLarge);
+    }
 
     let write_deadline = (tokio::time::Instant::now() + WS_WRITE_TIMEOUT).min(deadline);
     let mut w = writer.lock().await;
@@ -456,12 +514,12 @@ async fn send_projection<W: AsyncWrite + Unpin + Send + 'static>(
         }
     };
     if let Err(err) = write_res {
-        let _ = w.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), w.shutdown()).await;
         return Err(err);
     }
 
-    // Write succeeded — advance DeliveryState's sequence & baseline now.
-    let _ = state.send(projection, want_speaking, || false, |_| Ok::<(), ()>(()));
+    // Write succeeded — advance DeliveryState's sequence & baseline in O(1).
+    state.commit(prepared);
     Ok(())
 }
 

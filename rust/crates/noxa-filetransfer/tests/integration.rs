@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{Method, Request, StatusCode};
+use http_body_util::BodyExt as _;
 use noxa_filetransfer::*;
 use noxa_store::FileRecord;
 use noxa_traffic::Counter;
@@ -1133,7 +1134,6 @@ async fn links_security_range_symlink_generation_and_access_guard() {
         .unwrap();
     let res = reg.serve_http_request(&req).await;
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(res.body().as_ref(), b"123");
     assert_eq!(
         res.headers().get("cache-control").unwrap(),
         "private, no-store"
@@ -1141,6 +1141,10 @@ async fn links_security_range_symlink_generation_and_access_guard() {
     assert_eq!(
         res.headers().get("content-security-policy").unwrap(),
         "default-src 'none'; sandbox"
+    );
+    assert_eq!(
+        res.headers().get("content-type").unwrap(),
+        "text/plain; charset=utf-8"
     );
     assert!(
         res.headers()
@@ -1150,6 +1154,8 @@ async fn links_security_range_symlink_generation_and_access_guard() {
             .unwrap()
             .starts_with("attachment;")
     );
+    let range_bytes = res.into_body().collect_bytes().await.unwrap();
+    assert_eq!(range_bytes.as_ref(), b"123");
 
     // Malformed / uppercase / POST rejected
     for bad in [
@@ -1211,7 +1217,9 @@ async fn links_security_range_symlink_generation_and_access_guard() {
     assert!(denied.headers().get("last-modified").is_none());
     assert_eq!(seen.lock().unwrap().as_slice(), &["docs/sub"]);
 
-    // Allow first 2 guard calls (header + 1 chunk), deny 3rd -> truncated body
+    // Allow first 2 guard calls (header + 1 chunk), deny 3rd -> first chunk
+    // streams, then stream terminates with AccessRevoked error (never truncated
+    // clean EOF with mismatched Content-Length).
     allow.store(true, Ordering::SeqCst);
     calls.store(0, Ordering::SeqCst);
     reg.set_access_guard(Some(Arc::new(CountingLinkGuard {
@@ -1222,7 +1230,12 @@ async fn links_security_range_symlink_generation_and_access_guard() {
     })));
     let partial = reg.serve_http_request(&req_bound).await;
     assert_eq!(partial.status(), StatusCode::OK);
-    assert_eq!(partial.body().len(), 32 * 1024);
+    let mut body = partial.into_body();
+    let first_chunk = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(first_chunk.len(), 32 * 1024);
+    let second_frame = body.frame().await.unwrap();
+    assert!(second_frame.unwrap_err().is_access_revoked());
+    drop(body);
 
     // Replaced file at same path is retired and returns 404
     reg.set_access_guard(None);
@@ -1609,4 +1622,502 @@ fn quota_overflow_and_link_expiry_and_per_principal_cap() {
     let (t2, _) = reg2.create("7/f.txt", "f.txt").unwrap();
     assert_ne!(t1, t2);
     assert_eq!(reg2.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Adversarial review regression tests (C1, C2, H2, H3, H4, M2, M3, L2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn c1_stalled_download_times_out_frees_slot_and_close_does_not_deadlock() {
+    let dir = TempDir::new("c1-stalled-dl");
+    let store = FakeFileStore::new();
+    let (addr, srv, handle) = start_plain_server(
+        Arc::clone(&store),
+        Config {
+            root_dir: dir.path().clone(),
+            max_connections: 2,
+            ..Config::default()
+        },
+    )
+    .await;
+
+    // 16 MiB file exceeds loopback TCP send + recv buffers so a zero-read peer stalls writes.
+    let big_size = 16usize << 20;
+    let payload = vec![b'Z'; big_size];
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    fs::write(dir.path().join("7/huge.bin"), &payload).unwrap();
+    store
+        .add_file(FileRecord {
+            id: 0,
+            channel_id: 7,
+            folder: String::new(),
+            name: "huge.bin".into(),
+            size: big_size as i64,
+            sha256: sha256_hex(&payload),
+            uploader: "uid-1".into(),
+            encrypted: false,
+            uploaded_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+
+    // Part A: bound download against a zero-read TCP peer hits the 5s write
+    // timeout, skips status/shutdown hang, and frees its connection slot.
+    let bound_ctx = RequestContext::new().with_principal(Principal {
+        user_id: 1,
+        session_id: "stalled".into(),
+    });
+    let (id1, tok1) = srv
+        .init_download(&bound_ctx, 7, "", "huge.bin")
+        .await
+        .unwrap();
+    let mut stalled_peer = TcpStream::connect(addr).await.unwrap();
+    write_json_async(
+        &mut stalled_peer,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok1,
+            transfer_id: id1,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    // Wait until the server has accepted and started serving the stalled download.
+    let accept_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while srv.accepted_count() == 0 && tokio::time::Instant::now() < accept_dl {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(srv.accepted_count(), 1);
+
+    // Never read from `stalled_peer`: wait for server 5s write timeout to free slot.
+    let stall_start = tokio::time::Instant::now();
+    let deadline = stall_start + Duration::from_secs(12);
+    while srv.accepted_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        srv.accepted_count(),
+        0,
+        "stalled zero-read TCP peer failed to release connection slot after timeout"
+    );
+    assert!(
+        stall_start.elapsed() >= Duration::from_secs(4),
+        "expected 5s write timeout, elapsed={:?}",
+        stall_start.elapsed()
+    );
+    drop(stalled_peer);
+
+    // Part B: active stalled download is cancelled immediately on Server::close()
+    // without waiting for status/shutdown timeouts.
+    let (id2, tok2) = srv
+        .init_download(&bound_ctx, 7, "", "huge.bin")
+        .await
+        .unwrap();
+    let mut stalled_peer2 = TcpStream::connect(addr).await.unwrap();
+    write_json_async(
+        &mut stalled_peer2,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok2,
+            transfer_id: id2,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let wait_accept = tokio::time::Instant::now() + Duration::from_secs(2);
+    while srv.accepted_count() == 0 && tokio::time::Instant::now() < wait_accept {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(srv.accepted_count(), 1);
+
+    let close_start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), srv.close())
+        .await
+        .expect("Server::close() deadlocked on stalled zero-read peer");
+    assert!(
+        close_start.elapsed() < Duration::from_secs(2),
+        "close took {:?}",
+        close_start.elapsed()
+    );
+    drop(stalled_peer2);
+    handle.await.unwrap();
+    assert_eq!(srv.accepted_count(), 0);
+}
+
+#[tokio::test]
+async fn c2_links_stream_chunks_sniff_content_type_and_abort_cleanly_on_channel_revocation() {
+    let dir = TempDir::new("c2-stream");
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    // 256 KiB (8 × 32 KiB chunks) starting with PNG magic bytes, no file extension.
+    let mut data = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    data.resize(256 * 1024, b'p');
+    fs::write(dir.path().join("7/image_no_ext"), &data).unwrap();
+
+    let reg = Arc::new(LinkRegistry::new(dir.path()));
+    let (tok, _) = reg.create("7/image_no_ext", "image_no_ext").unwrap();
+
+    // 1. Full chunked streaming delivery holds ActiveLinkGuard until drained.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/dl/{tok}"))
+        .body(())
+        .unwrap();
+    let res = reg.serve_http_request(&req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("content-type").unwrap(), "image/png");
+    assert_eq!(
+        res.headers().get("content-length").unwrap(),
+        &(data.len().to_string())
+    );
+    assert_eq!(reg.active_downloads(), 1);
+
+    let mut body = res.into_body();
+    let mut chunks = 0usize;
+    let mut collected = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let chunk = frame_res.unwrap().into_data().unwrap();
+        assert!(chunk.len() <= 32 * 1024);
+        chunks += 1;
+        collected.extend_from_slice(&chunk);
+    }
+    assert_eq!(chunks, 8);
+    assert_eq!(collected, data);
+    drop(body);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while reg.active_downloads() > 0 && tokio::time::Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(reg.active_downloads(), 0);
+
+    // 2. Mid-download channel revocation aborts stream with an error (never clean EOF).
+    let res2 = reg.serve_http_request(&req).await;
+    assert_eq!(res2.status(), StatusCode::OK);
+    let mut body2 = res2.into_body();
+    let first = body2.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(first.len(), 32 * 1024);
+
+    reg.revoke_channel(7).await;
+
+    let mut saw_err = false;
+    while let Some(frame_res) = body2.frame().await {
+        if let Err(err) = frame_res {
+            assert!(err.is_access_revoked() || err.is_interrupted(), "got {err}");
+            saw_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_err,
+        "mid-download revocation must terminate stream with error"
+    );
+    drop(body2);
+}
+
+#[tokio::test]
+async fn h2_link_channel_cleans_paths_and_create_bound_rejects_traversal_and_absolute() {
+    assert_eq!(link_channel("1/../2/secret.txt"), "2");
+    assert_eq!(link_channel(".//2/secret.txt"), "2");
+    assert_eq!(link_channel("./7//docs/./a.txt"), "7");
+    assert_eq!(link_channel("/2/secret.txt"), "");
+    assert_eq!(link_channel("../2/secret.txt"), "");
+
+    let dir = TempDir::new("h2-link-path");
+    fs::create_dir_all(dir.path().join("1")).unwrap();
+    fs::create_dir_all(dir.path().join("2")).unwrap();
+    fs::write(dir.path().join("2/secret.txt"), b"top-secret").unwrap();
+
+    let reg = Arc::new(LinkRegistry::new(dir.path()));
+
+    // create_bound must reject `..`, empty, and absolute paths
+    for bad in ["1/../2/secret.txt", "../2/secret.txt", "/2/secret.txt", ""] {
+        let err = reg
+            .create_bound(bad, "secret.txt", None, 2, "")
+            .unwrap_err();
+        assert!(
+            err.is_invalid_name(),
+            "expected invalid_name for {bad:?}, got {err}"
+        );
+    }
+
+    // `.//2/secret.txt` is cleaned to `2/secret.txt` and revoked by `revoke_channel(2)`
+    let (tok, _) = reg
+        .create_bound(".//2/secret.txt", "secret.txt", None, 2, "")
+        .unwrap();
+    assert!(reg.contains_token(&tok));
+    reg.revoke_channel(2).await;
+    assert!(!reg.contains_token(&tok));
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/dl/{tok}"))
+        .body(())
+        .unwrap();
+    assert_eq!(
+        reg.serve_http_request(&req).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn h3_init_resumable_upload_rejects_negative_and_min_sizes_before_tracking_partials() {
+    let dir = TempDir::new("h3-neg-size");
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            channel_quota_mb: 1,
+            user_quota_mb: 1,
+            max_size_mb: 1,
+            ..Config::default()
+        },
+        FakeFileStore::new(),
+    );
+    let ctx = RequestContext::new();
+    let sum = sha256_hex(b"dummy");
+
+    for bad_size in [-1i64, i64::MIN, -10_000_000, 0, (2 << 20)] {
+        let err = srv
+            .init_resumable_upload(&ctx, 7, "", "bad.bin", bad_size, "uid-1", 1, &sum)
+            .await
+            .unwrap_err();
+        assert!(err.is_too_large(), "size={bad_size} got {err}");
+        assert_eq!(srv.partial_count(), 0, "size={bad_size} polluted partials");
+    }
+
+    // Also verify invalid creatable_name (e.g. `.v1`) never pollutes partials
+    let err = srv
+        .init_resumable_upload(&ctx, 7, "", "file.txt.v1", 100, "uid-1", 1, &sum)
+        .await
+        .unwrap_err();
+    assert!(err.is_invalid_name());
+    assert_eq!(srv.partial_count(), 0);
+}
+
+#[tokio::test]
+async fn h4_delete_folder_revokes_and_awaits_active_resumable_upload_preventing_resurrection() {
+    let dir = TempDir::new("h4-del-folder");
+    let store = FakeFileStore::new();
+    let (addr, srv, handle) = start_plain_server(
+        Arc::clone(&store),
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+    )
+    .await;
+
+    let content: Vec<u8> = b"0123456789abcdef".repeat(8192); // 128 KiB
+    let sum = sha256_hex(&content);
+    let ctx = RequestContext::new();
+
+    let (id, tok, offset, resumable) = srv
+        .init_resumable_upload(
+            &ctx,
+            7,
+            "temp",
+            "race.bin",
+            content.len() as i64,
+            "uid-1",
+            0,
+            &sum,
+        )
+        .await
+        .unwrap();
+    assert!(resumable && offset == 0);
+
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    write_json_async(
+        &mut conn,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok,
+            transfer_id: id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    // Send first chunk so the partial file is created on disk and upload is actively held
+    send_chunks(&mut conn, &content[..CHUNK_SIZE]).await;
+
+    let rel = resumable_partial_path(7, "temp", "race.bin", "uid-1", content.len() as i64, &sum);
+    let partial_abs = dir.path().join(&rel);
+    let wait_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < wait_dl {
+        if srv.partial_in_use(&rel)
+            && fs::metadata(&partial_abs).is_ok_and(|m| m.len() >= CHUNK_SIZE as u64)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(srv.partial_in_use(&rel));
+
+    // Delete the folder while the upload is active; concurrently client tries to finish upload
+    let srv_del = Arc::clone(&srv);
+    let del_task = tokio::spawn(async move { srv_del.delete_folder(7, "temp").await });
+
+    // Try sending remaining chunks + digest after short yield
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = write_frame_async(&mut conn, FRAME_CHUNK, &content[CHUNK_SIZE..2 * CHUNK_SIZE]).await;
+    let _ = write_json_async(
+        &mut conn,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: sum.clone(),
+        },
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), del_task)
+        .await
+        .expect("delete_folder timed out waiting for active transfer")
+        .unwrap()
+        .unwrap();
+
+    // Ensure the upload did NOT commit or resurrect the folder/partial
+    assert!(
+        !dir.path().join("7/temp").exists(),
+        "folder resurrected on disk"
+    );
+    assert!(!partial_abs.exists(), "partial survived folder deletion");
+    assert_eq!(srv.partial_count(), 0);
+    assert!(store.list_files(7, "temp").await.unwrap().is_empty());
+
+    srv.close().await;
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn m2_move_file_preserves_name_aliases_existing_file_after_rollback() {
+    let dir = TempDir::new("m2-alias");
+    let store = FakeFileStore::new();
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+        Arc::clone(&store),
+    );
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    fs::write(dir.path().join("7/src.txt"), b"hello").unwrap();
+    store
+        .add_file(FileRecord {
+            id: 0,
+            channel_id: 7,
+            folder: String::new(),
+            name: "src.txt".into(),
+            size: 5,
+            sha256: sha256_hex(b"hello"),
+            uploader: "uid-1".into(),
+            encrypted: false,
+            uploaded_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+
+    srv.set_move_blob_hook(Some(Arc::new(|_root, _old, _new| {
+        Err(Error::NameAliasesExistingFile)
+    })));
+    let err = srv
+        .move_file(&RequestContext::new(), 7, "", "src.txt", 7, "", "SRC.TXT")
+        .await
+        .unwrap_err();
+    assert!(
+        err.is_name_aliases_existing_file(),
+        "expected NameAliasesExistingFile, got {err}"
+    );
+    // Verify DB metadata was rolled back cleanly to original name
+    assert!(store.get_file(7, "", "src.txt").await.is_ok());
+    assert!(store.get_file(7, "", "SRC.TXT").await.is_err());
+}
+
+#[tokio::test]
+async fn m3_ipv6_zone_id_does_not_bypass_preauth_per_source_limit() {
+    let dir = TempDir::new("m3-v6-zone");
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            max_connections: 64,
+            ..Config::default()
+        },
+        FakeFileStore::new(),
+    );
+
+    let mut handles = Vec::new();
+    let mut clients = Vec::new();
+    for i in 0..MAX_PREAUTH_PER_SOURCE {
+        let (client, server) = tokio::io::duplex(1024);
+        clients.push(client);
+        let s = Arc::clone(&srv);
+        let remote = format!("[fe80::1%eth0]:{}", 40_000 + i);
+        handles.push(tokio::spawn(async move {
+            s.serve_external_conn(server, &remote).await
+        }));
+    }
+
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while srv.accepted_count() < MAX_PREAUTH_PER_SOURCE && tokio::time::Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(srv.accepted_count(), MAX_PREAUTH_PER_SOURCE);
+
+    // Next connection from same IPv6 /64 with a zone ID and different port MUST be rejected
+    let (_c_over, s_over) = tokio::io::duplex(1024);
+    let err = srv
+        .serve_external_conn(s_over, "[fe80::2%eth0]:49999")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::ConnectionRejected), "got {err}");
+
+    srv.close().await;
+    drop(clients);
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
+#[tokio::test]
+async fn l2_parse_listen_port_and_tls_start_failure_reset() {
+    // Valid addresses
+    assert_eq!(parse_listen_port(":12336").unwrap(), 12336);
+    assert_eq!(parse_listen_port("127.0.0.1:0").unwrap(), 0);
+    assert_eq!(parse_listen_port("[::1]:12336").unwrap(), 12336);
+    assert_eq!(parse_listen_port("[2001:db8::1]:8080").unwrap(), 8080);
+
+    // Bare IPv6 literals without brackets MUST be rejected (matching Go net.SplitHostPort)
+    for bad in [
+        "::1",
+        "2001:db8::8080",
+        "[::1]",
+        "127.0.0.1",
+        "127.0.0.1:abc",
+    ] {
+        assert!(
+            parse_listen_port(bad).is_err(),
+            "expected parse_listen_port({bad:?}) to fail"
+        );
+    }
+
+    // TLS cert setup failure in Server::start must reset `started = false`
+    let dir = TempDir::new("l2-tls-reset");
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            addr: "127.0.0.1:0".into(),
+            tls_enabled: true,
+            cert: None,
+            ..Config::default()
+        },
+        FakeFileStore::new(),
+    );
+    let err1 = srv.start(None).await.unwrap_err().to_string();
+    assert!(err1.contains("TLS enabled without certificate"), "{err1}");
+    let err2 = srv.start(None).await.unwrap_err().to_string();
+    assert!(
+        err2.contains("TLS enabled without certificate"),
+        "expected reset started flag, got: {err2}"
+    );
 }

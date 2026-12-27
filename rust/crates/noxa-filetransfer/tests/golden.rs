@@ -458,13 +458,16 @@ fn golden() {
                     }
                     let req = builder.body(()).unwrap();
                     let res = rt.block_on(links.serve_http_request(&req));
+                    let status = res.status().as_u16();
                     let cc = res
                         .headers()
                         .get("cache-control")
                         .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
-                    let body = std::str::from_utf8(res.body()).unwrap().trim();
-                    format!("link\t{label}\t{}\t{cc}\t{body}", res.status().as_u16())
+                        .unwrap_or("")
+                        .to_owned();
+                    let body_bytes = rt.block_on(res.into_body().collect_bytes()).unwrap();
+                    let body = std::str::from_utf8(&body_bytes).unwrap().trim();
+                    format!("link\t{label}\t{status}\t{cc}\t{body}")
                 }
             },
             other => panic!("line {}: unknown kind {other}", idx + 1),

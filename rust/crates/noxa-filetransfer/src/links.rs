@@ -1,12 +1,15 @@
 //! Expiring download links (`/dl/<token>`) with capability confinement,
-//! file-generation identity pinning, Range support, and per-chunk `AccessGuard`
-//! re-authorization (port of `links.go` and `link_authorization.go`).
+//! file-generation identity pinning, Range support, streaming HTTP body
+//! delivery, and per-chunk `AccessGuard` re-authorization (port of `links.go`
+//! and `link_authorization.go`).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -16,8 +19,10 @@ use http::header::{
     X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use http_body::{Body, Frame, SizeHint};
 use time::OffsetDateTime;
-use tokio::sync::{RwLock, watch};
+use tokio::io::AsyncReadExt as _;
+use tokio::sync::{RwLock, mpsc, watch};
 
 use crate::authorization::{AccessGuard, Principal, RequestContext};
 use crate::error::Error;
@@ -43,11 +48,134 @@ pub const LINK_MIN_READ_RATE: u64 = 64 << 10;
 /// Body chunk size for guarded link streaming (32 KiB, matching Go's `io.Copy`).
 const LINK_BODY_CHUNK_SIZE: usize = 32 * 1024;
 
+/// Bounded in-flight chunk queue depth per streaming download response.
+const LINK_STREAM_BUFFER_CHUNKS: usize = 2;
+
 /// Clock override for deterministic link expiry tests.
 pub type LinkClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 /// Token generator override for deterministic collision tests.
 pub type TokenGenerator = Arc<dyn Fn() -> Result<String, Error> + Send + Sync>;
+
+/// Streaming HTTP response body returned by [`LinkRegistry::serve_http_request`].
+///
+/// Holds [`ActiveLinkGuard`] for the full network transfer, reads 32 KiB chunks
+/// off Tokio worker threads with bounded backpressure, and terminates with an
+/// [`Error`] (rather than clean EOF with truncated framing) if access is
+/// revoked or an I/O error occurs mid-download.
+pub struct LinkBody {
+    kind: LinkBodyKind,
+}
+
+enum LinkBodyKind {
+    Static(Option<Bytes>),
+    Stream {
+        rx: mpsc::Receiver<Result<Bytes, Error>>,
+        cancel_rx: watch::Receiver<bool>,
+        remaining: u64,
+        failed: bool,
+        _guard: Arc<ActiveLinkGuard>,
+    },
+}
+
+impl LinkBody {
+    fn from_static(bytes: &'static [u8]) -> Self {
+        Self {
+            kind: LinkBodyKind::Static((!bytes.is_empty()).then(|| Bytes::from_static(bytes))),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            kind: LinkBodyKind::Static(None),
+        }
+    }
+
+    /// Collects all remaining body frames into a single [`Bytes`] buffer,
+    /// returning the stream error if delivery was aborted or revoked.
+    pub async fn collect_bytes(mut self) -> Result<Bytes, Error> {
+        let mut out = Vec::new();
+        loop {
+            let next = std::future::poll_fn(|cx| Pin::new(&mut self).poll_frame(cx)).await;
+            match next {
+                None => return Ok(Bytes::from(out)),
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        out.extend_from_slice(&data);
+                    }
+                }
+                Some(Err(err)) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Body for LinkBody {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match &mut self.kind {
+            LinkBodyKind::Static(opt) => Poll::Ready(opt.take().map(|b| Ok(Frame::data(b)))),
+            LinkBodyKind::Stream {
+                rx,
+                cancel_rx,
+                remaining,
+                failed,
+                ..
+            } => {
+                if *failed {
+                    return Poll::Ready(None);
+                }
+                if *remaining > 0 && *cancel_rx.borrow() {
+                    *failed = true;
+                    return Poll::Ready(Some(Err(Error::AccessRevoked)));
+                }
+                match rx.poll_recv(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        *remaining = remaining.saturating_sub(chunk.len() as u64);
+                        Poll::Ready(Some(Ok(Frame::data(chunk))))
+                    }
+                    Poll::Ready(Some(Err(err))) => {
+                        *failed = true;
+                        Poll::Ready(Some(Err(err)))
+                    }
+                    Poll::Ready(None) => {
+                        if *remaining > 0 {
+                            *failed = true;
+                            Poll::Ready(Some(Err(Error::Interrupted(
+                                "download stream ended early".into(),
+                            ))))
+                        } else {
+                            Poll::Ready(None)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.kind {
+            LinkBodyKind::Static(opt) => opt.is_none(),
+            LinkBodyKind::Stream {
+                remaining, failed, ..
+            } => *failed || *remaining == 0,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.kind {
+            LinkBodyKind::Static(Some(b)) => SizeHint::with_exact(b.len() as u64),
+            LinkBodyKind::Static(None) => SizeHint::with_exact(0),
+            LinkBodyKind::Stream { remaining, .. } => SizeHint::with_exact(*remaining),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct LinkEntry {
@@ -142,6 +270,16 @@ impl LinkRegistry {
             .len()
     }
 
+    /// Returns the number of active streaming downloads currently in flight.
+    #[must_use]
+    pub fn active_downloads(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .len()
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -164,7 +302,8 @@ impl LinkRegistry {
         if is_encrypted_attachment(name) {
             return Err(Error::EncryptedAttachment);
         }
-        let channel = link_channel(path);
+        let clean_path = validate_link_rel_path(path)?;
+        let channel = link_channel(&clean_path);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.revoked_channels.contains(&channel) {
             return Err(Error::ChannelDeleted(None));
@@ -172,7 +311,7 @@ impl LinkRegistry {
         let root = BlobRoot::open_existing(&self.root_dir)
             .map_err(|_| Error::other("file not found on disk"))?;
         let file = root
-            .open_regular_blob(path)
+            .open_regular_blob(&clean_path)
             .map_err(|_| Error::other("file not found on disk"))?;
         let identity = Arc::new(
             FileIdentity::from_file(&file).map_err(|_| Error::other("file not found on disk"))?,
@@ -213,7 +352,7 @@ impl LinkRegistry {
                     principal,
                     scope,
                     folder: folder.to_owned(),
-                    path: path.to_owned(),
+                    path: clean_path,
                     name: name.to_owned(),
                     expires,
                     identity,
@@ -325,10 +464,11 @@ impl LinkRegistry {
         LINK_WRITE_GRACE + Duration::from_secs(file_size / LINK_MIN_READ_RATE)
     }
 
-    /// Serves `GET /dl/<token>` with security headers, `Content-Disposition`,
+    /// Serves `GET /dl/<token>` as a true streaming [`LinkBody`] response with
+    /// security headers, `Content-Type` detection, `Content-Disposition`,
     /// optional single-range `Range: bytes=start-end` support, file generation
-    /// verification, and per-chunk `AccessGuard` checks.
-    pub async fn serve_http_request<B>(self: &Arc<Self>, req: &Request<B>) -> Response<Bytes> {
+    /// verification, and per-chunk `AccessGuard` re-authorization.
+    pub async fn serve_http_request<B>(self: &Arc<Self>, req: &Request<B>) -> Response<LinkBody> {
         let mut base_headers = HeaderMap::new();
         set_link_security_headers(&mut base_headers);
 
@@ -349,27 +489,33 @@ impl LinkRegistry {
                 base_headers,
             );
         };
+        let token_owned = token.to_owned();
 
-        let Some(opened) = self.open_active(token) else {
-            return text_response(
-                StatusCode::NOT_FOUND,
-                "unknown or expired link\n",
-                base_headers,
-            );
-        };
+        // Offload open, generation check, metadata, and Content-Type sniffing
+        // onto Tokio's blocking thread pool.
+        let reg_open = Arc::clone(self);
+        let tok_open = token_owned.clone();
+        let opened =
+            match tokio::task::spawn_blocking(move || reg_open.open_active(&tok_open)).await {
+                Ok(Some(o)) => o,
+                _ => {
+                    return text_response(
+                        StatusCode::NOT_FOUND,
+                        "unknown or expired link\n",
+                        base_headers,
+                    );
+                }
+            };
         let OpenedActiveLink {
             entry,
-            mut file,
-            guard: _active_guard,
+            file,
+            guard: active_guard,
             cancel_rx,
             access_guard: guard_opt,
+            total_size,
+            mod_time,
+            content_type,
         } = opened;
-
-        let Ok(meta) = file.metadata() else {
-            return text_response(StatusCode::NOT_FOUND, "file not found\n", base_headers);
-        };
-        let total_size = meta.len();
-        let mod_time = meta.modified().unwrap_or(UNIX_EPOCH);
 
         // Parse optional Range header (`bytes=start-end`).
         let (status, start, len) = match parse_range_header(req.headers(), total_size) {
@@ -389,9 +535,12 @@ impl LinkRegistry {
         };
 
         // Check AccessGuard before committing headers so denied links never leak
-        // Content-Disposition or Last-Modified metadata.
+        // Content-Disposition, Content-Type, or Last-Modified metadata.
         if let Some(ref guard) = guard_opt
-            && self.check_link_access(token, &entry, guard).await.is_err()
+            && self
+                .check_link_access(&token_owned, &entry, guard)
+                .await
+                .is_err()
         {
             return text_response(
                 StatusCode::NOT_FOUND,
@@ -399,44 +548,139 @@ impl LinkRegistry {
                 base_headers,
             );
         }
-
-        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        if *cancel_rx.borrow() {
             return text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "download unavailable\n",
+                StatusCode::NOT_FOUND,
+                "unknown or expired link\n",
                 base_headers,
             );
         }
 
-        let mut body = Vec::with_capacity(usize::try_from(len).unwrap_or(0).min(1 << 20));
-        let mut remaining = len;
-        let mut buf = vec![0u8; LINK_BODY_CHUNK_SIZE];
-        while remaining > 0 {
-            if *cancel_rx.borrow() {
-                break;
-            }
-            let want = usize::try_from(remaining)
-                .unwrap_or(buf.len())
-                .min(buf.len());
-            let n = match file.read(&mut buf[..want]) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            if let Some(ref guard) = guard_opt
-                && self.check_link_access(token, &entry, guard).await.is_err()
+        let file =
+            match tokio::task::spawn_blocking(move || -> Result<std::fs::File, std::io::Error> {
+                let mut f = file;
+                f.seek(SeekFrom::Start(start))?;
+                Ok(f)
+            })
+            .await
             {
-                break;
-            }
-            body.extend_from_slice(&buf[..n]);
-            remaining -= n as u64;
-        }
+                Ok(Ok(f)) => f,
+                _ => {
+                    return text_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "download unavailable\n",
+                        base_headers,
+                    );
+                }
+            };
 
-        let mut res = Response::new(Bytes::from(body));
+        let body = if len == 0 {
+            drop(file);
+            drop(active_guard);
+            LinkBody::empty()
+        } else {
+            let (tx, rx) = mpsc::channel::<Result<Bytes, Error>>(LINK_STREAM_BUFFER_CHUNKS);
+            let shared_guard = Arc::new(active_guard);
+            let body_guard = Arc::clone(&shared_guard);
+            let body_cancel = cancel_rx.clone();
+            let registry = Arc::clone(self);
+            let entry_stream = entry.clone();
+            let token_stream = token_owned;
+
+            tokio::spawn(async move {
+                let _guard = shared_guard;
+                let mut file = tokio::fs::File::from_std(file);
+                let mut cancel_rx = cancel_rx;
+                let mut remaining = len;
+                let mut buf = vec![0u8; LINK_BODY_CHUNK_SIZE];
+
+                while remaining > 0 {
+                    let permit = tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        _ = wait_true(&mut cancel_rx) => {
+                            let _ = tx.try_send(Err(Error::AccessRevoked));
+                            return;
+                        }
+                        res = tx.reserve() => match res {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        }
+                    };
+
+                    if *cancel_rx.borrow() {
+                        permit.send(Err(Error::AccessRevoked));
+                        return;
+                    }
+
+                    if let Some(ref guard) = guard_opt {
+                        let auth = tokio::select! {
+                            biased;
+                            _ = tx.closed() => return,
+                            _ = wait_true(&mut cancel_rx) => Err(Error::AccessRevoked),
+                            res = registry.check_link_access(&token_stream, &entry_stream, guard) => res,
+                        };
+                        if let Err(err) = auth {
+                            permit.send(Err(err));
+                            return;
+                        }
+                    }
+
+                    let want = usize::try_from(remaining)
+                        .unwrap_or(buf.len())
+                        .min(buf.len());
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        _ = wait_true(&mut cancel_rx) => {
+                            permit.send(Err(Error::AccessRevoked));
+                            return;
+                        }
+                        res = file.read(&mut buf[..want]) => res,
+                    };
+                    let n = match read_res {
+                        Ok(0) => {
+                            permit.send(Err(Error::Interrupted(
+                                "unexpected EOF reading linked file".into(),
+                            )));
+                            return;
+                        }
+                        Ok(n) => n,
+                        Err(e) => {
+                            permit.send(Err(Error::Io(e)));
+                            return;
+                        }
+                    };
+
+                    if *cancel_rx.borrow() {
+                        permit.send(Err(Error::AccessRevoked));
+                        return;
+                    }
+
+                    permit.send(Ok(Bytes::copy_from_slice(&buf[..n])));
+                    remaining -= n as u64;
+                }
+            });
+
+            LinkBody {
+                kind: LinkBodyKind::Stream {
+                    rx,
+                    cancel_rx: body_cancel,
+                    remaining: len,
+                    failed: false,
+                    _guard: body_guard,
+                },
+            }
+        };
+
+        let mut res = Response::new(body);
         *res.status_mut() = status;
         *res.headers_mut() = base_headers;
         res.headers_mut()
             .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Ok(ct) = HeaderValue::from_str(&content_type) {
+            res.headers_mut().insert(CONTENT_TYPE, ct);
+        }
         if let Ok(disp) = HeaderValue::from_str(&format_content_disposition(&entry.name)) {
             res.headers_mut().insert(CONTENT_DISPOSITION, disp);
         }
@@ -468,7 +712,7 @@ impl LinkRegistry {
             return None;
         }
         let root = BlobRoot::open_existing(&self.root_dir).ok()?;
-        let file = root.open_regular_blob(&entry.path).ok()?;
+        let mut file = root.open_regular_blob(&entry.path).ok()?;
         let opened_id = FileIdentity::from_file(&file).ok();
         if opened_id
             .as_ref()
@@ -477,6 +721,11 @@ impl LinkRegistry {
             st.links.remove(token);
             return None;
         }
+        let meta = file.metadata().ok()?;
+        let total_size = meta.len();
+        let mod_time = meta.modified().unwrap_or(UNIX_EPOCH);
+        let content_type = detect_content_type(&entry.name, &mut file);
+
         let id = self.next_active_id.fetch_add(1, Ordering::SeqCst);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         st.active.insert(
@@ -500,6 +749,9 @@ impl LinkRegistry {
             },
             cancel_rx,
             access_guard,
+            total_size,
+            mod_time,
+            content_type,
         })
     }
 }
@@ -510,6 +762,9 @@ struct OpenedActiveLink {
     guard: ActiveLinkGuard,
     cancel_rx: watch::Receiver<bool>,
     access_guard: Option<Arc<dyn AccessGuard>>,
+    total_size: u64,
+    mod_time: SystemTime,
+    content_type: String,
 }
 
 struct ActiveLinkGuard {
@@ -555,23 +810,83 @@ fn text_response(
     status: StatusCode,
     body: &'static str,
     mut headers: HeaderMap,
-) -> Response<Bytes> {
+) -> Response<LinkBody> {
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    let mut res = Response::new(Bytes::from_static(body.as_bytes()));
+    let mut res = Response::new(LinkBody::from_static(body.as_bytes()));
     *res.status_mut() = status;
     *res.headers_mut() = headers;
     res
 }
 
-/// Extracts the channel ID prefix of a relative blob path.
+/// Lexically cleans a path using forward slashes (matching Go `filepath.Clean`).
+fn clean_lexical_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let is_abs = normalized.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last()
+                    && last != ".."
+                {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Validates and canonicalizes a relative blob path for [`LinkRegistry::create_bound`],
+/// rejecting empty, absolute, or `..`-containing paths.
+fn validate_link_rel_path(path: &str) -> Result<String, Error> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || Path::new(path).is_absolute()
+    {
+        return Err(Error::invalid_name(format!("{path:?}")));
+    }
+    let normalized = path.replace('\\', "/");
+    if normalized.split('/').any(|seg| seg == "..") {
+        return Err(Error::invalid_name(format!("{path:?}")));
+    }
+    let clean = clean_lexical_path(&normalized);
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.starts_with('/')
+        || clean.starts_with("../")
+    {
+        return Err(Error::invalid_name(format!("{path:?}")));
+    }
+    Ok(clean)
+}
+
+/// Extracts the channel ID prefix of a relative blob path after lexical
+/// cleaning (matching Go `filepath.Clean`).
 #[must_use]
 pub fn link_channel(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    let clean = normalized.trim_start_matches("./");
-    if clean.is_empty() || clean == "." || clean.starts_with('/') {
+    let clean = clean_lexical_path(path);
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.starts_with('/')
+        || clean.starts_with("../")
+    {
         return String::new();
     }
     clean.split('/').next().unwrap_or("").to_owned()
@@ -619,6 +934,95 @@ pub fn format_content_disposition(name: &str) -> String {
             }
         }
         format!("attachment; filename*=utf-8''{encoded}")
+    }
+}
+
+/// Determines `Content-Type` matching Go's `http.ServeContent`: filename
+/// extension lookup first, falling back to sniffing up to 512 bytes.
+fn detect_content_type(name: &str, file: &mut std::fs::File) -> String {
+    if let Some(ct) = content_type_by_extension(name) {
+        return ct.to_owned();
+    }
+    let mut head = [0u8; 512];
+    let n = file.read(&mut head).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    sniff_content_type(&head[..n]).to_owned()
+}
+
+fn content_type_by_extension(name: &str) -> Option<&'static str> {
+    let ext = Path::new(name).extension()?.to_str()?;
+    match ext.to_ascii_lowercase().as_str() {
+        "txt" => Some("text/plain; charset=utf-8"),
+        "html" | "htm" => Some("text/html; charset=utf-8"),
+        "css" => Some("text/css; charset=utf-8"),
+        "js" | "mjs" => Some("text/javascript; charset=utf-8"),
+        "json" => Some("application/json"),
+        "xml" => Some("text/xml; charset=utf-8"),
+        "csv" => Some("text/csv; charset=utf-8"),
+        "md" => Some("text/markdown; charset=utf-8"),
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "avif" => Some("image/avif"),
+        "ico" => Some("image/vnd.microsoft.icon"),
+        "pdf" => Some("application/pdf"),
+        "zip" => Some("application/zip"),
+        "gz" => Some("application/gzip"),
+        "wasm" => Some("application/wasm"),
+        "mp3" => Some("audio/mpeg"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "wav" => Some("audio/wav"),
+        "flac" => Some("audio/flac"),
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        _ => None,
+    }
+}
+
+fn sniff_content_type(data: &[u8]) -> &'static str {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "image/jpeg";
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if data.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if data.starts_with(b"PK\x03\x04") {
+        return "application/zip";
+    }
+    if data.starts_with(&[0x1f, 0x8b, 0x08]) {
+        return "application/gzip";
+    }
+    if data.starts_with(b"OggS") {
+        return "application/ogg";
+    }
+    if data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return "video/webm";
+    }
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        return "video/mp4";
+    }
+    if data.is_empty() {
+        return "text/plain; charset=utf-8";
+    }
+    // WHATWG binary byte check matching Go's http.DetectContentType.
+    let is_binary = data.iter().any(|&b| {
+        b <= 0x08 || b == 0x0b || (0x0e..=0x1a).contains(&b) || (0x1c..=0x1f).contains(&b)
+    });
+    if !is_binary {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
     }
 }
 
@@ -688,4 +1092,8 @@ fn parse_range_header(headers: &HeaderMap, total: u64) -> RangeParse {
         (s, e)
     };
     RangeParse::Valid(start, end)
+}
+
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
 }

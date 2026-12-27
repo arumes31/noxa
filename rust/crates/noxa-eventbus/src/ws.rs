@@ -229,17 +229,38 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     if !upgrade_ok {
         return false;
     }
-    headers
-        .get(CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| {
+    headers.get_all(CONNECTION).iter().any(|v| {
+        v.to_str().is_ok_and(|s| {
             s.split(',')
                 .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
         })
+    })
+}
+
+/// Validates all `Origin` headers on an upgrade request: rejects duplicate
+/// `Origin` headers and non-ASCII header bytes (never downgrading invalid
+/// values to an absent origin).
+pub fn validate_ws_origin_headers(
+    headers: &HeaderMap,
+    host: &str,
+    is_tls: bool,
+) -> Result<(), &'static str> {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let first = origins.next();
+    if origins.next().is_some() {
+        return Err("multiple websocket origin headers");
+    }
+    let origin = match first {
+        None => None,
+        Some(v) => Some(v.to_str().map_err(|_| "invalid websocket origin")?),
+    };
+    validate_ws_origin(origin, host, is_tls)
 }
 
 /// Validates an optional `Origin` header against the listener authority and
-/// scheme. Absent `Origin` is allowed (non-browser bot clients).
+/// scheme. Absent `Origin` is allowed (non-browser bot clients). Default ports
+/// (`80` for `http`, `443` for `https`) are normalized consistently on both
+/// `Origin` and `Host`.
 pub fn validate_ws_origin(
     origin: Option<&str>,
     host: &str,
@@ -264,17 +285,30 @@ pub fn validate_ws_origin(
             }
         }
     }
-    // Reconstruct authority preserving explicit port if present in the URL.
-    let origin_authority = match parsed.port() {
-        Some(port) => format!("{origin_host}:{port}"),
-        None => origin_host.to_owned(),
-    };
-    if !origin_authority.eq_ignore_ascii_case(host) {
-        return Err("websocket origin does not match request host");
-    }
     let want_scheme = if is_tls { "https" } else { "http" };
     if !parsed.scheme().eq_ignore_ascii_case(want_scheme) {
         return Err("websocket origin scheme does not match request");
+    }
+    if host.is_empty() || host.contains(['/', '?', '#', '@', '\\']) {
+        return Err("websocket origin does not match request host");
+    }
+    let req_url = Url::parse(&format!("{want_scheme}://{host}"))
+        .map_err(|_| "websocket origin does not match request host")?;
+    let Some(req_host) = req_url.host_str() else {
+        return Err("websocket origin does not match request host");
+    };
+    if !req_url.username().is_empty()
+        || req_url.password().is_some()
+        || req_url.path() != "/"
+        || req_url.query().is_some()
+        || req_url.fragment().is_some()
+    {
+        return Err("websocket origin does not match request host");
+    }
+    if !origin_host.eq_ignore_ascii_case(req_host)
+        || parsed.port_or_known_default() != req_url.port_or_known_default()
+    {
+        return Err("websocket origin does not match request host");
     }
     Ok(())
 }
@@ -677,8 +711,7 @@ impl EventStreamHandler {
                 "websocket upgrade required",
             )));
         }
-        let origin = headers.get(ORIGIN).and_then(|v| v.to_str().ok());
-        if validate_ws_origin(origin, host, is_tls).is_err() {
+        if validate_ws_origin_headers(headers, host, is_tls).is_err() {
             return Err(finish(plain_text_error(
                 StatusCode::FORBIDDEN,
                 "websocket origin rejected",
@@ -1538,6 +1571,297 @@ mod tests {
 
         task.await.unwrap();
         assert_eq!(bus.stats().subscribers, 0);
+        bus.close();
+    }
+
+    #[tokio::test]
+    async fn origin_validation_rejects_non_ascii_and_duplicates_and_normalizes_default_ports() {
+        // Default port matching (443 for https, 80 for http)
+        assert!(
+            validate_ws_origin(Some("https://example.com:443"), "example.com:443", true).is_ok()
+        );
+        assert!(validate_ws_origin(Some("https://example.com:443"), "example.com", true).is_ok());
+        assert!(validate_ws_origin(Some("https://example.com"), "example.com:443", true).is_ok());
+        assert!(validate_ws_origin(Some("http://example.com:80"), "example.com", false).is_ok());
+        assert!(validate_ws_origin(Some("http://example.com:80"), "example.com:80", false).is_ok());
+        assert!(
+            validate_ws_origin(Some("https://example.com:443"), "example.com:8443", true).is_err()
+        );
+        assert!(
+            validate_ws_origin(Some("https://example.com:443"), "example.com:443", false).is_err()
+        );
+
+        let bus = Bus::new();
+        let handler =
+            handler_with_role_backend(Some(bus.clone()), Some(TestBackend::new()), None, None);
+
+        let base_headers = || {
+            let mut h = HeaderMap::new();
+            h.insert(AUTHORIZATION, basic_header("reader", "pw"));
+            h.insert(&HEADER_AUTH_MODEL, HeaderValue::from_static("roles-v1"));
+            h.insert(UPGRADE, HeaderValue::from_static("websocket"));
+            h.append(CONNECTION, HeaderValue::from_static("keep-alive"));
+            h.append(CONNECTION, HeaderValue::from_static("Upgrade"));
+            h
+        };
+
+        // Multiple Connection headers with Upgrade in the second header must be accepted
+        assert!(is_websocket_upgrade(&base_headers()));
+        let mut h_port443 = base_headers();
+        h_port443.insert(ORIGIN, HeaderValue::from_static("https://example.com:443"));
+        assert!(
+            handler
+                .authorize_request(
+                    &Method::GET,
+                    "",
+                    "example.com:443",
+                    &h_port443,
+                    "127.0.0.1:1000",
+                    true,
+                )
+                .await
+                .is_ok()
+        );
+
+        // Non-ASCII obs-text Origin bytes must be rejected with 403 (never treated as absent)
+        let mut h_non_ascii = base_headers();
+        h_non_ascii.insert(
+            ORIGIN,
+            HeaderValue::from_bytes(b"https://evil.\xff.example").unwrap(),
+        );
+        let err = handler
+            .authorize_request(
+                &Method::GET,
+                "",
+                "example.com",
+                &h_non_ascii,
+                "127.0.0.1:1001",
+                true,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Duplicate Origin headers must be rejected with 403
+        let mut h_dup = base_headers();
+        h_dup.append(ORIGIN, HeaderValue::from_static("https://example.com"));
+        h_dup.append(ORIGIN, HeaderValue::from_static("https://attacker.example"));
+        let err = handler
+            .authorize_request(
+                &Method::GET,
+                "",
+                "example.com",
+                &h_dup,
+                "127.0.0.1:1002",
+                true,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        bus.close();
+    }
+
+    #[tokio::test]
+    async fn role_stream_handles_ping_pong_and_rejects_oversized_or_invalid_fragments() {
+        let bus = Bus::new();
+        let backend: Arc<dyn RoleBackend> = TestBackend::new();
+        let (mut client, server) = tokio::io::duplex(65536);
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_role_stream(
+            server,
+            bus.clone(),
+            Arc::clone(&backend),
+            IntegrationPrincipal::default(),
+            true,
+            false,
+            Duration::from_secs(10),
+            sd_rx,
+        ));
+
+        // Initial snapshot
+        let snap = read_ws_frame(&mut client, false, 1 << 20)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.1, 0x1);
+
+        // Send masked Ping (0x89), expect Pong (0xA) echoing payload
+        write_ws_frame(&mut client, 0x89, b"hb-ping-42", Some([9, 8, 7, 6]))
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ws_frame(&mut client, false, 1 << 20),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(pong.0);
+        assert_eq!(pong.1, 0xA);
+        assert_eq!(pong.2, b"hb-ping-42");
+
+        // Send valid fragmented message <= WS_MAX_INCOMING_BYTES (interleaved with Ping)
+        write_ws_frame(&mut client, 0x01, &[b'a'; 100], Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        write_ws_frame(&mut client, 0x89, b"mid-frag", Some([4, 3, 2, 1]))
+            .await
+            .unwrap();
+        let pong2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ws_frame(&mut client, false, 1 << 20),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(pong2.1, 0xA);
+        assert_eq!(pong2.2, b"mid-frag");
+        write_ws_frame(&mut client, 0x80, &[b'b'; 100], Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        assert_eq!(bus.stats().subscribers, 1);
+
+        // Now send fragmented message exceeding WS_MAX_INCOMING_BYTES (2049 + 2049 > 4096)
+        write_ws_frame(&mut client, 0x01, &[b'x'; 2049], Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        write_ws_frame(&mut client, 0x80, &[b'y'; 2049], Some([5, 6, 7, 8]))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.stats().subscribers, 0);
+        drop(sd_tx);
+
+        // Unexpected continuation opcode without prior non-FIN frame disconnects immediately
+        let (mut c2, s2) = tokio::io::duplex(65536);
+        let (_sd_tx2, sd_rx2) = watch::channel(false);
+        let task2 = tokio::spawn(serve_role_stream(
+            s2,
+            bus.clone(),
+            Arc::clone(&backend),
+            IntegrationPrincipal::default(),
+            true,
+            false,
+            Duration::from_secs(10),
+            sd_rx2,
+        ));
+        let _ = read_ws_frame(&mut c2, false, 1 << 20).await.unwrap();
+        write_ws_frame(&mut c2, 0x80, b"orphan-cont", Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.stats().subscribers, 0);
+
+        bus.close();
+    }
+
+    #[tokio::test]
+    async fn stalled_role_backend_cancels_on_lifetime_shutdown_and_peer_disconnect() {
+        struct StalledBackend;
+        impl RoleBackend for StalledBackend {
+            fn role_integrations_enabled(&self) -> bool {
+                true
+            }
+            fn authenticate_integration<'a>(
+                &'a self,
+                _u: &'a str,
+                _p: &'a str,
+                _r: &'a str,
+            ) -> BoxFuture<'a, Result<IntegrationPrincipal, RoleBackendError>> {
+                Box::pin(async { Ok(IntegrationPrincipal::default()) })
+            }
+            fn with_integration_snapshot<'a>(
+                &'a self,
+                _principal: &'a IntegrationPrincipal,
+                _deliver: SnapshotDeliver<'a>,
+            ) -> BoxFuture<'a, Result<(), RoleBackendError>> {
+                Box::pin(std::future::pending())
+            }
+            fn with_integration_event<'a>(
+                &'a self,
+                _principal: &'a IntegrationPrincipal,
+                _event: &'a crate::bus::Event,
+                _deliver: EventDeliver<'a>,
+            ) -> BoxFuture<'a, Result<(), RoleBackendError>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let bus = Bus::new();
+        let backend: Arc<dyn RoleBackend> = Arc::new(StalledBackend);
+
+        // 1. Stalled backend cancelled on stream_lifetime expiry
+        let (_c1, s1) = tokio::io::duplex(4096);
+        let (_sd_tx1, sd_rx1) = watch::channel(false);
+        let t1 = tokio::spawn(serve_role_stream(
+            s1,
+            bus.clone(),
+            Arc::clone(&backend),
+            IntegrationPrincipal::default(),
+            true,
+            false,
+            Duration::from_millis(80),
+            sd_rx1,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), t1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.stats().subscribers, 0);
+
+        // 2. Stalled backend cancelled on shutdown signal
+        let (_c2, s2) = tokio::io::duplex(4096);
+        let (sd_tx2, sd_rx2) = watch::channel(false);
+        let t2 = tokio::spawn(serve_role_stream(
+            s2,
+            bus.clone(),
+            Arc::clone(&backend),
+            IntegrationPrincipal::default(),
+            true,
+            false,
+            Duration::from_secs(60),
+            sd_rx2,
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = sd_tx2.send(true);
+        tokio::time::timeout(Duration::from_secs(2), t2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.stats().subscribers, 0);
+
+        // 3. Stalled backend cancelled on peer disconnect
+        let (c3, s3) = tokio::io::duplex(4096);
+        let (_sd_tx3, sd_rx3) = watch::channel(false);
+        let t3 = tokio::spawn(serve_role_stream(
+            s3,
+            bus.clone(),
+            Arc::clone(&backend),
+            IntegrationPrincipal::default(),
+            true,
+            false,
+            Duration::from_secs(60),
+            sd_rx3,
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(c3);
+        tokio::time::timeout(Duration::from_secs(2), t3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.stats().subscribers, 0);
+
         bus.close();
     }
 }

@@ -499,6 +499,13 @@ impl<S: FileStore> Server<S> {
         BlobRoot::open_or_create(&self.cfg.root_dir)
     }
 
+    pub(crate) async fn open_blob_root_async(&self) -> Result<Arc<BlobRoot>, Error> {
+        let root_dir = self.cfg.root_dir.clone();
+        tokio::task::spawn_blocking(move || BlobRoot::open_or_create(&root_dir).map(Arc::new))
+            .await
+            .map_err(|e| Error::other(format!("opening file root task failed: {e}")))?
+    }
+
     /// Verifies the storage root exists and is writable at startup.
     pub fn check_root(&self) -> Result<(), Error> {
         let root = self.open_blob_root()?;
@@ -703,9 +710,22 @@ impl<S: FileStore> Server<S> {
                 .await?;
             return Ok((id, token, 0, false));
         }
-        let sum_lower = sum.to_ascii_lowercase();
-        let clean_name = sanitize_name(name)?;
+        if self.channel_deleted(channel_id) {
+            return Err(Error::ChannelDeleted(None));
+        }
+        let clean_name = creatable_name(name)?;
         let clean_folder = sanitize_folder(folder)?;
+        if size <= 0 {
+            return Err(Error::too_large("size must be positive"));
+        }
+        let max_size_limit = quota_for(0, self.cfg.max_size_mb).limit;
+        if max_size_limit > 0 && size > max_size_limit {
+            return Err(Error::too_large(format!(
+                "{size} bytes exceeds the {} MiB limit",
+                self.cfg.max_size_mb
+            )));
+        }
+        let sum_lower = sum.to_ascii_lowercase();
         let path = resumable_partial_path(
             channel_id,
             &clean_folder,
@@ -793,7 +813,8 @@ impl<S: FileStore> Server<S> {
         if size <= 0 {
             return Err(Error::too_large("size must be positive"));
         }
-        if self.cfg.max_size_mb > 0 && size > (self.cfg.max_size_mb << 20) {
+        let max_size_limit = quota_for(0, self.cfg.max_size_mb).limit;
+        if max_size_limit > 0 && size > max_size_limit {
             return Err(Error::too_large(format!(
                 "{size} bytes exceeds the {} MiB limit",
                 self.cfg.max_size_mb
@@ -892,6 +913,9 @@ impl<S: FileStore> Server<S> {
         uploader_quota_mb: i64,
         channel_free: i64,
     ) -> (i64, bool) {
+        if size <= 0 {
+            return (0, false);
+        }
         if channel_free >= 0 {
             self.prune_idle_partials("", SystemTime::now());
         } else {
@@ -932,16 +956,20 @@ impl<S: FileStore> Server<S> {
         if count >= MAX_RESUMABLE_PARTIALS_PER_UPLOADER {
             return (0, false);
         }
-        if channel_free >= 0 && (size > channel_free || channel_bytes > channel_free - size) {
-            return (0, false);
+        if channel_free >= 0 {
+            let Some(remaining) = channel_free.checked_sub(size) else {
+                return (0, false);
+            };
+            if remaining < 0 || channel_bytes > remaining {
+                return (0, false);
+            }
         }
         if uploader_quota_mb > 0 {
-            let limit = if uploader_quota_mb <= (i64::MAX >> 20) {
-                uploader_quota_mb << 20
-            } else {
-                i64::MAX
+            let limit = quota_for(0, uploader_quota_mb).limit;
+            let Some(remaining) = limit.checked_sub(size) else {
+                return (0, false);
             };
-            if size > limit || other_bytes > limit - size {
+            if remaining < 0 || other_bytes > remaining {
                 return (0, false);
             }
         }
@@ -966,7 +994,7 @@ impl<S: FileStore> Server<S> {
                 .filter(|(p, partial)| {
                     (uploader.is_empty() || partial.uploader == uploader)
                         && partial.active_id.is_none()
-                        && !pending_token_for_locked(&st, p, now)
+                        && !partial_referenced_by_transfer_locked(&st, p, now)
                 })
                 .map(|(p, _)| p.clone())
                 .collect()
@@ -992,7 +1020,7 @@ impl<S: FileStore> Server<S> {
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         for p in gone {
             let remove = st.partials.get(&p).is_some_and(|partial| {
-                partial.active_id.is_none() && !pending_token_for_locked(&st, &p, now)
+                partial.active_id.is_none() && !partial_referenced_by_transfer_locked(&st, &p, now)
             });
             if remove {
                 st.partials.remove(&p);
@@ -1331,15 +1359,19 @@ impl<S: FileStore> Server<S> {
         self.check_file_owner(ctx, channel_id, &folder, &name)
             .await?;
         self.store.delete_file(channel_id, &folder, &name).await?;
-        match self.open_blob_root() {
+        match self.open_blob_root_async().await {
             Ok(root) => {
                 let rel = blob_path(channel_id, &folder, &name);
-                if let Err(e) = root.remove_file(&rel)
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    tracing::warn!(channel_id, name, error = %e, "removing file blob failed");
-                }
-                root.prune_empty_dirs(rel_parent(&rel));
+                let name_log = name.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = root.remove_file(&rel)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(channel_id, name = %name_log, error = %e, "removing file blob failed");
+                    }
+                    root.prune_empty_dirs(rel_parent(&rel));
+                })
+                .await;
             }
             Err(e) => {
                 tracing::warn!(channel_id, name, error = %e, "opening file root failed while removing blob");
@@ -1349,36 +1381,63 @@ impl<S: FileStore> Server<S> {
     }
 
     /// Removes every file of one non-root virtual folder and its on-disk directory.
+    /// Revokes and awaits all active transfers targeting the folder (or its
+    /// subfolders) before deleting metadata and disk contents so an in-flight
+    /// resumable upload cannot resurrect files after deletion.
     pub async fn delete_folder(&self, channel_id: i64, folder: &str) -> Result<(), Error> {
         let folder = sanitize_folder(folder)?;
         if folder.is_empty() {
             return Err(Error::invalid_name("refusing to delete a scope root"));
         }
-        let cancels: Vec<watch::Sender<bool>> = {
+        let folder_matches = |f: &str| {
+            f == folder
+                || f.strip_prefix(&folder)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let (cancels, done_rxs, partial_rxs) = {
             let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-            st.transfers
-                .retain(|_, tr| !(tr.channel_id == channel_id && tr.folder == folder));
+            st.transfers.retain(|_, tr| {
+                if tr.channel_id == channel_id && folder_matches(&tr.folder) {
+                    tr.revoked.store(true, Ordering::SeqCst);
+                    false
+                } else {
+                    true
+                }
+            });
             let mut to_cancel = Vec::new();
+            let mut done_wait = Vec::new();
             for active in st.active_transfers.values() {
-                if active.channel_id == channel_id && active.authorization.folder == folder {
+                if active.channel_id == channel_id && folder_matches(&active.authorization.folder) {
+                    active.authorization.revoked.store(true, Ordering::SeqCst);
                     to_cancel.push(active.cancel_tx.clone());
+                    done_wait.push(active.done_rx.clone());
                 }
             }
             let folder_prefix = format!("{channel_id}/{folder}/");
+            let mut partial_wait = Vec::new();
             st.partials.retain(|path, partial| {
                 if partial.channel_id == channel_id && path.starts_with(&folder_prefix) {
                     if let Some(ref c) = partial.active_cancel {
                         to_cancel.push(c.clone());
+                    }
+                    if let Some(ref rx) = partial.released_rx {
+                        partial_wait.push(rx.clone());
                     }
                     false
                 } else {
                     true
                 }
             });
-            to_cancel
+            (to_cancel, done_wait, partial_wait)
         };
         for tx in cancels {
             let _ = tx.send(true);
+        }
+        for mut rx in done_rxs {
+            let _ = rx.wait_for(|&d| d).await;
+        }
+        for mut rx in partial_rxs {
+            let _ = rx.wait_for(|&d| d).await;
         }
 
         let _ops_write = self.file_ops_mu.write().await;
@@ -1391,11 +1450,19 @@ impl<S: FileStore> Server<S> {
             }
         }
         let root = self
-            .open_blob_root()
+            .open_blob_root_async()
+            .await
             .map_err(|e| Error::other(format!("opening file root for folder cleanup: {e}")))?;
         let dir_rel = format!("{channel_id}/{folder}");
-        root.remove_all(&dir_rel)
-            .map_err(|e| Error::other(format!("removing folder {channel_id}:{folder}: {e}")))?;
+        let folder_err = folder.clone();
+        tokio::task::spawn_blocking(move || root.remove_all(&dir_rel))
+            .await
+            .map_err(|e| {
+                Error::other(format!(
+                    "removing folder {channel_id}:{folder_err} task failed: {e}"
+                ))
+            })?
+            .map_err(|e| Error::other(format!("removing folder {channel_id}:{folder_err}: {e}")))?;
         Ok(())
     }
 
@@ -1460,12 +1527,16 @@ impl<S: FileStore> Server<S> {
             Err(e) => return Err(Error::other(format!("checking move destination: {e}"))),
         }
 
-        let root = self.open_blob_root()?;
+        let root = self.open_blob_root_async().await?;
         let old_path = blob_path(channel_id, &folder, &name);
         let new_path = blob_path(new_channel_id, &new_folder, &new_name);
 
         let result = async {
-            root.mkdir_all(rel_parent(&new_path))
+            let root_mk = Arc::clone(&root);
+            let new_parent = rel_parent(&new_path).to_owned();
+            tokio::task::spawn_blocking(move || root_mk.mkdir_all(&new_parent))
+                .await
+                .map_err(|e| Error::other(format!("creating target folder: {e}")))?
                 .map_err(|e| Error::other(format!("creating target folder: {e}")))?;
             self.store
                 .move_file(
@@ -1502,7 +1573,12 @@ impl<S: FileStore> Server<S> {
                 )
                 .await;
                 match rb {
-                    Ok(Ok(())) => return Err(Error::other(format!("moving file blob: {err}"))),
+                    Ok(Ok(())) => {
+                        if err.is_name_aliases_existing_file() {
+                            return Err(Error::NameAliasesExistingFile);
+                        }
+                        return Err(Error::other(format!("moving file blob: {err}")));
+                    }
                     Ok(Err(rb_err)) => {
                         return Err(Error::other(format!(
                             "moving file blob: {err} (metadata rollback failed: {rb_err})"
@@ -1519,8 +1595,14 @@ impl<S: FileStore> Server<S> {
         }
         .await;
 
-        root.prune_empty_dirs(rel_parent(&new_path));
-        root.prune_empty_dirs(rel_parent(&old_path));
+        let root_prune = Arc::clone(&root);
+        let new_parent = rel_parent(&new_path).to_owned();
+        let old_parent = rel_parent(&old_path).to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            root_prune.prune_empty_dirs(&new_parent);
+            root_prune.prune_empty_dirs(&old_parent);
+        })
+        .await;
         result
     }
 
@@ -1570,7 +1652,7 @@ impl<S: FileStore> Server<S> {
     #[allow(clippy::too_many_arguments)]
     async fn place_moved_blob(
         &self,
-        root: &BlobRoot,
+        root: &Arc<BlobRoot>,
         source: i64,
         target: i64,
         folder: &str,
@@ -1579,7 +1661,12 @@ impl<S: FileStore> Server<S> {
         new_path: &str,
     ) -> Result<(), Error> {
         if source != target {
-            if root.blob_alias(new_path, None)? {
+            let root_alias = Arc::clone(root);
+            let np = new_path.to_owned();
+            let is_alias = tokio::task::spawn_blocking(move || root_alias.blob_alias(&np, None))
+                .await
+                .map_err(|e| Error::other(format!("checking move alias: {e}")))??;
+            if is_alias {
                 return Err(Error::NameAliasesExistingFile);
             }
             if let Ok(moved) = self.store.get_file(target, folder, name).await
@@ -1589,20 +1676,32 @@ impl<S: FileStore> Server<S> {
                     .await
             {
                 let existing_path = blob_path(target, &ex.folder, &ex.name);
-                if let Ok(info) = root.lstat(&existing_path)
-                    && !info.file_type().is_symlink()
-                    && info.is_file()
-                    && root.hard_link(&existing_path, new_path).is_ok()
-                {
-                    if let Err(e) = root.remove_file(old_path)
-                        && e.kind() != io::ErrorKind::NotFound
+                let root_dedup = Arc::clone(root);
+                let np = new_path.to_owned();
+                let op = old_path.to_owned();
+                let linked = tokio::task::spawn_blocking(move || {
+                    if let Ok(info) = root_dedup.lstat(&existing_path)
+                        && !info.file_type().is_symlink()
+                        && info.is_file()
+                        && root_dedup.hard_link(&existing_path, &np).is_ok()
                     {
-                        tracing::warn!(
-                            path = old_path,
-                            error = %e,
-                            "removing deduplicated move source failed"
-                        );
+                        if let Err(e) = root_dedup.remove_file(&op)
+                            && e.kind() != io::ErrorKind::NotFound
+                        {
+                            tracing::warn!(
+                                path = %op,
+                                error = %e,
+                                "removing deduplicated move source failed"
+                            );
+                        }
+                        true
+                    } else {
+                        false
                     }
+                })
+                .await
+                .unwrap_or(false);
+                if linked {
                     return Ok(());
                 }
             }
@@ -1613,11 +1712,18 @@ impl<S: FileStore> Server<S> {
             .unwrap_or_else(|e| e.into_inner())
             .move_blob_hook
             .clone();
-        if let Some(hook) = hook {
-            hook(root, old_path, new_path)
-        } else {
-            root.move_blob(old_path, new_path)
-        }
+        let root_mv = Arc::clone(root);
+        let op = old_path.to_owned();
+        let np = new_path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some(hook) = hook {
+                hook(&root_mv, &op, &np)
+            } else {
+                root_mv.move_blob(&op, &np)
+            }
+        })
+        .await
+        .map_err(|e| Error::other(format!("moving blob task failed: {e}")))?
     }
 
     /// Issues an expiring download link for a channel file.
@@ -1640,13 +1746,14 @@ impl<S: FileStore> Server<S> {
         self.check_file_owner(ctx, channel_id, &folder, &name)
             .await?;
         let _ = self.store.get_file(channel_id, &folder, &name).await?;
-        self.links.create_bound(
-            &blob_path(channel_id, &folder, &name),
-            &name,
-            ctx.principal.clone(),
-            channel_id,
-            &folder,
-        )
+        let links = Arc::clone(&self.links);
+        let path = blob_path(channel_id, &folder, &name);
+        let principal = ctx.principal.clone();
+        tokio::task::spawn_blocking(move || {
+            links.create_bound(&path, &name, principal, channel_id, &folder)
+        })
+        .await
+        .map_err(|e| Error::other(format!("creating download link task failed: {e}")))?
     }
 
     /// Permanently tombstones `channel_id`, revokes all capabilities, and starts
@@ -1727,12 +1834,22 @@ impl<S: FileStore> Server<S> {
             let done_rx = entry.done_rx.clone();
             let result_arc = Arc::clone(&entry.result);
 
-            st.transfers.retain(|_, tr| tr.channel_id != channel_id);
+            st.transfers.retain(|_, tr| {
+                if tr.channel_id == channel_id {
+                    tr.revoked.store(true, Ordering::SeqCst);
+                    false
+                } else {
+                    true
+                }
+            });
             let active: Vec<Arc<ActiveTransfer>> = st
                 .active_transfers
                 .values()
                 .filter(|a| a.channel_id == channel_id)
-                .cloned()
+                .map(|a| {
+                    a.authorization.revoked.store(true, Ordering::SeqCst);
+                    Arc::clone(a)
+                })
                 .collect();
             (start, tx_opt, done_rx, result_arc, active)
         };
@@ -1764,12 +1881,15 @@ impl<S: FileStore> Server<S> {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove_channel_hook
                         .clone();
-                    last_res = match hook {
+                    let this_rm = Arc::clone(&this);
+                    last_res = tokio::task::spawn_blocking(move || match hook {
                         Some(h) => h(channel_id).map_err(|e| e.to_string()),
-                        None => this
+                        None => this_rm
                             .remove_channel_data(channel_id)
                             .map_err(|e| e.to_string()),
-                    };
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("channel cleanup task failed: {e}")));
                     drop(_ops_write);
                     if last_res.is_ok() || attempt == retry_delays.len() {
                         break;
@@ -1804,18 +1924,26 @@ impl<S: FileStore> Server<S> {
             .copied()
             .filter(|&id| id > 0)
             .collect();
-        let root = self.open_blob_root().map_err(|e| {
+        let root = self.open_blob_root_async().await.map_err(|e| {
             (
                 0,
                 Error::other(format!("opening file root for reconciliation: {e}")),
             )
         })?;
-        let entries = root.read_dir_entries(".").map_err(|e| {
-            (
-                0,
-                Error::other(format!("reading file root for reconciliation: {e}")),
-            )
-        })?;
+        let entries = tokio::task::spawn_blocking(move || root.read_dir_entries("."))
+            .await
+            .map_err(|e| {
+                (
+                    0,
+                    Error::other(format!("reading file root for reconciliation: {e}")),
+                )
+            })?
+            .map_err(|e| {
+                (
+                    0,
+                    Error::other(format!("reading file root for reconciliation: {e}")),
+                )
+            })?;
 
         let mut orphans = Vec::new();
         for (name, ft) in entries {
@@ -1870,7 +1998,7 @@ impl<S: FileStore> Server<S> {
         let Ok(_sweep_guard) = self.sweep_mu.try_lock() else {
             return Ok(());
         };
-        let policy = {
+        let (policy, need_dirs) = {
             let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
             let mut policy = st.orphan_policy;
             if policy.grace < MIN_ORPHAN_GRACE {
@@ -1879,6 +2007,7 @@ impl<S: FileStore> Server<S> {
             if policy.disabled {
                 return Ok(());
             }
+            let mut need_dirs = false;
             if !st.sweep.running {
                 if st.sweep.next.is_some_and(|next| now < next) {
                     return Ok(());
@@ -1889,22 +2018,24 @@ impl<S: FileStore> Server<S> {
                     ..OrphanSweepResult::default()
                 };
                 st.sweep.pending.clear();
-                drop(st);
-                match self.channel_directories() {
-                    Ok(channels) => {
-                        let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-                        st.sweep.pending = channels;
-                    }
-                    Err(e) => {
-                        let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-                        st.sweep.running = false;
-                        st.sweep.next = Some(now + ORPHAN_SWEEP_INTERVAL);
-                        return Err(e);
-                    }
+                need_dirs = true;
+            }
+            (policy, need_dirs)
+        };
+        if need_dirs {
+            match self.channel_directories().await {
+                Ok(channels) => {
+                    let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    st.sweep.pending = channels;
+                }
+                Err(e) => {
+                    let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    st.sweep.running = false;
+                    st.sweep.next = Some(now + ORPHAN_SWEEP_INTERVAL);
+                    return Err(e);
                 }
             }
-            policy
-        };
+        }
 
         let is_cancelled = || cancelled.is_some_and(|rx| *rx.borrow());
         let mut errs = Vec::new();
@@ -1996,9 +2127,11 @@ impl<S: FileStore> Server<S> {
             .last_pass
     }
 
-    fn channel_directories(&self) -> Result<Vec<i64>, Error> {
-        let root = self.open_blob_root()?;
-        let entries = root.read_dir_entries(".")?;
+    async fn channel_directories(&self) -> Result<Vec<i64>, Error> {
+        let root = self.open_blob_root_async().await?;
+        let entries = tokio::task::spawn_blocking(move || root.read_dir_entries("."))
+            .await
+            .map_err(|e| Error::other(format!("listing channel directories failed: {e}")))??;
         let mut out = Vec::new();
         for (name, ft) in entries {
             if !ft.is_dir() {
@@ -2044,39 +2177,54 @@ impl<S: FileStore> Server<S> {
             .await
             .map_err(|e| (result, e))?;
         let mut referenced: HashMap<String, FileRecord> = HashMap::with_capacity(rows.len());
+        let mut referenced_keys: HashSet<String> = HashSet::with_capacity(rows.len());
         for rec in rows {
-            referenced.insert(blob_path(channel_id, &rec.folder, &rec.name), rec);
+            let rel = blob_path(channel_id, &rec.folder, &rec.name);
+            referenced_keys.insert(rel.clone());
+            referenced.insert(rel, rec);
         }
 
-        let root = self.open_blob_root().map_err(|e| (result, e))?;
+        let root = self.open_blob_root_async().await.map_err(|e| (result, e))?;
         let channel_dir = channel_id.to_string();
-        let mut seen = HashSet::with_capacity(referenced.len());
-        let mut entries: Vec<(String, u64, SystemTime)> = Vec::new();
 
-        let walk_res = root.walk_dir(&channel_dir, &mut |rel, meta| {
-            if cancelled.is_some_and(|rx| *rx.borrow()) {
-                return Err(Error::Interrupted("context canceled".into()));
-            }
-            if meta.is_dir() || meta.file_type().is_symlink() || !meta.is_file() {
-                return Ok(());
-            }
-            if referenced.contains_key(rel) {
-                seen.insert(rel.to_owned());
-                return Ok(());
-            }
-            let mtime = meta
-                .modified()
-                .map(cap_std::time::SystemTime::into_std)
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            entries.push((rel.to_owned(), meta.len(), mtime));
-            Ok(())
+        // Stream unreferenced entries from a blocking directory walk through a
+        // bounded channel so memory stays O(1) regardless of file count and
+        // deletions happen during traversal.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, u64, SystemTime)>(256);
+        let root_walk = Arc::clone(&root);
+        let cancel_walk = cancelled.cloned();
+        let walk_handle = tokio::task::spawn_blocking(move || -> Result<HashSet<String>, Error> {
+            let mut seen = HashSet::with_capacity(referenced_keys.len());
+            root_walk.walk_dir(&channel_dir, &mut |rel, meta| {
+                if cancel_walk.as_ref().is_some_and(|c| *c.borrow()) {
+                    return Err(Error::Interrupted("context canceled".into()));
+                }
+                if meta.is_dir() || meta.file_type().is_symlink() || !meta.is_file() {
+                    return Ok(());
+                }
+                if referenced_keys.contains(rel) {
+                    seen.insert(rel.to_owned());
+                    return Ok(());
+                }
+                let mtime = meta
+                    .modified()
+                    .map(cap_std::time::SystemTime::into_std)
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                if tx
+                    .blocking_send((rel.to_owned(), meta.len(), mtime))
+                    .is_err()
+                {
+                    return Err(Error::Interrupted("context canceled".into()));
+                }
+                Ok(())
+            })?;
+            Ok(seen)
         });
-        if let Err(e) = walk_res {
-            return Err((result, e));
-        }
 
-        for (rel, size, mtime) in entries {
-            if cancelled.is_some_and(|rx| *rx.borrow()) {
+        while let Some((rel, size, mtime)) = rx.recv().await {
+            if cancelled.is_some_and(|c| *c.borrow()) {
+                drop(rx);
+                let _ = walk_handle.await;
                 return Err((result, Error::Interrupted("context canceled".into())));
             }
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
@@ -2118,26 +2266,56 @@ impl<S: FileStore> Server<S> {
             }
         }
 
-        for (rel, rec) in referenced {
-            if seen.contains(&rel) {
-                continue;
+        let seen = match walk_handle.await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err((result, e)),
+            Err(e) => {
+                return Err((
+                    result,
+                    Error::other(format!("orphan sweep walk task failed: {e}")),
+                ));
             }
-            match root.lstat(&rel) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                _ => continue,
-            }
-            result.missing_blobs += 1;
-            tracing::warn!(
-                channel_id,
-                folder = %rec.folder,
-                name = %rec.name,
-                "file row has no stored blob"
-            );
-            if policy.delete_missing_rows
-                && !policy.dry_run
-                && self.delete_missing_row(channel_id, &rec, &rel).await
-            {
-                result.rows_removed += 1;
+        };
+
+        let missing_candidates: Vec<(String, FileRecord)> = referenced
+            .into_iter()
+            .filter(|(rel, _)| !seen.contains(rel))
+            .collect();
+        if !missing_candidates.is_empty() {
+            let root_stat = Arc::clone(&root);
+            let check_paths: Vec<String> =
+                missing_candidates.iter().map(|(r, _)| r.clone()).collect();
+            let missing_flags = tokio::task::spawn_blocking(move || {
+                check_paths
+                    .into_iter()
+                    .map(|rel| {
+                        matches!(
+                            root_stat.lstat(&rel),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound
+                        )
+                    })
+                    .collect::<Vec<bool>>()
+            })
+            .await
+            .unwrap_or_default();
+
+            for ((rel, rec), is_missing) in missing_candidates.into_iter().zip(missing_flags) {
+                if !is_missing {
+                    continue;
+                }
+                result.missing_blobs += 1;
+                tracing::warn!(
+                    channel_id,
+                    folder = %rec.folder,
+                    name = %rec.name,
+                    "file row has no stored blob"
+                );
+                if policy.delete_missing_rows
+                    && !policy.dry_run
+                    && self.delete_missing_row(channel_id, &rec, &rel).await
+                {
+                    result.rows_removed += 1;
+                }
             }
         }
 
@@ -2166,33 +2344,54 @@ impl<S: FileStore> Server<S> {
             tracing::info!(channel_id, path = rel, "orphan sweep would remove");
             return true;
         }
-        let Ok(root) = self.open_blob_root() else {
+        let Ok(root) = self.open_blob_root_async().await else {
             result.removal_failure += 1;
             return false;
         };
-        let Ok(info) = root.lstat(rel) else {
-            return false;
-        };
-        if info.file_type().is_symlink() || !info.is_file() {
-            return false;
+        let rel_owned = rel.to_owned();
+        let outcome = tokio::task::spawn_blocking(move || -> Option<Result<(), io::Error>> {
+            let Ok(info) = root.lstat(&rel_owned) else {
+                return None;
+            };
+            if info.file_type().is_symlink() || !info.is_file() {
+                return None;
+            }
+            if let Err(e) = root.remove_file(&rel_owned)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Some(Err(e));
+            }
+            root.prune_empty_dirs(rel_parent(&rel_owned));
+            Some(Ok(()))
+        })
+        .await;
+        match outcome {
+            Ok(Some(Ok(()))) => true,
+            Ok(Some(Err(e))) => {
+                result.removal_failure += 1;
+                tracing::warn!(path = rel, error = %e, "orphan sweep could not remove a file");
+                false
+            }
+            Ok(None) => false,
+            Err(_) => {
+                result.removal_failure += 1;
+                false
+            }
         }
-        if let Err(e) = root.remove_file(rel)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            result.removal_failure += 1;
-            tracing::warn!(path = rel, error = %e, "orphan sweep could not remove a file");
-            return false;
-        }
-        root.prune_empty_dirs(rel_parent(rel));
-        true
     }
 
     async fn delete_missing_row(&self, channel_id: i64, rec: &FileRecord, rel: &str) -> bool {
         let _ops_write = self.file_ops_mu.write().await;
-        let Ok(root) = self.open_blob_root() else {
+        let Ok(root) = self.open_blob_root_async().await else {
             return false;
         };
-        if !matches!(root.lstat(rel), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        let rel_owned = rel.to_owned();
+        let still_missing = tokio::task::spawn_blocking(
+            move || matches!(root.lstat(&rel_owned), Err(e) if e.kind() == io::ErrorKind::NotFound),
+        )
+        .await
+        .unwrap_or(false);
+        if !still_missing {
             return false;
         }
         match self
@@ -2308,31 +2507,52 @@ impl<S: FileStore> Server<S> {
             server: Arc::clone(self),
         };
 
+        let reset_started = || {
+            let mut lc = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if !lc.closed {
+                lc.started = false;
+            }
+        };
+
         let tls_acceptor = if self.cfg.tls_enabled {
-            let cert = self
-                .cfg
-                .cert
-                .as_ref()
-                .ok_or_else(|| Error::other("TLS enabled without certificate"))?;
+            let Some(cert) = self.cfg.cert.as_ref() else {
+                reset_started();
+                return Err(Error::other("TLS enabled without certificate"));
+            };
             let server_cfg =
-                ServerConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+                match ServerConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
                     .with_protocol_versions(&[&rustls::version::TLS13])
-                    .map_err(|e| Error::other(format!("configuring TLS 1.3: {e}")))?
-                    .with_no_client_auth()
-                    .with_single_cert(cert.chain.clone(), cert.key.clone_key())
-                    .map_err(|e| Error::other(format!("loading TLS certificate: {e}")))?;
+                {
+                    Ok(builder) => match builder
+                        .with_no_client_auth()
+                        .with_single_cert(cert.chain.clone(), cert.key.clone_key())
+                    {
+                        Ok(cfg) => cfg,
+                        Err(e) => {
+                            reset_started();
+                            return Err(Error::other(format!("loading TLS certificate: {e}")));
+                        }
+                    },
+                    Err(e) => {
+                        reset_started();
+                        return Err(Error::other(format!("configuring TLS 1.3: {e}")));
+                    }
+                };
             Some(TlsAcceptor::from(Arc::new(server_cfg)))
         } else {
             None
         };
 
-        let listener = TcpListener::bind(&self.cfg.addr).await.map_err(|e| {
-            let mut lc = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
-            if !lc.closed {
-                lc.started = false;
+        let listener = match TcpListener::bind(&self.cfg.addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                reset_started();
+                return Err(Error::other(format!(
+                    "filetransfer listen on {}: {e}",
+                    self.cfg.addr
+                )));
             }
-            Error::other(format!("filetransfer listen on {}: {e}", self.cfg.addr))
-        })?;
+        };
         let local_addr = listener.local_addr()?;
 
         if self.cfg.quiet_hours_start != self.cfg.quiet_hours_end {
@@ -2473,10 +2693,14 @@ impl<S: FileStore> Drop for AcceptLoopGuard<S> {
     }
 }
 
-fn pending_token_for_locked(st: &ServerState, path: &str, now: SystemTime) -> bool {
+fn partial_referenced_by_transfer_locked(st: &ServerState, path: &str, now: SystemTime) -> bool {
     st.transfers
         .values()
         .any(|tr| tr.partial_path == path && now <= tr.expires)
+        || st
+            .active_transfers
+            .values()
+            .any(|a| a.authorization.partial_path == path)
 }
 
 fn token_digest(token: &str) -> [u8; 32] {
@@ -2487,18 +2711,68 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
+/// Lexically splits `host:port` or `[ipv6]:port` (including IPv6 zone IDs such
+/// as `[fe80::1%eth0]:12345`) following Go's `net.SplitHostPort` rules.
+fn split_host_port(address: &str) -> Result<(&str, &str), String> {
+    if let Some(after_open) = address.strip_prefix('[') {
+        let Some((host, rest)) = after_open.split_once(']') else {
+            return Err(format!(
+                "parsing file transfer address {address:?}: missing ']'"
+            ));
+        };
+        if host.contains('[') || host.contains(']') {
+            return Err(format!(
+                "parsing file transfer address {address:?}: invalid bracketed host"
+            ));
+        }
+        let Some(port) = rest.strip_prefix(':') else {
+            return Err(format!(
+                "parsing file transfer address {address:?}: missing port"
+            ));
+        };
+        if port.contains(':') || port.contains('[') || port.contains(']') {
+            return Err(format!(
+                "parsing file transfer address {address:?}: invalid port"
+            ));
+        }
+        return Ok((host, port));
+    }
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return Err(format!(
+            "parsing file transfer address {address:?}: missing port"
+        ));
+    };
+    if host.contains(':') {
+        return Err(format!(
+            "parsing file transfer address {address:?}: too many colons in address"
+        ));
+    }
+    if host.contains('[') || host.contains(']') || port.contains('[') || port.contains(']') {
+        return Err(format!(
+            "parsing file transfer address {address:?}: unexpected brackets in address"
+        ));
+    }
+    Ok((host, port))
+}
+
 fn extract_ip(remote_addr: &str) -> String {
+    if let Ok((host, _port)) = split_host_port(remote_addr) {
+        return host.to_owned();
+    }
     if let Ok(sock) = remote_addr.parse::<SocketAddr>() {
         return sock.ip().to_string();
     }
-    remote_addr.to_owned()
+    remote_addr
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned()
 }
 
-/// Parses the TCP port from an address like `":12336"` or `"127.0.0.1:0"`.
+/// Parses the TCP port from an address like `":12336"`, `"127.0.0.1:0"`, or
+/// `"[::1]:12336"`, rejecting unbracketed IPv6 literals such as `"::1"` or
+/// `"2001:db8::8080"` (matching Go's `net.SplitHostPort`).
 pub fn parse_listen_port(address: &str) -> Result<u16, String> {
-    let (_host, port_str) = address
-        .rsplit_once(':')
-        .ok_or_else(|| format!("parsing file transfer address {address:?}: missing port"))?;
+    let (_host, port_str) = split_host_port(address)?;
     port_str
         .parse::<u16>()
         .map_err(|e| format!("parsing file transfer port in {address:?}: {e}"))

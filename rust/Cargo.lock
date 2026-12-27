@@ -1913,7 +1913,7 @@ name = "noxa-eventbus"
 version = "0.7.1"
 dependencies = [
  "aws-lc-rs",
- "base64",
+ "base64 0.23.1",
  "bytes",
  "http",
  "http-body-util",
@@ -1937,6 +1937,8 @@ dependencies = [
  "cap-std",
  "getrandom 0.4.4",
  "http",
+ "http-body",
+ "http-body-util",
  "noxa-auth",
  "noxa-netproto",
  "noxa-store",

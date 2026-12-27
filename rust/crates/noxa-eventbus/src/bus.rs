@@ -2,7 +2,7 @@
 //! `internal/eventbus/bus.go`).
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -62,7 +62,7 @@ struct SubSlot {
     id: u64,
     name: String,
     types: Option<HashSet<String>>,
-    drops: AtomicI64,
+    drops: AtomicU64,
     dropped: AtomicU64,
     evicting: AtomicBool,
     close_mu: Mutex<CloseState>,
@@ -218,7 +218,7 @@ impl Bus {
             id,
             name: name.to_owned(),
             types: filter,
-            drops: AtomicI64::new(0),
+            drops: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             evicting: AtomicBool::new(false),
             close_mu: Mutex::new(CloseState {
@@ -264,7 +264,8 @@ impl Bus {
             }
             let seq = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
             let now = SystemTime::now();
-            let max_drops = self.inner.max_drops.load(Ordering::SeqCst).max(1) as i64;
+            let max_drops = u64::try_from(self.inner.max_drops.load(Ordering::SeqCst).max(1))
+                .unwrap_or(u64::MAX);
 
             for sub in reg.subs.values() {
                 if !sub.wants(event_type) {
