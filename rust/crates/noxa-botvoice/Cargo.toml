@@ -1,0 +1,18 @@
+[package]
+name = "noxa-botvoice"
+description = "Ogg/Opus reader and real-time RTP pacer for voice bots (port of internal/botvoice)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-netproto = { path = "../noxa-netproto" }
+tokio = { version = "1.55.0", features = ["macros", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

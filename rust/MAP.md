@@ -519,6 +519,35 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `GoDuration` with Go's `time.ParseDuration` and `time.Duration.String`.
   `Config` is never nil in Rust, so Go's nil-receiver checks are not
   reachable.
+- `noxa-metrics`: exports the same `noxa_*` families, bounded label allowlists,
+  histogram buckets, scrape-time gauge callbacks, DB pool stats
+  (`DbPoolStats` callback in place of Go's `*sql.DB`), Prometheus 0.0.4 and
+  OpenMetrics 0.0.1 text rendering, and `METRICS_MAX_REQUESTS_IN_FLIGHT = 5`
+  scrape handler (`handle_scrape(accept)` in place of `http.Handler`). Go's
+  runtime/process collectors (`go_*`, `process_*`) are not emitted;
+  `Metrics::new()` populates `noxa_build_info` from `noxa_version::Metadata::default()`
+  and an empty commit string until build metadata is wired via `with_build_info`.
+- `noxa-botvoice`: `OggOpusReader::next_packet` returns `Result<Option<Packet>, Error>`
+  (`Ok(None)` at clean EOF, `Err(Error::UnexpectedEof)` on truncated packets),
+  `stream` is an async tokio function that takes a cancellation `Future` instead
+  of `context.Context`, and `RtpPacket` carries the RTP header fields `Stream`
+  writes without Pion's `rtp.Packet`. Schedule restarts after a stall track a
+  sample epoch offset instead of subtracting from `Instant::now()` so uptime
+  cannot underflow.
+- `noxa-nativesender`: ports the quality `Ladder` (using `noxa_gocompat_time::Time`),
+  `next_audio_timestamp`, RFC 6184 `H264Payloader`, and the `Sender` state
+  machine (offer metadata, ICE candidate staging, SPS/PPS caching,
+  `CanonicalH264`, key-gap withholding with throttled PLI/FIR callbacks,
+  monotonic RTP timestamps, `framecrypt` encryption, fail-closed `ErrDropped`,
+  `Stats`, `Close`) over a `PeerTransport` trait. Live `rtc` WebRTC
+  `PeerConnection`, GCC bandwidth estimator, and ICE/DTLS transport wiring
+  wait for `internal/webrtc/`. Signaling wire structs (`TrackSlot`,
+  `WebRtcOffer`, `WebRtcAnswer`, `IceCandidate`, `PEER_NATIVE`) live in this
+  crate until added to `noxa-netproto`.
+- `noxa-nativesender-sendertest`: ports `decrypt` (H.264 LiveKit AES-128-GCM
+  with RBSP unescaping), `decrypt_opus`, RFC 6184 `H264Depacketizer`, and the
+  in-process `Receiver` (`Signaling` + `PeerTransport`). The live `rtc`
+  loopback `PeerConnection` (`LoopbackSettings`) waits for `internal/webrtc/`.
 
 ## Verification crates
 
@@ -585,13 +614,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 2 | `internal/netproto/` | 4277 | C | part (789 lines): JSON Encode/Decode and the wire-only message structs (remaining codec.go types and the authorization/diagnostics/media struct-only files) wait for JSON support in noxa-authorization and full Marshal/Unmarshal in noxa-gocompat-json |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
-| 3 | `internal/botvoice/` | 214 | - | todo |
+| 3 | `internal/botvoice/` | 214 | C | golden (159 lines) |
 | 3 | `internal/connectionbenchmark/` | 627 | - | todo |
 | 3 | `internal/devicetrust/` | 179 | - | todo |
 | 3 | `internal/linkpreview/` | 879 | - | todo |
-| 3 | `internal/metrics/` | 479 | - | todo |
-| 3 | `internal/nativesender/` | 495 | - | todo |
-| 3 | `internal/nativesender/sendertest/` | 194 | - | todo |
+| 3 | `internal/metrics/` | 479 | C | golden (272 lines) |
+| 3 | `internal/nativesender/` | 495 | C | part (34 lines): live rtc WebRTC PeerConnection, GCC bandwidth estimator and ICE/DTLS transport wait for internal/webrtc/ |
+| 3 | `internal/nativesender/sendertest/` | 194 | C | part (11 lines): live rtc loopback PeerConnection waits for internal/webrtc/ |
 | 3 | `internal/web/` | 427 | - | todo |
 | 3 | `internal/webrtc/` | 13709 | - | todo |
 | 4 | `internal/recorder/` | 2672 | - | todo |

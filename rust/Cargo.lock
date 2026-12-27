@@ -1136,6 +1136,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-botvoice"
+version = "0.7.1"
+dependencies = [
+ "noxa-netproto",
+ "tokio",
+]
+
+[[package]]
 name = "noxa-broadcast"
 version = "0.7.1"
 dependencies = [
@@ -1376,6 +1384,36 @@ version = "0.7.1"
 dependencies = [
  "noxa-cc",
  "noxa-ntp",
+]
+
+[[package]]
+name = "noxa-metrics"
+version = "0.7.1"
+dependencies = [
+ "noxa-netproto",
+ "noxa-version",
+]
+
+[[package]]
+name = "noxa-nativesender"
+version = "0.7.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "noxa-framecrypt",
+ "noxa-gocompat-time",
+ "noxa-nativesender-sendertest",
+ "noxa-netproto",
+]
+
+[[package]]
+name = "noxa-nativesender-sendertest"
+version = "0.7.1"
+dependencies = [
+ "aes-gcm",
+ "hkdf",
+ "noxa-framecrypt",
+ "noxa-nativesender",
+ "sha2",
 ]
 
 [[package]]

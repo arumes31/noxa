@@ -1,0 +1,20 @@
+[package]
+name = "noxa-nativesender-sendertest"
+description = "In-process receiver, RFC 6184 H.264 depacketizer and LiveKit AES-128-GCM frame decryptor (port of internal/nativesender/sendertest)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm = "0.11.1"
+hkdf = "0.13.0"
+noxa-nativesender = { path = "../noxa-nativesender" }
+sha2 = "0.11.3"
+
+[dev-dependencies]
+noxa-framecrypt = { path = "../noxa-framecrypt" }
+
+[lints]
+workspace = true

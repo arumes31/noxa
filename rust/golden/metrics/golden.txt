@@ -1,0 +1,272 @@
+family	clamped	noxa_broadcast_client_backlog_depth	histogram	Client outbound queue depth after a broadcast send attempt.
+sample	clamped	noxa_broadcast_client_backlog_depth	-	histogram	0	0	0:0,1:0,2:0,4:0,8:0,12:0,16:0
+family	clamped	noxa_broadcast_snapshot_duration_seconds	histogram	Time to build the channel tree snapshot for one viewer.
+sample	clamped	noxa_broadcast_snapshot_duration_seconds	-	histogram	0	0	0.001:0,0.005:0,0.01:0,0.025:0,0.05:0,0.1:0,0.25:0,0.5:0,1:0,2.5:0,5:0
+family	clamped	noxa_build_info	gauge	Embedded build metadata (always 1).
+sample	clamped	noxa_build_info	commit=<commit>,version=<version>	gauge	1
+family	clamped	noxa_channels_active	gauge	Currently active channels.
+sample	clamped	noxa_channels_active	-	gauge	0
+family	clamped	noxa_clients_connected	gauge	Currently connected control-channel clients.
+sample	clamped	noxa_clients_connected	-	gauge	0
+family	clamped	noxa_recordings_active	gauge	Currently active recording sessions.
+sample	clamped	noxa_recordings_active	-	gauge	0
+family	clamped	noxa_tcp_connections_total	counter	TCP control connections accepted.
+sample	clamped	noxa_tcp_connections_total	-	counter	0
+family	clamped	noxa_udp_inbound_queue_depth	gauge	UDP packets waiting for worker processing.
+sample	clamped	noxa_udp_inbound_queue_depth	-	gauge	0
+family	clamped	noxa_udp_packets_dropped_total	counter	UDP packets rejected or dropped by rate limiting, queue pressure, or protocol validation.
+sample	clamped	noxa_udp_packets_dropped_total	-	counter	0
+family	clamped	noxa_udp_packets_rate_limited_total	counter	UDP packets dropped by the per-source rate limiter.
+sample	clamped	noxa_udp_packets_rate_limited_total	-	counter	0
+family	clamped	noxa_webrtc_peers	gauge	Active WebRTC peer connections.
+sample	clamped	noxa_webrtc_peers	-	gauge	0
+family	full	noxa_auth_failures_total	counter	Rejected authentication attempts by transport and stable reason.
+sample	full	noxa_auth_failures_total	reason=banned,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=busy,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=device_revoked,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=full,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=guest_disabled,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=guest_limit,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=integration_only,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=invalid_credentials,transport=grpc	counter	1
+sample	full	noxa_auth_failures_total	reason=invalid_credentials,transport=query	counter	1
+sample	full	noxa_auth_failures_total	reason=invalid_credentials,transport=ssh	counter	1
+sample	full	noxa_auth_failures_total	reason=invalid_credentials,transport=tcp	counter	2
+sample	full	noxa_auth_failures_total	reason=invalid_credentials,transport=unknown	counter	1
+sample	full	noxa_auth_failures_total	reason=invalid_credentials,transport=ws	counter	1
+sample	full	noxa_auth_failures_total	reason=locked_out,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=malformed_metadata,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=not_admin,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=server_password,transport=tcp	counter	1
+sample	full	noxa_auth_failures_total	reason=unknown,transport=tcp	counter	1
+family	full	noxa_broadcast_client_backlog_depth	histogram	Client outbound queue depth after a broadcast send attempt.
+sample	full	noxa_broadcast_client_backlog_depth	-	histogram	4	25	0:2,1:2,2:2,4:2,8:3,12:3,16:3
+family	full	noxa_broadcast_snapshot_duration_seconds	histogram	Time to build the channel tree snapshot for one viewer.
+sample	full	noxa_broadcast_snapshot_duration_seconds	-	histogram	3	3.012	0.001:1,0.005:1,0.01:1,0.025:2,0.05:2,0.1:2,0.25:2,0.5:2,1:2,2.5:2,5:3
+family	full	noxa_build_info	gauge	Embedded build metadata (always 1).
+sample	full	noxa_build_info	commit=<commit>,version=<version>	gauge	1
+family	full	noxa_channels_active	gauge	Currently active channels.
+sample	full	noxa_channels_active	-	gauge	4
+family	full	noxa_chat_crypto_failures_total	counter	Chat cryptography failures by stable public operation.
+sample	full	noxa_chat_crypto_failures_total	operation=decrypt	counter	1
+sample	full	noxa_chat_crypto_failures_total	operation=encrypt	counter	1
+sample	full	noxa_chat_crypto_failures_total	operation=ensure	counter	1
+sample	full	noxa_chat_crypto_failures_total	operation=rotate	counter	1
+sample	full	noxa_chat_crypto_failures_total	operation=seal_key	counter	1
+sample	full	noxa_chat_crypto_failures_total	operation=unknown	counter	1
+family	full	noxa_chat_messages_total	counter	Chat messages routed by scope (channel/direct/global).
+sample	full	noxa_chat_messages_total	scope=channel	counter	1
+sample	full	noxa_chat_messages_total	scope=direct	counter	1
+sample	full	noxa_chat_messages_total	scope=global	counter	1
+sample	full	noxa_chat_messages_total	scope=rejected	counter	1
+sample	full	noxa_chat_messages_total	scope=unknown	counter	1
+family	full	noxa_clients_connected	gauge	Currently connected control-channel clients.
+sample	full	noxa_clients_connected	-	gauge	12
+family	full	noxa_control_disconnects_total	counter	Closed control connections by transport and fixed close reason.
+sample	full	noxa_control_disconnects_total	reason=auth_timeout,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=eof,transport=quic	counter	1
+sample	full	noxa_control_disconnects_total	reason=eof,transport=tcp	counter	2
+sample	full	noxa_control_disconnects_total	reason=eof,transport=unknown	counter	1
+sample	full	noxa_control_disconnects_total	reason=eof,transport=ws	counter	1
+sample	full	noxa_control_disconnects_total	reason=frame_too_large,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=kicked,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=local_close,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=panic,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=preauth_rejected,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=protocol_error,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=read_error,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=read_timeout,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=request_drain_timeout,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=request_timeout,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=server_inactivity,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=shutdown,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=unexpected_eof,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=unknown,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=write_error,transport=tcp	counter	1
+sample	full	noxa_control_disconnects_total	reason=write_timeout,transport=tcp	counter	1
+family	full	noxa_db_pool_closed_max_idle_time_total	counter	PostgreSQL connections closed after exceeding the idle time limit.
+sample	full	noxa_db_pool_closed_max_idle_time_total	-	counter	0
+family	full	noxa_db_pool_closed_max_idle_total	counter	PostgreSQL connections closed after exceeding the idle pool limit.
+sample	full	noxa_db_pool_closed_max_idle_total	-	counter	0
+family	full	noxa_db_pool_closed_max_lifetime_total	counter	PostgreSQL connections closed after exceeding the lifetime limit.
+sample	full	noxa_db_pool_closed_max_lifetime_total	-	counter	0
+family	full	noxa_db_pool_idle_connections	gauge	Idle PostgreSQL pool connections.
+sample	full	noxa_db_pool_idle_connections	-	gauge	0
+family	full	noxa_db_pool_in_use_connections	gauge	PostgreSQL pool connections currently in use.
+sample	full	noxa_db_pool_in_use_connections	-	gauge	0
+family	full	noxa_db_pool_max_open_connections	gauge	Configured maximum PostgreSQL pool connections.
+sample	full	noxa_db_pool_max_open_connections	-	gauge	17
+family	full	noxa_db_pool_open_connections	gauge	Open PostgreSQL pool connections.
+sample	full	noxa_db_pool_open_connections	-	gauge	0
+family	full	noxa_db_pool_wait_count_total	counter	Requests that waited for a PostgreSQL pool connection.
+sample	full	noxa_db_pool_wait_count_total	-	counter	0
+family	full	noxa_db_pool_wait_duration_seconds_total	counter	Total time spent waiting for PostgreSQL pool connections.
+sample	full	noxa_db_pool_wait_duration_seconds_total	-	counter	0
+family	full	noxa_file_reconcile_total	counter	File storage sweep results: stale_partial, orphan_blob, missing_blob, row_removed, removal_failed.
+sample	full	noxa_file_reconcile_total	action=missing_blob	counter	2
+sample	full	noxa_file_reconcile_total	action=orphan_blob	counter	2
+sample	full	noxa_file_reconcile_total	action=removal_failed	counter	2
+sample	full	noxa_file_reconcile_total	action=row_removed	counter	2
+sample	full	noxa_file_reconcile_total	action=stale_partial	counter	2
+sample	full	noxa_file_reconcile_total	action=unknown	counter	2
+family	full	noxa_file_transfers_total	counter	File transfers by direction and result.
+sample	full	noxa_file_transfers_total	direction=download,result=error	counter	1
+sample	full	noxa_file_transfers_total	direction=unknown,result=unknown	counter	1
+sample	full	noxa_file_transfers_total	direction=upload,result=ok	counter	1
+family	full	noxa_ingress_shield_events_total	counter	Anti-raid shield events: raised, lowered, challenged, solved, failed or rejected.
+sample	full	noxa_ingress_shield_events_total	event=challenged	counter	1
+sample	full	noxa_ingress_shield_events_total	event=failed	counter	1
+sample	full	noxa_ingress_shield_events_total	event=lowered	counter	1
+sample	full	noxa_ingress_shield_events_total	event=raised	counter	1
+sample	full	noxa_ingress_shield_events_total	event=rejected	counter	1
+sample	full	noxa_ingress_shield_events_total	event=solved	counter	1
+sample	full	noxa_ingress_shield_events_total	event=unknown	counter	1
+family	full	noxa_push_deliveries_total	counter	Web Push delivery attempts by result: ok, retry, gone or failed.
+sample	full	noxa_push_deliveries_total	result=failed	counter	1
+sample	full	noxa_push_deliveries_total	result=gone	counter	1
+sample	full	noxa_push_deliveries_total	result=ok	counter	1
+sample	full	noxa_push_deliveries_total	result=retry	counter	1
+sample	full	noxa_push_deliveries_total	result=unknown	counter	1
+family	full	noxa_readiness_probe_duration_seconds	histogram	Duration of dependency readiness probes.
+sample	full	noxa_readiness_probe_duration_seconds	component=postgres,result=ok	histogram	1	0.01	0.001:0,0.005:0,0.01:1,0.025:1,0.05:1,0.1:1,0.25:1,0.5:1,1:1,2.5:1,5:1
+sample	full	noxa_readiness_probe_duration_seconds	component=storage,result=error	histogram	1	0.025	0.001:0,0.005:0,0.01:0,0.025:1,0.05:1,0.1:1,0.25:1,0.5:1,1:1,2.5:1,5:1
+sample	full	noxa_readiness_probe_duration_seconds	component=storage,result=ok	histogram	1	0.005	0.001:0,0.005:1,0.01:1,0.025:1,0.05:1,0.1:1,0.25:1,0.5:1,1:1,2.5:1,5:1
+sample	full	noxa_readiness_probe_duration_seconds	component=unknown,result=unknown	histogram	1	0	0.001:1,0.005:1,0.01:1,0.025:1,0.05:1,0.1:1,0.25:1,0.5:1,1:1,2.5:1,5:1
+family	full	noxa_recording_errors_total	counter	Recording lifecycle failures by stable operation.
+sample	full	noxa_recording_errors_total	operation=start	counter	1
+sample	full	noxa_recording_errors_total	operation=stop	counter	1
+sample	full	noxa_recording_errors_total	operation=unexpected_exit	counter	1
+sample	full	noxa_recording_errors_total	operation=unknown	counter	1
+family	full	noxa_recordings_active	gauge	Currently active recording sessions.
+sample	full	noxa_recordings_active	-	gauge	2
+family	full	noxa_rtp_packets_forwarded_total	counter	RTP packets forwarded by the SFU by media type.
+sample	full	noxa_rtp_packets_forwarded_total	media=audio	counter	5
+sample	full	noxa_rtp_packets_forwarded_total	media=unknown	counter	2
+sample	full	noxa_rtp_packets_forwarded_total	media=video	counter	3
+family	full	noxa_tcp_connections_total	counter	TCP control connections accepted.
+sample	full	noxa_tcp_connections_total	-	counter	2
+family	full	noxa_udp_inbound_queue_depth	gauge	UDP packets waiting for worker processing.
+sample	full	noxa_udp_inbound_queue_depth	-	gauge	3
+family	full	noxa_udp_packets_dropped_total	counter	UDP packets rejected or dropped by rate limiting, queue pressure, or protocol validation.
+sample	full	noxa_udp_packets_dropped_total	-	counter	1
+family	full	noxa_udp_packets_rate_limited_total	counter	UDP packets dropped by the per-source rate limiter.
+sample	full	noxa_udp_packets_rate_limited_total	-	counter	1
+family	full	noxa_udp_packets_total	counter	UDP packets processed by message kind.
+sample	full	noxa_udp_packets_total	kind=ping	counter	1
+sample	full	noxa_udp_packets_total	kind=pong	counter	1
+sample	full	noxa_udp_packets_total	kind=unknown	counter	1
+family	full	noxa_webrtc_peers	gauge	Active WebRTC peer connections.
+sample	full	noxa_webrtc_peers	-	gauge	7
+scrape_meta	prom	200	text/plain; version=0.0.4; charset=utf-8; escaping=underscores	false
+scrape_line	prom	# HELP noxa_auth_failures_total Rejected authentication attempts by transport and stable reason.
+scrape_line	prom	# TYPE noxa_auth_failures_total counter
+scrape_line	prom	noxa_auth_failures_total{reason="invalid_credentials",transport="tcp"} 1
+scrape_line	prom	# HELP noxa_broadcast_client_backlog_depth Client outbound queue depth after a broadcast send attempt.
+scrape_line	prom	# TYPE noxa_broadcast_client_backlog_depth histogram
+scrape_line	prom	noxa_broadcast_client_backlog_depth_bucket{le="0"} 0
+scrape_line	prom	noxa_broadcast_client_backlog_depth_bucket{le="1"} 0
+scrape_line	prom	noxa_broadcast_client_backlog_depth_bucket{le="2"} 0
+scrape_line	prom	noxa_broadcast_client_backlog_depth_bucket{le="4"} 1
+scrape_line	prom	noxa_broadcast_client_backlog_depth_bucket{le="8"} 1
+scrape_line	prom	noxa_broadcast_client_backlog_depth_bucket{le="12"} 1
+scrape_line	prom	noxa_broadcast_client_backlog_depth_bucket{le="16"} 1
+scrape_line	prom	noxa_broadcast_client_backlog_depth_bucket{le="+Inf"} 1
+scrape_line	prom	noxa_broadcast_client_backlog_depth_sum 4
+scrape_line	prom	noxa_broadcast_client_backlog_depth_count 1
+scrape_line	prom	# HELP noxa_broadcast_snapshot_duration_seconds Time to build the channel tree snapshot for one viewer.
+scrape_line	prom	# TYPE noxa_broadcast_snapshot_duration_seconds histogram
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.001"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.005"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.01"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.025"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.05"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.1"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.25"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.5"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="1"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="2.5"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="5"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_bucket{le="+Inf"} 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_sum 0
+scrape_line	prom	noxa_broadcast_snapshot_duration_seconds_count 0
+scrape_line	prom	# HELP noxa_channels_active Currently active channels.
+scrape_line	prom	# TYPE noxa_channels_active gauge
+scrape_line	prom	noxa_channels_active 0
+scrape_line	prom	# HELP noxa_clients_connected Currently connected control-channel clients.
+scrape_line	prom	# TYPE noxa_clients_connected gauge
+scrape_line	prom	noxa_clients_connected 0
+scrape_line	prom	# HELP noxa_recordings_active Currently active recording sessions.
+scrape_line	prom	# TYPE noxa_recordings_active gauge
+scrape_line	prom	noxa_recordings_active 0
+scrape_line	prom	# HELP noxa_tcp_connections_total TCP control connections accepted.
+scrape_line	prom	# TYPE noxa_tcp_connections_total counter
+scrape_line	prom	noxa_tcp_connections_total 1
+scrape_line	prom	# HELP noxa_udp_inbound_queue_depth UDP packets waiting for worker processing.
+scrape_line	prom	# TYPE noxa_udp_inbound_queue_depth gauge
+scrape_line	prom	noxa_udp_inbound_queue_depth 0
+scrape_line	prom	# HELP noxa_udp_packets_dropped_total UDP packets rejected or dropped by rate limiting, queue pressure, or protocol validation.
+scrape_line	prom	# TYPE noxa_udp_packets_dropped_total counter
+scrape_line	prom	noxa_udp_packets_dropped_total 0
+scrape_line	prom	# HELP noxa_udp_packets_rate_limited_total UDP packets dropped by the per-source rate limiter.
+scrape_line	prom	# TYPE noxa_udp_packets_rate_limited_total counter
+scrape_line	prom	noxa_udp_packets_rate_limited_total 0
+scrape_line	prom	# HELP noxa_webrtc_peers Active WebRTC peer connections.
+scrape_line	prom	# TYPE noxa_webrtc_peers gauge
+scrape_line	prom	noxa_webrtc_peers 2
+scrape_meta	openmetrics	200	application/openmetrics-text; version=0.0.1; charset=utf-8; escaping=underscores	true
+scrape_line	openmetrics	# HELP noxa_auth_failures Rejected authentication attempts by transport and stable reason.
+scrape_line	openmetrics	# TYPE noxa_auth_failures counter
+scrape_line	openmetrics	noxa_auth_failures_total{reason="invalid_credentials",transport="tcp"} 1.0
+scrape_line	openmetrics	# HELP noxa_broadcast_client_backlog_depth Client outbound queue depth after a broadcast send attempt.
+scrape_line	openmetrics	# TYPE noxa_broadcast_client_backlog_depth histogram
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_bucket{le="0.0"} 0
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_bucket{le="1.0"} 0
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_bucket{le="2.0"} 0
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_bucket{le="4.0"} 1
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_bucket{le="8.0"} 1
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_bucket{le="12.0"} 1
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_bucket{le="16.0"} 1
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_bucket{le="+Inf"} 1
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_sum 4.0
+scrape_line	openmetrics	noxa_broadcast_client_backlog_depth_count 1
+scrape_line	openmetrics	# HELP noxa_broadcast_snapshot_duration_seconds Time to build the channel tree snapshot for one viewer.
+scrape_line	openmetrics	# TYPE noxa_broadcast_snapshot_duration_seconds histogram
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.001"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.005"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.01"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.025"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.05"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.1"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.25"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="0.5"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="1.0"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="2.5"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="5.0"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_bucket{le="+Inf"} 0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_sum 0.0
+scrape_line	openmetrics	noxa_broadcast_snapshot_duration_seconds_count 0
+scrape_line	openmetrics	# HELP noxa_channels_active Currently active channels.
+scrape_line	openmetrics	# TYPE noxa_channels_active gauge
+scrape_line	openmetrics	noxa_channels_active 0.0
+scrape_line	openmetrics	# HELP noxa_clients_connected Currently connected control-channel clients.
+scrape_line	openmetrics	# TYPE noxa_clients_connected gauge
+scrape_line	openmetrics	noxa_clients_connected 0.0
+scrape_line	openmetrics	# HELP noxa_recordings_active Currently active recording sessions.
+scrape_line	openmetrics	# TYPE noxa_recordings_active gauge
+scrape_line	openmetrics	noxa_recordings_active 0.0
+scrape_line	openmetrics	# HELP noxa_tcp_connections TCP control connections accepted.
+scrape_line	openmetrics	# TYPE noxa_tcp_connections counter
+scrape_line	openmetrics	noxa_tcp_connections_total 1.0
+scrape_line	openmetrics	# HELP noxa_udp_inbound_queue_depth UDP packets waiting for worker processing.
+scrape_line	openmetrics	# TYPE noxa_udp_inbound_queue_depth gauge
+scrape_line	openmetrics	noxa_udp_inbound_queue_depth 0.0
+scrape_line	openmetrics	# HELP noxa_udp_packets_dropped UDP packets rejected or dropped by rate limiting, queue pressure, or protocol validation.
+scrape_line	openmetrics	# TYPE noxa_udp_packets_dropped counter
+scrape_line	openmetrics	noxa_udp_packets_dropped_total 0.0
+scrape_line	openmetrics	# HELP noxa_udp_packets_rate_limited UDP packets dropped by the per-source rate limiter.
+scrape_line	openmetrics	# TYPE noxa_udp_packets_rate_limited counter
+scrape_line	openmetrics	noxa_udp_packets_rate_limited_total 0.0
+scrape_line	openmetrics	# HELP noxa_webrtc_peers Active WebRTC peer connections.
+scrape_line	openmetrics	# TYPE noxa_webrtc_peers gauge
+scrape_line	openmetrics	noxa_webrtc_peers 2.0
+scrape_line	openmetrics	# EOF
