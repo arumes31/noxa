@@ -1,0 +1,54 @@
+method_scope	/voicx.v1.Control/Authenticate	false	
+method_scope	/voicx.v1.Control/BanMember	true	members:ban
+method_scope	/voicx.v1.Control/BulkDeleteMessages	true	messages:manage
+method_scope	/voicx.v1.Control/CancelFileTransfer	false	
+method_scope	/voicx.v1.Control/ChangeChannel	true	channels:manage
+method_scope	/voicx.v1.Control/ChangeCustomMetadata	true	server:manage
+method_scope	/voicx.v1.Control/ChangeRoles	true	roles:manage
+method_scope	/voicx.v1.Control/CheckAccess	true	roles:read
+method_scope	/voicx.v1.Control/ClearComplaints	true	complaints:manage
+method_scope	/voicx.v1.Control/CreateChannel	false	
+method_scope	/voicx.v1.Control/DeleteChannel	false	
+method_scope	/voicx.v1.Control/DisconnectMember	true	members:move
+method_scope	/voicx.v1.Control/GetChannelInfo	true	server:read
+method_scope	/voicx.v1.Control/GetChannelOptions	true	server:read
+method_scope	/voicx.v1.Control/GetChatFilters	true	server:read
+method_scope	/voicx.v1.Control/GetClientInfo	true	server:read
+method_scope	/voicx.v1.Control/GetFileTransferStatus	false	
+method_scope	/voicx.v1.Control/GetIntegrationScopes	true	server:manage
+method_scope	/voicx.v1.Control/GetMediaLimits	true	server:read
+method_scope	/voicx.v1.Control/GetRoleState	true	roles:read
+method_scope	/voicx.v1.Control/GetServerConfig	true	server:read
+method_scope	/voicx.v1.Control/GetServerInfo	true	server:read
+method_scope	/voicx.v1.Control/GetServerRules	true	server:read
+method_scope	/voicx.v1.Control/KickMember	true	members:kick
+method_scope	/voicx.v1.Control/ListAuditLog	true	audit:read
+method_scope	/voicx.v1.Control/ListBans	true	members:ban
+method_scope	/voicx.v1.Control/ListChannels	true	server:read
+method_scope	/voicx.v1.Control/ListClients	true	server:read
+method_scope	/voicx.v1.Control/ListComplaints	true	complaints:manage
+method_scope	/voicx.v1.Control/ListCustomMetadata	true	server:read
+method_scope	/voicx.v1.Control/ListDevices	true	devices:manage
+method_scope	/voicx.v1.Control/ListRoleMembers	true	roles:read
+method_scope	/voicx.v1.Control/MoveMember	true	members:move
+method_scope	/voicx.v1.Control/QueryPermissions	false	
+method_scope	/voicx.v1.Control/ResetDevices	true	devices:manage
+method_scope	/voicx.v1.Control/RevokeDevice	true	devices:manage
+method_scope	/voicx.v1.Control/SetChatFilters	true	server:manage
+method_scope	/voicx.v1.Control/SetIntegrationScopes	true	server:manage
+method_scope	/voicx.v1.Control/SetMediaLimits	true	server:manage
+method_scope	/voicx.v1.Control/SetMemberVoice	true	members:voice
+method_scope	/voicx.v1.Control/SetServerConfig	true	server:manage
+method_scope	/voicx.v1.Control/SetServerText	true	server:manage
+method_scope	/voicx.v1.Control/StartFileTransfer	false	
+method_scope	/voicx.v1.Events/Subscribe	true	events:read
+proto	auth_resp_uid	1a03756964
+proto	auth_resp_ok	08011a0761646d696e2d31
+proto	list_channels	0a100a013212054c6f626279200a28013003
+proto	change_roles_req	0a0b726f6c655f63726561746510071a26080a12034d6f64180222072366663030303030013a05737065616b3a07636f6e6e6563744001200a2a020a143005
+proto	change_channel_move_zero	0a0c6368616e6e656c5f6d6f76651007180c200328015000
+proto	set_voice_muted	0a02633110021801
+proto	ban_resp_saved	0a02753110011880d095ffbc312001
+proto	set_server_text_clear	0a046d6f74641200
+proto	set_chat_filters_clear	0a00
+proto	subscribe_req	0a020903

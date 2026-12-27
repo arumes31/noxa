@@ -1,0 +1,20 @@
+err	ErrProof	unverified passkey device authorization
+issuer	valid	8bb04e1c1b83dddf311f5bcddf7c50ede3c0802f47ec796e2a131cf41298d9f3
+verify	valid_exact	ok
+verify	valid_subdomain	ok
+verify	wrong_principal	err	unverified passkey device authorization
+verify	wrong_rphost	err	unverified passkey device authorization
+verify	empty_rphost	err	unverified passkey device authorization
+verify	revoked_issuer	err	unverified passkey device authorization
+verify	revoked_root	err	unverified passkey device authorization
+verify	revoked_unrelated	ok
+verify	empty_raw	err	unverified passkey device authorization
+verify	bad_json	err	unverified passkey device authorization
+verify	low_order_x25519	err	unverified passkey device authorization
+verify_edge	no_uv	err	unverified passkey device authorization
+verify_edge	no_up	err	unverified passkey device authorization
+verify_edge	cross_origin	err	unverified passkey device authorization
+verify_edge	single_label_rpid	err	unverified passkey device authorization
+verify_edge	ip_rpid	err	unverified passkey device authorization
+verify_edge	origin_with_path	err	unverified passkey device authorization
+verify_edge	origin_with_port	ok
