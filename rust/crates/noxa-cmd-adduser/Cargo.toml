@@ -1,0 +1,33 @@
+[package]
+name = "noxa-cmd-adduser"
+description = "Offline user registration CLI for noXa (port of cmd/adduser)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "noxa-adduser"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "zeroize"] }
+base64 = "0.23.1"
+ed25519-dalek = "3.0.0"
+getrandom = "0.4.4"
+noxa-config = { path = "../noxa-config" }
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+noxa-logging = { path = "../noxa-logging" }
+noxa-store = { path = "../noxa-store" }
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["registry", "std"] }
+zeroize = "1"
+
+[dev-dependencies]
+url = "2"
+
+[lints]
+workspace = true

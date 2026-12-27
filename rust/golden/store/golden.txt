@@ -3,6 +3,17 @@ sentinel	ErrFreshDatabaseRequired	roles-v1 requires a fresh PostgreSQL database
 sentinel	ErrRoleProcessBusy	roles-v1 database is already in use by a server or operator command
 sentinel	ErrNoPII	no PII record
 sentinel	ErrSpoolFull	recipient mailbox is full
+sentinel	ErrRoleSetupOwnerNotFound	selected owner unique ID does not exist
+sentinel	ErrRoleSetupSchemaUnavailable	role setup inspection requires an existing compatible schema
+sentinel	ErrRoleSetupAlreadyActive	role authorization is already active
+sentinel	ErrRoleSetupNotReady	role authorization is not ready for activation
+sentinel	ErrChannelInviteUnavailable	channel invitation unavailable
+sentinel	ErrComplaintLimit	complaint limit reached
+sentinel	ErrFileNotFound	file not found
+sentinel	ErrFileExists	file already exists
+const	MaxOpenComplaints	5
+const	MaxListedComplaints	25
+const	AuditDetailVersion	1
 canonical	empty			e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 canonical	lf_only	53454c45435420313b0a53454c45435420323b0a	53454c45435420313b0a53454c45435420323b0a	82efb67f3010c6eb7ead02e4f6d9550633dbc1407f99aa487468e7b2567aebbc
 canonical	crlf	53454c45435420313b0d0a53454c45435420323b0d0a	53454c45435420313b0a53454c45435420323b0a	82efb67f3010c6eb7ead02e4f6d9550633dbc1407f99aa487468e7b2567aebbc
@@ -179,3 +190,11 @@ pii_interop	email	7	email	706572736f6e406578616d706c652e74657374	47
 pii_interop	ip	42	last_ip	323030313a6462383a3a31	39
 pii_interop	utf8	9999999999	email	c3bc7365722b746167406578c3a46d706c652e74657374	51
 pii_interop	empty_plain	1	email		28
+role_channel_settings_valid	valid_basic	true
+role_channel_settings_valid	empty_name	false
+role_channel_settings_valid	nul_topic	false
+role_channel_settings_valid	nul_desc	false
+role_channel_settings_valid	neg_slowmode	false
+role_channel_settings_valid	neg_max_clients	false
+role_channel_settings_valid	excess_bitrate	false
+role_channel_settings_valid	max_bitrate	true

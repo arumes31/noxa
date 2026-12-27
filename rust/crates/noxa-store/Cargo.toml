@@ -1,6 +1,6 @@
 [package]
 name = "noxa-store"
-description = "PostgreSQL store foundation, migration engine, role process lease, audit partitions, and PII cipher (port of internal/store)"
+description = "PostgreSQL store, migration engine, role RBAC, channel/moderation/ops queries, and PII cipher (port of internal/store)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,11 +11,18 @@ publish.workspace = true
 aes-gcm = "0.11.1"
 deadpool-postgres = { version = "0.15.0", default-features = false, features = ["rt_tokio_1", "runtime", "with-time-0_3"] }
 getrandom = "0.4.4"
+noxa-authorization = { path = "../noxa-authorization" }
 noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+noxa-netproto = { path = "../noxa-netproto" }
+noxa-safecast = { path = "../noxa-safecast" }
 noxa-tlscert = { path = "../noxa-tlscert" }
+noxa-traffic = { path = "../noxa-traffic" }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.11.3"
+subtle = "2.6"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1.55.0", features = ["net", "rt", "sync", "time"] }
 tokio-postgres = { version = "0.7.19", features = ["runtime", "with-time-0_3"] }
