@@ -1,0 +1,65 @@
+size	0	false	nackgen: size must be a power of two between 64 and 32768
+size	1	false	nackgen: size must be a power of two between 64 and 32768
+size	32	false	nackgen: size must be a power of two between 64 and 32768
+size	63	false	nackgen: size must be a power of two between 64 and 32768
+size	64	true	ok
+size	65	false	nackgen: size must be a power of two between 64 and 32768
+size	100	false	nackgen: size must be a power of two between 64 and 32768
+size	128	true	ok
+size	256	true	ok
+size	512	true	ok
+size	513	false	nackgen: size must be a power of two between 64 and 32768
+size	1024	true	ok
+size	4096	true	ok
+size	16384	true	ok
+size	32768	true	ok
+size	65535	false	nackgen: size must be a power of two between 64 and 32768
+feedback		false
+feedback	nack:pli	false
+feedback	goog-remb:	false
+feedback	nack:	true
+feedback	nack:pli,nack:	true
+feedback	transport-cc:,nack:sli	false
+pairs			
+pairs	10	10:0000	10
+pairs	10,10,11,12	10:0003	10,11,12
+pairs	10,26	10:8000	10,26
+pairs	10,27	10:0000,27:0000	10,27
+pairs	10,11,26,27,28,44	10:8001,27:0001,44:0000	10,11,26,27,28,44
+pairs	65533,65534,65535,0,1,2	65533:001f	65533,65534,65535,0,1,2
+pairs	0,1,16,17,18,65535	0:8001,17:0001,65535:0000	0,1,16,17,18,65535
+new	64	2
+bind	101
+add	101	10,11,14,16
+collect	0	0:101:1:12:0005
+collect	0	0:101:1:12:0005
+add	101	18
+collect	0	0:101:1:17:0000
+collect	0	0:101:1:17:0000
+add	101	12,13,15,17,20
+collect	0	0:101:1:19:0000
+collect	0	0:101:1:19:0000
+new	64	3
+bind	202
+add	202	65533,65534,2
+collect	0	0:202:1:65535:0003
+add	202	65535,0
+collect	0	0:202:1:1:0000
+add	202	1,5
+collect	0	0:202:1:3:0001
+new	64	1
+bind	303
+add	303	0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,30000
+collect	0	0:303:4:29937:ffff,29954:ffff,29971:ffff,29988:07ff
+add	303	30002
+collect	0	0:303:1:30001:0000
+new	16384	0
+bind	404
+add	404	0,16383
+collect	0	0:404:250:1:ffff,18:ffff,35:ffff,52:ffff,69:ffff,86:ffff,103:ffff,120:ffff,137:ffff,154:ffff,171:ffff,188:ffff,205:ffff,222:ffff,239:ffff,256:ffff,273:ffff,290:ffff,307:ffff,324:ffff,341:ffff,358:ffff,375:ffff,392:ffff,409:ffff,426:ffff,443:ffff,460:ffff,477:ffff,494:ffff,511:ffff,528:ffff,545:ffff,562:ffff,579:ffff,596:ffff,613:ffff,630:ffff,647:ffff,664:ffff,681:ffff,698:ffff,715:ffff,732:ffff,749:ffff,766:ffff,783:ffff,800:ffff,817:ffff,834:ffff,851:ffff,868:ffff,885:ffff,902:ffff,919:ffff,936:ffff,953:ffff,970:ffff,987:ffff,1004:ffff,1021:ffff,1038:ffff,1055:ffff,1072:ffff,1089:ffff,1106:ffff,1123:ffff,1140:ffff,1157:ffff,1174:ffff,1191:ffff,1208:ffff,1225:ffff,1242:ffff,1259:ffff,1276:ffff,1293:ffff,1310:ffff,1327:ffff,1344:ffff,1361:ffff,1378:ffff,1395:ffff,1412:ffff,1429:ffff,1446:ffff,1463:ffff,1480:ffff,1497:ffff,1514:ffff,1531:ffff,1548:ffff,1565:ffff,1582:ffff,1599:ffff,1616:ffff,1633:ffff,1650:ffff,1667:ffff,1684:ffff,1701:ffff,1718:ffff,1735:ffff,1752:ffff,1769:ffff,1786:ffff,1803:ffff,1820:ffff,1837:ffff,1854:ffff,1871:ffff,1888:ffff,1905:ffff,1922:ffff,1939:ffff,1956:ffff,1973:ffff,1990:ffff,2007:ffff,2024:ffff,2041:ffff,2058:ffff,2075:ffff,2092:ffff,2109:ffff,2126:ffff,2143:ffff,2160:ffff,2177:ffff,2194:ffff,2211:ffff,2228:ffff,2245:ffff,2262:ffff,2279:ffff,2296:ffff,2313:ffff,2330:ffff,2347:ffff,2364:ffff,2381:ffff,2398:ffff,2415:ffff,2432:ffff,2449:ffff,2466:ffff,2483:ffff,2500:ffff,2517:ffff,2534:ffff,2551:ffff,2568:ffff,2585:ffff,2602:ffff,2619:ffff,2636:ffff,2653:ffff,2670:ffff,2687:ffff,2704:ffff,2721:ffff,2738:ffff,2755:ffff,2772:ffff,2789:ffff,2806:ffff,2823:ffff,2840:ffff,2857:ffff,2874:ffff,2891:ffff,2908:ffff,2925:ffff,2942:ffff,2959:ffff,2976:ffff,2993:ffff,3010:ffff,3027:ffff,3044:ffff,3061:ffff,3078:ffff,3095:ffff,3112:ffff,3129:ffff,3146:ffff,3163:ffff,3180:ffff,3197:ffff,3214:ffff,3231:ffff,3248:ffff,3265:ffff,3282:ffff,3299:ffff,3316:ffff,3333:ffff,3350:ffff,3367:ffff,3384:ffff,3401:ffff,3418:ffff,3435:ffff,3452:ffff,3469:ffff,3486:ffff,3503:ffff,3520:ffff,3537:ffff,3554:ffff,3571:ffff,3588:ffff,3605:ffff,3622:ffff,3639:ffff,3656:ffff,3673:ffff,3690:ffff,3707:ffff,3724:ffff,3741:ffff,3758:ffff,3775:ffff,3792:ffff,3809:ffff,3826:ffff,3843:ffff,3860:ffff,3877:ffff,3894:ffff,3911:ffff,3928:ffff,3945:ffff,3962:ffff,3979:ffff,3996:ffff,4013:ffff,4030:ffff,4047:ffff,4064:ffff,4081:ffff,4098:ffff,4115:ffff,4132:ffff,4149:ffff,4166:ffff,4183:ffff,4200:ffff,4217:ffff,4234:ffff
+new	64	2
+bind	505
+add	505	0,0,3,65500,1
+collect	0	0:505:1:2:0000
+add	505	2,68
+collect	0	0:505:4:5:ffff,22:ffff,39:ffff,56:07ff

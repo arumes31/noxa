@@ -327,6 +327,38 @@ feature `deterministic-for-parity` outside a dev-dependency.
   of `PATH` is refused with the text for "not found". On Windows ffmpeg is
   looked up with `PATHEXT` as `exec.LookPath` (compiled, not run on
   Windows), without Go's look into the current folder (`ErrDot`).
+- `noxa-traffic`: `Recorder` runs on tokio (`Store` returns pinned futures;
+  dropping a `flush` future cancels waiting on the flush gate where Go
+  cancels a `context.Context`). A nil `*Counter` is `Option<Arc<Counter>>`
+  that is `None`. `CountedIo` wraps sync `Read`/`Write` and tokio
+  `AsyncRead`/`AsyncWrite` (partial progress on error is counted on async
+  reads only where `ReadBuf` advances; standard `io::Read::read` returns
+  `Result<usize>` without bytes on `Err`). `Summary` and `Counts` match Go's
+  JSON wire names (`in_bytes`, `out_bytes`, `days_7`, `days_30`, `all_time`,
+  etc.) via `serde_json`.
+- `noxa-webrtc-nackgen`: exposes the receive log, RFC 4585 NACK pair
+  packing and `Generator::collect` directly without Pion's `interceptor`
+  wrapper or background goroutine ticker (the media relay drives `collect`
+  on its own timer). `collect` returns packets ordered by `media_ssrc`
+  (`BTreeMap`), whereas Go iterates a map in unspecified order.
+- `noxa-e2ee-ratchet`: runs pinned `vodozemac = "=0.11.2"` natively in-process
+  without wazero/WASM (the byte-checked `internal/e2ee/ratchet/rust` stays
+  untouched until Go is removed, ADR-003). The 2-slot concurrency cap and
+  input/output size limits are enforced directly; the 5-second WASM timeout
+  and 64 MiB linear-memory cap do not apply. Interoperability with Go's
+  `core.wasm` is verified both ways via `testdata/interop-vector.json` and
+  `golden.sh -verify`. `noxa-admission` still keeps its stand-in types
+  until updated separately (ADR-014).
+- `noxa-state`: `Client` has no `net.Conn` field (connection handles live
+  in the transport layer), and timestamps (`last_spoke_at`, `connected_at`,
+  `created_at`) are `Option<SystemTime>`. `list_clients`, `list_channels`,
+  `channel_members` and `channel_subscribers` return entries in deterministic
+  key order (`BTreeMap`/`BTreeSet`) where Go iterates maps in unspecified
+  order. `Client` and `Channel` JSON serialization uses Go's `PascalCase`
+  field names and skips `password_hash`, `user_id`, `channel_epoch`,
+  `presence_token`, `last_spoke_at`, `e2e_public_key`, `connected_at`,
+  `created_at`, and `Conn` (Go's JSON includes `ConnectedAt`, `CreatedAt`,
+  and `Conn: null`).
 
 ## Verification crates
 
@@ -357,7 +389,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/defaultavatars/` | 18 | C | golden (555 lines) |
 | 0 | `internal/e2ee/` | 219 | B | gated (`e2ee-rs`, through an adapter; `GenerateX25519` by the tests of `noxa-e2ee`) |
 | 0 | `internal/e2ee/olmdir/` | 309 | B | matches (`olmdir-rs`, through an adapter); gate open: literals, ADR-011 |
-| 0 | `internal/e2ee/ratchet/` | 174 | C | todo |
+| 0 | `internal/e2ee/ratchet/` | 174 | C | golden (18 lines) |
 | 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
 | 0 | `internal/logging/` | 31 | C | part (1084 lines): the console lines of development mode wait. Known differences: no stack trace from error on; the caller is the Rust source position; no events above error (dpanic, panic, fatal); only the field kinds of `tracing`; `Debug` values are written as text (`rust/BRIDGE.md`) |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
@@ -369,13 +401,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation): moves to tokio and async traits when the unit is completed (ADR-012) |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | part (2556 lines): `NewEngine` with the voice of the server image (only there is the blended style checked) and `Open` wait for that image |
-| 0 | `internal/state/` | 855 | C | todo |
+| 0 | `internal/state/` | 855 | C | golden (69 lines) |
 | 0 | `internal/tlscert/` | 256 | C | golden (299 lines) |
-| 0 | `internal/traffic/` | 306 | C | todo |
+| 0 | `internal/traffic/` | 306 | C | golden (60 lines) |
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
 | 0 | `internal/updatepatch/` | 61 | C | golden (99 lines) |
 | 0 | `internal/version/` | 682 | C | part (9358 lines): Current, Detect and NextRelease wait for the build of the binaries |
-| 0 | `internal/webrtc/nackgen/` | 289 | C | todo; an adapter cannot drive it (`rust/BRIDGE.md`) |
+| 0 | `internal/webrtc/nackgen/` | 289 | C | golden (65 lines) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
 | 1 | `client/internal/nativecapture/` | 453 | C | todo |
 | 1 | `cmd/mkpatch/` | 49 | C | todo |

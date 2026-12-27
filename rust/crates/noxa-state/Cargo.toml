@@ -1,0 +1,22 @@
+[package]
+name = "noxa-state"
+description = "In-memory server state for clients, channels, membership, speaking, subscriptions and voice queue (port of internal/state)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# MIT OR Apache-2.0; presence tokens (crypto/rand.Text).
+getrandom = "0.4"
+# MIT OR Apache-2.0; JSON snapshot contract matching Go field names.
+serde = { version = "1", features = ["derive"] }
+# MIT; debug logging.
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

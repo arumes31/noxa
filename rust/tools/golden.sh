@@ -42,10 +42,28 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 # name <tab> state, for the lane C rows of a map on stdin. The name of
-# `internal/a/b/` is a-b, the one of `cmd/a/` is cmd-a.
+# `internal/a/b/` is a-b, the one of `cmd/a/` is cmd-a. Tolerates extra
+# or missing spaces around `|` so an oddly spaced row is never skipped
+# silently.
 map_rows() {
-  sed -n 's/^| [0-9]* | `\([^`]*\)\/` | [0-9]* | C | \(.*\) |$/\1\t\2/p' |
-    sed 's/^internal\///' | awk -F'\t' -v OFS='\t' '{ gsub("/", "-", $1); print }'
+  awk -F'|' -v OFS='\t' '
+    function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    NF >= 7 && trim($1) == "" && trim($NF) == "" {
+      wave = trim($2)
+      unit = trim($3)
+      lines = trim($4)
+      lane = trim($5)
+      state = $6
+      for (i = 7; i < NF; i++) state = state "|" $i
+      state = trim(state)
+      if (wave ~ /^[0-9]+$/ && lines ~ /^[0-9]+$/ && lane == "C" && unit ~ /^`[^`]+\/`$/) {
+        gsub(/^`|\/`$/, "", unit)
+        sub(/^internal\//, "", unit)
+        gsub(/\//, "-", unit)
+        print unit, state
+      }
+    }
+  '
 }
 
 # The number of lines a state names: `golden (<n> lines)` for a whole unit,
@@ -101,8 +119,8 @@ generated_problem() {
 
 # Self-test: the map is read as meant, and the count of a test is only
 # taken from a line of its own.
-selftest_map=$'| 0 | `internal/a/` | 18 | C | golden (555 lines) |\n| 1 | `internal/b/c/` | 9 | C | todo; later (`x`) |\n| 0 | `cmd/d/` | 1 | C | part (7 lines): the SQL waits |\n| 0 | `internal/e/` | 2 | B | gated |\n| 0 | `internal/f/` | 2 | C | gated |\n text | C | golden (1 lines) |'
-selftest_want=$'a\tgolden (555 lines)\nb-c\ttodo; later (`x`)\ncmd-d\tpart (7 lines): the SQL waits\nf\tgated'
+selftest_map=$'| 0 | `internal/a/` | 18 | C | golden (555 lines) |\n| 1 | `internal/b/c/` | 9 | C | todo; later (`x`) |\n| 0 | `cmd/d/` | 1 | C | part (7 lines): the SQL waits |\n| 0 | `internal/e/` | 2 | B | gated |\n| 0 | `internal/f/` | 2 | C | gated |\n|0|`internal/g/`|5|C|golden (3 lines)|\n|  0  |  `internal/h/`  |  5  |  C  |  golden (4 lines)  |\n| 0 | `internal/i/` | 5 | C | part (5 lines): a \\| b |\n text | C | golden (1 lines) |'
+selftest_want=$'a\tgolden (555 lines)\nb-c\ttodo; later (`x`)\ncmd-d\tpart (7 lines): the SQL waits\nf\tgated\ng\tgolden (3 lines)\nh\tgolden (4 lines)\ni\tpart (5 lines): a \\| b'
 [[ "$(map_rows <<<"$selftest_map")" == "$selftest_want" ]] || fail "self-test: the lane C rows of a map are not read as meant"
 for state in 'golden (555 lines)=555' 'part (7 lines): the SQL waits=7' 'golden (5 lines) =' 'golden (x lines)=' 'golden=' 'part (7 lines)=' 'part (7 lines): =' 'gated (5 lines)=' 'todo=' ' golden (5 lines)='; do
   [[ "$(state_lines "${state%=*}")" == "${state##*=}" ]] || fail "self-test: state '${state%=*}' is not read as '${state##*=}' lines"
