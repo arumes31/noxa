@@ -213,20 +213,24 @@ fn golden() {
     // Read Go-generated live ECDSA P-256 proof when NOXA_GOLDEN_IN is set.
     if let Ok(in_dir) = std::env::var("NOXA_GOLDEN_IN") {
         let path = PathBuf::from(in_dir).join("go_ecdsa_proof.json");
-        if path.exists() {
-            let b: InteropBundle = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            let root = hex_decode(&b.root_hex);
-            verify(
-                &b.principal,
-                &root,
-                &b.device_ed,
-                &b.device_x,
-                b.proof_json.as_bytes(),
-                &b.rp_host,
-                None,
+        let raw = fs::read(&path).unwrap_or_else(|e| {
+            panic!(
+                "NOXA_GOLDEN_IN set but failed to read {}: {e}",
+                path.display()
             )
-            .expect("Rust verify rejected Go ECDSA proof");
-        }
+        });
+        let b: InteropBundle = serde_json::from_slice(&raw).unwrap();
+        let root = hex_decode(&b.root_hex);
+        verify(
+            &b.principal,
+            &root,
+            &b.device_ed,
+            &b.device_x,
+            b.proof_json.as_bytes(),
+            &b.rp_host,
+            None,
+        )
+        .expect("Rust verify rejected Go ECDSA proof");
     }
 
     let raw_no_uv = build_ed25519_proof(

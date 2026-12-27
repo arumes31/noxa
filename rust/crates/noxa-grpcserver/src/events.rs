@@ -270,9 +270,16 @@ pub async fn subscribe_role_events(
     }
 
     // 1-second reconciliation ticker so policy revocations take effect even
-    // during event-bus silence.
+    // during event-bus silence. Use Delay so slow snapshots never burst
+    // back-to-back overdue ticks, and arbitrate fairly against bus events.
     let mut tick = interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await; // consume immediate first tick
+
+    enum LoopWork {
+        Tick,
+        Event(Option<noxa_eventbus::Event>),
+    }
 
     loop {
         if sub.dropped() != 0 {
@@ -289,8 +296,14 @@ pub async fn subscribe_role_events(
             let mut s = send_stream.lock().await;
             std::future::poll_fn(|cx| s.poll_reset(cx)).await
         };
+        let work_fut = async {
+            tokio::select! {
+                _ = tick.tick() => LoopWork::Tick,
+                maybe_ev = sub.recv() => LoopWork::Event(maybe_ev),
+            }
+        };
 
-        tokio::select! {
+        let work = tokio::select! {
             biased;
             _ = wait_flag(&mut force_stop_rx) => {
                 canceled.store(true, Ordering::SeqCst);
@@ -304,7 +317,11 @@ pub async fn subscribe_role_events(
                 canceled.store(true, Ordering::SeqCst);
                 return Status::deadline_exceeded("stream lifetime expired; reconnect");
             }
-            _ = tick.tick() => {
+            w = work_fut => w,
+        };
+
+        match work {
+            LoopWork::Tick => {
                 let st = Arc::clone(&delivery_state);
                 let ss = Arc::clone(&send_stream);
                 let frx = force_stop_rx.clone();
@@ -336,8 +353,9 @@ pub async fn subscribe_role_events(
                 {
                     return status;
                 }
+                tick.reset();
             }
-            maybe_ev = sub.recv() => {
+            LoopWork::Event(maybe_ev) => {
                 let Some(event) = maybe_ev else {
                     canceled.store(true, Ordering::SeqCst);
                     return Status::unavailable("event stream unavailable; reconnect and resync");

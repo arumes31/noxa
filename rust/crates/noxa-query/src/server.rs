@@ -484,7 +484,12 @@ impl Server {
         let mut sess = Session::new(remote_ip);
         self.run_session(&mut reader, &mut write_half, &mut sess)
             .await;
-        let _ = write_half.shutdown().await;
+        let mut stop_rx = self.stop_tx.subscribe();
+        tokio::select! {
+            biased;
+            _ = wait_stopped(&mut stop_rx) => {}
+            _ = timeout(Duration::from_secs(2), write_half.shutdown()) => {}
+        }
     }
 
     /// Runs the transport-agnostic command loop on `reader` / `writer` with
@@ -500,7 +505,7 @@ impl Server {
         W: AsyncWrite + Unpin + Send,
     {
         let mut stop_rx = self.stop_tx.subscribe();
-        let auth_deadline = if !sess.authed {
+        let mut auth_deadline = if !sess.authed {
             Some(Instant::now() + PRE_AUTH_TIMEOUT)
         } else {
             None
@@ -567,13 +572,42 @@ impl Server {
             if self.is_stopped() {
                 return;
             }
-            let keep_open = tokio::select! {
-                biased;
-                _ = wait_stopped(&mut stop_rx) => false,
-                keep = self.execute(sess, writer, line) => keep,
+            let was_authed = sess.authed;
+            let keep_open = if !was_authed {
+                if let Some(deadline) = auth_deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return;
+                    }
+                    let rem = deadline - now;
+                    tokio::select! {
+                        biased;
+                        _ = wait_stopped(&mut stop_rx) => false,
+                        res = timeout(rem, self.execute(sess, writer, line)) => res.unwrap_or(false),
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = wait_stopped(&mut stop_rx) => false,
+                        keep = self.execute(sess, writer, line) => keep,
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = wait_stopped(&mut stop_rx) => false,
+                    keep = self.execute(sess, writer, line) => keep,
+                }
             };
             if !keep_open {
                 return;
+            }
+            if sess.authed {
+                auth_deadline = None;
+            } else if was_authed {
+                // Re-arm pre-auth timeout whenever authentication is cleared
+                // (e.g. `logout`, failed re-login, or `IntegrationDenied`).
+                auth_deadline = Some(Instant::now() + PRE_AUTH_TIMEOUT);
             }
         }
     }

@@ -588,13 +588,18 @@ impl<T: WireDecode + Default> WireDecode for Vec<T> {
                 Ok(())
             }
             Shape::Array(elems) => {
-                let mut out = Vec::with_capacity(elems.len());
-                for elem in elems {
-                    let mut item = T::default();
-                    item.wire_decode_strict(elem)?;
-                    out.push(item);
+                let len = elems.len();
+                if len == 0 {
+                    self.clear();
+                    return Ok(());
                 }
-                *self = out;
+                if len > self.len() {
+                    self.resize_with(len, T::default);
+                }
+                for (i, elem) in elems.into_iter().enumerate() {
+                    self[i].wire_decode_strict(elem)?;
+                }
+                self.truncate(len);
                 Ok(())
             }
             _ => Err("json: cannot unmarshal into slice".into()),

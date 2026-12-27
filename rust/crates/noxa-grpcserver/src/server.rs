@@ -127,11 +127,13 @@ pub fn parse_basic(header: &str) -> Result<(String, String), String> {
     if header.len() > MAX_BASIC_AUTHORIZATION_BYTES {
         return Err("authorization metadata is too long".into());
     }
-    if header.len() <= PREFIX.len() || !header[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+    let bytes = header.as_bytes();
+    if bytes.len() <= PREFIX.len() || !bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+    {
         return Err("authorization must be Basic".into());
     }
     let raw = BASE64_STANDARD
-        .decode(&header[PREFIX.len()..])
+        .decode(&bytes[PREFIX.len()..])
         .map_err(|_| "malformed Basic credential".to_string())?;
     let text = String::from_utf8(raw).map_err(|_| "malformed Basic credential".to_string())?;
     let (user, pass) = text
@@ -543,9 +545,10 @@ impl Server {
                 None => Ok(()),
             };
         }
-        if !self.opts.allow_non_loopback {
-            validate_loopback_addr(&self.opts.addr).map_err(ShutdownError::InvalidAddr)?;
-        }
+        // Plaintext HTTP/2 (h2c) carries Basic credentials and is restricted to
+        // loopback addresses regardless of `allow_non_loopback` (which applies
+        // only to TLS listeners).
+        validate_loopback_addr(&self.opts.addr).map_err(ShutdownError::InvalidAddr)?;
         let listener = TcpListener::bind(&self.opts.addr)
             .await
             .map_err(|e| ShutdownError::Io(format!("grpc listen on {}: {e}", self.opts.addr)))?;
@@ -554,11 +557,26 @@ impl Server {
     }
 
     /// Serves plaintext HTTP/2 (h2c) gRPC connections on an already-bound
-    /// [`TcpListener`].
+    /// [`TcpListener`]. Rejects non-loopback listeners to avoid exposing Basic
+    /// credentials over plaintext networks.
     pub async fn serve_listener(
         self: &Arc<Self>,
         listener: TcpListener,
     ) -> Result<(), ShutdownError> {
+        let local = listener
+            .local_addr()
+            .map_err(|e| ShutdownError::Io(format!("grpc local addr: {e}")))?;
+        let is_loopback = match local.ip() {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+        if !is_loopback {
+            return Err(ShutdownError::InvalidAddr(format!(
+                "grpc plaintext listener must bind loopback, got {local}"
+            )));
+        }
         self.serve_listener_inner(listener, None).await
     }
 
@@ -630,25 +648,29 @@ impl Server {
     /// RPCs/streams to drain. If `grace` elapses, forces active streams to
     /// terminate and persists [`ShutdownError::DeadlineExceeded`] for all
     /// callers.
-    pub async fn shutdown(&self, grace: Duration) -> Result<(), ShutdownError> {
+    ///
+    /// The shutdown coordinator runs in a dedicated owned task so dropping the
+    /// first caller's future mid-drain never strands subsequent `shutdown()`
+    /// callers.
+    pub async fn shutdown(self: &Arc<Self>, grace: Duration) -> Result<(), ShutdownError> {
         if !self.shutdown_started.swap(true, Ordering::SeqCst) {
             self.draining.store(true, Ordering::SeqCst);
             self.stop_accept_tx.send_replace(true);
-
-            let drain_ok = timeout(grace, self.wait_rpcs_zero()).await.is_ok();
-
-            if !drain_ok && self.active_rpcs.load(Ordering::SeqCst) > 0 {
-                warn!("gRPC graceful shutdown timed out; forcing stop");
-                *self.shutdown_err.lock().expect("shutdown_err") =
-                    Some(ShutdownError::DeadlineExceeded);
-                self.force_stop_tx.send_replace(true);
-                let _ = timeout(Duration::from_secs(2), self.wait_rpcs_zero()).await;
-            }
-            self.shutdown_done_tx.send_replace(true);
-        } else {
-            let mut done_rx = self.shutdown_done_tx.subscribe();
-            wait_flag(&mut done_rx).await;
+            let this = Arc::clone(self);
+            tokio::spawn(async move {
+                let drain_ok = timeout(grace, this.wait_rpcs_zero()).await.is_ok();
+                if !drain_ok && this.active_rpcs.load(Ordering::SeqCst) > 0 {
+                    warn!("gRPC graceful shutdown timed out; forcing stop");
+                    *this.shutdown_err.lock().expect("shutdown_err") =
+                        Some(ShutdownError::DeadlineExceeded);
+                    this.force_stop_tx.send_replace(true);
+                    let _ = timeout(Duration::from_secs(2), this.wait_rpcs_zero()).await;
+                }
+                this.shutdown_done_tx.send_replace(true);
+            });
         }
+        let mut done_rx = self.shutdown_done_tx.subscribe();
+        wait_flag(&mut done_rx).await;
 
         match self.shutdown_err.lock().expect("shutdown_err").clone() {
             Some(e) => Err(e),
@@ -1419,9 +1441,30 @@ pub async fn call_grpc_unary<Req: prost::Message>(
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
     let status = parse_status_from_headers(&resp_headers, trailers.as_ref());
-    let payload = if status.code == Code::Ok && raw.len() >= GRPC_FRAME_HEADER_LEN {
+    let payload = if status.code == Code::Ok {
+        if raw.len() < GRPC_FRAME_HEADER_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated gRPC response frame header",
+            ));
+        }
+        if raw[0] != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported compressed gRPC response frame",
+            ));
+        }
         let len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
-        raw[GRPC_FRAME_HEADER_LEN..(GRPC_FRAME_HEADER_LEN + len).min(raw.len())].to_vec()
+        if raw.len() != GRPC_FRAME_HEADER_LEN + len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "gRPC response frame length mismatch: declared {len}, body {}",
+                    raw.len() - GRPC_FRAME_HEADER_LEN
+                ),
+            ));
+        }
+        raw[GRPC_FRAME_HEADER_LEN..].to_vec()
     } else {
         Vec::new()
     };

@@ -90,9 +90,9 @@ impl HostKey {
         let begin = format!("-----BEGIN {PEM_PRIVATE_KEY_LABEL}-----");
         let end = format!("-----END {PEM_PRIVATE_KEY_LABEL}-----");
         let body = text
-            .split(&begin)
-            .nth(1)
-            .and_then(|rest| rest.split(&end).next())
+            .split_once(&begin)
+            .and_then(|(_, rest)| rest.split_once(&end))
+            .map(|(body, _)| body)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing PRIVATE KEY PEM block")
             })?;
