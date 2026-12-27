@@ -7,17 +7,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Empty};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use ipnet::IpNet;
 use noxa_health::{
-    IDLE_TIMEOUT, MAX_HEADERS, PeerInfo, READ_TIMEOUT, Server, WRITE_TIMEOUT, handler_fn,
-    peer_info, require_secure_credentials, schema_version_handler, set_peer_info, shared_ready,
+    IDLE_TIMEOUT, MAX_HEADERS, MAX_REQUEST_BODY_BYTES, PeerInfo, READ_TIMEOUT, Server,
+    ServerTimeouts, WRITE_TIMEOUT, handler_fn, peer_info, require_secure_credentials,
+    schema_version_handler, set_peer_info, shared_ready,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio_rustls::TlsConnector;
@@ -723,4 +725,218 @@ async fn test_listener_reports_bind_failure() {
         .expect("bind failure returned");
     assert!(res.is_err(), "occupied address should fail to bind");
     drop(occupied);
+}
+
+#[tokio::test]
+async fn test_require_secure_credentials_non_utf8_xff() {
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_h = seen.clone();
+    let handler = require_secure_credentials(
+        handler_fn(move |req| {
+            let seen_h = seen_h.clone();
+            async move {
+                *seen_h.lock().unwrap() = peer_info(&req).remote_addr;
+                let mut r = Response::new(Bytes::new());
+                *r.status_mut() = StatusCode::NO_CONTENT;
+                r
+            }
+        }),
+        vec!["172.18.0.0/24".parse().unwrap()],
+    );
+
+    // Case 1: Two X-Forwarded-For headers where the rightmost is non-UTF-8.
+    // Must halt immediately at the peer instead of silently skipping to the left header.
+    let mut req = make_request(Method::GET, "/events", "172.18.0.2:1234");
+    set_peer_info(
+        &mut req,
+        PeerInfo {
+            remote_addr: "172.18.0.2:1234".to_owned(),
+            is_tls: true,
+        },
+    );
+    req.headers_mut()
+        .append("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+    req.headers_mut().append(
+        "x-forwarded-for",
+        HeaderValue::from_bytes(b"\xff\xfe").expect("non-utf8 header"),
+    );
+    let res = handler(req).await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(*seen.lock().unwrap(), "172.18.0.2:1234");
+
+    // Case 2: Non-UTF-8 hop followed by a trusted hop -> halts at last trusted hop.
+    seen.lock().unwrap().clear();
+    let mut req2 = make_request(Method::GET, "/events", "172.18.0.2:1234");
+    set_peer_info(
+        &mut req2,
+        PeerInfo {
+            remote_addr: "172.18.0.2:1234".to_owned(),
+            is_tls: true,
+        },
+    );
+    req2.headers_mut()
+        .append("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+    req2.headers_mut().append(
+        "x-forwarded-for",
+        HeaderValue::from_bytes(b"\xff, 172.18.0.5").expect("mixed header"),
+    );
+    let res2 = handler(req2).await;
+    assert_eq!(res2.status(), StatusCode::NO_CONTENT);
+    assert_eq!(*seen.lock().unwrap(), "172.18.0.5:0");
+}
+
+#[tokio::test]
+async fn test_shared_ready_panic_recovery_caches_error() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_p = calls.clone();
+    let ready = shared_ready(Arc::new(move || {
+        let calls_p = calls_p.clone();
+        Box::pin(async move {
+            calls_p.fetch_add(1, Ordering::SeqCst);
+            panic!("simulated probe panic");
+        })
+    }));
+
+    // Fire several concurrent callers; none should hang or spin-loop.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let r = ready.clone();
+        handles.push(tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(2), r())
+                .await
+                .expect("waiter did not hang")
+        }));
+    }
+    for h in handles {
+        let res = h.await.expect("join");
+        assert_eq!(res, Err("readiness probe panicked".to_owned()));
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "panicking probe must be cached and not spin-looped"
+    );
+}
+
+#[tokio::test]
+async fn test_operational_headers_preserve_downstream_override() {
+    let srv = Server::new("127.0.0.1:0", None);
+    srv.handle_get(
+        "/custom-cc",
+        handler_fn(|_| async {
+            let mut res = Response::new(Bytes::new());
+            res.headers_mut().insert(
+                "cache-control",
+                HeaderValue::from_static("private, max-age=5"),
+            );
+            res
+        }),
+    );
+    let res = srv.handler()(make_request(Method::GET, "/custom-cc", "127.0.0.1:1234")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get("cache-control").unwrap(),
+        "private, max-age=5"
+    );
+    assert_eq!(
+        res.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+}
+
+#[tokio::test]
+async fn test_request_body_limit_and_timeout_operational_headers() {
+    let timeouts = ServerTimeouts {
+        read_header_timeout: Duration::from_secs(2),
+        read_timeout: Duration::from_millis(200),
+        write_timeout: Duration::from_secs(2),
+        idle_timeout: Duration::from_millis(300),
+        max_header_bytes: MAX_HEADERS,
+    };
+    let srv = Arc::new(Server::new("127.0.0.1:0", None).with_timeouts(timeouts));
+    let seen_upload = Arc::new(AtomicUsize::new(0));
+    let seen_u = seen_upload.clone();
+    srv.handle(
+        "/upload",
+        handler_fn(move |req| {
+            let seen_u = seen_u.clone();
+            async move {
+                seen_u.fetch_add(req.body().len(), Ordering::SeqCst);
+                Response::new(Bytes::from_static(b"ok"))
+            }
+        }),
+    );
+
+    let (tx, rx) = oneshot::channel();
+    let srv_bg = srv.clone();
+    let server_task = tokio::spawn(async move { srv_bg.start_notifying(Some(tx)).await });
+    let addr = tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("started")
+        .expect("addr");
+
+    // 1. Oversized body (> MAX_REQUEST_BODY_BYTES) -> 413 with operational headers.
+    {
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let (mut sender, conn) = http1::handshake(TokioIo::new(tcp)).await.expect("h1");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .header("host", addr.to_string())
+            .body(Full::new(Bytes::from(vec![
+                b'a';
+                MAX_REQUEST_BODY_BYTES + 1
+            ])))
+            .unwrap();
+        let resp = sender.send_request(req).await.expect("send");
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert_eq!(seen_upload.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Slow incomplete body -> 408 Request Timeout with operational headers.
+    {
+        let mut tcp = TcpStream::connect(addr).await.expect("connect");
+        tcp.write_all(
+            format!("POST /upload HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 100\r\n\r\nhi")
+                .as_bytes(),
+        )
+        .await
+        .expect("write");
+        let mut raw = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tcp.read_to_end(&mut raw))
+            .await
+            .expect("read 408");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 408 "), "got: {text}");
+        let lower = text.to_ascii_lowercase();
+        assert!(lower.contains("cache-control: no-store"), "got: {text}");
+        assert!(
+            lower.contains("x-content-type-options: nosniff"),
+            "got: {text}"
+        );
+    }
+
+    // 3. Idle TCP connection is closed after idle_timeout.
+    {
+        let mut tcp = TcpStream::connect(addr).await.expect("connect");
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut buf))
+            .await
+            .expect("idle connection should close")
+            .expect("read eof");
+        assert_eq!(n, 0, "expected EOF after idle_timeout");
+    }
+
+    srv.shutdown(Duration::from_secs(3))
+        .await
+        .expect("shutdown");
+    server_task.await.expect("join").expect("clean shutdown");
 }

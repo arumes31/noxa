@@ -9,7 +9,7 @@
 //	healthz          method  remote  headers  =>  status  ct  cc  xcto  allow  body (hex)
 //	readyz           probe   method  remote   =>  status  ct  cc  xcto  allow  body (hex)
 //	schema           probe   method  remote  headers  =>  status  ct  xcto  allow  body (hex)
-//	route            kind    path    method  remote  headers  =>  status  cc  xcto  allow  body (hex)
+//	route            path    method  remote  headers  =>  status  cc  xcto  allow  body (hex)
 //	secure           trusted remote  tls     headers  =>  status  cc  ct  body (hex)  seen_remote
 //
 // headers are encoded as "name=val" pairs (hex-encoded values) joined by ",",

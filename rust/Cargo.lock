@@ -1398,6 +1398,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipnet",
  "noxa-gocompat-base64",
  "noxa-gocompat-json",
  "noxa-netguard",
@@ -1411,6 +1412,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "zeroize",
 ]
 
 [[package]]

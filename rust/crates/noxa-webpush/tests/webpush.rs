@@ -532,3 +532,143 @@ fn test_proxy_dial_addr() {
         assert_eq!(proxy_dial_addr(&u), want, "{raw}");
     }
 }
+
+#[tokio::test]
+async fn test_delivery_client_rejects_unsupported_schemes_and_proxy_schemes() {
+    let client =
+        DeliveryClient::with_proxy_and_roots(Arc::new(|_| Ok(None)), RootCertStore::empty(), false)
+            .expect("client");
+
+    for bad_target in [
+        "ftp://push.example/send",
+        "file://localhost/etc/passwd",
+        "ws://push.example/send",
+    ] {
+        let req = post_request(bad_target, Bytes::new()).unwrap();
+        let err = client.execute(req).await.expect_err(bad_target);
+        assert!(
+            matches!(err, Error::Transport(ref m) if m.contains("unsupported scheme")),
+            "{bad_target}: {err}"
+        );
+    }
+
+    for bad_proxy in [
+        "socks5://127.0.0.1:1080",
+        "socks5h://127.0.0.1:1080",
+        "ftp://127.0.0.1:21",
+    ] {
+        let proxy_url = Url::parse(bad_proxy).unwrap();
+        let client = DeliveryClient::with_proxy_and_roots(
+            Arc::new(move |_| Ok(Some(proxy_url.clone()))),
+            RootCertStore::empty(),
+            false,
+        )
+        .expect("client");
+        let req = post_request("https://push.example/send", Bytes::new()).unwrap();
+        let err = client.execute(req).await.expect_err(bad_proxy);
+        assert!(
+            matches!(err, Error::Transport(ref m) if m.contains("unsupported proxy scheme")),
+            "{bad_proxy}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_delivery_client_empty_location_is_not_redirect() {
+    let (addr, server_task) = start_http_server(|_| {
+        let mut resp = Response::new(Bytes::new());
+        *resp.status_mut() = StatusCode::FOUND;
+        resp.headers_mut()
+            .insert("location", "".parse().expect("empty location"));
+        resp
+    })
+    .await;
+
+    let client =
+        DeliveryClient::with_proxy_and_roots(Arc::new(|_| Ok(None)), RootCertStore::empty(), false)
+            .expect("client");
+    let req = post_request(&format!("http://{addr}/send"), Bytes::new()).unwrap();
+    let resp = client
+        .execute(req)
+        .await
+        .expect("empty Location should not trigger Error::Redirect");
+    assert_eq!(resp.status, StatusCode::FOUND);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn test_delivery_client_https_proxy_with_auth() {
+    let seen_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen_auth_h = seen_auth.clone();
+    let (proxy_addr, roots, _dir, proxy_task) = start_tls_server(move |req| {
+        *seen_auth_h.lock().unwrap() = req
+            .headers()
+            .get("proxy-authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let mut resp = Response::new(Bytes::new());
+        *resp.status_mut() = StatusCode::CREATED;
+        resp
+    })
+    .await;
+
+    let proxy_url = Url::parse(&format!("https://bob:pw@localhost:{}", proxy_addr.port())).unwrap();
+    let client = DeliveryClient::with_proxy_and_roots(
+        Arc::new(move |_| Ok(Some(proxy_url.clone()))),
+        roots,
+        true,
+    )
+    .expect("client");
+
+    let resp = client
+        .execute(post_request("http://push.example/send", Bytes::new()).unwrap())
+        .await
+        .expect("https proxy delivery");
+    assert_eq!(resp.status, StatusCode::CREATED);
+    // base64("bob:pw") = "Ym9iOnB3"
+    assert_eq!(seen_auth.lock().unwrap().as_deref(), Some("Basic Ym9iOnB3"));
+    proxy_task.abort();
+}
+
+#[test]
+fn test_corrupt_p384_sec1_is_invalid_key_not_wrong_curve() {
+    // Minimal SEC1 ECPrivateKey with valid P-384 OID (1.3.132.0.34) but a
+    // corrupt 1-byte zero private scalar (0x00). Must fail as InvalidKey, not
+    // WrongCurve.
+    let der: Vec<u8> = vec![
+        0x30, 0x0f, // SEQUENCE (15 bytes)
+        0x02, 0x01, 0x01, // INTEGER 1 (version)
+        0x04, 0x01, 0x00, // OCTET STRING [0x00] (invalid zero scalar)
+        0xa0, 0x07, // [0] EXPLICIT parameters
+        0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, // OID secp384r1
+    ];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+    let pem = format!("-----BEGIN EC PRIVATE KEY-----\n{b64}\n-----END EC PRIVATE KEY-----\n");
+
+    let dir = Scratch::new("corrupt-p384");
+    let path = dir.0.join("bad-p384.pem");
+    std::fs::write(&path, pem).expect("write");
+
+    let err = load_or_create_vapid(&path, "mailto:ops@example.com").expect_err("must fail");
+    assert!(
+        matches!(err, Error::InvalidKey { .. }),
+        "expected InvalidKey, got: {err:?}"
+    );
+}
+
+#[test]
+fn test_subscription_validate_rejects_leading_space_and_backslash() {
+    let (mut sub, _) = test_subscription("https://push.example/send");
+    for bad in [
+        " https://push.example/send",
+        "https://push.example/send ",
+        "https://evil.example\\@push.example/send",
+        "https://evil.example\\push.example/send",
+    ] {
+        sub.endpoint = bad.to_owned();
+        assert!(
+            matches!(sub.validate(), Err(Error::InvalidEndpoint)),
+            "should reject {bad:?}"
+        );
+    }
+}

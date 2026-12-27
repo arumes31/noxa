@@ -1,6 +1,10 @@
 //! Go-compatible PEM encode/decode and SEC1 EC private key curve inspection.
 
+use aws_lc_rs::signature::{
+    ECDSA_P384_SHA384_FIXED_SIGNING, ECDSA_P521_SHA512_FIXED_SIGNING, EcdsaKeyPair,
+};
 use noxa_gocompat_base64::decode_std_strict;
+use num_bigint::BigUint;
 
 const BEGIN: &[u8] = b"-----BEGIN ";
 const END: &[u8] = b"\n-----END ";
@@ -165,6 +169,42 @@ const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const OID_P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 
+const P224_N_HEX: &str = "ffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3d";
+const P224_P_HEX: &str = "ffffffffffffffffffffffffffffffff000000000000000000000001";
+const P224_B_HEX: &str = "b4050a850c04b3abf54132565044b0b7d7bfd8ba270b39432355ffb4";
+
+fn valid_p224_sec1(priv_bytes: &[u8], pub_bits: Option<&[u8]>) -> bool {
+    if priv_bytes.is_empty() || priv_bytes.len() > 28 {
+        return false;
+    }
+    let n = BigUint::parse_bytes(P224_N_HEX.as_bytes(), 16).expect("constant");
+    let d = BigUint::from_bytes_be(priv_bytes);
+    if d == BigUint::from(0u8) || d >= n {
+        return false;
+    }
+    if let Some(bits) = pub_bits {
+        let Some((&unused, point)) = bits.split_first() else {
+            return false;
+        };
+        if unused != 0 || point.len() != 57 || point[0] != 0x04 {
+            return false;
+        }
+        let p = BigUint::parse_bytes(P224_P_HEX.as_bytes(), 16).expect("constant");
+        let b = BigUint::parse_bytes(P224_B_HEX.as_bytes(), 16).expect("constant");
+        let x = BigUint::from_bytes_be(&point[1..29]);
+        let y = BigUint::from_bytes_be(&point[29..57]);
+        if x >= p || y >= p {
+            return false;
+        }
+        let three = BigUint::from(3u8);
+        let rhs = (&x * &x * &x + b + &p * &three - &three * &x) % &p;
+        if (&y * &y) % &p != rhs {
+            return false;
+        }
+    }
+    true
+}
+
 /// Result of inspecting a SEC1 `ECPrivateKey` DER structure.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Sec1Curve {
@@ -175,7 +215,7 @@ pub(crate) enum Sec1Curve {
 
 /// Inspects `der` as an RFC 5915 SEC1 `ECPrivateKey` (as Go's
 /// `x509.ParseECPrivateKey` accepts) so we can distinguish a valid non-P-256
-/// EC key from malformed or non-SEC1 DER (such as PKCS#8).
+/// EC key from malformed or non-SEC1 DER (such as PKCS#8 or corrupt P-384).
 pub(crate) fn inspect_sec1_curve(der: &[u8]) -> Sec1Curve {
     let Some((0x30, body, [])) = der_element(der) else {
         return Sec1Curve::Invalid("x509: failed to parse EC private key");
@@ -200,10 +240,15 @@ pub(crate) fn inspect_sec1_curve(der: &[u8]) -> Sec1Curve {
         curve_oid = Some(oid);
         rest = after;
     }
+    let mut pub_bits = None;
     if let Some((0xa1, pub_ctx, after)) = der_element(rest) {
-        let Some((0x03, _, [])) = der_element(pub_ctx) else {
+        let Some((0x03, bits, [])) = der_element(pub_ctx) else {
             return Sec1Curve::Invalid("x509: failed to parse EC private key");
         };
+        if bits.is_empty() || bits[0] != 0 {
+            return Sec1Curve::Invalid("x509: invalid EC public key bitstring");
+        }
+        pub_bits = Some(bits);
         rest = after;
     }
     if !rest.is_empty() {
@@ -211,7 +256,27 @@ pub(crate) fn inspect_sec1_curve(der: &[u8]) -> Sec1Curve {
     }
     match curve_oid {
         Some(OID_P256) => Sec1Curve::P256,
-        Some(OID_P224 | OID_P384 | OID_P521) => Sec1Curve::OtherKnownCurve,
+        Some(OID_P384) => {
+            if EcdsaKeyPair::from_private_key_der(&ECDSA_P384_SHA384_FIXED_SIGNING, der).is_ok() {
+                Sec1Curve::OtherKnownCurve
+            } else {
+                Sec1Curve::Invalid("x509: invalid EC private key")
+            }
+        }
+        Some(OID_P521) => {
+            if EcdsaKeyPair::from_private_key_der(&ECDSA_P521_SHA512_FIXED_SIGNING, der).is_ok() {
+                Sec1Curve::OtherKnownCurve
+            } else {
+                Sec1Curve::Invalid("x509: invalid EC private key")
+            }
+        }
+        Some(OID_P224) => {
+            if valid_p224_sec1(priv_bytes, pub_bits) {
+                Sec1Curve::OtherKnownCurve
+            } else {
+                Sec1Curve::Invalid("x509: invalid EC private key")
+            }
+        }
         _ => Sec1Curve::Invalid("x509: unknown elliptic curve"),
     }
 }

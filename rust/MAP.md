@@ -411,11 +411,14 @@ feature `deterministic-for-parity` outside a dev-dependency.
   SEC1 key serialization, `aes-gcm`/`hkdf`/`sha2` for RFC 8291 `aes128gcm`,
   and hyper 1 + `tokio-rustls` (`noxa-tlscert::provider()`) for outbound
   delivery. `DeliveryClient` validates resolved addresses with
-  `noxa-netguard::public` before connecting (and checks `proxy_target_allowed`
-  when a proxy is selected) rather than via a Go `syscall.RawConn` dialer
-  control hook; SOCKS5 proxy dialing is not implemented beyond
-  `proxy_dial_addr` formatting. `LoadOrCreateVAPID` uses strict base64
-  inside PEM blocks (like `noxa-tlscert`) and library wording after
+  `noxa-netguard::public` (and `public_in_zone` for scoped IPv6) before
+  connecting (and checks `proxy_target_allowed` when a proxy is selected)
+  rather than via a Go `syscall.RawConn` dialer control hook, opens a fresh
+  connection per delivery (no idle connection pool yet), supports `http://`
+  and `https://` proxies (with `Proxy-Authorization` when configured), and
+  rejects unsupported proxy schemes (`socks5://`, `socks5h://`, `ftp://`,
+  etc.) with an explicit transport error. `LoadOrCreateVAPID` uses strict
+  base64 inside PEM blocks (like `noxa-tlscert`) and library wording after
   `webpush: <path>: ` on malformed DER; Windows has no POSIX `0600` mode
   bits. `Message.ttl` is a non-negative `std::time::Duration` (negative Go
   durations clamp to `0`).

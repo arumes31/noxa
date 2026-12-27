@@ -11,27 +11,36 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> bool {
     if endpoint.len() > 1024 {
         return false;
     }
-    // Go's net/url.Parse rejects ASCII control characters; url::Url strips
-    // tabs and newlines, so check explicitly first.
-    if endpoint.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    // Reject ASCII control characters and whitespace (`url::Url` strips leading/
+    // trailing ASCII whitespace and tabs/newlines, whereas Go's net/url.Parse
+    // rejects control chars and refuses leading whitespace in scheme / spaces
+    // in host).
+    if endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    // Check raw scheme and authority before WHATWG url::Url parses backslashes
+    // as `/` or normalizes away empty userinfo `@`.
+    let Some((scheme_raw, after_scheme)) = endpoint.split_once("://") else {
+        return false;
+    };
+    if !scheme_raw.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    // Reject empty authority (`https:///path`), empty host before port
+    // (`https://:443/path`), any userinfo including empty `@`, and `\` (which
+    // WHATWG url::Url treats as a path separator).
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.starts_with(':')
+    {
         return false;
     }
     let Ok(parsed) = Url::parse(endpoint) else {
         return false;
     };
     if parsed.scheme() != "https" {
-        return false;
-    }
-    // Go rejects any URL with a non-nil Userinfo, including empty `@`
-    // (`https://@push.example/x`), which `url::Url` normalizes away.
-    let Some(after_scheme) = endpoint.split_once("://").map(|(_, rest)| rest) else {
-        return false;
-    };
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    // Reject empty authority (`https:///path`, which WHATWG url::Url turns into
-    // host "path"), empty host before port (`https://:443/path`), and any
-    // userinfo including empty `@` (`https://@push.example/x`).
-    if authority.is_empty() || authority.contains('@') || authority.starts_with(':') {
         return false;
     }
     if parsed.host_str().is_none_or(str::is_empty) {
@@ -47,13 +56,19 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> bool {
 /// Returns `u.Scheme + "://" + u.Host` matching Go's `VAPID.token`.
 /// Preserves explicit ports (including `:443`) and host spelling.
 pub(crate) fn endpoint_origin(endpoint: &str) -> Result<String, String> {
-    if endpoint.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("invalid control character in URL".into());
+    if endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("invalid control or whitespace character in URL".into());
     }
     let parsed = Url::parse(endpoint).map_err(|e| e.to_string())?;
     let scheme = parsed.scheme();
-    let host = if let Some((_, rest)) = endpoint.split_once("://") {
+    let host = if let Some((scheme_raw, rest)) = endpoint.split_once("://") {
+        if scheme_raw.contains('\\') {
+            return Err("invalid backslash in URL scheme".into());
+        }
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('\\') {
+            return Err("invalid backslash in URL authority".into());
+        }
         authority
             .rsplit_once('@')
             .map_or(authority, |(_, host)| host)
@@ -120,4 +135,44 @@ pub fn proxy_dial_addr(proxy: &Url) -> String {
         format!("{bare}:{port}")
     };
     joined.to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{endpoint_origin, validate_endpoint};
+
+    #[test]
+    fn test_validate_endpoint_rejects_whitespace_and_backslashes() {
+        for bad in [
+            " https://push.example/send",
+            "https://push.example/send ",
+            "https://push.example /send",
+            "https://push.example/send a",
+            "https://evil.example\\@push.example/send",
+            "https://evil.example\\push.example/send",
+            "https\\://push.example/send",
+        ] {
+            assert!(!validate_endpoint(bad), "should reject {bad:?}");
+            assert!(
+                endpoint_origin(bad).is_err(),
+                "endpoint_origin should reject {bad:?}"
+            );
+        }
+
+        // Valid endpoints agree between endpoint_origin and url::Url host.
+        for (ep, want_origin) in [
+            ("https://push.example/send", "https://push.example"),
+            (
+                "https://push.example:8443/send?x=1",
+                "https://push.example:8443",
+            ),
+            (
+                "https://[2001:db8::1]:9443/send",
+                "https://[2001:db8::1]:9443",
+            ),
+        ] {
+            assert!(validate_endpoint(ep), "should accept {ep:?}");
+            assert_eq!(endpoint_origin(ep).expect("origin"), want_origin);
+        }
+    }
 }

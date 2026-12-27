@@ -22,6 +22,7 @@ use hkdf::Hkdf;
 use num_bigint::BigUint;
 use sha2::Sha256;
 use time::{Duration, OffsetDateTime};
+use zeroize::Zeroizing;
 
 use crate::pem::{self, Sec1Curve};
 use crate::url_util;
@@ -79,34 +80,36 @@ pub fn encrypt(sub: &Subscription, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
         .map_err(|_| Error::Crypto("failed to generate salt".into()))?;
 
     let ua_public = AgreementPublicKey::new(&ECDH_P256, &sub.p256dh);
-    let shared = agree_ephemeral(as_private, ua_public, (), |shared| Ok(shared.to_vec()))
-        .map_err(|_| Error::InvalidP256dh)?;
+    let shared = Zeroizing::new(
+        agree_ephemeral(as_private, ua_public, (), |shared| Ok(shared.to_vec()))
+            .map_err(|_| Error::InvalidP256dh)?,
+    );
 
     let mut key_info = Vec::with_capacity(14 + sub.p256dh.len() + as_public_bytes.len());
     key_info.extend_from_slice(b"WebPush: info\x00");
     key_info.extend_from_slice(&sub.p256dh);
     key_info.extend_from_slice(as_public_bytes);
 
-    let mut ikm = [0u8; 32];
-    Hkdf::<Sha256>::new(Some(&sub.auth), &shared)
-        .expand(&key_info, &mut ikm)
+    let mut ikm = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(&sub.auth), shared.as_slice())
+        .expand(&key_info, ikm.as_mut())
         .map_err(|_| Error::Crypto("hkdf ikm expansion failed".into()))?;
 
-    let prk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
-    let mut cek = [0u8; 16];
-    prk.expand(b"Content-Encoding: aes128gcm\x00", &mut cek)
+    let prk = Hkdf::<Sha256>::new(Some(&salt), ikm.as_slice());
+    let mut cek = Zeroizing::new([0u8; 16]);
+    prk.expand(b"Content-Encoding: aes128gcm\x00", cek.as_mut())
         .map_err(|_| Error::Crypto("hkdf cek expansion failed".into()))?;
-    let mut nonce_bytes = [0u8; 12];
-    prk.expand(b"Content-Encoding: nonce\x00", &mut nonce_bytes)
+    let mut nonce_bytes = Zeroizing::new([0u8; 12]);
+    prk.expand(b"Content-Encoding: nonce\x00", nonce_bytes.as_mut())
         .map_err(|_| Error::Crypto("hkdf nonce expansion failed".into()))?;
 
-    let mut record = Vec::with_capacity(plaintext.len() + 1);
+    let mut record = Zeroizing::new(Vec::with_capacity(plaintext.len() + 1));
     record.extend_from_slice(plaintext);
     record.push(0x02);
 
-    let cipher = Aes128Gcm::new(&cek.into());
+    let cipher = Aes128Gcm::new(&(*cek).into());
     let ciphertext = cipher
-        .encrypt(&Nonce::from(nonce_bytes), record.as_slice())
+        .encrypt(&Nonce::from(*nonce_bytes), record.as_slice())
         .map_err(|_| Error::Crypto("aes-128-gcm seal failed".into()))?;
 
     let mut out = Vec::with_capacity(86 + ciphertext.len());
@@ -145,31 +148,35 @@ pub fn decrypt_with_raw_key(
     let ua_private = aws_lc_rs::agreement::PrivateKey::from_private_key(&ECDH_P256, ua_private_raw)
         .map_err(|_| Error::Crypto("invalid UA private key".into()))?;
     let as_public = AgreementPublicKey::new(&ECDH_P256, as_public_bytes);
-    let shared = aws_lc_rs::agreement::agree(&ua_private, as_public, (), |s| Ok(s.to_vec()))
-        .map_err(|_| Error::Crypto("ECDH agreement failed".into()))?;
+    let shared = Zeroizing::new(
+        aws_lc_rs::agreement::agree(&ua_private, as_public, (), |s| Ok(s.to_vec()))
+            .map_err(|_| Error::Crypto("ECDH agreement failed".into()))?,
+    );
 
     let mut key_info = Vec::with_capacity(14 + ua_public.len() + as_public_bytes.len());
     key_info.extend_from_slice(b"WebPush: info\x00");
     key_info.extend_from_slice(ua_public);
     key_info.extend_from_slice(as_public_bytes);
 
-    let mut ikm = [0u8; 32];
-    Hkdf::<Sha256>::new(Some(auth), &shared)
-        .expand(&key_info, &mut ikm)
+    let mut ikm = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(auth), shared.as_slice())
+        .expand(&key_info, ikm.as_mut())
         .map_err(|_| Error::Crypto("hkdf ikm failed".into()))?;
 
-    let prk = Hkdf::<Sha256>::new(Some(salt), &ikm);
-    let mut cek = [0u8; 16];
-    prk.expand(b"Content-Encoding: aes128gcm\x00", &mut cek)
+    let prk = Hkdf::<Sha256>::new(Some(salt), ikm.as_slice());
+    let mut cek = Zeroizing::new([0u8; 16]);
+    prk.expand(b"Content-Encoding: aes128gcm\x00", cek.as_mut())
         .map_err(|_| Error::Crypto("hkdf cek failed".into()))?;
-    let mut nonce_bytes = [0u8; 12];
-    prk.expand(b"Content-Encoding: nonce\x00", &mut nonce_bytes)
+    let mut nonce_bytes = Zeroizing::new([0u8; 12]);
+    prk.expand(b"Content-Encoding: nonce\x00", nonce_bytes.as_mut())
         .map_err(|_| Error::Crypto("hkdf nonce failed".into()))?;
 
-    let cipher = Aes128Gcm::new(&cek.into());
-    let plain = cipher
-        .decrypt(&Nonce::from(nonce_bytes), ciphertext)
-        .map_err(|_| Error::Crypto("aes-128-gcm open failed".into()))?;
+    let cipher = Aes128Gcm::new(&(*cek).into());
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(&Nonce::from(*nonce_bytes), ciphertext)
+            .map_err(|_| Error::Crypto("aes-128-gcm open failed".into()))?,
+    );
 
     let Some(end) = plain.iter().rposition(|&b| b == 0x02) else {
         return Err(Error::Crypto("missing final-record delimiter".into()));
@@ -281,7 +288,7 @@ pub fn load_or_create_vapid(path: &Path, subject: &str) -> Result<Vapid, Error> 
                 _ => Path::new("."),
             };
             create_dir_all_mode(parent, 0o700).map_err(Error::Io)?;
-            let pem_bytes = pem::encode("EC PRIVATE KEY", sec1.as_ref());
+            let pem_bytes = Zeroizing::new(pem::encode("EC PRIVATE KEY", sec1.as_ref()));
             write_file_mode(path, &pem_bytes, 0o600).map_err(Error::Io)?;
             Ok(Vapid {
                 key,
@@ -290,9 +297,11 @@ pub fn load_or_create_vapid(path: &Path, subject: &str) -> Result<Vapid, Error> 
         }
         Err(err) => Err(Error::Io(err)),
         Ok(data) => {
+            let data = Zeroizing::new(data);
             let Some((_, der)) = pem::decode_first(&data) else {
                 return Err(Error::NotPem(path.to_path_buf()));
             };
+            let der = Zeroizing::new(der);
             match pem::inspect_sec1_curve(&der) {
                 Sec1Curve::P256 => {}
                 Sec1Curve::OtherKnownCurve => return Err(Error::WrongCurve),
