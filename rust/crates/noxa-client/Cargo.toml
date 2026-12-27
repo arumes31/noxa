@@ -1,0 +1,31 @@
+[package]
+name = "noxa-client"
+description = "Foundational client core: identity, TOFU pins, settings & migration, credential storage, bookmark export, and security helpers (port of client/ Wave 7A)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+cap-std = "4"
+getrandom = "0.4.4"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+noxa-auth = { path = "../noxa-auth" }
+noxa-e2ee = { path = "../noxa-e2ee" }
+noxa-netproto = { path = "../noxa-netproto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+subtle = "2.6"
+time = { version = "0.3", features = ["formatting"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+noxa-tlscert = { path = "../noxa-tlscert" }
+
+[lints]
+workspace = true

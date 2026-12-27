@@ -1,0 +1,172 @@
+//! Download destination reservation and completed-download folder tracking
+//! (port of `client/download_destination.go` and `client/download_folder.go`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Suffix used for in-progress partial download files (`files.go`).
+pub const PART_SUFFIX: &str = ".vcxpart";
+
+/// Maximum completed download entries remembered per connection tab.
+pub const MAX_DOWNLOAD_HISTORY: usize = 100;
+
+/// Registry of active download destinations preventing concurrent writers from
+/// corrupting the same final or `.vcxpart` file across tabs.
+#[derive(Default)]
+pub struct DownloadReservationRegistry {
+    active: Mutex<HashSet<String>>,
+}
+
+/// RAII reservation guard that releases both final and `.vcxpart` keys on drop.
+pub struct DownloadReservation {
+    registry: Arc<DownloadReservationRegistry>,
+    keys: [String; 2],
+}
+
+impl Drop for DownloadReservation {
+    fn drop(&mut self) {
+        let mut active = self
+            .registry
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            active.remove(key);
+        }
+    }
+}
+
+impl DownloadReservationRegistry {
+    /// Creates an empty reservation registry.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Reserves both `path` and `path + ".vcxpart"` after resolving symlinks in
+    /// the parent directory. Fails if either key is already reserved.
+    pub fn reserve(self: &Arc<Self>, path: &Path) -> Result<DownloadReservation, String> {
+        let abs = make_absolute(path).map_err(|e| format!("resolve download destination: {e}"))?;
+        let parent = abs
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let resolved_dir =
+            fs::canonicalize(parent).map_err(|e| format!("resolve download directory: {e}"))?;
+        let base = abs
+            .file_name()
+            .ok_or_else(|| "resolve download destination: missing file name".to_string())?;
+        let mut key = resolved_dir.join(base).to_string_lossy().into_owned();
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            key = key.to_lowercase();
+        }
+        let part_key = format!("{key}{PART_SUFFIX}");
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains(&key) || active.contains(&part_key) {
+            return Err("another download is already writing to this destination".to_string());
+        }
+        active.insert(key.clone());
+        active.insert(part_key.clone());
+        drop(active);
+        Ok(DownloadReservation {
+            registry: Arc::clone(self),
+            keys: [key, part_key],
+        })
+    }
+}
+
+fn global_download_registry() -> &'static Arc<DownloadReservationRegistry> {
+    static REGISTRY: OnceLock<Arc<DownloadReservationRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(DownloadReservationRegistry::new)
+}
+
+/// Reserves a download destination in the process-wide registry (matching
+/// Go's `reserveDownloadDestination`).
+pub fn reserve_download_destination(path: &Path) -> Result<DownloadReservation, String> {
+    global_download_registry().reserve(path)
+}
+
+/// Bounded per-tab history mapping completed transfer IDs to their parent
+/// download directory (`client/download_folder.go`).
+#[derive(Default)]
+pub struct DownloadHistory {
+    inner: Mutex<DownloadHistoryInner>,
+}
+
+#[derive(Default)]
+struct DownloadHistoryInner {
+    folders: HashMap<String, PathBuf>,
+    order: VecDeque<String>,
+}
+
+impl DownloadHistory {
+    /// Creates an empty download history.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records the parent directory of a completed download, keeping at most
+    /// [`MAX_DOWNLOAD_HISTORY`] entries (evicting the oldest).
+    pub fn remember(&self, id: &str, destination: &Path) {
+        if id.is_empty() {
+            return;
+        }
+        let Ok(abs) = make_absolute(destination) else {
+            return;
+        };
+        let parent = abs
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.order.retain(|old| old != id);
+        guard.order.push_back(id.to_string());
+        guard.folders.insert(id.to_string(), parent);
+        while guard.order.len() > MAX_DOWNLOAD_HISTORY {
+            if let Some(evicted) = guard.order.pop_front() {
+                guard.folders.remove(&evicted);
+            }
+        }
+    }
+
+    /// Looks up the recorded parent folder for a completed transfer ID.
+    pub fn folder_for(&self, transfer_id: &str) -> Option<PathBuf> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.folders.get(transfer_id).cloned()
+    }
+
+    /// Reveals the recorded folder using `reveal`, failing closed if the
+    /// transfer ID is unknown or evicted.
+    pub fn open_folder<F>(&self, transfer_id: &str, reveal: F) -> Result<(), String>
+    where
+        F: FnOnce(&Path) -> Result<(), String>,
+    {
+        let Some(folder) = self.folder_for(transfer_id) else {
+            return Err("completed download is no longer available".to_string());
+        };
+        reveal(&folder)
+    }
+
+    /// Returns the number of remembered completed downloads.
+    pub fn len(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.folders.len()
+    }
+
+    /// Reports whether the history is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn make_absolute(path: &Path) -> std::io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(crate::fs_util::clean_path(path))
+    } else {
+        Ok(crate::fs_util::clean_path(
+            &std::env::current_dir()?.join(path),
+        ))
+    }
+}
