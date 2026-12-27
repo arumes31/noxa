@@ -312,6 +312,7 @@ pub(crate) fn encode_str_u64(v: u64, out: &mut Vec<u8>) {
 pub(crate) fn decode_str_u64(slot: &mut u64, src: &[u8]) -> Result<(), String> {
     match json::shape(src).map_err(|e| e.to_string())? {
         Shape::Null => Ok(()),
+        Shape::String(s) if s == "null" => Ok(()),
         Shape::String(s) => {
             if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                 return Err("json: invalid use of ,string struct tag".into());
@@ -345,6 +346,7 @@ pub(crate) fn decode_bytes(slot: &mut Vec<u8>, src: &[u8]) -> Result<(), String>
 // --- RawMessage helpers ---
 
 pub(crate) fn encode_raw(v: &RawMessage, out: &mut Vec<u8>) -> Result<(), String> {
+    // All RawMessage wire fields sit at depth 2 (top-level wire object field).
     json::marshal_raw(out, v.as_deref(), 2).map_err(|e| e.to_string())
 }
 
@@ -355,6 +357,16 @@ pub(crate) fn raw_is_empty(v: &RawMessage) -> bool {
 pub(crate) fn decode_raw(slot: &mut RawMessage, src: &[u8]) -> Result<(), String> {
     slot.decode(src)
         .map_err(|_| "json: cannot unmarshal into json.RawMessage".into())
+}
+
+pub(crate) fn decode_any_raw(slot: &mut RawMessage, src: &[u8]) -> Result<(), String> {
+    match json::shape(src).map_err(|e| e.to_string())? {
+        Shape::Null => {
+            *slot = None;
+            Ok(())
+        }
+        _ => decode_raw(slot, src),
+    }
 }
 
 pub(crate) fn encode_opt_slice<T: WireEncode>(
@@ -405,12 +417,15 @@ impl<T: WireDecode + Default> WireDecode for Option<T> {
                 *self = None;
                 Ok(())
             }
-            _ => {
-                let mut val = T::default();
-                val.wire_decode(src)?;
-                *self = Some(val);
-                Ok(())
-            }
+            _ => match self {
+                Some(existing) => existing.wire_decode(src),
+                None => {
+                    let mut val = T::default();
+                    val.wire_decode(src)?;
+                    *self = Some(val);
+                    Ok(())
+                }
+            },
         }
     }
 }
@@ -665,7 +680,8 @@ fn parse_digits(s: &str) -> Option<u32> {
 pub(crate) fn parse_rfc3339_nano(s: &str) -> Result<Time, String> {
     let err = || format!("parsing time {s:?} as RFC3339 failed");
     let b = s.as_bytes();
-    if b.len() < 20
+    if !s.is_ascii()
+        || b.len() < 20
         || b[4] != b'-'
         || b[7] != b'-'
         || b[10] != b'T'
@@ -693,12 +709,13 @@ pub(crate) fn parse_rfc3339_nano(s: &str) -> Result<Time, String> {
     let mut nsec = 0i64;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        if digits_len == 0 || digits_len > 9 {
+        if digits_len == 0 {
             return Err(err());
         }
-        let frac_str = &after_dot[..digits_len];
+        let used = digits_len.min(9);
+        let frac_str = &after_dot[..used];
         let mut val: i64 = frac_str.parse().map_err(|_| err())?;
-        for _ in digits_len..9 {
+        for _ in used..9 {
             val *= 10;
         }
         nsec = val;
@@ -795,12 +812,10 @@ macro_rules! __wire_encode_field {
             $crate::wire_json::encode_raw(&$self.$field, $out)?;
         }
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (opt_vec_omit)) => {
-        if let Some(ref v) = $self.$field
-            && !v.is_empty()
-        {
+    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (any_raw_omit)) => {
+        if !$crate::wire_json::raw_is_empty(&$self.$field) {
             $crate::wire_json::write_field_key($out, $first, $tag);
-            $crate::wire_json::WireEncode::wire_encode(v, $out)?;
+            $crate::wire_json::encode_raw(&$self.$field, $out)?;
         }
     };
     ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (opt_slice)) => {
@@ -873,12 +888,9 @@ macro_rules! __wire_decode_field {
             return Some($crate::wire_json::decode_raw(&mut $self.$field, $val));
         }
     };
-    ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal (opt_vec_omit)) => {
+    ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal (any_raw_omit)) => {
         if $crate::wire_json::field_matches($exact, $name, $tag) {
-            return Some($crate::wire_json::WireDecode::wire_decode(
-                &mut $self.$field,
-                $val,
-            ));
+            return Some($crate::wire_json::decode_any_raw(&mut $self.$field, $val));
         }
     };
     ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal (opt_slice)) => {
@@ -993,10 +1005,7 @@ pub(crate) fn decode_opt_capability(
     src: &[u8],
 ) -> Result<(), String> {
     match json::shape(src).map_err(|e| e.to_string())? {
-        Shape::Null => {
-            *slot = None;
-            Ok(())
-        }
+        Shape::Null => Ok(()),
         Shape::String(s) if s.is_empty() => {
             *slot = None;
             Ok(())

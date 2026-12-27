@@ -651,7 +651,7 @@ Two crates were written before it and have their own JSON:
   `EqualFold` field names, and duplicate-key last-non-null-wins); 7
   serde_json-inherent differences remain (all narrower or serialization-only).
   Moving `noxa-olmdir` onto `noxa-gocompat-json` directly requires an owner
-  `ADR-004` size exception for `olmdir-rs` (799/1478 lines; adding
+  `ADR-004` size exception for `olmdir-rs` (812/1478 lines; adding
   `noxa-gocompat-json` + `noxa-gocompat-strconv` exceeds the 3x+50 cap).
 - `noxa-e2ee` has its own `go_json_string` (`src/key_record.rs`) for the
   text a key record is signed over; moving it onto `noxa-gocompat-json`

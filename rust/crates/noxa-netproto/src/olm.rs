@@ -426,7 +426,7 @@ wire_struct!(OlmAdmissionResult {
     request_id: "request_id",
     action: "action",
     error: "error"(omit),
-    data: "data"(raw_omit),
+    data: "data"(any_raw_omit),
 });
 
 wire_struct!(OlmDirectoryRequest {

@@ -442,7 +442,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   Nano timestamps (`noxa-gocompat-time`), embedded struct flattening, and
   `EqualFold` decode matching; empty `Vec<T>` slices serialize as `null`
   (Go's zero nil slice, except `IntegrationScopesSet.scopes` which preserves
-  `Some(vec![])` as `[]`), and `AccessCheckResult.decision` uses
+  `Some(vec![])` as `[]`), `encode_raw` passes fixed nesting `depth = 2` to
+  `noxa_gocompat_json::marshal_raw` (matching all current top-level wire
+  `RawMessage` fields), and `AccessCheckResult.decision` uses
   `noxa_authorization::RoleDecision` (valid `Reason` variants only). Go↔Rust
   byte-for-byte wire parity is checked both ways by `golden.sh -verify`.
 - `noxa-health`: the HTTP server runs on tokio, hyper 1, and `tokio-rustls`

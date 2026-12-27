@@ -63,9 +63,14 @@ pub(crate) fn decode_go_bytes(src: &[u8]) -> Result<Vec<u8>, TypeError> {
         Shape::Array(elems) => {
             let mut out = Vec::with_capacity(elems.len());
             for elem in elems {
-                let mut v = 0i64;
-                v.decode(elem)?;
-                let b = u8::try_from(v).map_err(|_| TypeError)?;
+                let b = match json::shape(elem)? {
+                    Shape::Null => 0u8,
+                    Shape::Number(raw) => std::str::from_utf8(raw)
+                        .map_err(|_| TypeError)?
+                        .parse::<u8>()
+                        .map_err(|_| TypeError)?,
+                    _ => return Err(TypeError),
+                };
                 out.push(b);
             }
             Ok(out)
