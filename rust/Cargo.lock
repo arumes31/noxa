@@ -854,6 +854,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-client-internal-nativecapture"
+version = "0.7.1"
+dependencies = [
+ "noxa-framecrypt",
+ "noxa-gocompat-time",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "noxa-client-internal-wintoast"
+version = "0.7.1"
+
+[[package]]
 name = "noxa-defaultavatars"
 version = "0.7.1"
 dependencies = [

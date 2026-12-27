@@ -1,0 +1,19 @@
+[package]
+name = "noxa-client-internal-nativecapture"
+description = "Native screen/window/Studio capture pipeline, audio framing, encoder ranking, DXGI duplication fallback and HDR tone mapping (port of client/internal/nativecapture)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-framecrypt = { path = "../noxa-framecrypt" }
+noxa-gocompat-time = { path = "../noxa-gocompat-time" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

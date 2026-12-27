@@ -359,6 +359,26 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `presence_token`, `last_spoke_at`, `e2e_public_key`, `connected_at`,
   `created_at`, and `Conn` (Go's JSON includes `ConnectedAt`, `CreatedAt`,
   and `Conn: null`).
+- `noxa-client-internal-wintoast`: `register`, `show`, `remove` and
+  `clear` report `Error::Unsupported` on every platform until the Windows
+  WinRT/COM backend and HKCU activator are wired and tested on a real
+  Windows desktop (`unsafe_code = "forbid"` in the workspace). Cross-platform
+  validation (`plan_registration`, `parse_windows_guid`), the 16-entry
+  `clamp_user_inputs` cap and callback storage are ported and tested.
+- `noxa-client-internal-nativecapture`: all cross-platform pipeline, audio
+  framing, encoder ranking, Studio compositor math, and PR #428's pure
+  exclusive-fullscreen Desktop Duplication fallback state machine, cursor
+  BGRA conversion and scRGB HDR-to-SDR tone mapping are ported and tested,
+  while the Windows D3D11/WGC/DXGI/Media Foundation/GDI/WASAPI/libopus
+  device backends wait for real Windows hardware testing (the entry points
+  currently act as the non-Windows stubs). Times use `noxa-gocompat-time`'s
+  `Time` (nanosecond precision without monotonic clock readings); Studio
+  overlay images are passed as `OverlayImage` (RGBA8 bytes + dimensions) in
+  place of Go's `*image.NRGBA`. JSON serialization uses `serde_json` and
+  writes `[]` for empty `Scene.layers` (accepting `null` on decode) and
+  `.0` for whole `f64` coordinates; `gen.go -verify` confirms Go's
+  `encoding/json` unmarshals every Rust JSON payload back into the exact Go
+  struct.
 
 ## Verification crates
 
@@ -381,7 +401,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 
 | Wave | Unit | Lines | Lane | State |
 | ---: | --- | ---: | :-: | --- |
-| 0 | `client/internal/wintoast/` | 26 | C | todo |
+| 0 | `client/internal/wintoast/` | 26 | C | part (20 lines): Windows WinRT/COM toast backend and HKCU registry activator wait for real Windows desktop testing |
 | 0 | `client/third_party/go-webview2/pkg/edge/` | 1295 | - | skip: not needed, no WebView2 (ADR-001) |
 | 0 | `cmd/fuzzdiscover/` | 240 | - | skip: Go test tooling, dropped with Go |
 | 0 | `internal/authorization/` | 1752 | B | matches (`authorization-rs`); gate open: literals, ADR-010 |
@@ -409,7 +429,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/version/` | 682 | C | part (9358 lines): Current, Detect and NextRelease wait for the build of the binaries |
 | 0 | `internal/webrtc/nackgen/` | 289 | C | golden (65 lines) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
-| 1 | `client/internal/nativecapture/` | 453 | C | todo |
+| 1 | `client/internal/nativecapture/` | 453 | C | part (60 lines): Windows D3D11/WGC/DXGI Desktop Duplication, Media Foundation encoder/camera, GDI thumbnails and WASAPI/libopus backends wait for real Windows hardware testing |
 | 1 | `cmd/mkpatch/` | 49 | C | todo |
 | 1 | `cmd/signrelease/` | 171 | C | todo |
 | 1 | `cmd/version/` | 287 | C | todo |
