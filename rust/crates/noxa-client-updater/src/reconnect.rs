@@ -469,8 +469,12 @@ struct ReconnectInner {
 }
 
 impl ReconnectCoordinator {
-    /// Captures the incoming `NOXA_UPDATE_RECONNECT` value once at launch so
-    /// child processes (e.g. WebView) never inherit it.
+    /// Captures the incoming `NOXA_UPDATE_RECONNECT` value once at launch.
+    ///
+    /// Note: this constructor only stores the supplied string; the host must
+    /// remove `NOXA_UPDATE_RECONNECT` from its process environment before
+    /// spawning unrelated child processes (such as WebView helpers). The
+    /// updater's own successor launches always filter it out explicitly.
     #[must_use]
     pub fn new(launch_envelope: Option<String>, started_after_update: bool) -> Self {
         Self {

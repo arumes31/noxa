@@ -278,15 +278,18 @@ impl StartupConfirmation {
         self.started_after_restore
     }
 
-    /// Consumes the captured readiness challenge at most once and sends the
-    /// loopback confirmation for `process_id`. Concurrent callers wait for the
-    /// in-flight handshake to finish before returning `Ok(())` so handover
-    /// `Committing` cannot race ahead of readiness acknowledgement.
+    /// Consumes the captured readiness challenge once a handshake succeeds and
+    /// sends the loopback confirmation for `process_id`. Concurrent callers wait
+    /// for the in-flight handshake to finish before returning, and failed or
+    /// cancelled handshakes preserve the challenge so a subsequent call can retry
+    /// rather than returning `Ok(())` without a readiness ACK.
     pub async fn confirm(&self, process_id: u64) -> Result<(), Error> {
         let mut guard = self.state.lock().await;
-        let Some((addr, nonce)) = guard.take() else {
+        let Some((addr, nonce)) = guard.as_ref().cloned() else {
             return Ok(());
         };
-        confirm_update_readiness(&addr, &nonce, process_id).await
+        confirm_update_readiness(&addr, &nonce, process_id).await?;
+        *guard = None;
+        Ok(())
     }
 }

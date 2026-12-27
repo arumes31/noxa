@@ -352,6 +352,18 @@ fn validate_optional_and_sections(
     let size_of_image = u32::from_le_bytes([opt[56], opt[57], opt[58], opt[59]]);
     let size_of_headers = u32::from_le_bytes([opt[60], opt[61], opt[62], opt[63]]);
     let subsystem = u16::from_le_bytes([opt[68], opt[69]]);
+    let number_of_rva_and_sizes = u32::from_le_bytes([opt[108], opt[109], opt[110], opt[111]]);
+    let data_dir_bytes = u64::from(number_of_rva_and_sizes)
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(OPTIONAL_HEADER64_MIN_LEN as u64))
+        .ok_or_else(|| {
+            Error::InvalidExecutable("PE32+ data directory table overflows optional header".into())
+        })?;
+    if data_dir_bytes > opt.len() as u64 {
+        return Err(Error::InvalidExecutable(
+            "PE32+ data directory table exceeds optional header size".into(),
+        ));
+    }
 
     if subsystem != IMAGE_SUBSYSTEM_WINDOWS_GUI && subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI {
         return Err(Error::InvalidExecutable(

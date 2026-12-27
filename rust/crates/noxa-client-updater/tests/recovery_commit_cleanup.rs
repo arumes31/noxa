@@ -23,8 +23,7 @@ use noxa_client_updater::commit::{
 };
 use noxa_client_updater::recovery::{
     AppliedClientUpdate, ChildProcess, ProcessLauncher, RecoveryManager, StartupVerificationConfig,
-    complete_client_update_recovery, hash_update_executable, restore_failed_client_update,
-    stop_updated_client,
+    complete_client_update_recovery, hash_update_executable, stop_updated_client,
 };
 use noxa_client_updater::restore_rename::rename_no_replace;
 use noxa_client_updater::{
@@ -115,7 +114,8 @@ fn apply_refuses_bytes_other_than_signed_before_staging() {
     fs::write(&exe, b"original binary").unwrap();
     let before = hash_update_executable(&exe).unwrap();
 
-    let recovery = RecoveryManager::new();
+    let recovery =
+        RecoveryManager::new().with_exclusive_rename(Arc::new(PortableTestExclusiveRename));
     let wrong_signed: [u8; 32] = Sha256::digest(b"signed").into();
     let err = recovery
         .apply_client_update(&exe, &b"swapped"[..], wrong_signed)
@@ -194,6 +194,15 @@ fn retryable_commit_rename_strictly_scoped() {
     assert!(!is_retryable_commit_rename(&second_rename, &options, true));
 }
 
+struct PortableTestExclusiveRename;
+
+impl noxa_client_updater::ExclusiveRename for PortableTestExclusiveRename {
+    fn rename_no_replace(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        fs::hard_link(source, destination)?;
+        fs::remove_file(source)
+    }
+}
+
 #[test]
 fn recovery_move_does_not_replace_existing_destination() {
     let tmp = TempTestDir::new("noreplace");
@@ -202,15 +211,24 @@ fn recovery_move_does_not_replace_existing_destination() {
     fs::write(&source, b"owned").unwrap();
     fs::write(&dest, b"external").unwrap();
 
-    assert!(
-        rename_no_replace(&source, &dest).is_err(),
-        "existing destination replaced"
-    );
+    // Test platform-specific default adapter separately.
+    let default_err = rename_no_replace(&source, &dest).expect_err("existing dest replaced");
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(default_err.kind(), io::ErrorKind::Unsupported);
+    #[cfg(target_os = "linux")]
+    let _ = default_err;
     assert_eq!(fs::read(&source).unwrap(), b"owned");
     assert_eq!(fs::read(&dest).unwrap(), b"external");
 
+    // Test portable exclusive rename adapter (succeeds on Linux, Windows, macOS).
+    let renamer = PortableTestExclusiveRename;
+    assert!(
+        noxa_client_updater::ExclusiveRename::rename_no_replace(&renamer, &source, &dest).is_err(),
+        "existing destination replaced"
+    );
     fs::remove_file(&dest).unwrap();
-    rename_no_replace(&source, &dest).expect("move into absent dest");
+    noxa_client_updater::ExclusiveRename::rename_no_replace(&renamer, &source, &dest)
+        .expect("move into absent dest");
     assert!(!source.exists());
     assert_eq!(fs::read(&dest).unwrap(), b"owned");
 }
@@ -561,7 +579,8 @@ async fn recovery_launch_lifecycle_matrix() {
         let user_data = tmp.path().join("user-data.fixture");
         fs::write(&user_data, b"settings survive").unwrap();
 
-        let recovery = RecoveryManager::new();
+        let recovery =
+            RecoveryManager::new().with_exclusive_rename(Arc::new(PortableTestExclusiveRename));
         let applied = recovery
             .apply_client_update(&exe, &payload[..], payload_hash)
             .expect("apply");
@@ -631,7 +650,11 @@ async fn recovery_launch_lifecycle_matrix() {
                 let retry_applied = recovery
                     .apply_client_update(&exe, &payload[..], payload_hash)
                     .expect("retry apply after rollback");
-                let rb = restore_failed_client_update(&retry_applied, Error::msg("cleanup"));
+                let rb = noxa_client_updater::restore_failed_client_update_with(
+                    &retry_applied,
+                    Error::msg("cleanup"),
+                    &PortableTestExclusiveRename,
+                );
                 assert!(rb.is_restored());
                 assert_eq!(fs::read(&exe).unwrap(), original);
             }
@@ -721,7 +744,11 @@ fn apply_staged_binary_rejects_symlink_and_verifies_reservation_identity() {
         "staged .new must be cleaned up after commit failure"
     );
 
-    // Direct commit_binary also refuses replaced reservation.
+    // Direct commit_binary refuses tampered/missing staged file and also refuses replaced reservation.
+    let err_missing =
+        commit_binary(&opts).expect_err("commit_binary must require verified staged file");
+    assert_eq!(err_missing.op, "stage");
+    fs::write(tmp.path().join(".noxa.exe.new"), payload).unwrap();
     let err2 = commit_binary(&opts).expect_err("commit_binary must refuse replaced reservation");
     assert_eq!(err2.op, "remove");
     assert_eq!(fs::read(&old_save).unwrap(), b"unrelated user file");
@@ -797,7 +824,8 @@ async fn stop_updated_client_bounds_hanging_kill_and_skips_already_exited_child(
     fs::write(&exe, b"old").unwrap();
     let new_bytes = b"new";
     let new_hash: [u8; 32] = Sha256::digest(new_bytes).into();
-    let recovery = RecoveryManager::new();
+    let recovery =
+        RecoveryManager::new().with_exclusive_rename(Arc::new(PortableTestExclusiveRename));
     recovery
         .apply_client_update(&exe, &new_bytes[..], new_hash)
         .unwrap();

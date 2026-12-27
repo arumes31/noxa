@@ -372,6 +372,21 @@ pub fn commit_binary(options: &CommitOptions) -> Result<(), CommitStepError> {
         rollback_error: None,
     })?;
 
+    // Verify the staged replacement still matches the signed checksum right
+    // before touching target_path or old_save_path.
+    if hash_update_executable(&staged).ok() != Some(options.checksum) {
+        return Err(CommitStepError {
+            op: "stage",
+            old: staged,
+            new: options.target_path.clone(),
+            io_error: io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged replacement checksum mismatch before commit",
+            ),
+            rollback_error: None,
+        });
+    }
+
     if let Err(e) =
         remove_verified_old_save_reservation(&options.old_save_path, options.old_save_reservation)
     {

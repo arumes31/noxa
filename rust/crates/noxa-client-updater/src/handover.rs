@@ -305,12 +305,12 @@ where
     let mut exited_rx = watcher.exit_rx;
     let stop_tx = watcher.stop_tx;
 
-    let stop_child = |stop_tx: oneshot::Sender<oneshot::Sender<Result<(), Error>>>,
-                      cause: Error| async move {
+    let stop_child = |stop_tx: crate::recovery::StopChildTx, cause: Error| async move {
         let (reply_tx, reply_rx) = oneshot::channel();
         if stop_tx.send(reply_tx).is_ok()
-            && let Ok(Err(stop_err)) = reply_rx.await
+            && let Ok(Err((stop_err, unstopped))) = reply_rx.await
         {
+            recovery.retain_unstopped_child(unstopped);
             return HandoverLaunchOutcome {
                 moved: false,
                 fallback: false,
@@ -814,9 +814,7 @@ impl IncomingUpdateHandover {
                     this.mark_parent_gone();
                     if !hooks.is_quitting() {
                         this.show_once(&*hooks);
-                        if this.confirmed.load(Ordering::Acquire) {
-                            this.register_hotkeys_once(&*hooks);
-                        }
+                        this.register_hotkeys_once(&*hooks);
                     }
                 }
                 Err(err) => {

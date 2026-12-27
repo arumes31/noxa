@@ -158,6 +158,7 @@ pub fn hash_update_executable(path: &Path) -> Result<[u8; 32], Error> {
 /// Coordinates staged replacement, launch verification, and automatic rollback.
 pub struct RecoveryManager {
     pending: Mutex<Option<AppliedClientUpdate>>,
+    unstopped_child: Mutex<Option<Box<dyn ChildProcess>>>,
     renamer: Arc<dyn ExclusiveRename>,
 }
 
@@ -173,6 +174,7 @@ impl RecoveryManager {
     pub fn new() -> Self {
         Self {
             pending: Mutex::new(None),
+            unstopped_child: Mutex::new(None),
             renamer: Arc::new(DefaultExclusiveRename),
         }
     }
@@ -184,11 +186,49 @@ impl RecoveryManager {
         self
     }
 
+    /// Reports whether an earlier failed replacement child could not be stopped
+    /// and is still retained by this manager.
+    #[must_use]
+    pub fn has_unstopped_child(&self) -> bool {
+        self.unstopped_child
+            .try_lock()
+            .map(|g| g.is_some())
+            .unwrap_or(true)
+    }
+
+    /// Records a still-running replacement child whose shutdown failed so no
+    /// subsequent launch or rollback proceeds until it is stopped.
+    pub(crate) fn retain_unstopped_child(&self, child: Box<dyn ChildProcess>) {
+        if let Ok(mut guard) = self.unstopped_child.try_lock() {
+            *guard = Some(child);
+        }
+    }
+
+    /// Attempts to stop a retained unstopped replacement child; clears the
+    /// shutdown-required block only after confirmed exit.
+    pub async fn stop_retained_child(&self, timeout: Duration) -> Result<(), Error> {
+        let mut child_guard = self.unstopped_child.try_lock().map_err(|_| {
+            Error::OperationBusy("another update operation is already running".into())
+        })?;
+        let Some(child) = child_guard.as_mut() else {
+            return Ok(());
+        };
+        stop_updated_client(&mut **child, timeout).await?;
+        *child_guard = None;
+        Ok(())
+    }
+
     /// Acquires the pending-update lock without waiting, failing if another
-    /// update or handover operation is already active.
+    /// update or handover operation is already active or an earlier replacement
+    /// process could not be stopped.
     pub(crate) fn try_lock_pending(
         &self,
     ) -> Result<MutexGuard<'_, Option<AppliedClientUpdate>>, Error> {
+        if self.has_unstopped_child() {
+            return Err(Error::msg(
+                "previous failed replacement process is still running; refusing another launch or rollback",
+            ));
+        }
         self.pending
             .try_lock()
             .map_err(|_| Error::OperationBusy("another update operation is already running".into()))
@@ -217,6 +257,11 @@ impl RecoveryManager {
         asset: impl Read,
         signed_hash: [u8; 32],
     ) -> Result<AppliedClientUpdate, Error> {
+        if self.has_unstopped_child() {
+            return Err(Error::msg(
+                "previous failed replacement process is still running; refusing another launch or rollback",
+            ));
+        }
         let mut pending_guard = self.pending.try_lock().map_err(|_| {
             Error::OperationBusy("another update operation is already running".into())
         })?;
@@ -233,6 +278,10 @@ impl RecoveryManager {
         let parent = exe
             .parent()
             .ok_or_else(|| Error::msg("executable path has no parent directory"))?;
+        // Serialize stage-and-commit across managers and processes targeting the
+        // same directory with an OS-level exclusive advisory lock.
+        let _install_lock = lock_target_install(parent)
+            .map_err(|e| Error::msg(format!("lock target install directory: {e}")))?;
         let (previous_path, reservation) = create_unique_backup_reservation(parent)
             .map_err(|e| Error::msg(format!("reserve previous executable: {e}")))?;
 
@@ -292,6 +341,11 @@ impl RecoveryManager {
         launcher: &dyn ProcessLauncher,
         timing: StartupVerificationConfig,
     ) -> Result<(), Error> {
+        if self.has_unstopped_child() {
+            return Err(Error::msg(
+                "previous failed replacement process is still running; refusing another launch or rollback",
+            ));
+        }
         let mut pending_guard = self.pending.try_lock().map_err(|_| {
             Error::OperationBusy("another update operation is already running".into())
         })?;
@@ -341,6 +395,7 @@ impl RecoveryManager {
                     if let Err(stop_err) =
                         stop_updated_client(&mut *child, timing.stop_timeout).await
                     {
+                        self.retain_unstopped_child(child);
                         return Err(Error::msg(format!(
                             "{cause}; could not stop the replacement safely: {stop_err}; previous executable retained at {}",
                             pending.previous.display()
@@ -364,6 +419,11 @@ impl RecoveryManager {
     /// Runs recovery rollback directly against the pending update (helper for tests
     /// and explicit supervisor rollback paths).
     pub fn restore_pending(&self, cause: Error) -> Error {
+        if self.has_unstopped_child() {
+            return Error::msg(
+                "previous failed replacement process is still running; refusing rollback",
+            );
+        }
         let Ok(mut guard) = self.pending.try_lock() else {
             return Error::OperationBusy("another update operation is already running".into());
         };
@@ -606,11 +666,33 @@ fn create_unique_backup_reservation(dir: &Path) -> io::Result<(PathBuf, FileIden
     ))
 }
 
+/// Acquires an OS-level exclusive advisory lock on
+/// `<parent>/.noxa-update-install.lock` for the full stage-and-commit
+/// transaction.
+fn lock_target_install(parent: &Path) -> io::Result<fs::File> {
+    let lock_path = parent.join(".noxa-update-install.lock");
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Result of attempting to stop a supervised replacement child; returns the
+/// still-running child handle on failure so callers retain ownership.
+pub(crate) type StopChildReply = Result<(), (Error, Box<dyn ChildProcess>)>;
+pub(crate) type StopChildTx = oneshot::Sender<oneshot::Sender<StopChildReply>>;
+
 /// Handle returned by [`spawn_child_exit_watcher`] for handover supervision.
 pub(crate) struct ChildExitWatcher {
     pub pid: u64,
     pub exit_rx: oneshot::Receiver<io::Result<i32>>,
-    pub stop_tx: oneshot::Sender<oneshot::Sender<Result<(), Error>>>,
+    pub stop_tx: StopChildTx,
 }
 
 /// Helper used by handover to spawn a child and forward its exit notification
@@ -618,7 +700,7 @@ pub(crate) struct ChildExitWatcher {
 pub(crate) fn spawn_child_exit_watcher(mut child: Box<dyn ChildProcess>) -> ChildExitWatcher {
     let pid = child.pid();
     let (exit_tx, exit_rx) = oneshot::channel();
-    let (stop_tx, stop_rx) = oneshot::channel::<oneshot::Sender<Result<(), Error>>>();
+    let (stop_tx, stop_rx) = oneshot::channel::<oneshot::Sender<StopChildReply>>();
     tokio::spawn(async move {
         let mut stop_rx = stop_rx;
         tokio::select! {
@@ -629,16 +711,28 @@ pub(crate) fn spawn_child_exit_watcher(mut child: Box<dyn ChildProcess>) -> Chil
                     if confirmed_exit {
                         let _ = reply.send(Ok(()));
                     } else {
-                        let stop_res =
-                            stop_updated_client(&mut *child, STOP_CHILD_TIMEOUT).await;
-                        let _ = reply.send(stop_res);
+                        match stop_updated_client(&mut *child, STOP_CHILD_TIMEOUT).await {
+                            Ok(()) => {
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(stop_err) => {
+                                let _ = reply.send(Err((stop_err, child)));
+                            }
+                        }
                     }
                 }
             }
             Ok(reply) = &mut stop_rx => {
                 let stop_res = stop_updated_client(&mut *child, STOP_CHILD_TIMEOUT).await;
                 let _ = exit_tx.send(Err(io::Error::other("terminated")));
-                let _ = reply.send(stop_res);
+                match stop_res {
+                    Ok(()) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(stop_err) => {
+                        let _ = reply.send(Err((stop_err, child)));
+                    }
+                }
             }
         }
     });

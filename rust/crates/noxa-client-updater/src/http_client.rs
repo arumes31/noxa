@@ -599,8 +599,10 @@ impl UpdateHttpClient {
             {
                 cb(p);
             }
+            cancel.check()?;
             out.sync_all()
                 .map_err(|e| Error::msg(format!("sync update file: {e}")))?;
+            cancel.check()?;
             Ok(())
         }
         .await;
