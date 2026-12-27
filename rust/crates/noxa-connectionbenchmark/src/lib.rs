@@ -26,7 +26,7 @@ use rustls::pki_types::{IpAddr as PkiIpAddr, ServerName};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -150,6 +150,14 @@ impl From<TooManyCandidatesError> for Error {
 
 // --- Wire control payloads used by connectionbenchmark ---
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireAuthenticate {
     anonymous: bool,
@@ -163,7 +171,7 @@ struct WireAuthenticate {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WireIceServer {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     urls: Vec<String>,
     #[serde(default)]
     username: String,
@@ -179,7 +187,7 @@ struct WireAuthResponse {
     client_id: String,
     #[serde(default)]
     authorization_model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     ice_servers: Vec<WireIceServer>,
 }
 
@@ -222,7 +230,11 @@ struct WireTrackSlot {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WireWebRtcOffer {
     sdp: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
     tracks: Vec<WireTrackSlot>,
 }
 
@@ -245,7 +257,7 @@ struct WireIceCandidate {
 struct WireEvent {
     #[serde(rename = "type", default)]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     data: WireEventData,
 }
 
@@ -255,7 +267,7 @@ struct WireEventData {
     client_id: String,
     #[serde(default)]
     channel_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     channel_ids: Vec<i64>,
 }
 
@@ -626,6 +638,7 @@ async fn run_inner(
         .create_peer(ice_servers, event_tx)
         .await
         .map_err(Error::Message)?;
+    let mut tasks = BenchmarkTasks::new(Arc::clone(&peer));
 
     let offer_sdp = peer.create_offer().await.map_err(Error::Message)?;
     ctrl.write_json(
@@ -651,24 +664,22 @@ async fn run_inner(
 
     let epoch = Instant::now();
     let measure = Arc::new(Measurement::new());
-    let connected = Arc::new(Notify::new());
-    let cancel_notify = Arc::new(Notify::new());
+    let (connected_tx, connected_rx) = oneshot::channel::<()>();
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let cancel_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
 
     // Peer event loop
     let ev_measure = Arc::clone(&measure);
-    let ev_connected = Arc::clone(&connected);
-    let ev_cancel = Arc::clone(&cancel_notify);
+    let ev_cancel = cancel_tx.clone();
     let ev_err = Arc::clone(&cancel_err);
     let expected_client = auth.client_id.clone();
     let ev_task = tokio::spawn(async move {
-        let mut notified = false;
+        let mut connected_tx = Some(connected_tx);
         while let Some(ev) = event_rx.recv().await {
             match ev {
                 PeerEvent::Connected => {
-                    if !notified {
-                        notified = true;
-                        ev_connected.notify_waiters();
+                    if let Some(tx) = connected_tx.take() {
+                        let _ = tx.send(());
                     }
                 }
                 PeerEvent::Failed => {
@@ -676,7 +687,7 @@ async fn run_inner(
                     if guard.is_none() {
                         *guard = Some(Error::Message("peer connection failed".into()));
                     }
-                    ev_cancel.notify_waiters();
+                    let _ = ev_cancel.send(true);
                     return;
                 }
                 PeerEvent::RemoteTrack { is_audio, track_id } => {
@@ -686,7 +697,7 @@ async fn run_inner(
                         if guard.is_none() {
                             *guard = Some(Error::Message("unexpected remote track".into()));
                         }
-                        ev_cancel.notify_waiters();
+                        let _ = ev_cancel.send(true);
                         return;
                     }
                 }
@@ -700,13 +711,14 @@ async fn run_inner(
             }
         }
     });
+    tasks.set_ev_task(ev_task);
 
     // Signal reader loop
     let (private_tx, private_rx) = oneshot::channel::<()>();
     let sig_writer = Arc::clone(&ctrl.writer);
     let sig_peer = Arc::clone(&peer);
     let sig_client = auth.client_id.clone();
-    let sig_cancel = Arc::clone(&cancel_notify);
+    let sig_cancel = cancel_tx;
     let sig_err = Arc::clone(&cancel_err);
     let sig_task = tokio::spawn(async move {
         let mut private_tx = Some(private_tx);
@@ -725,46 +737,54 @@ async fn run_inner(
                 *guard = Some(err);
             }
         }
-        sig_cancel.notify_waiters();
+        let _ = sig_cancel.send(true);
     });
+    tasks.set_sig_task(sig_task);
 
     let wait_or_cancel = async {
         tokio::select! {
-            _ = connected.notified() => Ok(()),
-            _ = cancel_notify.notified() => {
-                Err(cancel_err.lock().await.clone().unwrap_or_else(|| Error::Message("benchmark canceled".into())))
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => {
+                Err(cancel_error(&cancel_err).await)
+            }
+            res = connected_rx => {
+                res.map_err(|_| Error::Message("peer connection failed".into()))
             }
         }
     };
     if let Err(err) = wait_or_cancel.await {
-        sig_task.abort();
-        ev_task.abort();
-        peer.close().await;
+        tasks.shutdown().await;
         return Err(err);
     }
 
     // Control round trip after ICE establishment
+    if *cancel_rx.borrow() {
+        tasks.shutdown().await;
+        return Err(cancel_error(&cancel_err).await);
+    }
     {
         let payload = serde_json::to_vec(&WireServerInfoQuery {}).unwrap_or_default();
         let mut w = sig_writer.lock().await;
-        if let Err(err) = write_frame_async(&mut *w, MSG_SERVER_INFO_QUERY, &payload).await {
-            sig_task.abort();
-            ev_task.abort();
-            peer.close().await;
+        let write_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => Err(cancel_error(&cancel_err).await),
+            res = write_frame_async(&mut *w, MSG_SERVER_INFO_QUERY, &payload) => res,
+        };
+        if let Err(err) = write_res {
+            tasks.shutdown().await;
             return Err(err);
         }
     }
 
     let ready_res = tokio::select! {
-        res = private_rx => res.map_err(|_| Error::Message("private Echo Test changed during negotiation".into())),
-        _ = cancel_notify.notified() => {
-            Err(cancel_err.lock().await.clone().unwrap_or_else(|| Error::Message("benchmark canceled".into())))
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            Err(cancel_error(&cancel_err).await)
         }
+        res = private_rx => res.map_err(|_| Error::Message("private Echo Test changed during negotiation".into())),
     };
     if let Err(err) = ready_res {
-        sig_task.abort();
-        ev_task.abort();
-        peer.close().await;
+        tasks.shutdown().await;
         return Err(err);
     }
 
@@ -775,28 +795,25 @@ async fn run_inner(
         &measure,
         duration,
         &report,
-        &cancel_notify,
+        &mut cancel_rx,
         &cancel_err,
     )
     .await;
     if let Err(err) = send_res {
-        sig_task.abort();
-        ev_task.abort();
-        peer.close().await;
+        tasks.shutdown().await;
         return Err(err);
     }
 
     report("draining", duration.as_secs() as i64);
     let drain_res = tokio::select! {
-        _ = tokio::time::sleep(drain) => Ok(()),
-        _ = cancel_notify.notified() => {
-            Err(cancel_err.lock().await.clone().unwrap_or_else(|| Error::Message("benchmark canceled".into())))
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            Err(cancel_error(&cancel_err).await)
         }
+        _ = tokio::time::sleep(drain) => Ok(()),
     };
     let selected = peer.selected_candidate().await;
-    sig_task.abort();
-    ev_task.abort();
-    peer.close().await;
+    tasks.shutdown().await;
     drain_res?;
 
     let mut result = measure.summary();
@@ -867,13 +884,86 @@ async fn read_signals<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
+/// RAII guard ensuring spawned signal/event tasks are aborted and the peer is
+/// closed even if the benchmark future is dropped by timeout or caller cancel.
+struct BenchmarkTasks {
+    ev_task: Option<tokio::task::JoinHandle<()>>,
+    sig_task: Option<tokio::task::JoinHandle<()>>,
+    peer: Arc<dyn MediaPeer>,
+    peer_closed: bool,
+}
+
+impl BenchmarkTasks {
+    fn new(peer: Arc<dyn MediaPeer>) -> Self {
+        Self {
+            ev_task: None,
+            sig_task: None,
+            peer,
+            peer_closed: false,
+        }
+    }
+
+    fn set_ev_task(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.ev_task = Some(handle);
+    }
+
+    fn set_sig_task(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.sig_task = Some(handle);
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(t) = self.sig_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.ev_task.take() {
+            t.abort();
+        }
+        if !self.peer_closed {
+            self.peer_closed = true;
+            self.peer.close().await;
+        }
+    }
+}
+
+impl Drop for BenchmarkTasks {
+    fn drop(&mut self) {
+        if let Some(t) = self.sig_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.ev_task.take() {
+            t.abort();
+        }
+        if !self.peer_closed {
+            self.peer_closed = true;
+            let peer = Arc::clone(&self.peer);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    peer.close().await;
+                });
+            }
+        }
+    }
+}
+
+async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    let _ = cancel_rx.wait_for(|&c| c).await;
+}
+
+async fn cancel_error(cancel_err: &Arc<Mutex<Option<Error>>>) -> Error {
+    cancel_err
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_else(|| Error::Message("benchmark canceled".into()))
+}
+
 async fn send_packets(
     epoch: Instant,
     peer: &Arc<dyn MediaPeer>,
     measure: &Arc<Measurement>,
     duration: Duration,
     progress: &impl Fn(&str, i64),
-    cancel_notify: &Arc<Notify>,
+    cancel_rx: &mut watch::Receiver<bool>,
     cancel_err: &Arc<Mutex<Option<Error>>>,
 ) -> Result<(), Error> {
     let base = Instant::now();
@@ -884,14 +974,21 @@ async fn send_packets(
     let mut last_progress: i64 = -1;
 
     while due < end {
+        if *cancel_rx.borrow() {
+            return Err(cancel_error(cancel_err).await);
+        }
         let wait = due.saturating_duration_since(Instant::now());
         if !wait.is_zero() {
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = cancel_notify.notified() => {
-                    return Err(cancel_err.lock().await.clone().unwrap_or_else(|| Error::Message("benchmark canceled".into())));
+                biased;
+                _ = wait_cancelled(cancel_rx) => {
+                    return Err(cancel_error(cancel_err).await);
                 }
+                _ = tokio::time::sleep(wait) => {}
             }
+        }
+        if *cancel_rx.borrow() {
+            return Err(cancel_error(cancel_err).await);
         }
         let now = Instant::now();
         if now >= end {
@@ -900,13 +997,18 @@ async fn send_packets(
         let late = now.saturating_duration_since(due).as_nanos() as i64;
         let at_nanos = now.saturating_duration_since(epoch).as_nanos() as i64;
         measure.sent_packet(sequence, timestamp, at_nanos, late);
-        peer.write_rtp(SyntheticRtpPacket {
-            sequence_number: sequence,
-            timestamp,
-            payload: vec![0xf8, 0xff, 0xfe],
-        })
-        .await
-        .map_err(Error::Message)?;
+        let write_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => {
+                return Err(cancel_error(cancel_err).await);
+            }
+            res = peer.write_rtp(SyntheticRtpPacket {
+                sequence_number: sequence,
+                timestamp,
+                payload: vec![0xf8, 0xff, 0xfe],
+            }) => res,
+        };
+        write_res.map_err(Error::Message)?;
 
         let seconds = now.saturating_duration_since(base).as_secs() as i64;
         if seconds != last_progress {
@@ -1343,5 +1445,532 @@ mod tests {
             err.to_string().contains("left private Echo Test"),
             "unexpected err: {err}"
         );
+    }
+
+    #[test]
+    fn wire_types_accept_go_json_null_slices() {
+        let auth: WireAuthResponse = serde_json::from_slice(
+            br#"{"ok":true,"client_id":"c-1","authorization_model":"roles-v1","ice_servers":null}"#,
+        )
+        .unwrap();
+        assert!(auth.ice_servers.is_empty());
+
+        let auth_urls: WireAuthResponse = serde_json::from_slice(
+            br#"{"ok":true,"client_id":"c-1","authorization_model":"roles-v1","ice_servers":[{"urls":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(auth_urls.ice_servers.len(), 1);
+        assert!(auth_urls.ice_servers[0].urls.is_empty());
+
+        let deleted_null = Frame::new(
+            MSG_EVENT.raw(),
+            br#"{"type":"channel_deleted","data":{"channel_id":9,"channel_ids":null}}"#.to_vec(),
+        );
+        assert!(validate_echo_frame(&deleted_null, "c-1", 7).is_ok());
+
+        let null_snap = Frame::new(
+            MSG_SNAPSHOT.raw(),
+            br#"{"root_channels":null,"unassigned_clients":null}"#.to_vec(),
+        );
+        assert_eq!(
+            validate_echo_frame(&null_snap, "c-1", 7)
+                .unwrap_err()
+                .to_string(),
+            "benchmark no longer in private Echo Test"
+        );
+
+        let present_snap = Frame::new(
+            MSG_SNAPSHOT.raw(),
+            br#"{"root_channels":[{"ChannelID":7,"ParentID":0,"Name":"Echo","Topic":"","OrderIndex":0,"ChannelType":0,"MaxClients":0,"ClientCount":1,"HasIcon":false,"HasPassword":false,"Recording":false,"OpusBitrate":0,"OpusFEC":false,"OpusDTX":false,"OpusStereo":false,"SlowModeSeconds":0,"Description":"","TextOnly":false,"SystemKind":"","children":null,"clients":[{"is_guest":true,"roles":null,"client_id":"c-1","unique_id":"u-1","nickname":"Bench","channel_id":7,"is_speaking":false}]}],"unassigned_clients":null}"#.to_vec(),
+        );
+        assert!(validate_echo_frame(&present_snap, "c-1", 7).is_ok());
+    }
+
+    #[tokio::test]
+    async fn early_connected_before_wait_never_deadlocks() {
+        struct EarlyConnectedPeer {
+            events: mpsc::UnboundedSender<PeerEvent>,
+        }
+        impl MediaPeer for EarlyConnectedPeer {
+            fn track_id(&self) -> String {
+                "connection-benchmark".into()
+            }
+            fn create_offer(&self) -> BoxFuture<'_, Result<String, String>> {
+                // Emit Connected even before set_remote_answer or ev_task spawn.
+                let _ = self.events.send(PeerEvent::Connected);
+                Box::pin(async { Ok("v=0\r\n".into()) })
+            }
+            fn set_remote_answer(&self, _sdp: String) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn add_ice_candidate(
+                &self,
+                _: String,
+                _: String,
+                _: u16,
+            ) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn handle_remote_offer(&self, _: String) -> BoxFuture<'_, Result<String, String>> {
+                Box::pin(async { Ok("v=0\r\n".into()) })
+            }
+            fn write_rtp(&self, packet: SyntheticRtpPacket) -> BoxFuture<'_, Result<(), String>> {
+                let events = self.events.clone();
+                Box::pin(async move {
+                    let _ = events.send(PeerEvent::Rtp {
+                        sequence_number: packet.sequence_number,
+                        timestamp: packet.timestamp,
+                    });
+                    Ok(())
+                })
+            }
+            fn selected_candidate(&self) -> BoxFuture<'_, Option<SelectedCandidate>> {
+                Box::pin(async { None })
+            }
+            fn close(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+        struct EarlyFactory;
+        impl MediaPeerFactory for EarlyFactory {
+            fn create_peer(
+                &self,
+                _ice_servers: Vec<IceServer>,
+                events: mpsc::UnboundedSender<PeerEvent>,
+            ) -> BoxFuture<'_, Result<Arc<dyn MediaPeer>, String>> {
+                Box::pin(async move {
+                    Ok(Arc::new(EarlyConnectedPeer { events }) as Arc<dyn MediaPeer>)
+                })
+            }
+        }
+
+        let (options, _) = spawn_fixture_server(true, true, false).await;
+        let res = tokio::time::timeout(
+            Duration::from_secs(15),
+            run_with_peer(
+                options,
+                None,
+                Duration::from_millis(80),
+                Duration::from_millis(20),
+                &EarlyFactory,
+            ),
+        )
+        .await
+        .expect("early Connected must not deadlock")
+        .unwrap();
+        assert!(res.sent >= 1);
+    }
+
+    #[tokio::test]
+    async fn mid_send_privacy_guard_cancels_even_during_write_rtp() {
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "noxa-cb-cancel-{}",
+            u64::from_le_bytes(random_bytes::<8>().unwrap())
+        ));
+        let (cert, fp) = noxa_tlscert::ensure(&tmp, None, None, &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let server_cfg = ServerConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(cert.chain, cert.key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let first_write_started = Arc::new(tokio::sync::Notify::new());
+        let first_write_started_bg = Arc::clone(&first_write_started);
+
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let mut info_queries = 0usize;
+            loop {
+                let Ok(frame) = read_frame_async(&mut tls).await else {
+                    return;
+                };
+                match MessageType(frame.msg_type) {
+                    MSG_AUTHENTICATE => {
+                        let body = serde_json::json!({
+                            "ok": true,
+                            "client_id": "c-test",
+                            "authorization_model": AUTHORIZATION_MODEL_ROLES_V1,
+                        });
+                        let _ = write_frame_async(
+                            &mut tls,
+                            MSG_AUTH_RESPONSE,
+                            &serde_json::to_vec(&body).unwrap(),
+                        )
+                        .await;
+                    }
+                    MSG_SERVER_INFO_QUERY => {
+                        info_queries += 1;
+                        let body = serde_json::json!({
+                            "echo_private": true,
+                            "echo_channel_id": 7,
+                            "version": "fixture",
+                        });
+                        let _ = write_frame_async(
+                            &mut tls,
+                            MSG_SERVER_INFO_RESPONSE,
+                            &serde_json::to_vec(&body).unwrap(),
+                        )
+                        .await;
+                        if info_queries == 2 {
+                            // Wait until the benchmark is actively inside write_rtp,
+                            // then emit user_moved so cancellation arrives while not
+                            // parked on sleep.
+                            first_write_started_bg.notified().await;
+                            let ev = serde_json::json!({
+                                "type": "user_moved",
+                                "data": {"client_id": "c-test", "channel_id": 99},
+                            });
+                            let _ = write_frame_async(
+                                &mut tls,
+                                MSG_EVENT,
+                                &serde_json::to_vec(&ev).unwrap(),
+                            )
+                            .await;
+                        }
+                    }
+                    MSG_JOIN_CHANNEL => {
+                        let body = serde_json::json!({
+                            "client_id": "c-test",
+                            "channel_id": 7,
+                        });
+                        let _ = write_frame_async(
+                            &mut tls,
+                            MSG_CHANNEL_JOINED,
+                            &serde_json::to_vec(&body).unwrap(),
+                        )
+                        .await;
+                    }
+                    MSG_WEBRTC_OFFER => {
+                        let ans = serde_json::json!({"sdp": "v=0\r\n"});
+                        let _ = write_frame_async(
+                            &mut tls,
+                            MSG_WEBRTC_ANSWER,
+                            &serde_json::to_vec(&ans).unwrap(),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        struct SlowWritePeer {
+            events: mpsc::UnboundedSender<PeerEvent>,
+            started: Arc<tokio::sync::Notify>,
+            writes: Arc<AtomicI32>,
+            closed: Arc<AtomicBool>,
+        }
+        impl MediaPeer for SlowWritePeer {
+            fn track_id(&self) -> String {
+                "connection-benchmark".into()
+            }
+            fn create_offer(&self) -> BoxFuture<'_, Result<String, String>> {
+                Box::pin(async { Ok("v=0\r\n".into()) })
+            }
+            fn set_remote_answer(&self, _: String) -> BoxFuture<'_, Result<(), String>> {
+                let events = self.events.clone();
+                Box::pin(async move {
+                    let _ = events.send(PeerEvent::Connected);
+                    Ok(())
+                })
+            }
+            fn add_ice_candidate(
+                &self,
+                _: String,
+                _: String,
+                _: u16,
+            ) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn handle_remote_offer(&self, _: String) -> BoxFuture<'_, Result<String, String>> {
+                Box::pin(async { Ok("v=0\r\n".into()) })
+            }
+            fn write_rtp(&self, _: SyntheticRtpPacket) -> BoxFuture<'_, Result<(), String>> {
+                let started = Arc::clone(&self.started);
+                let writes = Arc::clone(&self.writes);
+                Box::pin(async move {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    // Slow write: privacy guard cancellation arrives while inside write_rtp.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(())
+                })
+            }
+            fn selected_candidate(&self) -> BoxFuture<'_, Option<SelectedCandidate>> {
+                Box::pin(async { None })
+            }
+            fn close(&self) -> BoxFuture<'_, ()> {
+                let closed = Arc::clone(&self.closed);
+                Box::pin(async move {
+                    closed.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+        struct SlowWriteFactory {
+            started: Arc<tokio::sync::Notify>,
+            writes: Arc<AtomicI32>,
+            closed: Arc<AtomicBool>,
+        }
+        impl MediaPeerFactory for SlowWriteFactory {
+            fn create_peer(
+                &self,
+                _: Vec<IceServer>,
+                events: mpsc::UnboundedSender<PeerEvent>,
+            ) -> BoxFuture<'_, Result<Arc<dyn MediaPeer>, String>> {
+                let started = Arc::clone(&self.started);
+                let writes = Arc::clone(&self.writes);
+                let closed = Arc::clone(&self.closed);
+                Box::pin(async move {
+                    Ok(Arc::new(SlowWritePeer {
+                        events,
+                        started,
+                        writes,
+                        closed,
+                    }) as Arc<dyn MediaPeer>)
+                })
+            }
+        }
+
+        let writes = Arc::new(AtomicI32::new(0));
+        let closed = Arc::new(AtomicBool::new(false));
+        let factory = SlowWriteFactory {
+            started: first_write_started,
+            writes: Arc::clone(&writes),
+            closed: Arc::clone(&closed),
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(15),
+            run_with_peer(
+                Options {
+                    address: addr,
+                    fingerprint: fp,
+                    server_password: String::new(),
+                },
+                None,
+                Duration::from_secs(10),
+                Duration::from_secs(1),
+                &factory,
+            ),
+        )
+        .await
+        .expect("must abort immediately on mid-send move")
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("left private Echo Test"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_benchmark_future_aborts_tasks_and_closes_peer() {
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "noxa-cb-drop-{}",
+            u64::from_le_bytes(random_bytes::<8>().unwrap())
+        ));
+        let (cert, fp) = noxa_tlscert::ensure(&tmp, None, None, &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let server_cfg = ServerConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(cert.chain, cert.key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let (eof_tx, eof_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                return;
+            };
+            loop {
+                let Ok(frame) = read_frame_async(&mut tls).await else {
+                    let _ = eof_tx.send(());
+                    return;
+                };
+                match MessageType(frame.msg_type) {
+                    MSG_AUTHENTICATE => {
+                        let body = serde_json::json!({
+                            "ok": true,
+                            "client_id": "c-test",
+                            "authorization_model": AUTHORIZATION_MODEL_ROLES_V1,
+                        });
+                        let _ = write_frame_async(
+                            &mut tls,
+                            MSG_AUTH_RESPONSE,
+                            &serde_json::to_vec(&body).unwrap(),
+                        )
+                        .await;
+                    }
+                    MSG_SERVER_INFO_QUERY => {
+                        let body = serde_json::json!({
+                            "echo_private": true,
+                            "echo_channel_id": 7,
+                            "version": "fixture",
+                        });
+                        let _ = write_frame_async(
+                            &mut tls,
+                            MSG_SERVER_INFO_RESPONSE,
+                            &serde_json::to_vec(&body).unwrap(),
+                        )
+                        .await;
+                    }
+                    MSG_JOIN_CHANNEL => {
+                        let body = serde_json::json!({
+                            "client_id": "c-test",
+                            "channel_id": 7,
+                        });
+                        let _ = write_frame_async(
+                            &mut tls,
+                            MSG_CHANNEL_JOINED,
+                            &serde_json::to_vec(&body).unwrap(),
+                        )
+                        .await;
+                    }
+                    MSG_WEBRTC_OFFER => {
+                        let ans = serde_json::json!({"sdp": "v=0\r\n"});
+                        let _ = write_frame_async(
+                            &mut tls,
+                            MSG_WEBRTC_ANSWER,
+                            &serde_json::to_vec(&ans).unwrap(),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        struct StallingPeer {
+            _events: mpsc::UnboundedSender<PeerEvent>,
+            answered: Mutex<Option<oneshot::Sender<()>>>,
+            closed: Arc<AtomicBool>,
+        }
+        impl MediaPeer for StallingPeer {
+            fn track_id(&self) -> String {
+                "connection-benchmark".into()
+            }
+            fn create_offer(&self) -> BoxFuture<'_, Result<String, String>> {
+                Box::pin(async { Ok("v=0\r\n".into()) })
+            }
+            fn set_remote_answer(&self, _: String) -> BoxFuture<'_, Result<(), String>> {
+                // Never sends Connected, so run_inner parks after spawning ev_task and sig_task.
+                Box::pin(async {
+                    if let Some(tx) = self.answered.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                })
+            }
+            fn add_ice_candidate(
+                &self,
+                _: String,
+                _: String,
+                _: u16,
+            ) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn handle_remote_offer(&self, _: String) -> BoxFuture<'_, Result<String, String>> {
+                Box::pin(async { Ok("v=0\r\n".into()) })
+            }
+            fn write_rtp(&self, _: SyntheticRtpPacket) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn selected_candidate(&self) -> BoxFuture<'_, Option<SelectedCandidate>> {
+                Box::pin(async { None })
+            }
+            fn close(&self) -> BoxFuture<'_, ()> {
+                let closed = Arc::clone(&self.closed);
+                Box::pin(async move {
+                    closed.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+        struct StallingFactory {
+            answered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            closed: Arc<AtomicBool>,
+        }
+        impl MediaPeerFactory for StallingFactory {
+            fn create_peer(
+                &self,
+                _: Vec<IceServer>,
+                events: mpsc::UnboundedSender<PeerEvent>,
+            ) -> BoxFuture<'_, Result<Arc<dyn MediaPeer>, String>> {
+                let answered = Arc::clone(&self.answered);
+                let closed = Arc::clone(&self.closed);
+                Box::pin(async move {
+                    let tx = answered.lock().await.take();
+                    Ok(Arc::new(StallingPeer {
+                        _events: events,
+                        answered: Mutex::new(tx),
+                        closed,
+                    }) as Arc<dyn MediaPeer>)
+                })
+            }
+        }
+
+        let (answered_tx, answered_rx) = oneshot::channel::<()>();
+        let closed = Arc::new(AtomicBool::new(false));
+        let factory = StallingFactory {
+            answered: Arc::new(Mutex::new(Some(answered_tx))),
+            closed: Arc::clone(&closed),
+        };
+        {
+            let run_fut = run_with_peer(
+                Options {
+                    address: addr,
+                    fingerprint: fp,
+                    server_password: String::new(),
+                },
+                None,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+                &factory,
+            );
+            tokio::pin!(run_fut);
+            tokio::select! {
+                res = &mut run_fut => panic!("unexpected early completion: {res:?}"),
+                () = async {
+                    answered_rx.await.unwrap();
+                    // Allow ev_task and sig_task to spawn and park on wait_or_cancel.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                } => {}
+            }
+            // Dropping `run_fut` here simulates outer timeout / caller cancellation.
+        }
+
+        // Server must observe EOF because sig_task was aborted on drop, and
+        // peer.close() must have been triggered.
+        tokio::time::timeout(Duration::from_secs(2), eof_rx)
+            .await
+            .expect("sig_task leaked TLS socket on drop")
+            .unwrap();
+        for _ in 0..50 {
+            if closed.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(closed.load(Ordering::SeqCst), "peer was not closed on drop");
     }
 }

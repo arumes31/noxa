@@ -149,9 +149,11 @@ impl Measurement {
             st.reordered += 1;
         }
         st.highest_ordinal = st.highest_ordinal.max(ordinal);
-        st.rtt.push((at_nanos - sent_at) as f64 / 1_000_000.0);
+        let rtt_nanos = i128::from(at_nanos) - i128::from(sent_at);
+        st.rtt.push(rtt_nanos as f64 / 1_000_000.0);
         if let Some(last) = st.last_received_nanos {
-            st.gaps.push((at_nanos - last).max(0) as f64 / 1_000_000.0);
+            let gap_nanos = (i128::from(at_nanos) - i128::from(last)).max(0);
+            st.gaps.push(gap_nanos as f64 / 1_000_000.0);
         }
         st.last_received_nanos = Some(at_nanos);
     }
@@ -198,4 +200,24 @@ pub fn timing(samples: &[f64]) -> Option<Timing> {
         p95: percentile(0.95),
         max: percentile(1.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_i64_timestamps_do_not_overflow() {
+        let m = Measurement::new();
+        m.sent_packet(1, 100, i64::MIN, i64::MIN);
+        m.sent_packet(2, 200, i64::MIN + 1_000_000, 0);
+        m.received_packet(1, 100, i64::MIN + 5_000_000);
+        m.received_packet(2, 200, i64::MAX);
+        let summary = m.summary();
+        assert_eq!(summary.returned, 2);
+        assert!(summary.round_trip.is_some());
+        assert!(summary.arrival_gap.is_some());
+        assert!(summary.round_trip.unwrap().max.is_finite());
+        assert!(summary.arrival_gap.unwrap().max.is_finite());
+    }
 }

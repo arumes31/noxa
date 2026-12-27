@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, Response};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
 use noxa_config::WebConfig;
 use noxa_health::{PeerInfo, set_peer_info};
 use noxa_web::{BoxFuture, ControlServer, Server, WsConn};
+use tokio::sync::watch;
 
 const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../golden/web/golden.txt");
 
@@ -16,7 +17,11 @@ struct StubControl {
 }
 
 impl ControlServer for StubControl {
-    fn serve_external_conn(&self, mut conn: WsConn) -> BoxFuture<'static, Result<(), String>> {
+    fn serve_external_conn(
+        &self,
+        mut conn: WsConn,
+        _shutdown: watch::Receiver<bool>,
+    ) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(async move {
             let _ = conn.close().await;
             Ok(())
@@ -282,7 +287,31 @@ async fn golden() {
                     "dev_null_rejected" => "null",
                     other => panic!("unknown origin_dev {other}"),
                 };
-                format!("origin_dev\t{name}\t{}", srv.origin_allowed(origin))
+                let mut req = Request::builder()
+                    .method(Method::GET)
+                    .uri("/ws")
+                    .body(Bytes::new())
+                    .unwrap();
+                set_peer_info(
+                    &mut req,
+                    PeerInfo {
+                        remote_addr: "127.0.0.1:4000".into(),
+                        is_tls: true,
+                    },
+                );
+                req.headers_mut()
+                    .insert("origin", HeaderValue::from_str(origin).unwrap());
+                let res = handler(req).await;
+                // Passing origin & admission reaches the buffered upgrade check (400);
+                // rejected origins fail with 403.
+                assert!(
+                    res.status() == StatusCode::BAD_REQUEST
+                        || res.status() == StatusCode::FORBIDDEN,
+                    "origin_dev {name}: unexpected status {}",
+                    res.status()
+                );
+                let allowed = res.status() == StatusCode::BAD_REQUEST;
+                format!("origin_dev\t{name}\t{allowed}")
             }
             other => panic!("line {}: unknown kind {other}", index + 1),
         };

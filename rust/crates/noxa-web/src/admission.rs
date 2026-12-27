@@ -56,18 +56,20 @@ impl TokenBucket {
         if self.burst < 1.0 {
             return false;
         }
-        let elapsed_secs = match self.last {
-            None => 0.0,
-            Some(prev) => now.duration_since(prev).map_or(0.0, |d| d.as_secs_f64()),
+        let (effective_now, elapsed_secs) = match self.last {
+            None => (now, 0.0),
+            Some(prev) => match now.duration_since(prev) {
+                Ok(d) => (now, d.as_secs_f64()),
+                Err(_) => (prev, 0.0),
+            },
         };
         let next_tokens = (self.tokens + elapsed_secs * self.rate_per_sec).min(self.burst);
+        self.last = Some(effective_now);
         if next_tokens >= 1.0 {
             self.tokens = next_tokens - 1.0;
-            self.last = Some(now);
             true
         } else {
             self.tokens = next_tokens;
-            self.last = Some(now);
             false
         }
     }
@@ -169,7 +171,7 @@ impl Admission {
         }
         let per_ip = st.per_ip;
         let entry = st.entries.get_mut(&key)?;
-        entry.seen = now;
+        entry.seen = entry.seen.max(now);
         if entry.open >= per_ip || !entry.limiter.allow_one(now) {
             return None;
         }
@@ -187,9 +189,36 @@ fn sweep(st: &mut State, now: SystemTime) {
     {
         return;
     }
-    st.last_sweep = Some(now);
+    st.last_sweep = Some(st.last_sweep.map_or(now, |prev| prev.max(now)));
     st.entries.retain(|_, entry| {
         !(entry.open == 0
             && now.duration_since(entry.seen).unwrap_or(Duration::ZERO) > LIMITER_IDLE_TTL)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backwards_clock_step_does_not_grant_extra_refill() {
+        let a = Admission::new(100, 2);
+        let ip: IpAddr = "198.51.100.10".parse().unwrap();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        // Exhaust burst of 2 at t0.
+        a.admit(ip, t0).unwrap().release();
+        a.admit(ip, t0).unwrap().release();
+        assert!(a.admit(ip, t0).is_none());
+
+        // Step clock backwards by 120s: must NOT move `last` backwards.
+        let earlier = t0 - Duration::from_secs(120);
+        assert!(a.admit(ip, earlier).is_none());
+
+        // Returning to t0 must still have 0 refill because last stayed clamped at t0.
+        assert!(a.admit(ip, t0).is_none());
+
+        // Advancing 30s past t0 refills 1 token (2/min = 1 per 30s).
+        assert!(a.admit(ip, t0 + Duration::from_secs(30)).is_some());
+    }
 }

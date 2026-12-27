@@ -115,7 +115,7 @@ fn pem_decode(data: &[u8]) -> Option<(String, Vec<u8>)> {
     let mut rest = data;
     let mut end_trailer_index: isize = 0;
     loop {
-        let start = usize::try_from(end_trailer_index).ok()?;
+        let start = usize::try_from(end_trailer_index).unwrap_or(0);
         rest = rest.get(start..)?;
 
         let mut end_index = find(rest, END)? as isize;
@@ -154,8 +154,15 @@ fn pem_decode(data: &[u8]) -> Option<(String, Vec<u8>)> {
             end_index -= consumed as isize;
             end_trailer_index -= consumed as isize;
         }
-        if headers && end_index < 0 {
-            continue;
+        if headers {
+            // RFC 1421 / Go encoding/pem requires an empty line after headers.
+            let (line, next, consumed) = get_line(rest);
+            if !line.is_empty() {
+                continue;
+            }
+            rest = next;
+            end_index -= consumed as isize;
+            end_trailer_index -= consumed as isize;
         }
 
         let Some(end_trailer) = usize::try_from(end_trailer_index)
@@ -189,5 +196,61 @@ fn pem_decode(data: &[u8]) -> Option<(String, Vec<u8>)> {
             }
         }
         return Some((String::from_utf8_lossy(kind).into_owned(), bytes));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+
+    fn valid_key_b64() -> ([u8; 32], String) {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        (pk, GO_PEM_BASE64.encode(pk))
+    }
+
+    #[test]
+    fn pem_headers_require_blank_line() {
+        let (pk, b64) = valid_key_b64();
+        let with_blank =
+            format!("-----BEGIN PUBLIC KEY-----\nFoo: bar\n\n{b64}\n-----END PUBLIC KEY-----\n");
+        assert_eq!(load_public_key(&with_blank), Ok(pk));
+
+        let without_blank =
+            format!("-----BEGIN PUBLIC KEY-----\nFoo: bar\n{b64}\n-----END PUBLIC KEY-----\n");
+        assert_eq!(load_public_key(&without_blank), Err(KeyError::DecodePem));
+
+        let headers_no_body_no_blank =
+            "-----BEGIN PUBLIC KEY-----\nFoo: bar\n-----END PUBLIC KEY-----\n";
+        assert_eq!(
+            load_public_key(headers_no_body_no_blank),
+            Err(KeyError::DecodePem)
+        );
+    }
+
+    #[test]
+    fn pem_malformed_earlier_block_does_not_abort_scan() {
+        let (pk, b64) = valid_key_b64();
+        let input = format!(
+            "-----BEGIN FOO-----\n\
+             -----END BAR: baz-----\n\
+             -----BEGIN PUBLIC KEY-----\n\
+             {b64}\n\
+             -----END PUBLIC KEY-----\n"
+        );
+        assert_eq!(load_public_key(&input), Ok(pk));
+
+        let missing_blank_then_valid = format!(
+            "-----BEGIN FOO-----\n\
+             Key: value\n\
+             notblank\n\
+             -----END FOO-----\n\
+             -----BEGIN PUBLIC KEY-----\n\
+             {b64}\n\
+             -----END PUBLIC KEY-----\n"
+        );
+        assert_eq!(load_public_key(&missing_blank_then_valid), Ok(pk));
     }
 }

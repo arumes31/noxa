@@ -4,6 +4,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use base64::Engine as _;
@@ -11,6 +12,20 @@ use base64::engine::general_purpose::STANDARD;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// RFC 6455 §5.5 maximum control frame payload length.
+const MAX_CONTROL_PAYLOAD: usize = 125;
+
+/// Cap consecutive non-payload (control or empty data) frames to prevent a peer
+/// from spinning the reader task indefinitely.
+const MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES: usize = 32;
+
+/// Incremental read chunk size so a frame header declaring a large payload
+/// cannot pin 1 MiB of memory before payload bytes actually arrive.
+const READ_CHUNK_SIZE: usize = 8192;
+
+/// Upper bound on reflecting Pong/Close control frames back to a stalled peer.
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Computes RFC 6455 `Sec-WebSocket-Accept` from `Sec-WebSocket-Key`.
 #[must_use]
@@ -31,6 +46,7 @@ pub struct WsConn {
     max_payload_bytes: usize,
     read_buf: Vec<u8>,
     read_pos: usize,
+    in_fragment: bool,
     eof: bool,
 }
 
@@ -49,6 +65,7 @@ impl WsConn {
             max_payload_bytes,
             read_buf: Vec::new(),
             read_pos: 0,
+            in_fragment: false,
             eof: false,
         }
     }
@@ -102,21 +119,67 @@ impl WsConn {
 
     /// Sends a Close frame and shuts down the underlying stream.
     pub async fn close(&mut self) -> io::Result<()> {
-        let _ = write_frame_raw(&mut self.stream, 0x88, &[], None).await;
+        let _ = tokio::time::timeout(
+            CONTROL_WRITE_TIMEOUT,
+            write_frame_raw(&mut self.stream, 0x88, &[], None),
+        )
+        .await;
         self.stream.shutdown().await
     }
 
     async fn read_next_data_frame(&mut self) -> io::Result<bool> {
+        let mut non_data_frames = 0usize;
         loop {
-            let Some((opcode, payload)) =
+            let Some((fin, opcode, payload)) =
                 read_frame_raw(&mut self.stream, true, self.max_payload_bytes).await?
             else {
                 return Ok(false);
             };
             match opcode {
-                // Continuation / Text / Binary
-                0x0..=0x2 => {
+                // Continuation (RFC 6455 §5.4)
+                0x0 => {
+                    if !self.in_fragment {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unsolicited WebSocket continuation frame",
+                        ));
+                    }
+                    if fin {
+                        self.in_fragment = false;
+                    }
                     if payload.is_empty() {
+                        non_data_frames += 1;
+                        if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many consecutive empty or control WebSocket frames",
+                            ));
+                        }
+                        continue;
+                    }
+                    self.read_buf = payload;
+                    self.read_pos = 0;
+                    return Ok(true);
+                }
+                // Text / Binary (RFC 6455 §5.4)
+                0x1 | 0x2 => {
+                    if self.in_fragment {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "interleaved WebSocket data frame during fragmentation",
+                        ));
+                    }
+                    if !fin {
+                        self.in_fragment = true;
+                    }
+                    if payload.is_empty() {
+                        non_data_frames += 1;
+                        if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many consecutive empty or control WebSocket frames",
+                            ));
+                        }
                         continue;
                     }
                     self.read_buf = payload;
@@ -125,15 +188,41 @@ impl WsConn {
                 }
                 // Close
                 0x8 => {
-                    let _ = write_frame_raw(&mut self.stream, 0x88, &[], None).await;
+                    let _ = tokio::time::timeout(
+                        CONTROL_WRITE_TIMEOUT,
+                        write_frame_raw(&mut self.stream, 0x88, &[], None),
+                    )
+                    .await;
                     return Ok(false);
                 }
-                // Ping -> Pong
+                // Ping -> Pong (payload already bounded to <= 125 bytes by read_frame_raw)
                 0x9 => {
-                    write_frame_raw(&mut self.stream, 0x8A, &payload, None).await?;
+                    non_data_frames += 1;
+                    if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many consecutive empty or control WebSocket frames",
+                        ));
+                    }
+                    tokio::time::timeout(
+                        CONTROL_WRITE_TIMEOUT,
+                        write_frame_raw(&mut self.stream, 0x8A, &payload, None),
+                    )
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "WebSocket pong write timeout")
+                    })??;
                 }
                 // Pong -> ignore
-                0xA => {}
+                0xA => {
+                    non_data_frames += 1;
+                    if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many consecutive empty or control WebSocket frames",
+                        ));
+                    }
+                }
                 other => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -149,14 +238,35 @@ pub(crate) async fn read_frame_raw<R: AsyncRead + Unpin>(
     r: &mut R,
     require_mask: bool,
     max_payload: usize,
-) -> io::Result<Option<(u8, Vec<u8>)>> {
+) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
     let mut head = [0u8; 2];
     match r.read_exact(&mut head).await {
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(err) => return Err(err),
     }
+    let fin = (head[0] & 0x80) != 0;
+    let rsv = head[0] & 0x70;
+    if rsv != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "non-zero WebSocket RSV bits",
+        ));
+    }
     let opcode = head[0] & 0x0f;
+    if !matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xA) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported WebSocket opcode {opcode:#x}"),
+        ));
+    }
+    let is_control = opcode >= 0x8;
+    if is_control && !fin {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "fragmented WebSocket control frame",
+        ));
+    }
     let masked = (head[1] & 0x80) != 0;
     if require_mask && !masked {
         return Err(io::Error::new(
@@ -176,11 +286,29 @@ pub(crate) async fn read_frame_raw<R: AsyncRead + Unpin>(
             let mut ext = [0u8; 8];
             r.read_exact(&mut ext).await?;
             let raw = u64::from_be_bytes(ext);
+            if raw & (1u64 << 63) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid 64-bit WebSocket length MSB",
+                ));
+            }
             usize::try_from(raw)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?
         }
         _ => unreachable!(),
     };
+    if is_control && payload_len > MAX_CONTROL_PAYLOAD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WebSocket control frame exceeds 125 bytes",
+        ));
+    }
+    if opcode == 0x8 && payload_len == 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid 1-byte WebSocket close frame",
+        ));
+    }
     if payload_len > max_payload {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -194,16 +322,26 @@ pub(crate) async fn read_frame_raw<R: AsyncRead + Unpin>(
     } else {
         None
     };
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        r.read_exact(&mut payload).await?;
-    }
-    if let Some(m) = mask {
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte ^= m[i & 3];
+
+    // Read payload incrementally so a peer declaring a 1 MiB frame header and
+    // stalling cannot pin 1 MiB of memory before sending payload bytes.
+    let mut payload = Vec::with_capacity(payload_len.min(READ_CHUNK_SIZE));
+    let mut remaining = payload_len;
+    let mut chunk = [0u8; READ_CHUNK_SIZE];
+    let mut offset = 0usize;
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        r.read_exact(&mut chunk[..want]).await?;
+        if let Some(m) = mask {
+            for (i, byte) in chunk[..want].iter_mut().enumerate() {
+                *byte ^= m[(offset + i) & 3];
+            }
         }
+        payload.extend_from_slice(&chunk[..want]);
+        offset += want;
+        remaining -= want;
     }
-    Ok(Some((opcode, payload)))
+    Ok(Some((fin, opcode, payload)))
 }
 
 pub(crate) async fn write_frame_raw<W: AsyncWrite + Unpin>(
@@ -240,4 +378,148 @@ pub(crate) async fn write_frame_raw<W: AsyncWrite + Unpin>(
         }
     }
     w.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::*;
+
+    fn test_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234)
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_ping_control_frame() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1 << 20);
+        write_frame_raw(&mut client, 0x89, &[b'a'; 126], Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let err = conn.read_bytes(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn rejects_nonzero_rsv_bits() {
+        for rsv in [0x40u8, 0x20, 0x10] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+            write_frame_raw(&mut client, 0x82 | rsv, b"hi", Some([1, 2, 3, 4]))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 16];
+            let err = conn.read_bytes(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_fragmented_control_frame() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+        // FIN=0, opcode=0x9 (Ping)
+        write_frame_raw(&mut client, 0x09, b"ping", Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let err = conn.read_bytes(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn rejects_unsolicited_continuation_and_interleaved_data() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+        // Continuation without prior FIN=0 data frame
+        write_frame_raw(&mut client, 0x80, b"bad", Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let err = conn.read_bytes(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Interleaved data frame during fragmentation
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+        write_frame_raw(&mut client, 0x02, b"part1", Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        write_frame_raw(&mut client, 0x82, b"interleaved", Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = conn.read_bytes(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"part1");
+        let err = conn.read_bytes(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn allows_valid_fragmented_data_with_interleaved_ping() {
+        let (mut client, server) = tokio::io::duplex(2048);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+        write_frame_raw(&mut client, 0x02, b"hello ", Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        write_frame_raw(&mut client, 0x89, b"ok", Some([5, 6, 7, 8]))
+            .await
+            .unwrap();
+        write_frame_raw(&mut client, 0x80, b"world", Some([9, 10, 11, 12]))
+            .await
+            .unwrap();
+
+        let mut got = Vec::new();
+        let mut buf = [0u8; 16];
+        while got.len() < 11 {
+            let n = conn.read_bytes(&mut buf).await.unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"hello world");
+
+        let (fin, opcode, pong) = read_frame_raw(&mut client, false, 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fin);
+        assert_eq!(opcode, 0xA);
+        assert_eq!(pong, b"ok");
+    }
+
+    #[tokio::test]
+    async fn rejects_one_byte_close_and_unknown_opcodes() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+        write_frame_raw(&mut client, 0x88, &[0x03], Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let err = conn.read_bytes(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+        write_frame_raw(&mut client, 0x83, b"reserved", Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        let err = conn.read_bytes(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn caps_consecutive_control_or_empty_frames() {
+        let (mut client, server) = tokio::io::duplex(8192);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+        for _ in 0..=MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+            write_frame_raw(&mut client, 0x8A, b"", Some([1, 2, 3, 4]))
+                .await
+                .unwrap();
+        }
+        let mut buf = [0u8; 16];
+        let err = conn.read_bytes(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

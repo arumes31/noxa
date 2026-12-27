@@ -297,11 +297,15 @@ fn golden() {
                 None => format!("{label}\tnone"),
                 Some(mut ev) => {
                     assert!(ev.timestamp > 0, "expected positive timestamp");
+                    if let Some(dir) = &out_dir {
+                        // Preserve non-zero timestamp for Go -verify so protobuf
+                        // tag 3 (int64 timestamp) round-trips end-to-end.
+                        let wire_with_ts = ev.encode_to_vec();
+                        std::fs::write(dir.join(format!("{label}.pb")), &wire_with_ts)
+                            .expect("write pb");
+                    }
                     ev.timestamp = 0;
                     let wire = ev.encode_to_vec();
-                    if let Some(dir) = &out_dir {
-                        std::fs::write(dir.join(format!("{label}.pb")), &wire).expect("write pb");
-                    }
                     let sum = Sha256::digest(&wire);
                     format!(
                         "{label}\tok\t{}\t{}\t{}\t{}\t{}",

@@ -9,19 +9,23 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::header::{
-    ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, LOCATION, ORIGIN, RETRY_AFTER,
-    SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
+    ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, ORIGIN, RETRY_AFTER,
+    SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, TRANSFER_ENCODING, UPGRADE,
     X_CONTENT_TYPE_OPTIONS,
 };
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -37,6 +41,7 @@ use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsAcceptor;
@@ -54,6 +59,8 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STATIC_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_HEADER_BYTES: usize = 1 << 16;
+pub const MAX_REQUEST_BODY_BYTES: usize = 256 << 10;
+pub const MAX_STATIC_ASSET_BYTES: usize = 64 << 20;
 
 /// Mirrors `netproto`'s type + length prefix.
 pub const FRAME_HEADER_SIZE: usize = 8;
@@ -68,9 +75,14 @@ base-uri 'none'; form-action 'self'; object-src 'none'";
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Runs the control (or file-transfer) protocol on an accepted WebSocket
-/// connection.
+/// connection. `shutdown` transitions to `true` when [`Server::shutdown`] is
+/// invoked.
 pub trait ControlServer: Send + Sync {
-    fn serve_external_conn(&self, conn: WsConn) -> BoxFuture<'static, Result<(), String>>;
+    fn serve_external_conn(
+        &self,
+        conn: WsConn,
+        shutdown: watch::Receiver<bool>,
+    ) -> BoxFuture<'static, Result<(), String>>;
 
     /// Optional guest-login policy reported by `/api/v1/web/info` as
     /// `(guest_login, server_password_required)`.
@@ -142,6 +154,9 @@ struct Inner {
     dev_loopback: Mutex<bool>,
     version: Mutex<String>,
     request_read_timeout: Mutex<Duration>,
+    idle_timeout: Mutex<Duration>,
+    write_timeout: Mutex<Duration>,
+    max_static_asset_bytes: Mutex<usize>,
     custom_routes: Mutex<Vec<CustomRoute>>,
     tls: Option<Arc<ServerConfig>>,
 }
@@ -184,6 +199,9 @@ impl Server {
                 dev_loopback: Mutex::new(false),
                 version: Mutex::new(noxa_version::short()),
                 request_read_timeout: Mutex::new(DEFAULT_REQUEST_READ_TIMEOUT),
+                idle_timeout: Mutex::new(IDLE_TIMEOUT),
+                write_timeout: Mutex::new(STATIC_WRITE_TIMEOUT),
+                max_static_asset_bytes: Mutex::new(MAX_STATIC_ASSET_BYTES),
                 custom_routes: Mutex::new(Vec::new()),
                 tls,
             }),
@@ -238,8 +256,32 @@ impl Server {
     /// Returns the client IP for a request: the peer address, or the nearest
     /// untrusted `X-Forwarded-For` hop when the peer is a configured proxy.
     #[must_use]
-    pub fn client_ip(&self, remote_addr: &str, xff_headers: &[&str]) -> IpAddr {
-        self.inner.client_ip(remote_addr, xff_headers)
+    pub fn client_ip<B: AsRef<[u8]>>(&self, remote_addr: &str, xff_headers: &[B]) -> IpAddr {
+        let slices: Vec<&[u8]> = xff_headers.iter().map(AsRef::as_ref).collect();
+        self.inner.client_ip_bytes(remote_addr, &slices)
+    }
+
+    #[cfg(test)]
+    fn set_stream_timeouts(&self, idle: Duration, write: Duration) {
+        *self
+            .inner
+            .idle_timeout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = idle;
+        *self
+            .inner
+            .write_timeout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = write;
+    }
+
+    #[cfg(test)]
+    fn set_max_static_asset_bytes(&self, max_bytes: usize) {
+        *self
+            .inner
+            .max_static_asset_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = max_bytes;
     }
 
     /// Registers an additional route (supporting optional `"GET "` / `"POST "`
@@ -316,11 +358,20 @@ impl Server {
             let inner = Arc::clone(&self.inner);
             let acceptor = acceptor.clone();
             let watcher = graceful.watcher();
+            let conn_shutdown = self.shutdown_rx.clone();
             tokio::spawn(async move {
                 if let Some(acceptor) = acceptor {
                     match tokio::time::timeout(READ_HEADER_TIMEOUT, acceptor.accept(stream)).await {
                         Ok(Ok(tls_stream)) => {
-                            serve_connection(tls_stream, peer_addr, true, inner, watcher).await;
+                            serve_connection(
+                                tls_stream,
+                                peer_addr,
+                                true,
+                                inner,
+                                watcher,
+                                conn_shutdown,
+                            )
+                            .await;
                         }
                         Ok(Err(err)) => {
                             tracing::debug!(error = %err, "web TLS handshake failed");
@@ -330,7 +381,7 @@ impl Server {
                         }
                     }
                 } else {
-                    serve_connection(stream, peer_addr, false, inner, watcher).await;
+                    serve_connection(stream, peer_addr, false, inner, watcher, conn_shutdown).await;
                 }
             });
         }
@@ -363,28 +414,188 @@ impl Server {
     }
 }
 
+/// Enforces connection-level idle read and write deadlines on pre-upgrade HTTP
+/// streams and disarms cleanly when a connection upgrades to WebSocket.
+struct DisarmableTimeoutStream<S> {
+    inner: S,
+    idle_timeout: Duration,
+    write_timeout: Duration,
+    armed: Arc<AtomicBool>,
+    read_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> DisarmableTimeoutStream<S> {
+    fn new(
+        inner: S,
+        idle_timeout: Duration,
+        write_timeout: Duration,
+        armed: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            idle_timeout,
+            write_timeout,
+            armed,
+            read_sleep: None,
+            write_sleep: None,
+        }
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    fn poll_write_deadline(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.is_armed() {
+            self.write_sleep = None;
+            return Poll::Pending;
+        }
+        let timeout = self.write_timeout;
+        let sleep = self
+            .write_sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        if sleep.as_mut().poll(cx).is_ready() {
+            self.write_sleep = None;
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection write timeout",
+            )));
+        }
+        Poll::Pending
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for DisarmableTimeoutStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.is_armed() {
+            self.read_sleep = None;
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(res) => {
+                self.read_sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                let timeout = self.idle_timeout;
+                let sleep = self
+                    .read_sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    self.read_sleep = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "connection idle timeout",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for DisarmableTimeoutStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if !self.is_armed() {
+            self.write_sleep = None;
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(res) => {
+                self.write_sleep = None;
+                if matches!(res, Ok(n) if n > 0) {
+                    self.read_sleep = None;
+                }
+                Poll::Ready(res)
+            }
+            Poll::Pending => match self.poll_write_deadline(cx) {
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                _ => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.is_armed() {
+            self.write_sleep = None;
+            return Pin::new(&mut self.inner).poll_flush(cx);
+        }
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(res) => {
+                self.write_sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => self.poll_write_deadline(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.is_armed() {
+            self.write_sleep = None;
+            return Pin::new(&mut self.inner).poll_shutdown(cx);
+        }
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(res) => {
+                self.write_sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => self.poll_write_deadline(cx),
+        }
+    }
+}
+
 async fn serve_connection<S>(
     stream: S,
     peer_addr: SocketAddr,
     is_tls: bool,
     inner: Arc<Inner>,
     watcher: hyper_util::server::graceful::Watcher,
+    shutdown_rx: watch::Receiver<bool>,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let io = TokioIo::new(stream);
+    let idle_timeout = *inner.idle_timeout.lock().unwrap_or_else(|e| e.into_inner());
+    let write_timeout = *inner
+        .write_timeout
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let stream_armed = Arc::new(AtomicBool::new(true));
+    let wrapped = DisarmableTimeoutStream::new(
+        stream,
+        idle_timeout,
+        write_timeout,
+        Arc::clone(&stream_armed),
+    );
+    let io = TokioIo::new(wrapped);
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(READ_HEADER_TIMEOUT)
         .max_buf_size(MAX_HEADER_BYTES);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_header_list_size(MAX_HEADER_BYTES.min(u32::MAX as usize) as u32)
+        .keep_alive_interval(Some((idle_timeout / 2).max(Duration::from_millis(1))))
+        .keep_alive_timeout(write_timeout);
 
     let service = service_fn(move |req: Request<Incoming>| {
         let inner = Arc::clone(&inner);
+        let stream_armed = Arc::clone(&stream_armed);
+        let shutdown_rx = shutdown_rx.clone();
         async move {
             Ok::<_, std::convert::Infallible>(
-                handle_live_request(req, peer_addr, is_tls, inner).await,
+                handle_live_request(req, peer_addr, is_tls, inner, stream_armed, shutdown_rx).await,
             )
         }
     });
@@ -393,21 +604,98 @@ async fn serve_connection<S>(
     let _ = watcher.watch(conn).await;
 }
 
+fn has_header_token(headers: &HeaderMap, name: HeaderName, token: &str) -> bool {
+    headers.get_all(name).iter().any(|val| {
+        val.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    })
+}
+
+fn is_valid_ws_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    !trimmed.is_empty()
+        && STANDARD
+            .decode(trimmed)
+            .is_ok_and(|bytes| bytes.len() == 16)
+}
+
+fn has_request_body(headers: &HeaderMap) -> bool {
+    if headers.contains_key(TRANSFER_ENCODING) {
+        return true;
+    }
+    match headers.get(CONTENT_LENGTH) {
+        None => false,
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_none_or(|n| n > 0),
+    }
+}
+
+async fn check_secure_credentials(
+    parts: &http::request::Parts,
+    peer_addr: SocketAddr,
+    is_tls: bool,
+    proxies: Vec<IpNet>,
+) -> Result<PeerInfo, Response<Bytes>> {
+    let captured: Arc<Mutex<Option<PeerInfo>>> = Arc::new(Mutex::new(None));
+    let captured_next = Arc::clone(&captured);
+    let mut probe = Request::builder()
+        .method(parts.method.clone())
+        .uri(parts.uri.clone())
+        .body(Bytes::new())
+        .expect("probe request");
+    *probe.headers_mut() = parts.headers.clone();
+    set_peer_info(
+        &mut probe,
+        PeerInfo {
+            remote_addr: peer_addr.to_string(),
+            is_tls,
+        },
+    );
+    let check_handler = security_headers(require_secure_credentials(
+        handler_fn(move |checked_req| {
+            let captured_next = Arc::clone(&captured_next);
+            async move {
+                *captured_next.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(peer_info(&checked_req));
+                let mut ok = Response::new(Bytes::new());
+                *ok.status_mut() = StatusCode::OK;
+                ok
+            }
+        }),
+        proxies,
+    ));
+    let res = check_handler(probe).await;
+    if res.status() != StatusCode::OK {
+        return Err(res);
+    }
+    Ok(captured
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or(PeerInfo {
+            remote_addr: peer_addr.to_string(),
+            is_tls,
+        }))
+}
+
 async fn handle_live_request(
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     is_tls: bool,
     inner: Arc<Inner>,
+    stream_armed: Arc<AtomicBool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Response<Full<Bytes>> {
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
     let is_ws_upgrade = method == Method::GET
         && (path == "/ws" || path == "/ft")
-        && req
-            .headers()
-            .get(UPGRADE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        && has_header_token(req.headers(), UPGRADE, "websocket");
 
     if is_ws_upgrade {
         // Run security checks + origin + admission before accepting upgrade.
@@ -474,13 +762,13 @@ async fn handle_live_request(
             return into_full_response(r);
         };
 
-        let xff: Vec<&str> = req
+        let xff: Vec<&[u8]> = req
             .headers()
             .get_all("x-forwarded-for")
             .iter()
-            .filter_map(|v| v.to_str().ok())
+            .map(HeaderValue::as_bytes)
             .collect();
-        let client_ip = inner.client_ip(&peer_addr.to_string(), &xff);
+        let client_ip = inner.client_ip_bytes(&peer_addr.to_string(), &xff);
         let Some(guard) = inner.admission.admit(client_ip, SystemTime::now()) else {
             let mut r = http_error(StatusCode::TOO_MANY_REQUESTS, "too many connections");
             r.headers_mut()
@@ -489,29 +777,48 @@ async fn handle_live_request(
             return into_full_response(r);
         };
 
+        // Strict RFC 6455 §4.2.1 upgrade handshake validation.
+        if req.version() != Version::HTTP_11 {
+            drop(guard);
+            let mut r = http_error(
+                StatusCode::BAD_REQUEST,
+                "websocket upgrade requires HTTP/1.1",
+            );
+            apply_security_headers(r.headers_mut());
+            return into_full_response(r);
+        }
+        if !has_header_token(req.headers(), CONNECTION, "upgrade") {
+            drop(guard);
+            let mut r = http_error(StatusCode::BAD_REQUEST, "missing Connection: Upgrade");
+            apply_security_headers(r.headers_mut());
+            return into_full_response(r);
+        }
+        let valid_version = req
+            .headers()
+            .get(SEC_WEBSOCKET_VERSION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ver| ver.trim() == "13");
+        if !valid_version {
+            drop(guard);
+            let mut r = http_error(StatusCode::BAD_REQUEST, "unsupported Sec-WebSocket-Version");
+            r.headers_mut()
+                .insert(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+            apply_security_headers(r.headers_mut());
+            return into_full_response(r);
+        }
         let Some(ws_key) = req
             .headers()
             .get(SEC_WEBSOCKET_KEY)
             .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
+            .map(str::trim)
+            .filter(|k| is_valid_ws_key(k))
             .map(str::to_owned)
         else {
             drop(guard);
-            let mut r = http_error(StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key");
+            let mut r = http_error(StatusCode::BAD_REQUEST, "invalid Sec-WebSocket-Key");
             apply_security_headers(r.headers_mut());
             return into_full_response(r);
         };
-        if let Some(ver) = req
-            .headers()
-            .get(SEC_WEBSOCKET_VERSION)
-            .and_then(|v| v.to_str().ok())
-            && ver != "13"
-        {
-            drop(guard);
-            let mut r = http_error(StatusCode::BAD_REQUEST, "unsupported Sec-WebSocket-Version");
-            apply_security_headers(r.headers_mut());
-            return into_full_response(r);
-        }
 
         let origin = req
             .headers()
@@ -524,12 +831,16 @@ async fn handle_live_request(
         let remote = SocketAddr::new(client_ip, 0);
         let max_payload = (MAX_FRAME_SIZE as usize) + FRAME_HEADER_SIZE;
 
+        // Disarm pre-upgrade HTTP idle/write deadlines now that the connection
+        // is switching to WebSocket.
+        stream_armed.store(false, Ordering::Release);
+
         tokio::spawn(async move {
             let _guard = guard;
             match on_upgrade.await {
                 Ok(upgraded) => {
                     let conn = WsConn::new(TokioIo::new(upgraded), remote, origin, max_payload);
-                    if let Err(err) = target.serve_external_conn(conn).await {
+                    if let Err(err) = target.serve_external_conn(conn, shutdown_rx).await {
                         tracing::debug!(path = %path, error = %err, "web connection rejected");
                     }
                 }
@@ -552,46 +863,169 @@ async fn handle_live_request(
         return res;
     }
 
-    // Non-upgrade request: bound body reading by request_read_timeout.
-    let read_timeout = *inner
-        .request_read_timeout
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    // Non-upgrade request: check transport security and resolve route/method
+    // before buffering any request body bytes.
     let (parts, body) = req.into_parts();
-    let collected =
-        tokio::time::timeout(read_timeout, Limited::new(body, 256 << 10).collect()).await;
-    let body_bytes = match collected {
-        Ok(Ok(c)) => c.to_bytes(),
-        Ok(Err(_)) | Err(_) => {
-            // Cut slow or oversized bodies immediately and close connection.
-            let mut res = http_error(StatusCode::REQUEST_TIMEOUT, "request timeout");
-            apply_security_headers(res.headers_mut());
-            res.headers_mut()
-                .insert(CONNECTION, HeaderValue::from_static("close"));
-            return into_full_response(res);
+    let declared_body = has_request_body(&parts.headers);
+    let resolved_peer =
+        match check_secure_credentials(&parts, peer_addr, is_tls, inner.proxies.clone()).await {
+            Ok(peer) => peer,
+            Err(mut res) => {
+                if declared_body {
+                    res.headers_mut()
+                        .insert(CONNECTION, HeaderValue::from_static("close"));
+                }
+                return into_full_response(res);
+            }
+        };
+
+    let matched = inner.resolve_route(&parts.method, parts.uri.path());
+    let needs_body = matches!(&matched, RouteResolution::Custom(_))
+        && (declared_body || (parts.method != Method::GET && parts.method != Method::HEAD));
+
+    let body_bytes = if needs_body {
+        let read_timeout = *inner
+            .request_read_timeout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match tokio::time::timeout(
+            read_timeout,
+            Limited::new(body, MAX_REQUEST_BODY_BYTES).collect(),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c.to_bytes(),
+            Ok(Err(err)) => {
+                let mut res = if err.downcast_ref::<LengthLimitError>().is_some() {
+                    http_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+                } else {
+                    http_error(StatusCode::BAD_REQUEST, "failed to read request body")
+                };
+                apply_security_headers(res.headers_mut());
+                res.headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+                return into_full_response(res);
+            }
+            Err(_) => {
+                let mut res = http_error(StatusCode::REQUEST_TIMEOUT, "request timeout");
+                apply_security_headers(res.headers_mut());
+                res.headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+                return into_full_response(res);
+            }
         }
+    } else {
+        Bytes::new()
     };
 
     let mut buffered = Request::from_parts(parts, body_bytes);
-    set_peer_info(
-        &mut buffered,
-        PeerInfo {
-            remote_addr: peer_addr.to_string(),
-            is_tls,
-        },
-    );
-    let proxies = inner.proxies.clone();
-    let mux = handler_fn(move |r| {
-        let inner = Arc::clone(&inner);
-        async move { inner.dispatch_buffered(r).await }
-    });
-    let chain = security_headers(require_secure_credentials(mux, proxies));
-    into_full_response(chain(buffered).await)
+    set_peer_info(&mut buffered, resolved_peer);
+    let mut res = inner.execute_resolved(matched, buffered).await;
+    apply_security_headers(res.headers_mut());
+    if !needs_body && declared_body {
+        res.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    into_full_response(res)
 }
 
 fn into_full_response(res: Response<Bytes>) -> Response<Full<Bytes>> {
     let (parts, body) = res.into_parts();
     Response::from_parts(parts, Full::new(body))
+}
+
+#[derive(Clone, Copy)]
+enum BuiltInRoute {
+    RootRedirect,
+    Info,
+    Share,
+    Index,
+    Ws,
+    Ft,
+    App,
+}
+
+enum RouteResolution {
+    Custom(Handler),
+    BuiltIn(BuiltInRoute),
+    MethodNotAllowed(String),
+    NotFound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Specificity {
+    exact: bool,
+    literal_segments: usize,
+    total_segments: usize,
+    pattern_len: usize,
+    has_method: bool,
+    is_custom: bool,
+}
+
+fn match_pattern(pattern: &str, path: &str) -> Option<(bool, usize, usize, usize)> {
+    if pattern == "/{$}" {
+        return (path == "/").then_some((true, 1, 1, 1));
+    }
+    if pattern.ends_with('/') {
+        if !path.starts_with(pattern) {
+            return None;
+        }
+        let segs = pattern.split('/').filter(|s| !s.is_empty()).count();
+        return Some((false, segs, segs, pattern.len()));
+    }
+    let pat_trimmed = pattern.strip_prefix('/').unwrap_or(pattern);
+    let path_trimmed = path.strip_prefix('/').unwrap_or(path);
+    let pat_segs: Vec<&str> = pat_trimmed.split('/').collect();
+    let path_segs: Vec<&str> = path_trimmed.split('/').collect();
+    if pat_segs.len() != path_segs.len() {
+        return None;
+    }
+    let mut literal = 0usize;
+    for (p, s) in pat_segs.iter().zip(path_segs.iter()) {
+        if p.starts_with('{') && p.ends_with('}') && p.len() > 2 {
+            if s.is_empty() {
+                return None;
+            }
+        } else if p == s {
+            literal += 1;
+        } else {
+            return None;
+        }
+    }
+    Some((true, literal, pat_segs.len(), pattern.len()))
+}
+
+fn method_matches(route_method: Option<&Method>, req_method: &Method) -> bool {
+    match route_method {
+        None => true,
+        Some(m) if *m == Method::GET => *req_method == Method::GET || *req_method == Method::HEAD,
+        Some(m) => m == req_method,
+    }
+}
+
+fn push_allowed_methods(route_method: Option<&Method>, out: &mut Vec<&'static str>) {
+    let mut push = |m: &'static str| {
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    };
+    let Some(m) = route_method else {
+        return;
+    };
+    if *m == Method::GET {
+        push("GET");
+        push("HEAD");
+    } else if *m == Method::POST {
+        push("POST");
+    } else if *m == Method::PUT {
+        push("PUT");
+    } else if *m == Method::DELETE {
+        push("DELETE");
+    } else if *m == Method::PATCH {
+        push("PATCH");
+    } else if *m == Method::HEAD {
+        push("HEAD");
+    }
 }
 
 impl Inner {
@@ -605,7 +1039,7 @@ impl Inner {
         is_loopback_origin(origin)
     }
 
-    fn client_ip(&self, remote_addr: &str, xff_headers: &[&str]) -> IpAddr {
+    fn client_ip_bytes(&self, remote_addr: &str, xff_headers: &[&[u8]]) -> IpAddr {
         let Ok(peer) = remote_addr.parse::<SocketAddr>() else {
             return IpAddr::V6(Ipv6Addr::UNSPECIFIED);
         };
@@ -614,7 +1048,10 @@ impl Inner {
             return addr;
         }
         for header in xff_headers.iter().rev() {
-            for hop_str in header.rsplit(',') {
+            for hop_raw in header.rsplit(|&b| b == b',') {
+                let Ok(hop_str) = std::str::from_utf8(hop_raw) else {
+                    return addr;
+                };
                 let Ok(hop) = hop_str.trim().parse::<IpAddr>() else {
                     return addr;
                 };
@@ -632,78 +1069,97 @@ impl Inner {
         self.proxies.iter().any(|net| net.contains(&addr))
     }
 
-    async fn dispatch_buffered(&self, req: Request<Bytes>) -> Response<Bytes> {
-        let method = req.method();
-        let path = req.uri().path();
+    fn resolve_route(&self, method: &Method, path: &str) -> RouteResolution {
+        const BUILTINS: &[(Method, &str, BuiltInRoute)] = &[
+            (Method::GET, "/ws", BuiltInRoute::Ws),
+            (Method::GET, "/ft", BuiltInRoute::Ft),
+            (Method::GET, "/api/v1/web/info", BuiltInRoute::Info),
+            (Method::GET, "/app/", BuiltInRoute::App),
+            (Method::POST, "/app/share", BuiltInRoute::Share),
+            (Method::GET, "/link", BuiltInRoute::Index),
+            (Method::GET, "/invite/{channel}", BuiltInRoute::Index),
+            (Method::GET, "/{$}", BuiltInRoute::RootRedirect),
+        ];
 
-        // Check custom registered routes first (exact or subtree).
-        let custom = {
-            let routes = self.custom_routes.lock().unwrap_or_else(|e| e.into_inner());
-            let mut best: Option<CustomRoute> = None;
-            for r in routes.iter() {
-                let matched = if r.pattern.ends_with('/') {
-                    path.starts_with(&r.pattern)
-                } else {
-                    path == r.pattern
+        let mut best: Option<(Specificity, RouteResolution)> = None;
+        let mut allowed_methods: Vec<&'static str> = Vec::new();
+
+        for (m, pat, kind) in BUILTINS {
+            let Some((exact, literal_segments, total_segments, pattern_len)) =
+                match_pattern(pat, path)
+            else {
+                continue;
+            };
+            push_allowed_methods(Some(m), &mut allowed_methods);
+            if method_matches(Some(m), method) {
+                let spec = Specificity {
+                    exact,
+                    literal_segments,
+                    total_segments,
+                    pattern_len,
+                    has_method: true,
+                    is_custom: false,
                 };
-                if matched
-                    && r.method.as_ref().is_none_or(|m| m == method)
-                    && best
-                        .as_ref()
-                        .is_none_or(|b| r.pattern.len() > b.pattern.len())
-                {
-                    best = Some(r.clone());
+                if best.as_ref().is_none_or(|(b, _)| spec > *b) {
+                    best = Some((spec, RouteResolution::BuiltIn(*kind)));
                 }
             }
-            best
-        };
-        if let Some(route) = custom {
-            return (route.handler)(req).await;
         }
 
-        // Built-in routes matching Go's routes()
-        match path {
-            "/" => {
-                if method == Method::GET || method == Method::HEAD {
-                    redirect_response(method, "/app/", StatusCode::FOUND)
-                } else {
-                    method_not_allowed("GET, HEAD")
+        let routes = self
+            .custom_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for r in routes {
+            let Some((exact, literal_segments, total_segments, pattern_len)) =
+                match_pattern(&r.pattern, path)
+            else {
+                continue;
+            };
+            push_allowed_methods(r.method.as_ref(), &mut allowed_methods);
+            if method_matches(r.method.as_ref(), method) {
+                let spec = Specificity {
+                    exact,
+                    literal_segments,
+                    total_segments,
+                    pattern_len,
+                    has_method: r.method.is_some(),
+                    is_custom: true,
+                };
+                if best.as_ref().is_none_or(|(b, _)| spec > *b) {
+                    best = Some((spec, RouteResolution::Custom(r.handler)));
                 }
             }
-            "/api/v1/web/info" => {
-                if method == Method::GET || method == Method::HEAD {
-                    self.handle_info()
-                } else {
-                    method_not_allowed("GET, HEAD")
-                }
+        }
+
+        if let Some((_, resolution)) = best {
+            return resolution;
+        }
+        if !allowed_methods.is_empty() {
+            allowed_methods.sort_unstable();
+            return RouteResolution::MethodNotAllowed(allowed_methods.join(", "));
+        }
+        RouteResolution::NotFound
+    }
+
+    async fn execute_resolved(
+        &self,
+        resolved: RouteResolution,
+        req: Request<Bytes>,
+    ) -> Response<Bytes> {
+        match resolved {
+            RouteResolution::Custom(handler) => handler(req).await,
+            RouteResolution::BuiltIn(BuiltInRoute::RootRedirect) => {
+                redirect_response(req.method(), "/app/", StatusCode::FOUND)
             }
-            "/app/share" => {
-                if method == Method::POST {
-                    redirect_response(method, "/app/#/share", StatusCode::SEE_OTHER)
-                } else if method == Method::GET || method == Method::HEAD {
-                    // Falls under GET /app/ in Go ServeMux!
-                    self.handle_app(path).await
-                } else {
-                    method_not_allowed("GET, HEAD, POST")
-                }
+            RouteResolution::BuiltIn(BuiltInRoute::Info) => self.handle_info(),
+            RouteResolution::BuiltIn(BuiltInRoute::Share) => {
+                redirect_response(req.method(), "/app/#/share", StatusCode::SEE_OTHER)
             }
-            "/link" => {
-                if method == Method::GET || method == Method::HEAD {
-                    self.serve_index().await
-                } else {
-                    method_not_allowed("GET, HEAD")
-                }
-            }
-            "/ws" => {
-                if method != Method::GET && method != Method::HEAD {
-                    return method_not_allowed("GET, HEAD");
-                }
-                self.check_ws_buffered(&req)
-            }
-            "/ft" => {
-                if method != Method::GET && method != Method::HEAD {
-                    return method_not_allowed("GET, HEAD");
-                }
+            RouteResolution::BuiltIn(BuiltInRoute::Index) => self.serve_index().await,
+            RouteResolution::BuiltIn(BuiltInRoute::Ws) => self.check_ws_buffered(&req),
+            RouteResolution::BuiltIn(BuiltInRoute::Ft) => {
                 if self
                     .files
                     .lock()
@@ -714,25 +1170,15 @@ impl Inner {
                 }
                 self.check_ws_buffered(&req)
             }
-            p if p.starts_with("/invite/")
-                && !p["/invite/".len()..].is_empty()
-                && !p["/invite/".len()..].contains('/') =>
-            {
-                if method == Method::GET || method == Method::HEAD {
-                    self.serve_index().await
-                } else {
-                    method_not_allowed("GET, HEAD")
-                }
-            }
-            p if p.starts_with("/app/") => {
-                if method == Method::GET || method == Method::HEAD {
-                    self.handle_app(p).await
-                } else {
-                    method_not_allowed("GET, HEAD")
-                }
-            }
-            _ => http_error(StatusCode::NOT_FOUND, "404 page not found"),
+            RouteResolution::BuiltIn(BuiltInRoute::App) => self.handle_app(req.uri().path()).await,
+            RouteResolution::MethodNotAllowed(allow) => method_not_allowed(&allow),
+            RouteResolution::NotFound => http_error(StatusCode::NOT_FOUND, "404 page not found"),
         }
+    }
+
+    async fn dispatch_buffered(&self, req: Request<Bytes>) -> Response<Bytes> {
+        let resolved = self.resolve_route(req.method(), req.uri().path());
+        self.execute_resolved(resolved, req).await
     }
 
     fn check_ws_buffered(&self, req: &Request<Bytes>) -> Response<Bytes> {
@@ -745,13 +1191,13 @@ impl Inner {
             return http_error(StatusCode::FORBIDDEN, "origin not allowed");
         }
         let peer = peer_info(req);
-        let xff: Vec<&str> = req
+        let xff: Vec<&[u8]> = req
             .headers()
             .get_all("x-forwarded-for")
             .iter()
-            .filter_map(|v| v.to_str().ok())
+            .map(HeaderValue::as_bytes)
             .collect();
-        let ip = self.client_ip(&peer.remote_addr, &xff);
+        let ip = self.client_ip_bytes(&peer.remote_addr, &xff);
         let Some(_guard) = self.admission.admit(ip, SystemTime::now()) else {
             let mut r = http_error(StatusCode::TOO_MANY_REQUESTS, "too many connections");
             r.headers_mut()
@@ -791,31 +1237,58 @@ impl Inner {
 
     async fn handle_app(&self, raw_path: &str) -> Response<Bytes> {
         let cleaned = clean_url_path(raw_path);
+        if cleaned != "/app" && !cleaned.starts_with("/app/") {
+            return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        }
         let rel = cleaned
             .strip_prefix("/app")
-            .unwrap_or(&cleaned)
+            .unwrap_or("")
             .trim_start_matches('/');
         if rel.is_empty() || rel == "index.html" {
             return self.serve_index().await;
         }
         if !is_valid_fs_path(rel) {
-            return if path_ext(rel).is_empty() {
-                self.serve_index().await
-            } else {
-                http_error(StatusCode::NOT_FOUND, "404 page not found")
-            };
-        }
-        let full = Path::new(&self.cfg.app_dir).join(rel);
-        let meta = tokio::fs::metadata(&full).await;
-        if meta.as_ref().is_err() || meta.as_ref().is_ok_and(|m| m.is_dir()) {
-            return if path_ext(rel).is_empty() {
-                self.serve_index().await
-            } else {
-                http_error(StatusCode::NOT_FOUND, "404 page not found")
-            };
-        }
-        let Ok(data) = tokio::fs::read(&full).await else {
             return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        }
+        let Ok(canon_app_dir) = tokio::fs::canonicalize(&self.cfg.app_dir).await else {
+            return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        };
+        let full = canon_app_dir.join(rel);
+        let canon_full = match tokio::fs::canonicalize(&full).await {
+            Ok(p) => p,
+            Err(_) => {
+                return if path_ext(rel).is_empty() {
+                    self.serve_index().await
+                } else {
+                    http_error(StatusCode::NOT_FOUND, "404 page not found")
+                };
+            }
+        };
+        if !canon_full.starts_with(&canon_app_dir) {
+            return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        }
+        let Ok(meta) = tokio::fs::metadata(&canon_full).await else {
+            return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        };
+        if !meta.is_file() {
+            return if meta.is_dir() && path_ext(rel).is_empty() {
+                self.serve_index().await
+            } else {
+                http_error(StatusCode::NOT_FOUND, "404 page not found")
+            };
+        }
+        let max_bytes = *self
+            .max_static_asset_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let data = match read_bounded_file(&canon_full, meta.len(), max_bytes).await {
+            Ok(data) => data,
+            Err(ReadAssetError::TooLarge) => {
+                return http_error(StatusCode::PAYLOAD_TOO_LARGE, "static asset exceeds limit");
+            }
+            Err(ReadAssetError::Io) => {
+                return http_error(StatusCode::NOT_FOUND, "404 page not found");
+            }
         };
         let mut res = Response::new(Bytes::from(data));
         *res.status_mut() = StatusCode::OK;
@@ -847,8 +1320,27 @@ impl Inner {
     }
 
     async fn serve_index(&self) -> Response<Bytes> {
-        let index_path: PathBuf = Path::new(&self.cfg.app_dir).join("index.html");
-        match tokio::fs::read(&index_path).await {
+        let Ok(canon_app_dir) = tokio::fs::canonicalize(&self.cfg.app_dir).await else {
+            return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        };
+        let index_path: PathBuf = canon_app_dir.join("index.html");
+        let Ok(canon_index) = tokio::fs::canonicalize(&index_path).await else {
+            return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        };
+        if !canon_index.starts_with(&canon_app_dir) {
+            return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        }
+        let Ok(meta) = tokio::fs::metadata(&canon_index).await else {
+            return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        };
+        if !meta.is_file() {
+            return http_error(StatusCode::NOT_FOUND, "404 page not found");
+        }
+        let max_bytes = *self
+            .max_static_asset_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match read_bounded_file(&canon_index, meta.len(), max_bytes).await {
             Ok(data) => {
                 let mut res = Response::new(Bytes::from(data));
                 *res.status_mut() = StatusCode::OK;
@@ -860,9 +1352,40 @@ impl Inner {
                 );
                 res
             }
-            Err(_) => http_error(StatusCode::NOT_FOUND, "404 page not found"),
+            Err(ReadAssetError::TooLarge) => {
+                http_error(StatusCode::PAYLOAD_TOO_LARGE, "static asset exceeds limit")
+            }
+            Err(ReadAssetError::Io) => http_error(StatusCode::NOT_FOUND, "404 page not found"),
         }
     }
+}
+
+enum ReadAssetError {
+    TooLarge,
+    Io,
+}
+
+async fn read_bounded_file(
+    path: &Path,
+    meta_len: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadAssetError> {
+    if meta_len > max_bytes as u64 {
+        return Err(ReadAssetError::TooLarge);
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| ReadAssetError::Io)?;
+    let mut data = Vec::with_capacity((meta_len as usize).min(max_bytes));
+    let mut reader = file.take((max_bytes as u64).saturating_add(1));
+    reader
+        .read_to_end(&mut data)
+        .await
+        .map_err(|_| ReadAssetError::Io)?;
+    if data.len() > max_bytes {
+        return Err(ReadAssetError::TooLarge);
+    }
+    Ok(data)
 }
 
 /// Applies the six security headers emitted on every web response.
@@ -916,10 +1439,11 @@ fn http_error(status: StatusCode, msg: &str) -> Response<Bytes> {
     res
 }
 
-fn method_not_allowed(allow: &'static str) -> Response<Bytes> {
+fn method_not_allowed(allow: &str) -> Response<Bytes> {
     let mut res = http_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
-    res.headers_mut()
-        .insert(ALLOW, HeaderValue::from_static(allow));
+    if let Ok(val) = HeaderValue::from_str(allow) {
+        res.headers_mut().insert(ALLOW, val);
+    }
     res
 }
 
@@ -948,7 +1472,7 @@ fn redirect_response(
 }
 
 /// Matches Go's `url.Parse` loopback origin check: `http` or `https`, empty
-/// path, and host `localhost`, `127.0.0.1`, or `::1` (optional port).
+/// path, and host `localhost`, `127.0.0.1`, or `[::1]` (optional port).
 fn is_loopback_origin(origin: &str) -> bool {
     let rest = if let Some(r) = origin.strip_prefix("http://") {
         r
@@ -960,7 +1484,7 @@ fn is_loopback_origin(origin: &str) -> bool {
     if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
         return false;
     }
-    let host = if let Some(bracketed) = rest.strip_prefix('[') {
+    if let Some(bracketed) = rest.strip_prefix('[') {
         let Some((h, after)) = bracketed.split_once(']') else {
             return false;
         };
@@ -972,16 +1496,15 @@ fn is_loopback_origin(origin: &str) -> bool {
                 return false;
             }
         }
-        h
+        h == "::1"
     } else if let Some((h, port)) = rest.split_once(':') {
         if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
             return false;
         }
-        h
+        matches!(h, "localhost" | "127.0.0.1")
     } else {
-        rest
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+        matches!(rest, "localhost" | "127.0.0.1")
+    }
 }
 
 fn clean_url_path(p: &str) -> String {
@@ -1003,11 +1526,13 @@ fn is_valid_fs_path(rel: &str) -> bool {
         return false;
     }
     for seg in rel.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') || seg.contains(':') {
             return false;
         }
     }
-    true
+    Path::new(rel)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
 }
 
 fn path_ext(p: &str) -> &str {
@@ -1044,12 +1569,14 @@ fn build_tls_config(cfg: &WebConfig) -> Result<Option<Arc<ServerConfig>>, Error>
             .map_err(|e| Error::TlsLoad(e.to_string()))?;
         let key = PrivateKeyDer::from_pem_file(&cfg.key_file)
             .map_err(|e| Error::TlsLoad(e.to_string()))?;
-        let server_cfg = ServerConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .map_err(|e| Error::TlsLoad(e.to_string()))?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| Error::TlsLoad(e.to_string()))?;
+        let mut server_cfg =
+            ServerConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+                .map_err(|e| Error::TlsLoad(e.to_string()))?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(|e| Error::TlsLoad(e.to_string()))?;
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         return Ok(Some(Arc::new(server_cfg)));
     }
     if cfg.acme {
@@ -1093,7 +1620,11 @@ mod tests {
     }
 
     impl ControlServer for EchoControl {
-        fn serve_external_conn(&self, mut conn: WsConn) -> BoxFuture<'static, Result<(), String>> {
+        fn serve_external_conn(
+            &self,
+            mut conn: WsConn,
+            mut shutdown: watch::Receiver<bool>,
+        ) -> BoxFuture<'static, Result<(), String>> {
             let tx = self.remote_tx.clone();
             Box::pin(async move {
                 if let Some(tx) = tx {
@@ -1101,7 +1632,12 @@ mod tests {
                 }
                 let mut buf = [0u8; 4096];
                 loop {
-                    let n = conn.read_bytes(&mut buf).await.map_err(|e| e.to_string())?;
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = shutdown.wait_for(|&s| s) => break,
+                        res = conn.read_bytes(&mut buf) => res,
+                    };
+                    let n = read_res.map_err(|e| e.to_string())?;
                     if n == 0 {
                         break;
                     }
@@ -1222,7 +1758,7 @@ mod tests {
 
         let mut got = Vec::new();
         while got.len() < 5 {
-            let (_, payload) = ws::read_frame_raw(&mut ws, false, 1024)
+            let (_, _, payload) = ws::read_frame_raw(&mut ws, false, 1024)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1289,7 +1825,7 @@ mod tests {
         ws::write_frame_raw(&mut ws, 0x82, b"chunk", Some([1, 2, 3, 4]))
             .await
             .unwrap();
-        let (_, payload) = ws::read_frame_raw(&mut ws, false, 1024)
+        let (_, _, payload) = ws::read_frame_raw(&mut ws, false, 1024)
             .await
             .unwrap()
             .unwrap();
@@ -1481,7 +2017,7 @@ mod tests {
         ws::write_frame_raw(&mut ws, 0x82, &[7], Some([9, 8, 7, 6]))
             .await
             .unwrap();
-        let (_, payload) = ws::read_frame_raw(&mut ws, false, 1024)
+        let (_, _, payload) = ws::read_frame_raw(&mut ws, false, 1024)
             .await
             .unwrap()
             .unwrap();
@@ -1489,6 +2025,367 @@ mod tests {
 
         drop(ws);
         srv.shutdown(Duration::from_secs(2)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn static_path_traversal_windows_drive_symlink_and_size_limit() {
+        let dir = temp_app_dir();
+        std::fs::write(dir.join("manifest.webmanifest"), b"manifest").unwrap();
+        let outside = std::env::temp_dir().join(format!(
+            "noxa-web-outside-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&outside, b"top-secret").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, dir.join("assets").join("escape.js")).unwrap();
+        }
+
+        let srv = Server::new(test_config(&dir), "noXa", Some(EchoControl::new())).unwrap();
+        let handler = srv.handler();
+        let call = |path: &str| {
+            let h = handler.clone();
+            let path = path.to_owned();
+            async move {
+                let mut req = Request::builder()
+                    .method(Method::GET)
+                    .uri(&path)
+                    .body(Bytes::new())
+                    .unwrap();
+                set_peer_info(
+                    &mut req,
+                    PeerInfo {
+                        remote_addr: "127.0.0.1:4000".into(),
+                        is_tls: true,
+                    },
+                );
+                h(req).await
+            }
+        };
+
+        // /app/../manifest.webmanifest must NOT fall back to serving app_dir/manifest.webmanifest
+        assert_eq!(
+            call("/app/../manifest.webmanifest").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        // Windows drive-letter / colon traversal rejected on all platforms
+        assert_eq!(
+            call("/app/C:/Windows/win.ini").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(call("/app/foo:bar").await.status(), StatusCode::NOT_FOUND);
+
+        // Symlink pointing outside app_dir rejected
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                call("/app/assets/escape.js").await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        // Static asset size limit enforced
+        std::fs::write(dir.join("assets").join("big.js"), vec![b'x'; 2048]).unwrap();
+        srv.set_max_static_asset_bytes(1024);
+        assert_eq!(
+            call("/app/assets/big.js").await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ws_upgrade_enforces_rfc6455_headers() {
+        let dir = temp_app_dir();
+        let (srv, addr) = start_test_server(test_config(&dir), EchoControl::new()).await;
+
+        let send_raw = |raw_req: String| async move {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tcp.read(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+
+        let valid_key = STANDARD.encode([1u8; 16]);
+        // Missing Sec-WebSocket-Version
+        let r = send_raw(format!(
+            "GET /ws HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nOrigin: https://chat.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {valid_key}\r\n\r\n"
+        ))
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400 "), "got {r}");
+
+        // Wrong Sec-WebSocket-Version
+        let r = send_raw(format!(
+            "GET /ws HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nOrigin: https://chat.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: {valid_key}\r\n\r\n"
+        ))
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400 "), "got {r}");
+
+        // Missing Connection: Upgrade
+        let r = send_raw(format!(
+            "GET /ws HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nOrigin: https://chat.example\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {valid_key}\r\n\r\n"
+        ))
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400 "), "got {r}");
+
+        // Invalid Sec-WebSocket-Key (decodes to 4 bytes instead of 16)
+        let bad_key = STANDARD.encode([1u8; 4]);
+        let r = send_raw(format!(
+            "GET /ws HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nOrigin: https://chat.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {bad_key}\r\n\r\n"
+        ))
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400 "), "got {r}");
+
+        // HTTP/1.0 rejected for upgrade
+        let r = send_raw(format!(
+            "GET /ws HTTP/1.0\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nOrigin: https://chat.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {valid_key}\r\n\r\n"
+        ))
+        .await;
+        assert!(r.contains(" 400 "), "got {r}");
+
+        srv.shutdown(Duration::from_secs(2)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn route_auth_and_status_before_body_buffering() {
+        let dir = temp_app_dir();
+        let (srv, addr) = start_test_server(test_config(&dir), EchoControl::new()).await;
+        srv.set_request_read_timeout(Duration::from_millis(200));
+        srv.handle(
+            "POST /api/custom",
+            handler_fn(|req| async move { Response::new(req.into_body()) }),
+        );
+
+        let send_and_read = |raw: Vec<u8>| async move {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(&raw).await.unwrap();
+            let mut buf = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), tcp.read_to_end(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        // POST /app/share with Content-Length > 256 KiB returns 303 immediately without reading body.
+        let r = send_and_read(
+            b"POST /app/share HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nContent-Length: 500000\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 303 "), "got {r}");
+
+        // Plain HTTP through proxy gets 403 immediately (not 408).
+        let r = send_and_read(
+            b"POST /api/custom HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-For: 203.0.113.7\r\nContent-Length: 500000\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403 "), "got {r}");
+
+        // POST /ws gets 405 immediately (not 408).
+        let r = send_and_read(
+            b"POST /ws HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nContent-Length: 500000\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 405 "), "got {r}");
+
+        // Custom POST route with body > 256 KiB returns 413 Payload Too Large.
+        let big_body = vec![b'a'; MAX_REQUEST_BODY_BYTES + 16];
+        let mut req = format!(
+            "POST /api/custom HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n",
+            big_body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&big_body);
+        let r = send_and_read(req).await;
+        assert!(r.starts_with("HTTP/1.1 413 "), "got {r}");
+
+        // Custom POST route with stalled body returns 408 Request Timeout.
+        let r = send_and_read(
+            b"POST /api/custom HTTP/1.1\r\nHost: chat.example\r\nX-Forwarded-Proto: https\r\nContent-Length: 100\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 408 "), "got {r}");
+
+        srv.shutdown(Duration::from_secs(2)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_closes_http_while_ws_disarms_and_receives_shutdown() {
+        let dir = temp_app_dir();
+        let (shutdown_seen_tx, shutdown_seen_rx) = oneshot::channel::<bool>();
+        struct ShutdownSpy {
+            tx: Mutex<Option<oneshot::Sender<bool>>>,
+        }
+        impl ControlServer for ShutdownSpy {
+            fn serve_external_conn(
+                &self,
+                mut conn: WsConn,
+                mut shutdown: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<(), String>> {
+                let tx = self.tx.lock().unwrap().take();
+                Box::pin(async move {
+                    let _ = shutdown.wait_for(|&s| s).await;
+                    if let Some(tx) = tx {
+                        let _ = tx.send(*shutdown.borrow());
+                    }
+                    let _ = conn.close().await;
+                    Ok(())
+                })
+            }
+        }
+        let spy = Arc::new(ShutdownSpy {
+            tx: Mutex::new(Some(shutdown_seen_tx)),
+        });
+        let srv = Arc::new(Server::new(test_config(&dir), "noXa", Some(spy)).unwrap());
+        srv.set_stream_timeouts(Duration::from_millis(120), Duration::from_millis(120));
+        let (addr_tx, addr_rx) = oneshot::channel();
+        let bg = Arc::clone(&srv);
+        tokio::spawn(async move {
+            let _ = bg.start_notifying(Some(addr_tx)).await;
+        });
+        let addr = addr_rx.await.unwrap();
+
+        // Idle raw HTTP connection is cut after idle_timeout.
+        let mut idle_tcp = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), idle_tcp.read(&mut buf))
+            .await
+            .expect("idle HTTP connection was not closed")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // Upgraded WS connection disarms idle timeout and outlives 250ms (> 120ms).
+        let mut ws = dial_ws(addr, "/ws", "https://chat.example", None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // Server::shutdown propagates cancellation to active WS session.
+        srv.shutdown(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), shutdown_seen_rx)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        // Client observes close frame / EOF.
+        let _ = ws.read(&mut buf).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_ip_halts_on_non_utf8_xff() {
+        let dir = temp_app_dir();
+        let srv = Server::new(test_config(&dir), "noXa", Some(EchoControl::new())).unwrap();
+        assert_eq!(
+            srv.client_ip(
+                "127.0.0.1:5555",
+                &[b"203.0.113.7".as_slice(), b"\xff, 127.0.0.2".as_slice()]
+            ),
+            "127.0.0.2".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            srv.client_ip(
+                "127.0.0.1:5555",
+                &[b"203.0.113.7".as_slice(), b"\xff".as_slice()]
+            ),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_routes_head_specificity_and_loopback_bracket_checks() {
+        let dir = temp_app_dir();
+        let srv = Server::new(test_config(&dir), "noXa", Some(EchoControl::new())).unwrap();
+        srv.allow_loopback_origins();
+        assert!(!srv.origin_allowed("http://[localhost]"));
+        assert!(!srv.origin_allowed("http://[127.0.0.1]"));
+        assert!(srv.origin_allowed("http://[::1]"));
+
+        // Register a low-specificity catch-all `/` and a GET custom route.
+        srv.handle(
+            "/",
+            handler_fn(|_| async { Response::new(Bytes::from("catchall")) }),
+        );
+        srv.handle(
+            "GET /api/v1/items/{id}",
+            handler_fn(|_| async { Response::new(Bytes::from("item")) }),
+        );
+        let handler = srv.handler();
+        let call = |method: Method, path: &str| {
+            let h = handler.clone();
+            let path = path.to_owned();
+            async move {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .body(Bytes::new())
+                    .unwrap();
+                set_peer_info(
+                    &mut req,
+                    PeerInfo {
+                        remote_addr: "127.0.0.1:4000".into(),
+                        is_tls: true,
+                    },
+                );
+                h(req).await
+            }
+        };
+
+        // Built-in /api/v1/web/info is more specific than custom `/`.
+        let info_res = call(Method::GET, "/api/v1/web/info").await;
+        assert_eq!(info_res.status(), StatusCode::OK);
+        assert!(
+            std::str::from_utf8(info_res.body())
+                .unwrap()
+                .contains("protocol_version")
+        );
+
+        // Custom GET route also matches HEAD and supports {id} wildcard.
+        assert_eq!(
+            call(Method::GET, "/api/v1/items/42").await.body().as_ref(),
+            b"item"
+        );
+        assert_eq!(
+            call(Method::HEAD, "/api/v1/items/42").await.status(),
+            StatusCode::OK
+        );
+
+        // Unmatched path falls through to custom `/`.
+        assert_eq!(
+            call(Method::GET, "/unknown").await.body().as_ref(),
+            b"catchall"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_config_sets_h2_and_http11_alpn() {
+        let dir = temp_app_dir();
+        let cert_dir = dir.join("certs");
+        let _ = noxa_tlscert::ensure(&cert_dir, None, None, &[]).unwrap();
+        let mut cfg = test_config(&dir);
+        cfg.cert_file = cert_dir.join("cert.pem").to_string_lossy().into_owned();
+        cfg.key_file = cert_dir.join("key.pem").to_string_lossy().into_owned();
+        let tls = build_tls_config(&cfg).unwrap().expect("tls config");
+        assert_eq!(
+            tls.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

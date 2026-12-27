@@ -91,10 +91,17 @@ impl DeliveryState {
             return Err(Error::Cancelled);
         }
 
+        #[derive(Clone, Copy)]
+        enum DeliveredKind {
+            Snapshot,
+            Speaking,
+            Device,
+        }
+
         let mut message;
         let mut digest = [0u8; 32];
         let mut activity = HashSet::new();
-        let is_snapshot = projection.snapshot.is_some();
+        let delivered_kind;
 
         if let Some(snap) = &projection.snapshot {
             let mut snapshot = snapshot_proto(snap, &is_cancelled)?;
@@ -114,6 +121,7 @@ impl DeliveryState {
             if self.known && digest == self.topology && activity == self.activity {
                 return Ok(());
             }
+            delivered_kind = DeliveredKind::Snapshot;
             message = Event {
                 id: String::new(),
                 r#type: EventType::RoleSnapshot as i32,
@@ -129,6 +137,7 @@ impl DeliveryState {
             {
                 return Err(Error::ResponseTooLarge);
             }
+            delivered_kind = DeliveredKind::Speaking;
             message = Event {
                 id: String::new(),
                 r#type: EventType::UserSpeaking as i32,
@@ -140,6 +149,7 @@ impl DeliveryState {
                 })),
             };
         } else if let Some(d) = &projection.device {
+            delivered_kind = DeliveredKind::Device;
             message = Event {
                 id: String::new(),
                 r#type: EventType::DeviceChanged as i32,
@@ -174,17 +184,23 @@ impl DeliveryState {
         deliver(&message).map_err(Error::Deliver)?;
 
         self.sequence = self.sequence.wrapping_add(1);
-        if is_snapshot {
-            self.topology = digest;
-            self.known = true;
-            self.activity = activity;
-        } else if let Some(speaking) = &projection.speaking {
-            let id = sha256(speaking.client_id.as_bytes());
-            if speaking.speaking {
-                self.activity.insert(id);
-            } else {
-                self.activity.remove(&id);
+        match delivered_kind {
+            DeliveredKind::Snapshot => {
+                self.topology = digest;
+                self.known = true;
+                self.activity = activity;
             }
+            DeliveredKind::Speaking => {
+                if let Some(speaking) = &projection.speaking {
+                    let id = sha256(speaking.client_id.as_bytes());
+                    if speaking.speaking {
+                        self.activity.insert(id);
+                    } else {
+                        self.activity.remove(&id);
+                    }
+                }
+            }
+            DeliveredKind::Device => {}
         }
         Ok(())
     }
@@ -464,5 +480,80 @@ mod tests {
             state.send_at(&proj, false, 1, || true, |_| Ok::<(), &str>(())),
             Err(Error::Cancelled)
         );
+    }
+
+    #[test]
+    fn device_event_with_unwanted_speaking_does_not_mutate_activity() {
+        let mut state = DeliveryState::new();
+        let mut sent = Vec::new();
+        let initial = IntegrationEvent {
+            snapshot: Some(sample_snapshot(false, "Lobby")),
+            ..Default::default()
+        };
+        state
+            .send_at(
+                &initial,
+                false,
+                1000,
+                || false,
+                |ev| {
+                    sent.push(ev.clone());
+                    Ok::<(), &str>(())
+                },
+            )
+            .unwrap();
+        assert_eq!(sent.len(), 1);
+
+        // Both speaking and device are populated, but want_speaking is false:
+        // only DeviceChanged is delivered and activity baseline must stay unchanged.
+        let combined = IntegrationEvent {
+            speaking: Some(IntegrationSpeaking {
+                client_id: "c1".into(),
+                channel_id: 2,
+                speaking: true,
+            }),
+            device: Some(IntegrationDevice {
+                action: "linked".into(),
+                unique_id: "u1".into(),
+                device_id: "d1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state
+            .send_at(
+                &combined,
+                false,
+                1001,
+                || false,
+                |ev| {
+                    sent.push(ev.clone());
+                    Ok::<(), &str>(())
+                },
+            )
+            .unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].r#type, EventType::DeviceChanged as i32);
+
+        // Because activity was NOT updated to include c1, a snapshot with c1
+        // speaking must NOT be suppressed.
+        let after = IntegrationEvent {
+            snapshot: Some(sample_snapshot(true, "Lobby")),
+            ..Default::default()
+        };
+        state
+            .send_at(
+                &after,
+                false,
+                1002,
+                || false,
+                |ev| {
+                    sent.push(ev.clone());
+                    Ok::<(), &str>(())
+                },
+            )
+            .unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2].r#type, EventType::RoleSnapshot as i32);
     }
 }
