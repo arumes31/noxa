@@ -137,6 +137,10 @@ mod go_time_rfc3339 {
         if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
             return None;
         }
+        let days = days_from_civil(year, month, day);
+        if civil_from_days(days) != (year, month, day) {
+            return None;
+        }
         let (hms, frac) = match time.split_once('.') {
             Some((h, f)) => (h, Some(f)),
             None => (time, None),
