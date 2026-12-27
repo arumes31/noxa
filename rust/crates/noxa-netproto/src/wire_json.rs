@@ -21,7 +21,7 @@ use noxa_gocompat_time::Time;
 use noxa_olmdir::{Bundle, Key, Reset};
 use noxa_traffic::{Counts, Summary};
 
-use crate::devices::decode_go_bytes;
+use crate::devices::decode_go_base64_str;
 use crate::{Frame, MessageType};
 
 /// Error returned by [`encode`], [`decode`], and [`decode_into`].
@@ -358,12 +358,26 @@ pub(crate) fn decode_bytes(slot: &mut Vec<u8>, src: &[u8]) -> Result<(), String>
             slot.clear();
             Ok(())
         }
-        Shape::String(_) => {
-            *slot = decode_go_bytes(src)
+        Shape::String(s) => {
+            *slot = decode_go_base64_str(&s)
                 .map_err(|_| "json: cannot unmarshal into []byte".to_string())?;
             Ok(())
         }
-        Shape::Array(_) => slot.wire_decode(src),
+        Shape::Array(items) => {
+            if items.is_empty() {
+                slot.clear();
+                return Ok(());
+            }
+            if items.len() > slot.len() {
+                slot.resize_with(items.len(), u8::default);
+            } else {
+                slot.truncate(items.len());
+            }
+            for (dst, raw) in slot.iter_mut().zip(items) {
+                dst.wire_decode(raw)?;
+            }
+            Ok(())
+        }
         _ => Err("json: cannot unmarshal into []byte".into()),
     }
 }

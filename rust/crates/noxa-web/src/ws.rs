@@ -52,6 +52,7 @@ pub struct WsConn {
     read_pos: usize,
     in_fragment: bool,
     eof: bool,
+    #[cfg(test)]
     now: Box<dyn Fn() -> Instant + Send>,
 }
 
@@ -72,7 +73,19 @@ impl WsConn {
             read_pos: 0,
             in_fragment: false,
             eof: false,
+            #[cfg(test)]
             now: Box::new(Instant::now),
+        }
+    }
+
+    fn current_instant(&self) -> Instant {
+        #[cfg(test)]
+        {
+            (self.now)()
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
         }
     }
 
@@ -204,7 +217,7 @@ impl WsConn {
                 }
                 // Ping -> Pong (payload already bounded to <= 125 bytes by read_frame_raw)
                 0x9 => {
-                    let now = (self.now)();
+                    let now = self.current_instant();
                     let spaced_keepalive = last_ping.is_some_and(|prev| {
                         now.saturating_duration_since(prev) >= KEEPALIVE_PING_MIN_INTERVAL
                     });

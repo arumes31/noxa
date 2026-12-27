@@ -50,12 +50,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-deny
-          key: ${{ runner.os }}-${{ env.ImageOS }}-cargo-deny-${{ env.CARGO_DENY_VERSION }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}-cargo-deny-${{ env.CARGO_DENY_VERSION }}
       - name: Install cargo-deny
         if: steps.deny-tool.outputs.cache-hit != 'true'
-        run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+        run: cargo install cargo-deny --version "=$CARGO_DENY_VERSION" --locked
       - name: Check advisories, licenses, bans, and sources
-        run: cargo deny check
+        run: cargo deny --locked check
 
   parity:
     name: Parity with the Go original

@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1770,6 +1771,7 @@ func verifyDir(dir string) error {
 				missing = append(missing, name)
 			}
 		}
+		sort.Strings(missing)
 		return fmt.Errorf("verified %d distinct cases, expected %d (missing: %s)", len(seen), len(byName), strings.Join(missing, ", "))
 	}
 	return nil
