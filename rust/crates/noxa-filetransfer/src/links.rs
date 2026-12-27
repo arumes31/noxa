@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,7 +22,7 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt as _;
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
 use crate::authorization::{AccessGuard, Principal, RequestContext};
 use crate::error::Error;
@@ -45,10 +45,14 @@ pub const LINK_WRITE_GRACE: Duration = Duration::from_secs(5 * 60);
 /// Minimum sustained reader throughput assumed when sizing write deadlines (64 KiB/s).
 pub const LINK_MIN_READ_RATE: u64 = 64 << 10;
 
+/// Per-chunk write timeout for guarded link downloads (5 seconds, matching
+/// Go's `linkResponseWriter.write`).
+const LINK_GUARDED_CHUNK_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Body chunk size for guarded link streaming (32 KiB, matching Go's `io.Copy`).
 const LINK_BODY_CHUNK_SIZE: usize = 32 * 1024;
 
-/// Bounded in-flight chunk queue depth per streaming download response.
+/// Bounded in-flight chunk queue depth per unguarded streaming download response.
 const LINK_STREAM_BUFFER_CHUNKS: usize = 2;
 
 /// Clock override for deterministic link expiry tests.
@@ -72,9 +76,10 @@ enum LinkBodyKind {
     Stream {
         rx: mpsc::Receiver<Result<Bytes, Error>>,
         cancel_rx: watch::Receiver<bool>,
+        timed_out: Arc<AtomicBool>,
+        done_tx: Option<oneshot::Sender<()>>,
         remaining: u64,
         failed: bool,
-        _guard: Arc<ActiveLinkGuard>,
     },
 }
 
@@ -123,33 +128,52 @@ impl Body for LinkBody {
             LinkBodyKind::Stream {
                 rx,
                 cancel_rx,
+                timed_out,
+                done_tx,
                 remaining,
                 failed,
-                ..
             } => {
                 if *failed {
                     return Poll::Ready(None);
                 }
                 if *remaining > 0 && *cancel_rx.borrow() {
                     *failed = true;
+                    let _ = done_tx.take();
                     return Poll::Ready(Some(Err(Error::AccessRevoked)));
+                }
+                if *remaining > 0 && timed_out.load(Ordering::SeqCst) {
+                    *failed = true;
+                    let _ = done_tx.take();
+                    return Poll::Ready(Some(Err(Error::Interrupted(
+                        "download write deadline exceeded".into(),
+                    ))));
                 }
                 match rx.poll_recv(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Some(Ok(chunk))) => {
                         *remaining = remaining.saturating_sub(chunk.len() as u64);
+                        if *remaining == 0 {
+                            let _ = done_tx.take();
+                        }
                         Poll::Ready(Some(Ok(Frame::data(chunk))))
                     }
                     Poll::Ready(Some(Err(err))) => {
                         *failed = true;
+                        let _ = done_tx.take();
                         Poll::Ready(Some(Err(err)))
                     }
                     Poll::Ready(None) => {
+                        let _ = done_tx.take();
                         if *remaining > 0 {
                             *failed = true;
-                            Poll::Ready(Some(Err(Error::Interrupted(
-                                "download stream ended early".into(),
-                            ))))
+                            let err = if *cancel_rx.borrow() {
+                                Error::AccessRevoked
+                            } else if timed_out.load(Ordering::SeqCst) {
+                                Error::Interrupted("download write deadline exceeded".into())
+                            } else {
+                                Error::Interrupted("download stream ended early".into())
+                            };
+                            Poll::Ready(Some(Err(err)))
                         } else {
                             Poll::Ready(None)
                         }
@@ -201,6 +225,7 @@ struct LinkState {
     max_links: usize,
     now: LinkClock,
     new_token: TokenGenerator,
+    write_deadline_override: Option<Duration>,
     revoked_channels: HashSet<String>,
     active: HashMap<u64, ActiveLinkHandle>,
     serving: HashMap<String, usize>,
@@ -227,6 +252,7 @@ impl LinkRegistry {
                 max_links: MAX_ACTIVE_LINKS,
                 now: Arc::new(SystemTime::now),
                 new_token: Arc::new(|| random_hex(LINK_TOKEN_BYTES)),
+                write_deadline_override: None,
                 revoked_channels: HashSet::new(),
                 active: HashMap::new(),
                 serving: HashMap::new(),
@@ -258,6 +284,15 @@ impl LinkRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .new_token = generator;
+    }
+
+    /// Overrides the per-download write deadline (used by tests to exercise
+    /// stalled-client timeouts without waiting for [`LINK_WRITE_GRACE`]).
+    pub fn set_write_deadline(&self, timeout: Option<Duration>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_deadline_override = timeout;
     }
 
     /// Returns the number of currently registered links (for tests/metrics).
@@ -458,10 +493,79 @@ impl LinkRegistry {
             .await
     }
 
+    /// Authorizes one pre-reserved chunk under both the `AccessGuard` policy
+    /// lease and `delivery_mu.read()` barrier, sending the chunk immediately
+    /// without blocking while both guards are held.
+    async fn deliver_guarded_chunk(
+        &self,
+        token: &str,
+        entry: &LinkEntry,
+        guard: &Arc<dyn AccessGuard>,
+        cancel_rx: &watch::Receiver<bool>,
+        permit: mpsc::OwnedPermit<Result<Bytes, Error>>,
+        chunk: Bytes,
+    ) -> Result<(), Error> {
+        let pending = Arc::new(Mutex::new(Some((permit, chunk))));
+        let Some(ref principal) = entry.principal else {
+            if let Some((p, _)) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                p.send(Err(Error::AccessRevoked));
+            }
+            return Err(Error::AccessRevoked);
+        };
+        let ctx = RequestContext::new().with_transfer_folder(entry.folder.clone());
+        let token_owned = token.to_owned();
+        let cancel_check = cancel_rx.clone();
+        let pending_cb = Arc::clone(&pending);
+        let res = guard
+            .authorize(
+                ctx,
+                principal.clone(),
+                entry.scope,
+                "download",
+                Box::new(move |_| {
+                    Box::pin(async move {
+                        let _delivery_read = self.delivery_mu.read().await;
+                        if *cancel_check.borrow() || !self.contains_token(&token_owned) {
+                            return Err(Error::AccessRevoked);
+                        }
+                        if let Some((p, data)) =
+                            pending_cb.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            p.send(Ok(data));
+                        }
+                        Ok(())
+                    })
+                }),
+            )
+            .await;
+        if let Err(err) = res {
+            if let Some((p, _)) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                p.send(Err(Error::AccessRevoked));
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Computes the sized write deadline for serving `file_size` bytes.
     #[must_use]
     pub fn write_deadline_for_size(file_size: u64) -> Duration {
         LINK_WRITE_GRACE + Duration::from_secs(file_size / LINK_MIN_READ_RATE)
+    }
+
+    fn effective_write_deadlines(&self, len: u64) -> (Duration, Duration) {
+        let override_dur = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_deadline_override;
+        match override_dur {
+            Some(d) => (d, d),
+            None => (
+                Self::write_deadline_for_size(len),
+                LINK_GUARDED_CHUNK_WRITE_TIMEOUT,
+            ),
+        }
     }
 
     /// Serves `GET /dl/<token>` as a true streaming [`LinkBody`] response with
@@ -517,25 +621,9 @@ impl LinkRegistry {
             content_type,
         } = opened;
 
-        // Parse optional Range header (`bytes=start-end`).
-        let (status, start, len) = match parse_range_header(req.headers(), total_size) {
-            RangeParse::None => (StatusCode::OK, 0, total_size),
-            RangeParse::Valid(s, e) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1),
-            RangeParse::Unsatisfiable => {
-                let mut res = text_response(
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    "invalid range\n",
-                    base_headers,
-                );
-                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
-                    res.headers_mut().insert(CONTENT_RANGE, v);
-                }
-                return res;
-            }
-        };
-
-        // Check AccessGuard before committing headers so denied links never leak
-        // Content-Disposition, Content-Type, or Last-Modified metadata.
+        // Authorize and check cancellation BEFORE parsing Range headers so
+        // denied or revoked links never leak total file size via 416
+        // Content-Range or Content-Disposition/Last-Modified metadata.
         if let Some(ref guard) = guard_opt
             && self
                 .check_link_access(&token_owned, &entry, guard)
@@ -555,6 +643,23 @@ impl LinkRegistry {
                 base_headers,
             );
         }
+
+        // Parse optional Range header (`bytes=start-end`).
+        let (status, start, len) = match parse_range_header(req.headers(), total_size) {
+            RangeParse::None => (StatusCode::OK, 0, total_size),
+            RangeParse::Valid(s, e) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1),
+            RangeParse::Unsatisfiable => {
+                let mut res = text_response(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "invalid range\n",
+                    base_headers,
+                );
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                    res.headers_mut().insert(CONTENT_RANGE, v);
+                }
+                return res;
+            }
+        };
 
         let file =
             match tokio::task::spawn_blocking(move || -> Result<std::fs::File, std::io::Error> {
@@ -579,22 +684,38 @@ impl LinkRegistry {
             drop(active_guard);
             LinkBody::empty()
         } else {
-            let (tx, rx) = mpsc::channel::<Result<Bytes, Error>>(LINK_STREAM_BUFFER_CHUNKS);
-            let shared_guard = Arc::new(active_guard);
-            let body_guard = Arc::clone(&shared_guard);
+            let buffer_chunks = if guard_opt.is_some() {
+                1
+            } else {
+                LINK_STREAM_BUFFER_CHUNKS
+            };
+            let (tx, rx) = mpsc::channel::<Result<Bytes, Error>>(buffer_chunks);
+            let (done_tx, mut done_rx) = oneshot::channel::<()>();
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let timed_out_prod = Arc::clone(&timed_out);
             let body_cancel = cancel_rx.clone();
             let registry = Arc::clone(self);
             let entry_stream = entry.clone();
             let token_stream = token_owned;
+            let (total_timeout, chunk_timeout) = self.effective_write_deadlines(len);
 
             tokio::spawn(async move {
-                let _guard = shared_guard;
+                // Producer exclusively owns `active_guard` and `file` so a
+                // stalled consumer that never polls or drops `LinkBody` cannot
+                // pin them past the write deadline.
+                let _guard = active_guard;
                 let mut file = tokio::fs::File::from_std(file);
                 let mut cancel_rx = cancel_rx;
                 let mut remaining = len;
                 let mut buf = vec![0u8; LINK_BODY_CHUNK_SIZE];
+                let transfer_deadline = tokio::time::Instant::now() + total_timeout;
 
                 while remaining > 0 {
+                    let wait_deadline = if guard_opt.is_some() {
+                        (tokio::time::Instant::now() + chunk_timeout).min(transfer_deadline)
+                    } else {
+                        transfer_deadline
+                    };
                     let permit = tokio::select! {
                         biased;
                         _ = tx.closed() => return,
@@ -602,7 +723,14 @@ impl LinkRegistry {
                             let _ = tx.try_send(Err(Error::AccessRevoked));
                             return;
                         }
-                        res = tx.reserve() => match res {
+                        _ = tokio::time::sleep_until(wait_deadline) => {
+                            timed_out_prod.store(true, Ordering::SeqCst);
+                            let _ = tx.try_send(Err(Error::Interrupted(
+                                "download write deadline exceeded".into(),
+                            )));
+                            return;
+                        }
+                        res = tx.clone().reserve_owned() => match res {
                             Ok(p) => p,
                             Err(_) => return,
                         }
@@ -613,19 +741,6 @@ impl LinkRegistry {
                         return;
                     }
 
-                    if let Some(ref guard) = guard_opt {
-                        let auth = tokio::select! {
-                            biased;
-                            _ = tx.closed() => return,
-                            _ = wait_true(&mut cancel_rx) => Err(Error::AccessRevoked),
-                            res = registry.check_link_access(&token_stream, &entry_stream, guard) => res,
-                        };
-                        if let Err(err) = auth {
-                            permit.send(Err(err));
-                            return;
-                        }
-                    }
-
                     let want = usize::try_from(remaining)
                         .unwrap_or(buf.len())
                         .min(buf.len());
@@ -634,6 +749,13 @@ impl LinkRegistry {
                         _ = tx.closed() => return,
                         _ = wait_true(&mut cancel_rx) => {
                             permit.send(Err(Error::AccessRevoked));
+                            return;
+                        }
+                        _ = tokio::time::sleep_until(transfer_deadline) => {
+                            timed_out_prod.store(true, Ordering::SeqCst);
+                            permit.send(Err(Error::Interrupted(
+                                "download write deadline exceeded".into(),
+                            )));
                             return;
                         }
                         res = file.read(&mut buf[..want]) => res,
@@ -652,13 +774,62 @@ impl LinkRegistry {
                         }
                     };
 
-                    if *cancel_rx.borrow() {
-                        permit.send(Err(Error::AccessRevoked));
-                        return;
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    if let Some(ref guard) = guard_opt {
+                        let auth_deadline =
+                            (tokio::time::Instant::now() + chunk_timeout).min(transfer_deadline);
+                        let cancel_check = cancel_rx.clone();
+                        let delivered = tokio::select! {
+                            biased;
+                            _ = tx.closed() => return,
+                            _ = wait_true(&mut cancel_rx) => {
+                                return;
+                            }
+                            _ = tokio::time::sleep_until(auth_deadline) => {
+                                timed_out_prod.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                            res = registry.deliver_guarded_chunk(
+                                &token_stream,
+                                &entry_stream,
+                                guard,
+                                &cancel_check,
+                                permit,
+                                chunk,
+                            ) => res,
+                        };
+                        if delivered.is_err() {
+                            return;
+                        }
+                    } else {
+                        let _delivery_read = registry.delivery_mu.read().await;
+                        if *cancel_rx.borrow() {
+                            permit.send(Err(Error::AccessRevoked));
+                            return;
+                        }
+                        permit.send(Ok(chunk));
                     }
 
-                    permit.send(Ok(Bytes::copy_from_slice(&buf[..n])));
                     remaining -= n as u64;
+                }
+
+                // Close file handle once EOF is buffered, but keep ActiveLinkGuard
+                // registered until the consumer drains the final buffered chunk,
+                // drops the body, is revoked, or exceeds the write deadline.
+                drop(file);
+                let final_deadline = if guard_opt.is_some() {
+                    (tokio::time::Instant::now() + chunk_timeout).min(transfer_deadline)
+                } else {
+                    transfer_deadline
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut done_rx => {}
+                    _ = tx.closed() => {}
+                    _ = wait_true(&mut cancel_rx) => {}
+                    _ = tokio::time::sleep_until(final_deadline) => {
+                        timed_out_prod.store(true, Ordering::SeqCst);
+                    }
                 }
             });
 
@@ -666,9 +837,10 @@ impl LinkRegistry {
                 kind: LinkBodyKind::Stream {
                     rx,
                     cancel_rx: body_cancel,
+                    timed_out,
+                    done_tx: Some(done_tx),
                     remaining: len,
                     failed: false,
-                    _guard: body_guard,
                 },
             }
         };

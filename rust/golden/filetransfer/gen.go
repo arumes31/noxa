@@ -208,9 +208,9 @@ func main() {
 
 	// Quota math including int64 overflow boundary
 	for _, tc := range []struct {
-		label      string
-		used, lim  int64
-		size       int64
+		label     string
+		used, lim int64
+		size      int64
 	}{
 		{"unlimited", 1000, 0, math.MaxInt64},
 		{"exact_fit", 512, 1024, 512},

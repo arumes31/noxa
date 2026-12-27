@@ -572,7 +572,6 @@ impl BlobRoot {
         }
         match self.dir.rename(old_path, &self.dir, new_path) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(rename_err) => self.copy_blob_and_remove(old_path, new_path, &rename_err),
         }
     }
@@ -605,7 +604,12 @@ impl BlobRoot {
         }
         drop(dst);
         drop(src);
-        let _ = self.dir.remove_file(old_path);
+        if let Err(e) = self.dir.remove_file(old_path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            let _ = self.dir.remove_file(new_path);
+            return Err(Error::Io(e));
+        }
         Ok(())
     }
 
@@ -672,5 +676,99 @@ fn create_dir_all_0700(path: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(label: &str) -> (std::path::PathBuf, BlobRoot) {
+        let path = std::env::temp_dir().join(format!(
+            "noxa-fs-confined-{label}-{}-{}",
+            std::process::id(),
+            random_hex(6).unwrap()
+        ));
+        let root = BlobRoot::open_or_create(&path).unwrap();
+        (path, root)
+    }
+
+    #[test]
+    fn move_blob_errors_when_destination_parent_missing() {
+        let (dir, root) = temp_root("missing-dst-parent");
+        root.mkdir_all("7").unwrap();
+        fs::write(dir.join("7/src.txt"), b"payload").unwrap();
+
+        let err = root
+            .move_blob("7/src.txt", "7/no_such_dir/dst.txt")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound),
+            "expected NotFound error for missing destination parent, got: {err}"
+        );
+        // Source must remain intact when destination parent is missing.
+        assert!(dir.join("7/src.txt").exists());
+        // Missing source is still treated as a no-op Ok(()).
+        root.move_blob("7/absent.txt", "7/no_such_dir/dst.txt")
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_blob_and_remove_succeeds_and_removes_source() {
+        let (dir, root) = temp_root("copy-fallback");
+        root.mkdir_all("7").unwrap();
+        root.mkdir_all("8").unwrap();
+        fs::write(dir.join("7/a.bin"), b"cross-dev-content").unwrap();
+
+        let fake_exdev = io::Error::other("simulated EXDEV");
+        root.copy_blob_and_remove("7/a.bin", "8/b.bin", &fake_exdev)
+            .unwrap();
+        assert!(!dir.join("7/a.bin").exists());
+        assert_eq!(fs::read(dir.join("8/b.bin")).unwrap(), b"cross-dev-content");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_blob_and_remove_propagates_source_unlink_error_and_cleans_destination() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, root) = temp_root("unlink-err");
+        root.mkdir_all("7/locked").unwrap();
+        root.mkdir_all("8").unwrap();
+        fs::write(dir.join("7/locked/a.bin"), b"immutable-dir").unwrap();
+
+        // Make source directory read+execute only so unlinking `a.bin` fails
+        // for non-root users; skip assertion if running as root (UID 0).
+        let locked_dir = dir.join("7/locked");
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let probe_unlink_allowed = fs::remove_file(dir.join("7/locked/nonexistent"))
+            .err()
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound);
+        let is_root = fs::File::create(locked_dir.join(".root_check")).is_ok();
+        if is_root {
+            let _ = fs::remove_file(locked_dir.join(".root_check"));
+        } else if probe_unlink_allowed {
+            let fake_exdev = io::Error::other("simulated EXDEV");
+            let err = root
+                .copy_blob_and_remove("7/locked/a.bin", "8/b.bin", &fake_exdev)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Io(_)),
+                "expected IO error on source unlink failure, got {err}"
+            );
+            assert!(
+                !dir.join("8/b.bin").exists(),
+                "copied destination must be cleaned up when removing source fails"
+            );
+            assert!(dir.join("7/locked/a.bin").exists());
+        }
+
+        let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

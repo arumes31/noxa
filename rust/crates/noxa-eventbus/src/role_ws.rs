@@ -142,6 +142,14 @@ pub fn role_ws_types(types: &[String]) -> Result<(bool, bool), &'static str> {
     Ok((speaking, devices))
 }
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Runs one upgraded roles-v1 WebSocket event stream until disconnect,
 /// lifetime expiry, dropped-event resync, cancellation, or write failure.
 ///
@@ -157,6 +165,34 @@ pub async fn serve_role_stream<S>(
     speaking: bool,
     devices: bool,
     lifetime: Duration,
+    shutdown: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_role_stream_with_interval(
+        stream,
+        bus,
+        backend,
+        principal,
+        speaking,
+        devices,
+        lifetime,
+        Duration::from_secs(1),
+        shutdown,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_role_stream_with_interval<S>(
+    stream: S,
+    bus: Bus,
+    backend: Arc<dyn RoleBackend>,
+    principal: IntegrationPrincipal,
+    speaking: bool,
+    devices: bool,
+    lifetime: Duration,
+    snapshot_interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -228,6 +264,7 @@ pub async fn serve_role_stream<S>(
         cancelled_reader.store(true, Ordering::SeqCst);
         let _ = peer_tx.send(true);
     });
+    let _reader_abort = AbortOnDrop(reader_task.abort_handle());
 
     let mut types = vec![
         "user_joined",
@@ -271,9 +308,14 @@ pub async fn serve_role_stream<S>(
         )
         .await?;
 
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        let mut ticker = tokio::time::interval(snapshot_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await; // consume immediate first tick
+
+        enum NextItem {
+            Tick,
+            Event(Option<Event>),
+        }
 
         loop {
             if sub.dropped() != 0 {
@@ -282,7 +324,10 @@ pub async fn serve_role_stream<S>(
             if cancelled.load(Ordering::SeqCst) || *shutdown.borrow() || *peer_rx.borrow() {
                 return Err(RoleBackendError::Cancelled);
             }
-            tokio::select! {
+            // Keep cancellation/lifetime branches strictly highest priority while
+            // selecting fairly between periodic snapshot ticks and queued bus
+            // events so an overdue Skip tick can never starve bus delivery.
+            let next = tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => {
                     cancelled.store(true, Ordering::SeqCst);
@@ -296,7 +341,15 @@ pub async fn serve_role_stream<S>(
                     cancelled.store(true, Ordering::SeqCst);
                     return Err(RoleBackendError::Cancelled);
                 }
-                _ = ticker.tick() => {
+                work = async {
+                    tokio::select! {
+                        _ = ticker.tick() => NextItem::Tick,
+                        maybe_event = sub.recv() => NextItem::Event(maybe_event),
+                    }
+                } => work,
+            };
+            match next {
+                NextItem::Tick => {
                     deliver_snapshot(
                         &backend,
                         &principal,
@@ -310,7 +363,7 @@ pub async fn serve_role_stream<S>(
                     )
                     .await?;
                 }
-                maybe_event = sub.recv() => {
+                NextItem::Event(maybe_event) => {
                     let Some(event) = maybe_event else {
                         return Err(RoleBackendError::Cancelled);
                     };
@@ -525,4 +578,294 @@ async fn send_projection<W: AsyncWrite + Unpin + Send + 'static>(
 
 async fn wait_true(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&v| v).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll};
+
+    use noxa_broadcast::{ChannelNode, TreeSnapshot};
+    use noxa_state::Channel;
+    use tokio::io::ReadBuf;
+    use tokio::sync::{Notify, oneshot};
+
+    use super::*;
+
+    struct SlowSnapshotBackend {
+        snapshot_sleep: Duration,
+        snapshot_calls: AtomicUsize,
+        event_calls: AtomicUsize,
+        event_delivered: Arc<Notify>,
+    }
+
+    impl RoleBackend for SlowSnapshotBackend {
+        fn role_integrations_enabled(&self) -> bool {
+            true
+        }
+
+        fn authenticate_integration<'a>(
+            &'a self,
+            _unique_id: &'a str,
+            _password: &'a str,
+            _remote_ip: &'a str,
+        ) -> BoxFuture<'a, Result<IntegrationPrincipal, RoleBackendError>> {
+            Box::pin(async { Ok(IntegrationPrincipal::default()) })
+        }
+
+        fn with_integration_snapshot<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            deliver: SnapshotDeliver<'a>,
+        ) -> BoxFuture<'a, Result<(), RoleBackendError>> {
+            let sleep_for = self.snapshot_sleep;
+            let count = self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if count > 0 {
+                    tokio::time::sleep(sleep_for).await;
+                }
+                let snap = TreeSnapshot {
+                    root_channels: vec![ChannelNode {
+                        channel: Channel {
+                            channel_id: 1,
+                            name: "Lobby".into(),
+                            ..Channel::default()
+                        },
+                        ..ChannelNode::default()
+                    }],
+                    ..TreeSnapshot::default()
+                };
+                deliver(&snap).await
+            })
+        }
+
+        fn with_integration_event<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            _event: &'a Event,
+            deliver: EventDeliver<'a>,
+        ) -> BoxFuture<'a, Result<(), RoleBackendError>> {
+            let n = self.event_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let notify = Arc::clone(&self.event_delivered);
+            Box::pin(async move {
+                let ev = IntegrationEvent {
+                    snapshot: Some(TreeSnapshot {
+                        root_channels: vec![ChannelNode {
+                            channel: Channel {
+                                channel_id: 1,
+                                name: format!("Event-{n}"),
+                                ..Channel::default()
+                            },
+                            ..ChannelNode::default()
+                        }],
+                        ..TreeSnapshot::default()
+                    }),
+                    ..IntegrationEvent::default()
+                };
+                let res = deliver(&ev).await;
+                notify.notify_waiters();
+                res
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn overdue_snapshot_ticks_do_not_starve_queued_bus_events() {
+        let bus = Bus::new();
+        let delivered = Arc::new(Notify::new());
+        let backend = Arc::new(SlowSnapshotBackend {
+            snapshot_sleep: Duration::from_millis(60),
+            snapshot_calls: AtomicUsize::new(0),
+            event_calls: AtomicUsize::new(0),
+            event_delivered: Arc::clone(&delivered),
+        });
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Snapshot interval (15ms) < snapshot callback duration (60ms), so
+        // every tick is immediately overdue when returning to the select loop.
+        let srv_backend: Arc<dyn RoleBackend> = Arc::clone(&backend) as Arc<dyn RoleBackend>;
+        let srv_bus = bus.clone();
+        let stream_task = tokio::spawn(async move {
+            serve_role_stream_with_interval(
+                server,
+                srv_bus,
+                srv_backend,
+                IntegrationPrincipal::default(),
+                false,
+                false,
+                Duration::from_secs(10),
+                Duration::from_millis(15),
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        // Drain the initial snapshot frame.
+        let initial = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_ws_frame(&mut client, false, MAX_MESSAGE_BYTES),
+        )
+        .await
+        .expect("timed out waiting for initial snapshot")
+        .unwrap()
+        .unwrap();
+        assert_eq!(initial.1, 0x1);
+
+        // Wait until at least one slow snapshot tick has started (making the
+        // interval permanently overdue), then publish a bus event.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        bus.publish("user_joined", br#"{"id":1}"#);
+
+        // Fair selection guarantees the queued event is delivered promptly even
+        // though ticker.tick() is always immediately ready.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = read_ws_frame(&mut client, false, MAX_MESSAGE_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let text = String::from_utf8(frame.2).unwrap();
+                if text.contains("Event-1") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("queued bus event was starved by overdue snapshot ticks");
+
+        assert!(backend.event_calls.load(Ordering::SeqCst) >= 1);
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream_task).await;
+    }
+
+    struct TrackedStream {
+        inner: tokio::io::DuplexStream,
+        dropped_tx: Option<oneshot::Sender<()>>,
+    }
+
+    impl Drop for TrackedStream {
+        fn drop(&mut self) {
+            if let Some(tx) = self.dropped_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl AsyncRead for TrackedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for TrackedStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct BlockingSnapshotBackend {
+        entered: Arc<Notify>,
+        gate: Arc<Notify>,
+    }
+
+    impl RoleBackend for BlockingSnapshotBackend {
+        fn role_integrations_enabled(&self) -> bool {
+            true
+        }
+
+        fn authenticate_integration<'a>(
+            &'a self,
+            _unique_id: &'a str,
+            _password: &'a str,
+            _remote_ip: &'a str,
+        ) -> BoxFuture<'a, Result<IntegrationPrincipal, RoleBackendError>> {
+            Box::pin(async { Ok(IntegrationPrincipal::default()) })
+        }
+
+        fn with_integration_snapshot<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            _deliver: SnapshotDeliver<'a>,
+        ) -> BoxFuture<'a, Result<(), RoleBackendError>> {
+            let entered = Arc::clone(&self.entered);
+            let gate = Arc::clone(&self.gate);
+            Box::pin(async move {
+                entered.notify_waiters();
+                gate.notified().await;
+                Ok(())
+            })
+        }
+
+        fn with_integration_event<'a>(
+            &'a self,
+            _principal: &'a IntegrationPrincipal,
+            _event: &'a Event,
+            _deliver: EventDeliver<'a>,
+        ) -> BoxFuture<'a, Result<(), RoleBackendError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_serve_role_stream_aborts_reader_task_and_releases_socket() {
+        let bus = Bus::new();
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let backend: Arc<dyn RoleBackend> = Arc::new(BlockingSnapshotBackend {
+            entered: Arc::clone(&entered),
+            gate,
+        });
+        let (_client, server_inner) = tokio::io::duplex(4096);
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let tracked = TrackedStream {
+            inner: server_inner,
+            dropped_tx: Some(dropped_tx),
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let fut = serve_role_stream(
+            tracked,
+            bus,
+            backend,
+            IntegrationPrincipal::default(),
+            false,
+            false,
+            Duration::from_secs(30),
+            shutdown_rx,
+        );
+        let mut pinned = Box::pin(fut);
+
+        // Drive future until `reader_task` is spawned and initial snapshot blocks.
+        tokio::select! {
+            _ = &mut pinned => panic!("stream exited unexpectedly"),
+            _ = entered.notified() => {}
+        }
+
+        // Drop the `serve_role_stream` future early without closing `_client`.
+        // `AbortOnDrop` must abort `reader_task` so `TrackedStream` drops promptly.
+        drop(pinned);
+
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("reader_task leaked socket after serve_role_stream was dropped")
+            .unwrap();
+    }
 }

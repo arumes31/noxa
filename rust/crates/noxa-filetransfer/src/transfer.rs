@@ -19,7 +19,7 @@ use crate::authorization::RequestContext;
 use crate::error::Error;
 use crate::fs_confined::{
     BlobRoot, ENCRYPTED_NAME_LEN, ENCRYPTED_SUFFIX, LEGACY_PARTIAL_PREFIX, MAX_FILE_VERSIONS,
-    blob_path, hex_encode, is_encrypted_attachment, random_hex, rel_parent,
+    blob_path, hex_encode, is_encrypted_attachment, random_hex, rel_parent, split_blob_path,
 };
 use crate::protocol::{
     CHUNK_SIZE, DigestMsg, FRAME_CHUNK, FRAME_DIGEST, FRAME_INIT, INIT_FRAME_LIMIT, InitMsg,
@@ -446,6 +446,7 @@ impl<S: FileStore> Server<S> {
                                     &final_fin,
                                     received,
                                     &sum_fin,
+                                    resumable,
                                     &cancel_fin,
                                 )
                                 .await
@@ -561,6 +562,11 @@ impl<S: FileStore> Server<S> {
         if self.channel_deleted(channel_id) {
             return Err(Error::ChannelDeleted(None));
         }
+        if let Some((folder, _)) = split_blob_path(channel_id, path)
+            && self.is_folder_deleting(channel_id, &folder)
+        {
+            return Err(Error::other("folder is being deleted"));
+        }
         let parent = rel_parent(path).to_owned();
         let root_mk = Arc::clone(root);
         tokio::task::spawn_blocking(move || {
@@ -576,194 +582,275 @@ impl<S: FileStore> Server<S> {
     /// Finalizes a verified upload under `file_ops_mu`: ownership check, `.vcx`
     /// content-digest validation, commit-time quota check, identical re-upload
     /// fast path, alias check, atomic `.v1..v3` version rotation with rollback,
-    /// SHA-256 hard-link deduplication, and `files` table upsert.
+    /// SHA-256 hard-link deduplication, and bounded `files` table upsert.
+    ///
+    /// Runs the critical finalization section in a dedicated spawned task so
+    /// cancelling or dropping an outer `serve_external_conn` future mid-commit
+    /// always finishes either a full commit or a clean `undo_rotation` rollback
+    /// and releases `file_ops_mu`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finalize_upload(
-        &self,
+        self: &Arc<Self>,
         ctx: &RequestContext,
-        tr: &Transfer,
+        tr: &Arc<Transfer>,
         root: &Arc<BlobRoot>,
         tmp_path: &str,
         final_path: &str,
         size: i64,
         sum: &str,
+        resumable: bool,
         cancel_rx: &watch::Receiver<bool>,
     ) -> Result<(), Error> {
-        let _ops_write = self.file_ops_mu.write().await;
-        if self.channel_deleted(tr.channel_id) {
-            remove_file_async(root, tmp_path).await;
-            return Err(Error::ChannelDeleted(None));
-        }
-        if tr.revoked.load(Ordering::SeqCst) {
-            remove_file_async(root, tmp_path).await;
-            return Err(Error::AccessRevoked);
-        }
-        if *cancel_rx.borrow() {
-            remove_file_async(root, tmp_path).await;
-            return Err(Error::Interrupted("connection closed".into()));
-        }
-        let encrypted = is_encrypted_attachment(&tr.name);
-        self.check_file_owner(ctx, tr.channel_id, &tr.folder, &tr.name)
-            .await?;
-        if encrypted && tr.name != format!("{}{ENCRYPTED_SUFFIX}", &sum[..ENCRYPTED_NAME_LEN]) {
-            remove_file_async(root, tmp_path).await;
-            return Err(Error::other(
-                "encrypted attachment name is not its content digest",
-            ));
-        }
-        self.check_upload_commit_quota(tr, size, sum).await?;
+        let this = Arc::clone(self);
+        let ctx = ctx.clone();
+        let tr = Arc::clone(tr);
+        let root = Arc::clone(root);
+        let tmp_path = tmp_path.to_owned();
+        let final_path = final_path.to_owned();
+        let sum = sum.to_owned();
+        let cancel_rx = cancel_rx.clone();
 
-        let cur = match self
-            .store
-            .get_file(tr.channel_id, &tr.folder, &tr.name)
-            .await
-        {
-            Ok(rec) => Some(rec),
-            Err(e) if e.is_file_not_found() => None,
-            Err(e) => {
-                remove_file_async(root, tmp_path).await;
-                return Err(Error::other(format!("looking up {:?}: {e}", tr.name)));
-            }
-        };
-        let replaces = cur.is_some();
-        if let Some(ref cur_rec) = cur
-            && cur_rec.sha256 == sum
-        {
-            let root_stat = Arc::clone(root);
-            let fp = final_path.to_owned();
-            let same_regular = tokio::task::spawn_blocking(move || {
-                root_stat
-                    .lstat(&fp)
-                    .is_ok_and(|info| !info.file_type().is_symlink() && info.is_file())
-            })
-            .await
-            .unwrap_or(false);
-            if same_regular {
-                remove_file_async(root, tmp_path).await;
-                return self
-                    .store
-                    .add_file(FileRecord {
-                        id: 0,
-                        channel_id: tr.channel_id,
-                        folder: tr.folder.clone(),
-                        name: tr.name.clone(),
-                        size,
-                        sha256: sum.to_owned(),
-                        uploader: tr.uploader.clone(),
-                        encrypted,
-                        uploaded_at: OffsetDateTime::now_utc(),
-                    })
-                    .await;
-            }
-        }
+        tokio::spawn(async move {
+            let _ops_write = Arc::clone(&this.file_ops_mu).write_owned().await;
+            let store_timeout = this
+                .mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finalize_store_timeout;
 
-        let alias_check = {
-            let root_alias = Arc::clone(root);
-            let fp = final_path.to_owned();
-            tokio::task::spawn_blocking(move || root_alias.blob_alias(&fp, None))
+            let cleanup_tmp = |this: &Arc<Server<S>>, root: &Arc<BlobRoot>, tmp: &str| {
+                let this = Arc::clone(this);
+                let root = Arc::clone(root);
+                let tmp = tmp.to_owned();
+                async move {
+                    remove_file_async(&root, &tmp).await;
+                    if resumable {
+                        this.forget_partial(&tmp);
+                    }
+                }
+            };
+
+            if this.channel_deleted(tr.channel_id) {
+                cleanup_tmp(&this, &root, &tmp_path).await;
+                return Err(Error::ChannelDeleted(None));
+            }
+            if this.is_folder_deleting(tr.channel_id, &tr.folder) {
+                cleanup_tmp(&this, &root, &tmp_path).await;
+                return Err(Error::other("folder is being deleted"));
+            }
+            if tr.revoked.load(Ordering::SeqCst) {
+                cleanup_tmp(&this, &root, &tmp_path).await;
+                return Err(Error::AccessRevoked);
+            }
+            if *cancel_rx.borrow() {
+                cleanup_tmp(&this, &root, &tmp_path).await;
+                return Err(Error::Interrupted("connection closed".into()));
+            }
+            let encrypted = is_encrypted_attachment(&tr.name);
+            if let Err(err) = this
+                .check_file_owner(&ctx, tr.channel_id, &tr.folder, &tr.name)
                 .await
-                .map_err(|e| Error::other(format!("checking destination alias: {e}")))?
-        };
-        match alias_check {
-            Ok(true) => {
-                remove_file_async(root, tmp_path).await;
-                return Err(Error::NameAliasesExistingFile);
+            {
+                cleanup_tmp(&this, &root, &tmp_path).await;
+                return Err(err);
             }
-            Ok(false) => {}
-            Err(e) => {
-                remove_file_async(root, tmp_path).await;
-                return Err(e);
+            if encrypted && tr.name != format!("{}{ENCRYPTED_SUFFIX}", &sum[..ENCRYPTED_NAME_LEN]) {
+                cleanup_tmp(&this, &root, &tmp_path).await;
+                return Err(Error::other(
+                    "encrypted attachment name is not its content digest",
+                ));
             }
-        }
+            if let Err(err) = this.check_upload_commit_quota(&tr, size, &sum).await {
+                cleanup_tmp(&this, &root, &tmp_path).await;
+                return Err(err);
+            }
 
-        let mut rotation: Option<RotationState> = None;
-        if !encrypted && replaces {
-            for version in 1..=MAX_FILE_VERSIONS {
-                self.check_file_owner(
-                    ctx,
-                    tr.channel_id,
-                    &tr.folder,
-                    &format!("{}.v{version}", tr.name),
-                )
-                .await?;
-            }
-            match self.rotate_versions(tr, root).await {
-                Ok(rot) => rotation = Some(rot),
+            let cur = match this
+                .store
+                .get_file(tr.channel_id, &tr.folder, &tr.name)
+                .await
+            {
+                Ok(rec) => Some(rec),
+                Err(e) if e.is_file_not_found() => None,
                 Err(e) => {
-                    remove_file_async(root, tmp_path).await;
+                    cleanup_tmp(&this, &root, &tmp_path).await;
+                    return Err(Error::other(format!("looking up {:?}: {e}", tr.name)));
+                }
+            };
+            let replaces = cur.is_some();
+            if let Some(ref cur_rec) = cur
+                && cur_rec.sha256 == sum
+            {
+                let root_stat = Arc::clone(&root);
+                let fp = final_path.clone();
+                let same_regular = tokio::task::spawn_blocking(move || {
+                    root_stat
+                        .lstat(&fp)
+                        .is_ok_and(|info| !info.file_type().is_symlink() && info.is_file())
+                })
+                .await
+                .unwrap_or(false);
+                if same_regular {
+                    cleanup_tmp(&this, &root, &tmp_path).await;
+                    let add_res = tokio::time::timeout(
+                        store_timeout,
+                        this.store.add_file(FileRecord {
+                            id: 0,
+                            channel_id: tr.channel_id,
+                            folder: tr.folder.clone(),
+                            name: tr.name.clone(),
+                            size,
+                            sha256: sum,
+                            uploader: tr.uploader.clone(),
+                            encrypted,
+                            uploaded_at: OffsetDateTime::now_utc(),
+                        }),
+                    )
+                    .await;
+                    return match add_res {
+                        Ok(res) => res,
+                        Err(_) => Err(Error::other("storing file metadata timed out")),
+                    };
+                }
+            }
+
+            let alias_check = {
+                let root_alias = Arc::clone(&root);
+                let fp = final_path.clone();
+                tokio::task::spawn_blocking(move || root_alias.blob_alias(&fp, None))
+                    .await
+                    .map_err(|e| Error::other(format!("checking destination alias: {e}")))?
+            };
+            match alias_check {
+                Ok(true) => {
+                    cleanup_tmp(&this, &root, &tmp_path).await;
+                    return Err(Error::NameAliasesExistingFile);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    cleanup_tmp(&this, &root, &tmp_path).await;
                     return Err(e);
                 }
             }
-        }
 
-        // Dedup: hard-link to an identical existing blob in the same channel.
-        let mut linked = false;
-        if let Ok(Some(ex)) = self
-            .store
-            .find_file_by_sha(tr.channel_id, sum, &tr.folder, &tr.name)
-            .await
-        {
-            let existing_path = blob_path(tr.channel_id, &ex.folder, &ex.name);
-            let root_dedup = Arc::clone(root);
-            let fp = final_path.to_owned();
-            let tp = tmp_path.to_owned();
-            linked = tokio::task::spawn_blocking(move || {
-                if let Ok(info) = root_dedup.lstat(&existing_path)
-                    && !info.file_type().is_symlink()
-                    && info.is_file()
-                    && root_dedup.hard_link(&existing_path, &fp).is_ok()
-                {
-                    let _ = root_dedup.remove_file(&tp);
-                    true
-                } else {
-                    false
+            let mut rotation: Option<RotationState> = None;
+            if !encrypted && replaces {
+                for version in 1..=MAX_FILE_VERSIONS {
+                    if let Err(err) = this
+                        .check_file_owner(
+                            &ctx,
+                            tr.channel_id,
+                            &tr.folder,
+                            &format!("{}.v{version}", tr.name),
+                        )
+                        .await
+                    {
+                        cleanup_tmp(&this, &root, &tmp_path).await;
+                        return Err(err);
+                    }
                 }
-            })
-            .await
-            .unwrap_or(false);
-        }
-        if !linked {
-            let root_mv = Arc::clone(root);
-            let tp = tmp_path.to_owned();
-            let fp = final_path.to_owned();
-            let mv_res = tokio::task::spawn_blocking(move || root_mv.rename(&tp, &fp))
+                match this.rotate_versions(&tr, &root).await {
+                    Ok(rot) => rotation = Some(rot),
+                    Err(e) => {
+                        cleanup_tmp(&this, &root, &tmp_path).await;
+                        return Err(e);
+                    }
+                }
+            }
+
+            // Dedup: hard-link to an identical existing blob in the same channel.
+            let mut linked = false;
+            if let Ok(Some(ex)) = this
+                .store
+                .find_file_by_sha(tr.channel_id, &sum, &tr.folder, &tr.name)
                 .await
-                .map_err(|e| Error::other(format!("finalizing file: {e}")))?;
-            if let Err(e) = mv_res {
-                remove_file_async(root, tmp_path).await;
-                if let Some(rot) = rotation {
-                    self.undo_rotation(tr, root, rot).await;
+            {
+                let existing_path = blob_path(tr.channel_id, &ex.folder, &ex.name);
+                let root_dedup = Arc::clone(&root);
+                let fp = final_path.clone();
+                let tp = tmp_path.clone();
+                linked = tokio::task::spawn_blocking(move || {
+                    if let Ok(info) = root_dedup.lstat(&existing_path)
+                        && !info.file_type().is_symlink()
+                        && info.is_file()
+                        && root_dedup.hard_link(&existing_path, &fp).is_ok()
+                    {
+                        let _ = root_dedup.remove_file(&tp);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .await
+                .unwrap_or(false);
+            }
+            if !linked {
+                let root_mv = Arc::clone(&root);
+                let tp = tmp_path.clone();
+                let fp = final_path.clone();
+                let mv_res = tokio::task::spawn_blocking(move || root_mv.rename(&tp, &fp))
+                    .await
+                    .map_err(|e| Error::other(format!("finalizing file: {e}")));
+                match mv_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        cleanup_tmp(&this, &root, &tmp_path).await;
+                        if let Some(rot) = rotation {
+                            this.undo_rotation(&tr, &root, rot).await;
+                        }
+                        return Err(Error::other(format!("finalizing file: {e}")));
+                    }
+                    Err(err) => {
+                        cleanup_tmp(&this, &root, &tmp_path).await;
+                        if let Some(rot) = rotation {
+                            this.undo_rotation(&tr, &root, rot).await;
+                        }
+                        return Err(err);
+                    }
                 }
-                return Err(Error::other(format!("finalizing file: {e}")));
             }
-        }
 
-        if let Err(err) = self
-            .store
-            .add_file(FileRecord {
-                id: 0,
-                channel_id: tr.channel_id,
-                folder: tr.folder.clone(),
-                name: tr.name.clone(),
-                size,
-                sha256: sum.to_owned(),
-                uploader: tr.uploader.clone(),
-                encrypted,
-                uploaded_at: OffsetDateTime::now_utc(),
-            })
-            .await
-        {
-            remove_file_async(root, final_path).await;
+            let add_res = tokio::time::timeout(
+                store_timeout,
+                this.store.add_file(FileRecord {
+                    id: 0,
+                    channel_id: tr.channel_id,
+                    folder: tr.folder.clone(),
+                    name: tr.name.clone(),
+                    size,
+                    sha256: sum,
+                    uploader: tr.uploader.clone(),
+                    encrypted,
+                    uploaded_at: OffsetDateTime::now_utc(),
+                }),
+            )
+            .await;
+            let add_err = match add_res {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(err),
+                Err(_) => Some(Error::other("storing file metadata timed out")),
+            };
+            if let Some(err) = add_err {
+                remove_file_async(&root, &final_path).await;
+                if resumable {
+                    this.forget_partial(&tmp_path);
+                }
+                if let Some(rot) = rotation {
+                    this.undo_rotation(&tr, &root, rot).await;
+                }
+                return Err(err);
+            }
+
             if let Some(rot) = rotation {
-                self.undo_rotation(tr, root, rot).await;
+                this.finish_rotation(&tr, &root, rot).await;
             }
-            return Err(err);
-        }
-
-        if let Some(rot) = rotation {
-            self.finish_rotation(tr, root, rot).await;
-        }
-        Ok(())
+            if resumable {
+                this.forget_partial(&tmp_path);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| Error::other(format!("finalizing file task failed: {e}")))?
     }
 
     async fn check_upload_commit_quota(

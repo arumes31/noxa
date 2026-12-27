@@ -2121,3 +2121,575 @@ async fn l2_parse_listen_port_and_tls_start_failure_reset() {
         "expected reset started flag, got: {err2}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for PR #528 CodeRabbit findings (3, 4, 6, 7, 8)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cr_links_authorize_before_range_416_and_enforce_deadline_and_revocation_barrier() {
+    struct DenyAllGuard;
+    impl AccessGuard for DenyAllGuard {
+        fn authorize<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _p: Principal,
+            _s: i64,
+            _d: &'a str,
+            _effect: GuardEffect<'a>,
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Err(Error::AccessRevoked) })
+        }
+    }
+
+    let dir = TempDir::new("cr-links");
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    let payload = vec![b'x'; 128 * 1024]; // 4 × 32 KiB chunks
+    fs::write(dir.path().join("7/secret.bin"), &payload).unwrap();
+
+    let reg = Arc::new(LinkRegistry::new(dir.path()));
+    let principal = Principal {
+        user_id: 9,
+        session_id: "sess-9".into(),
+    };
+    let (tok, _) = reg
+        .create_bound("7/secret.bin", "secret.bin", Some(principal.clone()), 7, "")
+        .unwrap();
+
+    // (a) Denied link with unsatisfiable Range must NOT return 416 or leak total size.
+    reg.set_access_guard(Some(Arc::new(DenyAllGuard)));
+    let bad_range_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/dl/{tok}"))
+        .header("range", "bytes=99999999-")
+        .body(())
+        .unwrap();
+    let denied = reg.serve_http_request(&bad_range_req).await;
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    assert!(
+        denied.headers().get("content-range").is_none(),
+        "denied request leaked Content-Range total size"
+    );
+
+    // (b) Stalled unconsumed streaming body terminates at deadline and drops ActiveLinkGuard
+    // even while the caller still holds onto `LinkBody` without dropping it.
+    reg.set_access_guard(None);
+    reg.set_write_deadline(Some(Duration::from_millis(120)));
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/dl/{tok}"))
+        .body(())
+        .unwrap();
+    let stalled_res = reg.serve_http_request(&req).await;
+    assert_eq!(stalled_res.status(), StatusCode::OK);
+    assert_eq!(reg.active_downloads(), 1);
+    let mut stalled_body = stalled_res.into_body();
+
+    // Wait past the configured deadline without polling or dropping `stalled_body`.
+    let wait_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while reg.active_downloads() > 0 && tokio::time::Instant::now() < wait_dl {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        reg.active_downloads(),
+        0,
+        "stalled streaming body pinned ActiveLinkGuard past write deadline"
+    );
+    // Polling the stalled body afterwards must fail with timeout error, never clean EOF.
+    let err = stalled_body
+        .frame()
+        .await
+        .expect("expected error frame")
+        .unwrap_err();
+    assert!(err.is_interrupted(), "expected deadline error, got {err}");
+    drop(stalled_body);
+
+    // (c) Policy revocation (`revoke_access`) immediately aborts a blocked producer
+    // and drops ActiveLinkGuard without waiting for the write deadline.
+    reg.set_write_deadline(Some(Duration::from_secs(30)));
+    let res_rev = reg.serve_http_request(&req).await;
+    assert_eq!(res_rev.status(), StatusCode::OK);
+    assert_eq!(reg.active_downloads(), 1);
+    let mut rev_body = res_rev.into_body();
+    // Wait briefly so producer fills the bounded queue and blocks waiting for consumer.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    reg.revoke_access(|p, _, _| p.user_id != principal.user_id)
+        .await;
+
+    let wait_rev = tokio::time::Instant::now() + Duration::from_secs(2);
+    while reg.active_downloads() > 0 && tokio::time::Instant::now() < wait_rev {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        reg.active_downloads(),
+        0,
+        "revoked download producer remained blocked after revoke_access"
+    );
+    let rev_err = rev_body
+        .frame()
+        .await
+        .expect("expected revoked error")
+        .unwrap_err();
+    assert!(rev_err.is_access_revoked(), "got {rev_err}");
+    drop(rev_body);
+}
+
+#[tokio::test]
+async fn cr_delete_folder_removes_all_descendant_metadata_and_preserves_siblings() {
+    let dir = TempDir::new("cr-del-desc");
+    let store = FakeFileStore::new();
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+        Arc::clone(&store),
+    );
+
+    fs::create_dir_all(dir.path().join("7/docs/sub/deep")).unwrap();
+    fs::create_dir_all(dir.path().join("7/docs2")).unwrap();
+    fs::write(dir.path().join("7/docs/root.txt"), b"root").unwrap();
+    fs::write(dir.path().join("7/docs/sub/a.txt"), b"sub-a").unwrap();
+    fs::write(dir.path().join("7/docs/sub/deep/c.txt"), b"deep-c").unwrap();
+    fs::write(dir.path().join("7/docs2/b.txt"), b"sibling-b").unwrap();
+
+    for (folder, name, body) in [
+        ("docs", "root.txt", b"root".as_slice()),
+        ("docs/sub", "a.txt", b"sub-a".as_slice()),
+        ("docs/sub/deep", "c.txt", b"deep-c".as_slice()),
+        ("docs2", "b.txt", b"sibling-b".as_slice()),
+    ] {
+        store
+            .add_file(FileRecord {
+                id: 0,
+                channel_id: 7,
+                folder: folder.into(),
+                name: name.into(),
+                size: body.len() as i64,
+                sha256: sha256_hex(body),
+                uploader: "u1".into(),
+                encrypted: false,
+                uploaded_at: OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap();
+    }
+
+    srv.delete_folder(7, "docs").await.unwrap();
+
+    // Target folder and all descendant metadata & blobs are removed.
+    assert!(!dir.path().join("7/docs").exists());
+    assert!(store.get_file(7, "docs", "root.txt").await.is_err());
+    assert!(store.get_file(7, "docs/sub", "a.txt").await.is_err());
+    assert!(store.get_file(7, "docs/sub/deep", "c.txt").await.is_err());
+
+    // Sibling folder `docs2` is completely untouched.
+    assert!(dir.path().join("7/docs2/b.txt").exists());
+    let sib = store.get_file(7, "docs2", "b.txt").await.unwrap();
+    assert_eq!(sib.name, "b.txt");
+}
+
+/// Delegating `FileStore` wrapper with optional async gates for deterministic concurrency tests.
+struct GatedStore {
+    inner: Arc<FakeFileStore>,
+    list_folders_entered: Option<Arc<Notify>>,
+    list_folders_release: Option<Arc<Notify>>,
+    add_file_entered: Option<Arc<Notify>>,
+    add_file_release: Option<Arc<Notify>>,
+}
+
+impl FileStore for GatedStore {
+    fn add_file<'a>(&'a self, rec: FileRecord) -> BoxFuture<'a, Result<(), Error>> {
+        let inner = Arc::clone(&self.inner);
+        let entered = self.add_file_entered.clone();
+        let release = self.add_file_release.clone();
+        Box::pin(async move {
+            if let Some(n) = entered {
+                n.notify_waiters();
+            }
+            if let Some(r) = release {
+                r.notified().await;
+            }
+            inner.add_file(rec).await
+        })
+    }
+
+    fn get_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<FileRecord, Error>> {
+        self.inner.get_file(channel_id, folder, name)
+    }
+
+    fn list_files<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<FileRecord>, Error>> {
+        self.inner.list_files(channel_id, folder)
+    }
+
+    fn list_file_folders<'a>(
+        &'a self,
+        channel_id: i64,
+    ) -> BoxFuture<'a, Result<Vec<String>, Error>> {
+        let inner = Arc::clone(&self.inner);
+        let entered = self.list_folders_entered.clone();
+        let release = self.list_folders_release.clone();
+        Box::pin(async move {
+            if let Some(n) = entered {
+                n.notify_waiters();
+            }
+            if let Some(r) = release {
+                r.notified().await;
+            }
+            inner.list_file_folders(channel_id).await
+        })
+    }
+
+    fn list_file_versions<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        base_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<FileRecord>, Error>> {
+        self.inner.list_file_versions(channel_id, folder, base_name)
+    }
+
+    fn rename_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+        new_folder: &'a str,
+        new_name: &'a str,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        self.inner
+            .rename_file(channel_id, folder, name, new_folder, new_name)
+    }
+
+    fn move_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+        new_channel_id: i64,
+        new_folder: &'a str,
+        new_name: &'a str,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        self.inner.move_file(
+            channel_id,
+            folder,
+            name,
+            new_channel_id,
+            new_folder,
+            new_name,
+        )
+    }
+
+    fn delete_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        self.inner.delete_file(channel_id, folder, name)
+    }
+
+    fn find_file_by_sha<'a>(
+        &'a self,
+        channel_id: i64,
+        sha256: &'a str,
+        excl_folder: &'a str,
+        excl_name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<FileRecord>, Error>> {
+        self.inner
+            .find_file_by_sha(channel_id, sha256, excl_folder, excl_name)
+    }
+
+    fn channel_file_usage<'a>(&'a self, channel_id: i64) -> BoxFuture<'a, Result<i64, Error>> {
+        self.inner.channel_file_usage(channel_id)
+    }
+
+    fn uploader_file_usage<'a>(&'a self, uploader: &'a str) -> BoxFuture<'a, Result<i64, Error>> {
+        self.inner.uploader_file_usage(uploader)
+    }
+
+    fn file_content_usage<'a>(
+        &'a self,
+        channel_id: i64,
+        sha256: &'a str,
+        uploader: &'a str,
+    ) -> BoxFuture<'a, Result<(i64, i64), Error>> {
+        self.inner.file_content_usage(channel_id, sha256, uploader)
+    }
+
+    fn uploader_content_usage_except<'a>(
+        &'a self,
+        channel_id: i64,
+        sha256: &'a str,
+        uploader: &'a str,
+        folder: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<i64, Error>> {
+        self.inner
+            .uploader_content_usage_except(channel_id, sha256, uploader, folder, name)
+    }
+}
+
+#[tokio::test]
+async fn cr_delete_folder_barrier_blocks_new_uploads_during_drain_and_allows_after() {
+    let dir = TempDir::new("cr-del-barrier");
+    let inner = FakeFileStore::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let store = Arc::new(GatedStore {
+        inner: Arc::clone(&inner),
+        list_folders_entered: Some(Arc::clone(&entered)),
+        list_folders_release: Some(Arc::clone(&release)),
+        add_file_entered: None,
+        add_file_release: None,
+    });
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+        store,
+    );
+
+    let srv_del = Arc::clone(&srv);
+    let del_task = tokio::spawn(async move { srv_del.delete_folder(7, "docs").await });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("delete_folder did not enter gated store");
+
+    let ctx = RequestContext::new();
+    // Exact folder and descendant subfolder must be rejected immediately (without hanging).
+    let err_exact = tokio::time::timeout(
+        Duration::from_secs(1),
+        srv.init_upload(&ctx, 7, "docs", "new.txt", 10, "u1", 0),
+    )
+    .await
+    .expect("init_upload hung instead of rejecting deleting folder")
+    .unwrap_err();
+    assert!(
+        err_exact.to_string().contains("folder is being deleted"),
+        "got {err_exact}"
+    );
+
+    let err_sub = tokio::time::timeout(
+        Duration::from_secs(1),
+        srv.init_upload(&ctx, 7, "docs/sub", "nested.txt", 10, "u1", 0),
+    )
+    .await
+    .expect("descendant init_upload hung")
+    .unwrap_err();
+    assert!(
+        err_sub.to_string().contains("folder is being deleted"),
+        "got {err_sub}"
+    );
+
+    let sum = sha256_hex(b"0123456789");
+    let err_res = tokio::time::timeout(
+        Duration::from_secs(1),
+        srv.init_resumable_upload(&ctx, 7, "docs/sub", "res.txt", 10, "u1", 0, &sum),
+    )
+    .await
+    .expect("init_resumable_upload hung")
+    .unwrap_err();
+    assert!(
+        err_res.to_string().contains("folder is being deleted"),
+        "got {err_res}"
+    );
+
+    // Release deletion barrier -> delete_folder finishes -> fresh uploads succeed!
+    release.notify_waiters();
+    del_task.await.unwrap().unwrap();
+
+    srv.init_upload(&ctx, 7, "docs", "fresh.txt", 10, "u1", 0)
+        .await
+        .expect("upload after delete_folder completion should succeed");
+}
+
+#[tokio::test]
+async fn cr_finalize_upload_is_cancel_safe_and_bounds_stalled_add_file() {
+    // Part A: Cancelling outer `serve_external_conn` mid-`add_file` lets the spawned
+    // finalizer finish cleanly (here rolling back on DB error) and release `file_ops_mu`.
+    let dir = TempDir::new("cr-fin-cancel");
+    let inner = FakeFileStore::new();
+    // Seed existing v1 file so overwrite triggers version rotation!
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    fs::write(dir.path().join("7/doc.txt"), b"old-version").unwrap();
+    inner
+        .add_file(FileRecord {
+            id: 0,
+            channel_id: 7,
+            folder: String::new(),
+            name: "doc.txt".into(),
+            size: 11,
+            sha256: sha256_hex(b"old-version"),
+            uploader: "u1".into(),
+            encrypted: false,
+            uploaded_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let store = Arc::new(GatedStore {
+        inner: Arc::clone(&inner),
+        list_folders_entered: None,
+        list_folders_release: None,
+        add_file_entered: Some(Arc::clone(&entered)),
+        add_file_release: Some(Arc::clone(&release)),
+    });
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+        store,
+    );
+
+    let new_body = b"new-version-payload";
+    let new_sum = sha256_hex(new_body);
+    let (id, tok) = srv
+        .init_upload(
+            &RequestContext::new(),
+            7,
+            "",
+            "doc.txt",
+            new_body.len() as i64,
+            "u1",
+            0,
+        )
+        .await
+        .unwrap();
+
+    // Force `add_file` to fail once released so we verify full `undo_rotation` rollback.
+    inner.set_add_err(Some("simulated db failure"));
+
+    let (mut client, server_side) = tokio::io::duplex(4096);
+    let srv_conn = Arc::clone(&srv);
+    let mut conn_fut = Box::pin(async move {
+        srv_conn
+            .serve_external_conn(server_side, "127.0.0.1:50000")
+            .await
+    });
+
+    let client_task = tokio::spawn(async move {
+        write_json_async(
+            &mut client,
+            FRAME_INIT,
+            &InitMsg {
+                token: tok,
+                transfer_id: id,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        write_frame_async(&mut client, FRAME_CHUNK, new_body)
+            .await
+            .unwrap();
+        write_json_async(&mut client, FRAME_DIGEST, &DigestMsg { sha256: new_sum })
+            .await
+            .unwrap();
+        client
+    });
+
+    // Drive `serve_external_conn` until the spawned finalizer is inside `add_file`.
+    tokio::select! {
+        res = &mut conn_fut => panic!("serve_external_conn ended early: {res:?}"),
+        _ = entered.notified() => {}
+    }
+
+    // Drop/cancel the outer `serve_external_conn` future mid-`add_file`!
+    drop(conn_fut);
+    let _client = client_task.await.unwrap();
+
+    // Release `add_file`; the detached finalizer must cleanly undo rotation & release `file_ops_mu`.
+    release.notify_waiters();
+
+    // Subsequent `init_upload` acquires `file_ops_mu.write()`; succeeding proves the lock was released.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        srv.init_upload(&RequestContext::new(), 7, "", "other.txt", 4, "u1", 0),
+    )
+    .await
+    .expect("file_ops_mu remained locked after cancelled finalize_upload")
+    .unwrap();
+
+    // Original file and metadata must be cleanly restored by `undo_rotation`.
+    assert_eq!(
+        fs::read(dir.path().join("7/doc.txt")).unwrap(),
+        b"old-version"
+    );
+    assert!(!dir.path().join("7/doc.txt.v1").exists());
+    let rec = inner.get_file(7, "", "doc.txt").await.unwrap();
+    assert_eq!(rec.sha256, sha256_hex(b"old-version"));
+
+    // Part B: Hung `add_file` is bounded by `finalize_store_timeout` and releases `file_ops_mu`.
+    inner.set_add_err(None);
+    srv.set_finalize_store_timeout(Duration::from_millis(120));
+    let (id2, tok2) = srv
+        .init_upload(
+            &RequestContext::new(),
+            7,
+            "",
+            "hung.txt",
+            new_body.len() as i64,
+            "u1",
+            0,
+        )
+        .await
+        .unwrap();
+    let (mut client2, server_side2) = tokio::io::duplex(4096);
+    let srv_conn2 = Arc::clone(&srv);
+    let conn_handle2 = tokio::spawn(async move {
+        srv_conn2
+            .serve_external_conn(server_side2, "127.0.0.1:50001")
+            .await
+    });
+    write_json_async(
+        &mut client2,
+        FRAME_INIT,
+        &InitMsg {
+            token: tok2,
+            transfer_id: id2,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    write_frame_async(&mut client2, FRAME_CHUNK, new_body)
+        .await
+        .unwrap();
+    write_json_async(
+        &mut client2,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: sha256_hex(new_body),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Do NOT notify `release` — `add_file` hangs forever, so timeout must kick in cleanly!
+    let status = tokio::time::timeout(Duration::from_secs(2), read_status(&mut client2))
+        .await
+        .expect("stalled add_file was not bounded by finalize_store_timeout");
+    assert!(!status.ok);
+    assert!(
+        status.error.contains("timed out"),
+        "expected timeout status, got: {}",
+        status.error
+    );
+    conn_handle2.await.unwrap().unwrap();
+    assert!(!dir.path().join("7/hung.txt").exists());
+}

@@ -71,6 +71,10 @@ pub const CONN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Default idle read timeout between upload frames (30 seconds).
 pub const DEFAULT_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default timeout bounding `store.add_file` during upload finalization so a
+/// stalled database call cannot hold `file_ops_mu` indefinitely.
+pub const DEFAULT_FINALIZE_STORE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Configuration for [`Server`].
 pub struct Config {
     pub traffic: Option<Arc<Counter>>,
@@ -168,11 +172,13 @@ pub(crate) struct ServerState {
     pub next_transfer_sweep: Option<SystemTime>,
     pub active_transfers: HashMap<String, Arc<ActiveTransfer>>,
     pub deleted_channels: HashMap<i64, ChannelCleanup>,
+    pub deleting_folders: HashMap<(i64, String), usize>,
     pub partials: HashMap<String, PartialUpload>,
     pub sweep: OrphanSweepState,
     pub orphan_policy: OrphanPolicy,
     pub token_ttl: Duration,
     pub upload_idle_timeout: Duration,
+    pub finalize_store_timeout: Duration,
     pub on_transfer_complete: Option<TransferCompleteHook>,
     pub on_orphan_sweep: Option<OrphanSweepHook>,
     pub rotate_rename_hook: Option<RotateRenameHook>,
@@ -203,7 +209,7 @@ pub struct Server<S: FileStore> {
     next_conn_id: AtomicU64,
     lifecycle_mu: Mutex<LifecycleState>,
     workers_zero: Notify,
-    pub(crate) file_ops_mu: RwLock<()>,
+    pub(crate) file_ops_mu: Arc<RwLock<()>>,
     pub(crate) mu: Mutex<ServerState>,
     sweep_mu: tokio::sync::Mutex<()>,
 }
@@ -331,18 +337,20 @@ impl<S: FileStore> Server<S> {
                 active_workers: 0,
             }),
             workers_zero: Notify::new(),
-            file_ops_mu: RwLock::new(()),
+            file_ops_mu: Arc::new(RwLock::new(())),
             mu: Mutex::new(ServerState {
                 access_guard: None,
                 transfers: HashMap::new(),
                 next_transfer_sweep: None,
                 active_transfers: HashMap::new(),
                 deleted_channels: HashMap::new(),
+                deleting_folders: HashMap::new(),
                 partials: HashMap::new(),
                 sweep: OrphanSweepState::default(),
                 orphan_policy: OrphanPolicy::default(),
                 token_ttl: DEFAULT_TOKEN_TTL,
                 upload_idle_timeout: DEFAULT_UPLOAD_IDLE_TIMEOUT,
+                finalize_store_timeout: DEFAULT_FINALIZE_STORE_TIMEOUT,
                 on_transfer_complete: None,
                 on_orphan_sweep: None,
                 rotate_rename_hook: None,
@@ -425,6 +433,13 @@ impl<S: FileStore> Server<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .upload_idle_timeout = timeout;
+    }
+
+    pub fn set_finalize_store_timeout(&self, timeout: Duration) {
+        self.mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finalize_store_timeout = timeout;
     }
 
     pub fn set_rotate_rename_hook(&self, hook: Option<RotateRenameHook>) {
@@ -547,6 +562,11 @@ impl<S: FileStore> Server<S> {
             .contains_key(&channel_id)
     }
 
+    pub(crate) fn is_folder_deleting(&self, channel_id: i64, folder: &str) -> bool {
+        let st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        is_folder_deleting_locked(&st, channel_id, folder)
+    }
+
     pub(crate) async fn check_file_owner(
         &self,
         ctx: &RequestContext,
@@ -667,17 +687,19 @@ impl<S: FileStore> Server<S> {
         uploader: &str,
         uploader_quota_mb: i64,
     ) -> Result<(String, String), Error> {
-        self.init_upload_inner(
-            ctx,
-            channel_id,
-            folder,
-            name,
-            size,
-            uploader,
-            uploader_quota_mb,
-            None,
-        )
-        .await
+        let (id, token, _, _) = self
+            .init_upload_inner(
+                ctx,
+                channel_id,
+                folder,
+                name,
+                size,
+                uploader,
+                uploader_quota_mb,
+                None,
+            )
+            .await?;
+        Ok((id, token))
     }
 
     /// Issues a resumable upload token for a client declaring the file's
@@ -715,6 +737,9 @@ impl<S: FileStore> Server<S> {
         }
         let clean_name = creatable_name(name)?;
         let clean_folder = sanitize_folder(folder)?;
+        if self.is_folder_deleting(channel_id, &clean_folder) {
+            return Err(Error::other("folder is being deleted"));
+        }
         if size <= 0 {
             return Err(Error::too_large("size must be positive"));
         }
@@ -734,39 +759,11 @@ impl<S: FileStore> Server<S> {
             size,
             &sum_lower,
         );
-
-        let mut offset = 0i64;
-        let mut resumable = false;
-        if !self
+        let resume_candidate = (!self
             .partial_is_stored_file(channel_id, &clean_folder, &path)
-            .await
-        {
-            let mut channel_free = -1i64;
-            if self.cfg.channel_quota_mb > 0 && channel_id != 0 {
-                channel_free = 0;
-                if let Ok(q) = self.channel_quota_state(channel_id).await {
-                    channel_free = (q.limit - q.used).max(0);
-                }
-            }
-            let effective_uploader_quota = if self.cfg.user_quota_mb > 0
-                && (uploader_quota_mb <= 0 || self.cfg.user_quota_mb < uploader_quota_mb)
-            {
-                self.cfg.user_quota_mb
-            } else {
-                uploader_quota_mb
-            };
-            let (held, ok) = self.partial_offset(
-                channel_id,
-                &path,
-                uploader,
-                size,
-                effective_uploader_quota,
-                channel_free,
-            );
-            offset = held;
-            resumable = ok;
-        }
-        let resume_meta = resumable.then_some((sum_lower, path));
+            .await)
+            .then_some((sum_lower, path));
+
         match self
             .init_upload_inner(
                 ctx,
@@ -776,11 +773,11 @@ impl<S: FileStore> Server<S> {
                 size,
                 uploader,
                 uploader_quota_mb,
-                resume_meta,
+                resume_candidate,
             )
             .await
         {
-            Ok((id, token)) => Ok((id, token, if resumable { offset } else { 0 }, resumable)),
+            Ok(res) => Ok(res),
             Err(err) => {
                 self.prune_idle_partials(uploader, SystemTime::now());
                 Err(err)
@@ -798,8 +795,8 @@ impl<S: FileStore> Server<S> {
         size: i64,
         uploader: &str,
         mut uploader_quota_mb: i64,
-        resume_meta: Option<(String, String)>,
-    ) -> Result<(String, String), Error> {
+        resume_candidate: Option<(String, String)>,
+    ) -> Result<(String, String, i64, bool), Error> {
         if self.cfg.user_quota_mb > 0
             && (uploader_quota_mb <= 0 || self.cfg.user_quota_mb < uploader_quota_mb)
         {
@@ -810,6 +807,9 @@ impl<S: FileStore> Server<S> {
         }
         let name = creatable_name(name)?;
         let folder = sanitize_folder(folder)?;
+        if self.is_folder_deleting(channel_id, &folder) {
+            return Err(Error::other("folder is being deleted"));
+        }
         if size <= 0 {
             return Err(Error::too_large("size must be positive"));
         }
@@ -822,9 +822,16 @@ impl<S: FileStore> Server<S> {
         }
 
         let _ops_write = self.file_ops_mu.write().await;
+        if self.channel_deleted(channel_id) {
+            return Err(Error::ChannelDeleted(None));
+        }
+        if self.is_folder_deleting(channel_id, &folder) {
+            return Err(Error::other("folder is being deleted"));
+        }
         self.check_file_owner(ctx, channel_id, &folder, &name)
             .await?;
 
+        let mut channel_free = -1i64;
         if self.cfg.channel_quota_mb > 0 {
             let q = self
                 .channel_quota_state(channel_id)
@@ -832,6 +839,9 @@ impl<S: FileStore> Server<S> {
                 .map_err(|e| Error::other(format!("checking channel quota: {e}")))?;
             if q.exceeded(size) {
                 return Err(Error::quota_exceeded(self.cfg.channel_quota_mb));
+            }
+            if channel_id != 0 {
+                channel_free = (q.limit - q.used).max(0);
             }
         }
         if uploader_quota_mb > 0 {
@@ -844,8 +854,33 @@ impl<S: FileStore> Server<S> {
             }
         }
 
-        let (sha256, partial_path) = resume_meta.unwrap_or_default();
-        self.register_transfer(Transfer {
+        // Compute resumable partial offset and register transfer atomically
+        // under `file_ops_mu` so orphan sweep cannot unlink a partial between
+        // inspection and token registration.
+        let mut offset = 0i64;
+        let mut resumable = false;
+        let (sha256, partial_path) = if let Some((sum_lower, path)) = resume_candidate {
+            let (held, ok) = self.partial_offset(
+                channel_id,
+                &folder,
+                &path,
+                uploader,
+                size,
+                uploader_quota_mb,
+                channel_free,
+            );
+            if ok {
+                offset = held;
+                resumable = true;
+                (sum_lower, path)
+            } else {
+                (String::new(), String::new())
+            }
+        } else {
+            (String::new(), String::new())
+        };
+
+        let (id, token) = self.register_transfer(Transfer {
             revoked: AtomicBool::new(false),
             principal: ctx.principal.clone(),
             id: String::new(),
@@ -859,7 +894,8 @@ impl<S: FileStore> Server<S> {
             expires: SystemTime::UNIX_EPOCH,
             sha256,
             partial_path,
-        })
+        })?;
+        Ok((id, token, offset, resumable))
     }
 
     /// Issues a single-use download token for an existing file.
@@ -872,6 +908,9 @@ impl<S: FileStore> Server<S> {
     ) -> Result<(String, String), Error> {
         let name = sanitize_name(name)?;
         let folder = sanitize_folder(folder)?;
+        if self.is_folder_deleting(channel_id, &folder) {
+            return Err(Error::other("folder is being deleted"));
+        }
         let rec = self.store.get_file(channel_id, &folder, &name).await?;
         self.register_transfer(Transfer {
             revoked: AtomicBool::new(false),
@@ -904,9 +943,11 @@ impl<S: FileStore> Server<S> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn partial_offset(
         &self,
         channel_id: i64,
+        folder: &str,
         path: &str,
         uploader: &str,
         size: i64,
@@ -934,7 +975,9 @@ impl<S: FileStore> Server<S> {
             }
         }
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if st.deleted_channels.contains_key(&channel_id) {
+        if st.deleted_channels.contains_key(&channel_id)
+            || is_folder_deleting_locked(&st, channel_id, folder)
+        {
             return (0, false);
         }
         let mut count = 0usize;
@@ -1043,6 +1086,12 @@ impl<S: FileStore> Server<S> {
     ) -> Result<PartialClaimGuard<S>, Error> {
         let (prev_id, prev_cancel, prev_released) = {
             let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if st.deleted_channels.contains_key(&tr.channel_id) {
+                return Err(Error::ChannelDeleted(None));
+            }
+            if is_folder_deleting_locked(&st, tr.channel_id, &tr.folder) {
+                return Err(Error::other("folder is being deleted"));
+            }
             let partial = st
                 .partials
                 .entry(tr.partial_path.clone())
@@ -1079,9 +1128,18 @@ impl<S: FileStore> Server<S> {
             }
         }
 
+        // Coordinate with orphan sweep's `file_ops_mu.write()` so a concurrent
+        // resume cannot claim a partial while the sweep is unlinking it.
+        let _ops_read = self.file_ops_mu.read().await;
         let (released_tx, released_rx) = watch::channel(false);
         {
             let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if st.deleted_channels.contains_key(&tr.channel_id) {
+                return Err(Error::ChannelDeleted(None));
+            }
+            if is_folder_deleting_locked(&st, tr.channel_id, &tr.folder) {
+                return Err(Error::other("folder is being deleted"));
+            }
             let partial = st
                 .partials
                 .entry(tr.partial_path.clone())
@@ -1118,6 +1176,9 @@ impl<S: FileStore> Server<S> {
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         if st.deleted_channels.contains_key(&tr.channel_id) {
             return Err(Error::ChannelDeleted(None));
+        }
+        if is_folder_deleting_locked(&st, tr.channel_id, &tr.folder) {
+            return Err(Error::other("folder is being deleted"));
         }
         let ttl = st.token_ttl;
         let should_sweep = st.next_transfer_sweep.is_none_or(|next| now >= next)
@@ -1181,6 +1242,9 @@ impl<S: FileStore> Server<S> {
         if deleted {
             return Err(Error::ChannelDeleted(None));
         }
+        if is_folder_deleting_locked(st, tr.channel_id, &tr.folder) {
+            return Err(Error::other("folder is being deleted"));
+        }
         if SystemTime::now() > tr.expires {
             return Err(Error::other("transfer token expired"));
         }
@@ -1195,6 +1259,9 @@ impl<S: FileStore> Server<S> {
     ) -> Result<ActiveTransferGuard<S>, Error> {
         if st.deleted_channels.contains_key(&tr.channel_id) {
             return Err(Error::ChannelDeleted(None));
+        }
+        if is_folder_deleting_locked(st, tr.channel_id, &tr.folder) {
+            return Err(Error::other("folder is being deleted"));
         }
         if let Some(ref principal) = tr.principal {
             let key = principal.key();
@@ -1380,24 +1447,23 @@ impl<S: FileStore> Server<S> {
         Ok(())
     }
 
-    /// Removes every file of one non-root virtual folder and its on-disk directory.
-    /// Revokes and awaits all active transfers targeting the folder (or its
-    /// subfolders) before deleting metadata and disk contents so an in-flight
+    /// Removes every file of one non-root virtual folder (and all descendant
+    /// subfolders) and its on-disk directory. Blocks new transfers targeting the
+    /// folder or its descendants while revoking and awaiting all active
+    /// transfers before deleting metadata and disk contents so an in-flight
     /// resumable upload cannot resurrect files after deletion.
     pub async fn delete_folder(&self, channel_id: i64, folder: &str) -> Result<(), Error> {
         let folder = sanitize_folder(folder)?;
         if folder.is_empty() {
             return Err(Error::invalid_name("refusing to delete a scope root"));
         }
-        let folder_matches = |f: &str| {
-            f == folder
-                || f.strip_prefix(&folder)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        };
         let (cancels, done_rxs, partial_rxs) = {
             let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            *st.deleting_folders
+                .entry((channel_id, folder.clone()))
+                .or_insert(0) += 1;
             st.transfers.retain(|_, tr| {
-                if tr.channel_id == channel_id && folder_matches(&tr.folder) {
+                if tr.channel_id == channel_id && folder_matches_prefix(&tr.folder, &folder) {
                     tr.revoked.store(true, Ordering::SeqCst);
                     false
                 } else {
@@ -1407,7 +1473,9 @@ impl<S: FileStore> Server<S> {
             let mut to_cancel = Vec::new();
             let mut done_wait = Vec::new();
             for active in st.active_transfers.values() {
-                if active.channel_id == channel_id && folder_matches(&active.authorization.folder) {
+                if active.channel_id == channel_id
+                    && folder_matches_prefix(&active.authorization.folder, &folder)
+                {
                     active.authorization.revoked.store(true, Ordering::SeqCst);
                     to_cancel.push(active.cancel_tx.clone());
                     done_wait.push(active.done_rx.clone());
@@ -1430,6 +1498,12 @@ impl<S: FileStore> Server<S> {
             });
             (to_cancel, done_wait, partial_wait)
         };
+        let _deleting_guard = DeletingFolderGuard {
+            server: self,
+            channel_id,
+            folder: folder.clone(),
+        };
+
         for tx in cancels {
             let _ = tx.send(true);
         }
@@ -1441,12 +1515,26 @@ impl<S: FileStore> Server<S> {
         }
 
         let _ops_write = self.file_ops_mu.write().await;
-        let files = self.store.list_files(channel_id, &folder).await?;
-        for rec in files {
-            match self.store.delete_file(channel_id, &folder, &rec.name).await {
-                Ok(()) => {}
-                Err(e) if e.is_file_not_found() => {}
-                Err(e) => return Err(e),
+        let all_folders = self.store.list_file_folders(channel_id).await?;
+        let mut target_folders: Vec<String> = all_folders
+            .into_iter()
+            .filter(|f| folder_matches_prefix(f, &folder))
+            .collect();
+        if !target_folders.iter().any(|f| f == &folder) {
+            target_folders.push(folder.clone());
+        }
+        for target_folder in target_folders {
+            let files = self.store.list_files(channel_id, &target_folder).await?;
+            for rec in files {
+                match self
+                    .store
+                    .delete_file(channel_id, &target_folder, &rec.name)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) if e.is_file_not_found() => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         let root = self
@@ -1507,6 +1595,11 @@ impl<S: FileStore> Server<S> {
             .await?;
         if self.channel_deleted(channel_id) || self.channel_deleted(new_channel_id) {
             return Err(Error::ChannelDeleted(None));
+        }
+        if self.is_folder_deleting(channel_id, &folder)
+            || self.is_folder_deleting(new_channel_id, &new_folder)
+        {
+            return Err(Error::other("folder is being deleted"));
         }
         if channel_id == new_channel_id && folder == new_folder && name == new_name {
             return Err(Error::other("nothing to rename"));
@@ -2234,20 +2327,33 @@ impl<S: FileStore> Server<S> {
                     continue;
                 }
                 if self
-                    .remove_unreferenced(channel_id, &rel, policy.dry_run, &mut result)
+                    .remove_unreferenced(
+                        channel_id,
+                        &rel,
+                        now,
+                        RESUMABLE_PARTIAL_TTL,
+                        true,
+                        policy.dry_run,
+                        &mut result,
+                    )
                     .await
                 {
                     result.stale_partials += 1;
-                    if !policy.dry_run {
-                        self.forget_partial(&rel);
-                    }
                 }
             } else if is_legacy_partial_name(base) {
                 if age < LEGACY_PARTIAL_TTL {
                     continue;
                 }
                 if self
-                    .remove_unreferenced(channel_id, &rel, policy.dry_run, &mut result)
+                    .remove_unreferenced(
+                        channel_id,
+                        &rel,
+                        now,
+                        LEGACY_PARTIAL_TTL,
+                        false,
+                        policy.dry_run,
+                        &mut result,
+                    )
                     .await
                 {
                     result.stale_partials += 1;
@@ -2257,7 +2363,15 @@ impl<S: FileStore> Server<S> {
                     continue;
                 }
                 if self
-                    .remove_unreferenced(channel_id, &rel, policy.dry_run, &mut result)
+                    .remove_unreferenced(
+                        channel_id,
+                        &rel,
+                        now,
+                        policy.grace,
+                        false,
+                        policy.dry_run,
+                        &mut result,
+                    )
                     .await
                 {
                     result.orphan_blobs += 1;
@@ -2322,10 +2436,14 @@ impl<S: FileStore> Server<S> {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn remove_unreferenced(
         &self,
         channel_id: i64,
         rel: &str,
+        now: SystemTime,
+        min_age: Duration,
+        is_resumable_partial: bool,
         dry_run: bool,
         result: &mut OrphanSweepResult,
     ) -> bool {
@@ -2336,13 +2454,22 @@ impl<S: FileStore> Server<S> {
         if self.channel_deleted(channel_id) {
             return false;
         }
+        // Recheck partial ownership inside `file_ops_mu` so a concurrent resume
+        // that claimed or registered the partial after the initial walk check
+        // cannot have its file unlinked out from under it.
+        if is_resumable_partial {
+            let st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let wall_now = SystemTime::now();
+            let claimed = st.partials.get(rel).is_some_and(|p| p.active_id.is_some())
+                || partial_referenced_by_transfer_locked(&st, rel, now)
+                || partial_referenced_by_transfer_locked(&st, rel, wall_now);
+            if claimed {
+                return false;
+            }
+        }
         match self.store.get_file(channel_id, &folder, &name).await {
             Err(e) if e.is_file_not_found() => {}
             _ => return false,
-        }
-        if dry_run {
-            tracing::info!(channel_id, path = rel, "orphan sweep would remove");
-            return true;
         }
         let Ok(root) = self.open_blob_root_async().await else {
             result.removal_failure += 1;
@@ -2356,6 +2483,16 @@ impl<S: FileStore> Server<S> {
             if info.file_type().is_symlink() || !info.is_file() {
                 return None;
             }
+            let mtime = info
+                .modified()
+                .map(cap_std::time::SystemTime::into_std)
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            if now.duration_since(mtime).unwrap_or(Duration::ZERO) < min_age {
+                return None;
+            }
+            if dry_run {
+                return Some(Ok(()));
+            }
             if let Err(e) = root.remove_file(&rel_owned)
                 && e.kind() != io::ErrorKind::NotFound
             {
@@ -2366,7 +2503,14 @@ impl<S: FileStore> Server<S> {
         })
         .await;
         match outcome {
-            Ok(Some(Ok(()))) => true,
+            Ok(Some(Ok(()))) => {
+                if dry_run {
+                    tracing::info!(channel_id, path = rel, "orphan sweep would remove");
+                } else if is_resumable_partial {
+                    self.forget_partial(rel);
+                }
+                true
+            }
             Ok(Some(Err(e))) => {
                 result.removal_failure += 1;
                 tracing::warn!(path = rel, error = %e, "orphan sweep could not remove a file");
@@ -2672,6 +2816,38 @@ impl<S: FileStore> Server<S> {
     }
 }
 
+struct DeletingFolderGuard<'a, S: FileStore> {
+    server: &'a Server<S>,
+    channel_id: i64,
+    folder: String,
+}
+
+impl<S: FileStore> Drop for DeletingFolderGuard<'_, S> {
+    fn drop(&mut self) {
+        let mut st = self.server.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (self.channel_id, self.folder.clone());
+        if let Some(count) = st.deleting_folders.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                st.deleting_folders.remove(&key);
+            }
+        }
+    }
+}
+
+fn folder_matches_prefix(candidate: &str, folder: &str) -> bool {
+    candidate == folder
+        || candidate
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_folder_deleting_locked(st: &ServerState, channel_id: i64, folder: &str) -> bool {
+    st.deleting_folders.iter().any(|((ch, deleting), &count)| {
+        *ch == channel_id && count > 0 && folder_matches_prefix(folder, deleting)
+    })
+}
+
 struct AcceptLoopGuard<S: FileStore> {
     server: Arc<Server<S>>,
 }
@@ -2780,4 +2956,200 @@ pub fn parse_listen_port(address: &str) -> Result<u16, String> {
 
 async fn wait_true(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&v| v).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::authorization::BoxFuture;
+    use crate::fs_confined::sha256_hex;
+
+    struct EmptyStore;
+
+    impl FileStore for EmptyStore {
+        fn add_file<'a>(&'a self, _rec: FileRecord) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn get_file<'a>(
+            &'a self,
+            _channel_id: i64,
+            _folder: &'a str,
+            _name: &'a str,
+        ) -> BoxFuture<'a, Result<FileRecord, Error>> {
+            Box::pin(async { Err(Error::FileNotFound) })
+        }
+
+        fn list_files<'a>(
+            &'a self,
+            _channel_id: i64,
+            _folder: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<FileRecord>, Error>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_file_folders<'a>(
+            &'a self,
+            _channel_id: i64,
+        ) -> BoxFuture<'a, Result<Vec<String>, Error>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_file_versions<'a>(
+            &'a self,
+            _channel_id: i64,
+            _folder: &'a str,
+            _base_name: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<FileRecord>, Error>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn rename_file<'a>(
+            &'a self,
+            _channel_id: i64,
+            _folder: &'a str,
+            _name: &'a str,
+            _new_folder: &'a str,
+            _new_name: &'a str,
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn move_file<'a>(
+            &'a self,
+            _channel_id: i64,
+            _folder: &'a str,
+            _name: &'a str,
+            _new_channel_id: i64,
+            _new_folder: &'a str,
+            _new_name: &'a str,
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_file<'a>(
+            &'a self,
+            _channel_id: i64,
+            _folder: &'a str,
+            _name: &'a str,
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn find_file_by_sha<'a>(
+            &'a self,
+            _channel_id: i64,
+            _sha256: &'a str,
+            _excl_folder: &'a str,
+            _excl_name: &'a str,
+        ) -> BoxFuture<'a, Result<Option<FileRecord>, Error>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn channel_file_usage<'a>(&'a self, _channel_id: i64) -> BoxFuture<'a, Result<i64, Error>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn uploader_file_usage<'a>(
+            &'a self,
+            _uploader: &'a str,
+        ) -> BoxFuture<'a, Result<i64, Error>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn file_content_usage<'a>(
+            &'a self,
+            _channel_id: i64,
+            _sha256: &'a str,
+            _uploader: &'a str,
+        ) -> BoxFuture<'a, Result<(i64, i64), Error>> {
+            Box::pin(async { Ok((0, 0)) })
+        }
+
+        fn uploader_content_usage_except<'a>(
+            &'a self,
+            _channel_id: i64,
+            _sha256: &'a str,
+            _uploader: &'a str,
+            _folder: &'a str,
+            _name: &'a str,
+        ) -> BoxFuture<'a, Result<i64, Error>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    #[tokio::test]
+    async fn orphan_sweep_rechecks_partial_ownership_under_file_ops_mu() {
+        let dir = std::env::temp_dir().join(format!(
+            "noxa-sweep-partial-race-{}-{}",
+            std::process::id(),
+            random_hex(6).unwrap()
+        ));
+        let srv = Server::new(
+            Config {
+                root_dir: dir.clone(),
+                ..Config::default()
+            },
+            Arc::new(EmptyStore),
+        );
+
+        let payload = b"resumable-partial-bytes";
+        let sum = sha256_hex(payload);
+        let rel = resumable_partial_path(7, "", "resume.bin", "uid-1", payload.len() as i64, &sum);
+        let abs = dir.join(&rel);
+        fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        fs::write(&abs, &payload[..10]).unwrap();
+
+        // Hold `file_ops_mu.read()` so `sweep_channel` completes its walk,
+        // passes the pre-lock `partial_in_use` check (false), and blocks on
+        // `file_ops_mu.write()` inside `remove_unreferenced`.
+        let ops_read = srv.file_ops_mu.read().await;
+        let srv_sweep = Arc::clone(&srv);
+        let future = SystemTime::now() + Duration::from_secs(48 * 3600);
+        let sweep_task =
+            tokio::spawn(async move { srv_sweep.prune_orphaned_files(future, None).await });
+
+        // Give the sweep task time to walk the directory and queue on `file_ops_mu.write()`.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // While `ops_read` is held (simulating a concurrent `claim_partial` that
+        // acquired `file_ops_mu.read()` before `remove_unreferenced` entered its
+        // write lock), mark the partial actively claimed in `self.mu`.
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (_rel_tx, rel_rx) = watch::channel(false);
+        {
+            let mut st = srv.mu.lock().unwrap();
+            st.partials.insert(
+                rel.clone(),
+                PartialUpload {
+                    channel_id: 7,
+                    uploader: "uid-1".into(),
+                    size: payload.len() as i64,
+                    active_id: Some("tr-concurrent".into()),
+                    active_cancel: Some(cancel_tx),
+                    released_rx: Some(rel_rx),
+                },
+            );
+        }
+
+        // Release `file_ops_mu.read()` so `remove_unreferenced` enters its critical section
+        // and rechecks partial ownership under `file_ops_mu.write()`.
+        drop(ops_read);
+        sweep_task.await.unwrap().unwrap();
+
+        let res = srv.last_orphan_sweep();
+        assert!(res.pass_completed);
+        assert_eq!(
+            res.stale_partials, 0,
+            "claimed partial must not be unlinked"
+        );
+        assert!(
+            abs.exists(),
+            "claimed partial file was unlinked during sweep"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
