@@ -70,12 +70,8 @@ On every crate, open or not, the script also wants the 21 checks printed
 once, in the gate's order and none after its end, with `behavior`,
 `recording`, `coverage` and `api` as `pass`. No check may be `warn`. A
 check may be `skip` only with the text the script holds for it: `tests`,
-`side effects` and `held-out`, which the tool does not do for Go, and
-`canary` on `framecrypt-rs`. The canary changes recorded answers and
-expects the comparison to notice; it changes only an answer that is a
-plain string, number or boolean, and no export of the framecrypt adapter
-answers with one, so for `framecrypt-rs` the canary does not run. Its
-comparison is the tool's own, the same as in the eleven crates where it runs.
+`side effects` and `held-out`, which the tool does not do for Go. Every
+verification crate runs `canary`.
 `recorded-from.json` must be unchanged after recording, but for the digest
 of the rust-anything binary, which differs between two builds of the same
 release: it holds the fingerprints of the Go sources and the list of
@@ -287,16 +283,22 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `encoding/json/v2` and `jsontext`, with the old behaviour), for what the
   admission wire uses and no more: reading tokens, `Valid`, `Compact`,
   writing a `RawMessage` and a string, and decoding strings, integers,
-  booleans, slices, raw values and structs that refuse unknown names. The
-  error texts and the limit of 10000 nested values are that version's
-  (measured, and recorded through `SealPayload` and `Freeze`). The names
-  of a struct are matched exactly; Go also takes another case, which no
-  caller reaches, because the admission wire refuses such a name first
-  (recorded). Floats, maps, interfaces, the
-  options of a `Decoder` and `Marshal` of a whole value are not there.
+  booleans, slices (`Vec<T>`, and `Slice<T>` when capacity reuse across
+  repeated decodes is needed), raw values and structs that refuse unknown
+  names (matching exact names first and then Unicode simple case-folded
+  names as in Go). The error texts and the limit of 10000 nested values are
+  that version's (measured, and recorded through `SealPayload` and
+  `Freeze`). Floats, maps, interfaces, the options of a `Decoder` and
+  `Marshal` of a whole value are not there.
   Open: `noxa-olmdir` (serde, the 14 differences above) and `noxa-e2ee`
   (its own `go_json_string`) do not use this crate yet (`rust/BRIDGE.md`,
   "One `encoding/json` for every ported type").
+- `noxa-logging`: no stack trace from warn (development) or error
+  (production) on; the caller is the Rust source position; no events above
+  error (`dpanic`, `panic`, `fatal`); only the field kinds of `tracing`;
+  `Debug` values are written as text (`rust/BRIDGE.md`); development
+  console timestamps default to UTC (`Z`) unless a fixed timezone offset
+  is configured via `with_offset`.
 
 - `noxa-tlscert`: a certificate it makes has the same fields as Go's and
   its three extensions in another order (names, key usage, extended key
@@ -510,7 +512,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | `netguard-rs` | `internal/netguard/` through `rust/netguard-rs/testdata/netguard/` | `noxa-netguard` | 550 | gated |
 | `cc-rs` | `internal/mediacc/cc/` through `rust/cc-rs/testdata/cc/` | `noxa-cc` | 149 | gated |
 | `updatemanifest-rs` | `internal/updatemanifest/` | `noxa-update` | 350 | gated; size allowed up to 13x by ADR-008 |
-| `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 358 | gated; the canary does not run (no plain answer) |
+| `framecrypt-rs` | `internal/framecrypt/` through `rust/framecrypt-rs/testdata/framecrypt/` | `noxa-framecrypt` | 383 | gated |
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
 | `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | matches; gate open: literals, ADR-011 |
 | `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1944 | gated; `GenerateX25519` does not cross |
@@ -530,13 +532,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/e2ee/olmdir/` | 309 | B | matches (`olmdir-rs`, through an adapter); gate open: literals, ADR-011 |
 | 0 | `internal/e2ee/ratchet/` | 174 | C | golden (18 lines) |
 | 0 | `internal/framecrypt/` | 349 | B | gated (`framecrypt-rs`, through an adapter) |
-| 0 | `internal/logging/` | 31 | C | part (1084 lines): the console lines of development mode wait. Known differences: no stack trace from error on; the caller is the Rust source position; no events above error (dpanic, panic, fatal); only the field kinds of `tracing`; `Debug` values are written as text (`rust/BRIDGE.md`) |
+| 0 | `internal/logging/` | 31 | C | golden (1148 lines) |
 | 0 | `internal/mediacc/keyframe/` | 43 | B | gated (`keyframe-rs`, through an adapter) |
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
 | 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
-| 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only; API provisional (a thread): moves to tokio when the unit is completed (ADR-012) |
+| 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only |
 | 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation): moves to tokio and async traits when the unit is completed (ADR-012) |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | part (2556 lines): `NewEngine` with the voice of the server image (only there is the blended style checked) and `Open` wait for that image |

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use noxa_logging::{Config, Level, Sampler, Value, encode, new};
+use noxa_logging::{Config, Level, Sampler, Value, encode, encode_console, new};
 
 const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -97,6 +97,48 @@ fn every_line_of_the_golden_file() {
                     .collect();
                 let nanos = nanos.parse().expect("nanos");
                 let got = encode(level(name), nanos, &unhex(caller), &unhex(message), &fields);
+                assert_eq!(got, unhex(want), "line {line_number}");
+            }
+            [
+                "dev_entry",
+                nanos,
+                offset,
+                name,
+                message,
+                specs,
+                "=>",
+                caller,
+                want,
+            ] => {
+                let specs: Vec<(Vec<u8>, Spec)> = specs
+                    .split(',')
+                    .filter(|spec| !spec.is_empty())
+                    .map(field)
+                    .collect();
+                let fields: Vec<(&[u8], Value)> = specs
+                    .iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            Spec::Str(text) => Value::Str(text),
+                            Spec::Error(text) => Value::Error(text),
+                            Spec::Int(number) => Value::Int(*number),
+                            Spec::Uint(number) => Value::Uint(*number),
+                            Spec::Bool(value) => Value::Bool(*value),
+                            Spec::Float(number) => Value::Float(*number),
+                        };
+                        (&key[..], value)
+                    })
+                    .collect();
+                let nanos = nanos.parse().expect("nanos");
+                let offset = offset.parse().expect("offset");
+                let got = encode_console(
+                    level(name),
+                    nanos,
+                    offset,
+                    &unhex(caller),
+                    &unhex(message),
+                    &fields,
+                );
                 assert_eq!(got, unhex(want), "line {line_number}");
             }
             ["sampler", id, dev, name] => {

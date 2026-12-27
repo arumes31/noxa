@@ -72,14 +72,20 @@ pub fn split_annex_b(b: Value) -> Result<Value, String> {
     })
 }
 
-/// Port of `CanonicalH264` (`framecrypt/adapter.go:22`).
+/// Port of `SplitAnnexBCount` (`framecrypt/adapter.go:22`).
+pub fn split_annex_b_count(b: Value) -> Result<i64, String> {
+    let b = json_bytes(&b)?;
+    Ok(noxa_framecrypt::split_annex_b(&b).len() as i64)
+}
+
+/// Port of `CanonicalH264` (`framecrypt/adapter.go:27`).
 pub fn canonical_h264(au: Vec<i64>, sps: Vec<i64>, pps: Vec<i64>) -> Result<Value, String> {
     let (out, keyframe) = noxa_framecrypt::canonical_h264(&bytes(au), &bytes(sps), &bytes(pps))
         .map_err(|e| e.to_string())?;
     Ok(json!([ints(&out), keyframe]))
 }
 
-/// Port of `Encryptor` (`framecrypt/adapter.go:70`).
+/// Port of `Encryptor` (`framecrypt/adapter.go:75`).
 pub fn encryptor(random: Value, calls: Option<Vec<Value>>) -> Result<Vec<Value>, String> {
     let mut random = json_bytes(&random)?.into_iter();
     let mut enc = Encryptor::with_random(move |buf| buf.fill_with(|| random.next().unwrap_or(0)));

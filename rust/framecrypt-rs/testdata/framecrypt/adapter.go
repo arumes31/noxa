@@ -18,6 +18,11 @@ func SplitAnnexB(b []byte) [][]byte {
 	return framecrypt.SplitAnnexB(b)
 }
 
+// SplitAnnexBCount returns the number of NAL units SplitAnnexB finds in b.
+func SplitAnnexBCount(b []byte) int {
+	return len(framecrypt.SplitAnnexB(b))
+}
+
 // CanonicalH264 is framecrypt.CanonicalH264.
 func CanonicalH264(au, sps, pps []byte) ([]byte, bool, error) {
 	return framecrypt.CanonicalH264(au, sps, pps)

@@ -1,0 +1,39 @@
+# cargo-deny v2 configuration for the Rust workspace (rust/).
+# Checked against the base stack policy in rust/DECISIONS.md (ADR-012).
+
+[graph]
+all-features = false
+
+[advisories]
+# Deny known security advisories, unmaintained/unsound crates, and yanked versions.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Strict allow-list (cargo-deny v2 denies all unlisted licenses by default).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { crate = "ring", use-instead = "aws-lc-rs", reason = "ADR-012 pins aws-lc-rs as the single TLS crypto provider (X25519MLKEM768)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

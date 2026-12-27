@@ -18,7 +18,7 @@ pub enum Value<'a> {
 
 /// A JSON string as zap escapes it: only what JSON needs, and U+FFFD for
 /// bytes that are not UTF-8.
-fn string(out: &mut Vec<u8>, text: &[u8]) {
+pub(crate) fn string(out: &mut Vec<u8>, text: &[u8]) {
     out.push(b'"');
     for chunk in text.utf8_chunks() {
         for &byte in chunk.valid().as_bytes() {
@@ -53,6 +53,16 @@ fn float(out: &mut Vec<u8>, value: f64) {
     }
 }
 
+pub(crate) fn value(out: &mut Vec<u8>, val: &Value) {
+    match val {
+        Value::Str(text) | Value::Error(text) => string(out, text),
+        Value::Int(number) => write!(out, "{number}").expect("write"),
+        Value::Uint(number) => write!(out, "{number}").expect("write"),
+        Value::Bool(flag) => write!(out, "{flag}").expect("write"),
+        Value::Float(number) => float(out, *number),
+    }
+}
+
 /// The line for one entry, with its line feed: level, time in seconds
 /// since 1970, caller, message and the fields in their order.
 pub fn encode(
@@ -71,17 +81,11 @@ pub fn encode(
     string(&mut out, caller);
     out.extend(b",\"msg\":");
     string(&mut out, message);
-    for (key, value) in fields {
+    for (key, val) in fields {
         out.push(b',');
         string(&mut out, key);
         out.push(b':');
-        match value {
-            Value::Str(text) | Value::Error(text) => string(&mut out, text),
-            Value::Int(number) => write!(out, "{number}").expect("write"),
-            Value::Uint(number) => write!(out, "{number}").expect("write"),
-            Value::Bool(value) => write!(out, "{value}").expect("write"),
-            Value::Float(number) => float(&mut out, *number),
-        }
+        value(&mut out, val);
     }
     out.extend(b"}\n");
     out

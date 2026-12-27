@@ -28,9 +28,30 @@
       "prototype": "func SplitAnnexB(b []byte) [][]byte"
     },
     {
-      "name": "CanonicalH264",
+      "name": "SplitAnnexBCount",
       "file": "framecrypt/adapter.go",
       "line": 22,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(int)",
+      "prototype": "func SplitAnnexBCount(b []byte) int"
+    },
+    {
+      "name": "CanonicalH264",
+      "file": "framecrypt/adapter.go",
+      "line": 27,
       "params": [
         {
           "name": "au",
@@ -65,7 +86,7 @@
     {
       "name": "Encryptor",
       "file": "framecrypt/adapter.go",
-      "line": 70,
+      "line": 75,
       "params": [
         {
           "name": "random",

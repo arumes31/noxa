@@ -76,18 +76,56 @@ fn events_become_lines_with_the_fields_in_their_order() {
 }
 
 #[test]
-fn development_drops_nothing_and_levels_above_error_write_nothing() {
+fn development_writes_console_lines_without_sampling_and_levels_above_error_write_nothing() {
     let lines = Lines::default();
     let config = new(true, "debug").expect("config");
     let subscriber = tracing_subscriber::registry()
         .with(config.level_filter())
-        .with(config.layer(lines.clone()));
+        .with(config.layer(lines.clone()).with_clock(clock));
     tracing::subscriber::with_default(subscriber, || {
+        let error = std::io::Error::other("unavailable");
+        let line = line!() + 1;
+        tracing::warn!(
+            dataset = "chat",
+            error = &error as &dyn std::error::Error,
+            n = -3,
+            "retention batch failed"
+        );
+        let want = format!(
+            "2025-12-26T11:53:20.500Z\tWARN\ttests/layer.rs:{line}\tretention batch failed\t{{\"dataset\": \"chat\", \"error\": \"unavailable\", \"n\": -3}}\n"
+        );
+        assert_eq!(lines.take(), want);
+
+        let line = line!() + 1;
+        tracing::info!("plain dev message");
+        assert_eq!(
+            lines.take(),
+            format!("2025-12-26T11:53:20.500Z\tINFO\ttests/layer.rs:{line}\tplain dev message\n")
+        );
+
         for _ in 0..250 {
             tracing::info!("same");
         }
     });
     assert_eq!(lines.take().lines().count(), 250);
+
+    // Custom timezone offset in development mode.
+    let subscriber = tracing_subscriber::registry()
+        .with(config.level_filter())
+        .with(
+            config
+                .layer(lines.clone())
+                .with_clock(clock)
+                .with_offset(2 * 3600),
+        );
+    tracing::subscriber::with_default(subscriber, || {
+        let line = line!() + 1;
+        tracing::debug!("shifted");
+        assert_eq!(
+            lines.take(),
+            format!("2025-12-26T13:53:20.500+0200\tDEBUG\ttests/layer.rs:{line}\tshifted\n")
+        );
+    });
 
     let config = new(false, "panic").expect("config");
     let subscriber = tracing_subscriber::registry()

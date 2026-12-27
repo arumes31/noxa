@@ -632,9 +632,8 @@ impl Decode for bool {
 /// Go, an array decodes into the elements already there and the slice is
 /// cut to its length.
 ///
-/// shortcut: Go also reuses elements past the length that are still in
-/// the capacity; a `Vec` drops them. Model capacity if a caller decodes
-/// twice into one slice.
+/// For callers that decode multiple times into one slice and need Go's
+/// capacity reuse of elements past the length, use [`Slice`].
 impl<T: Decode + Default> Decode for Vec<T> {
     fn decode(&mut self, src: &[u8]) -> Result<(), TypeError> {
         match shape(src)? {
@@ -651,6 +650,147 @@ impl<T: Decode + Default> Decode for Vec<T> {
                     self[i].decode(element)?;
                 }
                 self.truncate(len);
+                Ok(())
+            }
+            _ => Err(TypeError),
+        }
+    }
+}
+
+/// A Go slice that preserves elements past its length up to its capacity,
+/// matching Go's `encoding/json` when decoding multiple times into one slice.
+///
+/// [`Default`] is Go's `nil` slice. Decoding `null` resets it to `nil`
+/// (capacity 0), decoding `[]` resets it to an empty non-nil slice
+/// (capacity 0), and decoding a non-empty array reuses backing elements in
+/// `0..cap`.
+#[derive(Debug, Clone)]
+pub struct Slice<T> {
+    backing: Option<Vec<T>>,
+    len: usize,
+}
+
+impl<T> Default for Slice<T> {
+    fn default() -> Self {
+        Self::nil()
+    }
+}
+
+impl<T> Slice<T> {
+    pub const fn nil() -> Self {
+        Self {
+            backing: None,
+            len: 0,
+        }
+    }
+
+    pub fn from_vec(values: Vec<T>) -> Self {
+        let len = values.len();
+        Self {
+            backing: Some(values),
+            len,
+        }
+    }
+
+    pub fn is_nil(&self) -> bool {
+        self.backing.is_none()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn cap(&self) -> usize {
+        self.backing.as_ref().map_or(0, Vec::len)
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.backing.as_deref().map_or(&[], |buf| &buf[..self.len])
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.backing
+            .as_deref_mut()
+            .map_or(&mut [], |buf| &mut buf[..self.len])
+    }
+
+    /// Shortens the slice to `len` without dropping elements in `len..cap`,
+    /// matching Go's `s = s[:len]`.
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        let mut values = self.backing.unwrap_or_default();
+        values.truncate(self.len);
+        values
+    }
+}
+
+impl<T> std::ops::Deref for Slice<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> std::ops::DerefMut for Slice<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> AsRef<[T]> for Slice<T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> From<Vec<T>> for Slice<T> {
+    fn from(values: Vec<T>) -> Self {
+        Self::from_vec(values)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Slice<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Eq> Eq for Slice<T> {}
+
+impl<T: Decode + Default> Decode for Slice<T> {
+    fn decode(&mut self, src: &[u8]) -> Result<(), TypeError> {
+        match shape(src)? {
+            Shape::Null => {
+                self.backing = None;
+                self.len = 0;
+                Ok(())
+            }
+            Shape::Array(elements) if elements.is_empty() => {
+                self.backing = Some(Vec::new());
+                self.len = 0;
+                Ok(())
+            }
+            Shape::Array(elements) => {
+                let new_len = elements.len();
+                let buf = self.backing.get_or_insert_with(Vec::new);
+                for (i, element) in elements.into_iter().enumerate() {
+                    if i == buf.len() {
+                        buf.push(T::default());
+                    }
+                    if i >= self.len {
+                        self.len = i + 1;
+                    }
+                    buf[i].decode(element)?;
+                }
+                self.len = new_len;
                 Ok(())
             }
             _ => Err(TypeError),
@@ -680,14 +820,43 @@ impl Decode for RawMessage {
     }
 }
 
+/// Canonical single-character representative under Unicode simple case
+/// folding (1-to-1 per scalar value, never expanding `ß` to `SS`).
+fn fold_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    let mut upper = c.to_uppercase();
+    let u = match (upper.next(), upper.next()) {
+        (Some(ch), None) => ch,
+        _ => c,
+    };
+    let mut lower = u.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(ch), None) => ch,
+        _ => u,
+    }
+}
+
+/// Go's `strings.EqualFold`: case-insensitive equality under Unicode simple
+/// case folding, used by `encoding/json` when no struct field matches a key
+/// name exactly.
+pub fn equal_fold(a: &str, b: &str) -> bool {
+    let mut ac = a.chars();
+    let mut bc = b.chars();
+    loop {
+        match (ac.next(), bc.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y || fold_char(x) == fold_char(y) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// Decodes the members of an object into the fields of a Go struct:
 /// `field` is given each name and the text of its value, and answers
 /// nothing for a name the struct does not have, which is refused as with
 /// `DisallowUnknownFields`.
-///
-/// shortcut: a name must be written as the struct's tag has it; Go also
-/// takes one that differs in case. Every ported caller refuses such names
-/// before it decodes. Fold the names here when one does not.
 pub fn decode_fields<'a>(
     src: &'a [u8],
     mut field: impl FnMut(&str, &'a [u8]) -> Option<Result<(), TypeError>>,
@@ -702,15 +871,24 @@ pub fn decode_fields<'a>(
 }
 
 /// Implements [`Decode`] for a struct, as Go decodes one with these `json`
-/// tags and `DisallowUnknownFields`.
+/// tags and `DisallowUnknownFields`: exact field names match first, then
+/// Unicode simple case-folded names in declaration order.
 #[macro_export]
 macro_rules! decode_struct {
     ($type:ty { $($field:ident: $name:literal),+ $(,)? }) => {
         impl $crate::Decode for $type {
             fn decode(&mut self, src: &[u8]) -> Result<(), $crate::TypeError> {
-                $crate::decode_fields(src, |name, value| match name {
-                    $($name => Some($crate::Decode::decode(&mut self.$field, value)),)+
-                    _ => None,
+                $crate::decode_fields(src, |name, value| {
+                    match name {
+                        $($name => return Some($crate::Decode::decode(&mut self.$field, value)),)+
+                        _ => {}
+                    }
+                    $(
+                        if $crate::equal_fold(name, $name) {
+                            return Some($crate::Decode::decode(&mut self.$field, value));
+                        }
+                    )+
+                    None
                 })
             }
         }

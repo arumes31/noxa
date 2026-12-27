@@ -37,15 +37,11 @@ GATE_ORDER=$'fmt\nclippy\ncargo test\nunsafe\nlockfile\nported\nsize\nliterals\n
 export GATE_CHECKS="$GATE_ORDER"$'\naccepted diffs\nknown failures\nbatch\napp replay\nobligations'
 
 # The only checks that may be 'skip', each with the whole text the gate
-# prints: "<crate, or * for every crate><TAB><check><TAB><text>". The first
-# three the tool does not do for Go. The canary changes recorded answers and
-# expects the comparison to notice; it takes only an answer that is a plain
-# string, number or boolean, and framecrypt has none, so there it does not
-# run (rust/MAP.md).
+# prints: "<crate, or * for every crate><TAB><check><TAB><text>". The three
+# checks below are not implemented for Go by rust-anything 6.4.0.
 export GATE_SKIPS=$'*\ttests\t0 tests, 0 assertions; saved as the baseline once gate passes
 *\tside effects\tnothing looked for calls that change files, use the network or start programs in Go
-*\theld-out\tskipped: fuzz is only tested for TypeScript/JavaScript napi and Python PyO3 ports, and this one is Go (a JSON dispatcher); the recorded cases are the only inputs checked
-framecrypt-rs\tcanary\tskipped: only a plain string, number or boolean is changed, and no recorded call that must match answers with one'
+*\theld-out\tskipped: fuzz is only tested for TypeScript/JavaScript napi and Python PyO3 ports, and this one is Go (a JSON dispatcher); the recorded cases are the only inputs checked'
 # Prints "mark check" for each line of gate_checks output (stdin) of crate
 # $1 that is not 'pass', not 'FAIL' (judged where the gate is judged) and
 # not one of those skips.
@@ -159,7 +155,7 @@ selftest_got="$(open_records <(printf '# x\n\na-rs error cases ADR-012 A fails a
 selftest_got="$(printf 'pass\tsize\tx\nFAIL\tsize\tx\nskip\ttests\t0 tests, 0 assertions; saved as the baseline once gate passes\nskip\ttests\t1 test\nskip\tcanary\tskipped: only a plain string, number or boolean is changed, and no recorded call that must match answers with one\nwarn\tapi\tx\n????\t?\tx\n' | odd_marks ntp-rs | paste -sd, -)"
 [[ "$selftest_got" == 'skip tests,skip canary,warn api,???? ?' ]]
 selftest_got="$(printf 'skip\tcanary\tskipped: only a plain string, number or boolean is changed, and no recorded call that must match answers with one\nskip\tcoverage\tx\n' | odd_marks framecrypt-rs | paste -sd, -)"
-[[ "$selftest_got" == 'skip coverage' ]]
+[[ "$selftest_got" == 'skip canary,skip coverage' ]]
 selftest_got="$(printf '{\n  "a": {\n    "sha256": "0a",\n    "t": 1\n  },\n  "x/sha256": "0a"\n}\n' | without_tool_digest | paste -sd' ' -)"
 [[ "$selftest_got" == '{   "a": {     "t": 1   },   "x/sha256": "0a" } end' ]]
 for bad in '{}' $'    "sha256": "0a",\n    "sha256": "0b"'; do

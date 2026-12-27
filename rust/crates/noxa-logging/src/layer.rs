@@ -8,7 +8,7 @@ use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
 
-use crate::{Level, Sampler, Value, encode};
+use crate::{Level, Sampler, Value, encode, encode_console};
 
 enum Owned {
     Str(String),
@@ -80,10 +80,13 @@ fn system_nanos() -> i64 {
     now.map_or(0, |since| since.as_nanos() as i64)
 }
 
-/// Writes one line of JSON per event that the sampler lets through.
+/// Writes one line per event that the sampler lets through: JSON in
+/// production mode, tab-separated console lines in development mode.
 pub struct JsonLayer<W> {
     writer: Mutex<W>,
     sampler: Option<Sampler>,
+    development: bool,
+    offset_secs: i32,
     clock: fn() -> i64,
 }
 
@@ -92,8 +95,22 @@ impl<W: Write + Send + 'static> JsonLayer<W> {
         Self {
             writer: Mutex::new(writer),
             sampler,
+            development: false,
+            offset_secs: 0,
             clock: system_nanos,
         }
+    }
+
+    /// Selects development console output (`true`) or production JSON output (`false`).
+    pub fn with_development(mut self, development: bool) -> Self {
+        self.development = development;
+        self
+    }
+
+    /// Fixed timezone offset in seconds east of UTC for development console timestamps.
+    pub fn with_offset(mut self, offset_secs: i32) -> Self {
+        self.offset_secs = offset_secs;
+        self
     }
 
     /// The same layer with another clock: nanoseconds since 1970.
@@ -139,13 +156,24 @@ impl<S: Subscriber, W: Write + Send + 'static> Layer<S> for JsonLayer<W> {
             metadata.file().unwrap_or("undefined"),
             metadata.line().unwrap_or(0),
         );
-        let line = encode(
-            level,
-            now,
-            caller.as_bytes(),
-            seen.message.as_bytes(),
-            &fields,
-        );
+        let line = if self.development {
+            encode_console(
+                level,
+                now,
+                self.offset_secs,
+                caller.as_bytes(),
+                seen.message.as_bytes(),
+                &fields,
+            )
+        } else {
+            encode(
+                level,
+                now,
+                caller.as_bytes(),
+                seen.message.as_bytes(),
+                &fields,
+            )
+        };
         // A log that cannot be written has nowhere to say so.
         let _ = self.writer.lock().expect("writer").write_all(&line);
     }

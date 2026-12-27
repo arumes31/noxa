@@ -11,6 +11,7 @@ char *rust_anything_call(const char *name, const char *args);
 void rust_anything_free(char *ptr);
 void rust_anything_take(void *held, uint8_t *out);
 int rust_anything_w_SplitAnnexB(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len, void **held, char **err);
+int rust_anything_w_SplitAnnexBCount(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len, void **held, char **err);
 int rust_anything_w_CanonicalH264(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len, void **held, char **err);
 */
 import "C"
@@ -540,7 +541,39 @@ func SplitAnnexB(raArg0 []byte) [][]byte {
 	return r0
 }
 
-// CanonicalH264 is the Rust port of `func CanonicalH264(au, sps, pps []byte) ([]byte, bool, error)` (`framecrypt/adapter.go:22`): binary wire, no JSON.
+// SplitAnnexBCount is the Rust port of `func SplitAnnexBCount(b []byte) int` (`framecrypt/adapter.go:22`): binary wire, no JSON.
+func SplitAnnexBCount(raArg0 []byte) int {
+	cwb := make([]byte, 0, 128)
+	if raArg0 == nil {
+		cwb = append(cwb, 0)
+	} else {
+		cwb = append(cwb, 1)
+		cwb = cwU32(cwb, len(raArg0))
+		for _, v0 := range raArg0 {
+			cwb = cwI64(cwb, int64(v0))
+		}
+	}
+	var r0 int
+	var cwStack [512]byte
+	cwOut := cwStack[:]
+	var n C.size_t
+	var errp *C.char
+	var held unsafe.Pointer
+	status := C.rust_anything_w_SplitAnnexBCount(cwPtr(cwb), C.size_t(len(cwb)), (*C.uint8_t)(unsafe.Pointer(&cwOut[0])), C.size_t(len(cwOut)), &n, &held, &errp)
+	if status == 2 {
+		cwOut = make([]byte, int(n))
+		C.rust_anything_take(held, (*C.uint8_t)(unsafe.Pointer(&cwOut[0])))
+		status = 0
+	}
+	if status == 1 {
+		panic(rustAnythingErr(errp))
+	}
+	cwr := &cwReader{b: cwOut[:n]}
+	r0 = int(cwr.i64())
+	return r0
+}
+
+// CanonicalH264 is the Rust port of `func CanonicalH264(au, sps, pps []byte) ([]byte, bool, error)` (`framecrypt/adapter.go:27`): binary wire, no JSON.
 func CanonicalH264(raArg0 []byte, raArg1 []byte, raArg2 []byte) ([]byte, bool, error) {
 	cwb := make([]byte, 0, 128)
 	if raArg0 == nil {
@@ -598,7 +631,7 @@ func CanonicalH264(raArg0 []byte, raArg1 []byte, raArg2 []byte) ([]byte, bool, e
 	return r0, r1, nil
 }
 
-// Encryptor is the Rust port of `func Encryptor(random []byte, calls []Call) []Result` (`framecrypt/adapter.go:70`).
+// Encryptor is the Rust port of `func Encryptor(random []byte, calls []Call) []Result` (`framecrypt/adapter.go:75`).
 func Encryptor(raArg0 []byte, raArg1 []Call) []Result {
 	raw, err := rustAnythingCall("Encryptor", raArg0, raArg1)
 	rustAnythingMust(err)
