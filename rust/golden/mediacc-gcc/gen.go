@@ -439,7 +439,7 @@ func main() {
 
 	// -------------------------------------------------------------------------
 	// Scenario 2: Congestion -> overuse -> decrease -> underuse/hold ->
-	//             additive increase near last decrease rate -> recovery
+	//             return to increase -> multiplicative recovery
 	// -------------------------------------------------------------------------
 	{
 		h := newHarness(2_000_000, 50_000, 20_000_000, 2000, true)
@@ -484,7 +484,7 @@ func main() {
 			sendAndReport(15, 1200, 10, -5_000, 40)
 		}
 
-		// Phase D: Steady clean stream near decrease rate -> additive increase then recovery
+		// Phase D: Steady clean stream -> return to increase & multiplicative recovery
 		for range 8 {
 			sendAndReport(15, 1200, 10, 0, 40)
 		}

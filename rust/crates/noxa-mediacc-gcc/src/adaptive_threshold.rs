@@ -69,14 +69,14 @@ impl AdaptiveThreshold {
     }
 
     pub fn compare(&mut self, estimate: i64, _delta: i64) -> (Usage, i64, i64) {
-        self.num_deltas += 1;
+        self.num_deltas = self.num_deltas.wrapping_add(1);
         if self.num_deltas < 2 {
             return (Usage::Normal, estimate, self.max);
         }
         let t = self.num_deltas.min(MAX_DELTAS).wrapping_mul(estimate);
         let usage = if t > self.thresh {
             Usage::Over
-        } else if t < -self.thresh {
+        } else if t < self.thresh.wrapping_neg() {
             Usage::Under
         } else {
             Usage::Normal
@@ -91,8 +91,9 @@ impl AdaptiveThreshold {
         if self.last_update.is_zero() {
             self.last_update = now;
         }
-        let abs_estimate = (((estimate / MICROSECOND) as f64).abs() as i64) * MICROSECOND;
-        if abs_estimate > self.thresh + 15 * MILLISECOND {
+        let abs_estimate =
+            (((estimate / MICROSECOND) as f64).abs() as i64).wrapping_mul(MICROSECOND);
+        if abs_estimate > self.thresh.wrapping_add(15 * MILLISECOND) {
             self.last_update = now;
             return;
         }
@@ -102,11 +103,14 @@ impl AdaptiveThreshold {
             self.overuse_coefficient_up
         };
         let max_time_delta_ms = 100_i64;
-        let time_delta =
-            (now.sub(self.last_update) / MILLISECOND).min(max_time_delta_ms) * MILLISECOND;
-        let d = abs_estimate - self.thresh;
+        let time_delta = (now.sub(self.last_update) / MILLISECOND)
+            .min(max_time_delta_ms)
+            .wrapping_mul(MILLISECOND);
+        let d = abs_estimate.wrapping_sub(self.thresh);
         let add = k * ((d / MILLISECOND) as f64) * ((time_delta / MILLISECOND) as f64);
-        self.thresh += ((add * 1000.0) as i64) * MICROSECOND;
+        self.thresh = self
+            .thresh
+            .wrapping_add(((add * 1000.0) as i64).wrapping_mul(MICROSECOND));
         self.thresh = clamp_duration(self.thresh, self.min, self.max);
         self.last_update = now;
     }

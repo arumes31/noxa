@@ -65,7 +65,7 @@ impl RateCalculator {
                 on_rate_update(next.size.wrapping_mul(8));
                 continue;
             }
-            let cutoff = next.arrival.add(-self.window);
+            let cutoff = next.arrival.add(self.window.wrapping_neg());
             while let Some(front) = self.history.front() {
                 if front.arrival >= cutoff {
                     break;
@@ -83,7 +83,7 @@ impl RateCalculator {
             if dt <= 0 {
                 continue;
             }
-            on_rate_update(((8 * self.sum) as f64 / duration_seconds(dt)) as i64);
+            on_rate_update((self.sum.wrapping_mul(8) as f64 / duration_seconds(dt)) as i64);
         }
     }
 

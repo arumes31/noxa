@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 noxa-cc = { path = "../noxa-cc" }
-noxa-gocompat-time = { path = "../noxa-gocompat-time" }
 noxa-ntp = { path = "../noxa-ntp" }
 
 [lints]

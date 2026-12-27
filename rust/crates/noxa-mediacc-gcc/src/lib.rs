@@ -137,16 +137,22 @@ pub fn wall_after_func(duration_ns: i64, f: Box<dyn FnOnce() + Send + 'static>) 
         let (lock, cvar) = &*state_thread;
         let mut st = lock.lock().expect("wall timer lock");
         if !wait.is_zero() && !st.stopped {
-            let deadline = std::time::Instant::now() + wait;
-            while !st.stopped {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
+            if let Some(deadline) = std::time::Instant::now().checked_add(wait) {
+                while !st.stopped {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(st, remaining)
+                        .expect("wall timer condvar");
+                    st = guard;
                 }
-                let (guard, _) = cvar
-                    .wait_timeout(st, remaining)
-                    .expect("wall timer condvar");
-                st = guard;
+            } else {
+                // Duration overflows Instant; park until cancelled.
+                while !st.stopped {
+                    st = cvar.wait(st).expect("wall timer condvar");
+                }
             }
         }
         if st.stopped {

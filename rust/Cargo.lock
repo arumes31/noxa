@@ -1327,7 +1327,6 @@ name = "noxa-mediacc-gcc"
 version = "0.7.1"
 dependencies = [
  "noxa-cc",
- "noxa-gocompat-time",
  "noxa-ntp",
 ]
 

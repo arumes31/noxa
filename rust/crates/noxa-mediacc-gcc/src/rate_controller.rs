@@ -299,76 +299,82 @@ impl RateController {
             .decrease(now)
     }
 
-    pub fn on_delay_stats(&self, ds: DelayStats) {
-        let next = {
-            let mut inner = self.inner.lock().expect("rate controller lock");
-            let now = (self.now)();
-            if ds.usage != Usage::Over {
-                inner.loss_limited_overuse = Time::default();
-            } else {
-                inner.last_overuse = now;
-            }
+    pub(crate) fn compute_delay_stats(&self, ds: DelayStats) -> Option<DelayStats> {
+        let mut inner = self.inner.lock().expect("rate controller lock");
+        let now = (self.now)();
+        if ds.usage != Usage::Over {
+            inner.loss_limited_overuse = Time::default();
+        } else {
+            inner.last_overuse = now;
+        }
 
-            if !inner.init {
-                inner.delay_stats = ds;
-                inner.delay_stats.state = State::Increase;
-                inner.init = true;
-                return;
-            }
-            let next_state = inner.delay_stats.state.transition(ds.usage);
+        if !inner.init {
             inner.delay_stats = ds;
-            inner.delay_stats.state = next_state;
+            inner.delay_stats.state = State::Increase;
+            inner.init = true;
+            return None;
+        }
+        let next_state = inner.delay_stats.state.transition(ds.usage);
+        inner.delay_stats = ds;
+        inner.delay_stats.state = next_state;
 
-            if inner.delay_stats.state == State::Hold {
-                return;
+        if inner.delay_stats.state == State::Hold {
+            return None;
+        }
+
+        let mut next = match inner.delay_stats.state {
+            State::Hold => return None,
+            State::Increase => {
+                let inc = inner.increase(now);
+                inner.target = clamp_int(inc, inner.min_bitrate, inner.max_bitrate);
+                let floor = inner.usage_floor(now);
+                if floor > inner.target {
+                    inner.target = clamp_int(floor, inner.min_bitrate, inner.max_bitrate);
+                    inner.last_update = now;
+                    inner.last_floor_raise = now;
+                }
+                DelayStats {
+                    generation: 0,
+                    usage_floor: floor,
+                    measurement: inner.delay_stats.measurement,
+                    estimate: inner.delay_stats.estimate,
+                    threshold: inner.delay_stats.threshold,
+                    last_receive_delta: inner.delay_stats.last_receive_delta,
+                    usage: inner.delay_stats.usage,
+                    state: inner.delay_stats.state,
+                    target_bitrate: inner.target,
+                }
             }
-
-            let mut next = match inner.delay_stats.state {
-                State::Hold => return,
-                State::Increase => {
-                    let inc = inner.increase(now);
-                    inner.target = clamp_int(inc, inner.min_bitrate, inner.max_bitrate);
-                    let floor = inner.usage_floor(now);
-                    if floor > inner.target {
-                        inner.target = clamp_int(floor, inner.min_bitrate, inner.max_bitrate);
-                        inner.last_update = now;
-                        inner.last_floor_raise = now;
-                    }
-                    DelayStats {
-                        generation: 0,
-                        usage_floor: floor,
-                        measurement: inner.delay_stats.measurement,
-                        estimate: inner.delay_stats.estimate,
-                        threshold: inner.delay_stats.threshold,
-                        last_receive_delta: inner.delay_stats.last_receive_delta,
-                        usage: inner.delay_stats.usage,
-                        state: inner.delay_stats.state,
-                        target_bitrate: inner.target,
-                    }
+            State::Decrease => {
+                let dec_now = (self.now)();
+                let dec = inner.decrease(dec_now);
+                inner.target = clamp_int(dec, inner.min_bitrate, inner.max_bitrate);
+                DelayStats {
+                    generation: 0,
+                    usage_floor: 0,
+                    measurement: inner.delay_stats.measurement,
+                    estimate: inner.delay_stats.estimate,
+                    threshold: inner.delay_stats.threshold,
+                    last_receive_delta: inner.delay_stats.last_receive_delta,
+                    usage: inner.delay_stats.usage,
+                    state: inner.delay_stats.state,
+                    target_bitrate: inner.target,
                 }
-                State::Decrease => {
-                    let dec_now = (self.now)();
-                    let dec = inner.decrease(dec_now);
-                    inner.target = clamp_int(dec, inner.min_bitrate, inner.max_bitrate);
-                    DelayStats {
-                        generation: 0,
-                        usage_floor: 0,
-                        measurement: inner.delay_stats.measurement,
-                        estimate: inner.delay_stats.estimate,
-                        threshold: inner.delay_stats.threshold,
-                        last_receive_delta: inner.delay_stats.last_receive_delta,
-                        usage: inner.delay_stats.usage,
-                        state: inner.delay_stats.state,
-                        target_bitrate: inner.target,
-                    }
-                }
-            };
-            next.generation = inner.generation;
-            next
+            }
         };
+        next.generation = inner.generation;
+        Some(next)
+    }
 
+    pub(crate) fn emit_delay_stats(&self, next: DelayStats) {
         let writer = Arc::clone(&self.ds_writer.lock().expect("ds_writer lock"));
         writer(next);
+    }
+
+    pub fn on_delay_stats(&self, ds: DelayStats) {
+        if let Some(next) = self.compute_delay_stats(ds) {
+            self.emit_delay_stats(next);
+        }
     }
 
     /// Probe transitions serialize with every delay decision, and callbacks run only

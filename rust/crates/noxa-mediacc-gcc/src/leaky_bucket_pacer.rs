@@ -92,6 +92,24 @@ struct PacerState {
     wake: Condvar,
 }
 
+fn advance_next_tick(next_tick: Instant, now: Instant, interval: Duration) -> Instant {
+    if next_tick > now {
+        return next_tick;
+    }
+    let interval_nanos = interval.as_nanos();
+    if interval_nanos == 0 {
+        return now;
+    }
+    let behind_nanos = now.duration_since(next_tick).as_nanos();
+    let steps = (behind_nanos / interval_nanos) + 1;
+    let advance_nanos = steps.saturating_mul(interval_nanos);
+    let advance = Duration::new(
+        (advance_nanos / 1_000_000_000).min(u64::MAX as u128) as u64,
+        (advance_nanos % 1_000_000_000) as u32,
+    );
+    next_tick.checked_add(advance).unwrap_or(now)
+}
+
 impl PacerState {
     fn get_target_bitrate(&self) -> i64 {
         *self.target_bitrate.lock().expect("pacer bitrate lock")
@@ -119,9 +137,7 @@ impl PacerState {
             drop(done);
 
             let now = Instant::now();
-            while next_tick <= now {
-                next_tick += self.pacing_interval;
-            }
+            next_tick = advance_next_tick(next_tick, now, self.pacing_interval);
             let elapsed_ms = now.saturating_duration_since(last_sent).as_millis() as i64;
             let mut budget =
                 ((elapsed_ms as f64) * (self.get_target_bitrate() as f64) / 8000.0) as i64;
@@ -226,6 +242,11 @@ impl Pacer for LeakyBucketPacer {
         if let Some(handle) = self.worker.lock().expect("pacer worker lock").take() {
             let _ = handle.join();
         }
+        self.state
+            .writers
+            .write()
+            .expect("pacer writers lock")
+            .clear();
         Ok(())
     }
 }
@@ -274,6 +295,37 @@ impl Pacer for NoOpPacer {
     fn set_target_bitrate(&self, _rate: i64) {}
 
     fn close(&self) -> Result<(), PacerError> {
+        self.writers.lock().expect("noop pacer lock").clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advance_next_tick_catches_up_in_o1() {
+        let base = Instant::now();
+        let interval = Duration::from_millis(5);
+
+        assert_eq!(advance_next_tick(base, base, interval), base + interval);
+        assert_eq!(
+            advance_next_tick(base, base + Duration::from_millis(4), interval),
+            base + interval
+        );
+        assert_eq!(
+            advance_next_tick(base, base + interval, interval),
+            base + Duration::from_millis(10)
+        );
+        assert_eq!(
+            advance_next_tick(base + interval, base, interval),
+            base + interval
+        );
+        let one_hour = Duration::from_secs(3600);
+        assert_eq!(
+            advance_next_tick(base, base + one_hour, interval),
+            base + one_hour + interval
+        );
     }
 }

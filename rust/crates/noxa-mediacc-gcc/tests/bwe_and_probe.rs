@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use noxa_mediacc_gcc::{
-    Acknowledgment, DEFAULT_INITIAL_BITRATE, DelayStats, Error, Header, LeakyBucketPacer,
-    MICROSECOND, MILLISECOND, NoOpPacer, Pacer, PacerError, PacketStatusChunk, RtcpPacket,
-    RtpHeaderExtension, RtpWriter, RtpWriterFn, SECOND, SendSideBwe, SendSideBweConfig, State,
-    StreamInfo, TRANSPORT_CC_URI, Time, TransportLayerCc, Usage, header_marshal_size, wall_now,
+    Acknowledgment, AdaptiveThreshold, DEFAULT_INITIAL_BITRATE, DelayStats, Error, Header,
+    LeakyBucketPacer, MICROSECOND, MILLISECOND, NoOpPacer, Pacer, PacerError, PacketStatusChunk,
+    RateCalculator, RtcpPacket, RtpHeaderExtension, RtpWriter, RtpWriterFn, SECOND, SendSideBwe,
+    SendSideBweConfig, State, StreamInfo, TRANSPORT_CC_URI, Time, Timer, TransportLayerCc, Usage,
+    header_marshal_size, wall_after_func, wall_now,
 };
 
 fn twcc_header(ssrc: u32, seq: u16) -> Header {
@@ -447,4 +449,306 @@ fn test_video_probe_concurrent_controller_state_and_close() {
     t3.join().unwrap();
     t4.join().unwrap().expect("close");
     assert!(!e.start_video_probe(10_000_000));
+}
+
+#[test]
+fn test_on_target_bitrate_change_delivery_and_reentrancy_from_write_rtcp() {
+    let now = Arc::new(Mutex::new(Time::from_unix(1000, 0)));
+    let now_cb = Arc::clone(&now);
+    let bwe = SendSideBwe::new(SendSideBweConfig {
+        pacer: Some(Arc::new(NoOpPacer::new())),
+        now: Some(Arc::new(move || *now_cb.lock().unwrap())),
+        after_func: Some(Arc::new(wall_after_func)),
+        ..SendSideBweConfig::default()
+    });
+
+    let notified = Arc::new(Mutex::new(Vec::new()));
+    {
+        let notified = Arc::clone(&notified);
+        let bwe_cb = bwe.clone();
+        bwe.on_target_bitrate_change(move |rate| {
+            assert_eq!(bwe_cb.get_target_bitrate(), rate);
+            let _ = bwe_cb.get_stats();
+            assert!(!bwe_cb.is_closed());
+            let mut rates = notified.lock().unwrap();
+            rates.push(rate);
+            if rates.len() == 2 {
+                // Must not deadlock when closing re-entrantly from write_rtcp notification.
+                bwe_cb.close().expect("re-entrant close");
+            }
+        });
+    }
+
+    let stream_info = StreamInfo {
+        ssrc: 1,
+        rtp_header_extensions: vec![RtpHeaderExtension {
+            uri: TRANSPORT_CC_URI.to_string(),
+            id: 1,
+        }],
+    };
+    let writer = bwe.add_stream(
+        &stream_info,
+        Arc::new(RtpWriterFn(|header: &Header, payload: &[u8]| {
+            Ok(header_marshal_size(header) + payload.len())
+        })),
+    );
+
+    let payload = vec![0u8; 1460];
+    for i in 0..=150_u16 {
+        let hdr = twcc_header(1, i);
+        writer.write(&hdr, &payload).expect("write");
+        let mut guard = now.lock().unwrap();
+        *guard = guard.add(10 * MILLISECOND);
+    }
+
+    let make_twcc = |base_seq: u16, count: u16, ref_time: u32| -> RtcpPacket {
+        RtcpPacket::TransportLayerCc(TransportLayerCc {
+            base_sequence_number: base_seq,
+            packet_status_count: count,
+            reference_time: ref_time,
+            packet_chunks: vec![PacketStatusChunk::RunLength {
+                packet_status_symbol: 1,
+                run_length: count,
+            }],
+            recv_deltas: vec![Some(10_000); usize::from(count)],
+        })
+    };
+
+    bwe.write_rtcp(&[make_twcc(0, 50, 1)]).expect("rtcp 1");
+    {
+        let mut guard = now.lock().unwrap();
+        *guard = guard.add(250 * MILLISECOND);
+    }
+    bwe.write_rtcp(&[make_twcc(50, 50, 10)]).expect("rtcp 2");
+    {
+        let mut guard = now.lock().unwrap();
+        *guard = guard.add(250 * MILLISECOND);
+    }
+    bwe.write_rtcp(&[make_twcc(100, 50, 20)]).expect("rtcp 3");
+
+    let rates = notified.lock().unwrap();
+    assert_eq!(
+        rates.len(),
+        2,
+        "expected 2 bitrate notifications: {rates:?}"
+    );
+    assert!(rates[0] > DEFAULT_INITIAL_BITRATE);
+    assert!(rates[1] > rates[0]);
+    assert!(bwe.is_closed());
+}
+
+#[test]
+fn test_on_target_bitrate_change_reentrancy_from_video_probe_and_timer() {
+    struct ManualTimer(Arc<AtomicBool>);
+    impl Timer for ManualTimer {
+        fn stop(&self) -> bool {
+            !self.0.swap(true, Ordering::SeqCst)
+        }
+    }
+
+    type TimerEntry = (Arc<AtomicBool>, Box<dyn FnOnce() + Send + 'static>);
+    let now = Arc::new(Mutex::new(Time::from_unix(2000, 0)));
+    let scheduled: Arc<Mutex<Option<TimerEntry>>> = Arc::new(Mutex::new(None));
+
+    let now_cb = Arc::clone(&now);
+    let scheduled_cb = Arc::clone(&scheduled);
+    let bwe = SendSideBwe::new(SendSideBweConfig {
+        pacer: Some(Arc::new(NoOpPacer::new())),
+        initial_bitrate: 2_000_000,
+        max_bitrate: 12_000_000,
+        now: Some(Arc::new(move || *now_cb.lock().unwrap())),
+        after_func: Some(Arc::new(move |_d, f| {
+            let stopped = Arc::new(AtomicBool::new(false));
+            *scheduled_cb.lock().unwrap() = Some((Arc::clone(&stopped), f));
+            Box::new(ManualTimer(stopped))
+        })),
+        ..SendSideBweConfig::default()
+    });
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    {
+        let events = Arc::clone(&events);
+        let bwe_cb = bwe.clone();
+        bwe.on_target_bitrate_change(move |rate| {
+            assert_eq!(bwe_cb.get_target_bitrate(), rate);
+            let _ = bwe_cb.get_stats();
+            assert!(!bwe_cb.is_closed());
+            assert!(!bwe_cb.start_video_probe(10_000_000));
+            let mut log = events.lock().unwrap();
+            log.push(rate);
+            if log.len() == 2 {
+                // Re-entrant close from probe expiry timer must not deadlock.
+                bwe_cb.close().expect("close from timer callback");
+            }
+        });
+    }
+
+    assert!(bwe.start_video_probe(8_000_000));
+    assert_eq!(*events.lock().unwrap(), vec![8_000_000]);
+
+    // Advance past probe lifetime and fire the scheduled timer callback.
+    {
+        let mut guard = now.lock().unwrap();
+        *guard = guard.add(SECOND);
+    }
+    let (stopped, cb) = scheduled
+        .lock()
+        .unwrap()
+        .take()
+        .expect("probe timer was scheduled");
+    assert!(!stopped.load(Ordering::SeqCst));
+    cb();
+
+    assert_eq!(*events.lock().unwrap(), vec![8_000_000, 2_000_000]);
+    assert!(bwe.is_closed());
+}
+
+#[test]
+fn test_default_leaky_bucket_pacer_add_stream_drop_stops_worker_and_releases_refs() {
+    let bwe = SendSideBwe::new(SendSideBweConfig {
+        initial_bitrate: 10_000_000,
+        ..SendSideBweConfig::default()
+    });
+    let sentinel = Arc::new(());
+    let weak_sentinel = Arc::downgrade(&sentinel);
+    let (tx, rx) = mpsc::channel();
+    let pacer = bwe.add_stream(
+        &StreamInfo {
+            ssrc: 11,
+            rtp_header_extensions: vec![],
+        },
+        Arc::new(RtpWriterFn(move |header: &Header, payload: &[u8]| {
+            let _keep = &sentinel;
+            let _ = tx.send(header.sequence_number);
+            Ok(header_marshal_size(header) + payload.len())
+        })),
+    );
+    let weak_pacer = Arc::downgrade(&pacer);
+
+    let hdr = Header {
+        ssrc: 11,
+        sequence_number: 9,
+        ..Header::default()
+    };
+    pacer.write(&hdr, &[1, 2, 3, 4]).expect("write");
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("default pacer did not forward packet"),
+        9
+    );
+
+    drop(pacer);
+    drop(bwe);
+
+    assert!(
+        weak_pacer.upgrade().is_none(),
+        "default LeakyBucketPacer was not dropped (reference cycle?)"
+    );
+    assert!(
+        weak_sentinel.upgrade().is_none(),
+        "stream writer closure was not dropped"
+    );
+}
+
+#[test]
+fn test_close_does_not_deadlock_when_pacer_writer_calls_bwe_methods() {
+    let bwe = SendSideBwe::new(SendSideBweConfig {
+        initial_bitrate: 10_000_000,
+        ..SendSideBweConfig::default()
+    });
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel();
+    let (result_tx, result_rx) = mpsc::channel();
+    let proceed_rx = Mutex::new(proceed_rx);
+    let bwe_writer = bwe.clone();
+
+    let pacer = bwe.add_stream(
+        &StreamInfo {
+            ssrc: 22,
+            rtp_header_extensions: vec![],
+        },
+        Arc::new(RtpWriterFn(move |header: &Header, payload: &[u8]| {
+            let _ = entered_tx.send(());
+            let _ = proceed_rx.lock().unwrap().recv();
+            let closed = bwe_writer.is_closed();
+            let rtcp_res = bwe_writer.write_rtcp(&[RtcpPacket::Other]);
+            let probe_res = bwe_writer.start_video_probe(20_000_000);
+            let _ = result_tx.send((closed, rtcp_res, probe_res));
+            Ok(header_marshal_size(header) + payload.len())
+        })),
+    );
+
+    let hdr = Header {
+        ssrc: 22,
+        sequence_number: 1,
+        ..Header::default()
+    };
+    pacer.write(&hdr, &[0u8; 64]).expect("pacer write");
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("pacer worker did not invoke writer");
+
+    let bwe_close = bwe.clone();
+    let close_thread = std::thread::spawn(move || bwe_close.close());
+
+    // Wait until close() has flipped closed=true and released the write lock
+    // before joining the pacer worker.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !bwe.is_closed() {
+        assert!(
+            Instant::now() < deadline,
+            "close() held closed lock while waiting on pacer worker"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    proceed_tx.send(()).expect("unblock writer");
+    let (closed, rtcp_res, probe_res) = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("writer deadlocked calling SendSideBwe methods during close");
+    assert!(closed);
+    assert_eq!(rtcp_res, Err(Error::Closed));
+    assert!(!probe_res);
+    close_thread.join().expect("close thread").expect("close");
+}
+
+#[test]
+fn test_extreme_inputs_do_not_overflow_or_panic() {
+    for init in [i64::MIN, i64::MAX, 10 * MILLISECOND] {
+        let mut at = AdaptiveThreshold::with_initial_threshold(init);
+        for est in [i64::MAX, i64::MIN, i64::MAX, i64::MIN] {
+            let _ = at.compare(est, 0);
+        }
+    }
+
+    let mut rc = RateCalculator::new(500 * MILLISECOND);
+    let t0 = Time::from_unix(1000, 0);
+    let mut rates = Vec::new();
+    rc.add(
+        &[
+            Acknowledgment {
+                size: i64::MAX / 4,
+                arrival: t0,
+                ..Acknowledgment::default()
+            },
+            Acknowledgment {
+                size: i64::MAX / 4,
+                arrival: t0.add(100 * MILLISECOND),
+                ..Acknowledgment::default()
+            },
+        ],
+        |r| rates.push(r),
+    );
+    assert_eq!(rates.len(), 2);
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let timer = wall_after_func(
+        i64::MAX,
+        Box::new(move || {
+            fired_cb.store(true, Ordering::SeqCst);
+        }),
+    );
+    assert!(timer.stop());
+    assert!(!fired.load(Ordering::SeqCst));
 }

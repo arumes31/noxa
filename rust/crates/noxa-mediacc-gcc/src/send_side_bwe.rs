@@ -142,7 +142,7 @@ struct SendSideBweInner {
     pacer: Arc<dyn Pacer>,
     loss_controller: Arc<LossBasedBwe>,
     delay_controller: Arc<DelayController>,
-    feedback_adapter: Mutex<FeedbackAdapter>,
+    feedback_adapter: Arc<Mutex<FeedbackAdapter>>,
     state: Mutex<SendSideBweState>,
     closed: RwLock<bool>,
     now: NowFn,
@@ -187,87 +187,81 @@ impl SendSideBweInner {
         self.seed_video_probe_locked(state, rate)
     }
 
-    fn observe_video_probe(&self, acks: &[Acknowledgment], now: Time) {
-        let notify = {
-            let mut state = self.state.lock().expect("bwe state lock");
-            let Some(probe) = state.video_probe.as_mut() else {
-                return;
-            };
-            let loss = self.loss_controller.average_loss();
-            if loss > DECREASE_LOSS_THRESHOLD {
-                let target = probe.base.min(state.latest_bitrate);
-                self.end_video_probe_locked(&mut state, target)
-            } else if now >= probe.started.add(VIDEO_PROBE_LIFETIME) {
-                let confirmed = probe.confirmed_rate(now);
-                self.end_video_probe_locked(&mut state, confirmed)
-            } else {
-                probe.observe(acks, now);
-                None
-            }
-        };
-        if let Some((cb, rate)) = notify {
-            cb(rate);
+    fn observe_video_probe_pending(
+        &self,
+        acks: &[Acknowledgment],
+        now: Time,
+    ) -> Option<(BitrateCallback, i64)> {
+        let mut state = self.state.lock().expect("bwe state lock");
+        let probe = state.video_probe.as_mut()?;
+        let loss = self.loss_controller.average_loss();
+        if loss > DECREASE_LOSS_THRESHOLD {
+            let target = probe.base.min(state.latest_bitrate);
+            self.end_video_probe_locked(&mut state, target)
+        } else if now >= probe.started.add(VIDEO_PROBE_LIFETIME) {
+            let confirmed = probe.confirmed_rate(now);
+            self.end_video_probe_locked(&mut state, confirmed)
+        } else {
+            probe.observe(acks, now);
+            None
         }
     }
 
-    fn finish_video_probe(&self, now: Time) {
-        let notify = {
-            let mut state = self.state.lock().expect("bwe state lock");
-            if let Some(probe) = state.video_probe.as_ref()
-                && now >= probe.started.add(VIDEO_PROBE_LIFETIME)
-            {
-                let confirmed = probe.confirmed_rate(now);
-                self.end_video_probe_locked(&mut state, confirmed)
-            } else {
-                None
-            }
-        };
-        if let Some((cb, rate)) = notify {
-            cb(rate);
+    fn finish_video_probe_pending(&self, now: Time) -> Option<(BitrateCallback, i64)> {
+        let mut state = self.state.lock().expect("bwe state lock");
+        if let Some(probe) = state.video_probe.as_ref()
+            && now >= probe.started.add(VIDEO_PROBE_LIFETIME)
+        {
+            let confirmed = probe.confirmed_rate(now);
+            self.end_video_probe_locked(&mut state, confirmed)
+        } else {
+            None
         }
+    }
+
+    fn on_delay_update_pending(&self, delay_stats: DelayStats) -> Vec<(BitrateCallback, i64)> {
+        let mut notifications: Vec<(BitrateCallback, i64)> = Vec::new();
+        let mut state = self.state.lock().expect("bwe state lock");
+        if delay_stats.generation != state.controller_generation {
+            return notifications;
+        }
+        if delay_stats.usage_floor > 0 {
+            self.loss_controller
+                .raise_to_delivered_rate(delay_stats.usage_floor);
+        }
+        let loss_stats = self
+            .loss_controller
+            .get_estimate(delay_stats.target_bitrate);
+        let mut bitrate = delay_stats.target_bitrate.min(loss_stats.target_bitrate);
+        if let Some(probe) = state.video_probe.as_ref() {
+            if delay_stats.state == State::Decrease
+                || loss_stats.average_loss > DECREASE_LOSS_THRESHOLD
+            {
+                bitrate = probe.base.min(bitrate);
+                if let Some(n) = self.end_video_probe_locked(&mut state, bitrate) {
+                    notifications.push(n);
+                }
+            } else {
+                bitrate = probe.rate.min(bitrate);
+            }
+        }
+        self.delay_controller.set_paced_bitrate(bitrate);
+        if bitrate != state.latest_bitrate {
+            state.latest_bitrate = bitrate;
+            self.pacer.set_target_bitrate(state.latest_bitrate);
+            if let Some(cb) = &state.on_target_bitrate_change {
+                notifications.push((Arc::clone(cb), bitrate));
+            }
+        }
+        state.latest_stats = Stats {
+            loss: loss_stats,
+            delay: delay_stats,
+        };
+        notifications
     }
 
     fn on_delay_update(&self, delay_stats: DelayStats) {
-        let mut notifications: Vec<(BitrateCallback, i64)> = Vec::new();
-        {
-            let mut state = self.state.lock().expect("bwe state lock");
-            if delay_stats.generation != state.controller_generation {
-                return;
-            }
-            if delay_stats.usage_floor > 0 {
-                self.loss_controller
-                    .raise_to_delivered_rate(delay_stats.usage_floor);
-            }
-            let loss_stats = self
-                .loss_controller
-                .get_estimate(delay_stats.target_bitrate);
-            let mut bitrate = delay_stats.target_bitrate.min(loss_stats.target_bitrate);
-            if let Some(probe) = state.video_probe.as_ref() {
-                if delay_stats.state == State::Decrease
-                    || loss_stats.average_loss > DECREASE_LOSS_THRESHOLD
-                {
-                    bitrate = probe.base.min(bitrate);
-                    if let Some(n) = self.end_video_probe_locked(&mut state, bitrate) {
-                        notifications.push(n);
-                    }
-                } else {
-                    bitrate = probe.rate.min(bitrate);
-                }
-            }
-            self.delay_controller.set_paced_bitrate(bitrate);
-            if bitrate != state.latest_bitrate {
-                state.latest_bitrate = bitrate;
-                self.pacer.set_target_bitrate(state.latest_bitrate);
-                if let Some(cb) = &state.on_target_bitrate_change {
-                    notifications.push((Arc::clone(cb), bitrate));
-                }
-            }
-            state.latest_stats = Stats {
-                loss: loss_stats,
-                delay: delay_stats,
-            };
-        }
-        for (cb, rate) in notifications {
+        for (cb, rate) in self.on_delay_update_pending(delay_stats) {
             cb(rate);
         }
     }
@@ -305,7 +299,7 @@ impl SendSideBwe {
             pacer,
             loss_controller,
             delay_controller,
-            feedback_adapter: Mutex::new(FeedbackAdapter::new()),
+            feedback_adapter: Arc::new(Mutex::new(FeedbackAdapter::new())),
             state: Mutex::new(SendSideBweState {
                 latest_stats: Stats::default(),
                 latest_bitrate: config.initial_bitrate,
@@ -339,13 +333,15 @@ impl SendSideBwe {
             .find(|ext| ext.uri == TRANSPORT_CC_URI && ext.id > 0 && ext.id <= 255)
             .map(|ext| ext.id as u8);
 
-        let inner = Arc::clone(&self.inner);
+        // Capture only the clock and feedback adapter so pacer.writers does
+        // not form an Arc cycle back to SendSideBweInner.
+        let now = Arc::clone(&self.inner.now);
+        let feedback_adapter = Arc::clone(&self.inner.feedback_adapter);
         self.inner.pacer.add_stream(
             info.ssrc,
             Arc::new(RtpWriterFn(move |header: &Header, payload: &[u8]| {
-                let ts = (inner.now)();
-                inner
-                    .feedback_adapter
+                let ts = now();
+                feedback_adapter
                     .lock()
                     .expect("feedback adapter lock")
                     .on_sent(ts, header, payload.len() as i64, hdr_ext_id)?;
@@ -375,63 +371,89 @@ impl SendSideBwe {
     /// Processes incoming RTCP feedback packets.
     pub fn write_rtcp(&self, pkts: &[RtcpPacket]) -> Result<(), Error> {
         let now = (self.inner.now)();
-        let closed = self.inner.closed.read().expect("closed rwlock");
-        if *closed {
-            return Err(Error::Closed);
-        }
+        let mut pending: Vec<(BitrateCallback, i64)> = Vec::new();
+        let result = {
+            let closed = self.inner.closed.read().expect("closed rwlock");
+            if *closed {
+                return Err(Error::Closed);
+            }
 
-        for pkt in pkts {
-            let (acks, feedback_sent_time) = match pkt {
-                RtcpPacket::TransportLayerCc(fb) => {
-                    let acks = self
-                        .inner
-                        .feedback_adapter
-                        .lock()
-                        .expect("feedback adapter lock")
-                        .on_transport_cc_feedback(fb)?;
-                    let mut sent_time = Time::default();
-                    for (i, ack) in acks.iter().enumerate() {
-                        if i == 0 || ack.arrival > sent_time {
-                            sent_time = ack.arrival;
+            let mut result = Ok(());
+            for pkt in pkts {
+                let (acks, feedback_sent_time) = match pkt {
+                    RtcpPacket::TransportLayerCc(fb) => {
+                        match self
+                            .inner
+                            .feedback_adapter
+                            .lock()
+                            .expect("feedback adapter lock")
+                            .on_transport_cc_feedback(fb)
+                        {
+                            Ok(acks) => {
+                                let mut sent_time = Time::default();
+                                for (i, ack) in acks.iter().enumerate() {
+                                    if i == 0 || ack.arrival > sent_time {
+                                        sent_time = ack.arrival;
+                                    }
+                                }
+                                (acks, sent_time)
+                            }
+                            Err(err) => {
+                                result = Err(err.into());
+                                break;
+                            }
                         }
                     }
-                    (acks, sent_time)
-                }
-                RtcpPacket::CcFeedbackReport(fb) => {
-                    let acks = self
-                        .inner
-                        .feedback_adapter
-                        .lock()
-                        .expect("feedback adapter lock")
-                        .on_rfc8888_feedback(fb);
-                    let sent_time =
-                        Time::from_unix(0, noxa_ntp::to_time(u64::from(fb.report_timestamp) << 16));
-                    (acks, sent_time)
-                }
-                RtcpPacket::Other => continue,
-            };
+                    RtcpPacket::CcFeedbackReport(fb) => {
+                        let acks = self
+                            .inner
+                            .feedback_adapter
+                            .lock()
+                            .expect("feedback adapter lock")
+                            .on_rfc8888_feedback(fb);
+                        let sent_time = Time::from_unix(
+                            0,
+                            noxa_ntp::to_time(u64::from(fb.report_timestamp) << 16),
+                        );
+                        (acks, sent_time)
+                    }
+                    RtcpPacket::Other => continue,
+                };
 
-            let mut feedback_min_rtt = i64::MAX;
-            for ack in &acks {
-                if ack.arrival.is_zero() {
-                    continue;
+                let mut feedback_min_rtt = i64::MAX;
+                for ack in &acks {
+                    if ack.arrival.is_zero() {
+                        continue;
+                    }
+                    let pending_time = feedback_sent_time.sub(ack.arrival);
+                    let rtt = now.sub(ack.departure).wrapping_sub(pending_time);
+                    if rtt > 0 && rtt < feedback_min_rtt {
+                        feedback_min_rtt = rtt;
+                    }
                 }
-                let pending_time = feedback_sent_time.sub(ack.arrival);
-                let rtt = now.sub(ack.departure).wrapping_sub(pending_time);
-                if rtt > 0 && rtt < feedback_min_rtt {
-                    feedback_min_rtt = rtt;
+                if feedback_min_rtt < i64::MAX {
+                    self.inner.delay_controller.update_rtt(feedback_min_rtt);
+                }
+
+                self.inner.loss_controller.update_loss_estimate(&acks);
+                if let Some(n) = self.inner.observe_video_probe_pending(&acks, now) {
+                    pending.push(n);
+                }
+                if let Some(ds) = self
+                    .inner
+                    .delay_controller
+                    .update_delay_estimate_step(&acks)
+                {
+                    pending.extend(self.inner.on_delay_update_pending(ds));
                 }
             }
-            if feedback_min_rtt < i64::MAX {
-                self.inner.delay_controller.update_rtt(feedback_min_rtt);
-            }
+            result
+        };
 
-            self.inner.loss_controller.update_loss_estimate(&acks);
-            self.inner.observe_video_probe(&acks, now);
-            self.inner.delay_controller.update_delay_estimate(&acks);
+        for (cb, rate) in pending {
+            cb(rate);
         }
-
-        Ok(())
+        result
     }
 
     /// Temporarily paces a cold video recipient at measured source demand.
@@ -460,10 +482,17 @@ impl SendSideBwe {
                 VIDEO_PROBE_LIFETIME,
                 Box::new(move || {
                     if let Some(inner) = weak.upgrade() {
-                        let closed = inner.closed.read().expect("closed rwlock");
-                        if !*closed {
-                            let now = (inner.now)();
-                            inner.finish_video_probe(now);
+                        let notify = {
+                            let closed = inner.closed.read().expect("closed rwlock");
+                            if !*closed {
+                                let now = (inner.now)();
+                                inner.finish_video_probe_pending(now)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((cb, rate)) = notify {
+                            cb(rate);
                         }
                     }
                 }),
@@ -537,6 +566,9 @@ impl SendSideBwe {
         }
         self.inner.delay_controller.close();
         *closed = true;
+        // Release closed before joining the pacer worker so in-flight writers
+        // calling is_closed / write_rtcp / start_video_probe cannot deadlock.
+        drop(closed);
         self.inner.pacer.close()?;
         Ok(())
     }
@@ -552,11 +584,15 @@ impl SendSideBwe {
     }
 
     pub fn observe_video_probe(&self, acks: &[Acknowledgment], now: Time) {
-        self.inner.observe_video_probe(acks, now);
+        if let Some((cb, rate)) = self.inner.observe_video_probe_pending(acks, now) {
+            cb(rate);
+        }
     }
 
     pub fn finish_video_probe(&self, now: Time) {
-        self.inner.finish_video_probe(now);
+        if let Some((cb, rate)) = self.inner.finish_video_probe_pending(now) {
+            cb(rate);
+        }
     }
 
     pub fn on_delay_update(&self, delay_stats: DelayStats) {
@@ -579,5 +615,37 @@ impl SendSideBwe {
             .lock()
             .expect("bwe state lock")
             .controller_generation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header_marshal_size;
+
+    #[test]
+    fn add_stream_with_default_pacer_does_not_leak_inner_cycle() {
+        let bwe = SendSideBwe::new(SendSideBweConfig::default());
+        let weak_inner = Arc::downgrade(&bwe.inner);
+        let pacer = bwe.add_stream(
+            &StreamInfo {
+                ssrc: 7,
+                rtp_header_extensions: vec![],
+            },
+            Arc::new(RtpWriterFn(|h: &Header, p: &[u8]| {
+                Ok(header_marshal_size(h) + p.len())
+            })),
+        );
+        let weak_pacer = Arc::downgrade(&pacer);
+        drop(pacer);
+        drop(bwe);
+        assert!(
+            weak_inner.upgrade().is_none(),
+            "SendSideBweInner leaked via Arc cycle"
+        );
+        assert!(
+            weak_pacer.upgrade().is_none(),
+            "default LeakyBucketPacer leaked after SendSideBwe drop"
+        );
     }
 }

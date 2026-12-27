@@ -126,13 +126,13 @@ impl DelayController {
         self.rate_controller.seed_video_probe(rate)
     }
 
-    pub fn update_delay_estimate(&self, acks: &[Acknowledgment]) {
+    pub(crate) fn update_delay_estimate_step(&self, acks: &[Acknowledgment]) -> Option<DelayStats> {
         let mut pipe = self.pipeline.lock().expect("delay pipeline lock");
         if pipe.closed {
-            return;
+            return None;
         }
         if !acks.iter().any(|ack| !ack.arrival.is_zero()) {
-            return;
+            return None;
         }
         let now = (self.now)();
         // Match WebRTC's two-second stream timeout: keep the current
@@ -161,8 +161,12 @@ impl DelayController {
                 latest = Some(overuse_detector.on_delay_stats(ds));
             }
         });
-        if let Some(ds) = latest {
-            self.rate_controller.on_delay_stats(ds);
+        latest.and_then(|ds| self.rate_controller.compute_delay_stats(ds))
+    }
+
+    pub fn update_delay_estimate(&self, acks: &[Acknowledgment]) {
+        if let Some(next) = self.update_delay_estimate_step(acks) {
+            self.rate_controller.emit_delay_stats(next);
         }
     }
 
