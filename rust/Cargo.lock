@@ -1323,6 +1323,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-mediacc-gcc"
+version = "0.7.1"
+dependencies = [
+ "noxa-cc",
+ "noxa-ntp",
+]
+
+[[package]]
 name = "noxa-netguard"
 version = "0.7.1"
 

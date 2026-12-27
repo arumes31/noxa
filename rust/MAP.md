@@ -462,6 +462,20 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `ClientInfo::connected_at` and `TreeSnapshot::generated_at` are
   `Option<SystemTime>` serialized as Go RFC3339Nano UTC strings (or
   `"0001-01-01T00:00:00Z"` when `None`).
+- `noxa-mediacc-gcc`: decoupled from pion's `interceptor` and `logging`
+  packages (`write_rtcp` takes `RtcpPacket` carrying `noxa-cc` feedback
+  structs, `add_stream` takes `StreamInfo` and an `RtpWriter`, and
+  `get_stats` returns a typed `StatsSnapshot` instead of `map[string]any`).
+  `on_target_bitrate_change` is invoked synchronously after releasing the
+  estimator lock rather than spawning a goroutine, avoiding races in
+  deterministic callers while remaining re-entrant for `get_target_bitrate`,
+  `get_stats`, `is_closed`, `start_video_probe`, and `close`.
+  `LeakyBucketPacer` and the default wall-clock `wall_after_func` run on
+  `std::thread` with `Condvar` (joining the pacer worker on `close`/`Drop`)
+  without a 1460-byte `sync.Pool`, forwarding oversized payloads intact.
+  Bitrates, sizes, and nanosecond durations are `i64` (matching 64-bit Go),
+  and times are `noxa-gocompat-time::Time` (without a monotonic clock
+  reading). `BenchmarkSendSideBWE_WriteRTCP` is not ported.
 
 ## Verification crates
 
@@ -524,7 +538,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 1 | `internal/webpush/` | 375 | C | golden (88 lines) |
 | 2 | `internal/e2ee/durable/` | 2149 | C | golden (17 lines) |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
-| 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
+| 2 | `internal/mediacc/gcc/` | 1513 | C | golden (338 lines) |
 | 2 | `internal/netproto/` | 4277 | C | part (789 lines): JSON Encode/Decode and the wire-only message structs (remaining codec.go types and the authorization/diagnostics/media struct-only files) wait for JSON support in noxa-authorization and full Marshal/Unmarshal in noxa-gocompat-json |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
