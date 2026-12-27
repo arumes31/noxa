@@ -17,7 +17,7 @@ mod store;
 pub use audit_partitions::{
     AUDIT_PARTITION_MONTHS_AHEAD, AUDIT_ROW_RETENTION, AuditPartitionCoverage,
     AuditPartitionReport, add_months, audit_partition_for, audit_quote_ident, audit_quote_literal,
-    format_year_month, month_start, parse_audit_partition,
+    checked_add_months, format_year_month, month_start, parse_audit_partition,
 };
 pub use dsn::{ParsedDsn, SslMode, parse_dsn};
 pub use error::{

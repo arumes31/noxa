@@ -17,7 +17,7 @@ noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
 noxa-logging = { path = "../noxa-logging" }
 noxa-store = { path = "../noxa-store" }
 time = "0.3"
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["registry", "std"] }
 

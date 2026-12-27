@@ -7,7 +7,8 @@
 //! string to `tokio-postgres`.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +25,7 @@ use rustls::{
 use tokio::task::JoinHandle;
 use tokio_postgres::{Client, Config as PgConfig, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
-use url::Url;
+use zeroize::Zeroizing;
 
 use crate::error::Error;
 
@@ -98,8 +99,8 @@ pub fn parse_dsn(database_url: &str) -> Result<ParsedDsn, Error> {
         return Err(Error::InvalidConfig("database_url is empty".to_owned()));
     }
     let (sanitized, ssl_mode, ssl_root_cert, ssl_cert, ssl_key) =
-        if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
-            extract_uri_tls_params(trimmed)?
+        if let Some((scheme, rest)) = strip_postgres_scheme(trimmed) {
+            extract_uri_tls_params(scheme, rest)?
         } else {
             extract_kv_tls_params(trimmed)?
         };
@@ -124,47 +125,110 @@ type ExtractedDsn = (
     Option<String>,
 );
 
-fn extract_uri_tls_params(raw: &str) -> Result<ExtractedDsn, Error> {
-    let mut parsed =
-        Url::parse(raw).map_err(|_| Error::InvalidConfig("invalid PostgreSQL URL".to_owned()))?;
+fn strip_postgres_scheme(raw: &str) -> Option<(&'static str, &str)> {
+    for scheme in ["postgres://", "postgresql://"] {
+        let len = scheme.len();
+        if raw.len() >= len && raw.as_bytes()[..len].eq_ignore_ascii_case(scheme.as_bytes()) {
+            return Some((scheme, &raw[len..]));
+        }
+    }
+    None
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, Error> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(Error::InvalidConfig(
+                    "invalid percent-encoding in PostgreSQL URL".to_owned(),
+                ));
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
+                Error::InvalidConfig("invalid percent-encoding in PostgreSQL URL".to_owned())
+            })?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
+                Error::InvalidConfig("invalid percent-encoding in PostgreSQL URL".to_owned())
+            })?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| Error::InvalidConfig("invalid UTF-8 in PostgreSQL URL parameter".to_owned()))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn extract_uri_tls_params(scheme: &str, rest: &str) -> Result<ExtractedDsn, Error> {
+    let before_fragment = rest.split_once('#').map_or(rest, |(head, _)| head);
+    let (base, query_opt) = match before_fragment.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (before_fragment, None),
+    };
+
     let mut ssl_mode = SslMode::Prefer;
     let mut ssl_root_cert = None;
     let mut ssl_cert = None;
     let mut ssl_key = None;
-    let mut kept: Vec<(String, String)> = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
 
-    for (k, v) in parsed.query_pairs() {
-        match k.as_ref() {
-            "sslmode" => ssl_mode = SslMode::parse(v.as_ref())?,
-            "sslrootcert" => {
-                if !v.is_empty() {
-                    ssl_root_cert = Some(v.into_owned());
-                }
+    if let Some(query) = query_opt {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
             }
-            "sslcert" => {
-                if !v.is_empty() {
-                    ssl_cert = Some(v.into_owned());
+            let Some((raw_key, raw_val)) = pair.split_once('=') else {
+                kept.push(pair);
+                continue;
+            };
+            let key = percent_decode_utf8(raw_key)?;
+            match key.as_str() {
+                "sslmode" => {
+                    let v = percent_decode_utf8(raw_val)?;
+                    ssl_mode = SslMode::parse(&v)?;
                 }
-            }
-            "sslkey" => {
-                if !v.is_empty() {
-                    ssl_key = Some(v.into_owned());
+                "sslrootcert" => {
+                    let v = percent_decode_utf8(raw_val)?;
+                    ssl_root_cert = (!v.is_empty()).then_some(v);
                 }
+                "sslcert" => {
+                    let v = percent_decode_utf8(raw_val)?;
+                    ssl_cert = (!v.is_empty()).then_some(v);
+                }
+                "sslkey" => {
+                    let v = percent_decode_utf8(raw_val)?;
+                    ssl_key = (!v.is_empty()).then_some(v);
+                }
+                _ => kept.push(pair),
             }
-            _ => kept.push((k.into_owned(), v.into_owned())),
         }
     }
 
-    {
-        let mut serializer = parsed.query_pairs_mut();
-        serializer.clear();
-        for (k, v) in &kept {
-            serializer.append_pair(k, v);
-        }
-        serializer.append_pair("sslmode", ssl_mode.to_tokio_postgres());
+    let mut sanitized = String::with_capacity(scheme.len() + before_fragment.len() + 20);
+    sanitized.push_str(scheme);
+    sanitized.push_str(base);
+    sanitized.push('?');
+    for pair in kept {
+        sanitized.push_str(pair);
+        sanitized.push('&');
     }
+    sanitized.push_str("sslmode=");
+    sanitized.push_str(ssl_mode.to_tokio_postgres());
 
-    Ok((parsed.into(), ssl_mode, ssl_root_cert, ssl_cert, ssl_key))
+    Ok((sanitized, ssl_mode, ssl_root_cert, ssl_cert, ssl_key))
 }
 
 fn extract_kv_tls_params(raw: &str) -> Result<ExtractedDsn, Error> {
@@ -178,21 +242,9 @@ fn extract_kv_tls_params(raw: &str) -> Result<ExtractedDsn, Error> {
     for (k, v) in pairs {
         match k.as_str() {
             "sslmode" => ssl_mode = SslMode::parse(&v)?,
-            "sslrootcert" => {
-                if !v.is_empty() {
-                    ssl_root_cert = Some(v);
-                }
-            }
-            "sslcert" => {
-                if !v.is_empty() {
-                    ssl_cert = Some(v);
-                }
-            }
-            "sslkey" => {
-                if !v.is_empty() {
-                    ssl_key = Some(v);
-                }
-            }
+            "sslrootcert" => ssl_root_cert = (!v.is_empty()).then_some(v),
+            "sslcert" => ssl_cert = (!v.is_empty()).then_some(v),
+            "sslkey" => ssl_key = (!v.is_empty()).then_some(v),
             _ => {
                 if !rebuilt.is_empty() {
                     rebuilt.push(' ');
@@ -248,8 +300,11 @@ fn parse_libpq_kv(raw: &str) -> Result<Vec<(String, String)>, Error> {
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 1;
-                    val.push(bytes[i] as char);
-                    i += 1;
+                    let ch = raw[i..].chars().next().ok_or_else(|| {
+                        Error::InvalidConfig("invalid UTF-8 in connection string".to_owned())
+                    })?;
+                    val.push(ch);
+                    i += ch.len_utf8();
                     continue;
                 }
                 if bytes[i] == b'\'' {
@@ -274,8 +329,11 @@ fn parse_libpq_kv(raw: &str) -> Result<Vec<(String, String)>, Error> {
             while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 1;
-                    val.push(bytes[i] as char);
-                    i += 1;
+                    let ch = raw[i..].chars().next().ok_or_else(|| {
+                        Error::InvalidConfig("invalid UTF-8 in connection string".to_owned())
+                    })?;
+                    val.push(ch);
+                    i += ch.len_utf8();
                     continue;
                 }
                 let ch = raw[i..].chars().next().ok_or_else(|| {
@@ -350,8 +408,7 @@ pub(crate) fn build_rustls_config(dsn: &ParsedDsn) -> Result<ClientConfig, Error
             let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| Error::Tls(format!("parsing sslcert {cert_path}: {e}")))?;
-            let key_bytes = fs::read(key_path)
-                .map_err(|e| Error::io(format!("reading sslkey {key_path}"), e))?;
+            let key_bytes = read_client_key(key_path)?;
             let key = PrivateKeyDer::from_pem_slice(&key_bytes)
                 .map_err(|e| Error::Tls(format!("parsing sslkey {key_path}: {e}")))?;
             with_verifier
@@ -365,9 +422,33 @@ pub(crate) fn build_rustls_config(dsn: &ParsedDsn) -> Result<ClientConfig, Error
     }
 }
 
+fn read_client_key(key_path: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut file =
+        File::open(key_path).map_err(|e| Error::io(format!("reading sslkey {key_path}"), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file
+            .metadata()
+            .map_err(|e| Error::io(format!("checking sslkey permissions {key_path}"), e))?;
+        let perm = meta.permissions().mode() & 0o777;
+        if perm & 0o077 != 0 {
+            return Err(Error::InvalidConfig(format!(
+                "sslkey {key_path} permissions {perm:o} are too broad; want 0600"
+            )));
+        }
+    }
+    let mut key_bytes = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut key_bytes)
+        .map_err(|e| Error::io(format!("reading sslkey {key_path}"), e))?;
+    Ok(key_bytes)
+}
+
 fn load_root_store(ssl_root_cert: Option<&str>) -> Result<RootCertStore, Error> {
     let mut store = RootCertStore::empty();
-    if let Some(path) = ssl_root_cert {
+    if let Some(path) = ssl_root_cert
+        && path != "system"
+    {
         let bytes =
             fs::read(path).map_err(|e| Error::io(format!("reading sslrootcert {path}"), e))?;
         let mut loaded = 0usize;
@@ -539,24 +620,32 @@ pub(crate) struct DedicatedClient {
 impl DedicatedClient {
     pub(crate) async fn connect(
         dsn: &ParsedDsn,
-        timeout: Duration,
+        timeout: Option<Duration>,
         context: &str,
     ) -> Result<Self, Error> {
         if dsn.ssl_mode == SslMode::Disable {
-            let (client, connection) = tokio::time::timeout(timeout, dsn.pg_config.connect(NoTls))
-                .await
-                .map_err(|_| Error::message(format!("{context}: context deadline exceeded")))?
-                .map_err(|e| Error::database(context, e))?;
+            let connect_fut = dsn.pg_config.connect(NoTls);
+            let (client, connection) = match timeout {
+                Some(limit) => tokio::time::timeout(limit, connect_fut)
+                    .await
+                    .map_err(|_| Error::message(format!("{context}: context deadline exceeded")))?,
+                None => connect_fut.await,
+            }
+            .map_err(|e| Error::database(context, e))?;
             let driver = tokio::spawn(async move {
                 let _ = connection.await;
             });
             Ok(Self { client, driver })
         } else {
             let tls = MakeRustlsConnect::new(build_rustls_config(dsn)?);
-            let (client, connection) = tokio::time::timeout(timeout, dsn.pg_config.connect(tls))
-                .await
-                .map_err(|_| Error::message(format!("{context}: context deadline exceeded")))?
-                .map_err(|e| Error::database(context, e))?;
+            let connect_fut = dsn.pg_config.connect(tls);
+            let (client, connection) = match timeout {
+                Some(limit) => tokio::time::timeout(limit, connect_fut)
+                    .await
+                    .map_err(|_| Error::message(format!("{context}: context deadline exceeded")))?,
+                None => connect_fut.await,
+            }
+            .map_err(|e| Error::database(context, e))?;
             let driver = tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -572,5 +661,135 @@ impl DedicatedClient {
 impl Drop for DedicatedClient {
     fn drop(&mut self) {
         self.driver.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_postgres::config::Host;
+
+    #[test]
+    fn uri_preserves_multihost_unix_socket_plus_and_percent20() {
+        let multi = parse_dsn("postgres://u:p%20word@host1:5432,host2:5433/noxa?application_name=my%20app&options=-c%20search_path%3Dpublic&sslmode=verify-full&sslrootcert=/etc/pg/ca+bundle.pem#frag")
+            .expect("multi-host URI");
+        assert_eq!(multi.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(
+            multi.ssl_root_cert.as_deref(),
+            Some("/etc/pg/ca+bundle.pem")
+        );
+        assert_eq!(
+            multi.pg_config.get_hosts(),
+            &[Host::Tcp("host1".to_owned()), Host::Tcp("host2".to_owned()),]
+        );
+        assert_eq!(multi.pg_config.get_ports(), &[5432, 5433]);
+        assert_eq!(multi.pg_config.get_password(), Some(b"p word".as_slice()));
+        assert_eq!(multi.pg_config.get_application_name(), Some("my app"));
+        assert_eq!(multi.pg_config.get_options(), Some("-c search_path=public"));
+
+        #[cfg(unix)]
+        {
+            use std::path::PathBuf;
+            let sock =
+                parse_dsn("postgres://%2Fvar%2Frun%2Fpostgresql/noxa").expect("unix socket URI");
+            assert_eq!(
+                sock.pg_config.get_hosts(),
+                &[Host::Unix(PathBuf::from("/var/run/postgresql"))]
+            );
+            assert_eq!(sock.pg_config.get_dbname(), Some("noxa"));
+        }
+    }
+
+    #[test]
+    fn uri_scheme_case_insensitive_and_later_empty_clears_tls_path() {
+        let upper = parse_dsn(
+            "POSTGRES://app:pw@db.example:5432/noxa?sslmode=verify-full&sslrootcert=/a.pem&sslrootcert=",
+        )
+        .expect("uppercase POSTGRES://");
+        assert_eq!(upper.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(upper.ssl_root_cert, None);
+
+        let mixed = parse_dsn(
+            "PostgreSQL://app:pw@db.example:5432/noxa?sslmode=verify-ca&sslrootcert=system&sslcert=/c.pem&sslcert=",
+        )
+        .expect("mixed-case PostgreSQL://");
+        assert_eq!(mixed.ssl_mode, SslMode::VerifyCa);
+        assert_eq!(mixed.ssl_root_cert.as_deref(), Some("system"));
+        assert_eq!(mixed.ssl_cert, None);
+    }
+
+    #[test]
+    fn kv_escapes_multibyte_utf8_without_panicking_or_corrupting() {
+        let quoted = parse_dsn(
+            "host=localhost dbname=noxa password='p\\éss\\—wörd' sslmode=verify-full sslrootcert='/etc/pg/ca\\—1.pem'",
+        )
+        .expect("quoted escaped UTF-8");
+        assert_eq!(quoted.ssl_root_cert.as_deref(), Some("/etc/pg/ca—1.pem"));
+        assert_eq!(
+            quoted.pg_config.get_password(),
+            Some("péss—wörd".as_bytes())
+        );
+
+        let unquoted = parse_dsn(
+            "host=localhost dbname=noxa sslmode=verify-ca sslrootcert=/etc/pg/ca\\—2.pem",
+        )
+        .expect("unquoted escaped UTF-8");
+        assert_eq!(unquoted.ssl_root_cert.as_deref(), Some("/etc/pg/ca—2.pem"));
+
+        let cleared = parse_dsn(
+            "host=localhost dbname=noxa sslmode=verify-full sslrootcert=/a.pem sslrootcert=''",
+        )
+        .expect("kv cleared sslrootcert");
+        assert_eq!(cleared.ssl_root_cert, None);
+    }
+
+    #[test]
+    fn sslrootcert_system_uses_native_roots() {
+        let parsed =
+            parse_dsn("postgres://app@db.example/noxa?sslmode=verify-full&sslrootcert=system")
+                .expect("parse system root cert");
+        // Succeeds if OS has native certs; either way must NOT try to open a file named "system".
+        match build_rustls_config(&parsed) {
+            Ok(_) => {}
+            Err(err) => assert!(
+                err.to_string().contains("no native root certificates"),
+                "unexpected error for sslrootcert=system: {err}"
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sslkey_rejects_broad_permissions_and_accepts_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("noxa-store-dsn-key-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cert_path = dir.join("client.crt");
+        let key_path = dir.join("client.key");
+        let _ = noxa_tlscert::ensure(&dir, Some(&cert_path), Some(&key_path), &["localhost"])
+            .expect("generate test cert/key");
+
+        // Broad permissions (0644) must be rejected.
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let dsn = format!(
+            "postgres://app@localhost/noxa?sslmode=require&sslcert={}&sslkey={}",
+            cert_path.display(),
+            key_path.display()
+        );
+        let parsed = parse_dsn(&dsn).expect("parse client cert DSN");
+        let err = build_rustls_config(&parsed).unwrap_err();
+        assert!(
+            err.to_string().contains("permissions 644 are too broad"),
+            "unexpected broad sslkey error: {err}"
+        );
+
+        // Restrictive permissions (0600) must succeed.
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        build_rustls_config(&parsed).expect("0600 sslkey should load");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

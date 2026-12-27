@@ -17,54 +17,61 @@ impl Store {
             .await
             .map_err(|e| Error::database("starting install generation transaction", e))?;
 
-        let row = tx
-            .query_one(
-                "SELECT \
-                    pg_catalog.to_regclass('public.noxa_install_generation') IS NOT NULL, \
-                    EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p'))",
-                &[],
-            )
-            .await
-            .map_err(|e| Error::database("checking install generation", e))?;
-
-        let marker: bool = row.get(0);
-        let existing_tables: bool = row.get(1);
-
-        if marker {
-            let gen_row = tx
-                .query_one("SELECT generation FROM public.noxa_install_generation", &[])
+        let result: Result<(), Error> = async {
+            let row = tx
+                .query_one(
+                    "SELECT \
+                        pg_catalog.to_regclass('public.noxa_install_generation') IS NOT NULL, \
+                        EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                            WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p'))",
+                    &[],
+                )
                 .await
-                .map_err(|e| Error::database("reading install generation", e))?;
-            let generation: String = gen_row.get(0);
-            if generation != INSTALL_GENERATION {
+                .map_err(|e| Error::database("checking install generation", e))?;
+
+            let marker: bool = row.get(0);
+            let existing_tables: bool = row.get(1);
+
+            if marker {
+                let gen_row = tx
+                    .query_one("SELECT generation FROM public.noxa_install_generation", &[])
+                    .await
+                    .map_err(|e| Error::database("reading install generation", e))?;
+                let generation: String = gen_row.get(0);
+                if generation != INSTALL_GENERATION {
+                    return Err(Error::FreshDatabaseRequired);
+                }
+                return Ok(());
+            }
+
+            if existing_tables {
                 return Err(Error::FreshDatabaseRequired);
             }
-            tx.commit()
-                .await
-                .map_err(|e| Error::database("committing install generation check", e))?;
-            return Ok(());
+
+            tx.batch_execute(
+                "CREATE TABLE public.noxa_install_generation ( \
+                    generation TEXT PRIMARY KEY CHECK (generation = 'roles-v1') \
+                 )",
+            )
+            .await
+            .map_err(|e| Error::database("creating install generation", e))?;
+
+            tx.execute(
+                "INSERT INTO public.noxa_install_generation (generation) VALUES ($1)",
+                &[&INSTALL_GENERATION],
+            )
+            .await
+            .map_err(|e| Error::database("recording install generation", e))?;
+
+            Ok(())
         }
+        .await;
 
-        if existing_tables {
-            return Err(Error::FreshDatabaseRequired);
+        if let Err(err) = result {
+            let _ = tx.rollback().await;
+            return Err(err);
         }
-
-        tx.batch_execute(
-            "CREATE TABLE public.noxa_install_generation ( \
-                generation TEXT PRIMARY KEY CHECK (generation = 'roles-v1') \
-             )",
-        )
-        .await
-        .map_err(|e| Error::database("creating install generation", e))?;
-
-        tx.execute(
-            "INSERT INTO public.noxa_install_generation (generation) VALUES ($1)",
-            &[&INSTALL_GENERATION],
-        )
-        .await
-        .map_err(|e| Error::database("recording install generation", e))?;
 
         tx.commit()
             .await

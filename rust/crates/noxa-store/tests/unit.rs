@@ -3,9 +3,11 @@ use std::sync::Arc;
 use std::thread;
 
 use noxa_store::{
-    PIICipher, SslMode, load_embedded_migrations, parse_dsn, parse_non_transactional_migration,
-    pii_aad, verify_legacy_chat_consistency_descriptor,
+    PIICipher, SslMode, checked_add_months, load_embedded_migrations,
+    parse_concurrent_index_statement, parse_dsn, parse_non_transactional_migration, pii_aad,
+    split_postgresql_statements, verify_legacy_chat_consistency_descriptor,
 };
+use time::{Date, Month, Time};
 
 #[test]
 fn legacy_chat_consistency_descriptor_is_pinned() {
@@ -190,5 +192,134 @@ fn pii_load_or_create_durable_replaces_empty_and_concurrent_first_start_agrees()
         assert_eq!(c.open(&probe, b"aad").unwrap(), "ok");
     }
 
+    // 4. Concurrent workers racing on a pre-existing EMPTY key file all agree on one key.
+    let empty_race_path = Arc::new(base.join("empty_race").join("pii.key"));
+    fs::create_dir_all(empty_race_path.parent().unwrap()).unwrap();
+    fs::write(&*empty_race_path, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&*empty_race_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let p = Arc::clone(&empty_race_path);
+            thread::spawn(move || PIICipher::load_or_create(&*p).unwrap())
+        })
+        .collect();
+    let ciphers: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let probe = ciphers[0].seal("empty-race-ok", b"aad").unwrap();
+    for c in &ciphers[1..] {
+        assert_eq!(c.open(&probe, b"aad").unwrap(), "empty-race-ok");
+    }
+
+    // 5. Oversized key file is rejected without reading unbounded bytes.
+    let huge_path = base.join("huge.key");
+    fs::write(&huge_path, vec![0xABu8; 64 * 1024]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&huge_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let err = PIICipher::load_or_create(&huge_path).unwrap_err();
+    assert_eq!(err.to_string(), "PII key must be exactly 32 bytes");
+
+    // 6. Symlink at key path is rejected on Unix.
+    #[cfg(unix)]
+    {
+        let link_path = base.join("link.key");
+        std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
+        let err = PIICipher::load_or_create(&link_path).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink error, got: {err}"
+        );
+    }
+
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sql_splitter_and_parser_handle_multibyte_utf8_comments_and_identifiers() {
+    let sql = "/* 016 — chat consistency /* nested — 日本語 */ */\nSELECT naïve, café FROM täble;\nSELECT 1;";
+    let stmts = split_postgresql_statements(sql).expect("split UTF-8 SQL");
+    assert_eq!(stmts.len(), 2);
+    assert!(stmts[0].contains("SELECT naïve, café FROM täble"));
+    assert_eq!(stmts[1], "SELECT 1");
+
+    let idx_sql =
+        "/* 016 — chat consistency */\nCREATE INDEX CONCURRENTLY idx_café ON public.täble (naïve);";
+    let spec = parse_non_transactional_migration(idx_sql).expect("parse UTF-8 concurrent index");
+    assert_eq!(spec.index.name, "idx_café");
+    assert_eq!(spec.table.schema, "public");
+    assert_eq!(spec.table.name, "täble");
+
+    let spec_direct = parse_concurrent_index_statement(idx_sql.trim_end_matches(';'))
+        .expect("direct parse UTF-8 concurrent index");
+    assert_eq!(spec_direct, spec);
+}
+
+#[test]
+fn dsn_uri_multihost_socket_plus_and_kv_utf8_escapes() {
+    let multi = parse_dsn(
+        "postgres://u:p%20word@host1:5432,host2:5432/noxa?application_name=my%20app&options=-c%20search_path%3Dpublic&sslmode=verify-full&sslrootcert=/etc/pg/ca+bundle.pem",
+    )
+    .expect("multi-host URI");
+    assert_eq!(multi.ssl_mode, SslMode::VerifyFull);
+    assert_eq!(
+        multi.ssl_root_cert.as_deref(),
+        Some("/etc/pg/ca+bundle.pem")
+    );
+
+    let sock = parse_dsn("postgres://%2Fvar%2Frun%2Fpostgresql/noxa").expect("unix socket URI");
+    assert_eq!(sock.ssl_mode, SslMode::Prefer);
+
+    let cleared = parse_dsn(
+        "POSTGRES://u:p@db:5432/noxa?sslmode=verify-full&sslrootcert=/a.pem&sslrootcert=",
+    )
+    .expect("case-insensitive scheme and cleared sslrootcert");
+    assert_eq!(cleared.ssl_mode, SslMode::VerifyFull);
+    assert_eq!(cleared.ssl_root_cert, None);
+
+    let kv_quoted = parse_dsn(
+        "host=localhost dbname=noxa password='a\\—b' sslmode=verify-ca sslrootcert='/etc/pg/ca\\é.pem'",
+    )
+    .expect("kv quoted escaped UTF-8");
+    assert_eq!(kv_quoted.ssl_root_cert.as_deref(), Some("/etc/pg/caé.pem"));
+
+    let kv_unquoted =
+        parse_dsn("host=localhost dbname=noxa sslmode=verify-ca sslrootcert=/etc/pg/ca\\é.pem")
+            .expect("kv unquoted escaped UTF-8");
+    assert_eq!(
+        kv_unquoted.ssl_root_cert.as_deref(),
+        Some("/etc/pg/caé.pem")
+    );
+}
+
+#[test]
+fn checked_add_months_rejects_out_of_range_years_without_panicking() {
+    let max_month = Date::from_calendar_date(9999, Month::December, 1)
+        .unwrap()
+        .with_time(Time::MIDNIGHT)
+        .assume_utc();
+    assert!(checked_add_months(max_month, 1).is_err());
+
+    let min_month = Date::from_calendar_date(-9999, Month::January, 1)
+        .unwrap()
+        .with_time(Time::MIDNIGHT)
+        .assume_utc();
+    assert!(checked_add_months(min_month, -1).is_err());
+
+    let now_ish = Date::from_calendar_date(2026, Month::June, 1)
+        .unwrap()
+        .with_time(Time::MIDNIGHT)
+        .assume_utc();
+    assert!(checked_add_months(now_ish, -i32::MAX).is_err());
+    assert!(checked_add_months(now_ish, i32::MAX).is_err());
+
+    let nov_9999 = Date::from_calendar_date(9999, Month::November, 1)
+        .unwrap()
+        .with_time(Time::MIDNIGHT)
+        .assume_utc();
+    assert_eq!(checked_add_months(nov_9999, 1).unwrap(), max_month);
 }

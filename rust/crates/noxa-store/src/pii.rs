@@ -102,49 +102,117 @@ pub fn pii_aad(user_id: i64, field: &str) -> Vec<u8> {
     format!("voicx:pii:{user_id}:{field}").into_bytes()
 }
 
-fn load_or_create_inner(path: &Path, depth: u8) -> Result<PIICipher, Error> {
-    match File::open(path) {
-        Ok(mut rf) => {
-            let meta = rf
-                .metadata()
-                .map_err(|e| Error::io("checking PII key permissions", e))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perm = meta.permissions().mode() & 0o777;
-                if perm & 0o077 != 0 {
-                    return Err(Error::message(format!(
-                        "PII key permissions {perm:o} are too broad; want 0600"
-                    )));
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = meta;
+enum ExistingKey {
+    Missing,
+    Empty,
+    Ready(Box<PIICipher>),
+}
 
-            let mut key = Zeroizing::new(Vec::new());
-            rf.read_to_end(&mut key)
-                .map_err(|e| Error::io("reading PII key", e))?;
-            if !key.is_empty() {
-                return PIICipher::new(&key);
-            }
-            drop(rf);
-            fs::remove_file(path).map_err(|e| Error::io("removing empty PII key", e))?;
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
+fn read_existing_key(path: &Path) -> Result<ExistingKey, Error> {
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(ExistingKey::Missing),
         Err(err) => return Err(Error::io("reading PII key", err)),
+    };
+    if lmeta.file_type().is_symlink() {
+        return Err(Error::message("PII key path must not be a symlink"));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(Error::message("PII key path must be a regular file"));
+    }
+
+    let rf = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(ExistingKey::Missing),
+        Err(err) => return Err(Error::io("reading PII key", err)),
+    };
+    let meta = rf
+        .metadata()
+        .map_err(|e| Error::io("checking PII key permissions", e))?;
+    if !meta.file_type().is_file() {
+        return Err(Error::message("PII key path must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.dev() != lmeta.dev() || meta.ino() != lmeta.ino() {
+            return Err(Error::message(
+                "PII key path changed concurrently while opening",
+            ));
+        }
+        let perm = meta.permissions().mode() & 0o777;
+        if perm & 0o077 != 0 {
+            return Err(Error::message(format!(
+                "PII key permissions {perm:o} are too broad; want 0600"
+            )));
+        }
+    }
+
+    let mut key = Zeroizing::new(Vec::with_capacity(PII_KEY_LEN + 1));
+    rf.take((PII_KEY_LEN + 1) as u64)
+        .read_to_end(&mut key)
+        .map_err(|e| Error::io("reading PII key", e))?;
+    if key.is_empty() {
+        return Ok(ExistingKey::Empty);
+    }
+    Ok(ExistingKey::Ready(Box::new(PIICipher::new(&key)?)))
+}
+
+fn open_key_lock_file(dir: &Path, base_name: &str) -> Result<File, Error> {
+    let lock_path = dir.join(format!(".{base_name}.lock"));
+    if let Ok(lmeta) = fs::symlink_metadata(&lock_path)
+        && (lmeta.file_type().is_symlink() || !lmeta.file_type().is_file())
+    {
+        return Err(Error::message("PII key lock path must be a regular file"));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock_file = opts
+        .open(&lock_path)
+        .map_err(|e| Error::io("opening PII key lock", e))?;
+    lock_file
+        .lock()
+        .map_err(|e| Error::io("locking PII key creation", e))?;
+    Ok(lock_file)
+}
+
+fn load_or_create_inner(path: &Path, depth: u8) -> Result<PIICipher, Error> {
+    // Fast path: load an existing non-empty key without creating a lock file.
+    if let ExistingKey::Ready(cipher) = read_existing_key(path)? {
+        return Ok(*cipher);
     }
 
     let dir_path = parent_dir(path);
     create_dir_all_restricted(&dir_path)?;
 
-    let mut new_key = Zeroizing::new([0u8; PII_KEY_LEN]);
-    getrandom::fill(&mut *new_key)
-        .map_err(|e| Error::message(format!("generating PII key: {e}")))?;
-
     let base_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("pii.key");
+
+    // Serialize empty-file replacement and key creation across competing
+    // processes so a racing caller can never unlink a freshly linked key.
+    let _lock = open_key_lock_file(&dir_path, base_name)?;
+
+    match read_existing_key(path)? {
+        ExistingKey::Ready(cipher) => return Ok(*cipher),
+        ExistingKey::Empty => match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(Error::io("removing empty PII key", err)),
+        },
+        ExistingKey::Missing => {}
+    }
+
+    let mut new_key = Zeroizing::new([0u8; PII_KEY_LEN]);
+    getrandom::fill(&mut *new_key)
+        .map_err(|e| Error::message(format!("generating PII key: {e}")))?;
+
     let (mut wf, tmp_path) = create_temp_file(&dir_path, base_name)?;
 
     let write_res: Result<(), Error> = (|| {
@@ -172,6 +240,7 @@ fn load_or_create_inner(path: &Path, depth: u8) -> Result<PIICipher, Error> {
     match link_res {
         Ok(()) => {}
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            drop(_lock);
             if depth >= 4 {
                 return Err(Error::io("creating PII key", err));
             }

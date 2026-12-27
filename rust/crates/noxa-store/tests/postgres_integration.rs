@@ -258,6 +258,51 @@ async fn fresh_install_migrations_schema_privileges_and_pii() {
 }
 
 #[tokio::test]
+async fn conn_max_lifetime_retires_aged_pool_connections() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_lifetime").await;
+    let store = Store::new(&dsn, 1, 1, Duration::from_millis(80))
+        .await
+        .expect("open lifetime store");
+
+    let first_pid: i32 = store
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let second_pid: i32 = store
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    assert_ne!(
+        first_pid, second_pid,
+        "expired connection should be replaced by a new backend session"
+    );
+    assert!(
+        store.stats().max_lifetime_closed >= 1,
+        "max_lifetime_closed should count expired connection retirements"
+    );
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+#[tokio::test]
 async fn fresh_install_rejects_non_empty_unmarked_database() {
     let Some(base) = test_base_dsn() else {
         return;

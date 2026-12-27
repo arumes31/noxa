@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use noxa_cmd_migrate::{ParsedArgs, parse_args, run, usage};
+use noxa_cmd_migrate::{ParsedArgs, parse_args, run_with_cancel, usage};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -22,10 +22,14 @@ async fn main() -> ExitCode {
         }
     };
 
-    let result = tokio::select! {
-        res = run(timeout) => res,
-        _ = shutdown_signal() => Err("context canceled".to_owned()),
-    };
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let result = run_with_cancel(timeout, cancel_rx).await;
+    signal_task.abort();
 
     if let Err(err) = result {
         eprintln!("noxa-migrate: {err}");

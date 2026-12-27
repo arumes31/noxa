@@ -612,10 +612,12 @@ feature `deterministic-for-parity` outside a dev-dependency.
   via `build.rs` with zero SQL duplication. Migrations and `RoleProcessLease`
   open dedicated non-pooled physical connections that close on drop so
   hardened session GUCs and advisory locks never leak into the application
-  pool. `DbPoolStats` reports live `deadpool` pool counts and wait totals;
-  `max_idle_closed`, `max_idle_time_closed`, and `max_lifetime_closed` stay
-  at 0 because `deadpool` does not track `database/sql` idle/lifetime close
-  counters. `PIICipher` uses `aes-gcm` with identical 12-byte nonce +
+  pool. `Store::new` enforces `conn_max_lifetime` on connection recycle via a
+  `deadpool` `pre_recycle` hook (reporting retired connections in
+  `DbPoolStats::max_lifetime_closed`); `deadpool` has no separate idle-count
+  cap distinct from `max_size`, so `max_idle` is retained for configuration
+  inspection (`Store::max_idle_conns`) and `max_idle_closed` /
+  `max_idle_time_closed` remain 0. `PIICipher` uses `aes-gcm` with identical 12-byte nonce +
   ciphertext + 16-byte tag format and `voicx:pii:<user_id>:<field>` AAD
   (bidirectional Go↔Rust interop verified via `golden.sh -verify`); OS
   filesystem error wording on key files is Rust's, and `PIICipher::open`

@@ -47,18 +47,41 @@ pub fn month_start(t: OffsetDateTime) -> OffsetDateTime {
     date.with_time(Time::MIDNIGHT).assume_utc()
 }
 
-/// Adds `delta_months` calendar months to a UTC month-start timestamp,
-/// matching Go's `monthStart.AddDate(0, delta, 0)`.
-#[must_use]
-pub fn add_months(month: OffsetDateTime, delta_months: i32) -> OffsetDateTime {
+/// Fallibly adds `delta_months` calendar months to a UTC month-start timestamp,
+/// returning an error if the resulting year falls outside `time`'s supported
+/// calendar range (`-9999..=9999`).
+pub fn checked_add_months(
+    month: OffsetDateTime,
+    delta_months: i32,
+) -> Result<OffsetDateTime, Error> {
     let utc = month.to_offset(UtcOffset::UTC);
     let total =
         i64::from(utc.year()) * 12 + i64::from(u8::from(utc.month()) - 1) + i64::from(delta_months);
-    let year = total.div_euclid(12) as i32;
+    let year_i64 = total.div_euclid(12);
+    let year = i32::try_from(year_i64).map_err(|_| {
+        Error::message(format!(
+            "audit partitions: year {year_i64} out of supported range"
+        ))
+    })?;
     let month_idx = (total.rem_euclid(12) + 1) as u8;
-    let month_enum = Month::try_from(month_idx).expect("month in 1..=12");
-    let date = Date::from_calendar_date(year, month_enum, 1).expect("valid calendar date");
-    date.with_time(Time::MIDNIGHT).assume_utc()
+    let month_enum = Month::try_from(month_idx)
+        .map_err(|_| Error::message(format!("audit partitions: invalid month {month_idx}")))?;
+    let date = Date::from_calendar_date(year, month_enum, 1).map_err(|e| {
+        Error::message(format!(
+            "audit partitions: date {year:04}-{month_idx:02}-01 out of range: {e}"
+        ))
+    })?;
+    Ok(date.with_time(Time::MIDNIGHT).assume_utc())
+}
+
+/// Adds `delta_months` calendar months to a UTC month-start timestamp,
+/// matching Go's `monthStart.AddDate(0, delta, 0)`.
+///
+/// Panics if the resulting year falls outside `-9999..=9999`; prefer
+/// [`checked_add_months`] on untrusted or runtime-configured offsets.
+#[must_use]
+pub fn add_months(month: OffsetDateTime, delta_months: i32) -> OffsetDateTime {
+    checked_add_months(month, delta_months).expect("valid calendar date")
 }
 
 /// Returns the partition table name `audit_log_YYYYMM` for `month`.
@@ -137,7 +160,7 @@ impl Store {
         let current = month_start(now);
         let mut wanted = BTreeSet::new();
         for i in 0..=AUDIT_PARTITION_MONTHS_AHEAD {
-            wanted.insert(add_months(current, i));
+            wanted.insert(checked_add_months(current, i)?);
         }
 
         {
@@ -167,7 +190,7 @@ impl Store {
         }
 
         if retention_months > 0 {
-            let cutoff = add_months(current, -retention_months);
+            let cutoff = checked_add_months(current, -retention_months)?;
             let (dropped, dropped_rows) = self.drop_audit_partitions_before(now, cutoff).await?;
             report.dropped = dropped;
             report.dropped_rows = dropped_rows;
@@ -185,8 +208,8 @@ impl Store {
         if !self.audit_log_partitioned().await? {
             return Ok(AuditPartitionCoverage::default());
         }
-        let next = add_months(month_start(now), 1);
-        let next_end = add_months(next, 1);
+        let next = checked_add_months(month_start(now), 1)?;
+        let next_end = checked_add_months(next, 1)?;
         let client = self
             .get_client("audit partitions: checking coverage")
             .await?;
@@ -225,7 +248,7 @@ impl Store {
     async fn ensure_audit_partition(&self, month: OffsetDateTime) -> Result<(bool, i64), Error> {
         let name = audit_partition_for(month);
         let from = month;
-        let to = add_months(month, 1);
+        let to = checked_add_months(month, 1)?;
         let mut client = self
             .get_client("audit partitions: opening transaction")
             .await?;
@@ -234,91 +257,109 @@ impl Store {
             .await
             .map_err(|e| Error::database("audit partitions: starting transaction", e))?;
 
-        tx.execute(AUDIT_PARTITION_LOCK_SQL, &[])
-            .await
-            .map_err(|e| Error::database("audit partitions: locking maintenance", e))?;
+        let body_res: Result<Option<i64>, Error> = async {
+            tx.execute(AUDIT_PARTITION_LOCK_SQL, &[])
+                .await
+                .map_err(|e| Error::database("audit partitions: locking maintenance", e))?;
 
-        let state = audit_partition_state_of(&*tx, &name, from, to).await?;
-        if state.attached && state.bounds_match {
-            return Ok((false, 0));
-        }
-        if state.exists {
-            return Err(Error::message(format!(
-                "audit partitions: table public.{name} exists but is not audit_log's partition for {}; inspect it before running noxa-migrate again",
-                format_year_month(month)
-            )));
-        }
+            let state = audit_partition_state_of(&*tx, &name, from, to).await?;
+            if state.attached && state.bounds_match {
+                return Ok(None);
+            }
+            if state.exists {
+                return Err(Error::message(format!(
+                    "audit partitions: table public.{name} exists but is not audit_log's partition for {}; inspect it before running noxa-migrate again",
+                    format_year_month(month)
+                )));
+            }
 
-        tx.batch_execute("LOCK TABLE public.audit_log_default IN SHARE ROW EXCLUSIVE MODE")
-            .await
-            .map_err(|e| Error::database("audit partitions: locking default partition", e))?;
+            tx.batch_execute("LOCK TABLE public.audit_log_default IN SHARE ROW EXCLUSIVE MODE")
+                .await
+                .map_err(|e| Error::database("audit partitions: locking default partition", e))?;
 
-        let count_row = tx
-            .query_one(
-                "SELECT count(*) FROM public.audit_log_default WHERE created_at >= $1 AND created_at < $2",
-                &[&from, &to],
+            let count_row = tx
+                .query_one(
+                    "SELECT count(*) FROM public.audit_log_default WHERE created_at >= $1 AND created_at < $2",
+                    &[&from, &to],
+                )
+                .await
+                .map_err(|e| Error::database("audit partitions: counting default rows", e))?;
+            let moved: i64 = count_row.get(0);
+
+            let ident = audit_quote_ident(&name);
+            let from_rfc3339 = from
+                .format(&Rfc3339)
+                .map_err(|e| Error::message(format!("formatting partition start: {e}")))?;
+            let to_rfc3339 = to
+                .format(&Rfc3339)
+                .map_err(|e| Error::message(format!("formatting partition end: {e}")))?;
+            let bounds = format!(
+                "FOR VALUES FROM ({}) TO ({})",
+                audit_quote_literal(&from_rfc3339),
+                audit_quote_literal(&to_rfc3339),
+            );
+
+            if moved == 0 {
+                let create_sql = format!(
+                    "CREATE TABLE public.{ident} PARTITION OF public.audit_log {bounds}"
+                );
+                tx.batch_execute(&create_sql)
+                    .await
+                    .map_err(|e| Error::database(format!("audit partitions: creating {name}"), e))?;
+            } else {
+                let from_lit = audit_quote_literal(&from_rfc3339);
+                let to_lit = audit_quote_literal(&to_rfc3339);
+                let stmts = [
+                    format!(
+                        "CREATE TABLE public.{ident} (LIKE public.audit_log INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
+                    ),
+                    format!(
+                        "INSERT INTO public.{ident} (id, actor_unique_id, action, target, detail, created_at, scope_channel_ids) \
+                         SELECT id, actor_unique_id, action, target, detail, created_at, scope_channel_ids FROM public.audit_log_default \
+                         WHERE created_at >= {from_lit} AND created_at < {to_lit}"
+                    ),
+                    format!(
+                        "DELETE FROM public.audit_log_default WHERE created_at >= {from_lit} AND created_at < {to_lit}"
+                    ),
+                    format!("ALTER TABLE public.audit_log ATTACH PARTITION public.{ident} {bounds}"),
+                ];
+                for stmt in stmts {
+                    tx.batch_execute(&stmt).await.map_err(|e| {
+                        Error::database(
+                            format!("audit partitions: moving default rows into {name}"),
+                            e,
+                        )
+                    })?;
+                }
+            }
+
+            tx.execute(
+                "SELECT public.noxa_copy_table_acl('public.audit_log'::regclass, ('public.' || quote_ident($1))::regclass)",
+                &[&name],
             )
             .await
-            .map_err(|e| Error::database("audit partitions: counting default rows", e))?;
-        let moved: i64 = count_row.get(0);
+            .map_err(|e| Error::database(format!("audit partitions: granting {name}"), e))?;
 
-        let ident = audit_quote_ident(&name);
-        let from_rfc3339 = from
-            .format(&Rfc3339)
-            .map_err(|e| Error::message(format!("formatting partition start: {e}")))?;
-        let to_rfc3339 = to
-            .format(&Rfc3339)
-            .map_err(|e| Error::message(format!("formatting partition end: {e}")))?;
-        let bounds = format!(
-            "FOR VALUES FROM ({}) TO ({})",
-            audit_quote_literal(&from_rfc3339),
-            audit_quote_literal(&to_rfc3339),
-        );
+            Ok(Some(moved))
+        }
+        .await;
 
-        if moved == 0 {
-            let create_sql =
-                format!("CREATE TABLE public.{ident} PARTITION OF public.audit_log {bounds}");
-            tx.batch_execute(&create_sql)
-                .await
-                .map_err(|e| Error::database(format!("audit partitions: creating {name}"), e))?;
-        } else {
-            let from_lit = audit_quote_literal(&from_rfc3339);
-            let to_lit = audit_quote_literal(&to_rfc3339);
-            let stmts = [
-                format!(
-                    "CREATE TABLE public.{ident} (LIKE public.audit_log INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
-                ),
-                format!(
-                    "INSERT INTO public.{ident} (id, actor_unique_id, action, target, detail, created_at, scope_channel_ids) \
-                     SELECT id, actor_unique_id, action, target, detail, created_at, scope_channel_ids FROM public.audit_log_default \
-                     WHERE created_at >= {from_lit} AND created_at < {to_lit}"
-                ),
-                format!(
-                    "DELETE FROM public.audit_log_default WHERE created_at >= {from_lit} AND created_at < {to_lit}"
-                ),
-                format!("ALTER TABLE public.audit_log ATTACH PARTITION public.{ident} {bounds}"),
-            ];
-            for stmt in stmts {
-                tx.batch_execute(&stmt).await.map_err(|e| {
-                    Error::database(
-                        format!("audit partitions: moving default rows into {name}"),
-                        e,
-                    )
+        match body_res {
+            Ok(Some(moved)) => {
+                tx.commit().await.map_err(|e| {
+                    Error::database(format!("audit partitions: committing {name}"), e)
                 })?;
+                Ok((true, moved))
+            }
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                Ok((false, 0))
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
             }
         }
-
-        tx.execute(
-            "SELECT public.noxa_copy_table_acl('public.audit_log'::regclass, ('public.' || quote_ident($1))::regclass)",
-            &[&name],
-        )
-        .await
-        .map_err(|e| Error::database(format!("audit partitions: granting {name}"), e))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| Error::database(format!("audit partitions: committing {name}"), e))?;
-        Ok((true, moved))
     }
 
     async fn drop_audit_partitions_before(
@@ -335,7 +376,7 @@ impl Store {
             let Some(month) = parse_audit_partition(&child.name) else {
                 continue;
             };
-            let month_end = add_months(month, 1);
+            let month_end = checked_add_months(month, 1)?;
             if month_end > cutoff {
                 continue;
             }
@@ -354,64 +395,81 @@ impl Store {
                 .await
                 .map_err(|e| Error::database("audit partitions: starting drop transaction", e))?;
 
-            tx.execute(AUDIT_PARTITION_LOCK_SQL, &[])
-                .await
-                .map_err(|e| Error::database("audit partitions: locking maintenance", e))?;
+            let body_res: Result<Option<i64>, Error> = async {
+                tx.execute(AUDIT_PARTITION_LOCK_SQL, &[])
+                    .await
+                    .map_err(|e| Error::database("audit partitions: locking maintenance", e))?;
 
-            let bounds_row = tx
-                .query_opt(
-                    "SELECT pg_get_expr(c.relpartbound, c.oid) = format('FOR VALUES FROM (%L) TO (%L)', $2::timestamptz, $3::timestamptz) \
-                     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid \
-                     WHERE c.oid = to_regclass($1) AND i.inhparent = 'public.audit_log'::regclass",
-                    &[&qualified, &month, &month_end],
+                let bounds_row = tx
+                    .query_opt(
+                        "SELECT pg_get_expr(c.relpartbound, c.oid) = format('FOR VALUES FROM (%L) TO (%L)', $2::timestamptz, $3::timestamptz) \
+                         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid \
+                         WHERE c.oid = to_regclass($1) AND i.inhparent = 'public.audit_log'::regclass",
+                        &[&qualified, &month, &month_end],
+                    )
+                    .await
+                    .map_err(|e| Error::database(format!("audit partitions: inspecting {name}"), e))?;
+
+                let bounds_match = bounds_row
+                    .and_then(|r| r.get::<_, Option<bool>>(0))
+                    .unwrap_or(false);
+                if !bounds_match {
+                    return Ok(None);
+                }
+
+                let stats_row = tx
+                    .query_one(
+                        &format!("SELECT count(*), max(created_at) FROM {qualified}"),
+                        &[],
+                    )
+                    .await
+                    .map_err(|e| Error::database(format!("audit partitions: counting {name}"), e))?;
+                let count: i64 = stats_row.get(0);
+                let newest: Option<OffsetDateTime> = stats_row.get(1);
+                if let Some(newest_ts) = newest
+                    && newest_ts >= row_retention_cutoff
+                {
+                    return Ok(None);
+                }
+
+                let detail = format!(
+                    "retention removed {count} audit rows from {}",
+                    format_year_month(month)
+                );
+                tx.execute(
+                    "INSERT INTO public.audit_log (actor_unique_id, action, target, detail, scope_channel_ids) \
+                     VALUES ('system:noxa-migrate', 'audit.partition_dropped', $1, $2, '{}')",
+                    &[&name, &detail],
                 )
                 .await
-                .map_err(|e| Error::database(format!("audit partitions: inspecting {name}"), e))?;
+                .map_err(|e| {
+                    Error::database(format!("audit partitions: recording drop of {name}"), e)
+                })?;
 
-            let bounds_match = bounds_row
-                .and_then(|r| r.get::<_, Option<bool>>(0))
-                .unwrap_or(false);
-            if !bounds_match {
-                continue;
+                tx.batch_execute(&format!("DROP TABLE {qualified}"))
+                    .await
+                    .map_err(|e| Error::database(format!("audit partitions: dropping {name}"), e))?;
+
+                Ok(Some(count))
             }
+            .await;
 
-            let stats_row = tx
-                .query_one(
-                    &format!("SELECT count(*), max(created_at) FROM {qualified}"),
-                    &[],
-                )
-                .await
-                .map_err(|e| Error::database(format!("audit partitions: counting {name}"), e))?;
-            let count: i64 = stats_row.get(0);
-            let newest: Option<OffsetDateTime> = stats_row.get(1);
-            if let Some(newest_ts) = newest
-                && newest_ts >= row_retention_cutoff
-            {
-                continue;
+            match body_res {
+                Ok(Some(count)) => {
+                    tx.commit().await.map_err(|e| {
+                        Error::database(format!("audit partitions: committing drop of {name}"), e)
+                    })?;
+                    dropped.push(name);
+                    total += count;
+                }
+                Ok(None) => {
+                    let _ = tx.rollback().await;
+                }
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
             }
-
-            let detail = format!(
-                "retention removed {count} audit rows from {}",
-                format_year_month(month)
-            );
-            tx.execute(
-                "INSERT INTO public.audit_log (actor_unique_id, action, target, detail, scope_channel_ids) \
-                 VALUES ('system:noxa-migrate', 'audit.partition_dropped', $1, $2, '{}')",
-                &[&name, &detail],
-            )
-            .await
-            .map_err(|e| Error::database(format!("audit partitions: recording drop of {name}"), e))?;
-
-            tx.batch_execute(&format!("DROP TABLE {qualified}"))
-                .await
-                .map_err(|e| Error::database(format!("audit partitions: dropping {name}"), e))?;
-
-            tx.commit().await.map_err(|e| {
-                Error::database(format!("audit partitions: committing drop of {name}"), e)
-            })?;
-
-            dropped.push(name);
-            total += count;
         }
 
         Ok((dropped, total))

@@ -33,7 +33,8 @@ pub async fn acquire_role_process_lease(database_url: &str) -> Result<RoleProces
         .map_err(|e| Error::message(format!("opening role process lease database: {e}")))?;
 
     let dedicated =
-        DedicatedClient::connect(&dsn, LEASE_TIMEOUT, "connecting role process lease").await?;
+        DedicatedClient::connect(&dsn, Some(LEASE_TIMEOUT), "connecting role process lease")
+            .await?;
 
     let row = match tokio::time::timeout(
         LEASE_TIMEOUT,

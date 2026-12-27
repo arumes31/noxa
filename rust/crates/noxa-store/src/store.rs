@@ -2,11 +2,11 @@
 //! `internal/store/store.go`).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use deadpool_postgres::{Object, Pool, Runtime, Timeouts};
+use deadpool_postgres::{Hook, HookError, Object, Pool, Runtime, Timeouts};
 use noxa_gocompat_strconv::quote;
 use sha2::{Digest, Sha256};
 use tokio_postgres::{Client, GenericClient};
@@ -98,9 +98,10 @@ pub fn load_embedded_migrations() -> Vec<EmbeddedMigration> {
 pub struct Store {
     pool: Pool,
     dsn: ParsedDsn,
-    pii: RwLock<Option<std::sync::Arc<PIICipher>>>,
+    pii: RwLock<Option<Arc<PIICipher>>>,
     wait_count: AtomicU64,
     wait_duration_nanos: AtomicU64,
+    max_lifetime_closed: Arc<AtomicU64>,
     conn_max_lifetime: Duration,
     max_idle: usize,
 }
@@ -108,6 +109,13 @@ pub struct Store {
 impl Store {
     /// Opens a PostgreSQL connection pool for `database_url`, configures its
     /// size/timeouts, and pings PostgreSQL with a 5-second timeout.
+    ///
+    /// When `conn_max_lifetime > Duration::ZERO`, connections older than
+    /// `conn_max_lifetime` are retired on recycle (and counted in
+    /// [`DbPoolStats::max_lifetime_closed`]). `deadpool` does not maintain a
+    /// separate idle-connection cap distinct from `max_open` (`max_size`), so
+    /// `max_idle` is retained for configuration inspection via
+    /// [`Self::max_idle_conns`].
     pub async fn new(
         database_url: &str,
         max_open: usize,
@@ -128,10 +136,22 @@ impl Store {
             create: Some(PING_TIMEOUT),
             recycle: Some(PING_TIMEOUT),
         };
-        let pool = Pool::builder(manager)
+        let max_lifetime_closed = Arc::new(AtomicU64::new(0));
+        let mut builder = Pool::builder(manager)
             .max_size(max_size)
             .timeouts(timeouts)
-            .runtime(Runtime::Tokio1)
+            .runtime(Runtime::Tokio1);
+        if conn_max_lifetime > Duration::ZERO {
+            let closed_counter = Arc::clone(&max_lifetime_closed);
+            builder = builder.pre_recycle(Hook::sync_fn(move |_client, metrics| {
+                if metrics.age() >= conn_max_lifetime {
+                    closed_counter.fetch_add(1, Ordering::Relaxed);
+                    return Err(HookError::message("connection exceeded max lifetime"));
+                }
+                Ok(())
+            }));
+        }
+        let pool = builder
             .build()
             .map_err(|e| Error::message(format!("opening database: {e}")))?;
 
@@ -141,6 +161,7 @@ impl Store {
             pii: RwLock::new(None),
             wait_count: AtomicU64::new(0),
             wait_duration_nanos: AtomicU64::new(0),
+            max_lifetime_closed,
             conn_max_lifetime,
             max_idle,
         };
@@ -204,7 +225,7 @@ impl Store {
             wait_duration: Duration::from_nanos(self.wait_duration_nanos.load(Ordering::Relaxed)),
             max_idle_closed: 0,
             max_idle_time_closed: 0,
-            max_lifetime_closed: 0,
+            max_lifetime_closed: self.max_lifetime_closed.load(Ordering::Relaxed),
         }
     }
 
@@ -248,10 +269,10 @@ impl Store {
         self.migrate_with_wait_hook(None::<fn()>).await
     }
 
-    /// Like [`Self::migrate`], bounding advisory-lock wait and migration
-    /// execution to `timeout`.
+    /// Like [`Self::migrate`], bounding connection establishment, advisory-lock
+    /// wait, and migration execution to `timeout`.
     pub async fn migrate_context(&self, timeout: Duration) -> Result<(), Error> {
-        tokio::time::timeout(timeout, self.migrate())
+        tokio::time::timeout(timeout, self.migrate_inner(Some(timeout), None::<fn()>))
             .await
             .map_err(|_| Error::message("migrating schema: context deadline exceeded"))?
     }
@@ -262,8 +283,19 @@ impl Store {
     where
         F: FnMut(),
     {
+        self.migrate_inner(None, on_wait).await
+    }
+
+    async fn migrate_inner<F>(
+        &self,
+        connect_timeout: Option<Duration>,
+        on_wait: Option<F>,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(),
+    {
         let mut dedicated =
-            DedicatedClient::connect(&self.dsn, PING_TIMEOUT, "reserving migration connection")
+            DedicatedClient::connect(&self.dsn, connect_timeout, "reserving migration connection")
                 .await?;
 
         acquire_migration_lock(&dedicated.client, on_wait).await?;
@@ -435,15 +467,23 @@ async fn apply_transactional_migration(
         .transaction()
         .await
         .map_err(|e| Error::database(format!("beginning migration {}", migration.filename), e))?;
-    tx.batch_execute(sql)
+    let body_res: Result<(), Error> = async {
+        tx.batch_execute(sql).await.map_err(|e| {
+            Error::database(format!("applying migration {}", migration.filename), e)
+        })?;
+        tx.execute(
+            "INSERT INTO public.schema_migrations (filename, checksum) VALUES ($1, $2)",
+            &[&migration.filename, &migration.checksum],
+        )
         .await
-        .map_err(|e| Error::database(format!("applying migration {}", migration.filename), e))?;
-    tx.execute(
-        "INSERT INTO public.schema_migrations (filename, checksum) VALUES ($1, $2)",
-        &[&migration.filename, &migration.checksum],
-    )
-    .await
-    .map_err(|e| Error::database(format!("recording migration {}", migration.filename), e))?;
+        .map_err(|e| Error::database(format!("recording migration {}", migration.filename), e))?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = body_res {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
     tx.commit()
         .await
         .map_err(|e| Error::database(format!("committing migration {}", migration.filename), e))?;
@@ -481,107 +521,116 @@ async fn finalize_migration_ledger(
         .await
         .map_err(|e| Error::database("beginning migration checksum backfill", e))?;
 
-    for record in applied {
-        let legacy_baseline = legacy_baselines.contains(&record.filename);
-        let stored = record.checksum.as_deref().unwrap_or("");
-        if !stored.is_empty() && !legacy_baseline {
-            continue;
-        }
-        let target_checksum = &embedded_by_name[record.filename.as_str()].checksum;
-        let updated = if legacy_baseline {
-            tx.execute(
-                "UPDATE public.schema_migrations \
-                 SET checksum = $2 \
-                 WHERE filename = $1 \
-                   AND (checksum IS NULL OR checksum = '' OR checksum = $3)",
-                &[
-                    &record.filename,
-                    target_checksum,
-                    &LEGACY_CHAT_CONSISTENCY_CHECKSUM,
-                ],
-            )
-            .await
-        } else {
-            tx.execute(
-                "UPDATE public.schema_migrations \
-                 SET checksum = $2 \
-                 WHERE filename = $1 AND (checksum IS NULL OR checksum = '')",
-                &[&record.filename, target_checksum],
-            )
-            .await
-        }
-        .map_err(|e| {
-            Error::database(
-                format!("backfilling checksum for migration {}", record.filename),
-                e,
-            )
-        })?;
-
-        if updated != 1 {
-            return Err(Error::message(format!(
-                "backfilling checksum for migration {}: updated {updated} rows, want 1",
-                record.filename
-            )));
-        }
-    }
-
-    tx.batch_execute("ALTER TABLE public.schema_migrations ALTER COLUMN checksum SET NOT NULL")
-        .await
-        .map_err(|e| Error::database("requiring migration checksums", e))?;
-
-    let expected_constraint = expected_checksum_constraint_definition(&tx).await?;
-    let existing = tx
-        .query_opt(
-            "SELECT convalidated, pg_catalog.pg_get_constraintdef(oid, false) \
-             FROM pg_catalog.pg_constraint \
-             WHERE conrelid = 'public.schema_migrations'::pg_catalog.regclass \
-               AND conname = $1",
-            &[&MIGRATION_CHECKSUM_CONSTRAINT],
-        )
-        .await
-        .map_err(|e| Error::database("checking migration checksum constraint", e))?;
-
-    let mut constraint_validated = false;
-    let needs_add = match existing {
-        Some(row) => {
-            let validated: bool = row.get(0);
-            let definition: String = row.get(1);
-            if definition != expected_constraint {
-                tx.batch_execute(
-                    "ALTER TABLE public.schema_migrations \
-                     DROP CONSTRAINT schema_migrations_checksum_sha256",
+    let body_res: Result<(), Error> = async {
+        for record in applied {
+            let legacy_baseline = legacy_baselines.contains(&record.filename);
+            let stored = record.checksum.as_deref().unwrap_or("");
+            if !stored.is_empty() && !legacy_baseline {
+                continue;
+            }
+            let target_checksum = &embedded_by_name[record.filename.as_str()].checksum;
+            let updated = if legacy_baseline {
+                tx.execute(
+                    "UPDATE public.schema_migrations \
+                     SET checksum = $2 \
+                     WHERE filename = $1 \
+                       AND (checksum IS NULL OR checksum = '' OR checksum = $3)",
+                    &[
+                        &record.filename,
+                        target_checksum,
+                        &LEGACY_CHAT_CONSISTENCY_CHECKSUM,
+                    ],
                 )
                 .await
-                .map_err(|e| {
-                    Error::database("replacing mismatched migration checksum constraint", e)
-                })?;
-                true
             } else {
-                constraint_validated = validated;
-                false
+                tx.execute(
+                    "UPDATE public.schema_migrations \
+                     SET checksum = $2 \
+                     WHERE filename = $1 AND (checksum IS NULL OR checksum = '')",
+                    &[&record.filename, target_checksum],
+                )
+                .await
+            }
+            .map_err(|e| {
+                Error::database(
+                    format!("backfilling checksum for migration {}", record.filename),
+                    e,
+                )
+            })?;
+
+            if updated != 1 {
+                return Err(Error::message(format!(
+                    "backfilling checksum for migration {}: updated {updated} rows, want 1",
+                    record.filename
+                )));
             }
         }
-        None => true,
-    };
 
-    if needs_add {
-        tx.batch_execute(
-            "ALTER TABLE public.schema_migrations \
-             ADD CONSTRAINT schema_migrations_checksum_sha256 \
-             CHECK (checksum OPERATOR(pg_catalog.~) '^[0-9a-f]{64}$') NOT VALID",
-        )
-        .await
-        .map_err(|e| Error::database("adding migration checksum constraint", e))?;
-        constraint_validated = false;
+        tx.batch_execute("ALTER TABLE public.schema_migrations ALTER COLUMN checksum SET NOT NULL")
+            .await
+            .map_err(|e| Error::database("requiring migration checksums", e))?;
+
+        let expected_constraint = expected_checksum_constraint_definition(&tx).await?;
+        let existing = tx
+            .query_opt(
+                "SELECT convalidated, pg_catalog.pg_get_constraintdef(oid, false) \
+                 FROM pg_catalog.pg_constraint \
+                 WHERE conrelid = 'public.schema_migrations'::pg_catalog.regclass \
+                   AND conname = $1",
+                &[&MIGRATION_CHECKSUM_CONSTRAINT],
+            )
+            .await
+            .map_err(|e| Error::database("checking migration checksum constraint", e))?;
+
+        let mut constraint_validated = false;
+        let needs_add = match existing {
+            Some(row) => {
+                let validated: bool = row.get(0);
+                let definition: String = row.get(1);
+                if definition != expected_constraint {
+                    tx.batch_execute(
+                        "ALTER TABLE public.schema_migrations \
+                         DROP CONSTRAINT schema_migrations_checksum_sha256",
+                    )
+                    .await
+                    .map_err(|e| {
+                        Error::database("replacing mismatched migration checksum constraint", e)
+                    })?;
+                    true
+                } else {
+                    constraint_validated = validated;
+                    false
+                }
+            }
+            None => true,
+        };
+
+        if needs_add {
+            tx.batch_execute(
+                "ALTER TABLE public.schema_migrations \
+                 ADD CONSTRAINT schema_migrations_checksum_sha256 \
+                 CHECK (checksum OPERATOR(pg_catalog.~) '^[0-9a-f]{64}$') NOT VALID",
+            )
+            .await
+            .map_err(|e| Error::database("adding migration checksum constraint", e))?;
+            constraint_validated = false;
+        }
+
+        if !constraint_validated {
+            tx.batch_execute(
+                "ALTER TABLE public.schema_migrations \
+                 VALIDATE CONSTRAINT schema_migrations_checksum_sha256",
+            )
+            .await
+            .map_err(|e| Error::database("validating migration checksum constraint", e))?;
+        }
+        Ok(())
     }
+    .await;
 
-    if !constraint_validated {
-        tx.batch_execute(
-            "ALTER TABLE public.schema_migrations \
-             VALIDATE CONSTRAINT schema_migrations_checksum_sha256",
-        )
-        .await
-        .map_err(|e| Error::database("validating migration checksum constraint", e))?;
+    if let Err(err) = body_res {
+        let _ = tx.rollback().await;
+        return Err(err);
     }
 
     tx.commit()

@@ -136,10 +136,10 @@ pub fn split_postgresql_statements(source: &str) -> Result<Vec<String>, String> 
     while i < bytes.len() {
         if is_sql_space(bytes[i]) {
             i += 1;
-        } else if source[i..].starts_with("--") {
+        } else if bytes[i..].starts_with(b"--") {
             i = skip_line_comment(bytes, i + 2);
-        } else if source[i..].starts_with("/*") {
-            i = skip_block_comment(source, i)?;
+        } else if bytes[i..].starts_with(b"/*") {
+            i = skip_block_comment(bytes, i)?;
         } else if bytes[i] == b'\'' {
             has_sql = true;
             i = skip_single_quoted_string(bytes, i, is_escape_string_prefix(bytes, i))?;
@@ -270,10 +270,10 @@ fn lex_postgresql_tokens(source: &str) -> Result<Vec<SqlToken>, String> {
     while i < bytes.len() {
         if is_sql_space(bytes[i]) {
             i += 1;
-        } else if source[i..].starts_with("--") {
+        } else if bytes[i..].starts_with(b"--") {
             i = skip_line_comment(bytes, i + 2);
-        } else if source[i..].starts_with("/*") {
-            i = skip_block_comment(source, i)?;
+        } else if bytes[i..].starts_with(b"/*") {
+            i = skip_block_comment(bytes, i)?;
         } else if bytes[i] == b'"' {
             let (end, value) = scan_quoted_identifier(source, i)?;
             tokens.push(SqlToken {
@@ -503,14 +503,14 @@ fn skip_line_comment(bytes: &[u8], mut position: usize) -> usize {
     position
 }
 
-fn skip_block_comment(source: &str, mut position: usize) -> Result<usize, String> {
+fn skip_block_comment(bytes: &[u8], mut position: usize) -> Result<usize, String> {
     let mut depth = 1usize;
     position += 2;
-    while position < source.len() {
-        if source[position..].starts_with("/*") {
+    while position < bytes.len() {
+        if bytes[position..].starts_with(b"/*") {
             depth += 1;
             position += 2;
-        } else if source[position..].starts_with("*/") {
+        } else if bytes[position..].starts_with(b"*/") {
             depth -= 1;
             position += 2;
             if depth == 0 {
