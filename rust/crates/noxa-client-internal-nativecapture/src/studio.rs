@@ -117,7 +117,10 @@ pub fn clamp_scene(scene: &Scene, images: usize) -> Scene {
         let mut l = layer.clone();
         match l.kind.as_str() {
             LAYER_OVERLAY => {
-                if l.overlay < 0 || (l.overlay as usize) >= images {
+                if usize::try_from(l.overlay)
+                    .ok()
+                    .is_none_or(|idx| idx >= images)
+                {
                     continue;
                 }
                 out.layers.push(Layer {

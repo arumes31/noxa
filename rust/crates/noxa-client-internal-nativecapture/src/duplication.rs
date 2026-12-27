@@ -45,7 +45,7 @@ impl DupRetry {
 
     /// Records a failed reopen attempt at `now` and schedules the next retry.
     pub fn failed(&mut self, now: Time) {
-        self.failures += 1;
+        self.failures = self.failures.saturating_add(1);
         let delay = if self.failures >= DUP_RETRY_BURST {
             DUP_RETRY_SLOW_NANOS
         } else {

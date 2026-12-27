@@ -247,13 +247,17 @@ pub fn free_slot(next: usize, size: usize, in_flight: &[Flight], now: Time) -> O
     if size == 0 {
         return None;
     }
-    for i in 0..size {
-        let slot = (next + i) % size;
+    let mut slot = next % size;
+    for _ in 0..size {
         let held = in_flight
             .iter()
             .any(|f| f.slot == slot && now.sub(f.at) < FLIGHT_HOLD_NANOS);
         if !held {
             return Some(slot);
+        }
+        slot += 1;
+        if slot == size {
+            slot = 0;
         }
     }
     None

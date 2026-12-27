@@ -106,6 +106,9 @@ pub fn tone_map_rgb8(r: f64, g: f64, b: f64, white: f64) -> [u8; 3] {
 pub fn f32_to_half(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
+    if v.is_nan() {
+        return sign | 0x7E00;
+    }
     let exp = (((bits >> 23) & 0xFF) as i32) - 127 + 15;
     if exp <= 0 {
         return sign;
