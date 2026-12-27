@@ -798,6 +798,33 @@ feature `deterministic-for-parity` outside a dev-dependency.
   bytes=start-end`) and per-32 KiB-chunk `AccessGuard` re-authorization
   directly; OS filesystem error details use Rust's `io::Error` wording, and
   logging goes through `tracing` rather than `*zap.Logger`.
+- `noxa-cmd-loadtest`: ports `cmd/loadtest` (`main.go`, `role_protocol.go`)
+  including Go-compatible CLI flags (`-addr`, `-udp-addr`, `-clients`,
+  `-duration`, `-ramp`, `-unique-id`, `-password`, `-channel`, `-udp`,
+  `-anonymous`, `-tls`, `-tls-fingerprint`, `-tls-insecure`, `-webrtc`,
+  `-ice-relay-only`, `-authorization-model`, `-h`/`-help`), exit codes, exact
+  report formatting, TLS 1.3 via `noxa-tlscert::provider()` (`aws-lc-rs`, zero
+  `ring`, ADR-012) with constant-time SHA-256 certificate pinning and
+  loopback-only `-tls-insecure`, framed control protocol (`noxa-netproto`),
+  pure-Rust NaCl `secretbox` / `box.OpenAnonymous` (bidirectional Go↔Rust
+  interop verified via `NOXA_GOLDEN_IN` and `rust/golden/cmd-loadtest/gen.go -verify`),
+  and live WebRTC Opus RTP publishing + renegotiation via `noxa-webrtc`
+  (`rtc` 0.21.5, `crypto-aws-lc-rs`, zero `ring`). `-ice-relay-only` fails
+  closed with an explicit error because `noxa-webrtc`'s sans-IO `Engine` does
+  not yet implement TURN relay-only ICE transport policy.
+- `noxa-cmd-e2e`: ports all 8 non-test Go files of `cmd/e2e` (`main.go`,
+  `role_chat_rejection.go`, `role_files.go`, `role_hierarchy.go`,
+  `role_native.go`, `role_profile.go`, `role_protocol.go`, `role_scenarios.go`)
+  including Go-compatible CLI flags, `$E2E_*` password-env fallback semantics,
+  exit codes, TLS 1.3 via `noxa-tlscert::provider()` (`aws-lc-rs`, zero `ring`,
+  ADR-012) with pinned control and file-transfer connections, bounded `hyper`
+  HTTP/HTTPS health/metrics probes, UDP ping/pong, ServerQuery line protocol
+  (8 MiB raw-byte limit counting `\r`, command-aware timeouts, query escaping),
+  pure-Rust NaCl scope/DM/anonymous E2EE (bidirectional Go↔Rust interop
+  verified via `NOXA_GOLDEN_IN` and `rust/golden/cmd-e2e/gen.go -verify`), canonical role policy
+  comparison (`noxa-authorization` + `noxa-netproto::WireEncode`), and the
+  11-stage `roles-v1` checklist. OS/transport error wording uses Rust's
+  `io::Error` / `rustls` strings where Go surfaces `net` / `crypto/tls` text.
 
 ## Verification crates
 
@@ -862,8 +889,8 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 2 | `internal/integrationevents/` | 136 | C | golden (16 lines) |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | golden (338 lines) |
 | 2 | `internal/netproto/` | 4277 | C | golden (846 lines) |
-| 3 | `cmd/e2e/` | 2538 | - | todo |
-| 3 | `cmd/loadtest/` | 1064 | - | todo |
+| 3 | `cmd/e2e/` | 2538 | C | golden (47 lines) |
+| 3 | `cmd/loadtest/` | 1064 | C | golden (49 lines) |
 | 3 | `internal/botvoice/` | 214 | C | golden (159 lines) |
 | 3 | `internal/connectionbenchmark/` | 627 | C | part (9 lines): live WebRTC PeerConnection media transport waits for internal/webrtc |
 | 3 | `internal/devicetrust/` | 179 | C | golden (36 lines) |
