@@ -422,6 +422,33 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `webpush: <path>: ` on malformed DER; Windows has no POSIX `0600` mode
   bits. `Message.ttl` is a non-negative `std::time::Duration` (negative Go
   durations clamp to `0`).
+- `noxa-cmd-mkpatch`: CLI flags match Go's `flag.FlagSet` (`-old`, `-new`,
+  `-out`, `-h`/`-help`, `--` terminator, error wording). Patch bytes differ
+  between Go's klauspost encoder and libzstd, and tiny files below
+  `zstd.MinWindowSize` fail self-verify on both sides (`verify patch: apply
+  patch: ...`); Go↔Rust compatibility is checked via `golden.sh -verify`.
+  OS file-open error messages use Rust's `io::Error` wording.
+- `noxa-cmd-signrelease`: CLI flags (`-in`, `-out`, `-generate-key`,
+  `-verify`, `-public-keys`, `-version`) and exclusive `0600` key/signature
+  file creation match Go; 64-byte Go private keys are validated with
+  `SigningKey::from_keypair_bytes` (rejecting mismatched public halves that
+  Go would sign with into an unverifiable signature). Generated keys and
+  detached signatures are read back by Go's `cmd/signrelease` via
+  `golden.sh -verify`. OS file-open/remove error messages use Rust's
+  `io::Error` wording, and file-close errors on drop are not reported after
+  `sync_all()`.
+- `noxa-broadcast`: `Broadcaster` runs overflow/resync watchers on tokio
+  (capturing `Handle::try_current()` at construction and call time), uses
+  `BTreeMap` for deterministic client order, encodes `broadcast_event`
+  envelopes via `noxa-gocompat-json` (matching Go's `null` for empty
+  payload, whitespace compaction, and HTML escaping), and defines a local
+  serializable `RoleAppearance` convertible from
+  `noxa_authorization::RoleAppearance` so `noxa-authorization` stays within
+  its Lane B gate budget. Empty `root_channels`, `children`, and `clients`
+  serialize as `[]` in serde JSON (Go writes `null` for nil slices);
+  `ClientInfo::connected_at` and `TreeSnapshot::generated_at` are
+  `Option<SystemTime>` serialized as Go RFC3339Nano UTC strings (or
+  `"0001-01-01T00:00:00Z"` when `None`).
 
 ## Verification crates
 
@@ -473,10 +500,10 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/webrtc/nackgen/` | 289 | C | golden (65 lines) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
 | 1 | `client/internal/nativecapture/` | 453 | C | part (60 lines): Windows D3D11/WGC/DXGI Desktop Duplication, Media Foundation encoder/camera, GDI thumbnails and WASAPI/libopus backends wait for real Windows hardware testing |
-| 1 | `cmd/mkpatch/` | 49 | C | todo |
-| 1 | `cmd/signrelease/` | 171 | C | todo |
+| 1 | `cmd/mkpatch/` | 49 | C | golden (10 lines) |
+| 1 | `cmd/signrelease/` | 171 | C | golden (8 lines) |
 | 1 | `cmd/version/` | 287 | C | todo |
-| 1 | `internal/broadcast/` | 466 | C | todo |
+| 1 | `internal/broadcast/` | 466 | C | golden (41 lines) |
 | 1 | `internal/config/` | 1150 | C | todo |
 | 1 | `internal/e2ee/admission/` | 562 | B | matches (`admission-rs`, through an adapter); gate open: literals, ADR-014 |
 | 1 | `internal/health/` | 271 | C | golden (116 lines) |

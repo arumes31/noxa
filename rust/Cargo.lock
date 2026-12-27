@@ -1107,6 +1107,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-broadcast"
+version = "0.7.1"
+dependencies = [
+ "noxa-authorization",
+ "noxa-gocompat-json",
+ "noxa-state",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "noxa-cc"
 version = "0.7.1"
 dependencies = [
@@ -1140,6 +1153,28 @@ dependencies = [
 [[package]]
 name = "noxa-client-internal-wintoast"
 version = "0.7.1"
+
+[[package]]
+name = "noxa-cmd-mkpatch"
+version = "0.7.1"
+dependencies = [
+ "noxa-gocompat-filepath",
+ "noxa-updatepatch",
+]
+
+[[package]]
+name = "noxa-cmd-signrelease"
+version = "0.7.1"
+dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "noxa-gocompat-base64",
+ "noxa-gocompat-strconv",
+ "noxa-gocompat-strings",
+ "noxa-update",
+ "zeroize",
+]
 
 [[package]]
 name = "noxa-defaultavatars"

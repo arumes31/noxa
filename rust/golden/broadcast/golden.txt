@@ -1,0 +1,41 @@
+add_ch	5	1	1	false	child-b
+add_ch	3	1	1	false	child-a
+add_ch	1	0	0	true	lobby
+add_ch	9	777	0	false	orphan
+add_cl	c1	u1	10	online	false	1
+add_cl	c2	u2	0	invisible	false	1
+add_cl	c3	u3	20	online	true	0
+add_cl	c4	u4	0	online	false	0
+raise	1	c2
+raise	1	c1
+snap	false	u1	4	2	c4:true	1(lobby;pw=true;c=[c1:false:1];ch=[3(child-a;pw=false;c=[];ch=[])|5(child-b;pw=false;c=[];ch=[])])|9(orphan;pw=false;c=[];ch=[])
+snap	false	u2	4	3	c4:true	1(lobby;pw=true;c=[c1:false:2,c2:true:1];ch=[3(child-a;pw=false;c=[];ch=[])|5(child-b;pw=false;c=[];ch=[])])|9(orphan;pw=false;c=[];ch=[])
+snap	false	u3	4	3	c3:false,c4:true	1(lobby;pw=true;c=[c1:false:1];ch=[3(child-a;pw=false;c=[];ch=[])|5(child-b;pw=false;c=[];ch=[])])|9(orphan;pw=false;c=[];ch=[])
+snap	true	admin	4	4	c3:false,c4:true	1(lobby;pw=true;c=[c1:false:2,c2:true:1];ch=[3(child-a;pw=false;c=[];ch=[])|5(child-b;pw=false;c=[];ch=[])])|9(orphan;pw=false;c=[];ch=[])
+reg	c1	ok
+reg	c1	client already registered for broadcasts
+send_client	missing	{}	client not registered for broadcasts
+send_client	c1	m0	ok
+send_client	c1	m1	ok
+send_client	c1	m2	ok
+send_client	c1	m3	ok
+send_client	c1	m4	ok
+send_client	c1	m5	ok
+send_client	c1	m6	ok
+send_client	c1	m7	ok
+send_client	c1	m8	ok
+send_client	c1	m9	ok
+send_client	c1	m10	ok
+send_client	c1	m11	ok
+send_client	c1	m12	ok
+send_client	c1	m13	ok
+send_client	c1	m14	ok
+send_client	c1	m15	ok
+send_client	c1	m16	client broadcast channel is full
+drain	c1	m0|m1|m2|m3|m4|m5|m6|m7|m8|m9|m10|m11|m12|m13|m14|m15
+reg	c4	ok
+send_event	user_moved	{"channel_id":1}	2	18	1
+drain	c1	{"type":"user_moved","data":{"channel_id":1}}
+drain	c4	{"type":"user_moved","data":{"channel_id":1}}
+unreg	c4
+close	broadcaster is closed	broadcaster is closed
