@@ -14,6 +14,8 @@ mod json_wire;
 mod lock;
 mod shared;
 mod store;
+#[cfg(test)]
+mod whitebox_tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -249,9 +251,11 @@ pub fn identity_protection(identity_secret: &[u8]) -> Protection {
     let mut h = Sha256::new();
     h.update(b"noxa-local-ratchet-master-wrap-v1\0");
     h.update(identity_secret);
-    let derived = h.finalize();
-    let cipher =
-        Arc::new(Aes256Gcm::new_from_slice(&derived).expect("SHA-256 output is always 32 bytes"));
+    let mut derived = zeroize::Zeroizing::new([0u8; 32]);
+    h.finalize_into((&mut *derived).into());
+    let cipher = Arc::new(
+        Aes256Gcm::new_from_slice(&derived[..]).expect("SHA-256 output is always 32 bytes"),
+    );
     const AAD: &[u8] = b"noxa-local-ratchet-master-v1";
     let seal_cipher = Arc::clone(&cipher);
     let open_cipher = cipher;

@@ -5,18 +5,19 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead, aead::Payload};
 use redb::{
-    Database, DatabaseError, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    StorageError, TableDefinition, TableHandle, WriteTransaction,
+    CommitError, Database, DatabaseError, Durability, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, StorageError, TableDefinition, TableError, TableHandle,
+    TransactionError, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::account::RetiredMark;
 use crate::admission::{AttemptDescriptor, check_send_authority, prepare_attempt};
@@ -148,7 +149,7 @@ pub struct OutboundRecord {
         with = "serde_opt_receipt"
     )]
     pub receipt: Option<noxa_admission::Receipt>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json_wire::null_as_empty_vec")]
     pub packets: Vec<SendCandidate>,
     pub status: String,
     #[serde(with = "bytes_b64")]
@@ -228,15 +229,27 @@ struct ClaimRecord {
     request: Vec<u8>,
 }
 
+struct StoreState {
+    db: Database,
+    aead: Aes256Gcm,
+}
+
+/// Borrowed transaction environment holding the store metadata and active AEAD
+/// cipher under the `Store::state` read lock.
+pub(crate) struct TxEnv<'a> {
+    store: &'a Store,
+    aead: &'a Aes256Gcm,
+}
+
 /// Exclusive local transactional encrypted store for one authenticated
 /// [`Namespace`].
 pub struct Store {
     dir_lock: Mutex<Option<DirLock>>,
-    db: RwLock<Option<Database>>,
+    state: RwLock<Option<StoreState>>,
     path: PathBuf,
     pub(crate) ns: String,
-    key: RwLock<Option<[u8; 32]>>,
-    aead: Aes256Gcm,
+    key: RwLock<Option<Zeroizing<[u8; 32]>>>,
+    #[cfg(test)]
     max_db_size: Arc<AtomicU64>,
     max_namespace_bytes: AtomicUsize,
 }
@@ -323,7 +336,10 @@ fn open_redb_with_timeout(
     loop {
         let file = open_db_file(file_path)?;
         let backend = BoundedFileBackend::new(file, Arc::clone(&max_db_size));
-        match Database::builder().create_with_backend(backend) {
+        match Database::builder()
+            .set_check_integrity_on_open(true)
+            .create_with_backend(backend)
+        {
             Ok(db) => return Ok(db),
             Err(DatabaseError::DatabaseAlreadyOpen) => {
                 if Instant::now() > deadline {
@@ -351,6 +367,27 @@ pub(crate) fn map_storage_err(err: StorageError) -> Error {
     match err {
         StorageError::Corrupted(_) => Error::Corrupt,
         StorageError::ValueTooLarge(_) => Error::Exhausted,
+        other => Error::Backend(other.to_string()),
+    }
+}
+
+pub(crate) fn map_table_err(err: TableError) -> Error {
+    match err {
+        TableError::Storage(e) => map_storage_err(e),
+        other => Error::Backend(other.to_string()),
+    }
+}
+
+pub(crate) fn map_commit_err(err: CommitError) -> Error {
+    match err {
+        CommitError::Storage(e) => map_storage_err(e),
+        other => Error::Backend(other.to_string()),
+    }
+}
+
+pub(crate) fn map_transaction_err(err: TransactionError) -> Error {
+    match err {
+        TransactionError::Storage(e) => map_storage_err(e),
         other => Error::Backend(other.to_string()),
     }
 }
@@ -384,7 +421,9 @@ impl Store {
         let file_path = dir.join(format!("{}.db", hex_lower(&hash)));
         let mut dir_lock = lock_store_dir(dir, false, timeout)?;
         let max_db_size = Arc::new(AtomicU64::new(0));
-        let db = match open_redb_with_timeout(&file_path, timeout, Arc::clone(&max_db_size)) {
+        #[cfg(test)]
+        let store_max_db_size = Arc::clone(&max_db_size);
+        let db = match open_redb_with_timeout(&file_path, timeout, max_db_size) {
             Ok(db) => db,
             Err(err) => {
                 dir_lock.release();
@@ -392,10 +431,8 @@ impl Store {
             }
         };
 
-        let init_result = (|| -> Result<([u8; 32], Aes256Gcm), Error> {
-            let mut tx = db
-                .begin_write()
-                .map_err(|e| Error::Backend(e.to_string()))?;
+        let init_result = (|| -> Result<(Zeroizing<[u8; 32]>, Aes256Gcm), Error> {
+            let mut tx = db.begin_write().map_err(map_transaction_err)?;
             tx.set_durability(Durability::Immediate)
                 .map_err(|e| Error::Backend(e.to_string()))?;
 
@@ -420,69 +457,51 @@ impl Store {
             let has_key = table_names.iter().any(|n| n == KEY_TABLE_NAME);
             let has_data = table_names.iter().any(|n| n == DATA_TABLE_NAME);
 
-            let mut key = [0u8; 32];
+            let mut key = Zeroizing::new([0u8; 32]);
             let created = !has_key;
             if !has_key {
                 // Only a completely bucketless database may initialize.
                 if has_data {
                     return Err(Error::Corrupt);
                 }
-                getrandom::fill(&mut key)
+                getrandom::fill(&mut *key)
                     .map_err(|e| Error::Backend(format!("random master key: {e}")))?;
-                let wrapped = match protection.seal(&key) {
-                    Ok(w) => w,
-                    Err(err) => {
-                        key.zeroize();
-                        return Err(err);
-                    }
-                };
+                let wrapped = protection.seal(&key[..])?;
                 {
-                    let mut kt = tx
-                        .open_table(KEY_TABLE)
-                        .map_err(|e| Error::Backend(e.to_string()))?;
+                    let mut kt = tx.open_table(KEY_TABLE).map_err(map_table_err)?;
                     kt.insert(MASTER_KEY_NAME, wrapped.as_slice())
                         .map_err(map_storage_err)?;
                 }
                 {
-                    let _dt = tx
-                        .open_table(DATA_TABLE)
-                        .map_err(|e| Error::Backend(e.to_string()))?;
+                    let _dt = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
                 }
             } else {
                 if !has_data {
                     return Err(Error::Corrupt);
                 }
                 let wrapped = {
-                    let kt = tx
-                        .open_table(KEY_TABLE)
-                        .map_err(|e| Error::Backend(e.to_string()))?;
+                    let kt = tx.open_table(KEY_TABLE).map_err(map_table_err)?;
                     match kt.get(MASTER_KEY_NAME).map_err(map_storage_err)? {
                         Some(v) => v.value().to_vec(),
                         None => return Err(Error::Corrupt),
                     }
                 };
-                let mut opened = protection.open(&wrapped).map_err(|_| Error::Corrupt)?;
+                let opened = Zeroizing::new(protection.open(&wrapped).map_err(|_| Error::Corrupt)?);
                 if opened.len() != 32 {
-                    opened.zeroize();
                     return Err(Error::Corrupt);
                 }
                 key.copy_from_slice(&opened);
-                opened.zeroize();
             }
 
-            let aead = Aes256Gcm::new_from_slice(&key).map_err(|_| Error::Corrupt)?;
+            let aead = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| Error::Corrupt)?;
             {
-                let mut dt = tx
-                    .open_table(DATA_TABLE)
-                    .map_err(|e| Error::Backend(e.to_string()))?;
+                let mut dt = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
                 let rec = get_record(&dt, &aead, &namespace, &control_ref())?;
                 if rec.revision == 0 {
                     if !created {
-                        key.zeroize();
                         return Err(Error::Corrupt);
                     }
                     if dt.len().map_err(map_storage_err)? != 0 {
-                        key.zeroize();
                         return Err(Error::Corrupt);
                     }
                     let initial = Control {
@@ -503,28 +522,22 @@ impl Store {
                         },
                     )?;
                 } else {
-                    if let Err(err) = parse_control(&rec) {
-                        key.zeroize();
-                        return Err(err);
-                    }
+                    parse_control(&rec)?;
                 }
             }
-            if let Err(err) = tx.commit() {
-                key.zeroize();
-                return Err(Error::Backend(err.to_string()));
-            }
+            tx.commit().map_err(map_commit_err)?;
             Ok((key, aead))
         })();
 
         match init_result {
             Ok((key, aead)) => Ok(Self {
                 dir_lock: Mutex::new(Some(dir_lock)),
-                db: RwLock::new(Some(db)),
+                state: RwLock::new(Some(StoreState { db, aead })),
                 path: file_path,
                 ns: namespace,
                 key: RwLock::new(Some(key)),
-                aead,
-                max_db_size,
+                #[cfg(test)]
+                max_db_size: store_max_db_size,
                 max_namespace_bytes: AtomicUsize::new(MAX_NAMESPACE_BYTES),
             }),
             Err(err) => {
@@ -535,28 +548,28 @@ impl Store {
         }
     }
 
-    /// Closes the underlying database, zeroes the in-memory master key, and
-    /// releases the store-directory lock.
+    /// Closes the underlying database, drops and zeroes AES-GCM round keys and
+    /// the in-memory master key, and releases the store-directory lock.
     pub fn close(&self) -> Result<(), Error> {
         let db_res = {
-            let mut guard = self
-                .db
-                .write()
-                .map_err(|_| Error::Backend("store lock poisoned".to_owned()))?;
+            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
             match guard.take() {
-                Some(db) => db.close().map_err(|e| Error::Backend(e.to_string())),
+                Some(StoreState { db, aead }) => {
+                    drop(aead);
+                    db.close().map_err(|e| Error::Backend(e.to_string()))
+                }
                 None => Ok(()),
             }
         };
-        if let Ok(mut guard) = self.key.write()
-            && let Some(mut k) = guard.take()
         {
-            k.zeroize();
+            let mut guard = self.key.write().unwrap_or_else(PoisonError::into_inner);
+            let _ = guard.take();
         }
-        if let Ok(mut guard) = self.dir_lock.lock()
-            && let Some(mut dl) = guard.take()
         {
-            dl.release();
+            let mut guard = self.dir_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(mut dl) = guard.take() {
+                dl.release();
+            }
         }
         db_res
     }
@@ -581,37 +594,43 @@ impl Store {
 
     pub(crate) fn view<T>(
         &self,
-        f: impl FnOnce(&redb::ReadTransaction) -> Result<T, Error>,
+        f: impl FnOnce(&TxEnv<'_>, &redb::ReadTransaction) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let guard = self
-            .db
+            .state
             .read()
             .map_err(|_| Error::Backend("store lock poisoned".to_owned()))?;
-        let db = guard
+        let state = guard
             .as_ref()
             .ok_or_else(|| Error::Backend("store closed".to_owned()))?;
-        let tx = db.begin_read().map_err(|e| Error::Backend(e.to_string()))?;
-        f(&tx)
+        let tx = state.db.begin_read().map_err(map_transaction_err)?;
+        let env = TxEnv {
+            store: self,
+            aead: &state.aead,
+        };
+        f(&env, &tx)
     }
 
     pub(crate) fn update<T>(
         &self,
-        f: impl FnOnce(&mut WriteTransaction) -> Result<T, Error>,
+        f: impl FnOnce(&TxEnv<'_>, &mut WriteTransaction) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let guard = self
-            .db
+            .state
             .read()
             .map_err(|_| Error::Backend("store lock poisoned".to_owned()))?;
-        let db = guard
+        let state = guard
             .as_ref()
             .ok_or_else(|| Error::Backend("store closed".to_owned()))?;
-        let mut tx = db
-            .begin_write()
-            .map_err(|e| Error::Backend(e.to_string()))?;
+        let mut tx = state.db.begin_write().map_err(map_transaction_err)?;
         tx.set_durability(Durability::Immediate)
             .map_err(|e| Error::Backend(e.to_string()))?;
-        let out = f(&mut tx)?;
-        tx.commit().map_err(|e| Error::Backend(e.to_string()))?;
+        let env = TxEnv {
+            store: self,
+            aead: &state.aead,
+        };
+        let out = f(&env, &mut tx)?;
+        tx.commit().map_err(map_commit_err)?;
         Ok(out)
     }
 
@@ -619,33 +638,30 @@ impl Store {
         if !protection.has_open() {
             return Err(Error::Unavailable);
         }
-        let wrapped = self.view(|tx| {
-            let kt = tx
-                .open_table(KEY_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
+        let wrapped = self.view(|_, tx| {
+            let kt = tx.open_table(KEY_TABLE).map_err(map_table_err)?;
             match kt.get(MASTER_KEY_NAME).map_err(map_storage_err)? {
                 Some(v) => Ok(v.value().to_vec()),
                 None => Err(Error::Corrupt),
             }
         })?;
-        let mut candidate = protection.open(&wrapped).map_err(|_| Error::Corrupt)?;
-        let Some(mut core) = self.core_key() else {
-            candidate.zeroize();
+        let candidate = Zeroizing::new(protection.open(&wrapped).map_err(|_| Error::Corrupt)?);
+        let Some(core) = self.core_key().map(Zeroizing::new) else {
             return Err(Error::Corrupt);
         };
         use subtle::ConstantTimeEq;
         let matches = candidate.len() == core.len() && bool::from(candidate.ct_eq(&core));
-        candidate.zeroize();
-        core.zeroize();
         if matches { Ok(()) } else { Err(Error::Corrupt) }
     }
+}
 
+impl TxEnv<'_> {
     pub(crate) fn get<T: ReadableTable<&'static [u8], &'static [u8]>>(
         &self,
         table: &T,
         r: &Ref,
     ) -> Result<Record, Error> {
-        get_record(table, &self.aead, &self.ns, r)
+        get_record(table, self.aead, &self.store.ns, r)
     }
 
     pub(crate) fn put(
@@ -654,7 +670,7 @@ impl Store {
         r: &Ref,
         v: &Record,
     ) -> Result<(), Error> {
-        put_record(table, &self.aead, &self.ns, r, v)
+        put_record(table, self.aead, &self.store.ns, r, v)
     }
 
     pub(crate) fn control<T: ReadableTable<&'static [u8], &'static [u8]>>(
@@ -670,7 +686,7 @@ impl Store {
         table: &T,
         snap: &Snapshot,
     ) -> Result<Control, Error> {
-        if snap.namespace != self.ns {
+        if snap.namespace != self.store.ns {
             return Err(Error::Invalid);
         }
         let c = self.control(table)?;
@@ -774,7 +790,7 @@ impl Store {
         }
         if total > MAX_BATCH_BYTES
             || c.count > MAX_RECORDS as i64
-            || c.bytes > self.namespace_limit()
+            || c.bytes > self.store.namespace_limit()
             || c.outstanding > MAX_OUTSTANDING_OTKS as i64
         {
             return Err(Error::Exhausted);
@@ -885,18 +901,18 @@ impl Store {
         }
         Ok(encode_json(&v))
     }
+}
 
+impl Store {
     /// Reads the requested records in one consistent snapshot. Missing records
     /// appear with `revision == 0` and empty `data`.
     pub fn read(&self, refs: &[Ref]) -> Result<Snapshot, Error> {
         if refs.len() > MAX_READS {
             return Err(Error::Exhausted);
         }
-        self.view(|tx| {
-            let table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.control(&table)?;
+        self.view(|env, tx| {
+            let table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.control(&table)?;
             if !c.active {
                 return Err(Error::Fenced);
             }
@@ -906,7 +922,7 @@ impl Store {
                 if !valid_ref(r) {
                     return Err(Error::Invalid);
                 }
-                let v = self.get(&table, r)?;
+                let v = env.get(&table, r)?;
                 total = total.saturating_add(v.data.len());
                 if total > MAX_BATCH_BYTES {
                     return Err(Error::Exhausted);
@@ -934,13 +950,11 @@ impl Store {
         if !snap.records.contains_key(&r) {
             return Err(Error::Invalid);
         }
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence(&table, snap)?;
-            self.cas(&table, snap)?;
-            let old = self.get(&table, &r)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence(&table, snap)?;
+            env.cas(&table, snap)?;
+            let old = env.get(&table, &r)?;
             if old.revision > 0 {
                 let tr: TrustRecord =
                     serde_json::from_slice(&old.data).map_err(|_| Error::Corrupt)?;
@@ -956,7 +970,7 @@ impl Store {
                     value: value.to_vec(),
                 }),
             );
-            self.changes(&mut table, c, snap, changes)
+            env.changes(&mut table, c, snap, changes)
         })
     }
 
@@ -990,19 +1004,17 @@ impl Store {
             return Err(Error::Exhausted);
         }
         let out_ref = Ref::new(OUTBOX, id);
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let mut c = self.fence(&table, snap)?;
-            let old = self.get(&table, &out_ref)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let mut c = env.fence(&table, snap)?;
+            let old = env.get(&table, &out_ref)?;
             if old.revision > 0 {
                 let saved: OutboundRecord =
                     serde_json::from_slice(&old.data).map_err(|_| Error::Corrupt)?;
                 check_send_authority(&c, &saved.packets, saved.attempt.as_ref())?;
                 for p in &saved.packets {
-                    self.check_trust(&table, snap, &p.trust_id)?;
-                    let current = self.get(&table, &Ref::new(TRUST, &p.trust_id))?;
+                    env.check_trust(&table, snap, &p.trust_id)?;
+                    let current = env.get(&table, &Ref::new(TRUST, &p.trust_id))?;
                     if current.revision != p.trust_revision {
                         return Err(Error::Conflict);
                     }
@@ -1012,7 +1024,7 @@ impl Store {
                     reused: true,
                 });
             }
-            self.cas(&table, snap)?;
+            env.cas(&table, snap)?;
             let mut changes = BTreeMap::new();
             let mut saved = OutboundRecord {
                 attempt: attempt.clone(),
@@ -1023,7 +1035,7 @@ impl Store {
             };
             check_send_authority(&c, packets, attempt.as_ref())?;
             if let Some(ref desc) = attempt {
-                prepare_attempt(self, &table, &mut c, snap, desc, &mut changes)?;
+                prepare_attempt(env, &table, &mut c, snap, desc, &mut changes)?;
             }
             for p in packets {
                 let r = Ref::new(SESSION, &p.session_id);
@@ -1042,8 +1054,8 @@ impl Store {
                 if attempt.is_some() && snap_rec.revision == 0 && p.claim.is_none() {
                     return Err(Error::Invalid);
                 }
-                self.check_trust(&table, snap, &p.trust_id)?;
-                let state = self.session_value(
+                env.check_trust(&table, snap, &p.trust_id)?;
+                let state = env.session_value(
                     &table,
                     &p.session_id,
                     &p.state,
@@ -1089,7 +1101,7 @@ impl Store {
             }
             let out = encode_json(&saved);
             changes.insert(out_ref, out.clone());
-            self.changes(&mut table, c, snap, changes)?;
+            env.changes(&mut table, c, snap, changes)?;
             Ok(SendResult {
                 data: out,
                 reused: false,
@@ -1100,14 +1112,12 @@ impl Store {
     /// Marks a legacy outbox batch `"sent"`. Never rewinds session state or
     /// modifies attempt records.
     pub fn ack(&self, snap: &Snapshot, id: &str) -> Result<(), Error> {
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence(&table, snap)?;
-            self.cas(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence(&table, snap)?;
+            env.cas(&table, snap)?;
             let r = Ref::new(OUTBOX, id);
-            let v = self.get(&table, &r)?;
+            let v = env.get(&table, &r)?;
             if v.revision == 0 {
                 return Err(Error::Invalid);
             }
@@ -1122,7 +1132,7 @@ impl Store {
             b.status = "sent".to_owned();
             let mut changes = BTreeMap::new();
             changes.insert(r, encode_json(&b));
-            self.changes(&mut table, c, snap, changes)
+            env.changes(&mut table, c, snap, changes)
         })
     }
 
@@ -1145,12 +1155,10 @@ impl Store {
         }
         let inbox_ref = Ref::new(INBOX, id);
         let digest = hex_lower(&Sha256::digest(&p.envelope));
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence(&table, snap)?;
-            let old = self.get(&table, &inbox_ref)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence(&table, snap)?;
+            let old = env.get(&table, &inbox_ref)?;
             if old.revision > 0 {
                 let rec: ReceivedRecord =
                     serde_json::from_slice(&old.data).map_err(|_| Error::Corrupt)?;
@@ -1159,14 +1167,14 @@ impl Store {
                 }
                 return Ok(rec.archive);
             }
-            self.cas(&table, snap)?;
-            self.check_trust(&table, snap, &p.trust_id)?;
+            env.cas(&table, snap)?;
+            env.check_trust(&table, snap, &p.trust_id)?;
             let sr = Ref::new(SESSION, &p.session_id);
             if !snap.records.contains_key(&sr) {
                 return Err(Error::Invalid);
             }
             let state =
-                self.session_value(&table, &p.session_id, &p.session, &p.context, true, None)?;
+                env.session_value(&table, &p.session_id, &p.session, &p.context, true, None)?;
             let mut changes = BTreeMap::new();
             changes.insert(sr, state);
             changes.insert(
@@ -1204,7 +1212,7 @@ impl Store {
                 o.consumed = true;
                 changes.insert(or, encode_json(&o));
             }
-            self.changes(&mut table, c, snap, changes)?;
+            env.changes(&mut table, c, snap, changes)?;
             Ok(p.archive.clone())
         })
     }
@@ -1212,12 +1220,10 @@ impl Store {
     /// Destroys all active protected state and advances the persistent fence
     /// to an inactive generation in one atomic commit.
     pub fn logout(&self, fence: u64) -> Result<(), Error> {
-        self.update(|tx| {
+        self.update(|env, tx| {
             let next_fence = {
-                let table = tx
-                    .open_table(DATA_TABLE)
-                    .map_err(|e| Error::Backend(e.to_string()))?;
-                let c = self.control(&table)?;
+                let table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+                let c = env.control(&table)?;
                 if c.fence != fence {
                     return Err(Error::Fenced);
                 }
@@ -1226,17 +1232,14 @@ impl Store {
                 }
                 c.fence + 1
             };
-            tx.delete_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
+            tx.delete_table(DATA_TABLE).map_err(map_table_err)?;
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
             let next = Control {
                 fence: next_fence,
                 active: false,
                 ..Control::default()
             };
-            self.put(
+            env.put(
                 &mut table,
                 &control_ref(),
                 &Record {
@@ -1277,15 +1280,13 @@ impl Store {
             return Err(Error::Exhausted);
         }
         let pub_ref = Ref::new(PUBLICATION, id);
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence(&table, snap)?;
             if c.sending_blocked || account_id != c.account_id {
                 return Err(Error::Fenced);
             }
-            let old = self.get(&table, &pub_ref)?;
+            let old = env.get(&table, &pub_ref)?;
             if old.revision > 0 {
                 let publication: PublicationRecord =
                     serde_json::from_slice(&old.data).map_err(|_| Error::Corrupt)?;
@@ -1294,7 +1295,7 @@ impl Store {
                 }
                 return Ok(publication.payload);
             }
-            self.cas(&table, snap)?;
+            env.cas(&table, snap)?;
             let ar = Ref::new(ACCOUNT, account_id);
             if !snap.records.contains_key(&ar) {
                 return Err(Error::Invalid);
@@ -1313,7 +1314,7 @@ impl Store {
             );
             for (otk_id, orig) in otks {
                 let r = Ref::new(OBLIGATION, otk_id);
-                let v = self.get(&table, &r)?;
+                let v = env.get(&table, &r)?;
                 if v.revision != 0
                     || orig.publication_id != pub_ref.id
                     || orig.consumed
@@ -1335,7 +1336,7 @@ impl Store {
                 }
                 changes.insert(r, encode_json(&o));
             }
-            self.changes(&mut table, c, snap, changes)?;
+            env.changes(&mut table, c, snap, changes)?;
             Ok(signed.to_vec())
         })
     }
@@ -1355,20 +1356,18 @@ impl Store {
             return Err(Error::Exhausted);
         }
         let claim_ref = Ref::new(CLAIM, id);
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence(&table, snap)?;
             if c.sending_blocked {
                 return Err(Error::Fenced);
             }
-            self.check_trust(&table, snap, trust_id)?;
-            let old = self.get(&table, &claim_ref)?;
+            env.check_trust(&table, snap, trust_id)?;
+            let old = env.get(&table, &claim_ref)?;
             if old.revision > 0 {
                 let saved: ClaimRecord =
                     serde_json::from_slice(&old.data).map_err(|_| Error::Corrupt)?;
-                let current = self.get(&table, &Ref::new(TRUST, &saved.trust_id))?;
+                let current = env.get(&table, &Ref::new(TRUST, &saved.trust_id))?;
                 if saved.account_id != c.account_id || saved.account_epoch != c.account_epoch {
                     return Err(Error::Fenced);
                 }
@@ -1377,7 +1376,7 @@ impl Store {
                 }
                 return Ok(saved.request);
             }
-            self.cas(&table, snap)?;
+            env.cas(&table, snap)?;
             let trust_rev = snap
                 .records
                 .get(&Ref::new(TRUST, trust_id))
@@ -1393,7 +1392,7 @@ impl Store {
                     request: request.to_vec(),
                 }),
             );
-            self.changes(&mut table, c, snap, changes)?;
+            env.changes(&mut table, c, snap, changes)?;
             Ok(request.to_vec())
         })
     }
@@ -1403,11 +1402,9 @@ impl Store {
         if !valid_ref(&Ref::new(kind, "probe")) || !(1..=200).contains(&limit) {
             return Err(Error::Invalid);
         }
-        self.view(|tx| {
-            let table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.control(&table)?;
+        self.view(|env, tx| {
+            let table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.control(&table)?;
             if !c.active {
                 return Err(Error::Fenced);
             }
@@ -1438,12 +1435,10 @@ impl Store {
     /// Revalidates identity and current peer trust under a read transaction
     /// and returns the original committed operation with `reused == true`.
     pub fn retry_send(&self, fence: u64, id: &str) -> Result<SendResult, Error> {
-        self.view(|tx| {
-            let table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence_by_id(&table, fence)?;
-            let v = self.get(&table, &Ref::new(OUTBOX, id))?;
+        self.view(|env, tx| {
+            let table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence_by_id(&table, fence)?;
+            let v = env.get(&table, &Ref::new(OUTBOX, id))?;
             if v.revision == 0 {
                 return Err(Error::Invalid);
             }
@@ -1454,7 +1449,7 @@ impl Store {
                 return Err(Error::Conflict);
             }
             for p in &saved.packets {
-                let r = self.get(&table, &Ref::new(TRUST, &p.trust_id))?;
+                let r = env.get(&table, &Ref::new(TRUST, &p.trust_id))?;
                 if r.revision == 0 {
                     return Err(Error::Corrupt);
                 }
@@ -1484,16 +1479,14 @@ impl Store {
         {
             return Err(Error::Invalid);
         }
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence(&table, snap)?;
             if !snap.records.contains_key(r) {
                 return Err(Error::Invalid);
             }
-            self.cas(&table, snap)?;
-            let v = self.get(&table, r)?;
+            env.cas(&table, snap)?;
+            let v = env.get(&table, r)?;
             if v.revision == 0 {
                 return Err(Error::Invalid);
             }
@@ -1520,54 +1513,42 @@ impl Store {
             };
             let mut changes = BTreeMap::new();
             changes.insert(r.clone(), data);
-            self.changes(&mut table, c, snap, changes)
+            env.changes(&mut table, c, snap, changes)
         })
     }
 
     /// Reports the namespace's current record count and logical stored bytes.
     pub fn usage(&self) -> Result<(i64, i64), Error> {
-        self.view(|tx| {
-            let table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.control(&table)?;
+        self.view(|env, tx| {
+            let table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.control(&table)?;
             Ok((c.count, c.bytes))
         })
     }
+}
 
-    /// Test-support: returns the number of outstanding OTK obligations and
-    /// whether sending is blocked.
-    #[doc(hidden)]
-    pub fn outstanding_obligations_for_test(&self) -> Result<(i64, bool), Error> {
-        self.view(|tx| {
-            let table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.control(&table)?;
+#[cfg(test)]
+impl Store {
+    pub(crate) fn outstanding_obligations_for_test(&self) -> Result<(i64, bool), Error> {
+        self.view(|env, tx| {
+            let table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.control(&table)?;
             Ok((c.outstanding, c.sending_blocked))
         })
     }
 
-    /// Test-support: enforces a simulated backend file-size ceiling (0 disables).
-    #[doc(hidden)]
-    pub fn set_max_db_size_for_test(&self, max_bytes: u64) {
+    pub(crate) fn set_max_db_size_for_test(&self, max_bytes: u64) {
         self.max_db_size.store(max_bytes, Ordering::Release);
     }
 
-    /// Test-support: overrides the logical namespace byte ceiling for this store.
-    #[doc(hidden)]
-    pub fn set_max_namespace_bytes_for_test(&self, limit: usize) {
+    pub(crate) fn set_max_namespace_bytes_for_test(&self, limit: usize) {
         self.max_namespace_bytes.store(limit, Ordering::Release);
     }
 
-    /// Test-support: flips one bit in the encrypted ciphertext of record `r`.
-    #[doc(hidden)]
-    pub fn corrupt_record_for_test(&self, r: &Ref) -> Result<(), Error> {
+    pub(crate) fn corrupt_record_for_test(&self, r: &Ref) -> Result<(), Error> {
         let key = encode_ref(r);
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
+        self.update(|_, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
             let mut raw = match table.get(key.as_slice()).map_err(map_storage_err)? {
                 Some(v) => v.value().to_vec(),
                 None => return Err(Error::Invalid),
@@ -1582,46 +1563,36 @@ impl Store {
         })
     }
 
-    /// Test-support: directly sets the `RetiredMark` in the control record
-    /// (simulates namespaces upgraded from versions before `NoteRetired`
-    /// dropped controls).
-    #[doc(hidden)]
-    pub fn set_retired_mark_for_test(&self, mark: RetiredMark) -> Result<(), Error> {
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let mut c = self.control(&table)?;
+    pub(crate) fn set_retired_mark_for_test(&self, mark: RetiredMark) -> Result<(), Error> {
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let mut c = env.control(&table)?;
             c.retired = Some(mark);
-            self.put_control(&mut table, &c)
+            env.put_control(&mut table, &c)
         })
     }
 
-    /// Test-support: opens a write transaction, stages encrypted records
-    /// WITHOUT committing, invokes `on_staged`, and then aborts the
-    /// transaction (used by subprocess kill durability tests).
-    #[doc(hidden)]
-    pub fn stage_uncommitted_for_test(
+    pub(crate) fn stage_uncommitted_for_test(
         &self,
         writes: &[(Ref, Vec<u8>)],
         on_staged: impl FnOnce(),
     ) -> Result<(), Error> {
         let guard = self
-            .db
+            .state
             .read()
             .map_err(|_| Error::Backend("store lock poisoned".to_owned()))?;
-        let db = guard
+        let state = guard
             .as_ref()
             .ok_or_else(|| Error::Backend("store closed".to_owned()))?;
-        let tx = db
-            .begin_write()
-            .map_err(|e| Error::Backend(e.to_string()))?;
+        let env = TxEnv {
+            store: self,
+            aead: &state.aead,
+        };
+        let tx = state.db.begin_write().map_err(map_transaction_err)?;
         {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
             for (r, data) in writes {
-                self.put(
+                env.put(
                     &mut table,
                     r,
                     &Record {

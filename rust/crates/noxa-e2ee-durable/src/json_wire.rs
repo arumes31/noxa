@@ -9,6 +9,15 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{KeyClosure, Namespace, Ref};
 
+/// Deserializes JSON `null` as an empty `Vec<T>` for Go slice parity.
+pub(crate) fn null_as_empty_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+
 /// Serializes `Vec<u8>` as Go's `[]byte`: standard base64 when non-empty,
 /// `null` when empty; deserializes `null` as empty `Vec<u8>`.
 pub(crate) mod bytes_b64 {
@@ -118,11 +127,11 @@ struct WireManifest {
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     epoch: i64,
     deadline: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     rosters: Vec<WireRoster>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     targets: Vec<WireTarget>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     parts: Vec<WirePart>,
 }
 

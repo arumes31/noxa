@@ -29,12 +29,19 @@ impl Drop for DirLock {
     }
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+enum DestroyFileLock {
+    ReadWrite(redb::backends::FileBackend),
+    ReadOnly(std::fs::File),
+}
+
 /// RAII handle for [`lock_for_destroy`]. Releasing or dropping unlocks every
 /// held database file and the exclusive store-directory lock.
 #[derive(Debug)]
 pub struct DestroyLock {
     #[cfg(unix)]
-    files: Vec<std::fs::File>,
+    files: Vec<DestroyFileLock>,
     #[cfg(unix)]
     dir_lock: Option<DirLock>,
 }
@@ -48,8 +55,15 @@ impl DestroyLock {
     fn release_inner(&mut self) {
         #[cfg(unix)]
         {
-            for f in self.files.drain(..) {
-                let _ = f.unlock();
+            for held in self.files.drain(..) {
+                match held {
+                    DestroyFileLock::ReadWrite(backend) => {
+                        let _ = redb::StorageBackend::close(&backend);
+                    }
+                    DestroyFileLock::ReadOnly(file) => {
+                        let _ = file.unlock();
+                    }
+                }
             }
             if let Some(mut dl) = self.dir_lock.take() {
                 dl.release();
@@ -141,14 +155,18 @@ pub(crate) fn lock_store_dir(
 /// [`crate::probe_unlocked`].
 #[cfg(unix)]
 pub fn lock_for_destroy(dir: impl AsRef<Path>) -> Result<DestroyLock, Error> {
-    use std::fs::{self, File, TryLockError};
+    use std::fs::{self, File, OpenOptions, TryLockError};
+    use std::io::ErrorKind;
+    use std::ops::Bound;
     use std::thread;
     use std::time::Instant;
+
+    use redb::{BackendError, StorageBackend, backends::FileBackend};
 
     let dir = dir.as_ref();
     match fs::metadata(dir) {
         Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
             return Ok(DestroyLock {
                 files: Vec::new(),
                 dir_lock: None,
@@ -172,31 +190,70 @@ pub fn lock_for_destroy(dir: impl AsRef<Path>) -> Result<DestroyLock, Error> {
         if !name.to_string_lossy().ends_with(".db") {
             continue;
         }
-        let file = match File::open(entry.path()) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+        let path = entry.path();
+        let (file, read_write) = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(f) => (f, true),
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                match File::open(&path) {
+                    Ok(f) => (f, false),
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
             Err(err) => return Err(err.into()),
         };
         let deadline = Instant::now() + Duration::from_millis(150);
         loop {
             match file.try_lock() {
-                Ok(()) => {
-                    guard.files.push(file);
-                    break;
-                }
+                Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {
                     if Instant::now() > deadline {
                         return Err(Error::InUse);
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(TryLockError::Error(err)) if err.kind() == std::io::ErrorKind::Interrupted => {
+                Err(TryLockError::Error(err)) if err.kind() == ErrorKind::Interrupted => {
                     if Instant::now() > deadline {
                         return Err(Error::InUse);
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(TryLockError::Error(err)) => return Err(err.into()),
+            }
+        }
+        if !read_write {
+            guard.files.push(DestroyFileLock::ReadOnly(file));
+            continue;
+        }
+        // Acquire redb's byte-range OFD lock on the whole file so destruction
+        // conflicts symmetrically with both Database and ReadOnlyDatabase.
+        let backend = FileBackend::new(file);
+        loop {
+            match backend.try_lock_range(Bound::Unbounded, Bound::Unbounded) {
+                Ok(true) | Err(BackendError::Unsupported) => {
+                    guard.files.push(DestroyFileLock::ReadWrite(backend));
+                    break;
+                }
+                Ok(false) => {
+                    if Instant::now() > deadline {
+                        return Err(Error::InUse);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(BackendError::Io(err)) if err.kind() == ErrorKind::Interrupted => {
+                    if Instant::now() > deadline {
+                        return Err(Error::InUse);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(BackendError::Io(err)) => return Err(err.into()),
+                Err(err) => return Err(Error::Backend(err.to_string())),
             }
         }
     }
