@@ -1,0 +1,9 @@
+pin_reject	empty	an existing trusted TLS connection is required
+pin_reject	short	an existing trusted TLS connection is required
+pin_reject	non_hex	an existing trusted TLS connection is required
+pin_reject	too_long	an existing trusted TLS connection is required
+progress_json	connecting	0	{"phase":"connecting","elapsed_seconds":0}
+progress_json	running	12	{"phase":"running","elapsed_seconds":12}
+progress_json	draining	20	{"phase":"draining","elapsed_seconds":20}
+result_json	zero_unknown	{"duration_seconds":20,"interval_ms":20,"drain_seconds":2,"sent":1,"returned":0,"unreturned":1,"duplicates":0,"reordered":0,"round_trip":null,"arrival_gap":null,"send_lateness":{"p50_ms":0,"p95_ms":0,"max_ms":0},"protocol":"","candidate_type":"","server_version":""}
+result_json	full	{"duration_seconds":20,"interval_ms":20,"drain_seconds":2,"sent":1000,"returned":998,"unreturned":2,"duplicates":1,"reordered":3,"round_trip":{"p50_ms":12.34,"p95_ms":25.5,"max_ms":80},"arrival_gap":{"p50_ms":20,"p95_ms":22.15,"max_ms":45.75},"send_lateness":{"p50_ms":0.12,"p95_ms":1.5,"max_ms":3},"protocol":"udp","candidate_type":"host","server_version":"0.7.1"}

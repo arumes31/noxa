@@ -1398,10 +1398,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-connectionbenchmark"
+version = "0.7.1"
+dependencies = [
+ "base64",
+ "noxa-broadcast",
+ "noxa-netproto",
+ "noxa-tlscert",
+ "noxa-version",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "x25519-dalek",
+]
+
+[[package]]
 name = "noxa-defaultavatars"
 version = "0.7.1"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "noxa-devicetrust"
+version = "0.7.1"
+dependencies = [
+ "base64",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "noxa-gocompat-base64",
+ "noxa-gocompat-ed25519",
+ "noxa-gocompat-strconv",
+ "noxa-netproto",
+ "noxa-olmdir",
 ]
 
 [[package]]
@@ -1524,6 +1558,16 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "noxa-integrationevents"
+version = "0.7.1"
+dependencies = [
+ "noxa-broadcast",
+ "noxa-state",
+ "prost",
+ "sha2",
 ]
 
 [[package]]
@@ -1732,6 +1776,32 @@ version = "0.7.1"
 dependencies = [
  "noxa-gocompat-strconv",
  "sha2",
+]
+
+[[package]]
+name = "noxa-web"
+version = "0.7.1"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "noxa-config",
+ "noxa-health",
+ "noxa-netproto",
+ "noxa-tlscert",
+ "noxa-version",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]

@@ -45,6 +45,14 @@ fn is_zero_i64(n: &i64) -> bool {
     *n == 0
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 mod go_time_rfc3339 {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -187,7 +195,11 @@ pub struct ClientInfo {
     pub is_guest: bool,
     #[serde(skip)]
     pub user_id: i64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub roles: Vec<RoleAppearance>,
     pub client_id: String,
     pub unique_id: String,
@@ -253,7 +265,9 @@ pub struct ChannelAccess {
 pub struct ChannelNode {
     #[serde(flatten)]
     pub channel: Channel,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub children: Vec<ChannelNode>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub clients: Vec<ClientInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<ChannelAccess>,
@@ -269,8 +283,13 @@ pub struct OwnChannelMove {
 /// Nested view of the channel tree and visible users.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeSnapshot {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub role_icons: BTreeMap<i64, String>,
+    #[serde(default)]
     pub supports_voice_queue: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_channel_move: Option<OwnChannelMove>,
@@ -280,18 +299,37 @@ pub struct TreeSnapshot {
     pub can_view_audit_log: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_set_invisible: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub root_channels: Vec<ChannelNode>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub unassigned_clients: Vec<ClientInfo>,
+    #[serde(default)]
     pub total_clients: usize,
+    #[serde(default)]
     pub total_channels: usize,
     #[serde(default, with = "go_time_rfc3339")]
     pub generated_at: Option<SystemTime>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub departures: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub reconnected: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub returned: Vec<String>,
 }
 
