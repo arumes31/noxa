@@ -27,7 +27,6 @@ use noxa_olmdir::{
     publication_digest,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 
 fn err_tag<T>(res: &Result<T, Error>) -> String {
     match res {
@@ -1170,7 +1169,7 @@ fn golden() {
         version: RATCHET_VERSION.to_owned(),
         session_id: "pair1".to_owned(),
         binding: to_ratchet_binding(expected_binding(&m1, &m1.targets[1])),
-        message: RawValue::from_string(r#"{"type":0,"body":"cipher"}"#.to_owned()).unwrap(),
+        message: Some(br#"{"type":0,"body":"cipher"}"#.to_vec()),
     })
     .unwrap();
     let parts1 = freeze(

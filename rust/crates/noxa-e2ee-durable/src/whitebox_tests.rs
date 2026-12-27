@@ -25,7 +25,6 @@ use noxa_olmdir::{
     publication_digest,
 };
 use redb::{BackendError, Database, StorageBackend, TableDefinition};
-use serde_json::value::RawValue;
 
 use crate::backend::BoundedFileBackend;
 use crate::{
@@ -144,7 +143,7 @@ fn make_env(m: &Manifest, target: &Target, session_id: &str, msg_json: &str) -> 
         version: RATCHET_VERSION.to_owned(),
         session_id: session_id.to_owned(),
         binding: to_ratchet_binding(expected_binding(m, target)),
-        message: RawValue::from_string(msg_json.to_owned()).expect("valid raw json"),
+        message: Some(msg_json.as_bytes().to_vec()),
     };
     serde_json::to_vec(&env).expect("marshal envelope")
 }
