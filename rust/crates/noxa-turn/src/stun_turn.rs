@@ -2,7 +2,7 @@
 //! `MESSAGE-INTEGRITY`, CRC-32 `FINGERPRINT`, UDP/TCP embedded TURN relay
 //! server, and lightweight async [`TurnClient`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +19,10 @@ use tokio::task::AbortHandle;
 
 use crate::error::Error;
 use crate::managed::{Generator, Manager, RelaySocket, normalize_addr, unmap_ip};
-use crate::tcp_listener::{LimitedTcpListener, LimitedTcpStream};
+use crate::tcp_listener::{
+    ACCEPT_BACKOFF_INITIAL, LimitedTcpListener, LimitedTcpStream, is_recoverable_accept_error,
+    next_accept_backoff,
+};
 use crate::turn::generate_auth_key;
 
 /// RFC 5389 fixed magic cookie.
@@ -509,6 +512,8 @@ fn build_error_response(
 struct Allocation {
     alloc_id: u64,
     user_id: String,
+    create_tx_id: [u8; 12],
+    relayed_addr: SocketAddr,
     relay: Arc<RelaySocket>,
     expiry_tx: Arc<watch::Sender<Instant>>,
     permissions: Arc<Mutex<HashMap<IpAddr, Instant>>>,
@@ -518,6 +523,14 @@ struct Allocation {
 }
 
 impl Allocation {
+    fn remaining_lifetime_secs(&self) -> u32 {
+        let now = Instant::now();
+        let deadline = *self.expiry_tx.borrow();
+        let rem = deadline.saturating_duration_since(now);
+        u32::try_from(rem.as_secs())
+            .unwrap_or(MAX_ALLOCATION_LIFETIME_SECS)
+            .clamp(1, MAX_ALLOCATION_LIFETIME_SECS)
+    }
     fn shutdown(&self) {
         if let Some(h) = self
             .relay_task
@@ -910,14 +923,39 @@ impl TurnCore {
     ) -> AbortHandle {
         let core = Arc::clone(self);
         let task = tokio::spawn(async move {
+            let mut backoff = ACCEPT_BACKOFF_INITIAL;
             loop {
                 let accepted = tokio::select! {
                     biased;
                     _ = wait_closed(&mut close_rx) => break,
                     res = listener.accept() => res,
                 };
-                let Ok(stream) = accepted else {
-                    break;
+                let stream = match accepted {
+                    Ok(stream) => {
+                        backoff = ACCEPT_BACKOFF_INITIAL;
+                        stream
+                    }
+                    Err(err) => {
+                        if *close_rx.borrow() || listener.is_closed() {
+                            break;
+                        }
+                        if is_recoverable_accept_error(&err) {
+                            tracing::warn!(
+                                error = %err,
+                                backoff_ms = backoff.as_millis(),
+                                "turn tcp accept loop error; retrying"
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = wait_closed(&mut close_rx) => break,
+                                () = tokio::time::sleep(backoff) => {}
+                            }
+                            backoff = next_accept_backoff(backoff);
+                            continue;
+                        }
+                        tracing::warn!(error = %err, "turn tcp accept loop terminating");
+                        break;
+                    }
                 };
                 let core_conn = Arc::clone(&core);
                 let listener_conn = Arc::clone(&listener);
@@ -1137,7 +1175,7 @@ impl TurnCore {
         raw: &[u8],
         msg: &StunMessage,
         client_addr: SocketAddr,
-        _is_tcp: bool,
+        is_tcp: bool,
         existing: Option<Allocation>,
         mut on_created: impl FnMut(Allocation),
         mut on_deleted: impl FnMut(u64, bool),
@@ -1158,6 +1196,22 @@ impl TurnCore {
                 };
                 if let Some(prev) = existing {
                     if !prev.is_expired() {
+                        // RFC 8656 §7.2: UDP Allocate retransmission with the same
+                        // transaction ID and authenticated user is idempotent.
+                        if !is_tcp && prev.create_tx_id == msg.tx_id && prev.user_id == user_id {
+                            let remaining_secs = prev.remaining_lifetime_secs();
+                            let mut reply = StunMessage::new(METHOD_ALLOCATE_SUCCESS, msg.tx_id);
+                            reply.push_attr(
+                                ATTR_XOR_RELAYED_ADDRESS,
+                                encode_xor_addr(prev.relayed_addr, &msg.tx_id),
+                            );
+                            reply.push_attr(ATTR_LIFETIME, remaining_secs.to_be_bytes().to_vec());
+                            reply.push_attr(
+                                ATTR_XOR_MAPPED_ADDRESS,
+                                encode_xor_addr(client_addr, &msg.tx_id),
+                            );
+                            return reply.encode_signed(Some(&key), false).ok();
+                        }
                         return build_error_response(
                             msg.msg_type,
                             msg.tx_id,
@@ -1207,6 +1261,8 @@ impl TurnCore {
                 let alloc = Allocation {
                     alloc_id,
                     user_id,
+                    create_tx_id: msg.tx_id,
+                    relayed_addr: advertised,
                     relay,
                     expiry_tx: Arc::new(expiry_tx),
                     permissions: Arc::new(Mutex::new(HashMap::new())),
@@ -1527,10 +1583,12 @@ enum ClientTransport {
 pub struct TurnClient {
     transport: ClientTransport,
     username: String,
+    password: String,
     realm: String,
     key: [u8; 16],
     nonce: String,
     relayed_addr: Option<SocketAddr>,
+    pending_data: VecDeque<(Option<SocketAddr>, Vec<u8>)>,
 }
 
 impl TurnClient {
@@ -1541,14 +1599,21 @@ impl TurnClient {
         password: &str,
         realm: &str,
     ) -> Result<Self, Error> {
-        let sock = UdpSocket::bind("127.0.0.1:0").await?;
+        let bind_addr = if server.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let sock = UdpSocket::bind(bind_addr).await?;
         Ok(Self {
             transport: ClientTransport::Udp { sock, server },
             username: username.to_owned(),
+            password: password.to_owned(),
             realm: realm.to_owned(),
             key: generate_auth_key(username, realm, password),
             nonce: String::new(),
             relayed_addr: None,
+            pending_data: VecDeque::new(),
         })
     }
 
@@ -1572,10 +1637,12 @@ impl TurnClient {
                 buf: Vec::new(),
             },
             username: username.to_owned(),
+            password: password.to_owned(),
             realm: realm.to_owned(),
             key: generate_auth_key(username, realm, password),
             nonce: String::new(),
             relayed_addr: None,
+            pending_data: VecDeque::new(),
         })
     }
 
@@ -1600,25 +1667,36 @@ impl TurnClient {
         let mut req1 = StunMessage::new(METHOD_ALLOCATE_REQUEST, tx1);
         req1.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
         self.send_raw(&req1.encode()?).await?;
-        let resp1 = self.recv_stun().await?;
+        let resp1 = self
+            .recv_stun_response(tx1, METHOD_ALLOCATE_SUCCESS, METHOD_ALLOCATE_ERROR, false)
+            .await?;
+        if resp1.msg_type != METHOD_ALLOCATE_ERROR {
+            return Err(Error::Denied);
+        }
         let Some(nonce) = resp1.get_str(ATTR_NONCE) else {
             return Err(Error::Denied);
         };
         self.nonce = nonce.to_owned();
+        if let Some(new_realm) = resp1.get_str(ATTR_REALM)
+            && new_realm != self.realm
+        {
+            self.realm = new_realm.to_owned();
+            self.key = generate_auth_key(&self.username, &self.realm, &self.password);
+        }
 
-        let tx2 = random_tx_id()?;
-        let mut req2 = StunMessage::new(METHOD_ALLOCATE_REQUEST, tx2);
-        req2.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
-        if let Some(lt) = lifetime_secs {
-            req2.push_attr(ATTR_LIFETIME, lt.to_be_bytes().to_vec());
-        }
-        self.attach_auth(&mut req2);
-        let wire = req2.encode_signed(Some(&self.key), false)?;
-        self.send_raw(&wire).await?;
-        let resp2 = self.recv_stun().await?;
-        if resp2.msg_type != METHOD_ALLOCATE_SUCCESS {
-            return Err(Error::Denied);
-        }
+        let resp2 = self
+            .send_authenticated_request(
+                METHOD_ALLOCATE_REQUEST,
+                METHOD_ALLOCATE_SUCCESS,
+                METHOD_ALLOCATE_ERROR,
+                |req, _tx| {
+                    req.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+                    if let Some(lt) = lifetime_secs {
+                        req.push_attr(ATTR_LIFETIME, lt.to_be_bytes().to_vec());
+                    }
+                },
+            )
+            .await?;
         let relayed = resp2
             .get_xor_addr(ATTR_XOR_RELAYED_ADDRESS)
             .ok_or_else(|| Error::invalid("missing XOR-RELAYED-ADDRESS"))?;
@@ -1628,49 +1706,49 @@ impl TurnClient {
 
     /// Refreshes the allocation with `lifetime_secs` (`0` deletes it).
     pub async fn refresh(&mut self, lifetime_secs: u32) -> Result<u32, Error> {
-        let tx = random_tx_id()?;
-        let mut req = StunMessage::new(METHOD_REFRESH_REQUEST, tx);
-        req.push_attr(ATTR_LIFETIME, lifetime_secs.to_be_bytes().to_vec());
-        self.attach_auth(&mut req);
-        let wire = req.encode_signed(Some(&self.key), false)?;
-        self.send_raw(&wire).await?;
-        let resp = self.recv_stun().await?;
-        if resp.msg_type != METHOD_REFRESH_SUCCESS {
-            return Err(Error::Denied);
-        }
+        let resp = self
+            .send_authenticated_request(
+                METHOD_REFRESH_REQUEST,
+                METHOD_REFRESH_SUCCESS,
+                METHOD_REFRESH_ERROR,
+                |req, _tx| {
+                    req.push_attr(ATTR_LIFETIME, lifetime_secs.to_be_bytes().to_vec());
+                },
+            )
+            .await?;
         Ok(resp.get_u32(ATTR_LIFETIME).unwrap_or(0))
     }
 
     /// Installs a peer permission via `CreatePermission`.
     pub async fn create_permission(&mut self, peer: SocketAddr) -> Result<(), Error> {
-        let tx = random_tx_id()?;
-        let mut req = StunMessage::new(METHOD_CREATE_PERMISSION_REQUEST, tx);
-        req.push_attr(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer, &tx));
-        self.attach_auth(&mut req);
-        let wire = req.encode_signed(Some(&self.key), false)?;
-        self.send_raw(&wire).await?;
-        let resp = self.recv_stun().await?;
-        if resp.msg_type != METHOD_CREATE_PERMISSION_SUCCESS {
-            return Err(Error::Denied);
-        }
+        let _ = self
+            .send_authenticated_request(
+                METHOD_CREATE_PERMISSION_REQUEST,
+                METHOD_CREATE_PERMISSION_SUCCESS,
+                METHOD_CREATE_PERMISSION_ERROR,
+                |req, tx| {
+                    req.push_attr(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer, tx));
+                },
+            )
+            .await?;
         Ok(())
     }
 
     /// Binds `channel` (`0x4000..=0x7FFF`) to `peer` via `ChannelBind`.
     pub async fn channel_bind(&mut self, channel: u16, peer: SocketAddr) -> Result<(), Error> {
-        let tx = random_tx_id()?;
-        let mut req = StunMessage::new(METHOD_CHANNEL_BIND_REQUEST, tx);
         let mut ch_attr = [0u8; 4];
         ch_attr[..2].copy_from_slice(&channel.to_be_bytes());
-        req.push_attr(ATTR_CHANNEL_NUMBER, ch_attr.to_vec());
-        req.push_attr(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer, &tx));
-        self.attach_auth(&mut req);
-        let wire = req.encode_signed(Some(&self.key), false)?;
-        self.send_raw(&wire).await?;
-        let resp = self.recv_stun().await?;
-        if resp.msg_type != METHOD_CHANNEL_BIND_SUCCESS {
-            return Err(Error::Denied);
-        }
+        let _ = self
+            .send_authenticated_request(
+                METHOD_CHANNEL_BIND_REQUEST,
+                METHOD_CHANNEL_BIND_SUCCESS,
+                METHOD_CHANNEL_BIND_ERROR,
+                |req, tx| {
+                    req.push_attr(ATTR_CHANNEL_NUMBER, ch_attr.to_vec());
+                    req.push_attr(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer, tx));
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -1691,11 +1769,15 @@ impl TurnClient {
     }
 
     /// Receives either a `Data` indication (`Ok((Some(peer), payload))`) or a
-    /// `ChannelData` packet (`Ok((None, payload))`).
+    /// `ChannelData` packet (`Ok((None, payload))`), draining any relayed frames
+    /// queued while awaiting prior STUN transaction responses first.
     pub async fn recv_data(
         &mut self,
         timeout: Duration,
     ) -> Result<(Option<SocketAddr>, Vec<u8>), Error> {
+        if let Some(queued) = self.pending_data.pop_front() {
+            return Ok(queued);
+        }
         let (frame, is_ch) = tokio::time::timeout(timeout, self.recv_frame())
             .await
             .map_err(|_| {
@@ -1717,6 +1799,47 @@ impl TurnClient {
         }
     }
 
+    async fn send_authenticated_request<F>(
+        &mut self,
+        req_method: u16,
+        success_method: u16,
+        error_method: u16,
+        mut build_attrs: F,
+    ) -> Result<StunMessage, Error>
+    where
+        F: FnMut(&mut StunMessage, &[u8; 12]),
+    {
+        for attempt in 0..2 {
+            let tx = random_tx_id()?;
+            let mut req = StunMessage::new(req_method, tx);
+            build_attrs(&mut req, &tx);
+            self.attach_auth(&mut req);
+            let wire = req.encode_signed(Some(&self.key), false)?;
+            self.send_raw(&wire).await?;
+            let resp = self
+                .recv_stun_response(tx, success_method, error_method, true)
+                .await?;
+            if resp.msg_type == success_method {
+                return Ok(resp);
+            }
+            if attempt == 0
+                && resp.get_error_code().map(|(c, _)| c) == Some(438)
+                && let Some(new_nonce) = resp.get_str(ATTR_NONCE)
+            {
+                self.nonce = new_nonce.to_owned();
+                if let Some(new_realm) = resp.get_str(ATTR_REALM)
+                    && new_realm != self.realm
+                {
+                    self.realm = new_realm.to_owned();
+                    self.key = generate_auth_key(&self.username, &self.realm, &self.password);
+                }
+                continue;
+            }
+            return Err(Error::Denied);
+        }
+        Err(Error::Denied)
+    }
+
     fn attach_auth(&self, msg: &mut StunMessage) {
         msg.push_attr(ATTR_USERNAME, self.username.as_bytes().to_vec());
         msg.push_attr(ATTR_REALM, self.realm.as_bytes().to_vec());
@@ -1736,13 +1859,61 @@ impl TurnClient {
         Ok(())
     }
 
-    async fn recv_stun(&mut self) -> Result<StunMessage, Error> {
-        let (frame, _) = tokio::time::timeout(Duration::from_secs(2), self.recv_frame())
-            .await
-            .map_err(|_| {
-                Error::Io(io::Error::new(io::ErrorKind::TimedOut, "stun recv timeout"))
-            })??;
-        StunMessage::decode(&frame)
+    async fn recv_stun_response(
+        &mut self,
+        expected_tx_id: [u8; 12],
+        expected_success: u16,
+        expected_error: u16,
+        require_integrity: bool,
+    ) -> Result<StunMessage, Error> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "stun recv timeout",
+                )));
+            }
+            let (frame, is_ch) = tokio::time::timeout(remaining, self.recv_frame())
+                .await
+                .map_err(|_| {
+                    Error::Io(io::Error::new(io::ErrorKind::TimedOut, "stun recv timeout"))
+                })??;
+            if is_ch {
+                let (_ch, payload) = decode_channel_data(&frame)?;
+                self.pending_data.push_back((None, payload.to_vec()));
+                continue;
+            }
+            let msg = StunMessage::decode(&frame)?;
+            if msg.msg_type == METHOD_DATA_INDICATION {
+                let peer = msg.get_xor_addr(ATTR_XOR_PEER_ADDRESS);
+                let data = msg.get_attr(ATTR_DATA).unwrap_or(&[]).to_vec();
+                self.pending_data.push_back((peer, data));
+                continue;
+            }
+            if msg.tx_id != expected_tx_id {
+                continue;
+            }
+            if msg.msg_type != expected_success && msg.msg_type != expected_error {
+                return Err(Error::invalid("unexpected STUN response method"));
+            }
+            if msg.msg_type == expected_success {
+                if require_integrity && !verify_message_integrity(&frame, &self.key) {
+                    return Err(Error::Denied);
+                }
+            } else {
+                let code = msg.get_error_code().map(|(c, _)| c);
+                let unsigned_allowed = matches!(code, Some(401 | 438));
+                let has_mi = msg.get_attr(ATTR_MESSAGE_INTEGRITY).is_some();
+                if (has_mi || (require_integrity && !unsigned_allowed))
+                    && !verify_message_integrity(&frame, &self.key)
+                {
+                    return Err(Error::Denied);
+                }
+            }
+            return Ok(msg);
+        }
     }
 
     async fn recv_frame(&mut self) -> Result<(Vec<u8>, bool), Error> {

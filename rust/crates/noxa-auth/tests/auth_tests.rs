@@ -534,3 +534,140 @@ async fn live_pg_auth_service_full_lifecycle() {
     }
     store.close();
 }
+
+#[tokio::test]
+async fn live_pg_cancelled_login_holds_kdf_slot_until_blocking_verifier_finishes() {
+    let Some(store) = open_test_store().await else {
+        return;
+    };
+    let svc = Arc::new(AuthService::new(Arc::clone(&store)));
+    let lim = LoginFailureLimiter::new(LoginFailureLimiterConfig {
+        max_concurrent_kdf: 1,
+        ..LoginFailureLimiterConfig::default()
+    });
+    svc.set_login_limiter(Some(Arc::clone(&lim)));
+
+    let nick = unique_nick("auth-kdf-cancel");
+    let pw = "strong-test-password-123";
+    let uid = svc.register_user(&nick, pw).await.unwrap();
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let release_bg = Arc::clone(&release);
+    svc.set_password_verifier(Some(Arc::new(move |_p, _h| {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        release_bg.wait();
+        Ok(())
+    })));
+
+    let scope1 = account_password_scope(&nick);
+    let scope2 = account_password_scope("other-account");
+    let attempt = match lim.reserve_password(&[&scope1]) {
+        ReserveOutcome::Allowed(a) => a,
+        _ => panic!("expected allowed"),
+    };
+
+    let svc_bg = Arc::clone(&svc);
+    let nick_bg = nick.clone();
+    let login_task = tokio::spawn(async move {
+        let _attempt = attempt;
+        let _ = svc_bg.authenticate_identifier(&nick_bg, pw).await;
+    });
+
+    // Wait until the blocking password verifier has started, then cancel/drop the login task.
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("verifier started")
+        .unwrap();
+    login_task.abort();
+    let _ = login_task.await;
+
+    // LoginAttempt was dropped on cancellation, yet the KDF slot must stay Busy
+    // while the unabortable blocking verifier is still blocked on the barrier.
+    assert!(
+        matches!(lim.reserve_password(&[&scope2]), ReserveOutcome::Busy),
+        "KDF slot was released prematurely while blocking verifier was still running"
+    );
+
+    // Unblock the verifier and wait briefly for spawn_blocking to drop its KdfPermit.
+    tokio::task::spawn_blocking(move || release.wait())
+        .await
+        .unwrap();
+    let mut freed = false;
+    for _ in 0..50 {
+        if let ReserveOutcome::Allowed(a) = lim.reserve_password(&[&scope2]) {
+            a.cancel();
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        freed,
+        "KDF slot did not free after blocking verifier exited"
+    );
+
+    let client = store.pool().get().await.unwrap();
+    let _ = client
+        .execute("DELETE FROM users WHERE unique_id = $1", &[&uid])
+        .await;
+    drop(client);
+    store.close();
+}
+
+#[tokio::test]
+async fn live_pg_get_integration_scopes_does_not_deadlock_single_connection_pool() {
+    let Ok(url) = std::env::var("NOXA_TEST_DATABASE_URL") else {
+        return;
+    };
+    if url.is_empty() {
+        return;
+    }
+    let store = Arc::new(
+        Store::new(&url, 1, 1, Duration::from_secs(60))
+            .await
+            .expect("connect 1-conn postgres pool"),
+    );
+    store.migrate().await.expect("migrate");
+    let svc = AuthService::new(Arc::clone(&store));
+
+    let nick = unique_nick("auth-single-conn");
+    let pw = "strong-test-password-123";
+    let uid = svc
+        .register_user_with_flags(
+            &nick,
+            pw,
+            false,
+            true,
+            Some(&[SCOPE_SERVER_READ.to_owned()]),
+        )
+        .await
+        .unwrap();
+
+    // Must release the first pooled connection before calling load_integration_scopes.
+    let state = tokio::time::timeout(Duration::from_secs(5), svc.get_integration_scopes(&uid))
+        .await
+        .expect("get_integration_scopes deadlocked on 1-connection pool")
+        .unwrap();
+    assert!(!state.full);
+    assert_eq!(state.scopes, vec![SCOPE_SERVER_READ]);
+
+    let principal = tokio::time::timeout(
+        Duration::from_secs(5),
+        svc.authenticate_integration(&nick, pw, "192.0.2.90"),
+    )
+    .await
+    .expect("authenticate_integration deadlocked on 1-connection pool")
+    .unwrap();
+    assert_eq!(principal.unique_id(), uid);
+
+    let client = store.pool().get().await.unwrap();
+    let _ = client
+        .execute("DELETE FROM users WHERE unique_id = $1", &[&uid])
+        .await;
+    drop(client);
+    store.close();
+}

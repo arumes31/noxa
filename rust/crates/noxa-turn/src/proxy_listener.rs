@@ -15,6 +15,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::AbortHandle;
 
+use crate::tcp_listener::{
+    ACCEPT_BACKOFF_INITIAL, is_recoverable_accept_error, next_accept_backoff,
+};
+
 /// Default timeout to read a complete PROXY protocol header (2 seconds).
 pub const DEFAULT_PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -438,6 +442,7 @@ impl ProxyListener {
         let closed_accept = Arc::clone(&closed);
         let close_tx_accept = close_tx.clone();
         let accept_task = tokio::spawn(async move {
+            let mut backoff = ACCEPT_BACKOFF_INITIAL;
             loop {
                 let accepted = tokio::select! {
                     biased;
@@ -445,8 +450,29 @@ impl ProxyListener {
                     res = listener.accept() => res,
                 };
                 let (mut stream, peer_addr) = match accepted {
-                    Ok(pair) => pair,
-                    Err(_) => {
+                    Ok(pair) => {
+                        backoff = ACCEPT_BACKOFF_INITIAL;
+                        pair
+                    }
+                    Err(err) => {
+                        if *close_rx.borrow() || closed_accept.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if is_recoverable_accept_error(&err) {
+                            tracing::warn!(
+                                error = %err,
+                                backoff_ms = backoff.as_millis(),
+                                "proxy tcp accept error; retrying"
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = wait_closed(&mut close_rx) => break,
+                                () = tokio::time::sleep(backoff) => {}
+                            }
+                            backoff = next_accept_backoff(backoff);
+                            continue;
+                        }
+                        tracing::warn!(error = %err, "proxy tcp accept loop terminating");
                         let _ = close_tx_accept.send(true);
                         break;
                     }

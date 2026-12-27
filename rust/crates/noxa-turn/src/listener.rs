@@ -202,7 +202,7 @@ pub async fn listen(
         .saturating_mul(2)
         .saturating_add(64);
     let limited_tcp =
-        LimitedTcpListener::new(RawTcpListener::Direct(raw_tcp), max_tcp, counter.clone());
+        LimitedTcpListener::new(RawTcpListener::direct(raw_tcp)?, max_tcp, counter.clone());
 
     let (proxy_addr, proxy_listener) = if let Some(bind_addr) = proxy_bind {
         let backend = TcpListener::bind(bind_addr).await?;

@@ -375,8 +375,11 @@ async fn open_test_store() -> Option<Arc<Store>> {
     Some(Arc::new(store))
 }
 
+static PG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn live_pg_load_into_state() {
+    let _guard = PG_TEST_LOCK.lock().await;
     let Some(store) = open_test_store().await else {
         return;
     };
@@ -440,6 +443,62 @@ async fn live_pg_load_into_state() {
             &[&vec![child_id, root_id, temp_id]],
         )
         .await;
+    mgr.close();
+    store.close();
+}
+
+#[tokio::test]
+async fn live_pg_reconcile_role_channels_does_not_deadlock_single_connection_pool() {
+    let _guard = PG_TEST_LOCK.lock().await;
+    let Ok(url) = std::env::var("NOXA_TEST_DATABASE_URL") else {
+        return;
+    };
+    if url.is_empty() {
+        return;
+    }
+    let store = Arc::new(
+        Store::new(&url, 1, 1, Duration::from_secs(60))
+            .await
+            .expect("connect 1-conn postgres pool"),
+    );
+    store.migrate().await.expect("migrate");
+
+    // Prepare or load the live role policy on this 1-connection pool.
+    let policy = match store.role_policy().await {
+        Ok(p) => p,
+        Err(_) => {
+            let owner_id: i64 = {
+                let c = store.pool().get().await.unwrap();
+                c.query_one(
+                    "INSERT INTO users (unique_id, nickname, password_hash, public_key) \
+                     VALUES ('role-reconcile-owner', 'role-reconcile-owner', 'h', 'k') \
+                     ON CONFLICT (unique_id) DO UPDATE SET nickname = EXCLUDED.nickname \
+                     RETURNING id",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0)
+            };
+            store
+                .prepare_role_policy(owner_id)
+                .await
+                .expect("prepare role policy")
+        }
+    };
+    let sm = Arc::new(StateManager::new());
+    let mgr = ChannelManager::new(Some(Arc::clone(&store)), Arc::clone(&sm));
+
+    // Must release revision-query connection before calling load_channel_states.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.reconcile_role_channels(&policy, Some(|_deleted: DeleteResult| Ok(()))),
+    )
+    .await
+    .expect("reconcile_role_channels deadlocked on 1-connection pool")
+    .expect("reconcile_role_channels succeeds");
+
+    assert_eq!(sm.list_channels().len(), policy.channels.len());
     mgr.close();
     store.close();
 }

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_gocompat_time::Time;
@@ -50,12 +50,45 @@ pub enum ReserveOutcome {
     Busy,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct LoginFailureEntry {
     failures: usize,
     last_failure: Option<Time>,
     locked_until: Option<Time>,
     in_flight: bool,
+    kdf_permit: Option<Weak<KdfPermit>>,
+}
+
+/// Owned global KDF concurrency slot detached from a [`LoginAttempt`].
+/// Dropping the last reference releases the slot back to [`LoginFailureLimiter`].
+pub struct KdfPermit {
+    limiter: Arc<LoginFailureLimiter>,
+    released: AtomicBool,
+}
+
+impl KdfPermit {
+    fn release_locked(&self, st: &mut LimiterState) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            st.in_flight = st.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for KdfPermit {
+    fn drop(&mut self) {
+        if !self.released.load(Ordering::Acquire) {
+            let mut st = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.release_locked(&mut st);
+        }
+    }
+}
+
+impl std::fmt::Debug for KdfPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KdfPermit")
+            .field("released", &self.released.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 struct LimiterState {
@@ -85,7 +118,7 @@ pub struct LoginFailureLimiter {
 pub struct LoginAttempt {
     limiter: Option<Arc<LoginFailureLimiter>>,
     scopes: Vec<String>,
-    kdf: bool,
+    kdf_permit: Mutex<Option<Arc<KdfPermit>>>,
     done: AtomicBool,
 }
 
@@ -218,7 +251,7 @@ impl LoginFailureLimiter {
             return ReserveOutcome::Allowed(LoginAttempt {
                 limiter: None,
                 scopes: Vec::new(),
-                kdf: false,
+                kdf_permit: Mutex::new(None),
                 done: AtomicBool::new(false),
             });
         }
@@ -240,22 +273,51 @@ impl LoginFailureLimiter {
         if !self.make_room(&mut st, now, new_scopes, &protected) {
             return ReserveOutcome::Locked;
         }
+        let kdf_permit = if kdf {
+            st.in_flight += 1;
+            Some(Arc::new(KdfPermit {
+                limiter: Arc::clone(self),
+                released: AtomicBool::new(false),
+            }))
+        } else {
+            None
+        };
         for scope in &scopes {
-            let entry = st.entries.entry(scope.clone()).or_default();
-            if !entry.in_flight {
-                entry.in_flight = true;
+            let became_in_flight = {
+                let entry = st.entries.entry(scope.clone()).or_default();
+                let newly_in_flight = !entry.in_flight;
+                if newly_in_flight {
+                    entry.in_flight = true;
+                }
+                if let Some(permit) = &kdf_permit {
+                    entry.kdf_permit = Some(Arc::downgrade(permit));
+                }
+                newly_in_flight
+            };
+            if became_in_flight {
                 st.in_flight_entries += 1;
             }
-        }
-        if kdf {
-            st.in_flight += 1;
         }
         ReserveOutcome::Allowed(LoginAttempt {
             limiter: Some(Arc::clone(self)),
             scopes,
-            kdf,
+            kdf_permit: Mutex::new(kdf_permit),
             done: AtomicBool::new(false),
         })
+    }
+
+    /// Returns a cloned [`KdfPermit`] for an currently in-flight password
+    /// attempt reserved under `scope`, allowing blocking KDF work to hold the
+    /// global KDF slot even if the awaiting caller cancels and drops its
+    /// [`LoginAttempt`].
+    #[must_use]
+    pub fn kdf_permit_for_scope(&self, scope: &str) -> Option<Arc<KdfPermit>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.entries
+            .get(scope)
+            .filter(|entry| entry.in_flight)
+            .and_then(|entry| entry.kdf_permit.as_ref())
+            .and_then(Weak::upgrade)
     }
 
     /// Reports whether `scope` may attempt another login.
@@ -455,6 +517,28 @@ impl LoginFailureLimiter {
 }
 
 impl LoginAttempt {
+    /// Returns a shared handle to this attempt's KDF concurrency permit so a
+    /// blocking verifier task can keep the KDF slot occupied until the blocking
+    /// work finishes even if this [`LoginAttempt`] is dropped early.
+    #[must_use]
+    pub fn kdf_permit(&self) -> Option<Arc<KdfPermit>> {
+        self.kdf_permit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Detaches ownership of this attempt's KDF concurrency permit so dropping
+    /// or finishing this [`LoginAttempt`] releases only the per-scope state,
+    /// leaving the global KDF slot held until the returned [`KdfPermit`] drops.
+    #[must_use]
+    pub fn take_kdf_permit(&self) -> Option<Arc<KdfPermit>> {
+        self.kdf_permit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     /// Releases every reserved scope after successful authentication and
     /// clears only the explicitly passed `success_scopes`.
     pub fn succeed(&self, success_scopes: &[&str]) {
@@ -475,59 +559,71 @@ impl LoginAttempt {
         if self.done.swap(true, Ordering::AcqRel) {
             return;
         }
+        let permit = self
+            .kdf_permit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let Some(limiter) = &self.limiter else {
             return;
         };
         if self.scopes.is_empty() {
             return;
         }
-        let mut st = limiter.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = limiter.current_time(&mut st);
-        limiter.prune_expired(&mut st, now);
-        let succeeded: HashSet<&str> = success_scopes.iter().map(String::as_str).collect();
-        let mut finished = false;
-        for scope in &self.scopes {
-            let Some(mut entry) = st.entries.get(scope).copied() else {
-                continue;
-            };
-            if !entry.in_flight {
-                continue;
-            }
-            finished = true;
-            entry.in_flight = false;
-            st.in_flight_entries = st.in_flight_entries.saturating_sub(1);
+        let mut deferred_permit: Option<Arc<KdfPermit>> = None;
+        {
+            let mut st = limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = limiter.current_time(&mut st);
+            limiter.prune_expired(&mut st, now);
+            let succeeded: HashSet<&str> = success_scopes.iter().map(String::as_str).collect();
+            for scope in &self.scopes {
+                let Some(mut entry) = st.entries.get(scope).cloned() else {
+                    continue;
+                };
+                if !entry.in_flight {
+                    continue;
+                }
+                entry.in_flight = false;
+                entry.kdf_permit = None;
+                st.in_flight_entries = st.in_flight_entries.saturating_sub(1);
 
-            match result {
-                AttemptResult::Success => {
-                    if succeeded.contains(scope.as_str())
-                        || (entry.failures == 0 && entry.locked_until.is_none())
-                    {
-                        st.entries.remove(scope);
-                    } else {
+                match result {
+                    AttemptResult::Success => {
+                        if succeeded.contains(scope.as_str())
+                            || (entry.failures == 0 && entry.locked_until.is_none())
+                        {
+                            st.entries.remove(scope);
+                        } else {
+                            st.entries.insert(scope.clone(), entry);
+                        }
+                    }
+                    AttemptResult::Failure => {
+                        entry.failures += 1;
+                        entry.last_failure = Some(now);
+                        if entry.failures >= limiter.max_failures {
+                            entry.failures = 0;
+                            entry.locked_until = Some(add_duration(now, limiter.lockout_duration));
+                        }
                         st.entries.insert(scope.clone(), entry);
                     }
-                }
-                AttemptResult::Failure => {
-                    entry.failures += 1;
-                    entry.last_failure = Some(now);
-                    if entry.failures >= limiter.max_failures {
-                        entry.failures = 0;
-                        entry.locked_until = Some(add_duration(now, limiter.lockout_duration));
-                    }
-                    st.entries.insert(scope.clone(), entry);
-                }
-                AttemptResult::Cancel => {
-                    if entry.failures == 0 && entry.locked_until.is_none() {
-                        st.entries.remove(scope);
-                    } else {
-                        st.entries.insert(scope.clone(), entry);
+                    AttemptResult::Cancel => {
+                        if entry.failures == 0 && entry.locked_until.is_none() {
+                            st.entries.remove(scope);
+                        } else {
+                            st.entries.insert(scope.clone(), entry);
+                        }
                     }
                 }
             }
+            if let Some(p) = permit {
+                match Arc::try_unwrap(p) {
+                    Ok(inner) => inner.release_locked(&mut st),
+                    Err(shared) => deferred_permit = Some(shared),
+                }
+            }
         }
-        if finished && self.kdf {
-            st.in_flight = st.in_flight.saturating_sub(1);
-        }
+        // Drop outside `st` lock so KdfPermit::drop cannot re-enter `limiter.state`.
+        drop(deferred_permit);
     }
 }
 
@@ -581,4 +677,65 @@ fn unique_login_scopes(scopes: &[&str]) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn kdf_permit_holds_slot_across_dropped_attempt_until_blocking_task_finishes() {
+        let lim = LoginFailureLimiter::new(LoginFailureLimiterConfig {
+            max_concurrent_kdf: 1,
+            ..LoginFailureLimiterConfig::default()
+        });
+        let scope1 = account_password_scope("alice");
+        let scope2 = account_password_scope("bob");
+
+        let attempt = match lim.reserve_password(&[&scope1]) {
+            ReserveOutcome::Allowed(a) => a,
+            _ => panic!("expected allowed"),
+        };
+        let permit = lim
+            .kdf_permit_for_scope(&scope1)
+            .expect("active attempt exposes KDF permit");
+
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let started_bg = Arc::clone(&started);
+        let release_bg = Arc::clone(&release);
+
+        let blocking = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            started_bg.wait();
+            release_bg.wait();
+        });
+
+        // Wait until the blocking KDF is definitely running, then drop LoginAttempt
+        // as if the awaiting login future timed out / was cancelled.
+        tokio::task::spawn_blocking(move || started.wait())
+            .await
+            .unwrap();
+        drop(attempt);
+
+        // The single global KDF slot must STILL be occupied while blocking work runs.
+        assert!(matches!(
+            lim.reserve_password(&[&scope2]),
+            ReserveOutcome::Busy
+        ));
+
+        // Release the blocking verifier and wait for it to finish.
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        blocking.await.unwrap();
+
+        // Now the KDF slot is free again.
+        assert!(matches!(
+            lim.reserve_password(&[&scope2]),
+            ReserveOutcome::Allowed(_)
+        ));
+    }
 }

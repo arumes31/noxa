@@ -5,12 +5,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use noxa_config::TurnConfig;
 use noxa_traffic::Counter;
 use noxa_turn::{
-    ATTR_DATA, ATTR_LIFETIME, ATTR_MESSAGE_INTEGRITY, ATTR_NONCE, ATTR_REALM,
-    ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, ATTR_XOR_PEER_ADDRESS, AUTHORIZATION_LEASE,
-    CREDENTIAL_LIFETIME, Error, Generator, LimitedTcpListener, MAX_PENDING_PER_SOURCE,
-    METHOD_ALLOCATE_REQUEST, METHOD_CREATE_PERMISSION_REQUEST, METHOD_DATA_INDICATION,
-    METHOD_REFRESH_REQUEST, Manager, PortRangeConfig, ProxyListener, RawTcpListener,
-    STUN_MAGIC_COOKIE, StunMessage, TurnClient, credentials, decode_channel_data,
+    ATTR_DATA, ATTR_ERROR_CODE, ATTR_LIFETIME, ATTR_MESSAGE_INTEGRITY, ATTR_NONCE, ATTR_REALM,
+    ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, ATTR_XOR_MAPPED_ADDRESS, ATTR_XOR_PEER_ADDRESS,
+    ATTR_XOR_RELAYED_ADDRESS, AUTHORIZATION_LEASE, CREDENTIAL_LIFETIME, Error, Generator,
+    LimitedTcpListener, MAX_PENDING_PER_SOURCE, METHOD_ALLOCATE_ERROR, METHOD_ALLOCATE_REQUEST,
+    METHOD_ALLOCATE_SUCCESS, METHOD_CHANNEL_BIND_ERROR, METHOD_CHANNEL_BIND_REQUEST,
+    METHOD_CHANNEL_BIND_SUCCESS, METHOD_CREATE_PERMISSION_ERROR, METHOD_CREATE_PERMISSION_REQUEST,
+    METHOD_CREATE_PERMISSION_SUCCESS, METHOD_DATA_INDICATION, METHOD_REFRESH_ERROR,
+    METHOD_REFRESH_REQUEST, METHOD_REFRESH_SUCCESS, Manager, PortRangeConfig, ProxyListener,
+    RawTcpListener, STUN_MAGIC_COOKIE, StunMessage, TurnClient, credentials, decode_channel_data,
     destination_policy, encode_channel_data, generate_auth_key, listen, parse_proxy_header_bytes,
     verify_credentials, verify_message_integrity,
 };
@@ -224,7 +227,7 @@ async fn proxy_listener_preserves_address_payload_and_rejects_untrusted() {
 async fn limited_tcp_listener_enforces_pre_auth_deadline_and_per_source_quota() {
     let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = raw.local_addr().unwrap();
-    let limited = LimitedTcpListener::new(RawTcpListener::Direct(raw), 32, None);
+    let limited = LimitedTcpListener::new(RawTcpListener::direct(raw).unwrap(), 32, None);
     limited.set_pre_auth_lifetime(Duration::from_millis(150));
 
     // Trickle bytes must NOT extend fixed pre-auth deadline.
@@ -1014,4 +1017,383 @@ async fn low_3_invalid_tls_proxy_addr_fails_before_binding_sockets() {
         ..TurnConfig::default()
     };
     assert!(listen(cfg, mgr, None).await.is_err());
+}
+
+#[tokio::test]
+async fn close_releases_direct_tcp_port_while_handle_retained() {
+    // 1. Direct LimitedTcpListener frees the OS port synchronously on close().
+    let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raw_addr = raw.local_addr().unwrap();
+    let limited = LimitedTcpListener::new(RawTcpListener::direct(raw).unwrap(), 16, None);
+    limited.close();
+    let rebound_limited = TcpListener::bind(raw_addr)
+        .await
+        .expect("LimitedTcpListener::close must release TCP port while retained");
+    drop(rebound_limited);
+    drop(limited);
+
+    // 2. TurnServerHandle::close releases the TCP port while TurnServerHandle stays in scope.
+    let mgr = Manager::new("rebind", 4, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 39100,
+        relay_max_port: 39120,
+        max_allocations: 4,
+        bytes_per_second: 1 << 20,
+        realm: "rebind".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, mgr, None).await.unwrap();
+    let tcp_addr = srv.tcp_addr();
+
+    srv.close();
+    // Let the aborted accept task drop its temporary Arc<TcpListener> on the runtime.
+    let mut rebound = None;
+    for _ in 0..20 {
+        match TcpListener::bind(tcp_addr).await {
+            Ok(l) => {
+                rebound = Some(l);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+    assert!(
+        rebound.is_some(),
+        "TurnServerHandle::close left TCP port {tcp_addr} bound while handle was retained"
+    );
+    drop(rebound);
+    // Keep srv alive until after rebind succeeded.
+    drop(srv);
+}
+
+#[tokio::test]
+async fn udp_allocate_retransmission_is_idempotent_while_new_tx_returns_437() {
+    let mgr = Manager::new("idem", 1, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 39200,
+        relay_max_port: 39220,
+        max_allocations: 1,
+        bytes_per_second: 1 << 20,
+        realm: "idem".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, Arc::clone(&mgr), None).await.unwrap();
+    mgr.register("u", "a");
+    mgr.authorize("u", true);
+    let lease = mgr.issue("u").unwrap();
+    let key = generate_auth_key(&lease.username, "idem", &lease.password);
+
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut rbuf = [0u8; 2048];
+
+    // 1. Obtain nonce via unauthenticated Allocate.
+    let mut req1 = StunMessage::new(METHOD_ALLOCATE_REQUEST, [21u8; 12]);
+    req1.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+    sock.send_to(&req1.encode().unwrap(), srv.udp_addr())
+        .await
+        .unwrap();
+    let (n1, _) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let nonce = StunMessage::decode(&rbuf[..n1])
+        .unwrap()
+        .get_str(ATTR_NONCE)
+        .unwrap()
+        .to_owned();
+
+    // 2. First authenticated Allocate with tx_id = [22; 12].
+    let create_tx = [22u8; 12];
+    let mut alloc_req = StunMessage::new(METHOD_ALLOCATE_REQUEST, create_tx);
+    alloc_req.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+    alloc_req.push_attr(ATTR_LIFETIME, 300u32.to_be_bytes().to_vec());
+    alloc_req.push_attr(ATTR_USERNAME, lease.username.as_bytes().to_vec());
+    alloc_req.push_attr(ATTR_REALM, b"idem".to_vec());
+    alloc_req.push_attr(ATTR_NONCE, nonce.as_bytes().to_vec());
+    let wire = alloc_req.encode_signed(Some(&key), false).unwrap();
+    sock.send_to(&wire, srv.udp_addr()).await.unwrap();
+
+    let (n2, _) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(verify_message_integrity(&rbuf[..n2], &key));
+    let resp1 = StunMessage::decode(&rbuf[..n2]).unwrap();
+    assert_eq!(resp1.msg_type, METHOD_ALLOCATE_SUCCESS);
+    let relayed1 = resp1.get_xor_addr(ATTR_XOR_RELAYED_ADDRESS).unwrap();
+
+    // 3. Exact UDP retransmission (same tx_id) must succeed with the exact same relayed addr.
+    sock.send_to(&wire, srv.udp_addr()).await.unwrap();
+    let (n3, _) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(verify_message_integrity(&rbuf[..n3], &key));
+    let resp2 = StunMessage::decode(&rbuf[..n3]).unwrap();
+    assert_eq!(resp2.msg_type, METHOD_ALLOCATE_SUCCESS);
+    assert_eq!(resp2.tx_id, create_tx);
+    assert_eq!(resp2.get_xor_addr(ATTR_XOR_RELAYED_ADDRESS), Some(relayed1));
+    assert!(
+        resp2
+            .get_u32(ATTR_LIFETIME)
+            .is_some_and(|lt| lt > 0 && lt <= 300)
+    );
+
+    // 4. Different tx_id on the same 5-tuple must still fail with 437 Allocation Mismatch.
+    let mut dup_req = StunMessage::new(METHOD_ALLOCATE_REQUEST, [23u8; 12]);
+    dup_req.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+    dup_req.push_attr(ATTR_USERNAME, lease.username.as_bytes().to_vec());
+    dup_req.push_attr(ATTR_REALM, b"idem".to_vec());
+    dup_req.push_attr(ATTR_NONCE, nonce.as_bytes().to_vec());
+    sock.send_to(
+        &dup_req.encode_signed(Some(&key), false).unwrap(),
+        srv.udp_addr(),
+    )
+    .await
+    .unwrap();
+    let (n4, _) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let resp3 = StunMessage::decode(&rbuf[..n4]).unwrap();
+    assert_eq!(resp3.msg_type, METHOD_ALLOCATE_ERROR);
+    assert_eq!(resp3.get_error_code().map(|(c, _)| c), Some(437));
+
+    srv.close();
+}
+
+fn test_error_code_attr(code: u16, reason: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + reason.len());
+    out.extend_from_slice(&[0, 0, (code / 100) as u8, (code % 100) as u8]);
+    out.extend_from_slice(reason.as_bytes());
+    out
+}
+
+#[tokio::test]
+async fn turn_client_rejects_unsigned_and_forged_allocate_success() {
+    for tamper_mode in ["unsigned", "wrong_key"] {
+        let fake_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = fake_server.local_addr().unwrap();
+        let wrong_key = generate_auth_key("alice", "realm", "wrong-password");
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            // Step 1: respond to initial Allocate with 401 + NONCE.
+            let (n1, client_addr) = fake_server.recv_from(&mut buf).await.unwrap();
+            let req1 = StunMessage::decode(&buf[..n1]).unwrap();
+            let mut challenge = StunMessage::new(METHOD_ALLOCATE_ERROR, req1.tx_id);
+            challenge.push_attr(ATTR_ERROR_CODE, test_error_code_attr(401, "Unauthorized"));
+            challenge.push_attr(ATTR_REALM, b"realm".to_vec());
+            challenge.push_attr(ATTR_NONCE, b"nonce-1".to_vec());
+            fake_server
+                .send_to(&challenge.encode().unwrap(), client_addr)
+                .await
+                .unwrap();
+
+            // Step 2: respond to authenticated Allocate with unsigned or wrong-MAC Success.
+            let (n2, client_addr) = fake_server.recv_from(&mut buf).await.unwrap();
+            let req2 = StunMessage::decode(&buf[..n2]).unwrap();
+            let mut forged = StunMessage::new(METHOD_ALLOCATE_SUCCESS, req2.tx_id);
+            forged.push_attr(
+                ATTR_XOR_RELAYED_ADDRESS,
+                encode_test_xor_v4(Ipv4Addr::LOCALHOST, 40000),
+            );
+            forged.push_attr(ATTR_LIFETIME, 600u32.to_be_bytes().to_vec());
+            forged.push_attr(
+                ATTR_XOR_MAPPED_ADDRESS,
+                encode_test_xor_v4(Ipv4Addr::LOCALHOST, client_addr.port()),
+            );
+            let wire = if tamper_mode == "unsigned" {
+                forged.encode().unwrap()
+            } else {
+                forged.encode_signed(Some(&wrong_key), false).unwrap()
+            };
+            fake_server.send_to(&wire, client_addr).await.unwrap();
+        });
+
+        let mut client = TurnClient::connect_udp(server_addr, "alice", "secret", "realm")
+            .await
+            .unwrap();
+        let res = client.allocate().await;
+        assert!(
+            matches!(res, Err(Error::Denied)),
+            "expected forged ({tamper_mode}) Allocate success to be rejected, got {res:?}"
+        );
+        server_task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn turn_client_retries_refresh_permission_and_channel_bind_on_438_stale_nonce() {
+    let fake_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = fake_server.local_addr().unwrap();
+    let key = generate_auth_key("alice", "realm", "secret");
+
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut current_nonce = "nonce-0".to_owned();
+
+        // 1. Initial unauthenticated Allocate -> 401.
+        let (n, caddr) = fake_server.recv_from(&mut buf).await.unwrap();
+        let req = StunMessage::decode(&buf[..n]).unwrap();
+        assert_eq!(req.msg_type, METHOD_ALLOCATE_REQUEST);
+        let mut chal = StunMessage::new(METHOD_ALLOCATE_ERROR, req.tx_id);
+        chal.push_attr(ATTR_ERROR_CODE, test_error_code_attr(401, "Unauthorized"));
+        chal.push_attr(ATTR_REALM, b"realm".to_vec());
+        chal.push_attr(ATTR_NONCE, current_nonce.as_bytes().to_vec());
+        fake_server
+            .send_to(&chal.encode().unwrap(), caddr)
+            .await
+            .unwrap();
+
+        // 2. Authenticated Allocate -> signed Success.
+        let (n, caddr) = fake_server.recv_from(&mut buf).await.unwrap();
+        assert!(verify_message_integrity(&buf[..n], &key));
+        let req = StunMessage::decode(&buf[..n]).unwrap();
+        assert_eq!(req.get_str(ATTR_NONCE), Some(current_nonce.as_str()));
+        let mut ok = StunMessage::new(METHOD_ALLOCATE_SUCCESS, req.tx_id);
+        ok.push_attr(
+            ATTR_XOR_RELAYED_ADDRESS,
+            encode_test_xor_v4(Ipv4Addr::LOCALHOST, 41234),
+        );
+        ok.push_attr(ATTR_LIFETIME, 600u32.to_be_bytes().to_vec());
+        fake_server
+            .send_to(&ok.encode_signed(Some(&key), false).unwrap(), caddr)
+            .await
+            .unwrap();
+
+        // 3. For each of Refresh, CreatePermission, ChannelBind:
+        //    First attempt returns 438 Stale Nonce with rotated nonce;
+        //    Second attempt MUST have a fresh tx_id, the new nonce, and valid MI.
+        for (idx, (req_m, err_m, ok_m)) in [
+            (
+                METHOD_REFRESH_REQUEST,
+                METHOD_REFRESH_ERROR,
+                METHOD_REFRESH_SUCCESS,
+            ),
+            (
+                METHOD_CREATE_PERMISSION_REQUEST,
+                METHOD_CREATE_PERMISSION_ERROR,
+                METHOD_CREATE_PERMISSION_SUCCESS,
+            ),
+            (
+                METHOD_CHANNEL_BIND_REQUEST,
+                METHOD_CHANNEL_BIND_ERROR,
+                METHOD_CHANNEL_BIND_SUCCESS,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (n1, caddr) = fake_server.recv_from(&mut buf).await.unwrap();
+            assert!(verify_message_integrity(&buf[..n1], &key));
+            let r1 = StunMessage::decode(&buf[..n1]).unwrap();
+            assert_eq!(r1.msg_type, req_m);
+            assert_eq!(r1.get_str(ATTR_NONCE), Some(current_nonce.as_str()));
+
+            current_nonce = format!("nonce-rotated-{}", idx + 1);
+            let mut stale = StunMessage::new(err_m, r1.tx_id);
+            stale.push_attr(ATTR_ERROR_CODE, test_error_code_attr(438, "Stale Nonce"));
+            stale.push_attr(ATTR_REALM, b"realm".to_vec());
+            stale.push_attr(ATTR_NONCE, current_nonce.as_bytes().to_vec());
+            fake_server
+                .send_to(&stale.encode().unwrap(), caddr)
+                .await
+                .unwrap();
+
+            let (n2, caddr) = fake_server.recv_from(&mut buf).await.unwrap();
+            assert!(verify_message_integrity(&buf[..n2], &key));
+            let r2 = StunMessage::decode(&buf[..n2]).unwrap();
+            assert_eq!(r2.msg_type, req_m);
+            assert_ne!(r2.tx_id, r1.tx_id, "438 retry must use a fresh tx_id");
+            assert_eq!(r2.get_str(ATTR_NONCE), Some(current_nonce.as_str()));
+
+            let mut resp = StunMessage::new(ok_m, r2.tx_id);
+            if ok_m == METHOD_REFRESH_SUCCESS {
+                resp.push_attr(ATTR_LIFETIME, 300u32.to_be_bytes().to_vec());
+            }
+            fake_server
+                .send_to(&resp.encode_signed(Some(&key), false).unwrap(), caddr)
+                .await
+                .unwrap();
+        }
+    });
+
+    let mut client = TurnClient::connect_udp(server_addr, "alice", "secret", "realm")
+        .await
+        .unwrap();
+    let relayed = client.allocate().await.unwrap();
+    assert_eq!(relayed.port(), 41234);
+
+    assert_eq!(client.refresh(300).await.unwrap(), 300);
+    let peer: SocketAddr = "198.51.100.42:5555".parse().unwrap();
+    client.create_permission(peer).await.unwrap();
+    client.channel_bind(0x4001, peer).await.unwrap();
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn turn_client_buffers_relayed_data_and_channel_data_received_during_refresh() {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+
+    let mgr = Manager::new("interleave", 8, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 39300,
+        relay_max_port: 39320,
+        allowed_peers: vec![peer_addr.to_string()],
+        allow_public_peers: false,
+        max_allocations: 8,
+        bytes_per_second: 1 << 20,
+        realm: "interleave".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, Arc::clone(&mgr), None).await.unwrap();
+    mgr.register("u", "a");
+    mgr.authorize("u", true);
+    let lease = mgr.issue("u").unwrap();
+
+    let mut client = TurnClient::connect_udp(
+        srv.udp_addr(),
+        &lease.username,
+        &lease.password,
+        "interleave",
+    )
+    .await
+    .unwrap();
+    let relayed = client.allocate().await.unwrap();
+    client.create_permission(peer_addr).await.unwrap();
+
+    // 1. Peer sends Data indication payload BEFORE client calls refresh().
+    peer.send_to(b"queued-data-indication", relayed)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // refresh() must buffer the Data indication and return Refresh success.
+    assert_eq!(client.refresh(240).await.unwrap(), 240);
+    let (from_peer, data) = client.recv_data(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(from_peer, Some(peer_addr));
+    assert_eq!(data, b"queued-data-indication");
+
+    // 2. Bind channel and send ChannelData payload BEFORE client calls refresh().
+    client.channel_bind(0x4005, peer_addr).await.unwrap();
+    peer.send_to(b"queued-channel-data", relayed).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    assert_eq!(client.refresh(180).await.unwrap(), 180);
+    let (ch_peer, ch_data) = client.recv_data(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(ch_peer, None);
+    assert_eq!(ch_data, b"queued-channel-data");
+
+    srv.close();
 }

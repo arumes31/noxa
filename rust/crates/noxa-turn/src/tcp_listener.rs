@@ -32,6 +32,34 @@ pub const DEFAULT_PRE_AUTH_LIFETIME: Duration = Duration::from_secs(10);
 const TCP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
+pub(crate) const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
+pub(crate) const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(100);
+
+/// Classifies transient `TcpListener::accept()` errors (peer resets/aborts,
+/// fd exhaustion `EMFILE`/`ENFILE`, interrupts) that should be retried with
+/// bounded backoff rather than permanently terminating the accept loop.
+pub(crate) fn is_recoverable_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::OutOfMemory
+            | io::ErrorKind::Other
+    )
+}
+
+/// Computes the next bounded exponential backoff delay for recoverable accept errors.
+pub(crate) fn next_accept_backoff(current: Duration) -> Duration {
+    current
+        .saturating_mul(2)
+        .clamp(ACCEPT_BACKOFF_INITIAL, ACCEPT_BACKOFF_MAX)
+}
+
 /// Underlying TCP stream source (direct TCP or PROXY-unwrapped TCP).
 pub enum RawTcpStream {
     Direct(TcpStream),
@@ -80,22 +108,40 @@ impl AsyncWrite for RawTcpStream {
 
 /// Underlying listener source.
 pub enum RawTcpListener {
-    Direct(TcpListener),
+    Direct {
+        listener: Mutex<Option<Arc<TcpListener>>>,
+        local_addr: SocketAddr,
+    },
     Proxied(Arc<ProxyListener>),
 }
 
 impl RawTcpListener {
+    /// Wraps a direct [`TcpListener`], caching its local address so
+    /// [`LimitedTcpListener::close`] immediately releases the bound socket.
+    pub fn direct(listener: TcpListener) -> io::Result<Self> {
+        let local_addr = listener.local_addr()?;
+        Ok(Self::Direct {
+            listener: Mutex::new(Some(Arc::new(listener))),
+            local_addr,
+        })
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
-            Self::Direct(l) => l.local_addr(),
+            Self::Direct { local_addr, .. } => Ok(*local_addr),
             Self::Proxied(l) => Ok(l.local_addr()),
         }
     }
 
     async fn accept(&self) -> io::Result<(RawTcpStream, SocketAddr)> {
         match self {
-            Self::Direct(l) => {
-                let (stream, addr) = l.accept().await?;
+            Self::Direct { listener, .. } => {
+                let sock = listener
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "listener closed"))?;
+                let (stream, addr) = sock.accept().await?;
                 Ok((RawTcpStream::Direct(stream), addr))
             }
             Self::Proxied(l) => {
@@ -107,8 +153,11 @@ impl RawTcpListener {
     }
 
     fn close(&self) {
-        if let Self::Proxied(l) = self {
-            l.close();
+        match self {
+            Self::Direct { listener, .. } => {
+                listener.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+            Self::Proxied(l) => l.close(),
         }
     }
 }
@@ -199,10 +248,18 @@ impl LimitedTcpListener {
         (st.pending, st.conns.len())
     }
 
+    /// Reports whether [`Self::close`] has been invoked.
+    #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
     /// Accepts the next admitted TCP connection, dropping any over-quota or
-    /// duplicate-tuple peers immediately.
+    /// duplicate-tuple peers immediately and retrying recoverable accept errors
+    /// with bounded backoff.
     pub async fn accept(self: &Arc<Self>) -> io::Result<LimitedTcpStream> {
         let mut close_rx = self.close_tx.subscribe();
+        let mut backoff = ACCEPT_BACKOFF_INITIAL;
         loop {
             let permit = tokio::select! {
                 biased;
@@ -221,7 +278,35 @@ impl LimitedTcpListener {
                 }
                 res = self.inner.accept() => res,
             };
-            let (stream, remote_addr) = accepted?;
+            let (stream, remote_addr) = match accepted {
+                Ok(pair) => {
+                    backoff = ACCEPT_BACKOFF_INITIAL;
+                    pair
+                }
+                Err(err) => {
+                    drop(permit);
+                    if self.is_closed() || *close_rx.borrow() {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "listener closed"));
+                    }
+                    if is_recoverable_accept_error(&err) {
+                        tracing::warn!(
+                            error = %err,
+                            backoff_ms = backoff.as_millis(),
+                            "turn tcp accept error; retrying"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = wait_closed(&mut close_rx) => {
+                                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "listener closed"));
+                            }
+                            () = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = next_accept_backoff(backoff);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             let source_key = source_address_key(&remote_addr.ip().to_string());
 
             let (conn_id, conn_close_rx, pre_auth_lifetime) = {
@@ -489,7 +574,7 @@ mod tests {
     async fn stale_conn_id_cannot_expire_or_unregister_newer_connection() {
         let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = raw.local_addr().unwrap();
-        let limited = LimitedTcpListener::new(RawTcpListener::Direct(raw), 16, None);
+        let limited = LimitedTcpListener::new(RawTcpListener::direct(raw).unwrap(), 16, None);
         let _client = TcpStream::connect(addr).await.unwrap();
         let mut accepted = limited.accept().await.unwrap();
         let current_id = accepted.conn_id;
@@ -508,5 +593,53 @@ mod tests {
         accepted.close();
         assert_eq!(limited.counts(), (0, 0));
         limited.close();
+    }
+
+    #[test]
+    fn accept_error_classification_and_bounded_backoff() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::OutOfMemory,
+            io::ErrorKind::Other,
+        ] {
+            let err = io::Error::new(kind, "transient");
+            assert!(
+                is_recoverable_accept_error(&err),
+                "expected {kind:?} to be recoverable"
+            );
+        }
+
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            let err = io::Error::new(kind, "fatal");
+            assert!(
+                !is_recoverable_accept_error(&err),
+                "expected {kind:?} to be non-recoverable"
+            );
+        }
+
+        let mut backoff = ACCEPT_BACKOFF_INITIAL;
+        assert_eq!(backoff, Duration::from_millis(5));
+        backoff = next_accept_backoff(backoff);
+        assert_eq!(backoff, Duration::from_millis(10));
+        backoff = next_accept_backoff(backoff);
+        assert_eq!(backoff, Duration::from_millis(20));
+        backoff = next_accept_backoff(backoff);
+        assert_eq!(backoff, Duration::from_millis(40));
+        backoff = next_accept_backoff(backoff);
+        assert_eq!(backoff, Duration::from_millis(80));
+        backoff = next_accept_backoff(backoff);
+        assert_eq!(backoff, Duration::from_millis(100));
+        backoff = next_accept_backoff(backoff);
+        assert_eq!(backoff, Duration::from_millis(100));
     }
 }

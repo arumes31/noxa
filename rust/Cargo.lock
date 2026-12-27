@@ -1626,7 +1626,7 @@ name = "noxa-auth"
 version = "0.7.1"
 dependencies = [
  "argon2",
- "base64",
+ "base64 0.23.1",
  "curve25519-dalek",
  "ed25519-dalek",
  "getrandom 0.4.4",
@@ -2235,7 +2235,7 @@ name = "noxa-turn"
 version = "0.7.1"
 dependencies = [
  "aws-lc-rs",
- "base64",
+ "base64 0.23.1",
  "crc32fast",
  "getrandom 0.4.4",
  "md-5",

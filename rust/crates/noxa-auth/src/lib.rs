@@ -30,8 +30,8 @@ pub use integration_scopes::{
 pub use limiter::{
     DEFAULT_LOGIN_FAILURE_LOCKOUT, DEFAULT_LOGIN_FAILURE_MAX_CONCURRENT_KDF,
     DEFAULT_LOGIN_FAILURE_MAX_ENTRIES, DEFAULT_LOGIN_FAILURE_MAX_FAILURES,
-    DEFAULT_LOGIN_FAILURE_TTL, LoginAttempt, LoginFailureLimiter, LoginFailureLimiterConfig,
-    ReserveOutcome, account_password_scope, login_failure_scope,
+    DEFAULT_LOGIN_FAILURE_TTL, KdfPermit, LoginAttempt, LoginFailureLimiter,
+    LoginFailureLimiterConfig, ReserveOutcome, account_password_scope, login_failure_scope,
 };
 pub use password::{
     ARGON_KEY_LEN, ARGON_MAX_ENCODED_LENGTH, ARGON_MAX_HASH_LENGTH, ARGON_MAX_MEMORY,

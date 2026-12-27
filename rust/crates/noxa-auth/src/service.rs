@@ -203,6 +203,7 @@ impl AuthService {
             )
             .await
             .map_err(|e| Error::message(format!("querying user public key: {e}")))?;
+        drop(client);
 
         let missing = row.is_none();
         let pub_pem: String = row.map_or_else(String::new, |r| r.get(0));
@@ -320,9 +321,10 @@ impl AuthService {
             )
             .await
             .map_err(|e| Error::message(format!("querying user credential: {e}")))?;
+        drop(client);
 
         let Some(row) = row else {
-            self.verify_unknown_password(password).await;
+            self.verify_unknown_password(identifier, password).await;
             return Err(Error::UserNotFound);
         };
         let user = User {
@@ -333,7 +335,7 @@ impl AuthService {
             is_bot: row.get(3),
         };
         let hash: String = row.get(4);
-        if !self.verify_credential(password, &hash).await {
+        if !self.verify_credential(identifier, password, &hash).await {
             if let Some(limiter) = self
                 .login_limiter
                 .read()
@@ -611,6 +613,7 @@ impl AuthService {
             return Err(Error::IntegrationNotFound);
         };
         let id: i64 = row.get(0);
+        drop(client);
         let (scopes, scoped, _) = self.load_integration_scopes(id).await?;
         Ok(IntegrationScopeState {
             unique_id: unique_id.to_owned(),
@@ -690,31 +693,50 @@ impl AuthService {
         Ok((known, true, revision))
     }
 
-    async fn verify_credential(&self, password: &str, hash: &str) -> bool {
+    async fn verify_credential(&self, identifier: &str, password: &str, hash: &str) -> bool {
         if hash.is_empty() {
-            self.verify_unknown_password(password).await;
+            self.verify_unknown_password(identifier, password).await;
             return false;
         }
-        self.run_password_verifier(password, hash).await.is_ok()
+        self.run_password_verifier(identifier, password, hash)
+            .await
+            .is_ok()
     }
 
-    async fn verify_unknown_password(&self, password: &str) {
+    async fn verify_unknown_password(&self, identifier: &str, password: &str) {
         let _ = self
-            .run_password_verifier(password, dummy_password_hash())
+            .run_password_verifier(identifier, password, dummy_password_hash())
             .await;
     }
 
-    async fn run_password_verifier(&self, password: &str, hash: &str) -> Result<(), Error> {
+    async fn run_password_verifier(
+        &self,
+        identifier: &str,
+        password: &str,
+        hash: &str,
+    ) -> Result<(), Error> {
         let custom = self
             .verify_password
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // Retain the global KDF concurrency permit inside the blocking task so
+        // cancelling/dropping the awaiting login cannot free the KDF slot while
+        // the unabortable Argon2id work is still executing.
+        let kdf_permit = self
+            .login_limiter
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|limiter| limiter.kdf_permit_for_scope(&account_password_scope(identifier)));
         let pw = Zeroizing::new(password.to_owned());
         let h = hash.to_owned();
-        tokio::task::spawn_blocking(move || match custom {
-            Some(f) => f(&pw, &h),
-            None => verify_password(&pw, &h),
+        tokio::task::spawn_blocking(move || {
+            let _kdf_permit = kdf_permit;
+            match custom {
+                Some(f) => f(&pw, &h),
+                None => verify_password(&pw, &h),
+            }
         })
         .await
         .map_err(|e| Error::message(format!("password verification task failed: {e}")))?
