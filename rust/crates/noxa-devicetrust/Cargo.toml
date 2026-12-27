@@ -1,0 +1,23 @@
+[package]
+name = "noxa-devicetrust"
+description = "Device directory approval-chain, key-claim and signed-revocation validation (port of internal/devicetrust)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+curve25519-dalek = "5.1.0"
+noxa-gocompat-base64 = { path = "../noxa-gocompat-base64" }
+noxa-gocompat-ed25519 = { path = "../noxa-gocompat-ed25519" }
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+noxa-netproto = { path = "../noxa-netproto" }
+noxa-olmdir = { path = "../noxa-olmdir" }
+
+[dev-dependencies]
+ed25519-dalek = "3.0.0"
+
+[lints]
+workspace = true

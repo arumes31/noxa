@@ -1,0 +1,36 @@
+load_key	valid	ok	14717d28e961baece800b411cbafcb4a94c941324c0eea7ddf6a51e7a65ef85c
+load_key	no_pem	err	failed to decode public key PEM block
+load_key	wrong_type	err	unexpected PEM block type "PRIVATE KEY", want "PUBLIC KEY"
+load_key	wrong_type_quote	err	unexpected PEM block type "BAD\"KEY", want "PUBLIC KEY"
+load_key	short_31	err	invalid ed25519 public key length: got 31, want 32
+load_key	long_33	err	invalid ed25519 public key length: got 33, want 32
+load_key	empty_0	err	invalid ed25519 public key length: got 0, want 32
+load_key	small_order_id	err	invalid ed25519 public key: small-order point
+load_key	small_order_2	err	invalid ed25519 public key: small-order point
+load_key	non_point	ok	0200000000000000000000000000000000000000000000000000000000000000
+load_key	with_prefix_and_crlf	ok	14717d28e961baece800b411cbafcb4a94c941324c0eea7ddf6a51e7a65ef85c
+key_claim	valid	true
+key_claim	wrong_ref	false
+key_claim	wrong_x	false
+key_claim	tampered_sig	false
+key_claim	short_sig	false
+key_claim	bad_pem	false
+chain	out_of_order_3	ok	3	root:desktop:true:14717d28e961baece800b411cbafcb4a94c941324c0eea7ddf6a51e7a65ef85c:0808080808080808080808080808080808080808080808080808080808080848,phone:mobile:false:7e65c5cefbe20cb286ff6fadb9d359178c51e79f5754e74e269e745cfb068686:080a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a4a,laptop:desktop:false:af8d78e235e78c82a652da431d6d3b27ccca6808be9633a4587e7c277e12be45:0809090909090909090909090909090909090909090909090909090909090949
+verify	out_of_order_3	ok	3	root:desktop:true:14717d28e961baece800b411cbafcb4a94c941324c0eea7ddf6a51e7a65ef85c:0808080808080808080808080808080808080808080808080808080808080848,phone:mobile:false:7e65c5cefbe20cb286ff6fadb9d359178c51e79f5754e74e269e745cfb068686:080a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a4a,laptop:desktop:false:af8d78e235e78c82a652da431d6d3b27ccca6808be9633a4587e7c277e12be45:0809090909090909090909090909090909090909090909090909090909090949
+verify	wrong_signing	err	untrusted device directory
+verify	short_signing	err	untrusted device directory
+verify	wrong_enc	err	untrusted device directory
+chain	empty	ok	0	
+verify	empty	ok	0	
+chain	bad_principal_empty	err	untrusted device directory
+chain	bad_principal_ctrl	err	untrusted device directory
+chain	dup_id	err	untrusted device directory
+chain	two_roots	err	untrusted device directory
+chain	no_root	err	untrusted device directory
+chain	revoked_root	err	untrusted device directory
+chain	revoked_child_breaks_grandchild	ok	1	root:desktop:true:14717d28e961baece800b411cbafcb4a94c941324c0eea7ddf6a51e7a65ef85c:0808080808080808080808080808080808080808080808080808080808080848
+chain	cyclic_children	ok	1	root:desktop:true:14717d28e961baece800b411cbafcb4a94c941324c0eea7ddf6a51e7a65ef85c:0808080808080808080808080808080808080808080808080808080808080848
+chain	unapproved_ignored	ok	1	root:desktop:true:14717d28e961baece800b411cbafcb4a94c941324c0eea7ddf6a51e7a65ef85c:0808080808080808080808080808080808080808080808080808080808080848
+chain	low_order_x	err	untrusted device directory
+chain	small_order_ed	err	untrusted device directory
+revocations	mixed	2	phone:laptop:1800000000,root:root:1800000000

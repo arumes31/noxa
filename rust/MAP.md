@@ -571,6 +571,39 @@ feature `deterministic-for-parity` outside a dev-dependency.
   Go's `image/jpeg`, while decoded format and dimensions match). JSON
   serialization of `VideoPortalPreview`, `XPostPreview`, and `YouTubePreview`
   uses `serde_json` (without Go's `\u003c`/`\u003e`/`\u0026` HTML escaping).
+- `noxa-integrationevents`: defines `voicx.v1` event wire types with
+  `prost::Message` using the exact field tags of `proto/events.proto` and
+  `proto/control.proto` (only the three `Event` oneof payloads produced by
+  this unit are included), verified byte-for-byte against Go's
+  `proto.Marshal`/`proto.Unmarshal` via `golden.sh -verify`. Cancellation
+  uses a caller predicate instead of `context.Context`, and `send_at`
+  allows injecting an explicit millisecond timestamp.
+- `noxa-devicetrust`: `Device.signing` is a fixed `[u8; 32]` rather than a
+  slice (so callers cannot construct a `Device` with a non-32-byte signing
+  key; `verify` still accepts `&[u8]` and rejects wrong lengths with
+  `UntrustedError`). PEM decoding matches Go's `encoding/pem.Decode` with
+  trailing-bit-tolerant standard base64, and `ed25519` verification uses
+  `noxa-gocompat-ed25519`.
+- `noxa-connectionbenchmark`: all measurement reconciliation, percentile
+  rounding, `Result`/`Progress` JSON wire serialization, ICE server
+  deduplication/bounding, remote candidate budgeting, pinned TLS 1.3
+  (`noxa-tlscert::provider()`, `aws-lc-rs`, constant-time SHA-256),
+  control-channel handshake, Echo membership guarding (`own_echo`,
+  `validate_echo_frame`), signal reader, and paced 20 ms RTP sender loop
+  are ported and tested over real loopback TLS 1.3 TCP sockets behind a
+  `MediaPeer` / `MediaPeerFactory` trait. Live WebRTC `PeerConnection`
+  media transport waits for `internal/webrtc/` (`run()` completes the
+  pinned-TLS + auth + Echo join safety checks and then returns
+  `Error::WebRtcUnavailable` until wired).
+- `noxa-web`: serves HTTP/1.1+HTTP/2 on tokio, hyper 1, and `tokio-rustls`
+  with `noxa-tlscert::provider()` (`aws-lc-rs`, ADR-012) and logs through
+  `tracing` rather than `*zap.Logger`. `/ws` and `/ft` implement RFC 6455
+  server framing (`WsConn`, binary byte-stream adapter with masked client
+  frames and `MaxFrameSize + 8` payload cap) directly over `hyper::upgrade::on`
+  without adding external WebSocket crates. `SetWriteDeadline` on static
+  file responses is not individually observable on buffered in-memory
+  handlers, and ACME automatic TLS (`cfg.acme = true`, Go's `autocert`)
+  returns `Error::AcmeUnsupported` until a Rust ACME client is wired.
 
 ## Verification crates
 
@@ -632,19 +665,19 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
 | 1 | `internal/webpush/` | 375 | C | golden (88 lines) |
 | 2 | `internal/e2ee/durable/` | 2149 | C | golden (17 lines) |
-| 2 | `internal/integrationevents/` | 136 | C | todo |
+| 2 | `internal/integrationevents/` | 136 | C | golden (16 lines) |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | golden (338 lines) |
 | 2 | `internal/netproto/` | 4277 | C | part (789 lines): JSON Encode/Decode and the wire-only message structs (remaining codec.go types and the authorization/diagnostics/media struct-only files) wait for JSON support in noxa-authorization and full Marshal/Unmarshal in noxa-gocompat-json |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
 | 3 | `internal/botvoice/` | 214 | C | golden (159 lines) |
-| 3 | `internal/connectionbenchmark/` | 627 | - | todo |
-| 3 | `internal/devicetrust/` | 179 | - | todo |
+| 3 | `internal/connectionbenchmark/` | 627 | C | part (9 lines): live WebRTC PeerConnection media transport waits for internal/webrtc |
+| 3 | `internal/devicetrust/` | 179 | C | golden (36 lines) |
 | 3 | `internal/linkpreview/` | 879 | C | golden (82 lines) |
 | 3 | `internal/metrics/` | 479 | C | golden (272 lines) |
 | 3 | `internal/nativesender/` | 495 | C | part (34 lines): live rtc WebRTC PeerConnection, GCC bandwidth estimator and ICE/DTLS transport wait for internal/webrtc/ |
 | 3 | `internal/nativesender/sendertest/` | 194 | C | part (11 lines): live rtc loopback PeerConnection waits for internal/webrtc/ |
-| 3 | `internal/web/` | 427 | - | todo |
+| 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
 | 3 | `internal/webrtc/` | 13709 | - | todo |
 | 4 | `internal/recorder/` | 2672 | - | todo |
 | 4 | `internal/store/` | 9287 | - | todo |
