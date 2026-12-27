@@ -2,23 +2,36 @@
 //!
 //! Release tags provide stable semantic versions. Development builds add
 //! the Git revision and, when needed, a source fingerprint.
-//!
-//! Ported: reading and comparing versions, the client admission policy and
-//! the text of a build identity. Not ported yet: finding the identity of
-//! the running binary and of a source tree (Go's `Current`, `Detect` and
-//! `NextRelease`), which wait for the build of the Rust binaries.
 
 use std::cmp::Ordering;
 use std::fmt;
+
+mod detect;
+
+pub use detect::{
+    DetectError, current, current_with, detect, development_version, development_version_for_base,
+    next_release, next_release_for_tags, read_base_version, reader_fingerprint,
+    release_module_version, short, source_fingerprint, string,
+};
 
 /// The release line used by unstamped builds. rust/golden/version/golden.txt
 /// holds Go's, so the two cannot differ.
 pub const DECLARED_RELEASE: &str = "0.7.1";
 
+/// Default development version for unstamped builds.
+pub const DEFAULT_VERSION: &str = "0.7.1-dev";
+
+/// GitHub "owner/repo" slug used for client auto-updates.
+pub const UPDATE_REPO: &str = "arumes31/noxa";
+
+/// Comma-separated, base64-encoded Ed25519 public keys trusted to authenticate
+/// client update manifests. Defaults to empty so non-release builds fail closed.
+pub const UPDATE_PUBLIC_KEYS: &str = "";
+
 /// Disables the recommended client version.
 pub const CLIENT_RECOMMENDED_NONE: &str = "none";
 
-fn normalize(value: &str) -> &str {
+pub(crate) fn normalize(value: &str) -> &str {
     let value = value.trim();
     value.strip_prefix('v').unwrap_or(value)
 }
@@ -66,9 +79,9 @@ pub fn parse(value: &str) -> (&str, i64) {
     (base, atoi_or_limit(build))
 }
 
-struct Semver<'a> {
-    numbers: [i64; 3],
-    prerelease: Vec<&'a str>,
+pub(crate) struct Semver<'a> {
+    pub(crate) numbers: [i64; 3],
+    pub(crate) prerelease: Vec<&'a str>,
 }
 
 fn valid_identifiers<'a>(
@@ -85,7 +98,7 @@ fn valid_identifiers<'a>(
     })
 }
 
-fn semver(value: &str) -> Option<Semver<'_>> {
+pub(crate) fn semver(value: &str) -> Option<Semver<'_>> {
     let value = normalize(value);
     let (main, metadata) = match value.split_once('+') {
         Some((main, metadata)) => (main, Some(metadata)),

@@ -7,5 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+sha2 = "0.11"
+
 [lints]
 workspace = true

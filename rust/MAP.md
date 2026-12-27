@@ -476,6 +476,28 @@ feature `deterministic-for-parity` outside a dev-dependency.
   Bitrates, sizes, and nanosecond durations are `i64` (matching 64-bit Go),
   and times are `noxa-gocompat-time::Time` (without a monotonic clock
   reading). `BenchmarkSendSideBWE_WriteRTCP` is not ported.
+- `noxa-version`: `current()` reads compile-time environment variables
+  (`NOXA_VERSION`, `NOXA_BUILD`, `NOXA_COMMIT`, `NOXA_BUILD_DATE`,
+  `NOXA_DIRTY`) instead of Go `-X` linker variables and falls back to the
+  running executable's SHA-256 fingerprint (`0.7.1-dev+bin.h<12hex>`),
+  because Rust binaries carry no `runtime/debug.ReadBuildInfo` VCS
+  settings. Where a file or process error wraps the operating system's
+  message, the inner wording is Rust's.
+- `noxa-cmd-version`: `-format json` formats with `serde_json` (which
+  leaves `<`, `>`, `&` unescaped; build metadata contains none of them),
+  and JSON / `go.mod` parse-error details are those of `serde_json` and
+  the port's `go.mod` parser rather than `encoding/json` and
+  `golang.org/x/mod/modfile`. `-format runtime` prints `noxa_version::string()`
+  for the Rust binary.
+- `noxa-config`: YAML is parsed with pure-Rust `saphyr` (YAML 1.2) rather
+  than `viper` / `yaml.v3` / `mapstructure`, so malformed-YAML and
+  type-mismatch error wording is the port's, and YAML 1.1 `<<` merge keys
+  are not expanded (YAML 1.2 anchors and `*alias` references are
+  supported); all validation, `invalid chat_legacy_history`, HTTPS origin,
+  CIDR, and warning texts match Go's. Signed nanosecond durations are
+  `GoDuration` with Go's `time.ParseDuration` and `time.Duration.String`.
+  `Config` is never nil in Rust, so Go's nil-receiver checks are not
+  reachable.
 
 ## Verification crates
 
@@ -523,15 +545,15 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/traffic/` | 306 | C | golden (60 lines) |
 | 0 | `internal/updatemanifest/` | 89 | A | gated (`updatemanifest-rs`) |
 | 0 | `internal/updatepatch/` | 61 | C | golden (99 lines) |
-| 0 | `internal/version/` | 682 | C | part (9358 lines): Current, Detect and NextRelease wait for the build of the binaries |
+| 0 | `internal/version/` | 682 | C | golden (9391 lines) |
 | 0 | `internal/webrtc/nackgen/` | 289 | C | golden (65 lines) |
 | 0 | `v1/` | 9446 | - | skip: generated from `proto/`, not ported |
 | 1 | `client/internal/nativecapture/` | 453 | C | part (60 lines): Windows D3D11/WGC/DXGI Desktop Duplication, Media Foundation encoder/camera, GDI thumbnails and WASAPI/libopus backends wait for real Windows hardware testing |
 | 1 | `cmd/mkpatch/` | 49 | C | golden (10 lines) |
 | 1 | `cmd/signrelease/` | 171 | C | golden (8 lines) |
-| 1 | `cmd/version/` | 287 | C | todo |
+| 1 | `cmd/version/` | 287 | C | golden (31 lines) |
 | 1 | `internal/broadcast/` | 466 | C | golden (41 lines) |
-| 1 | `internal/config/` | 1150 | C | todo |
+| 1 | `internal/config/` | 1150 | C | golden (117 lines) |
 | 1 | `internal/e2ee/admission/` | 562 | B | matches (`admission-rs`, through an adapter); gate open: literals, ADR-014 |
 | 1 | `internal/health/` | 271 | C | golden (116 lines) |
 | 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
