@@ -864,6 +864,21 @@ feature `deterministic-for-parity` outside a dev-dependency.
   5-byte gRPC wire frame parity is verified by Go's `proto.Unmarshal` in
   `rust/golden/grpcserver/gen.go -verify`. Logging goes through `tracing`
   rather than `*zap.Logger`.
+- `noxa-server` (Wave 6A core): ports the core hub, lifecycle, TCP + TLS 1.3
+  (`noxa-tlscert::provider()`, `aws-lc-rs`, zero `ring`) and external stream
+  transport, UDP ping/pong probe listener and per-IP rate limiter, anti-raid
+  ingress shield and PoW pre-auth gate, pre-auth RAII admission caps,
+  per-session request budgets, auth handshakes, session resumption, update
+  handover, presence/reconnect tracking, channel subscriptions, runtime server
+  config, overview snapshots, ban listing, display/spoken names, and terminal
+  shutdown events on tokio with zero `unsafe`. Async locks (`ContextMutex` on
+  `tokio::sync::Semaphore`, `tokio::sync::Mutex`/`RwLock`) replace Go's
+  blocking mutexes so no sync lock crosses `.await`, and `RoleAuthorityBackend`
+  clones immutable `RoleEvaluator` snapshots without holding
+  `noxa-authorization::Authority`'s sync lock across I/O. Clean trait hooks
+  (`EventBusHook`, `DeviceProofHook`, `FileTransferBackend`,
+  `ExtensionDispatcher`) let Waves 5B/5C and 6B–6E drop in without modifying
+  Wave 6A.
 
 ## Verification crates
 
@@ -952,6 +967,6 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
 | 7 | `client/` | 30658 | - | todo |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
-| 7 | `internal/server/` | 23231 | - | todo |
+| 7 | `internal/server/` | 23231 | C | part (41 lines): Wave 6A core hub, transport, auth, sessions & presence; Waves 6B–6E devices/chat/voice/roles wait |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
 | 9 | `cmd/server/` | 1241 | - | todo |

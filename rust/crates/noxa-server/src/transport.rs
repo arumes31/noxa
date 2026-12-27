@@ -1,0 +1,748 @@
+//! Async TCP + TLS 1.3 control-channel listener (`tcp.go`), external stream
+//! admission (`external_conn.go`), bounded async framing, keepalive ping loop,
+//! and close-reason classification.
+//!
+//! TLS 1.3 uses `noxa_tlscert::provider()` (`aws-lc-rs`, zero `ring`).
+
+use std::fmt;
+use std::io::ErrorKind;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use noxa_auth::source_address_key;
+use noxa_netproto::{
+    CONTROL_CLOSE_AUTH_TIMEOUT, CONTROL_CLOSE_LOCAL, CONTROL_CLOSE_PREAUTH_REJECTED,
+    CONTROL_CLOSE_PROTOCOL_ERROR, CONTROL_CLOSE_READ_TIMEOUT, CONTROL_CLOSE_SERVER_INACTIVITY,
+    CONTROL_CLOSE_SHUTDOWN, CONTROL_CLOSE_WRITE_TIMEOUT, ControlCloseReason, Frame, FrameError,
+    MAX_FRAME_SIZE, MAX_PAYLOAD_SIZE, MSG_HANDOVER_COMMIT, MSG_PING, MessageType, Ping,
+    control_read_close_reason, control_write_close_reason,
+};
+use noxa_tlscert::{
+    Certificate as TlsCertificate, ensure as ensure_tls_cert, provider as tls_provider,
+};
+use noxa_traffic::CountedIo;
+use rustls::ServerConfig;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio_rustls::TlsAcceptor;
+
+use crate::budget::{PREAUTH_FRAME_LIMIT, PreauthPermit};
+use crate::hub::{
+    Client, DispatchError, LifecycleState, ROLE_WRITE_CEILING, TcpServer, new_client_id,
+    system_time_to_go,
+};
+
+/// Server ping cadence for standard clients (15 seconds).
+pub const SERVER_PING_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Server ping cadence for fast-heartbeat clients (3 seconds).
+pub const FAST_SERVER_PING_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Fast-heartbeat silence check interval (1 second).
+pub const FAST_HEARTBEAT_CHECK: Duration = Duration::from_secs(1);
+
+/// Tick gap indicating local process pause (GC/VM stall) — skips one round.
+pub const FAST_HEARTBEAT_STALL: Duration = Duration::from_secs(2);
+
+/// Ping write timeout (`pingWriteTimeout = roleWriteCeiling`).
+pub const PING_WRITE_TIMEOUT: Duration = ROLE_WRITE_CEILING;
+
+/// Error returned when an external control connection is rejected because the
+/// server is not running or pre-auth admission limits are full
+/// (`ErrConnectionRejected` in `external_conn.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionRejectedError;
+
+impl fmt::Display for ConnectionRejectedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("control connection rejected")
+    }
+}
+
+impl std::error::Error for ConnectionRejectedError {}
+
+/// Metadata describing a control connection admitted through
+/// [`TcpServer::serve_external_conn`].
+#[derive(Debug, Clone)]
+pub struct ExternalConnInfo {
+    pub remote_addr: String,
+    pub web_transport: bool,
+    pub web_origin: String,
+    pub transport_label: &'static str,
+}
+
+impl ExternalConnInfo {
+    #[must_use]
+    pub fn tcp(remote_addr: impl Into<String>) -> Self {
+        Self {
+            remote_addr: remote_addr.into(),
+            web_transport: false,
+            web_origin: String::new(),
+            transport_label: "tcp",
+        }
+    }
+
+    #[must_use]
+    pub fn web_socket(remote_addr: impl Into<String>, origin: impl Into<String>) -> Self {
+        Self {
+            remote_addr: remote_addr.into(),
+            web_transport: true,
+            web_origin: origin.into(),
+            transport_label: "ws",
+        }
+    }
+}
+
+/// Classifies a dispatch error into a bounded [`ControlCloseReason`]
+/// (`dispatchCloseReason` in `tcp.go`).
+#[must_use]
+pub fn dispatch_close_reason(err: &DispatchError) -> ControlCloseReason {
+    match err {
+        DispatchError::Write(fe) => control_write_close_reason(fe),
+        DispatchError::WriteTimeout => CONTROL_CLOSE_WRITE_TIMEOUT,
+        DispatchError::RefusedShuttingDown => CONTROL_CLOSE_SHUTDOWN,
+        DispatchError::IngressShieldRejected => CONTROL_CLOSE_PREAUTH_REJECTED,
+        DispatchError::HandoverUnavailable
+        | DispatchError::AuthBudgetExhausted
+        | DispatchError::Protocol(_) => CONTROL_CLOSE_PROTOCOL_ERROR,
+    }
+}
+
+// --- Async Frame I/O matching noxa-netproto wire format ---
+
+async fn read_full_async<R: AsyncRead + Unpin>(
+    r: &mut R,
+    mut buf: &mut [u8],
+    stage: &'static str,
+) -> Result<(), FrameError> {
+    let mut read_any = false;
+    while !buf.is_empty() {
+        match r.read(buf).await {
+            Ok(0) => {
+                return Err(if read_any {
+                    FrameError::UnexpectedEof { stage }
+                } else {
+                    FrameError::Eof { stage }
+                });
+            }
+            Ok(n) => {
+                read_any = true;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                return Err(FrameError::UnexpectedEof { stage });
+            }
+            Err(e) => return Err(FrameError::Io { stage, source: e }),
+        }
+    }
+    Ok(())
+}
+
+/// Reads a single control-channel frame asynchronously, enforcing both
+/// `MAX_FRAME_SIZE` and `limit` before allocating the payload buffer.
+pub async fn read_frame_limit_async<R: AsyncRead + Unpin>(
+    r: &mut R,
+    limit: u32,
+) -> Result<Frame, FrameError> {
+    let mut header = [0u8; 4];
+    read_full_async(r, &mut header, "reading length prefix").await?;
+    let length = u32::from_be_bytes(header);
+    if length < 2 {
+        return Err(FrameError::InvalidLength(length));
+    }
+    if length > MAX_FRAME_SIZE || length > limit {
+        return Err(FrameError::TooLarge);
+    }
+    let n = length as usize;
+    let payload_len = n - 2;
+    let mut type_bytes = [0u8; 2];
+    read_full_async(r, &mut type_bytes, "reading frame body").await?;
+    let msg_type = u16::from_be_bytes(type_bytes);
+    if payload_len == 0 {
+        return Ok(Frame::new(msg_type, Vec::new()));
+    }
+    let mut payload = vec![0u8; payload_len];
+    read_full_async(r, &mut payload, "reading frame body").await?;
+    Ok(Frame::new(msg_type, payload))
+}
+
+/// Writes a single control-channel frame asynchronously and flushes it.
+pub async fn write_frame_async<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    frame: &Frame,
+) -> Result<(), FrameError> {
+    if frame.payload.len() > MAX_PAYLOAD_SIZE {
+        return Err(FrameError::TooLarge);
+    }
+    let total = u32::try_from(2usize.saturating_add(frame.payload.len()))
+        .map_err(|_| FrameError::TooLarge)?;
+    let mut header = [0u8; 6];
+    header[..4].copy_from_slice(&total.to_be_bytes());
+    header[4..6].copy_from_slice(&frame.msg_type.to_be_bytes());
+    w.write_all(&header)
+        .await
+        .map_err(|source| FrameError::Io {
+            stage: "writing header",
+            source,
+        })?;
+    if !frame.payload.is_empty() {
+        w.write_all(&frame.payload)
+            .await
+            .map_err(|source| FrameError::Io {
+                stage: "writing payload",
+                source,
+            })?;
+    }
+    w.flush().await.map_err(|source| FrameError::Io {
+        stage: "flushing frame",
+        source,
+    })?;
+    Ok(())
+}
+
+/// Builds a TLS 1.3-only `rustls::ServerConfig` using `noxa_tlscert::provider()`
+/// (`aws-lc-rs`, zero `ring`).
+pub fn build_tls13_server_config(cert: &TlsCertificate) -> Result<Arc<ServerConfig>, String> {
+    let config = ServerConfig::builder_with_provider(Arc::new(tls_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("TLS 1.3 protocol setup: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(cert.chain.clone(), cert.key.clone_key())
+        .map_err(|e| format!("TLS certificate setup: {e}"))?;
+    Ok(Arc::new(config))
+}
+
+/// RAII guard decrementing `lifecycle.active_conns` when a connection exits.
+struct ActiveConnGuard {
+    server: Arc<TcpServer>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        let remaining = {
+            let mut lc = self
+                .server
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            lc.active_conns = lc.active_conns.saturating_sub(1);
+            lc.active_conns
+        };
+        if remaining == 0 {
+            self.server.conns_zero_notify.notify_waiters();
+        }
+    }
+}
+
+impl TcpServer {
+    /// Marks the server as running without binding a TCP listener — used when
+    /// serving only external connections (e.g. WebSocket or in-memory `duplex`
+    /// streams in tests).
+    pub fn mark_running_for_external(&self) {
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.state == LifecycleState::New {
+            lc.state = LifecycleState::Running;
+        }
+        self.started_flag.store(true, Ordering::Release);
+        self.started_notify.notify_waiters();
+    }
+
+    /// Binds the TCP control listener (with TLS 1.3 when `cfg.tls_enabled`),
+    /// accepts connections, enforces pre-auth admission limits, and runs until
+    /// [`Self::shutdown`] is called.
+    pub async fn start(self: &Arc<Self>) -> Result<(), String> {
+        let (tcp_addr, tls_enabled, tls_dir, tls_cert_file, tls_key_file, server_name) = {
+            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if lc.state != LifecycleState::New {
+                return Ok(());
+            }
+            lc.state = LifecycleState::Starting;
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.tcp_addr.clone(),
+                cfg.tls_enabled,
+                cfg.tls_dir.clone(),
+                cfg.tls_cert_file.clone(),
+                cfg.tls_key_file.clone(),
+                cfg.server_name.clone(),
+            )
+        };
+
+        let (tls_acceptor, tls_fingerprint) = if tls_enabled {
+            let existing = {
+                let lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                lc.tls_cert.clone().map(|c| (c, lc.tls_fingerprint.clone()))
+            };
+            let (cert, fp) = match existing {
+                Some(pair) => pair,
+                None => {
+                    let dir = tls_dir.clone();
+                    let cert_file = tls_cert_file.clone();
+                    let key_file = tls_key_file.clone();
+                    let sname = server_name.clone();
+                    let (ensured, fp) = tokio::task::spawn_blocking(move || {
+                        let cert_opt =
+                            (!cert_file.is_empty()).then_some(std::path::Path::new(&cert_file));
+                        let key_opt =
+                            (!key_file.is_empty()).then_some(std::path::Path::new(&key_file));
+                        ensure_tls_cert(
+                            std::path::Path::new(&dir),
+                            cert_opt,
+                            key_opt,
+                            &["localhost", &sname],
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("preparing control-channel TLS: {e}"))?
+                    .map_err(|e| format!("preparing control-channel TLS: {e}"))?;
+                    (Arc::new(ensured), fp)
+                }
+            };
+            let tls_cfg = build_tls13_server_config(&cert)?;
+            (Some(TlsAcceptor::from(tls_cfg)), fp)
+        } else {
+            (None, String::new())
+        };
+
+        let listener = TcpListener::bind(&tcp_addr)
+            .await
+            .map_err(|e| format!("tcp listen on {tcp_addr}: {e}"))?;
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|e| format!("tcp local addr: {e}"))?;
+
+        {
+            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if lc.state != LifecycleState::Starting || self.stop_flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            lc.state = LifecycleState::Running;
+            lc.local_addr = Some(bound_addr);
+            lc.tls_fingerprint = tls_fingerprint.clone();
+        }
+        self.started_flag.store(true, Ordering::Release);
+        self.started_notify.notify_waiters();
+
+        if tls_enabled {
+            tracing::info!(
+                addr = %bound_addr,
+                tls_fingerprint = %tls_fingerprint,
+                "TCP control listener started (TLS 1.3)"
+            );
+        } else {
+            tracing::info!(addr = %bound_addr, "TCP control listener started (plaintext!)");
+        }
+
+        loop {
+            if self.stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let accepted = tokio::select! {
+                _ = self.stop_notify.notified() => break,
+                res = listener.accept() => res,
+            };
+            let (tcp_stream, remote) = match accepted {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if self.stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    return Err(format!("tcp accept: {err}"));
+                }
+            };
+
+            let remote_str = remote.to_string();
+            let ip_key = source_address_key(&remote.ip().to_string());
+            let (permit, conn_guard) = match self.admit_connection(&ip_key, "tcp") {
+                Ok(pair) => pair,
+                Err(_) => {
+                    drop(tcp_stream);
+                    continue;
+                }
+            };
+
+            let srv = Arc::clone(self);
+            let acceptor = tls_acceptor.clone();
+            let traffic = self.deps.traffic.clone();
+            tokio::spawn(async move {
+                let counted = CountedIo::new(tcp_stream, traffic);
+                let info = ExternalConnInfo::tcp(remote_str);
+                if let Some(acceptor) = acceptor {
+                    // Bound the TLS handshake inside the pre-auth timeout.
+                    let handshake_timeout = srv.auth_timeout();
+                    match tokio::time::timeout(handshake_timeout, acceptor.accept(counted)).await {
+                        Ok(Ok(tls_stream)) => {
+                            srv.serve_admitted_stream(tls_stream, info, permit, conn_guard)
+                                .await;
+                        }
+                        Ok(Err(_)) => {
+                            srv.metrics_sink()
+                                .inc_control_disconnect("tcp", CONTROL_CLOSE_LOCAL.as_str());
+                            drop(permit);
+                            drop(conn_guard);
+                        }
+                        Err(_) => {
+                            srv.metrics_sink()
+                                .inc_control_disconnect("tcp", CONTROL_CLOSE_AUTH_TIMEOUT.as_str());
+                            drop(permit);
+                            drop(conn_guard);
+                        }
+                    }
+                } else {
+                    srv.serve_admitted_stream(counted, info, permit, conn_guard)
+                        .await;
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Admits and serves an external control stream (e.g., WebSocket from
+    /// `noxa-web`, or in-memory `tokio::io::duplex` stream) with identical
+    /// pre-auth admission limits, auth deadline, dispatch, and shutdown tracking
+    /// (`ServeExternalConn` in `external_conn.go`).
+    pub async fn serve_external_conn<S>(
+        self: &Arc<Self>,
+        stream: S,
+        info: ExternalConnInfo,
+    ) -> Result<(), ConnectionRejectedError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let ip_key = source_address_key(noxa_auth::host_only(&info.remote_addr));
+        let (permit, conn_guard) = self.admit_connection(&ip_key, info.transport_label)?;
+        let counted = CountedIo::new(stream, self.deps.traffic.clone());
+        self.serve_admitted_stream(counted, info, permit, conn_guard)
+            .await;
+        Ok(())
+    }
+
+    fn admit_connection(
+        self: &Arc<Self>,
+        ip_key: &str,
+        transport_label: &'static str,
+    ) -> Result<(PreauthPermit, ActiveConnGuard), ConnectionRejectedError> {
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.state != LifecycleState::Running || self.stop_flag.load(Ordering::Acquire) {
+            return Err(ConnectionRejectedError);
+        }
+        let Some(permit) = self.preauth.try_acquire(ip_key) else {
+            drop(lc);
+            self.metrics_sink()
+                .inc_control_disconnect(transport_label, CONTROL_CLOSE_PREAUTH_REJECTED.as_str());
+            return Err(ConnectionRejectedError);
+        };
+        lc.active_conns += 1;
+        drop(lc);
+        self.note_ingress_arrival(ip_key, system_time_to_go(SystemTime::now()));
+        self.metrics_sink().inc_tcp_connections();
+        Ok((
+            permit,
+            ActiveConnGuard {
+                server: Arc::clone(self),
+            },
+        ))
+    }
+
+    fn auth_timeout(&self) -> Duration {
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        if cfg.client_timeout_seconds > 0 && cfg.client_timeout_seconds < 10 {
+            Duration::from_secs(cfg.client_timeout_seconds as u64)
+        } else {
+            Duration::from_secs(10)
+        }
+    }
+
+    async fn serve_admitted_stream<S>(
+        self: &Arc<Self>,
+        stream: S,
+        info: ExternalConnInfo,
+        mut preauth_permit: PreauthPermit,
+        _conn_guard: ActiveConnGuard,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut reader, writer) = tokio::io::split(stream);
+        let client = Client::new(
+            new_client_id(),
+            info.remote_addr.clone(),
+            info.web_transport,
+            info.web_origin.clone(),
+            info.transport_label,
+            Some(Box::new(writer)),
+        );
+        self.register_client(&client);
+
+        let mut auth_deadline: Option<tokio::time::Instant> =
+            Some(tokio::time::Instant::now() + self.auth_timeout());
+        let mut pow_window_granted = false;
+        let mut standby_window_granted = false;
+
+        tracing::info!(
+            client_id = %client.id(),
+            remote = %info.remote_addr,
+            "client connected"
+        );
+
+        let ping_stop = Arc::new(Notify::new());
+        let ping_task = {
+            let srv = Arc::clone(self);
+            let client_ping = Arc::clone(&client);
+            let stop = Arc::clone(&ping_stop);
+            tokio::spawn(async move {
+                srv.ping_loop(client_ping, stop).await;
+            })
+        };
+
+        let close_reason: Option<ControlCloseReason>;
+
+        loop {
+            if self.stop_flag.load(Ordering::Acquire) {
+                close_reason = Some(CONTROL_CLOSE_SHUTDOWN);
+                break;
+            }
+            if client.is_closed() {
+                close_reason = Some(CONTROL_CLOSE_LOCAL);
+                break;
+            }
+
+            let limit = if client.is_authed() {
+                MAX_FRAME_SIZE
+            } else {
+                PREAUTH_FRAME_LIMIT
+            };
+
+            let read_res = match auth_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        _ = self.stop_notify.notified() => {
+                            close_reason = Some(CONTROL_CLOSE_SHUTDOWN);
+                            break;
+                        }
+                        _ = client.wait_closed() => {
+                            close_reason = Some(CONTROL_CLOSE_LOCAL);
+                            break;
+                        }
+                        res = tokio::time::timeout_at(deadline, read_frame_limit_async(&mut reader, limit)) => {
+                            match res {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    close_reason = Some(CONTROL_CLOSE_AUTH_TIMEOUT);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = self.stop_notify.notified() => {
+                            close_reason = Some(CONTROL_CLOSE_SHUTDOWN);
+                            break;
+                        }
+                        _ = client.wait_closed() => {
+                            close_reason = Some(CONTROL_CLOSE_LOCAL);
+                            break;
+                        }
+                        r = read_frame_limit_async(&mut reader, limit) => r,
+                    }
+                }
+            };
+
+            let frame = match read_res {
+                Ok(f) => f,
+                Err(err) => {
+                    let mut reason = control_read_close_reason(&err);
+                    if reason == CONTROL_CLOSE_READ_TIMEOUT && auth_deadline.is_some() {
+                        reason = CONTROL_CLOSE_AUTH_TIMEOUT;
+                    }
+                    close_reason = Some(reason);
+                    break;
+                }
+            };
+
+            client.note_read_wait();
+            client.note_received(frame.payload.len());
+
+            if auth_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                close_reason = Some(CONTROL_CLOSE_AUTH_TIMEOUT);
+                break;
+            }
+
+            if auth_deadline.is_some()
+                && MessageType(frame.msg_type) == MSG_HANDOVER_COMMIT
+                && client.in_handover_standby()
+            {
+                auth_deadline = Some(tokio::time::Instant::now() + self.handover_commit_window());
+            }
+
+            client.clear_read_wait();
+            let dispatch_res = match auth_deadline {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, self.dispatch(&client, &frame)).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            close_reason = Some(CONTROL_CLOSE_AUTH_TIMEOUT);
+                            break;
+                        }
+                    }
+                }
+                None => self.dispatch(&client, &frame).await,
+            };
+            client.note_read_wait();
+
+            if let Err(err) = dispatch_res {
+                close_reason = Some(dispatch_close_reason(&err));
+                tracing::warn!(
+                    client_id = %client.id(),
+                    msg_type = %MessageType(frame.msg_type),
+                    error = %err,
+                    "dispatch error"
+                );
+                break;
+            }
+
+            // First PoW challenge extends pre-auth deadline once.
+            if let Some(curr) = auth_deadline
+                && !pow_window_granted
+                && !client.is_authed()
+                && let Some(pow_dl) = client.pow_login_deadline()
+            {
+                let target_sys = UNIX_EPOCH
+                    + Duration::from_secs(u64::try_from(pow_dl.unix()).unwrap_or(0))
+                    + Duration::from_nanos(u64::try_from(pow_dl.nanosecond()).unwrap_or(0));
+                if let Ok(rem) = target_sys.duration_since(SystemTime::now()) {
+                    let next_dl = tokio::time::Instant::now() + rem;
+                    if next_dl > curr {
+                        auth_deadline = Some(next_dl);
+                        pow_window_granted = true;
+                    }
+                }
+            }
+
+            // Update handover standby extends pre-auth deadline to its standby window.
+            if auth_deadline.is_some()
+                && !standby_window_granted
+                && !client.is_authed()
+                && let Some(standby_dl) = client.handover_deadline()
+            {
+                let rem = standby_dl
+                    .duration_since(SystemTime::now())
+                    .unwrap_or(Duration::ZERO);
+                auth_deadline = Some(tokio::time::Instant::now() + rem);
+                standby_window_granted = true;
+            }
+
+            // Authentication completed: release pre-auth slot & clear auth deadline.
+            if auth_deadline.is_some() && client.is_authed() {
+                preauth_permit.release();
+                auth_deadline = None;
+            }
+        }
+
+        // Shutdown ping loop and close connection cleanly.
+        client.close_connection();
+        ping_stop.notify_waiters();
+        let _ = ping_task.await;
+
+        let final_reason = client
+            .close_cause()
+            .or(close_reason)
+            .unwrap_or(CONTROL_CLOSE_LOCAL);
+        client.set_read_close(final_reason);
+        self.metrics_sink()
+            .inc_control_disconnect(info.transport_label, final_reason.as_str());
+
+        if self.deps.authority.is_some() {
+            self.on_disconnect(&client).await;
+            self.unregister_client(&client);
+        } else {
+            self.unregister_client(&client);
+            self.on_disconnect(&client).await;
+        }
+        client.mark_gone();
+        preauth_permit.release();
+    }
+
+    async fn ping_loop(&self, client: Arc<Client>, stop: Arc<Notify>) {
+        let mut ticker = tokio::time::interval(FAST_HEARTBEAT_CHECK);
+        ticker.tick().await;
+        let mut last_ping = Instant::now();
+        let mut last_tick = last_ping;
+
+        loop {
+            tokio::select! {
+                _ = stop.notified() => return,
+                _ = self.stop_notify.notified() => return,
+                _ = client.wait_closed() => return,
+                _ = ticker.tick() => {}
+            }
+            if client.is_closed() || self.stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let now = Instant::now();
+            let stalled = now.saturating_duration_since(last_tick) > FAST_HEARTBEAT_STALL;
+            last_tick = now;
+
+            let timeout_secs = self
+                .cfg
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .client_timeout_seconds;
+
+            if !stalled
+                && timeout_secs > 0
+                && let Some(idle) = client.fast_heartbeat_lost()
+            {
+                client.mark_close_cause(CONTROL_CLOSE_SERVER_INACTIVITY);
+                tracing::info!(
+                    reason = CONTROL_CLOSE_SERVER_INACTIVITY.as_str(),
+                    idle_ms = idle.as_millis() as u64,
+                    fast_heartbeat = true,
+                    "control connection closed"
+                );
+                client.close_connection();
+                return;
+            }
+
+            let interval = if client.is_fast_heartbeat() {
+                FAST_SERVER_PING_INTERVAL
+            } else {
+                SERVER_PING_INTERVAL
+            };
+            if now.saturating_duration_since(last_ping) < interval {
+                continue;
+            }
+            last_ping = now;
+
+            if !stalled && timeout_secs > 0 {
+                let idle = SystemTime::now()
+                    .duration_since(client.last_activity())
+                    .unwrap_or(Duration::ZERO);
+                if idle > Duration::from_secs(timeout_secs as u64) {
+                    client.mark_close_cause(CONTROL_CLOSE_SERVER_INACTIVITY);
+                    tracing::info!(
+                        reason = CONTROL_CLOSE_SERVER_INACTIVITY.as_str(),
+                        idle_ms = idle.as_millis() as u64,
+                        timeout_seconds = timeout_secs,
+                        "control connection closed"
+                    );
+                    client.close_connection();
+                    return;
+                }
+            }
+
+            client.note_ping_sent();
+            let _ = self
+                .write_frame_with_ceiling(
+                    &client,
+                    &noxa_netproto::encode(MSG_PING, &Ping).expect("Ping encodes"),
+                    PING_WRITE_TIMEOUT,
+                )
+                .await;
+        }
+    }
+}

@@ -1,0 +1,1302 @@
+//! Unit, loopback TCP/TLS 1.3, loopback UDP, external stream, and live
+//! PostgreSQL 17 integration tests for `noxa-server` (Phase 6 Wave 6A).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use noxa_auth::{
+    ArgonParams, AuthService, Ban, LoginFailureLimiter, LoginFailureLimiterConfig, User,
+    generate_identity_key_pair, hash_password_with_params, sign_login_challenge,
+    unique_id_from_public_key,
+};
+use noxa_authorization::{Capability, RolePolicy};
+use noxa_broadcast::{Broadcaster, Observers};
+use noxa_channels::ChannelManager;
+use noxa_config::{Config, GoDuration, INGRESS_SHIELD_AUTO};
+use noxa_gocompat_time::Time;
+use noxa_metrics::Metrics;
+use noxa_netproto::{
+    AUTHORIZATION_MODEL_ROLES_V1, AuthChallenge, AuthResponse, AuthSignature, Authenticate,
+    BanList, BanListResponse, CLIENT_FEATURE_BOUND_LOGIN, CLIENT_FEATURE_GOODBYE,
+    CLIENT_FEATURE_RESUME, CONTROL_CLOSE_EOF, CONTROL_CLOSE_KICKED, CONTROL_CLOSE_READ_ERROR,
+    ChannelKey, ChannelSubscribe, DEPARTURE_CONNECTION_LOST, DEPARTURE_REPLACED,
+    DEPARTURE_UPDATING, DisplayNameSaved, DisplayNameSet, Frame, GOODBYE_REASON_UPDATE, Goodbye,
+    MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MSG_AUTH_SIGNATURE, MSG_AUTHENTICATE, MSG_BAN_LIST,
+    MSG_CHANNEL_KEY, MSG_CHANNEL_SUBSCRIBE, MSG_DISPLAY_NAME_SET, MSG_EVENT, MSG_GOODBYE,
+    MSG_HANDOVER_COMMIT, MSG_PING, MSG_POKE, MSG_PONG, MSG_SERVER_CONFIG_QUERY,
+    MSG_SERVER_CONFIG_SET, MSG_SERVER_INFO_QUERY, MSG_SERVER_INFO_RESPONSE, MSG_SET_STATUS,
+    MSG_SNAPSHOT, MSG_SUBSCRIPTION_STATE, MessageType, Ping, Poke, PokeAccepted, ServerConfig,
+    ServerConfigQuery, ServerInfoQuery, ServerInfoResponse, SubscriptionState, UDP_MSG_PING,
+    UDP_MSG_PONG, VoiceReceiverDiagnostics, VoiceTelemetry, WireEncode, decode, encode, solve_pow,
+};
+use noxa_olmdir::server_binding;
+use noxa_server::{
+    AuthBackend, AuthServiceBackend, BackendError, BanAdminStore, ChannelManagerBackend,
+    ChatKeySealer, ContextMutex, Deps, ExternalConnInfo, IngressShield, IpRateLimiter,
+    MAX_IP_RATE_BUCKETS, MAX_PREAUTH_PER_IP, PgStoreBackend, PokeTracker, PowState,
+    PreauthAdmission, PresenceTracker, ResumeParked, ResumeStore, ServerSettingsStore,
+    SessionRequestBudget, StaticRoleAuthority, TcpServer, UdpServer, VERIFIED_SECRETS_MAX,
+    VerifiedSecrets, ban_value_for, classify_departure_reason, dedupe_nickname_against, ewma_rtt,
+    goodbye_is_update, load_persisted_server_config, read_frame_limit_async, resume_binding,
+    shutdown_seconds, write_frame_async,
+};
+use noxa_state::{Channel, Manager as StateManager};
+use noxa_store::{BanRecord, Store};
+use noxa_tlscert::{ensure as ensure_tls_cert, provider as tls_provider};
+use noxa_traffic::Counter as TrafficCounter;
+use tokio::io::{AsyncRead, AsyncWrite, duplex};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio_rustls::TlsConnector;
+
+// --- Test Helpers & Fakes ---
+
+struct InMemoryAuth {
+    users: Mutex<HashMap<String, (User, String)>>, // unique_id -> (User, password)
+    pubkeys: Mutex<HashMap<String, String>>,       // public_key -> unique_id
+    bans: Mutex<Vec<Ban>>,
+}
+
+impl InMemoryAuth {
+    fn new() -> Self {
+        Self {
+            users: Mutex::new(HashMap::new()),
+            pubkeys: Mutex::new(HashMap::new()),
+            bans: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn add_user(&self, user: User, password: &str, pubkey: Option<&str>) {
+        if let Some(pk) = pubkey {
+            self.pubkeys
+                .lock()
+                .unwrap()
+                .insert(pk.to_string(), user.unique_id.clone());
+        }
+        self.users
+            .lock()
+            .unwrap()
+            .insert(user.unique_id.clone(), (user, password.to_string()));
+    }
+
+    fn add_ban(&self, ban: Ban) {
+        self.bans.lock().unwrap().push(ban);
+    }
+}
+
+#[async_trait]
+impl AuthBackend for InMemoryAuth {
+    async fn authenticate_identifier(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<Option<User>, BackendError> {
+        let users = self.users.lock().unwrap();
+        for (u, pw) in users.values() {
+            if u.nickname == identifier || u.unique_id == identifier {
+                return if pw == password {
+                    Ok(Some(u.clone()))
+                } else {
+                    Ok(None)
+                };
+            }
+        }
+        Err(BackendError::UserNotFound)
+    }
+
+    async fn authenticate_identity_challenge(
+        &self,
+        unique_id: &str,
+        server_binding: &str,
+        challenge: &[u8],
+        signature: &[u8],
+    ) -> Result<(String, bool), BackendError> {
+        let pk_opt = {
+            let pks = self.pubkeys.lock().unwrap();
+            pks.iter()
+                .find(|(_, uid)| uid.as_str() == unique_id)
+                .map(|(pk, _)| pk.clone())
+        };
+        let Some(pk) = pk_opt else {
+            return Err(BackendError::UserNotFound);
+        };
+        let ok =
+            noxa_auth::verify_login_challenge(&pk, server_binding, challenge, signature).is_ok();
+        Ok((pk, ok))
+    }
+
+    async fn lookup_user(&self, unique_id: &str) -> Result<User, BackendError> {
+        self.users
+            .lock()
+            .unwrap()
+            .get(unique_id)
+            .map(|(u, _)| u.clone())
+            .ok_or(BackendError::UserNotFound)
+    }
+
+    async fn lookup_user_by_public_key(&self, public_key: &str) -> Result<User, BackendError> {
+        let uid = self
+            .pubkeys
+            .lock()
+            .unwrap()
+            .get(public_key)
+            .cloned()
+            .ok_or(BackendError::UserNotFound)?;
+        self.lookup_user(&uid).await
+    }
+
+    async fn lookup_active_ban(
+        &self,
+        unique_id: &str,
+        ip: &str,
+    ) -> Result<Option<Ban>, BackendError> {
+        let bans = self.bans.lock().unwrap();
+        for b in bans.iter() {
+            if (b.ban_type == 0 && !ip.is_empty() && b.value == ip)
+                || (b.ban_type == 1 && !unique_id.is_empty() && b.value == unique_id)
+            {
+                return Ok(Some(b.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn bind_public_key(
+        &self,
+        _user_id: i64,
+        _public_key: &str,
+        _proven: bool,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn set_e2e_public_key(
+        &self,
+        _user_id: i64,
+        _public_key: &str,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn get_e2e_public_key(&self, _unique_id: &str) -> Result<String, BackendError> {
+        Ok(String::new())
+    }
+}
+
+struct InMemorySettings {
+    values: Mutex<HashMap<String, (String, u32)>>,
+}
+
+impl InMemorySettings {
+    fn new() -> Self {
+        Self {
+            values: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ServerSettingsStore for InMemorySettings {
+    async fn get_plain_server_settings(
+        &self,
+        keys: &[&str],
+    ) -> Result<HashMap<String, String>, BackendError> {
+        let map = self.values.lock().unwrap();
+        let mut out = HashMap::new();
+        for &k in keys {
+            if let Some((val, key_id)) = map.get(k)
+                && *key_id == 0
+            {
+                out.insert(k.to_string(), val.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn set_server_settings(
+        &self,
+        values: &HashMap<String, String>,
+        key_id: u32,
+    ) -> Result<(), BackendError> {
+        let mut map = self.values.lock().unwrap();
+        for (k, v) in values {
+            map.insert(k.clone(), (v.clone(), key_id));
+        }
+        Ok(())
+    }
+
+    async fn get_server_setting(&self, key: &str) -> Result<(String, u32), BackendError> {
+        Ok(self
+            .values
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), 0)))
+    }
+
+    async fn set_server_setting(
+        &self,
+        key: &str,
+        value: &str,
+        key_id: u32,
+    ) -> Result<(), BackendError> {
+        self.values
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), (value.to_string(), key_id));
+        Ok(())
+    }
+}
+
+struct FakeChatKeySealer;
+
+#[async_trait]
+impl ChatKeySealer for FakeChatKeySealer {
+    fn configured(&self) -> bool {
+        true
+    }
+
+    async fn seal_current_for(
+        &self,
+        scope: i64,
+        _x25519_public_key: &str,
+    ) -> Result<Option<ChannelKey>, BackendError> {
+        Ok(Some(ChannelKey {
+            channel_id: scope,
+            key_id: 1,
+            sealed_key: "sealed-test-key".to_string(),
+        }))
+    }
+
+    async fn rotate_scope_key(&self, _scope: i64) {}
+}
+
+struct FakeBanAdmin(Vec<BanRecord>);
+
+#[async_trait]
+impl BanAdminStore for FakeBanAdmin {
+    async fn ban_issuer(&self, _id: i64) -> Result<Option<i64>, BackendError> {
+        Ok(None)
+    }
+
+    async fn list_bans(&self) -> Result<Vec<BanRecord>, BackendError> {
+        Ok(self.0.clone())
+    }
+
+    async fn delete_ban(&self, _id: i64) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
+async fn send_msg<W: AsyncWrite + Unpin, T: WireEncode>(w: &mut W, mt: MessageType, msg: &T) {
+    let frame = encode(mt, msg).expect("encode");
+    write_frame_async(w, &frame).await.expect("write");
+}
+
+async fn recv_frame<R: AsyncRead + Unpin>(r: &mut R) -> Frame {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame_limit_async(r, noxa_netproto::MAX_FRAME_SIZE),
+    )
+    .await
+    .expect("read timeout")
+    .expect("read frame")
+}
+
+async fn recv_reply<R: AsyncRead + Unpin>(r: &mut R) -> Frame {
+    loop {
+        let f = recv_frame(r).await;
+        let mt = MessageType(f.msg_type);
+        if mt != MSG_SNAPSHOT && mt != MSG_EVENT {
+            return f;
+        }
+    }
+}
+
+// --- Unit Tests ---
+
+#[tokio::test]
+async fn context_mutex_timeout_and_raii_release() {
+    let mu = Arc::new(ContextMutex::new());
+    let g1 = mu.try_lock().expect("initial try_lock");
+    assert!(mu.try_lock().is_none());
+    assert!(mu.lock_timeout(Duration::from_millis(20)).await.is_none());
+    drop(g1);
+    let _g2 = mu
+        .lock_timeout(Duration::from_millis(100))
+        .await
+        .expect("re-acquired after drop");
+}
+
+#[test]
+fn verified_secrets_hmac_cache_and_rollover() {
+    let cache = VerifiedSecrets::new();
+    assert!(!cache.known("hash1", "secret1"));
+    cache.remember("hash1", "secret1");
+    assert!(cache.known("hash1", "secret1"));
+    assert!(!cache.known("hash1", "wrong"));
+    assert!(!cache.known("hash2", "secret1"));
+
+    for i in 0..VERIFIED_SECRETS_MAX {
+        cache.remember("h", &format!("s-{i}"));
+    }
+    assert!(cache.len() <= VERIFIED_SECRETS_MAX);
+}
+
+#[test]
+fn preauth_admission_enforces_caps_and_raii_release() {
+    let adm = Arc::new(PreauthAdmission::new(20, MAX_PREAUTH_PER_IP));
+    let mut permits = Vec::new();
+    for _ in 0..MAX_PREAUTH_PER_IP {
+        permits.push(adm.try_acquire("192.0.2.1").expect("within per-ip cap"));
+    }
+    assert!(adm.try_acquire("192.0.2.1").is_none());
+    assert_eq!(adm.count_for("192.0.2.1"), MAX_PREAUTH_PER_IP);
+    assert_eq!(adm.total(), MAX_PREAUTH_PER_IP);
+
+    // Other IP still allowed until global cap (20)
+    let mut other = Vec::new();
+    for _ in 0..4 {
+        other.push(adm.try_acquire("192.0.2.2").expect("within global cap"));
+    }
+    assert!(adm.try_acquire("192.0.2.3").is_none());
+
+    // Explicit release is idempotent and frees slot immediately
+    permits[0].release();
+    permits[0].release();
+    assert_eq!(adm.count_for("192.0.2.1"), MAX_PREAUTH_PER_IP - 1);
+    drop(permits);
+    drop(other);
+    assert_eq!(adm.total(), 0);
+}
+
+#[test]
+fn session_request_budget_all_classes_and_refill() {
+    let budget = SessionRequestBudget::new();
+    let t0 = Time::from_unix(1_700_000_000, 0);
+    // Class 5 (SetStatus): burst 5, rate 0.5/s
+    for _ in 0..5 {
+        assert!(budget.allow(MSG_SET_STATUS, t0));
+    }
+    assert!(!budget.allow(MSG_SET_STATUS, t0));
+    // Ping is exempt
+    for _ in 0..50 {
+        assert!(budget.allow(MSG_PING, t0));
+    }
+    // After 2 seconds (+1.0 token at 0.5/s), one more SetStatus succeeds
+    assert!(budget.allow(MSG_SET_STATUS, t0.add(2_000_000_000)));
+    assert!(!budget.allow(MSG_SET_STATUS, t0.add(2_000_000_000)));
+}
+
+#[test]
+fn ingress_shield_surge_detection_and_pow_single_use() {
+    let shield = IngressShield::new();
+    let mut cfg = Config::default();
+    cfg.ingress_shield = INGRESS_SHIELD_AUTO.to_string();
+    cfg.ingress_shield_arrivals = 4;
+    cfg.ingress_shield_distinct_ips = 3;
+    cfg.ingress_shield_hold = GoDuration::from_secs(30);
+    cfg.ingress_shield_difficulty = 12;
+    let settings = cfg.ingress_shield_settings();
+
+    let t0 = Time::from_unix(1_700_000_000, 0);
+    assert!(shield.note_arrival("10.0.0.1", t0, &settings).is_empty());
+    assert!(
+        shield
+            .note_arrival("10.0.0.1", t0.add(100_000_000), &settings)
+            .is_empty()
+    );
+    assert!(
+        shield
+            .note_arrival("10.0.0.2", t0.add(200_000_000), &settings)
+            .is_empty()
+    );
+    let raised = shield.note_arrival("10.0.0.3", t0.add(300_000_000), &settings);
+    assert_eq!(raised.len(), 1);
+    assert!(raised[0].active);
+    assert_eq!(raised[0].cause, "surge");
+
+    // Still active during hold, lowers after 30s
+    assert!(shield.active(t0.add(10_000_000_000), &settings).0);
+    let (active_after, tr) = shield.active(t0.add(31_000_000_000), &settings);
+    assert!(!active_after);
+    assert_eq!(tr.unwrap().cause, "expired");
+
+    // PoW challenge single-use & expiry
+    let mut pow = PowState::default();
+    let ch = pow.issue(12, t0).unwrap();
+    let nonce = solve_pow(&ch, || false).unwrap();
+    assert!(pow.consume(&ch.prefix, nonce, t0.add(1_000_000_000)));
+    assert!(pow.passed);
+    // Consuming a second time fails (prefix spent)
+    assert!(!pow.consume(&ch.prefix, nonce, t0.add(2_000_000_000)));
+}
+
+#[test]
+fn udp_rate_limiter_overflow_bucket_and_sweep() {
+    let limiter = IpRateLimiter::new(10, 2).unwrap();
+    let t0 = Time::from_unix(1_700_000_000, 0);
+    assert!(limiter.allow("192.0.2.1", t0));
+    assert!(limiter.allow("192.0.2.1", t0));
+    assert!(!limiter.allow("192.0.2.1", t0));
+    // After 100ms (+1 token at 10 pps)
+    assert!(limiter.allow("192.0.2.1", t0.add(100_000_000)));
+
+    // Sweep evicts buckets idle > 2 min
+    limiter.sweep(t0.add(121_000_000_000));
+    assert_eq!(limiter.bucket_count(), 0);
+
+    // Fill to MAX_IP_RATE_BUCKETS -> extra IPs share overflow bucket instead of growing map
+    for i in 0..MAX_IP_RATE_BUCKETS {
+        let _ = limiter.allow(&format!("ip-{i}"), t0);
+    }
+    assert_eq!(limiter.bucket_count(), MAX_IP_RATE_BUCKETS);
+    assert!(limiter.allow("overflow-1", t0));
+    assert_eq!(limiter.bucket_count(), MAX_IP_RATE_BUCKETS);
+}
+
+#[test]
+fn presence_poke_dedupe_rtt_and_departure_helpers() {
+    let pokes = PokeTracker::new();
+    let t0 = Time::from_unix(1_700_000_000, 0);
+    assert!(pokes.allow("a->b", t0));
+    assert!(!pokes.allow("a->b", t0.add(1_000_000_000)));
+    assert!(pokes.allow("a->b", t0.add(3_000_000_000)));
+
+    let taken: HashSet<String> = ["Alice".into(), "Alice#2".into(), "Alice#M1".into()]
+        .into_iter()
+        .collect();
+    assert_eq!(dedupe_nickname_against("Alice", false, &taken), "Alice#3");
+    assert_eq!(dedupe_nickname_against("Alice", true, &taken), "Alice#M2");
+    assert_eq!(
+        dedupe_nickname_against("Alice#M1", true, &taken),
+        "Alice#M2"
+    );
+
+    assert_eq!(ewma_rtt(0, 80, false), 80);
+    assert_eq!(ewma_rtt(80, 160, true), 90);
+    assert_eq!(shutdown_seconds(Duration::from_millis(1)), 1);
+    assert_eq!(shutdown_seconds(Duration::from_millis(1000)), 1);
+    assert_eq!(shutdown_seconds(Duration::from_millis(1001)), 2);
+
+    assert!(goodbye_is_update(
+        format!(r#"{{"reason":"{GOODBYE_REASON_UPDATE}"}}"#).as_bytes()
+    ));
+    assert!(!goodbye_is_update(b"{}"));
+
+    assert_eq!(
+        classify_departure_reason(true, false, false, false, None, None),
+        DEPARTURE_REPLACED
+    );
+    assert_eq!(
+        classify_departure_reason(false, true, true, true, None, None),
+        DEPARTURE_UPDATING
+    );
+    assert_eq!(
+        classify_departure_reason(false, true, false, true, None, None),
+        ""
+    );
+    assert_eq!(
+        classify_departure_reason(false, false, false, true, Some(CONTROL_CLOSE_EOF), None),
+        DEPARTURE_CONNECTION_LOST
+    );
+    assert_eq!(
+        classify_departure_reason(false, false, false, false, Some(CONTROL_CLOSE_EOF), None),
+        ""
+    );
+    assert_eq!(
+        classify_departure_reason(
+            false,
+            false,
+            false,
+            false,
+            Some(CONTROL_CLOSE_READ_ERROR),
+            None
+        ),
+        DEPARTURE_CONNECTION_LOST
+    );
+    assert_eq!(
+        classify_departure_reason(
+            false,
+            false,
+            false,
+            true,
+            Some(CONTROL_CLOSE_EOF),
+            Some(CONTROL_CLOSE_KICKED)
+        ),
+        ""
+    );
+
+    let ban_ip = BanRecord {
+        id: 1,
+        ban_type: 0,
+        value: "203.0.113.5".into(),
+        reason: "spam".into(),
+        banned_by: "admin".into(),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        expires_at: None,
+    };
+    assert_eq!(ban_value_for(&ban_ip, false), "hidden");
+    assert_eq!(ban_value_for(&ban_ip, true), "203.0.113.5");
+}
+
+#[test]
+fn presence_tracker_reconnect_and_update_ghosts() {
+    let pt = PresenceTracker::new();
+    let t0 = Time::from_unix(1_700_000_000, 0);
+    pt.note_departure("c1", "uid1|dev1", DEPARTURE_CONNECTION_LOST, 10, false, t0);
+    assert!(pt.note_join("c2", "uid1|dev1", false, t0.add(5_000_000_000)));
+    // Second join is not a reconnect (lost cue consumed)
+    assert!(!pt.note_join("c3", "uid1|dev1", false, t0.add(6_000_000_000)));
+
+    // Updating ghost + quiet return
+    let ghost = noxa_broadcast::ClientInfo {
+        client_id: "c4".into(),
+        unique_id: "uid2".into(),
+        nickname: "Bob".into(),
+        channel_id: 0,
+        ..Default::default()
+    };
+    pt.note_updating("uid2|dev2", ghost, DEPARTURE_UPDATING, false, t0);
+    let mut snap = noxa_broadcast::TreeSnapshot::default();
+    pt.decorate(&mut snap, |_| true, "other|dev", t0.add(1_000_000_000));
+    assert_eq!(snap.unassigned_clients.len(), 1);
+    assert!(snap.unassigned_clients[0].updating);
+    assert!(pt.note_return("c5", "uid2|dev2", t0.add(2_000_000_000)));
+}
+
+#[test]
+fn resume_store_lifecycle_and_binding() {
+    assert_eq!(resume_binding("guest:abcd", ""), "guest:");
+    assert_eq!(resume_binding("uid1", "pk1"), "uid1|pk1");
+
+    let store = ResumeStore::new();
+    let t0 = Time::from_unix(1_700_000_000, 0);
+    let now = Arc::new(Mutex::new(t0));
+    let now_clone = Arc::clone(&now);
+    store.set_clock(Some(Arc::new(move || *now_clone.lock().unwrap())));
+
+    let client = noxa_server::Client::new(
+        "c-1".into(),
+        "127.0.0.1:4000".into(),
+        false,
+        String::new(),
+        "tcp",
+        None,
+    );
+    let token = store.issue(&client, "uid1", "uid1|pk1");
+    assert!(!token.is_empty());
+
+    // Wrong binding leaves token untouched
+    assert!(store.claim(&token, "uid1|wrong").is_none());
+    assert_eq!(store.len(), 1);
+
+    // Park and claim within grace window
+    let parked = ResumeParked {
+        client_id: "c-1".into(),
+        unique_id: "uid1".into(),
+        channel_id: 5,
+        channel_password: String::new(),
+        self_muted: true,
+        self_deafened: false,
+        server_muted: false,
+        server_deafened: false,
+        status: "away".into(),
+        status_message: "brb".into(),
+        watching: Vec::new(),
+        watchers: Vec::new(),
+        silent: false,
+    };
+    assert!(store.park(&client, parked, t0));
+    let (cid, owner) = store.claim(&token, "uid1|pk1").expect("claim");
+    assert_eq!(cid, "c-1");
+    assert!(Arc::ptr_eq(&owner, &client));
+    let entry = store.take_parked(&cid).expect("take_parked");
+    assert_eq!(entry.parked.as_ref().unwrap().channel_id, 5);
+    assert_eq!(store.len(), 0);
+
+    // Reinstate works while within grace window
+    store.reinstate(entry);
+    assert_eq!(store.len(), 1);
+    // Past grace window -> claim fails and evicts
+    *now.lock().unwrap() = t0.add(130_000_000_000);
+    assert!(store.claim(&token, "uid1|pk1").is_none());
+    assert_eq!(store.len(), 0);
+}
+
+// --- End-to-End Loopback Control Tests ---
+
+#[tokio::test]
+async fn live_tls13_loopback_ed25519_identity_auth_and_shutdown() {
+    let tmp = std::env::temp_dir().join(format!("noxa-server-tls-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (cert, fingerprint) = ensure_tls_cert(&tmp, None, None, &["localhost"]).expect("tls cert");
+    let cert_chain = cert.chain.clone();
+
+    let (pub_pem, priv_pem) = generate_identity_key_pair().expect("ed25519 keypair");
+    let uid = unique_id_from_public_key(&pub_pem).expect("uid");
+    let auth = Arc::new(InMemoryAuth::new());
+    auth.add_user(
+        User {
+            id: 42,
+            unique_id: uid.clone(),
+            nickname: "alice".into(),
+            display_name: "Alice".into(),
+            is_bot: true,
+        },
+        "secret-password",
+        Some(&pub_pem),
+    );
+
+    let sm = Arc::new(StateManager::new());
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let traffic = Arc::new(TrafficCounter::new());
+    let metrics = Arc::new(Metrics::new());
+
+    let mut cfg = Config::default();
+    cfg.tcp_addr = "127.0.0.1:0".to_string();
+    cfg.tls_enabled = true;
+    cfg.quic_enabled = false;
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(bc),
+            authority: Some(Arc::new(StaticRoleAuthority::with_everyone_caps(
+                42,
+                &[Capability::VIEW_CHANNEL, Capability::CONNECT],
+            ))),
+            traffic: Some(Arc::clone(&traffic)),
+            metrics: Some(metrics),
+            ..Deps::default()
+        },
+    );
+    srv.use_tls_material(cert, fingerprint.clone());
+
+    let srv_run = Arc::clone(&srv);
+    let server_task = tokio::spawn(async move { srv_run.start().await });
+    srv.wait_started().await;
+    let addr = srv.local_addr().expect("bound addr");
+    assert_eq!(srv.tls_fingerprint(), fingerprint);
+
+    // Connect with TLS 1.3 using aws-lc-rs provider trusting the self-signed leaf
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_chain[0].clone()).expect("add root");
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+    let tcp = TcpStream::connect(addr).await.expect("tcp connect");
+    let mut tls = connector
+        .connect(
+            rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+            tcp,
+        )
+        .await
+        .expect("tls 1.3 handshake");
+
+    // Step 1: Request Ed25519 challenge with login-bound-v2
+    send_msg(
+        &mut tls,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".to_string(),
+            client_features: vec![
+                CLIENT_FEATURE_BOUND_LOGIN.to_string(),
+                CLIENT_FEATURE_GOODBYE.to_string(),
+                CLIENT_FEATURE_RESUME.to_string(),
+            ],
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.to_string()],
+            username: uid.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let ch_frame = recv_frame(&mut tls).await;
+    assert_eq!(MessageType(ch_frame.msg_type), MSG_AUTH_CHALLENGE);
+    let ch = decode::<AuthChallenge>(Some(&ch_frame)).unwrap();
+
+    // Step 2: Sign server-bound challenge and authenticate
+    let binding = server_binding(&fingerprint).unwrap();
+    let sig = sign_login_challenge(&priv_pem, &binding, &ch.challenge).expect("sign");
+    send_msg(
+        &mut tls,
+        MSG_AUTH_SIGNATURE,
+        &AuthSignature {
+            unique_id: uid.clone(),
+            signature: sig.to_vec(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let resp_frame = recv_frame(&mut tls).await;
+    assert_eq!(MessageType(resp_frame.msg_type), MSG_AUTH_RESPONSE);
+    let resp = decode::<AuthResponse>(Some(&resp_frame)).unwrap();
+    assert!(resp.ok, "unexpected rejection: {}", resp.reason);
+    assert_eq!(resp.unique_id, uid);
+    assert_eq!(resp.nickname, "Alice");
+    assert!(!resp.guest);
+    assert!(!resp.resume_token.is_empty());
+    assert_eq!(resp.tls_fingerprint, fingerprint);
+
+    // Drain initial Snapshot + SubscriptionState
+    let snap_frame = recv_frame(&mut tls).await;
+    assert_eq!(MessageType(snap_frame.msg_type), MSG_SNAPSHOT);
+    let sub_frame = recv_frame(&mut tls).await;
+    assert_eq!(MessageType(sub_frame.msg_type), MSG_SUBSCRIPTION_STATE);
+
+    // Bot flag propagated into state::Manager
+    let state_client = sm.get_client(&resp.client_id).expect("in state");
+    assert!(state_client.is_bot);
+
+    // Ping/Pong & ServerInfoQuery
+    send_msg(&mut tls, MSG_PING, &Ping).await;
+    assert_eq!(MessageType(recv_reply(&mut tls).await.msg_type), MSG_PONG);
+
+    send_msg(&mut tls, MSG_SERVER_INFO_QUERY, &ServerInfoQuery).await;
+    let info_frame = recv_reply(&mut tls).await;
+    assert_eq!(MessageType(info_frame.msg_type), MSG_SERVER_INFO_RESPONSE);
+    let info = decode::<ServerInfoResponse>(Some(&info_frame)).unwrap();
+    assert_eq!(info.clients_online, 1);
+    assert!(info.overview.is_some());
+
+    // Traffic counter recorded non-zero bytes
+    let counts = traffic.snapshot();
+    assert!(counts.in_bytes > 0 && counts.out_bytes > 0);
+
+    // Graceful shutdown closes cleanly without hanging
+    drop(tls);
+    srv.shutdown(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+    server_task.await.unwrap().expect("server exited cleanly");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn password_auth_subscriptions_pokes_config_banlist_and_resume_handover() {
+    let auth = Arc::new(InMemoryAuth::new());
+    auth.add_user(
+        User {
+            id: 1,
+            unique_id: "uid-admin".into(),
+            nickname: "admin".into(),
+            display_name: "Admin".into(),
+            is_bot: false,
+        },
+        "admin-secret",
+        None,
+    );
+    auth.add_user(
+        User {
+            id: 2,
+            unique_id: "uid-bob".into(),
+            nickname: "bob".into(),
+            display_name: "Bob".into(),
+            is_bot: false,
+        },
+        "bob-secret",
+        None,
+    );
+    auth.add_ban(Ban {
+        id: 99,
+        ban_type: 0,
+        value: "198.51.100.99".into(),
+        reason: "abusive ip".into(),
+        expires_at: None,
+    });
+
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 10,
+        name: "General".into(),
+        ..Default::default()
+    });
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let settings = Arc::new(InMemorySettings::new());
+    let ban_admin = Arc::new(FakeBanAdmin(vec![BanRecord {
+        id: 7,
+        ban_type: 0,
+        value: "203.0.113.77".into(),
+        reason: "flood".into(),
+        banned_by: "admin".into(),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        expires_at: None,
+    }]));
+
+    let server_pw_hash = hash_password_with_params(
+        "global-pass",
+        ArgonParams {
+            time: 1,
+            memory: 64,
+            threads: 1,
+            key_len: 32,
+            salt_len: 16,
+        },
+    )
+    .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+    cfg.max_clients = 50;
+
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(bc),
+            settings: Some(settings),
+            ban_admin: Some(ban_admin),
+            chat_key_sealer: Some(Arc::new(FakeChatKeySealer)),
+            authority: Some(Arc::new(StaticRoleAuthority::new(RolePolicy {
+                revision: 1,
+                owner_id: 1,
+                everyone_id: 1,
+                roles: vec![noxa_authorization::Role {
+                    id: 1,
+                    name: "@everyone".into(),
+                    permissions: vec![
+                        Capability::VIEW_CHANNEL,
+                        Capability::CONNECT,
+                        Capability::POKE_MEMBERS,
+                    ],
+                    ..Default::default()
+                }],
+                channels: vec![noxa_authorization::ChannelPolicy {
+                    channel_id: 10,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))),
+            server_password_hash: server_pw_hash,
+            login_limiter: Some(LoginFailureLimiter::new(
+                LoginFailureLimiterConfig::default(),
+            )),
+            ..Deps::default()
+        },
+    );
+    srv.mark_running_for_external();
+
+    // 1. IP-banned client rejected immediately before password check
+    {
+        let (mut cli, srv_conn) = duplex(16384);
+        let s = Arc::clone(&srv);
+        let h = tokio::spawn(async move {
+            let _ = s
+                .serve_external_conn(srv_conn, ExternalConnInfo::tcp("198.51.100.99:4000"))
+                .await;
+        });
+        send_msg(
+            &mut cli,
+            MSG_AUTHENTICATE,
+            &Authenticate {
+                client_version: "0.7.1".into(),
+                authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+                username: "admin".into(),
+                password: "admin-secret".into(),
+                server_password: "global-pass".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let resp = decode::<AuthResponse>(Some(&recv_frame(&mut cli).await)).unwrap();
+        assert!(!resp.ok);
+        assert_eq!(resp.reason, "banned: abusive ip");
+        drop(cli);
+        let _ = h.await;
+    }
+
+    // 2. Admin password login + X25519 key + resume feature
+    let (mut admin_cli, admin_srv) = duplex(65536);
+    let s1 = Arc::clone(&srv);
+    let admin_task = tokio::spawn(async move {
+        let _ = s1
+            .serve_external_conn(admin_srv, ExternalConnInfo::tcp("192.0.2.1:5000"))
+            .await;
+    });
+    send_msg(
+        &mut admin_cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            client_features: vec![CLIENT_FEATURE_GOODBYE.into(), CLIENT_FEATURE_RESUME.into()],
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "admin".into(),
+            password: "admin-secret".into(),
+            server_password: "global-pass".into(),
+            x25519_public_key: "x25519-admin-key".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let admin_auth = decode::<AuthResponse>(Some(&recv_frame(&mut admin_cli).await)).unwrap();
+    assert!(admin_auth.ok, "admin auth failed: {}", admin_auth.reason);
+    let _ = recv_frame(&mut admin_cli).await; // Snapshot
+    let _ = recv_frame(&mut admin_cli).await; // SubscriptionState
+
+    // 3. Subscribe to channel 10 -> receives ChannelKey + SubscriptionState([10])
+    send_msg(
+        &mut admin_cli,
+        MSG_CHANNEL_SUBSCRIBE,
+        &ChannelSubscribe {
+            channel_ids: vec![10],
+            subscribe: true,
+        },
+    )
+    .await;
+    let key_frame = recv_reply(&mut admin_cli).await;
+    assert_eq!(MessageType(key_frame.msg_type), MSG_CHANNEL_KEY);
+    let sub_frame = recv_reply(&mut admin_cli).await;
+    assert_eq!(MessageType(sub_frame.msg_type), MSG_SUBSCRIPTION_STATE);
+    let sub_state = decode::<SubscriptionState>(Some(&sub_frame)).unwrap();
+    assert_eq!(sub_state.channel_ids, vec![10]);
+
+    // Unsubscribe from channel 10 -> empty subscription state
+    send_msg(
+        &mut admin_cli,
+        MSG_CHANNEL_SUBSCRIBE,
+        &ChannelSubscribe {
+            channel_ids: vec![10],
+            subscribe: false,
+        },
+    )
+    .await;
+    let sub_after = decode::<SubscriptionState>(Some(&recv_reply(&mut admin_cli).await)).unwrap();
+    assert!(sub_after.channel_ids.is_empty());
+
+    // 4. ServerConfigQuery + ServerConfigSet + BanList (owner sees raw IP)
+    send_msg(&mut admin_cli, MSG_SERVER_CONFIG_QUERY, &ServerConfigQuery).await;
+    let cfg_resp = decode::<ServerConfig>(Some(&recv_reply(&mut admin_cli).await)).unwrap();
+    assert_eq!(cfg_resp.max_clients, 50);
+
+    send_msg(
+        &mut admin_cli,
+        MSG_SERVER_CONFIG_SET,
+        &ServerConfig {
+            max_clients: 200,
+            client_timeout_seconds: 120,
+            opus_bitrate: 48_000,
+            opus_fec: true,
+            opus_dtx: true,
+            opus_stereo: true,
+            media_limits_management: false,
+        },
+    )
+    .await;
+    let cfg_saved = decode::<ServerConfig>(Some(&recv_reply(&mut admin_cli).await)).unwrap();
+    assert_eq!(cfg_saved.max_clients, 200);
+    assert_eq!(srv.effective_max_clients().await, 200);
+
+    send_msg(&mut admin_cli, MSG_BAN_LIST, &BanList).await;
+    let bans = decode::<BanListResponse>(Some(&recv_reply(&mut admin_cli).await)).unwrap();
+    assert_eq!(bans.bans.len(), 1);
+    assert_eq!(bans.bans[0].value, "203.0.113.77");
+
+    // 5. Bob logs in (reuses verifiedSecrets cache for "global-pass") & pokes Admin
+    let (mut bob_cli, bob_srv) = duplex(65536);
+    let s2 = Arc::clone(&srv);
+    let bob_task = tokio::spawn(async move {
+        let _ = s2
+            .serve_external_conn(bob_srv, ExternalConnInfo::tcp("192.0.2.2:5001"))
+            .await;
+    });
+    send_msg(
+        &mut bob_cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "bob".into(),
+            password: "bob-secret".into(),
+            server_password: "global-pass".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let bob_auth = decode::<AuthResponse>(Some(&recv_frame(&mut bob_cli).await)).unwrap();
+    assert!(bob_auth.ok);
+    let _ = recv_frame(&mut bob_cli).await; // Snapshot
+    let _ = recv_frame(&mut bob_cli).await; // SubscriptionState
+
+    send_msg(
+        &mut bob_cli,
+        MSG_POKE,
+        &Poke {
+            ack_requested: true,
+            client_id: admin_auth.client_id.clone(),
+            message: "hey!".into(),
+        },
+    )
+    .await;
+    let poke_ack = decode::<PokeAccepted>(Some(&recv_reply(&mut bob_cli).await)).unwrap();
+    assert_eq!(poke_ack.client_id, admin_auth.client_id);
+
+    // 6. Update handover standby + commit transfers Admin's client_id seamlessly!
+    let (mut standby_cli, standby_srv) = duplex(65536);
+    let s3 = Arc::clone(&srv);
+    let standby_task = tokio::spawn(async move {
+        let _ = s3
+            .serve_external_conn(standby_srv, ExternalConnInfo::tcp("192.0.2.1:5002"))
+            .await;
+    });
+    send_msg(
+        &mut standby_cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            client_features: vec![CLIENT_FEATURE_RESUME.into()],
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "admin".into(),
+            password: "admin-secret".into(),
+            server_password: "global-pass".into(),
+            resume_token: admin_auth.resume_token.clone(),
+            handover: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let standby_resp = decode::<AuthResponse>(Some(&recv_frame(&mut standby_cli).await)).unwrap();
+    assert!(standby_resp.ok && standby_resp.standby);
+    assert_eq!(standby_resp.client_id, admin_auth.client_id);
+
+    // Commit handover -> closes old admin_cli and continues under same client_id!
+    send_msg(&mut standby_cli, MSG_HANDOVER_COMMIT, &Ping).await;
+    let commit_resp = decode::<AuthResponse>(Some(&recv_frame(&mut standby_cli).await)).unwrap();
+    assert!(commit_resp.ok && commit_resp.resumed && !commit_resp.standby);
+    assert_eq!(commit_resp.client_id, admin_auth.client_id);
+    assert_eq!(commit_resp.resume_token, admin_auth.resume_token);
+
+    // 7. Server overview aggregates voice telemetry
+    if let Some(c) = srv.client_by_id(&commit_resp.client_id) {
+        let _ = sm.move_client(&commit_resp.client_id, 10);
+        let epoch = sm.get_client(&commit_resp.client_id).unwrap().channel_epoch;
+        c.set_voice_telemetry(
+            VoiceTelemetry {
+                channel_id: 10,
+                tracks: vec![VoiceReceiverDiagnostics {
+                    codec: "audio/opus".into(),
+                    packets_received: Some(90.0),
+                    packets_lost: Some(10.0),
+                    jitter_ms: Some(4.5),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            epoch,
+            SystemTime::now(),
+        );
+    }
+    let overview = srv.server_overview(SystemTime::now()).unwrap();
+    assert_eq!(overview.clients, 2);
+    assert_eq!(overview.loss_samples, 1);
+    assert_eq!(overview.jitter_samples, 1);
+    assert!((overview.loss_percent.unwrap() - 10.0).abs() < 1e-6);
+    assert!((overview.jitter_ms.unwrap() - 4.5).abs() < 1e-6);
+
+    // Clean shutdown
+    drop(admin_cli);
+    drop(bob_cli);
+    drop(standby_cli);
+    srv.shutdown(Duration::from_secs(5)).await.unwrap();
+    let _ = admin_task.await;
+    let _ = bob_task.await;
+    let _ = standby_task.await;
+}
+
+#[tokio::test]
+async fn live_udp_ping_pong_rate_limit_and_traffic_metering() {
+    let mut cfg = Config::default();
+    cfg.udp_addr = "127.0.0.1:0".to_string();
+    cfg.udp_rate_limit_pps = 1;
+    cfg.udp_rate_burst = 3;
+    let udp = UdpServer::new(cfg);
+    let traffic = Arc::new(TrafficCounter::new());
+    udp.set_traffic_counter(Some(Arc::clone(&traffic)));
+    let metrics = Arc::new(Metrics::new());
+    udp.set_metrics(Some(metrics));
+
+    let udp_run = Arc::clone(&udp);
+    let server_task = tokio::spawn(async move { udp_run.start().await });
+    udp.wait_started().await;
+    let addr = udp.local_addr().expect("udp bound");
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client bind");
+    // 1. Valid ping -> pong
+    client.send_to(&[UDP_MSG_PING], addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .expect("pong timeout")
+        .expect("recv");
+    assert_eq!(&buf[..n], &[UDP_MSG_PONG]);
+
+    // 2. Unknown msg type & empty/extra bursts trigger dropped + rate-limited counters
+    client.send_to(&[0xFF], addr).await.unwrap();
+    client.send_to(&[UDP_MSG_PING], addr).await.unwrap();
+    // 4th and 5th immediate packets exceed burst=3 -> rate limited
+    client.send_to(&[UDP_MSG_PING], addr).await.unwrap();
+    client.send_to(&[UDP_MSG_PING], addr).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let st = udp.stats();
+    assert_eq!(st.packets_received, 3);
+    assert!(st.packets_rate_limited >= 2);
+    assert!(st.packets_dropped >= 1);
+    assert!(traffic.snapshot().in_bytes >= 5);
+    assert!(traffic.snapshot().out_bytes >= 1);
+
+    udp.shutdown();
+    server_task.await.unwrap().expect("udp exited cleanly");
+}
+
+// --- Live PostgreSQL 17 Integration Test (skips cleanly when unset) ---
+
+#[tokio::test]
+async fn live_postgres_auth_channels_config_and_bans() {
+    let Ok(dsn) = std::env::var("NOXA_TEST_DATABASE_URL") else {
+        eprintln!(
+            "skipping live_postgres_auth_channels_config_and_bans: NOXA_TEST_DATABASE_URL unset"
+        );
+        return;
+    };
+
+    let store = Arc::new(
+        Store::new(&dsn, 8, 2, Duration::from_secs(60))
+            .await
+            .expect("connect postgres"),
+    );
+    store.migrate().await.expect("migrate");
+
+    let auth_svc = Arc::new(AuthService::new(Arc::clone(&store)));
+    let nick = format!("wave6a_{}", std::process::id());
+    let pw = "Wave6aStrongPassword!123";
+    let uid = auth_svc
+        .register_user(&nick, pw)
+        .await
+        .expect("register user");
+    let user = auth_svc.lookup_user(&uid).await.expect("lookup user");
+
+    let sm = Arc::new(StateManager::new());
+    let ch_mgr = ChannelManager::new(Some(Arc::clone(&store)), Arc::clone(&sm));
+    let _ = ch_mgr.load_into_state().await;
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let pg_backend = Arc::new(PgStoreBackend::new(Arc::clone(&store)));
+
+    let mut cfg = Config::default();
+    cfg.tls_enabled = false;
+    cfg.quic_enabled = false;
+
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(Arc::new(AuthServiceBackend::new(Arc::clone(&auth_svc)))),
+            state: Some(Arc::clone(&sm)),
+            channels: Some(Arc::new(ChannelManagerBackend::new(Arc::clone(&ch_mgr)))),
+            broadcast: Some(bc),
+            audit: Some(pg_backend.clone()),
+            ban_admin: Some(pg_backend.clone()),
+            settings: Some(pg_backend.clone()),
+            authority: Some(Arc::new(StaticRoleAuthority::new(RolePolicy {
+                revision: 1,
+                owner_id: user.id,
+                everyone_id: 1,
+                roles: vec![noxa_authorization::Role {
+                    id: 1,
+                    name: "@everyone".into(),
+                    permissions: vec![Capability::VIEW_CHANNEL, Capability::CONNECT],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))),
+            ..Deps::default()
+        },
+    );
+    srv.mark_running_for_external();
+
+    let (mut cli, srv_conn) = duplex(65536);
+    let srv_bg = Arc::clone(&srv);
+    let conn_task = tokio::spawn(async move {
+        let _ = srv_bg
+            .serve_external_conn(srv_conn, ExternalConnInfo::tcp("127.0.0.1:41234"))
+            .await;
+    });
+
+    // Authenticate with real Argon2id against PostgreSQL 17
+    send_msg(
+        &mut cli,
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: nick.clone(),
+            password: pw.into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let auth_resp = decode::<AuthResponse>(Some(&recv_frame(&mut cli).await)).unwrap();
+    assert!(auth_resp.ok, "pg auth failed: {}", auth_resp.reason);
+    assert_eq!(auth_resp.unique_id, uid);
+    let _ = recv_frame(&mut cli).await; // Snapshot
+    let _ = recv_frame(&mut cli).await; // SubscriptionState
+
+    // Save runtime server config into PostgreSQL and reload with load_persisted_server_config
+    send_msg(
+        &mut cli,
+        MSG_SERVER_CONFIG_SET,
+        &ServerConfig {
+            max_clients: 333,
+            client_timeout_seconds: 150,
+            opus_bitrate: 64_000,
+            opus_fec: false,
+            opus_dtx: true,
+            opus_stereo: true,
+            media_limits_management: false,
+        },
+    )
+    .await;
+    let saved = decode::<ServerConfig>(Some(&recv_reply(&mut cli).await)).unwrap();
+    assert_eq!(saved.max_clients, 333);
+
+    let mut reloaded = Config::default();
+    load_persisted_server_config(&mut reloaded, pg_backend.as_ref())
+        .await
+        .expect("reload persisted config from pg");
+    assert_eq!(reloaded.max_clients, 333);
+    assert_eq!(reloaded.client_timeout_seconds, 150);
+    assert_eq!(reloaded.default_opus_bitrate, 64_000);
+    assert!(!reloaded.default_opus_fec);
+    assert!(reloaded.default_opus_dtx);
+    assert!(reloaded.default_opus_stereo);
+
+    // Query BanList from PostgreSQL
+    send_msg(&mut cli, MSG_BAN_LIST, &BanList).await;
+    let ban_resp = decode::<BanListResponse>(Some(&recv_reply(&mut cli).await)).unwrap();
+    assert!(ban_resp.bans.is_empty());
+
+    // Update display name + clean Goodbye + shutdown
+    send_msg(
+        &mut cli,
+        MSG_DISPLAY_NAME_SET,
+        &DisplayNameSet {
+            nickname: "PostgresUser".into(),
+        },
+    )
+    .await;
+    let dn = decode::<DisplayNameSaved>(Some(&recv_reply(&mut cli).await)).unwrap();
+    assert_eq!(dn.nickname, "PostgresUser");
+
+    send_msg(&mut cli, MSG_GOODBYE, &Goodbye::default()).await;
+    drop(cli);
+    let _ = conn_task.await;
+    srv.shutdown(Duration::from_secs(5)).await.unwrap();
+    ch_mgr.close();
+    store.close();
+}

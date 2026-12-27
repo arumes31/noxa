@@ -1,0 +1,41 @@
+sentinel	ErrConnectionRejected	control connection rejected
+web_guest_policy	false	false	false	false
+web_guest_policy	true	false	true	false
+web_guest_policy	false	true	false	true
+web_guest_policy	true	true	true	true
+persisted_cfg	empty	ok	1024	90	32000	true	false	false	0	0	0
+persisted_cfg	valid_base	ok	250	120	48000	false	true	true	0	0	0
+persisted_cfg	valid_media	ok	1024	90	32000	true	false	false	2500000	1920	1080
+persisted_cfg	bad_int	err	loading max_clients_override: invalid persisted integer "notanint"
+persisted_cfg	out_of_range_timeout	err	loading client_timeout_seconds: invalid persisted integer "10"
+persisted_cfg	bad_bool	err	loading default_opus_fec: invalid persisted boolean "maybe"
+persisted_cfg	incomplete_media	err	invalid or incomplete persisted media limits
+persisted_cfg	invalid_media_dims	err	invalid or incomplete persisted media limits
+preauth	unstarted_rejected	true
+client_min	1.1.0	false	1.2.0	1.5.0	client version rejected: installed 1.1.0; required >=1.2.0; update noXa to connect
+client_min		false	1.2.0	1.5.0	client version rejected: installed unknown; required >=1.2.0; update noXa to connect
+client_min	not-semver	false	1.2.0	1.5.0	client version rejected: installed not-semver; required >=1.2.0; update noXa to connect
+auth_model	rejected	false	roles-v1	unsupported authorization model; upgrade your noXa client
+bound_login	rejected	false	true	true
+shield_status	initial	off		false	12
+shield_override	invalid	override "bogus" must be on, off or auto
+shield_override	on	off	on	true	12
+shield_pow	no_feature	false	the server is under heavy load; update noXa to connect
+shield_pow	challenge	sha256-noxa-pow-v1	16	12	60
+shield_pow	solved	true	true	powguest
+shield_pow	bad_nonce	false	proof of work rejected
+shield_override	auto	off		false
+auth_guest	true	true	Alice
+spoken_name	bad_lang	2	207	invalid spoken name request
+spoken_name	unavail	5	207	spoken names unavailable
+display_name	bad_ctrl	2	184	display name must not contain control characters
+display_name	saved	Bob
+status_set	away	away
+status_set	busy	busy
+status_set	online	
+request_budget	class5_limited	2	95	request rate limit exceeded; retry shortly
+request_budget	ping_exempt	9
+shutdown_event	server_shutdown_scheduled	{"seconds":10,"reconnect_jitter":5}
+shutdown_gate	retry_hint	false	true	true
+terminal_event	server_shutdown	{}
+udp_initial	0	0	0	0	0

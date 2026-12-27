@@ -1,0 +1,52 @@
+[package]
+name = "noxa-server"
+description = "Core control-channel TCP/TLS/UDP server, ingress shield, pre-auth admission, auth & sessions, presence, subscriptions, server config & overview (port of internal/server)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = "0.1.95"
+aws-lc-rs = "1"
+base64 = "0.23.1"
+getrandom = "0.4.4"
+hex = "0.4.3"
+noxa-auth = { path = "../noxa-auth" }
+noxa-authorization = { path = "../noxa-authorization" }
+noxa-broadcast = { path = "../noxa-broadcast" }
+noxa-channels = { path = "../noxa-channels" }
+noxa-chatcrypto = { path = "../noxa-chatcrypto" }
+noxa-config = { path = "../noxa-config" }
+noxa-gocompat-time = { path = "../noxa-gocompat-time" }
+noxa-metrics = { path = "../noxa-metrics" }
+noxa-netproto = { path = "../noxa-netproto" }
+noxa-olmdir = { path = "../noxa-olmdir" }
+noxa-recorder = { path = "../noxa-recorder" }
+noxa-rules = { path = "../noxa-rules" }
+noxa-speechnames = { path = "../noxa-speechnames" }
+noxa-state = { path = "../noxa-state" }
+noxa-store = { path = "../noxa-store" }
+noxa-tlscert = { path = "../noxa-tlscert" }
+noxa-traffic = { path = "../noxa-traffic" }
+noxa-turn = { path = "../noxa-turn" }
+noxa-version = { path = "../noxa-version" }
+noxa-webrtc = { path = "../noxa-webrtc" }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pki-types = "1.16.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+time = "0.3.55"
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "3.0.0-pre.6", features = ["rand_core"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
