@@ -2,6 +2,7 @@
 //! `internal/e2ee/durable/shared.go`).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,12 @@ use redb::{DatabaseError, StorageError};
 use crate::json_wire::encode_namespace;
 use crate::{Error, Namespace, Protection, Store};
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RegistryKey {
+    dir: OsString,
+    ns: String,
+}
+
 struct SharedEntry {
     store: Arc<Store>,
     refs: usize,
@@ -21,8 +28,8 @@ struct SharedEntry {
     dir_meta: Metadata,
 }
 
-fn shared_stores() -> &'static Mutex<HashMap<String, SharedEntry>> {
-    static MAP: OnceLock<Mutex<HashMap<String, SharedEntry>>> = OnceLock::new();
+fn shared_stores() -> &'static Mutex<HashMap<RegistryKey, SharedEntry>> {
+    static MAP: OnceLock<Mutex<HashMap<RegistryKey, SharedEntry>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -30,7 +37,7 @@ fn shared_stores() -> &'static Mutex<HashMap<String, SharedEntry>> {
 #[derive(Debug)]
 pub struct Handle {
     store: Arc<Store>,
-    key: String,
+    key: RegistryKey,
     once: Once,
     close_err: Mutex<Option<Error>>,
 }
@@ -116,15 +123,29 @@ fn canonical_dir(dir: &Path) -> Result<(PathBuf, Metadata), Error> {
     Ok((resolved, meta))
 }
 
-fn registry_key(dir: &Path, ns_json: &str) -> String {
-    let mut s = dir.to_string_lossy().into_owned();
+fn registry_key(dir: &Path, ns_json: &str) -> RegistryKey {
     #[cfg(windows)]
-    {
-        s = s.to_ascii_lowercase();
+    let dir_key = {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .map(|u| {
+                if u < 128 {
+                    u16::from((u as u8).to_ascii_lowercase())
+                } else {
+                    u
+                }
+            })
+            .collect();
+        OsString::from_wide(&wide)
+    };
+    #[cfg(not(windows))]
+    let dir_key = dir.as_os_str().to_os_string();
+    RegistryKey {
+        dir: dir_key,
+        ns: ns_json.to_owned(),
     }
-    s.push('\0');
-    s.push_str(ns_json);
-    s
 }
 
 /// Opens or reuses a process-local [`Store`] for `(dir, ns)`. Independent
