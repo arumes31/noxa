@@ -30,7 +30,7 @@ use noxa_client_updater::{
     DEFAULT_UPDATE_API_BASE, Error, ReleaseChannel, ResponseBody, RoundTripFuture, TargetPlatform,
     UpdateHttpClient, UpdateInfo, UpdateProgress, UpdateProgressSampler, UpdateRequest,
     UpdateResponse, UpdateTransport, UpdateUrlPolicy, UpdaterConfig, UpdaterEngine,
-    verify_checksum, verify_signed_manifest,
+    is_permitted_update_host, normalized_update_host, verify_checksum, verify_signed_manifest,
 };
 
 struct TempTestDir(PathBuf);
@@ -1016,4 +1016,169 @@ async fn cancel_update_interrupts_metadata_and_allows_retry() {
         .expect_err("cancelled update succeeded");
     assert!(err.is_cancelled());
     assert!(!engine.cancel_update(), "idle cancellation accepted");
+}
+
+#[test]
+fn url_host_normalization_and_dot_validation() {
+    assert_eq!(normalized_update_host("GITHUB.COM."), "github.com");
+    assert_eq!(normalized_update_host("GITHUB.COM.."), "github.com.");
+    assert!(is_permitted_update_host("github.com."));
+    assert!(is_permitted_update_host("api.github.com."));
+    assert!(!is_permitted_update_host("github.com.."));
+    assert!(!is_permitted_update_host(".github.com"));
+    assert!(!is_permitted_update_host("api..github.com"));
+    assert!(!is_permitted_update_host("."));
+    assert!(!is_permitted_update_host(".."));
+
+    let policy = UpdateUrlPolicy::production();
+    for bad in [
+        "https://github.com../owner/repo",
+        "https://.github.com/owner/repo",
+        "https://api..github.com/owner/repo",
+    ] {
+        assert!(
+            policy.parse_url(bad).is_err(),
+            "malformed dot host was accepted: {bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn redirect_rejects_raw_userinfo_in_scheme_and_scheme_relative_locations() {
+    for loc in [
+        "https://@github.com/o/r/asset.exe",
+        "https://user:pass@github.com/o/r/asset.exe",
+        "//@github.com/o/r/asset.exe",
+        "//user@github.com/o/r/asset.exe",
+    ] {
+        let transport = Arc::new(RedirectMockTransport {
+            target: loc.to_owned(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let client =
+            UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), transport.clone());
+        let err = client
+            .get(
+                "https://github.com/o/r/releases/download/v1/app.exe",
+                None,
+                None,
+                &CancelToken::new(),
+            )
+            .await
+            .expect_err(&format!("redirect with raw userinfo accepted: {loc}"));
+        assert!(matches!(err, Error::UrlPolicy(_)), "got: {err}");
+        assert_eq!(
+            transport.seen.lock().unwrap().len(),
+            1,
+            "redirect contacted destination for {loc}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ipv6_loopback_url_dials_and_sends_bracketed_host_header() {
+    let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+        // Host without IPv6 loopback enabled.
+        return;
+    };
+    let addr = listener.local_addr().unwrap();
+    let expected_host = format!("[::1]:{}", addr.port());
+    let seen_host = Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_host_srv = Arc::clone(&seen_host);
+
+    let srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: http::Request<Incoming>| {
+                let seen_host_srv = Arc::clone(&seen_host_srv);
+                async move {
+                    *seen_host_srv.lock().unwrap() = req
+                        .headers()
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let json = format!(
+                        r#"{{"tag_name":"v2.0.0","assets":[
+                            {{"name":"{CLIENT_ASSET_NAME}","browser_download_url":"https://github.com/o/r/a.exe","size":10}},
+                            {{"name":"{CHECKSUMS_NAME}","browser_download_url":"https://github.com/o/r/checksums.txt"}},
+                            {{"name":"{CHECKSUMS_SIGNATURE_NAME}","browser_download_url":"https://github.com/o/r/checksums.txt.sig"}}
+                        ]}}"#
+                    );
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(json)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+        }
+    });
+
+    let base = format!("http://[::1]:{}", addr.port());
+    let engine = UpdaterEngine::new(UpdaterConfig {
+        repo: "o/r".into(),
+        api_base: base,
+        current_version: "1.0.0".into(),
+        ..Default::default()
+    });
+    let info = engine
+        .check_for_update(&CancelToken::new())
+        .await
+        .expect("IPv6 loopback check_for_update");
+    assert!(info.available);
+    assert_eq!(
+        seen_host.lock().unwrap().as_deref(),
+        Some(expected_host.as_str())
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn metadata_timeout_bounds_stalled_response_body_and_closes_socket_on_drop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            // Send 200 OK headers with Content-Length: 1000, then stall the body.
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{\"tag_name\":")
+                .await;
+            // Wait for client to close the socket when metadata_timeout drops ResponseBody.
+            let mut eof_buf = [0u8; 16];
+            let _ = stream.read(&mut eof_buf).await;
+            let _ = closed_tx.send(());
+        }
+    });
+
+    let engine = UpdaterEngine::new(UpdaterConfig {
+        repo: "o/r".into(),
+        api_base: format!("http://{addr}"),
+        current_version: "1.0.0".into(),
+        metadata_timeout: Duration::from_millis(120),
+        ..Default::default()
+    });
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.check_for_update(&CancelToken::new()),
+    )
+    .await
+    .expect("metadata check hung past timeout")
+    .expect_err("stalled metadata body must time out");
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected timeout error, got: {err}"
+    );
+    tokio::time::timeout(Duration::from_secs(1), closed_rx)
+        .await
+        .expect("socket was not closed promptly after ResponseBody drop")
+        .expect("server observed close");
+    srv.abort();
 }

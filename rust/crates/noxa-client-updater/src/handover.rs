@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::Error;
 use crate::cleanup::{capture_update_backup, finish_update_backup_cleanup};
@@ -36,6 +36,8 @@ pub const UPDATE_HANDOVER_MAX_BYTES: usize = 4096;
 pub const DEFAULT_HANDOVER_WAIT: Duration = Duration::from_secs(30);
 /// Default wait for old process A to exit before B cleans up A's executable.
 pub const DEFAULT_HANDOVER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(90);
+/// Maximum number of concurrent loopback TCP handover signal connections.
+const MAX_HANDOVER_CONNS: usize = 16;
 
 /// Handover-v1 signals sent from replacement process B to old process A.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +194,17 @@ pub async fn launch_handover_client<F>(
 where
     F: FnMut(u64) + Send,
 {
-    let Some(pending) = recovery.pending() else {
+    let mut pending_guard = match recovery.try_lock_pending() {
+        Ok(guard) => guard,
+        Err(err) => {
+            return HandoverLaunchOutcome {
+                moved: false,
+                fallback: false,
+                error: Some(err),
+            };
+        }
+    };
+    let Some(pending) = pending_guard.clone() else {
         return HandoverLaunchOutcome {
             moved: false,
             fallback: true,
@@ -334,6 +346,7 @@ where
     )
     .await;
     if moved {
+        *pending_guard = None;
         return HandoverLaunchOutcome {
             moved: true,
             fallback: false,
@@ -351,6 +364,7 @@ where
 struct IncomingSignal {
     kind: HandoverSignal,
     handled: oneshot::Sender<()>,
+    ack_done: oneshot::Receiver<()>,
 }
 
 /// Process A's side of handover-v1: accepts authenticated 41-byte signals from
@@ -358,7 +372,10 @@ struct IncomingSignal {
 /// cancellation/timeout.
 ///
 /// Crucially, `on_committing` is invoked synchronously before sending the `1u8`
-/// ack to B, guaranteeing A is silent before B commits on the server.
+/// ack to B, guaranteeing A is silent before B commits on the server, and on
+/// final signals (`Committed`/`Abandoned`) this function awaits ACK write
+/// completion before returning so A never quits or kills B before B receives
+/// its ACK.
 pub async fn serve_update_handover<F>(
     cancel: &CancelToken,
     readiness: &UpdateReadiness,
@@ -372,35 +389,56 @@ where
     let nonce = readiness.nonce_bytes();
     let (sig_tx, mut sig_rx) = mpsc::channel::<IncomingSignal>(4);
     let (done_tx, done_rx) = watch::channel(false);
+    let conn_limit = Arc::new(Semaphore::new(MAX_HANDOVER_CONNS));
 
-    // Drive accept loop concurrently with the signal state machine so each
-    // connection waits for `handled` before writing the 1-byte ack.
+    // Drive a bounded accept loop concurrently with the signal state machine.
+    // Transient accept errors are retried instead of cancelling the state machine.
+    let mut accept_done_rx = done_rx.clone();
     let accept_loop = async {
         loop {
-            if *done_rx.borrow() || cancel.is_cancelled() {
+            if *accept_done_rx.borrow() || cancel.is_cancelled() {
                 break;
             }
-            let accept_res = tokio::select! {
-                res = readiness.listener().accept() => res,
+            let permit = tokio::select! {
+                res = Arc::clone(&conn_limit).acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+                _ = accept_done_rx.changed() => break,
                 () = cancel.cancelled() => break,
             };
-            let Ok((mut stream, _)) = accept_res else {
-                break;
+            let accept_res = tokio::select! {
+                res = readiness.listener().accept() => res,
+                _ = accept_done_rx.changed() => break,
+                () = cancel.cancelled() => break,
+            };
+            let (mut stream, _) = match accept_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(permit);
+                    tracing::debug!(error = %err, "update handover: transient accept error");
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        _ = accept_done_rx.changed() => break,
+                        () = cancel.cancelled() => break,
+                    }
+                    continue;
+                }
             };
             let sig_tx = sig_tx.clone();
             let cancel = cancel.clone();
-            let mut done_rx = done_rx.clone();
+            let mut conn_done_rx = done_rx.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 handle_handover_conn(
                     &mut stream,
                     &nonce,
                     child_pid,
                     &sig_tx,
                     &cancel,
-                    &mut done_rx,
+                    &mut conn_done_rx,
                 )
                 .await;
-                let _ = stream.shutdown().await;
             });
         }
     };
@@ -436,6 +474,7 @@ where
             };
             let _ = next.handled.send(());
             if is_final {
+                let _ = tokio::time::timeout(UPDATE_READY_IO_TIMEOUT, next.ack_done).await;
                 return moved;
             }
         }
@@ -443,7 +482,10 @@ where
 
     let moved = tokio::select! {
         res = state_machine => res,
-        () = accept_loop => false,
+        () = async {
+            accept_loop.await;
+            std::future::pending::<()>().await
+        } => unreachable!(),
     };
     let _ = done_tx.send(true);
     moved
@@ -463,30 +505,39 @@ async fn handle_handover_conn(
         () = cancel.cancelled() => return,
     };
     if !matches!(read_res, Ok(Ok(_))) {
+        let _ = stream.shutdown().await;
         return;
     }
     let nonce_ok = bool::from(message[..32].ct_eq(nonce));
     let pid_ok = u64::from_be_bytes(message[32..40].try_into().expect("8 bytes")) == child_pid;
     let Some(kind) = HandoverSignal::from_byte(message[40]) else {
+        let _ = stream.shutdown().await;
         return;
     };
     if !nonce_ok || !pid_ok {
+        let _ = stream.shutdown().await;
         return;
     }
 
     let (handled_tx, handled_rx) = oneshot::channel();
+    let (ack_done_tx, ack_done_rx) = oneshot::channel();
     let sent = tokio::select! {
-        res = sig_tx.send(IncomingSignal { kind, handled: handled_tx }) => res.is_ok(),
+        res = sig_tx.send(IncomingSignal { kind, handled: handled_tx, ack_done: ack_done_rx }) => res.is_ok(),
         _ = done_rx.changed() => false,
         () = cancel.cancelled() => false,
     };
     if !sent {
+        let _ = stream.shutdown().await;
         return;
     }
     if handled_rx.await.is_err() {
+        let _ = stream.shutdown().await;
         return;
     }
     let _ = tokio::time::timeout(UPDATE_READY_IO_TIMEOUT, stream.write_all(&[1u8])).await;
+    let _ = tokio::time::timeout(UPDATE_READY_IO_TIMEOUT, stream.flush()).await;
+    let _ = stream.shutdown().await;
+    let _ = ack_done_tx.send(());
 }
 
 /// Process B's side of handover-v1: sends one authenticated signal to A and

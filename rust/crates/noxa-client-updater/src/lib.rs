@@ -40,6 +40,7 @@ pub mod startup;
 pub mod url_policy;
 pub mod window;
 
+pub use commit::FileIdentity;
 pub use engine::{RestartHooks, UpdateInfo, UpdaterConfig, UpdaterEngine};
 pub use error::{Error, UPDATE_RESTORED_MESSAGE};
 pub use handover::{
@@ -75,7 +76,9 @@ pub use reconnect::{
 pub use recovery::{
     AppliedClientUpdate, ChildProcess, OsProcessLauncher, ProcessLauncher, RecoveryManager,
     StartupVerificationConfig, hash_update_executable, restore_failed_client_update,
+    restore_failed_client_update_with,
 };
+pub use restore_rename::{DefaultExclusiveRename, ExclusiveRename};
 pub use startup::{
     StartupConfirmation, UPDATE_READY_ADDRESS_ENV, UPDATE_READY_NONCE_ENV, UPDATE_RESTORED_ENV,
     UpdateReadiness, confirm_update_readiness, restored_child_environment,

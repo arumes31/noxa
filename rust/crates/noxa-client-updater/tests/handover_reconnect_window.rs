@@ -21,8 +21,8 @@ use tokio::sync::oneshot;
 
 use noxa_client_updater::handover::{
     HandoverPlatform, HandoverSignal, HandoverSilence, IncomingHandoverHooks,
-    IncomingUpdateHandover, UPDATE_HANDOVER_ENV, UpdateHandoverConfig, send_update_handover_signal,
-    serve_update_handover,
+    IncomingUpdateHandover, UPDATE_HANDOVER_ENV, UpdateHandoverConfig, launch_handover_client,
+    send_update_handover_signal, serve_update_handover,
 };
 use noxa_client_updater::reconnect::{
     AudioPrivacyState, ConnectOutcome, HandoverBeginFn, LoginPasswords, ReconnectBackend,
@@ -411,35 +411,22 @@ fn reconnect_envelope_and_stream_validation() {
     );
 
     let now = unix_now();
+    let with_env = |mutate: fn(&mut UpdateReconnectEnvelope, i64)| {
+        let mut e = saved.clone();
+        mutate(&mut e, now);
+        e
+    };
     let bad_envelopes = [
-        UpdateReconnectEnvelope {
-            expires: now - 60,
-            ..saved.clone()
-        },
-        UpdateReconnectEnvelope {
-            expires: now + 3600,
-            ..saved.clone()
-        },
-        UpdateReconnectEnvelope {
-            version: 2,
-            ..saved.clone()
-        },
-        {
+        with_env(|e, now| e.expires = now - 60),
+        with_env(|e, now| e.expires = now + 3600),
+        with_env(|e, _| e.version = 2),
+        with_env(|e, _| {
             let mut bad_id = UpdateIdentity::default();
             bad_id.public_key = "invalid".into();
-            UpdateReconnectEnvelope {
-                identity: bad_id,
-                ..saved.clone()
-            }
-        },
-        UpdateReconnectEnvelope {
-            channel_id: -1,
-            ..saved.clone()
-        },
-        UpdateReconnectEnvelope {
-            addr: String::new(),
-            ..saved.clone()
-        },
+            e.identity = bad_id;
+        }),
+        with_env(|e, _| e.channel_id = -1),
+        with_env(|e, _| e.addr = String::new()),
     ];
     for bad in &bad_envelopes {
         let enc = encode_update_reconnect(bad, &ok_prot).unwrap();
@@ -454,7 +441,10 @@ fn reconnect_envelope_and_stream_validation() {
     let backend = MockReconnectBackend {
         tabs: AtomicU32::new(1),
         can_activate: AtomicBool::new(true),
+        activate_ok: AtomicBool::new(true),
         connect_connected: true,
+        live_connected: AtomicBool::new(true),
+        drop_during_join: AtomicBool::new(false),
         handover_committed: false,
         join_warning: None,
         events: Mutex::new(Vec::new()),
@@ -532,7 +522,10 @@ async fn reconnect_backoff_schedule_budget_and_cancellation() {
 struct MockReconnectBackend {
     tabs: AtomicU32,
     can_activate: AtomicBool,
+    activate_ok: AtomicBool,
     connect_connected: bool,
+    live_connected: AtomicBool,
+    drop_during_join: AtomicBool,
     handover_committed: bool,
     join_warning: Option<String>,
     events: Mutex<Vec<String>>,
@@ -561,6 +554,8 @@ impl ReconnectBackend for MockReconnectBackend {
             if let Some(cb) = on_handover_begin {
                 let _ = cb().await;
             }
+            self.live_connected
+                .store(self.connect_connected, Ordering::SeqCst);
             ConnectOutcome {
                 tab_id: "tab-1".into(),
                 client_id: "client-1".into(),
@@ -580,8 +575,14 @@ impl ReconnectBackend for MockReconnectBackend {
                 .lock()
                 .unwrap()
                 .push(format!("join:{channel_id}"));
+            if self.drop_during_join.load(Ordering::SeqCst) {
+                self.live_connected.store(false, Ordering::SeqCst);
+            }
             self.join_warning.clone()
         })
+    }
+    fn is_connected(&self, _tab_id: &str) -> bool {
+        self.live_connected.load(Ordering::SeqCst)
     }
     fn can_activate_restored_tab(&self, _tab_id: &str) -> bool {
         self.can_activate.load(Ordering::SeqCst)
@@ -592,8 +593,12 @@ impl ReconnectBackend for MockReconnectBackend {
         _saved: &UpdateReconnectEnvelope,
         _connected: bool,
     ) -> bool {
-        self.events.lock().unwrap().push("activated".into());
-        true
+        let ok = self.activate_ok.load(Ordering::SeqCst);
+        self.events
+            .lock()
+            .unwrap()
+            .push(if ok { "activated" } else { "activate_failed" }.into());
+        ok
     }
     fn close_tab(&self, tab_id: &str) {
         self.events.lock().unwrap().push(format!("closed:{tab_id}"));
@@ -625,7 +630,10 @@ async fn reconnect_coordinator_consumes_once_respects_privacy_and_handover_drops
     let backend = MockReconnectBackend {
         tabs: AtomicU32::new(0),
         can_activate: AtomicBool::new(true),
+        activate_ok: AtomicBool::new(true),
         connect_connected: true,
+        live_connected: AtomicBool::new(true),
+        drop_during_join: AtomicBool::new(false),
         handover_committed: false,
         join_warning: None,
         events: Mutex::new(Vec::new()),
@@ -681,7 +689,10 @@ async fn reconnect_coordinator_consumes_once_respects_privacy_and_handover_drops
     let drop_backend = MockReconnectBackend {
         tabs: AtomicU32::new(0),
         can_activate: AtomicBool::new(true),
+        activate_ok: AtomicBool::new(true),
         connect_connected: false,
+        live_connected: AtomicBool::new(false),
+        drop_during_join: AtomicBool::new(false),
         handover_committed: true,
         join_warning: None,
         events: Mutex::new(Vec::new()),
@@ -1002,7 +1013,10 @@ async fn apply_and_restart_handover_fallback_and_rollback() {
         let backend = MockReconnectBackend {
             tabs: AtomicU32::new(1),
             can_activate: AtomicBool::new(true),
+            activate_ok: AtomicBool::new(true),
             connect_connected: true,
+            live_connected: AtomicBool::new(true),
+            drop_during_join: AtomicBool::new(false),
             handover_committed: false,
             join_warning: None,
             events: Mutex::new(Vec::new()),
@@ -1042,4 +1056,284 @@ async fn apply_and_restart_handover_fallback_and_rollback() {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn secret_types_redact_sensitive_fields_in_debug() {
+    let mut env = sample_envelope();
+    env.identity.x25519_private = "x25519-secret-material".into();
+    env.resume_token = "super-secret-resume-token".into();
+
+    let id_dbg = format!("{:?}", env.identity);
+    assert!(id_dbg.contains("[REDACTED]"), "identity debug: {id_dbg}");
+    assert!(!id_dbg.contains("BEGIN PRIVATE KEY"));
+    assert!(!id_dbg.contains("x25519-secret-material"));
+
+    let pw_dbg = format!("{:?}", env.passwords);
+    assert!(pw_dbg.contains("[REDACTED]"), "passwords debug: {pw_dbg}");
+    assert!(!pw_dbg.contains("account-secret"));
+    assert!(!pw_dbg.contains("server-secret"));
+
+    let env_dbg = format!("{env:?}");
+    assert!(env_dbg.contains("[REDACTED]"), "envelope debug: {env_dbg}");
+    assert!(!env_dbg.contains("BEGIN PRIVATE KEY"));
+    assert!(!env_dbg.contains("x25519-secret-material"));
+    assert!(!env_dbg.contains("account-secret"));
+    assert!(!env_dbg.contains("server-secret"));
+    assert!(!env_dbg.contains("super-secret-resume-token"));
+}
+
+#[tokio::test]
+async fn handover_commits_on_activation_failure_and_rechecks_live_connectivity() {
+    let prot = PassThroughProtector { fail: false };
+    let env = sample_envelope();
+    let encoded = encode_update_reconnect(&env, &prot).unwrap();
+    let tg = TransitionGuard::new();
+
+    // 1. When moved == true and activate_restored_tab returns false, handover
+    //    MUST still commit (never abandon) and emit_disconnected if disconnected.
+    let r = UpdateReadiness::bind().await.unwrap();
+    let addr = r.address();
+    let nonce = r.nonce().to_owned();
+    let cancel = CancelToken::with_timeout(Duration::from_secs(2));
+    let serve =
+        tokio::spawn(async move { serve_update_handover(&cancel, &r, 601, None, |_| {}).await });
+
+    let incoming = Arc::new(IncomingUpdateHandover::new(
+        UpdateHandoverConfig {
+            version: 1,
+            previous: "/tmp/.noxa-previous-1.exe".into(),
+            old_hash: "a".repeat(64),
+            browser_args: String::new(),
+        },
+        addr,
+        nonce,
+        601,
+    ));
+    let hooks = Arc::new(MockIncomingHooks {
+        shown: AtomicU32::new(0),
+        quits: AtomicU32::new(0),
+        quitting: AtomicBool::new(false),
+    });
+    let activate_fail_backend = MockReconnectBackend {
+        tabs: AtomicU32::new(0),
+        can_activate: AtomicBool::new(true),
+        activate_ok: AtomicBool::new(false),
+        connect_connected: false,
+        live_connected: AtomicBool::new(false),
+        drop_during_join: AtomicBool::new(false),
+        handover_committed: true,
+        join_warning: None,
+        events: Mutex::new(Vec::new()),
+        snapshot: None,
+    };
+    let coord = ReconnectCoordinator::new(Some(encoded.clone()), true);
+    let res = coord
+        .restore_update_connection(
+            &tg,
+            &activate_fail_backend,
+            &prot,
+            Some(incoming.clone()),
+            Some(hooks.clone()),
+        )
+        .await;
+    assert!(res.error.is_some());
+    assert!(
+        serve.await.unwrap(),
+        "old process must see Committed, not Abandoned"
+    );
+    assert!(incoming.settled());
+    assert_eq!(hooks.quits.load(Ordering::SeqCst), 0);
+    assert!(
+        activate_fail_backend
+            .events
+            .lock()
+            .unwrap()
+            .contains(&"disconnected:tab-1".to_owned())
+    );
+
+    // 2. Connection starts connected in connect() but drops during join_channel():
+    //    live is_connected() check catches the disconnect instead of trusting stale outcome.connected.
+    let r2 = UpdateReadiness::bind().await.unwrap();
+    let addr2 = r2.address();
+    let nonce2 = r2.nonce().to_owned();
+    let cancel2 = CancelToken::with_timeout(Duration::from_secs(2));
+    let serve2 =
+        tokio::spawn(async move { serve_update_handover(&cancel2, &r2, 602, None, |_| {}).await });
+
+    let incoming2 = Arc::new(IncomingUpdateHandover::new(
+        UpdateHandoverConfig {
+            version: 1,
+            previous: "/tmp/.noxa-previous-1.exe".into(),
+            old_hash: "a".repeat(64),
+            browser_args: String::new(),
+        },
+        addr2,
+        nonce2,
+        602,
+    ));
+    let hooks2 = Arc::new(MockIncomingHooks {
+        shown: AtomicU32::new(0),
+        quits: AtomicU32::new(0),
+        quitting: AtomicBool::new(false),
+    });
+    let live_drop_backend = MockReconnectBackend {
+        tabs: AtomicU32::new(0),
+        can_activate: AtomicBool::new(true),
+        activate_ok: AtomicBool::new(true),
+        connect_connected: true,
+        live_connected: AtomicBool::new(true),
+        drop_during_join: AtomicBool::new(true),
+        handover_committed: true,
+        join_warning: None,
+        events: Mutex::new(Vec::new()),
+        snapshot: None,
+    };
+    let coord2 = ReconnectCoordinator::new(Some(encoded), true);
+    let res2 = coord2
+        .restore_update_connection(
+            &tg,
+            &live_drop_backend,
+            &prot,
+            Some(incoming2.clone()),
+            Some(hooks2),
+        )
+        .await;
+    assert!(
+        res2.reconnect,
+        "live disconnect after join_channel must request reconnect"
+    );
+    assert_eq!(res2.tab_id.as_deref(), Some("tab-1"));
+    assert!(
+        !live_drop_backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.starts_with("voice_restored"))
+    );
+    assert!(serve2.await.unwrap());
+}
+
+#[tokio::test]
+async fn handover_awaits_ack_write_completion_before_returning() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (sig, want_moved) in [
+        (HandoverSignal::Committed, true),
+        (HandoverSignal::Abandoned, false),
+    ] {
+        let r = UpdateReadiness::bind().await.unwrap();
+        let addr = r.address();
+        let nonce_bytes = hex::decode(r.nonce()).unwrap();
+        let cancel = CancelToken::with_timeout(Duration::from_secs(2));
+
+        let server =
+            tokio::spawn(
+                async move { serve_update_handover(&cancel, &r, 777, None, |_| {}).await },
+            );
+
+        let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut msg = [0u8; 41];
+        msg[..32].copy_from_slice(&nonce_bytes);
+        msg[32..40].copy_from_slice(&777u64.to_be_bytes());
+        msg[40] = sig as u8;
+        stream.write_all(&msg).await.unwrap();
+
+        // Wait until serve_update_handover has returned; by the time it returns,
+        // the 1-byte ACK MUST already be written and readable on the socket.
+        let moved = server.await.unwrap();
+        assert_eq!(moved, want_moved);
+
+        let mut ack = [0u8; 1];
+        tokio::time::timeout(Duration::from_millis(500), stream.read_exact(&mut ack))
+            .await
+            .expect("ACK was not written before serve_update_handover returned")
+            .expect("read ACK");
+        assert_eq!(ack[0], 1);
+    }
+}
+
+#[tokio::test]
+async fn launch_handover_returns_no_fallback_when_recovery_is_busy() {
+    use noxa_client_updater::recovery::RecoveryManager;
+
+    let tmp = TempTestDir::new("ho-busy");
+    let exe = tmp.path().join("noxa.exe");
+    fs::write(&exe, b"old").unwrap();
+    let new_bytes = b"new";
+    let new_hash: [u8; 32] = Sha256::digest(new_bytes).into();
+
+    let recovery = Arc::new(RecoveryManager::new());
+    recovery
+        .apply_client_update(&exe, &new_bytes[..], new_hash)
+        .unwrap();
+
+    // First handover holds the RecoveryManager lock waiting on a silent child.
+    let started = Arc::new(tokio::sync::Notify::new());
+    struct SilentLauncher {
+        started: Arc<tokio::sync::Notify>,
+    }
+    impl ProcessLauncher for SilentLauncher {
+        fn spawn(
+            &self,
+            _exe: &Path,
+            _env: &[(String, String)],
+        ) -> Result<Box<dyn ChildProcess>, Error> {
+            self.started.notify_one();
+            let (exit_tx, exit_rx) = oneshot::channel();
+            let (kill_tx, kill_rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let _ = kill_rx.await;
+                let _ = exit_tx.send(Ok(0));
+            });
+            Ok(Box::new(SimpleChild {
+                pid: 8888,
+                exit_rx,
+                exited: None,
+                kill_tx: Some(kill_tx),
+            }))
+        }
+    }
+
+    let rec1 = Arc::clone(&recovery);
+    let exe1 = exe.clone();
+    let started1 = Arc::clone(&started);
+    let first = tokio::spawn(async move {
+        let launcher = SilentLauncher { started: started1 };
+        launch_handover_client(
+            &rec1,
+            &exe1,
+            &[],
+            &launcher,
+            &SupportedHandoverPlatform,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            |_| {},
+        )
+        .await
+    });
+
+    started.notified().await;
+
+    // Concurrent handover call while lock is held MUST fail with fallback: false.
+    let dummy_launcher = SilentLauncher {
+        started: Arc::new(tokio::sync::Notify::new()),
+    };
+    let busy = launch_handover_client(
+        &recovery,
+        &exe,
+        &[],
+        &dummy_launcher,
+        &SupportedHandoverPlatform,
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+        |_| {},
+    )
+    .await;
+    assert!(!busy.moved);
+    assert!(!busy.fallback, "busy recovery must not allow fallback");
+    assert!(matches!(busy.error, Some(Error::OperationBusy(_))));
+
+    let _ = first.await.unwrap();
 }

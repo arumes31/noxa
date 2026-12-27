@@ -231,7 +231,10 @@ pub fn validate_client_executable(file: &mut File) -> Result<(), Error> {
         &table[..opt_len],
         &table[opt_len..],
         file_size,
-    )
+    )?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| Error::InvalidExecutable(format!("rewind executable: {e}")))?;
+    Ok(())
 }
 
 /// Validates an in-memory Windows AMD64 PE32+ executable byte slice.

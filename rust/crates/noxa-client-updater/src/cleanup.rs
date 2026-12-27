@@ -1,18 +1,19 @@
 //! Verified updater-owned backup capture and identity-bound post-update cleanup
 //! (port of `client/updater_cleanup*.go`).
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
-use same_file::Handle;
 use sha2::{Digest, Sha256};
 
 use crate::Error;
-use crate::commit::{COMMIT_RETRY_BUDGET, COMMIT_RETRY_STEP, WINDOWS_SHARING_VIOLATION_ERRNO};
+use crate::commit::{
+    COMMIT_RETRY_BUDGET, COMMIT_RETRY_STEP, FileIdentity, WINDOWS_SHARING_VIOLATION_ERRNO,
+};
 use crate::recovery::hash_update_executable;
 
 const BACKUP_PREFIX: &str = ".noxa-previous-";
@@ -53,11 +54,12 @@ pub fn updater_owned_backup(target: &Path, previous: &Path) -> bool {
 }
 
 /// Represents one exact updater-owned backup file from an authenticated update
-/// transaction. Never sweeps directories for unrelated backups.
-#[derive(Debug)]
+/// transaction. Never sweeps directories for unrelated backups and retains no
+/// open OS file handles.
+#[derive(Debug, Clone)]
 pub struct VerifiedUpdateBackup {
     path: PathBuf,
-    identity: Handle,
+    identity: FileIdentity,
     hash: [u8; 32],
 }
 
@@ -80,7 +82,7 @@ impl VerifiedUpdateBackup {
         if !meta.file_type().is_file() {
             return Err(Error::msg("update backup identity changed"));
         }
-        let actual = Handle::from_file(file.try_clone()?)?;
+        let actual = FileIdentity::from_metadata(&meta);
         if actual != self.identity {
             return Err(Error::msg("update backup identity changed"));
         }
@@ -158,13 +160,14 @@ pub fn capture_update_backup(
         return Err(Error::msg("update backup identity changed"));
     }
     let mut std_file = root.open(name)?.into_std();
-    let identity = Handle::from_file(std_file.try_clone()?)?;
+    let identity = FileIdentity::from_file(&std_file)?;
     let backup = VerifiedUpdateBackup {
         path: previous.to_path_buf(),
         identity,
         hash: expected_hash,
     };
     backup.verify(&mut std_file)?;
+    drop(std_file);
     Ok(backup)
 }
 
@@ -204,21 +207,35 @@ fn remove_update_backup_file(backup: &VerifiedUpdateBackup) -> Result<(), Error>
     }
     let mut file = root.open(name)?.into_std();
     backup.verify(&mut file)?;
-    drop(file);
 
-    let after = root.symlink_metadata(name)?;
-    if !after.file_type().is_file() {
-        return Err(Error::msg("update backup identity changed"));
+    #[cfg(unix)]
+    {
+        // Keep `file` open across the final metadata check and unlink on Unix
+        // so the inode cannot be recycled between verification and removal.
+        let after = root.symlink_metadata(name)?;
+        if !after.file_type().is_file()
+            || FileIdentity::from_cap_metadata(&after) != backup.identity
+        {
+            return Err(Error::msg("update backup identity changed"));
+        }
+        root.remove_file(name)?;
+        drop(file);
     }
-    let current = Handle::from_path(&backup.path)?;
-    if current != backup.identity {
-        return Err(Error::msg("update backup identity changed"));
+
+    #[cfg(not(unix))]
+    {
+        // Close the handle before removing on Windows to avoid
+        // STATUS_DELETE_PENDING / sharing violations.
+        drop(file);
+        let after = root.symlink_metadata(name)?;
+        if !after.file_type().is_file()
+            || FileIdentity::from_cap_metadata(&after) != backup.identity
+        {
+            return Err(Error::msg("update backup identity changed"));
+        }
+        root.remove_file(name)?;
     }
-    // Check one final time via symlink_metadata before removing inside root.
-    if !fs::symlink_metadata(&backup.path)?.file_type().is_file() {
-        return Err(Error::msg("update backup identity changed"));
-    }
-    root.remove_file(name)?;
+
     Ok(())
 }
 

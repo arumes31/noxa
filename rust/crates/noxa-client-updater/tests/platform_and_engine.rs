@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use noxa_client_updater::{
     CHECKSUMS_NAME, CHECKSUMS_SIGNATURE_NAME, CLIENT_ASSET_NAME, CancelToken, InstallLayout,
     ResponseBody, RoundTripFuture, UpdatePhase, UpdateRequest, UpdateResponse, UpdateTransport,
-    UpdaterConfig, UpdaterEngine, validate_client_executable_bytes,
+    UpdaterConfig, UpdaterEngine, validate_client_executable, validate_client_executable_bytes,
 };
 
 struct TempTestDir(PathBuf);
@@ -201,6 +201,19 @@ fn pe32_plus_validator_accepts_valid_and_rejects_all_18_mutations() {
 
     let layout = InstallLayout::from_executable("/opt/noxa/noxa.exe").unwrap();
     assert_eq!(layout.staged_exe, PathBuf::from("/opt/noxa/.noxa.exe.new"));
+
+    // validate_client_executable rewinds file cursor back to 0 on success.
+    use std::io::Seek;
+    let tmp = TempTestDir::new("pe-rewind");
+    let exe_path = tmp.path().join("valid.exe");
+    fs::write(&exe_path, &valid).unwrap();
+    let mut f = fs::File::open(&exe_path).unwrap();
+    validate_client_executable(&mut f).expect("file PE32+ validation");
+    assert_eq!(
+        f.stream_position().unwrap(),
+        0,
+        "validate_client_executable must rewind file to offset 0"
+    );
 }
 
 #[tokio::test]

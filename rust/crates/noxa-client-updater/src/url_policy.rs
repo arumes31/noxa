@@ -74,7 +74,7 @@ impl UpdateUrlPolicy {
             return Err(Error::UrlPolicy("invalid update URL".into()));
         };
         let host_display = host_without_brackets(&host);
-        if host_display.is_empty() {
+        if host_display.is_empty() || !is_valid_host_syntax(&host_display) {
             return Err(Error::UrlPolicy("invalid update URL".into()));
         }
         if is_permitted_update_host(&host_display) {
@@ -115,13 +115,18 @@ impl UpdateUrlPolicy {
         {
             return false;
         }
-        let norm_base = normalized_update_host(&host_without_brackets(&base_host));
+        let base_host_str = host_without_brackets(&base_host);
+        let target_host_str = host_without_brackets(&target_host);
+        if !is_valid_host_syntax(&base_host_str) || !is_valid_host_syntax(&target_host_str) {
+            return false;
+        }
+        let norm_base = normalized_update_host(&base_host_str);
         let is_loopback = norm_base == "localhost"
             || norm_base.parse::<IpAddr>().ok().is_some_and(is_loopback_ip);
         if !is_loopback {
             return false;
         }
-        let norm_target = normalized_update_host(&host_without_brackets(&target_host));
+        let norm_target = normalized_update_host(&target_host_str);
         if norm_base != norm_target {
             return false;
         }
@@ -132,29 +137,41 @@ impl UpdateUrlPolicy {
     }
 }
 
-/// Normalizes a hostname for update policy comparison (lowercased, trailing dot
-/// stripped, canonical IP formatting including IPv4-mapped IPv6).
+/// Normalizes a hostname for update policy comparison (lowercased, at most one
+/// trailing dot stripped, canonical IP formatting including IPv4-mapped IPv6).
 #[must_use]
 pub fn normalized_update_host(host: &str) -> String {
-    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    let lower = host.to_ascii_lowercase();
+    let trimmed = lower.strip_suffix('.').unwrap_or(&lower);
     let bare = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&trimmed);
+        .unwrap_or(trimmed);
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return canonical_ip(ip).to_string();
     }
-    trimmed
+    trimmed.to_owned()
 }
 
 /// Reports whether `host` is a permitted GitHub release/asset host.
 #[must_use]
 pub fn is_permitted_update_host(host: &str) -> bool {
+    if !is_valid_host_syntax(host) {
+        return false;
+    }
     let host = normalized_update_host(host);
     host == "github.com"
         || host.ends_with(".github.com")
         || host == "githubusercontent.com"
         || host.ends_with(".githubusercontent.com")
+}
+
+fn is_valid_host_syntax(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    !trimmed.is_empty()
+        && !trimmed.starts_with('.')
+        && !trimmed.ends_with('.')
+        && !trimmed.contains("..")
 }
 
 /// Validates a GitHub owner or repository name segment (`validRepoPart` in Go).
@@ -200,12 +217,22 @@ fn update_origin_port(u: &Url) -> Option<u16> {
     }
 }
 
-fn has_raw_userinfo(raw: &str) -> bool {
-    let Some((_, after_scheme)) = raw.split_once("://") else {
+pub(crate) fn has_raw_userinfo(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    let authority_start = if let Some(after_slashes) = trimmed.strip_prefix("//") {
+        after_slashes
+    } else if let Some((scheme, after_scheme)) = trimmed.split_once("://")
+        && !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        after_scheme
+    } else {
         return false;
     };
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    after_scheme[..authority_end].contains('@')
+    let authority_end = authority_start
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(authority_start.len());
+    authority_start[..authority_end].contains('@')
 }

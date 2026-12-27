@@ -1771,7 +1771,6 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-pki-types",
- "same-file",
  "serde",
  "serde_json",
  "sha2",

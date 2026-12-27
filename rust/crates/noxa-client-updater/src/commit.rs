@@ -2,16 +2,102 @@
 //! retry, and reservation identity cleanup (port of `client/updater_commit.go`
 //! and the `minio/selfupdate` commit contract).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use same_file::Handle;
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
 use sha2::{Digest, Sha256};
 
 use crate::Error;
 use crate::recovery::hash_update_executable;
+
+/// Zero-handle value-type file identity snapshot.
+///
+/// Unlike `same_file::Handle`, `FileIdentity` holds NO open OS file descriptor
+/// or Windows `HANDLE`, preventing Windows `STATUS_DELETE_PENDING` / sharing
+/// violations across renames, deletes, child launches, and rollbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified_ns: Option<i128>,
+    #[cfg(not(unix))]
+    created_ns: Option<i128>,
+}
+
+impl FileIdentity {
+    /// Captures a value-type identity from standard filesystem metadata.
+    #[must_use]
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified_ns: meta.modified().ok().and_then(system_time_nanos),
+                created_ns: meta.created().ok().and_then(system_time_nanos),
+            }
+        }
+    }
+
+    /// Captures a value-type identity from `cap_std` directory-confined metadata.
+    #[must_use]
+    pub fn from_cap_metadata(meta: &cap_std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified_ns: meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| system_time_nanos(t.into_std())),
+                created_ns: meta
+                    .created()
+                    .ok()
+                    .and_then(|t| system_time_nanos(t.into_std())),
+            }
+        }
+    }
+
+    /// Captures a value-type identity from an already-open file without
+    /// cloning or retaining its OS handle.
+    pub fn from_file(file: &File) -> io::Result<Self> {
+        file.metadata().map(|m| Self::from_metadata(&m))
+    }
+}
+
+#[cfg(not(unix))]
+fn system_time_nanos(t: std::time::SystemTime) -> Option<i128> {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i128::try_from(d.as_nanos()).ok(),
+        Err(e) => i128::try_from(e.duration().as_nanos())
+            .ok()
+            .and_then(|n| n.checked_neg()),
+    }
+}
 
 /// Maximum retry duration for Windows pre-move sharing violations.
 pub const COMMIT_RETRY_BUDGET: Duration = Duration::from_secs(2);
@@ -28,6 +114,11 @@ pub struct CommitOptions {
     pub target_path: PathBuf,
     pub old_save_path: PathBuf,
     pub checksum: [u8; 32],
+    /// Verified identity of the updater-created empty backup reservation at
+    /// `old_save_path`. When `Some`, [`commit_binary`] refuses to remove
+    /// `old_save_path` unless it still refers to that exact zero-byte regular
+    /// file (or is already absent from a prior failed pre-move rename retry).
+    pub old_save_reservation: Option<FileIdentity>,
 }
 
 impl CommitOptions {
@@ -137,44 +228,130 @@ pub fn apply_staged_binary(
         io_error: io::Error::other(e.to_string()),
         rollback_error: None,
     })?;
+    let parent_path = staged.parent().ok_or_else(|| CommitStepError {
+        op: "stage",
+        old: staged.clone(),
+        new: options.target_path.clone(),
+        io_error: io::Error::other("staged path has no parent directory"),
+        rollback_error: None,
+    })?;
+    let staged_name =
+        staged
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| CommitStepError {
+                op: "stage",
+                old: staged.clone(),
+                new: options.target_path.clone(),
+                io_error: io::Error::other("staged path has invalid file name"),
+                rollback_error: None,
+            })?;
 
     // Preserve executable permissions from the existing target if readable.
     let target_perms = fs::metadata(&options.target_path)
         .ok()
         .map(|m| m.permissions());
 
-    let write_res = (|| -> io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+    let parent_dir =
+        Dir::open_ambient_dir(parent_path, ambient_authority()).map_err(|e| CommitStepError {
+            op: "stage",
+            old: staged.clone(),
+            new: options.target_path.clone(),
+            io_error: e,
+            rollback_error: None,
+        })?;
+
+    // Remove a verified non-symlink stale `.new` file from an earlier aborted
+    // update; refuse symlinks, directories, or special files.
+    match parent_dir.symlink_metadata(staged_name) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(CommitStepError {
+                    op: "stage",
+                    old: staged,
+                    new: options.target_path.clone(),
+                    io_error: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "staged update path is not a regular file",
+                    ),
+                    rollback_error: None,
+                });
+            }
+            if let Err(e) = parent_dir.remove_file(staged_name) {
+                return Err(CommitStepError {
+                    op: "stage",
+                    old: staged,
+                    new: options.target_path.clone(),
+                    io_error: e,
+                    rollback_error: None,
+                });
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(CommitStepError {
+                op: "stage",
+                old: staged,
+                new: options.target_path.clone(),
+                io_error: e,
+                rollback_error: None,
+            });
+        }
+    }
+
+    let mut created_id: Option<FileIdentity> = None;
+    let write_res = (|| -> io::Result<FileIdentity> {
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
+            use cap_std::fs::OpenOptionsExt;
             opts.mode(0o755);
         }
-        let mut f = opts.open(&staged)?;
+        let mut f = parent_dir.open_with(staged_name, &opts)?.into_std();
+        let id = FileIdentity::from_file(&f)?;
+        created_id = Some(id);
         f.write_all(&payload)?;
         if let Some(perms) = target_perms {
             let _ = f.set_permissions(perms);
         }
         f.sync_all()?;
-        Ok(())
+        // Drop handle before commit renames (required on Windows).
+        drop(f);
+        Ok(id)
     })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&staged);
-        return Err(CommitStepError {
-            op: "stage",
-            old: staged,
-            new: options.target_path.clone(),
-            io_error: e,
-            rollback_error: None,
-        });
-    }
+    let staged_id = match write_res {
+        Ok(id) => id,
+        Err(e) => {
+            if let Some(id) = created_id {
+                remove_owned_regular_file(&parent_dir, staged_name, id);
+            }
+            return Err(CommitStepError {
+                op: "stage",
+                old: staged,
+                new: options.target_path.clone(),
+                io_error: e,
+                rollback_error: None,
+            });
+        }
+    };
 
-    commit_binary(options).map(|()| actual_hash)
+    match commit_binary(options) {
+        Ok(()) => Ok(actual_hash),
+        Err(err) => {
+            // Keep our staged file only when a pre-move Windows sharing
+            // violation will immediately retry the commit; otherwise remove
+            // the staged file we created.
+            if !is_retryable_commit_rename(&err, options, cfg!(windows)) {
+                remove_owned_regular_file(&parent_dir, staged_name, staged_id);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Performs the two-step binary swap:
-/// 1. Remove `old_save_path` (empty reservation).
+/// 1. Verify and remove `old_save_path` (empty updater reservation).
 /// 2. Rename `target_path` -> `old_save_path`.
 /// 3. Rename `.<target>.new` -> `target_path` (rolling back `old_save_path` ->
 ///    `target_path` if step 3 fails).
@@ -187,8 +364,8 @@ pub fn commit_binary(options: &CommitOptions) -> Result<(), CommitStepError> {
         rollback_error: None,
     })?;
 
-    if let Err(e) = fs::remove_file(&options.old_save_path)
-        && e.kind() != io::ErrorKind::NotFound
+    if let Err(e) =
+        remove_verified_old_save_reservation(&options.old_save_path, options.old_save_reservation)
     {
         return Err(CommitStepError {
             op: "remove",
@@ -320,27 +497,78 @@ pub fn is_retryable_commit_rename(
     err.op == "rename" && err.old == options.target_path && err.new == options.old_save_path
 }
 
-/// Captures an immutable file-identity handle from an open reservation file.
-pub fn capture_reservation_identity(file: &File) -> io::Result<Handle> {
-    Handle::from_file(file.try_clone()?)
+/// Captures a zero-handle value-type file identity from an open reservation file.
+pub fn capture_reservation_identity(file: &File) -> io::Result<FileIdentity> {
+    FileIdentity::from_file(file)
 }
 
 /// Removes an updater-created empty reservation file ONLY if `path` still
 /// refers to the exact same regular, zero-byte file captured at creation time.
 ///
 /// Port of `removeClientUpdateReservation` in `client/updater_commit.go`.
-pub fn remove_client_update_reservation(path: &Path, reservation: &Handle) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+pub fn remove_client_update_reservation(path: &Path, reservation: &FileIdentity) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let Ok(root) = Dir::open_ambient_dir(parent, ambient_authority()) else {
+        return;
+    };
+    let Ok(meta) = root.symlink_metadata(name) else {
         return;
     };
     if !meta.file_type().is_file() || meta.len() != 0 {
         return;
     }
-    let Ok(current) = Handle::from_path(path) else {
-        return;
+    if FileIdentity::from_cap_metadata(&meta) == *reservation {
+        let _ = root.remove_file(name);
+    }
+}
+
+fn remove_owned_regular_file(parent: &Dir, name: &str, expected: FileIdentity) {
+    if let Ok(meta) = parent.symlink_metadata(name)
+        && meta.file_type().is_file()
+        && FileIdentity::from_cap_metadata(&meta) == expected
+    {
+        let _ = parent.remove_file(name);
+    }
+}
+
+fn remove_verified_old_save_reservation(
+    old_save_path: &Path,
+    expected: Option<FileIdentity>,
+) -> io::Result<()> {
+    let parent = old_save_path
+        .parent()
+        .ok_or_else(|| io::Error::other("backup reservation has no parent directory"))?;
+    let name = old_save_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("backup reservation has invalid file name"))?;
+    let root = Dir::open_ambient_dir(parent, ambient_authority())?;
+    let meta = match root.symlink_metadata(name) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    if &current == reservation {
-        let _ = fs::remove_file(path);
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "backup reservation path is not a regular file; refusing removal",
+        ));
+    }
+    if let Some(expected_id) = expected
+        && (meta.len() != 0 || FileIdentity::from_cap_metadata(&meta) != expected_id)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "backup reservation identity changed; refusing removal",
+        ));
+    }
+    match root.remove_file(name) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -370,6 +598,7 @@ mod tests {
             target_path: target.clone(),
             old_save_path: old_save.clone(),
             checksum: new_hash,
+            old_save_reservation: None,
         };
         let make_sharing_err = || CommitStepError {
             op: "rename",

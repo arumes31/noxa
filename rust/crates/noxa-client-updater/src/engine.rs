@@ -4,13 +4,13 @@
 //! and restart/handover orchestration (port of `client/updater.go`).
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cap_std::ambient_authority;
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, OpenOptions};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -366,31 +366,37 @@ impl UpdaterEngine {
         base.set_fragment(None);
 
         let ua = format!("noxa-client/{}", self.config.current_version);
-        let req_fut = self.http.get(
-            base.as_str(),
-            Some("application/vnd.github+json"),
-            Some(&ua),
-            parent,
-        );
-        let resp = tokio::time::timeout(self.config.metadata_timeout, req_fut)
-            .await
-            .map_err(|_| Error::Http("checking for updates: timed out".into()))?
-            .map_err(|e| match e {
-                Error::Cancelled => Error::Cancelled,
-                other => Error::Http(format!("checking for updates: {other}")),
-            })?;
-        if resp.status != StatusCode::OK {
-            return Err(Error::Http(format!(
-                "update check failed: GitHub returned {}",
-                format_status(resp.status)
-            )));
-        }
-        let body = UpdateHttpClient::read_limited(resp.body, MAX_RELEASE_METADATA_SIZE, parent)
-            .await
-            .map_err(|e| match e {
-                Error::Cancelled => Error::Cancelled,
-                other => Error::Http(format!("reading release info: {other}")),
-            })?;
+        // Enforce one single metadata deadline across both the HTTP request
+        // and bounded body read so a stalled body cannot bypass metadata_timeout.
+        let body = tokio::time::timeout(self.config.metadata_timeout, async {
+            let resp = self
+                .http
+                .get(
+                    base.as_str(),
+                    Some("application/vnd.github+json"),
+                    Some(&ua),
+                    parent,
+                )
+                .await
+                .map_err(|e| match e {
+                    Error::Cancelled => Error::Cancelled,
+                    other => Error::Http(format!("checking for updates: {other}")),
+                })?;
+            if resp.status != StatusCode::OK {
+                return Err(Error::Http(format!(
+                    "update check failed: GitHub returned {}",
+                    format_status(resp.status)
+                )));
+            }
+            UpdateHttpClient::read_limited(resp.body, MAX_RELEASE_METADATA_SIZE, parent)
+                .await
+                .map_err(|e| match e {
+                    Error::Cancelled => Error::Cancelled,
+                    other => Error::Http(format!("reading release info: {other}")),
+                })
+        })
+        .await
+        .map_err(|_| Error::Http("checking for updates: timed out".into()))??;
         serde_json::from_slice(&body).map_err(|e| Error::msg(format!("parsing release info: {e}")))
     }
 
@@ -469,8 +475,11 @@ impl UpdaterEngine {
     where
         F: FnMut(UpdateProgress),
     {
-        // A patch larger than the full executable would save nothing.
-        let patch_limit = u64::try_from(info.size).unwrap_or(0);
+        // A patch larger than the full executable (or global asset ceiling)
+        // would save nothing.
+        let patch_limit = u64::try_from(info.size)
+            .unwrap_or(0)
+            .min(MAX_CLIENT_ASSET_SIZE);
         self.http
             .download_to(
                 cancel,
@@ -493,7 +502,17 @@ impl UpdaterEngine {
         let patch_file = root.open(CLIENT_PATCH_FILE)?.into_std();
         let patched =
             noxa_updatepatch::apply(&base_bytes, patch_file, MAX_CLIENT_ASSET_SIZE as i64)?;
-        root.write(asset_name, &patched)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut out = root.open_with(asset_name, &opts)?;
+        out.write_all(&patched)?;
+        out.sync_all()?;
+        drop(out);
         verify_checksum(root, asset_name, sums, asset_name)
             .map_err(|e| Error::msg(format!("patched client: {e}")))?;
         Ok(())
@@ -659,7 +678,8 @@ impl UpdaterEngine {
         // Attempt live session handover first when supported and still valid.
         if self.handover_platform.is_supported()
             && resume.is_some()
-            && let (Some(sid), Some(tok)) = (session_id.as_deref(), token.as_deref())
+            && let (Some(sid), Some(tok)) =
+                (session_id.as_deref(), token.as_ref().map(|t| t.as_str()))
             && hooks.handover_possible(sid, tok)
         {
             let outcome = launch_handover_client(
@@ -736,7 +756,13 @@ impl TempStagingDir {
             getrandom::fill(&mut rnd)
                 .map_err(|e| Error::msg(format!("create staging dir: {e}")))?;
             let path = root.join(format!("noxa-update-{}", hex::encode(rnd)));
-            match fs::create_dir(&path) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::Io(e)),
@@ -759,7 +785,7 @@ impl Drop for TempStagingDir {
 fn read_file_limited(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
     let mut file = File::open(path)?;
     let mut out = Vec::new();
-    let mut limited = file.by_ref().take(limit.saturating_add(1));
+    let mut limited = Read::by_ref(&mut file).take(limit.saturating_add(1));
     limited.read_to_end(&mut out)?;
     if (out.len() as u64) > limit {
         return Err(Error::msg(format!("response exceeds {limit}-byte limit")));

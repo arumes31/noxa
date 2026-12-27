@@ -146,14 +146,17 @@ impl CancelToken {
             return;
         }
         let notified = self.inner.notify.notified();
-        // Re-check after registering waiter to prevent missed wakeup.
+        tokio::pin!(notified);
+        // Register waiter BEFORE re-checking `is_cancelled()` so a concurrent
+        // `cancel()` cannot slip between the check and registration.
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
         match self.remaining() {
             Some(rem) => {
                 tokio::select! {
-                    () = notified => {}
+                    () = &mut notified => {}
                     () = tokio::time::sleep(rem) => {
                         self.inner.timed_out.store(true, Ordering::Release);
                     }
@@ -263,7 +266,8 @@ impl UpdateOperation {
         })
     }
 
-    /// Transitions to `phase` only if `token` has not been cancelled.
+    /// Transitions to `phase` only if `token` is the currently active operation
+    /// token and has not been cancelled.
     ///
     /// Holds the same lock as [`Self::cancel`], guaranteeing a cancelled
     /// download can never enter `Verifying` or `Installing`.
@@ -271,6 +275,16 @@ impl UpdateOperation {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             token.check()?;
+            if !state.running
+                || !state
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(&active.inner, &token.inner))
+            {
+                return Err(Error::OperationBusy(
+                    "update operation is no longer active for this token".into(),
+                ));
+            }
             state.phase = phase;
         }
         self.emit_phase(phase);

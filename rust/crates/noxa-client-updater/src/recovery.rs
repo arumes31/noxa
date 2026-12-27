@@ -7,23 +7,26 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use sha2::{Digest, Sha256};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, MutexGuard, oneshot};
 
 use crate::Error;
 use crate::cleanup::{capture_update_backup, finish_update_backup_cleanup};
 use crate::commit::{
-    CommitOptions, apply_staged_binary, capture_reservation_identity,
+    CommitOptions, FileIdentity, apply_staged_binary, capture_reservation_identity,
     remove_client_update_reservation, retry_client_update_commit,
 };
 use crate::http_client::MAX_CLIENT_ASSET_SIZE;
 use crate::operation::CancelToken;
-use crate::restore_rename::{hash_executable_for_recovery, rename_for_recovery};
+use crate::restore_rename::{
+    DefaultExclusiveRename, ExclusiveRename, hash_executable_for_recovery, rename_for_recovery_with,
+};
 use crate::startup::{UpdateReadiness, update_child_environment};
 
 /// Default timeout waiting for the replacement process to confirm readiness.
@@ -97,7 +100,9 @@ impl ChildProcess for TokioChildProcess {
     }
 
     fn kill<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move { self.child.kill().await })
+        // Send the termination signal without blocking so `stop_updated_client`
+        // bounds the subsequent `wait()` under its stop timeout.
+        Box::pin(async move { self.child.start_kill() })
     }
 }
 
@@ -153,6 +158,7 @@ pub fn hash_update_executable(path: &Path) -> Result<[u8; 32], Error> {
 /// Coordinates staged replacement, launch verification, and automatic rollback.
 pub struct RecoveryManager {
     pending: Mutex<Option<AppliedClientUpdate>>,
+    renamer: Arc<dyn ExclusiveRename>,
 }
 
 impl Default for RecoveryManager {
@@ -167,7 +173,25 @@ impl RecoveryManager {
     pub fn new() -> Self {
         Self {
             pending: Mutex::new(None),
+            renamer: Arc::new(DefaultExclusiveRename),
         }
+    }
+
+    /// Overrides the platform [`ExclusiveRename`] adapter used for rollback.
+    #[must_use]
+    pub fn with_exclusive_rename(mut self, renamer: Arc<dyn ExclusiveRename>) -> Self {
+        self.renamer = renamer;
+        self
+    }
+
+    /// Acquires the pending-update lock without waiting, failing if another
+    /// update or handover operation is already active.
+    pub(crate) fn try_lock_pending(
+        &self,
+    ) -> Result<MutexGuard<'_, Option<AppliedClientUpdate>>, Error> {
+        self.pending
+            .try_lock()
+            .map_err(|_| Error::OperationBusy("another update operation is already running".into()))
     }
 
     /// Returns a clone of the pending update record if one is waiting to restart.
@@ -216,13 +240,21 @@ impl RecoveryManager {
             target_path: exe.clone(),
             old_save_path: previous_path.clone(),
             checksum: signed_hash,
+            old_save_reservation: Some(reservation),
         };
         let apply_res = match apply_staged_binary(asset, &options, MAX_CLIENT_ASSET_SIZE as usize) {
             Ok(new_hash) => Ok(new_hash),
             Err(step_err) => {
                 match retry_client_update_commit(step_err, &options, old_hash, signed_hash) {
                     Ok(()) => Ok(signed_hash),
-                    Err(final_err) => Err(final_err),
+                    Err(final_err) => {
+                        if let Ok(staged) = options.staged_path()
+                            && hash_update_executable(&staged).ok() == Some(signed_hash)
+                        {
+                            let _ = fs::remove_file(&staged);
+                        }
+                        Err(final_err)
+                    }
                 }
             }
         };
@@ -288,7 +320,7 @@ impl RecoveryManager {
         let mut child = match launcher.spawn(&pending.target, &child_env) {
             Ok(child) => child,
             Err(spawn_err) => {
-                let err = restore_failed_client_update(&pending, spawn_err);
+                let err = restore_failed_client_update_with(&pending, spawn_err, &*self.renamer);
                 if err.is_restored() {
                     *pending_guard = None;
                 }
@@ -301,15 +333,23 @@ impl RecoveryManager {
         let outcome =
             await_updated_client(&mut *child, &readiness, &startup_cancel, child_pid, timing).await;
 
-        if let Err(cause) = outcome {
+        if let Err(await_err) = outcome {
             startup_cancel.cancel();
-            if let Err(stop_err) = stop_updated_client(&mut *child, timing.stop_timeout).await {
-                return Err(Error::msg(format!(
-                    "{cause}; could not stop the replacement safely: {stop_err}; previous executable retained at {}",
-                    pending.previous.display()
-                )));
-            }
-            let err = restore_failed_client_update(&pending, cause);
+            let cause = match await_err {
+                AwaitChildError::Exited(cause) => cause,
+                AwaitChildError::StillRunning(cause) => {
+                    if let Err(stop_err) =
+                        stop_updated_client(&mut *child, timing.stop_timeout).await
+                    {
+                        return Err(Error::msg(format!(
+                            "{cause}; could not stop the replacement safely: {stop_err}; previous executable retained at {}",
+                            pending.previous.display()
+                        )));
+                    }
+                    cause
+                }
+            };
+            let err = restore_failed_client_update_with(&pending, cause, &*self.renamer);
             if err.is_restored() {
                 *pending_guard = None;
             }
@@ -330,12 +370,17 @@ impl RecoveryManager {
         let Some(pending) = guard.clone() else {
             return cause;
         };
-        let err = restore_failed_client_update(&pending, cause);
+        let err = restore_failed_client_update_with(&pending, cause, &*self.renamer);
         if err.is_restored() {
             *guard = None;
         }
         err
     }
+}
+
+enum AwaitChildError {
+    Exited(Error),
+    StillRunning(Error),
 }
 
 /// Awaits readiness confirmation from `child`, then verifies that `child`
@@ -346,7 +391,7 @@ async fn await_updated_client(
     cancel: &CancelToken,
     child_pid: u64,
     timing: StartupVerificationConfig,
-) -> Result<(), Error> {
+) -> Result<(), AwaitChildError> {
     {
         let wait_ready = readiness.wait(cancel, child_pid);
         let wait_exit = child.wait();
@@ -359,15 +404,15 @@ async fn await_updated_client(
                     Ok(code) => format!("exit status {code}"),
                     Err(e) => e.to_string(),
                 };
-                return Err(Error::msg(format!(
+                return Err(AwaitChildError::Exited(Error::msg(format!(
                     "updated app exited before startup completed: {detail}"
-                )));
+                ))));
             }
             ready_res = &mut wait_ready => {
                 if let Err(err) = ready_res {
-                    return Err(Error::msg(format!(
+                    return Err(AwaitChildError::StillRunning(Error::msg(format!(
                         "updated app did not confirm startup: {err}"
-                    )));
+                    ))));
                 }
             }
         }
@@ -381,16 +426,18 @@ async fn await_updated_client(
 
         tokio::select! {
             () = cancel.cancelled() => {
-                return Err(Error::msg("updated app startup timed out"));
+                return Err(AwaitChildError::StillRunning(Error::msg(
+                    "updated app startup timed out",
+                )));
             }
             exit_res = &mut wait_exit => {
                 let detail = match exit_res {
                     Ok(code) => format!("exit status {code}"),
                     Err(e) => e.to_string(),
                 };
-                return Err(Error::msg(format!(
+                return Err(AwaitChildError::Exited(Error::msg(format!(
                     "updated app exited during startup: {detail}"
-                )));
+                ))));
             }
             () = &mut stability => {}
         }
@@ -398,13 +445,23 @@ async fn await_updated_client(
     Ok(())
 }
 
-/// Terminates `child` and waits up to `timeout` for it to exit.
+/// Terminates `child` and waits up to `timeout` (covering both `kill` and `wait`)
+/// for it to exit.
 pub async fn stop_updated_client(
     child: &mut dyn ChildProcess,
     timeout: Duration,
 ) -> Result<(), Error> {
-    let kill_err = child.kill().await.err();
-    match tokio::time::timeout(timeout, child.wait()).await {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let kill_err = match tokio::time::timeout_at(deadline, child.kill()).await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
+        Err(_) => {
+            return Err(Error::msg(
+                "replacement process did not exit within five seconds",
+            ));
+        }
+    };
+    match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(Error::Io(e)),
         Err(_) => {
@@ -426,6 +483,15 @@ pub async fn stop_updated_client(
 /// Port of `restoreFailedClientUpdate` + `completeClientUpdateRecovery` in
 /// `client/updater_recovery.go`.
 pub fn restore_failed_client_update(pending: &AppliedClientUpdate, cause: Error) -> Error {
+    restore_failed_client_update_with(pending, cause, &DefaultExclusiveRename)
+}
+
+/// Same as [`restore_failed_client_update`], using an explicit [`ExclusiveRename`] adapter.
+pub fn restore_failed_client_update_with(
+    pending: &AppliedClientUpdate,
+    cause: Error,
+    renamer: &dyn ExclusiveRename,
+) -> Error {
     let old_hash = hash_executable_for_recovery(&pending.previous);
     let new_hash = hash_executable_for_recovery(&pending.target);
     if old_hash.ok() != Some(pending.old_hash) || new_hash.ok() != Some(pending.new_hash) {
@@ -447,15 +513,23 @@ pub fn restore_failed_client_update(pending: &AppliedClientUpdate, cause: Error)
         ));
     }
 
-    if let Err(err) = rename_for_recovery(&pending.target, &failed_path, pending.new_hash) {
+    if let Err(err) =
+        rename_for_recovery_with(&pending.target, &failed_path, pending.new_hash, renamer)
+    {
         return Error::msg(format!(
             "{cause}; could not move failed update: {err}; previous executable retained at {}",
             pending.previous.display()
         ));
     }
 
-    if let Err(err) = rename_for_recovery(&pending.previous, &pending.target, pending.old_hash) {
-        let reinstate = rename_for_recovery(&failed_path, &pending.target, pending.new_hash);
+    if let Err(err) = rename_for_recovery_with(
+        &pending.previous,
+        &pending.target,
+        pending.old_hash,
+        renamer,
+    ) {
+        let reinstate =
+            rename_for_recovery_with(&failed_path, &pending.target, pending.new_hash, renamer);
         return Error::msg(format!(
             "{cause}; could not restore previous executable: {err}; reinstating update: {reinstate:?}; previous executable retained at {}",
             pending.previous.display()
@@ -489,8 +563,8 @@ pub fn complete_client_update_recovery(
 }
 
 /// Creates a uniquely named empty `.noxa-previous-<hex>.exe` file in `dir`
-/// using exclusive creation (`O_EXCL`) and returns its path and file identity.
-fn create_unique_backup_reservation(dir: &Path) -> io::Result<(PathBuf, same_file::Handle)> {
+/// using exclusive creation (`O_EXCL`) and returns its path and zero-handle file identity.
+fn create_unique_backup_reservation(dir: &Path) -> io::Result<(PathBuf, FileIdentity)> {
     for _ in 0..32 {
         let mut rand_bytes = [0u8; 8];
         getrandom::fill(&mut rand_bytes)

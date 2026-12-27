@@ -5,6 +5,7 @@
 
 use std::future::Future;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,11 +22,11 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
-use url::Url;
+use url::{Host, Url};
 
 use crate::Error;
 use crate::operation::CancelToken;
-use crate::url_policy::{MAX_UPDATE_REDIRECTS, UpdateUrlPolicy};
+use crate::url_policy::{MAX_UPDATE_REDIRECTS, UpdateUrlPolicy, has_raw_userinfo};
 
 /// Timeout for GitHub release metadata queries.
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
@@ -230,7 +231,11 @@ impl HttpsUpdateTransport {
                 )));
             }
         };
-        let host = req
+        let url_host = req
+            .url
+            .host()
+            .ok_or_else(|| Error::UrlPolicy("invalid update URL".into()))?;
+        let host_str = req
             .url
             .host_str()
             .ok_or_else(|| Error::UrlPolicy("invalid update URL".into()))?;
@@ -239,18 +244,36 @@ impl HttpsUpdateTransport {
             .port_or_known_default()
             .ok_or_else(|| Error::UrlPolicy("invalid update URL".into()))?;
 
-        let tcp = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect((host, port)))
-            .await
-            .map_err(|_| Error::Http("connect timed out".into()))?
-            .map_err(|e| Error::Http(format!("connect {host}:{port}: {e}")))?;
+        let tcp = match url_host {
+            Host::Ipv4(v4) => {
+                let addr = SocketAddr::from((v4, port));
+                tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| Error::Http("connect timed out".into()))?
+                    .map_err(|e| Error::Http(format!("connect {addr}: {e}")))?
+            }
+            Host::Ipv6(v6) => {
+                let addr = SocketAddr::from((v6, port));
+                tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| Error::Http("connect timed out".into()))?
+                    .map_err(|e| Error::Http(format!("connect {addr}: {e}")))?
+            }
+            Host::Domain(domain) => {
+                tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect((domain, port)))
+                    .await
+                    .map_err(|_| Error::Http("connect timed out".into()))?
+                    .map_err(|e| Error::Http(format!("connect {domain}:{port}: {e}")))?
+            }
+        };
 
         let path_and_query = match req.url.query() {
             Some(q) => format!("{}?{q}", req.url.path()),
             None => req.url.path().to_owned(),
         };
         let host_header = match req.url.port() {
-            Some(p) => format!("{host}:{p}"),
-            None => host.to_owned(),
+            Some(p) => format!("{host_str}:{p}"),
+            None => host_str.to_owned(),
         };
         let mut builder = Request::builder()
             .method(Method::GET)
@@ -268,12 +291,12 @@ impl HttpsUpdateTransport {
             .map_err(|e| Error::Http(format!("create request: {e}")))?;
 
         if use_tls {
-            let server_name_host = host
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(host);
-            let server_name = ServerName::try_from(server_name_host.to_owned())
-                .map_err(|_| Error::Http("invalid TLS server name".into()))?;
+            let server_name = match url_host {
+                Host::Ipv4(v4) => ServerName::IpAddress(v4.into()),
+                Host::Ipv6(v6) => ServerName::IpAddress(v6.into()),
+                Host::Domain(domain) => ServerName::try_from(domain.to_owned())
+                    .map_err(|_| Error::Http("invalid TLS server name".into()))?,
+            };
             let tls_stream = tokio::time::timeout(DIAL_TIMEOUT, self.tls.connect(server_name, tcp))
                 .await
                 .map_err(|_| Error::Http("TLS handshake timed out".into()))?
@@ -285,6 +308,14 @@ impl HttpsUpdateTransport {
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn drive_http1<S>(stream: S, req: Request<Empty<Bytes>>) -> Result<UpdateResponse, Error>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -293,9 +324,9 @@ where
     let (mut sender, conn) = http1::handshake(io)
         .await
         .map_err(|e| Error::Http(format!("HTTP handshake: {e}")))?;
-    let conn_task = tokio::spawn(async move {
+    let conn_guard = AbortOnDrop(tokio::spawn(async move {
         let _ = conn.await;
-    });
+    }));
 
     let resp = sender
         .send_request(req)
@@ -316,17 +347,33 @@ where
     let mut incoming = resp.into_body();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Error>>(8);
     tokio::spawn(async move {
-        // Keep sender and connection alive while streaming response body.
+        // Keep sender and abort-on-drop connection guard alive while streaming;
+        // when the receiver (`ResponseBody`) is dropped, `tx.closed()` fires
+        // immediately, dropping `_conn_guard` and aborting the HTTP/1 socket.
         let _sender = sender;
-        let _conn = conn_task;
-        while let Some(frame) = incoming.frame().await {
+        let _conn_guard = conn_guard;
+        loop {
+            let frame = tokio::select! {
+                biased;
+                () = tx.closed() => break,
+                frame = incoming.frame() => frame,
+            };
+            let Some(frame) = frame else {
+                break;
+            };
             match frame {
                 Ok(frame) => {
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()
-                        && tx.send(Ok(data)).await.is_err()
                     {
-                        break;
+                        let sent = tokio::select! {
+                            biased;
+                            () = tx.closed() => false,
+                            res = tx.send(Ok(data)) => res.is_ok(),
+                        };
+                        if !sent {
+                            break;
+                        }
                     }
                 }
                 Err(e) => {
@@ -405,6 +452,9 @@ impl UpdateHttpClient {
                 };
                 if redirects >= MAX_UPDATE_REDIRECTS {
                     return Err(Error::Http("too many update redirects".into()));
+                }
+                if has_raw_userinfo(loc) {
+                    return Err(Error::UrlPolicy("invalid update URL".into()));
                 }
                 let next = current
                     .join(loc)

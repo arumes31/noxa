@@ -6,20 +6,44 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use same_file::Handle;
-
 use crate::Error;
 use crate::commit::{
-    COMMIT_MAX_ATTEMPTS, COMMIT_RETRY_BUDGET, COMMIT_RETRY_STEP, WINDOWS_SHARING_VIOLATION_ERRNO,
+    COMMIT_MAX_ATTEMPTS, COMMIT_RETRY_BUDGET, COMMIT_RETRY_STEP, FileIdentity,
+    WINDOWS_SHARING_VIOLATION_ERRNO,
 };
 use crate::recovery::hash_update_executable;
+
+/// Platform adapter for atomic, non-overwriting file rename (e.g. Linux
+/// `renameat2(RENAME_NOREPLACE)`, Windows `MoveFileW` without
+/// `MOVEFILE_REPLACE_EXISTING`, macOS `renamex_np(RENAME_EXCL)`).
+///
+/// Portable code never uses `hard_link` + `remove_file`, which is non-atomic
+/// and can leak duplicate entries on Windows sharing violations.
+pub trait ExclusiveRename: Send + Sync {
+    fn rename_no_replace(&self, source: &Path, destination: &Path) -> io::Result<()>;
+}
+
+/// Default portable [`ExclusiveRename`] implementation.
+///
+/// Uses `rustix::fs::renameat_with(..., RenameFlags::NOREPLACE)` on Linux and
+/// fails closed with [`io::ErrorKind::Unsupported`] on other targets unless a
+/// platform adapter is injected.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultExclusiveRename;
+
+impl ExclusiveRename for DefaultExclusiveRename {
+    fn rename_no_replace(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        rename_no_replace(source, destination)
+    }
+}
 
 /// Atomically moves `source` to `destination` without ever overwriting an
 /// existing `destination`.
 ///
 /// - On Linux: uses `renameat2(..., RENAME_NOREPLACE)` via `rustix` (zero `unsafe`).
-/// - On other Unix and Windows: uses `hard_link` (which fails with `AlreadyExists`
-///   atomically if `destination` exists) followed by `remove_file(source)`.
+/// - On non-Linux targets: fails closed with [`io::ErrorKind::Unsupported`];
+///   platform crates inject an [`ExclusiveRename`] adapter (e.g. Windows
+///   `MoveFileW` or macOS `renamex_np`).
 pub fn rename_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -29,12 +53,11 @@ pub fn rename_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        fs::hard_link(source, destination)?;
-        if let Err(err) = fs::remove_file(source) {
-            let _ = fs::remove_file(destination);
-            return Err(err);
-        }
-        Ok(())
+        let _ = (source, destination);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic no-replace rename requires a platform ExclusiveRename adapter on this OS",
+        ))
     }
 }
 
@@ -109,17 +132,27 @@ pub fn rename_for_recovery(
     destination: &Path,
     expected_hash: [u8; 32],
 ) -> Result<(), Error> {
+    rename_for_recovery_with(source, destination, expected_hash, &DefaultExclusiveRename)
+}
+
+/// Same as [`rename_for_recovery`], using an explicit [`ExclusiveRename`] adapter.
+pub fn rename_for_recovery_with(
+    source: &Path,
+    destination: &Path,
+    expected_hash: [u8; 32],
+    renamer: &dyn ExclusiveRename,
+) -> Result<(), Error> {
     let meta = fs::symlink_metadata(source)?;
     if !meta.file_type().is_file() {
         return Err(Error::msg(
             "recovery source identity changed; refusing rename",
         ));
     }
-    let identity = Handle::from_path(source)?;
+    let identity = FileIdentity::from_metadata(&meta);
 
     retry_recovery_io(|| {
         let current_meta = fs::symlink_metadata(source)?;
-        let current_id = Handle::from_path(source)?;
+        let current_id = FileIdentity::from_metadata(&current_meta);
         if !current_meta.file_type().is_file() || current_id != identity {
             return Err(io::Error::other(
                 "recovery source identity changed; refusing rename",
@@ -127,7 +160,7 @@ pub fn rename_for_recovery(
         }
         let hash = hash_update_executable(source).map_err(error_to_io)?;
         let after_meta = fs::symlink_metadata(source)?;
-        let after_id = Handle::from_path(source)?;
+        let after_id = FileIdentity::from_metadata(&after_meta);
         if hash != expected_hash || !after_meta.file_type().is_file() || after_id != identity {
             return Err(io::Error::other("recovery source changed; refusing rename"));
         }
@@ -140,7 +173,7 @@ pub fn rename_for_recovery(
                 ));
             }
         }
-        rename_no_replace(source, destination)
+        renamer.rename_no_replace(source, destination)
     })?;
     Ok(())
 }

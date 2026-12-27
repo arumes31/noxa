@@ -17,12 +17,14 @@ use tokio::sync::oneshot;
 
 use noxa_client_updater::cleanup::{capture_update_backup, finish_update_backup_cleanup};
 use noxa_client_updater::commit::{
-    CommitOptions, CommitStepError, WINDOWS_SHARING_VIOLATION_ERRNO, capture_reservation_identity,
-    is_retryable_commit_rename, remove_client_update_reservation,
+    CommitOptions, CommitStepError, WINDOWS_SHARING_VIOLATION_ERRNO, apply_staged_binary,
+    capture_reservation_identity, commit_binary, is_retryable_commit_rename,
+    remove_client_update_reservation,
 };
 use noxa_client_updater::recovery::{
     AppliedClientUpdate, ChildProcess, ProcessLauncher, RecoveryManager, StartupVerificationConfig,
     complete_client_update_recovery, hash_update_executable, restore_failed_client_update,
+    stop_updated_client,
 };
 use noxa_client_updater::restore_rename::rename_no_replace;
 use noxa_client_updater::{
@@ -161,6 +163,7 @@ fn retryable_commit_rename_strictly_scoped() {
         target_path: PathBuf::from("/app/noxa.exe"),
         old_save_path: PathBuf::from("/app/.noxa-previous-1.exe"),
         checksum: [0u8; 32],
+        old_save_reservation: None,
     };
     let sharing = CommitStepError {
         op: "rename",
@@ -634,4 +637,190 @@ async fn recovery_launch_lifecycle_matrix() {
             }
         }
     }
+}
+
+#[test]
+fn set_phase_rejects_stale_or_foreign_token_and_idle_operation() {
+    let op = UpdateOperation::new();
+    let foreign = CancelToken::new();
+    assert!(op.set_phase(&foreign, UpdatePhase::Verifying).is_err());
+    assert_eq!(op.phase(), UpdatePhase::Idle);
+
+    let (t1, g1) = op.begin(Duration::from_secs(30)).expect("begin 1");
+    assert!(op.set_phase(&foreign, UpdatePhase::Verifying).is_err());
+    assert_eq!(op.phase(), UpdatePhase::Downloading);
+    drop(g1);
+
+    let (t2, g2) = op.begin(Duration::from_secs(30)).expect("begin 2");
+    // Stale token from previous operation is cancelled and must not mutate phase.
+    assert!(op.set_phase(&t1, UpdatePhase::Verifying).is_err());
+    assert_eq!(op.phase(), UpdatePhase::Downloading);
+    op.set_phase(&t2, UpdatePhase::Verifying)
+        .expect("active token succeeds");
+    assert_eq!(op.phase(), UpdatePhase::Verifying);
+    drop(g2);
+}
+
+#[test]
+fn apply_staged_binary_rejects_symlink_and_verifies_reservation_identity() {
+    let tmp = TempTestDir::new("stage-sec");
+    let target = tmp.path().join("noxa.exe");
+    let old_save = tmp.path().join(".noxa-previous-res.exe");
+    let payload = b"verified new binary bytes";
+    let payload_hash: [u8; 32] = Sha256::digest(payload).into();
+    fs::write(&target, b"original exe").unwrap();
+
+    // 1. Symlink at .<target>.new must be rejected without touching symlink target.
+    #[cfg(unix)]
+    {
+        let innocent = tmp.path().join("innocent.txt");
+        fs::write(&innocent, b"do not overwrite").unwrap();
+        let staged = tmp.path().join(".noxa.exe.new");
+        std::os::unix::fs::symlink(&innocent, &staged).unwrap();
+
+        let res_file = File::create(&old_save).unwrap();
+        let res_id = capture_reservation_identity(&res_file).unwrap();
+        drop(res_file);
+
+        let opts = CommitOptions {
+            target_path: target.clone(),
+            old_save_path: old_save.clone(),
+            checksum: payload_hash,
+            old_save_reservation: Some(res_id),
+        };
+        let err = apply_staged_binary(&payload[..], &opts, 1024 * 1024)
+            .expect_err("symlink staged path must be rejected");
+        assert_eq!(err.op, "stage");
+        assert_eq!(fs::read(&innocent).unwrap(), b"do not overwrite");
+        fs::remove_file(&staged).unwrap();
+        fs::remove_file(&old_save).unwrap();
+    }
+
+    // 2. Replaced reservation at old_save_path must not be deleted by commit_binary
+    //    and apply_staged_binary must clean up the staged .new file it created.
+    let res_file = File::create(&old_save).unwrap();
+    let res_id = capture_reservation_identity(&res_file).unwrap();
+    drop(res_file);
+    let moved_orig = tmp.path().join("moved-orig-res");
+    fs::rename(&old_save, &moved_orig).unwrap();
+    fs::write(&old_save, b"unrelated user file").unwrap();
+
+    let opts = CommitOptions {
+        target_path: target.clone(),
+        old_save_path: old_save.clone(),
+        checksum: payload_hash,
+        old_save_reservation: Some(res_id),
+    };
+    let err = apply_staged_binary(&payload[..], &opts, 1024 * 1024)
+        .expect_err("replaced reservation must be rejected");
+    assert_eq!(err.op, "remove");
+    assert_eq!(fs::read(&old_save).unwrap(), b"unrelated user file");
+    assert_eq!(fs::read(&target).unwrap(), b"original exe");
+    assert!(
+        !tmp.path().join(".noxa.exe.new").exists(),
+        "staged .new must be cleaned up after commit failure"
+    );
+
+    // Direct commit_binary also refuses replaced reservation.
+    let err2 = commit_binary(&opts).expect_err("commit_binary must refuse replaced reservation");
+    assert_eq!(err2.op, "remove");
+    assert_eq!(fs::read(&old_save).unwrap(), b"unrelated user file");
+}
+
+#[tokio::test]
+async fn stop_updated_client_bounds_hanging_kill_and_skips_already_exited_child() {
+    struct HangingKillChild;
+    impl ChildProcess for HangingKillChild {
+        fn pid(&self) -> u64 {
+            9991
+        }
+        fn wait<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<i32>> + Send + 'a>> {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                Ok(0)
+            })
+        }
+        fn kill<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+        }
+    }
+
+    let mut hanging = HangingKillChild;
+    let res = tokio::time::timeout(
+        Duration::from_millis(500),
+        stop_updated_client(&mut hanging, Duration::from_millis(80)),
+    )
+    .await
+    .expect("stop_updated_client must bound hanging kill()");
+    assert!(res.is_err());
+
+    // Verify launch_updated_client does NOT call kill() if child already exited.
+    let kill_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    struct AlreadyExitedChild {
+        kill_calls: Arc<std::sync::atomic::AtomicU32>,
+    }
+    impl ChildProcess for AlreadyExitedChild {
+        fn pid(&self) -> u64 {
+            9992
+        }
+        fn wait<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<i32>> + Send + 'a>> {
+            Box::pin(async { Ok(42) })
+        }
+        fn kill<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            let calls = Arc::clone(&self.kill_calls);
+            Box::pin(async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+    struct AlreadyExitedLauncher {
+        kill_calls: Arc<std::sync::atomic::AtomicU32>,
+    }
+    impl ProcessLauncher for AlreadyExitedLauncher {
+        fn spawn(
+            &self,
+            _exe: &Path,
+            _env: &[(String, String)],
+        ) -> Result<Box<dyn ChildProcess>, Error> {
+            Ok(Box::new(AlreadyExitedChild {
+                kill_calls: Arc::clone(&self.kill_calls),
+            }))
+        }
+    }
+
+    let tmp = TempTestDir::new("skip-stop");
+    let exe = tmp.path().join("noxa.exe");
+    fs::write(&exe, b"old").unwrap();
+    let new_bytes = b"new";
+    let new_hash: [u8; 32] = Sha256::digest(new_bytes).into();
+    let recovery = RecoveryManager::new();
+    recovery
+        .apply_client_update(&exe, &new_bytes[..], new_hash)
+        .unwrap();
+    let launcher = AlreadyExitedLauncher {
+        kill_calls: Arc::clone(&kill_calls),
+    };
+    let err = recovery
+        .launch_updated_client(
+            &exe,
+            &[],
+            &launcher,
+            StartupVerificationConfig {
+                startup_timeout: Duration::from_secs(2),
+                startup_stability: Duration::from_millis(50),
+                stop_timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .expect_err("exited child must trigger rollback");
+    assert!(err.is_restored());
+    assert_eq!(
+        kill_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "kill() must not be called on a child that already exited"
+    );
 }
