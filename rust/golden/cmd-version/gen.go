@@ -48,8 +48,8 @@ func runGit(root string, args ...string) {
 		"GIT_AUTHOR_EMAIL=version-test@example.invalid",
 		"GIT_COMMITTER_NAME=Version Test",
 		"GIT_COMMITTER_EMAIL=version-test@example.invalid",
-		"GIT_AUTHOR_DATE=2026-01-02T03:04:05Z",
-		"GIT_COMMITTER_DATE=2026-01-02T03:04:05Z",
+		"GIT_AUTHOR_DATE=2026-01-02T03:04:05+02:00",
+		"GIT_COMMITTER_DATE=2026-01-02T03:04:05+02:00",
 	}
 	if runtime.GOOS == "windows" {
 		for _, key := range []string{"SYSTEMROOT", "WINDIR", "TEMP", "TMP"} {

@@ -83,8 +83,8 @@ fn run_git(root: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "version-test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Version Test")
         .env("GIT_COMMITTER_EMAIL", "version-test@example.invalid")
-        .env("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z")
-        .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z");
+        .env("GIT_AUTHOR_DATE", "2026-01-02T03:04:05+02:00")
+        .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05+02:00");
     #[cfg(windows)]
     for key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
         if let Ok(val) = std::env::var(key) {
