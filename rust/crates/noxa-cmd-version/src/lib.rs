@@ -353,10 +353,16 @@ pub fn check_declarations(root: &Path) -> Result<(), Error> {
         .map_err(|e| Error::new(format!("reading version declaration: {e}")))?;
     let base = declared.trim();
 
-    let package_version = read_json_version(&root.join("client/frontend/package.json"))?;
-    let lock_version = read_lock_version(&root.join("client/frontend/package-lock.json"))?;
-    let wails_version = read_wails_version(&root.join("client/wails.json"))?;
-    let module_version = read_local_module_version(&root.join("client/go.mod"))?;
+    let package_version =
+        read_json_version(&root.join("client").join("frontend").join("package.json"))?;
+    let lock_version = read_lock_version(
+        &root
+            .join("client")
+            .join("frontend")
+            .join("package-lock.json"),
+    )?;
+    let wails_version = read_wails_version(&root.join("client").join("wails.json"))?;
+    let module_version = read_local_module_version(&root.join("client").join("go.mod"))?;
 
     let expected_mod = format!("v{base}");
     let checks = [
@@ -397,12 +403,12 @@ pub fn check_declarations(root: &Path) -> Result<(), Error> {
 }
 
 fn read_json_version(path: &Path) -> Result<String, Error> {
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Default)]
     struct Doc {
         #[serde(default)]
         version: Option<String>,
     }
-    let doc: Doc = decode_json(path)?;
+    let doc: Doc = decode_json::<Option<Doc>>(path)?.unwrap_or_default();
     Ok(doc.version.unwrap_or_default())
 }
 
@@ -412,19 +418,20 @@ fn read_lock_version(path: &Path) -> Result<String, Error> {
         #[serde(default)]
         version: Option<String>,
     }
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Default)]
     struct Doc {
         #[serde(default)]
         version: Option<String>,
         #[serde(default)]
-        packages: Option<HashMap<String, Pkg>>,
+        packages: Option<HashMap<String, Option<Pkg>>>,
     }
-    let doc: Doc = decode_json(path)?;
+    let doc: Doc = decode_json::<Option<Doc>>(path)?.unwrap_or_default();
     let version = doc.version.unwrap_or_default();
     let root_version = doc
         .packages
         .as_ref()
         .and_then(|pkgs| pkgs.get(""))
+        .and_then(|pkg| pkg.as_ref())
         .and_then(|pkg| pkg.version.as_deref())
         .unwrap_or("");
     if root_version != version {
@@ -444,12 +451,12 @@ fn read_wails_version(path: &Path) -> Result<String, Error> {
         #[serde(default, rename = "productVersion")]
         product_version: Option<String>,
     }
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Default)]
     struct Doc {
         #[serde(default)]
         info: Option<Info>,
     }
-    let doc: Doc = decode_json(path)?;
+    let doc: Doc = decode_json::<Option<Doc>>(path)?.unwrap_or_default();
     Ok(doc
         .info
         .and_then(|info| info.product_version)
@@ -465,7 +472,7 @@ fn decode_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> 
         Some(Err(e)) => return Err(Error::new(format!("decoding {}: {e}", path.display()))),
         None => return Err(Error::new(format!("decoding {}: EOF", path.display()))),
     };
-    let rest = raw[stream.byte_offset()..].trim();
+    let rest = raw[stream.byte_offset()..].trim_matches([' ', '\t', '\r', '\n']);
     if !rest.is_empty() {
         let mut rest_stream =
             serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
@@ -516,12 +523,25 @@ fn parse_go_mod_requires(src: &str) -> Result<Vec<(String, String)>, String> {
             continue;
         }
         if let Some(ref block_kind) = in_block {
-            if tokens.len() == 1 && tokens[0] == ")" {
+            if tokens.iter().any(|t| t == "(") {
+                return Err(format!("line {line_no}: unexpected '('"));
+            }
+            if let Some(close_pos) = tokens.iter().position(|t| t == ")") {
+                if close_pos + 1 != tokens.len() {
+                    return Err(format!("line {line_no}: unexpected token after ')'"));
+                }
+                let entry = &tokens[..close_pos];
+                if !entry.is_empty() && block_kind == "require" {
+                    if entry.len() != 2 {
+                        return Err(format!("line {line_no}: usage: module/path v1.2.3"));
+                    }
+                    requires.push((entry[0].clone(), entry[1].clone()));
+                }
                 in_block = None;
                 continue;
             }
             if block_kind == "require" {
-                if tokens.len() < 2 {
+                if tokens.len() != 2 {
                     return Err(format!("line {line_no}: usage: module/path v1.2.3"));
                 }
                 requires.push((tokens[0].clone(), tokens[1].clone()));
@@ -529,19 +549,44 @@ fn parse_go_mod_requires(src: &str) -> Result<Vec<(String, String)>, String> {
             continue;
         }
         let directive = tokens[0].as_str();
-        if tokens.len() == 2 && tokens[1] == "(" {
+        if directive == ")" {
+            return Err(format!("line {line_no}: unexpected ')'"));
+        }
+        if let Some(open_pos) = tokens.iter().position(|t| t == "(") {
+            if open_pos == 0 || (directive == "require" && open_pos != 1) {
+                return Err(format!("line {line_no}: unexpected '('"));
+            }
+            let after_open = &tokens[open_pos + 1..];
+            if after_open.iter().any(|t| t == "(") {
+                return Err(format!("line {line_no}: unexpected '('"));
+            }
+            if let Some(close_rel) = after_open.iter().position(|t| t == ")") {
+                if close_rel + 1 != after_open.len() {
+                    return Err(format!("line {line_no}: unexpected token after ')'"));
+                }
+                let inner = &after_open[..close_rel];
+                if directive == "require" && !inner.is_empty() {
+                    if inner.len() != 2 {
+                        return Err(format!("line {line_no}: usage: require module/path v1.2.3"));
+                    }
+                    requires.push((inner[0].clone(), inner[1].clone()));
+                }
+                continue;
+            }
+            if !after_open.is_empty() && directive == "require" {
+                if after_open.len() != 2 {
+                    return Err(format!("line {line_no}: usage: require module/path v1.2.3"));
+                }
+                requires.push((after_open[0].clone(), after_open[1].clone()));
+            }
             in_block = Some(directive.to_string());
             continue;
         }
         if directive == "require" {
-            if tokens.len() < 3 {
+            if tokens.len() != 3 {
                 return Err(format!("line {line_no}: usage: require module/path v1.2.3"));
             }
             requires.push((tokens[1].clone(), tokens[2].clone()));
-        } else if tokens.last().is_some_and(|t| t == "(") {
-            in_block = Some(directive.to_string());
-        } else if directive == ")" {
-            return Err(format!("line {line_no}: unexpected ')'"));
         }
     }
     if in_block.is_some() {
@@ -552,39 +597,35 @@ fn parse_go_mod_requires(src: &str) -> Result<Vec<(String, String)>, String> {
 
 fn tokenize_go_mod_line(line: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
+    let mut chars = line.char_indices().peekable();
+    while let Some(&(i, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
             continue;
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+        if ch == '/' && line[i..].starts_with("//") {
             break;
         }
-        if b == b'(' || b == b')' {
-            tokens.push((b as char).to_string());
-            i += 1;
+        if ch == '(' || ch == ')' {
+            tokens.push(ch.to_string());
+            chars.next();
             continue;
         }
-        if b == b'"' {
-            i += 1;
+        if ch == '"' {
+            chars.next();
             let mut s = String::new();
             let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    s.push(bytes[i] as char);
-                    i += 1;
-                } else if bytes[i] == b'"' {
-                    i += 1;
+            while let Some((_, c)) = chars.next() {
+                if c == '\\' {
+                    let Some((_, escaped)) = chars.next() else {
+                        return Err("unterminated string".to_string());
+                    };
+                    s.push(escaped);
+                } else if c == '"' {
                     closed = true;
                     break;
                 } else {
-                    let ch = line[i..].chars().next().expect("valid utf8");
-                    s.push(ch);
-                    i += ch.len_utf8();
+                    s.push(c);
                 }
             }
             if !closed {
@@ -593,29 +634,36 @@ fn tokenize_go_mod_line(line: &str) -> Result<Vec<String>, String> {
             tokens.push(s);
             continue;
         }
-        if b == b'`' {
-            i += 1;
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'`' {
-                i += 1;
+        if ch == '`' {
+            chars.next();
+            let start = i + ch.len_utf8();
+            let mut end = None;
+            for (idx, c) in chars.by_ref() {
+                if c == '`' {
+                    end = Some(idx);
+                    break;
+                }
             }
-            if i >= bytes.len() {
+            let Some(end) = end else {
                 return Err("unterminated raw string".to_string());
-            }
-            tokens.push(line[start..i].to_string());
-            i += 1;
+            };
+            tokens.push(line[start..end].to_string());
             continue;
         }
         let start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'('
-            && bytes[i] != b')'
-            && !(bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/')
-        {
-            i += 1;
+        let mut end = line.len();
+        while let Some(&(idx, c)) = chars.peek() {
+            if c.is_whitespace()
+                || c == '('
+                || c == ')'
+                || (c == '/' && line[idx..].starts_with("//"))
+            {
+                end = idx;
+                break;
+            }
+            chars.next();
         }
-        tokens.push(line[start..i].to_string());
+        tokens.push(line[start..end].to_string());
     }
     Ok(tokens)
 }

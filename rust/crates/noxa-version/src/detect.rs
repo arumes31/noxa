@@ -467,6 +467,8 @@ impl GitRunner<'_> {
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
                     let _ = out_thread.join();
                     let _ = err_thread.join();
                     return Err(DetectError::new(format!("git {}: {err}", args.join(" "))));
@@ -646,9 +648,18 @@ fn excluded_source_file(name: &str) -> bool {
 }
 
 fn clean_rel_slash(name: &str) -> String {
+    #[cfg(windows)]
     let is_abs = name.starts_with('/') || name.starts_with('\\');
+    #[cfg(not(windows))]
+    let is_abs = name.starts_with('/');
+
     let mut parts: Vec<&str> = Vec::new();
-    for part in name.split(['/', '\\']) {
+    #[cfg(windows)]
+    let split = name.split(['/', '\\']);
+    #[cfg(not(windows))]
+    let split = name.split('/');
+
+    for part in split {
         match part {
             "" | "." => {}
             ".." if parts.last().is_some_and(|&last| last != "..") => {
@@ -665,14 +676,25 @@ fn clean_rel_slash(name: &str) -> String {
     }
 }
 
+fn is_safe_rel_path(clean: &str) -> bool {
+    if clean == "." || clean.starts_with('/') || clean == ".." || clean.starts_with("../") {
+        return false;
+    }
+    let rel = from_slash(clean);
+    if rel.is_absolute() {
+        return false;
+    }
+    !rel.components().any(|c| {
+        matches!(
+            c,
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir
+        )
+    })
+}
+
 fn hash_path(hasher: &mut Sha256, root: &Path, name: &str) -> Result<(), DetectError> {
     let clean = clean_rel_slash(name);
-    if clean == "."
-        || clean.starts_with('/')
-        || clean == ".."
-        || clean.starts_with("../")
-        || Path::new(&clean).is_absolute()
-    {
+    if !is_safe_rel_path(&clean) {
         return Err(DetectError::new(format!(
             "unsafe repository path {}",
             q(name)
@@ -805,4 +827,30 @@ fn to_slash(path: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_rel_slash_and_safety_checks() {
+        assert!(!is_safe_rel_path("."));
+        assert!(!is_safe_rel_path(".."));
+        assert!(!is_safe_rel_path("../secret"));
+        assert!(!is_safe_rel_path("/etc/passwd"));
+        assert!(is_safe_rel_path("a/b.txt"));
+
+        #[cfg(not(windows))]
+        {
+            assert_eq!(clean_rel_slash(r"dir\file.txt"), r"dir\file.txt");
+            assert!(is_safe_rel_path(&clean_rel_slash(r"dir\file.txt")));
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(!is_safe_rel_path(&clean_rel_slash("C:foo")));
+            assert!(!is_safe_rel_path(&clean_rel_slash(r"C:\foo")));
+        }
+    }
 }

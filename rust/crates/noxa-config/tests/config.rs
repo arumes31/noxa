@@ -640,3 +640,193 @@ fn fuzz_seeds_and_duration_formatting() {
         assert_eq!(parse_go_duration(raw).expect(raw).to_string(), fmt);
     }
 }
+
+#[test]
+fn validate_recording_fails_closed_without_windows_acl_acknowledgement() {
+    let mut cfg = dev_default();
+    cfg.recording.enabled = true;
+    cfg.recording.windows_acl_ready = false;
+    let result = cfg.validate();
+    if cfg!(windows) {
+        let err = result
+            .expect_err("Validate() should fail without Windows ACL acknowledgement")
+            .to_string();
+        assert!(
+            err.contains("recording.windows_acl_ready"),
+            "Validate() = {err:?}, want Windows ACL acknowledgement error"
+        );
+    } else {
+        result.expect("recording without windows_acl_ready is allowed on non-Windows");
+    }
+}
+
+#[test]
+fn regression_origin_double_brackets_and_empty_ipv6_zone() {
+    for invalid in [
+        "https://[[2001:db8::1]",
+        "https://[[[2001:db8::1]:443",
+        "https://[fe80::1%25]",
+    ] {
+        assert!(
+            validate_https_origin(invalid).is_err(),
+            "accepted invalid origin {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn regression_partial_query_parsing_and_force_query_redaction() {
+    // Managed turns: with UDP transport + malformed extra escape must still be rejected.
+    let mut cfg = dev_default();
+    cfg.webrtc.udp_addr = ":12341".into();
+    cfg.turn.managed = true;
+    cfg.turn.credentials_ttl = GoDuration::HOUR;
+    cfg.turn.public_ip = "203.0.113.1".into();
+    cfg.turn.tls_proxy_listen_addr = "10.12.0.3:12341".into();
+    cfg.turn.tls_proxy_trusted_ips = vec!["10.12.0.2".into()];
+    cfg.turn.uris = vec!["turns:turn.example:12341?transport=udp&x=%zz".into()];
+    let err = cfg
+        .validate()
+        .expect_err("UDP transport with trailing bad escape must be rejected")
+        .to_string();
+    assert!(
+        err.contains("managed turns: requires TCP transport"),
+        "unexpected error: {err}"
+    );
+
+    // redact_url keeps valid non-sensitive params when another param has a bad escape.
+    let mut r = dev_default();
+    r.database_url = "postgres://u:p@db:5432/noxa?sslmode=verify-full&token=secret&bad=%zz".into();
+    assert_eq!(
+        r.redacted_database_url(),
+        "postgres://db:5432/noxa?sslmode=verify-full"
+    );
+
+    // redact_url preserves bare trailing '?' (force_query) matching Go's url.URL.String().
+    r.database_url = "postgres://u:p@db:5432/noxa?".into();
+    assert_eq!(r.redacted_database_url(), "postgres://db:5432/noxa?");
+}
+
+#[test]
+fn regression_env_override_on_null_yaml_section() {
+    let cfg = decode_yaml_with_env(
+        Some(b"dev_mode: true\nweb:\n"),
+        &[
+            ("NOXA_WEB_ENABLED".into(), "true".into()),
+            ("NOXA_WEB_PUBLIC_URL".into(), "https://chat.example".into()),
+            ("NOXA_WEB_TRUSTED_PROXIES".into(), "10.0.0.0/8".into()),
+        ],
+        "0.7.1",
+    )
+    .expect("env overrides on null web section");
+    assert!(cfg.web.enabled);
+    assert_eq!(cfg.web.public_url, "https://chat.example");
+    assert_eq!(cfg.web.trusted_proxies, vec!["10.0.0.0/8"]);
+}
+
+#[test]
+fn regression_yaml_null_preserves_defaults_while_empty_string_overrides() {
+    let yaml = b"dev_mode: true
+server_name: null
+tls_enabled: null
+max_clients: null
+shutdown_timeout: null
+turn:
+  relay_min_port: null
+webrtc:
+  ice_servers: null
+";
+    let cfg = decode_yaml_with_env(Some(yaml), &[], "0.7.1").expect("null preserves defaults");
+    let defaults = Config::default();
+    assert_eq!(cfg.server_name, defaults.server_name);
+    assert_eq!(cfg.tls_enabled, defaults.tls_enabled);
+    assert_eq!(cfg.max_clients, defaults.max_clients);
+    assert_eq!(cfg.shutdown_timeout, defaults.shutdown_timeout);
+    assert_eq!(cfg.turn.relay_min_port, defaults.turn.relay_min_port);
+    assert_eq!(cfg.webrtc.ice_servers, defaults.webrtc.ice_servers);
+
+    // Explicit empty string still overrides default and fails validation where disallowed.
+    let err = decode_yaml_with_env(Some(b"dev_mode: true\nserver_name: \"\"\n"), &[], "0.7.1")
+        .expect_err("explicit empty server_name must override default and fail validation")
+        .to_string();
+    assert!(err.contains("server_name"), "{err}");
+}
+
+#[test]
+fn regression_duplicate_yaml_keys_and_numeric_coercion() {
+    // Exact duplicate keys and case-colliding keys must fail.
+    for yaml in [
+        &b"dev_mode: true\nmax_clients: 10\nmax_clients: 20\n"[..],
+        b"dev_mode: true\nmax_clients: 10\nMax_Clients: 20\n",
+    ] {
+        assert!(
+            decode_yaml_with_env(Some(yaml), &[], "0.7.1").is_err(),
+            "accepted duplicate YAML keys"
+        );
+    }
+
+    // Non-finite floats rejected for i64 and u16.
+    for yaml in [
+        &b"dev_mode: true\nmax_clients: .inf\n"[..],
+        b"dev_mode: true\nmax_clients: -.inf\n",
+        b"dev_mode: true\nmax_clients: .nan\n",
+        b"dev_mode: true\nturn:\n  relay_min_port: .inf\n",
+        b"dev_mode: true\nturn:\n  relay_min_port: .nan\n",
+    ] {
+        assert!(
+            decode_yaml_with_env(Some(yaml), &[], "0.7.1").is_err(),
+            "accepted non-finite float"
+        );
+    }
+
+    // +0x hex and 0... octal strings supported by parse_go_int.
+    let cfg = decode_yaml_with_env(
+        Some(b"dev_mode: true\n"),
+        &[
+            ("NOXA_MAX_CLIENTS".into(), "+0x20".into()),
+            ("NOXA_FILE_MAX_CONNECTIONS".into(), "010".into()),
+        ],
+        "0.7.1",
+    )
+    .expect("hex and octal env ints");
+    assert_eq!(cfg.max_clients, 32);
+    assert_eq!(cfg.file_max_connections, 8);
+}
+
+#[test]
+fn regression_non_canonical_cidr_prefixes_rejected() {
+    for bad in [
+        "10.0.0.0/08",
+        "10.0.0.0/+8",
+        "2001:db8::/032",
+        "2001:db8::/+32",
+    ] {
+        assert!(
+            parse_query_allowed_cidrs(&[bad.into()]).is_err(),
+            "query_allowed_cidrs accepted {bad}"
+        );
+
+        let mut cfg = dev_default();
+        cfg.health_trusted_proxies = vec![bad.into()];
+        assert!(
+            cfg.validate().is_err(),
+            "health_trusted_proxies accepted {bad}"
+        );
+
+        let mut cfg = dev_default();
+        cfg.webrtc.allowed_remote_cidrs = vec![bad.into()];
+        assert!(
+            cfg.validate().is_err(),
+            "webrtc.allowed_remote_cidrs accepted {bad}"
+        );
+
+        let mut cfg = dev_default();
+        cfg.web.enabled = true;
+        cfg.web.public_url = "https://chat.example".into();
+        cfg.web.trusted_proxies = vec![bad.into()];
+        assert!(
+            cfg.validate().is_err(),
+            "web.trusted_proxies accepted {bad}"
+        );
+    }
+}

@@ -243,6 +243,18 @@ fn source_fingerprint_tracks_content_and_ignores_outputs() {
     assert_eq!(first, reverted);
 }
 
+#[cfg(unix)]
+#[test]
+fn source_fingerprint_handles_unix_backslash_filename() {
+    let root = TempDir::new("noxa-version-backslash");
+    write_test_file(&root.0.join("VERSION"), "0.4.0\n");
+    write_test_file(&root.0.join(r"literal\backslash.txt"), "hello\n");
+    let first = source_fingerprint(&root.0).expect("hash file with literal backslash");
+    write_test_file(&root.0.join(r"literal\backslash.txt"), "changed\n");
+    let second = source_fingerprint(&root.0).expect("hash changed backslash file");
+    assert_ne!(first, second);
+}
+
 #[test]
 fn detect_git_states() {
     let root = TempDir::new("noxa-version-git");

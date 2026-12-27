@@ -72,7 +72,7 @@ impl GoUrl {
     }
 
     pub fn query(&self) -> BTreeMap<String, Vec<String>> {
-        parse_query(&self.raw_query).unwrap_or_default()
+        parse_query(&self.raw_query).0
     }
 
     /// Reconstructs the URL string following Go's `(*url.URL).String()`.
@@ -254,7 +254,9 @@ fn strip_port(hostport: &str) -> &str {
         return hostport;
     };
     if let Some(end) = hostport.find(']') {
-        return hostport[..end].trim_start_matches('[');
+        return hostport[..end]
+            .strip_prefix('[')
+            .unwrap_or(&hostport[..end]);
     }
     &hostport[..colon]
 }
@@ -264,12 +266,14 @@ fn port_only(hostport: &str) -> &str {
         return "";
     };
     if let Some(end) = hostport.find(']') {
-        return hostport[end + 1..].trim_start_matches(':');
+        return hostport[end + 1..]
+            .strip_prefix(':')
+            .unwrap_or(&hostport[end + 1..]);
     }
     &hostport[colon + 1..]
 }
 
-pub(crate) fn parse_query(raw: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
+pub(crate) fn parse_query(raw: &str) -> (BTreeMap<String, Vec<String>>, Option<String>) {
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut err: Option<String> = None;
     let mut rest = raw;
@@ -309,10 +313,7 @@ pub(crate) fn parse_query(raw: &str) -> Result<BTreeMap<String, Vec<String>>, St
         };
         map.entry(key).or_default().push(value);
     }
-    if let Some(e) = err {
-        return Err(e);
-    }
-    Ok(map)
+    (map, err)
 }
 
 pub(crate) fn encode_query(values: &BTreeMap<String, Vec<String>>) -> String {

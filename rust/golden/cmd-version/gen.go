@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"noxa/internal/version"
@@ -37,11 +38,11 @@ func writeFile(path, content string, mode os.FileMode) {
 
 func runGit(root string, args ...string) {
 	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
-	cmd.Env = []string{
+	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + root,
 		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_AUTHOR_NAME=Version Test",
 		"GIT_AUTHOR_EMAIL=version-test@example.invalid",
@@ -50,6 +51,14 @@ func runGit(root string, args ...string) {
 		"GIT_AUTHOR_DATE=2026-01-02T03:04:05Z",
 		"GIT_COMMITTER_DATE=2026-01-02T03:04:05Z",
 	}
+	if runtime.GOOS == "windows" {
+		for _, key := range []string{"SYSTEMROOT", "WINDIR", "TEMP", "TMP"} {
+			if val := os.Getenv(key); val != "" {
+				env = append(env, key+"="+val)
+			}
+		}
+	}
+	cmd.Env = env
 	if out, err := cmd.CombinedOutput(); err != nil {
 		panic(fmt.Sprintf("git %s: %v\n%s", strings.Join(args, " "), err, out))
 	}

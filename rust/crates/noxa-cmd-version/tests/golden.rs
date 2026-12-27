@@ -68,24 +68,30 @@ fn write_file(path: &Path, content: &str, mode: u32) {
 
 fn run_git(root: &Path, args: &[&str]) {
     let path_env = std::env::var("PATH").unwrap_or_default();
-    let out = Command::new("git")
-        .arg("-C")
+    let dev_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(root)
         .args(args)
         .env_clear()
         .env("PATH", path_env)
         .env("HOME", root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", dev_null)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_AUTHOR_NAME", "Version Test")
         .env("GIT_AUTHOR_EMAIL", "version-test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Version Test")
         .env("GIT_COMMITTER_EMAIL", "version-test@example.invalid")
         .env("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z")
-        .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z")
-        .output()
-        .expect("git");
+        .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z");
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    let out = cmd.output().expect("git");
     assert!(
         out.status.success(),
         "git {:?}: {}",

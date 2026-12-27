@@ -193,3 +193,180 @@ fn test_binary_invocation() {
             .starts_with(&format!("{DECLARED_RELEASE}-dev+"))
     );
 }
+
+#[test]
+fn test_parse_flags_edge_cases() {
+    let run_args = |args: &[&str]| -> (Result<(), noxa_cmd_version::Error>, String, String) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let res = run(&owned, &mut stdout, &mut stderr);
+        (
+            res,
+            String::from_utf8(stdout).expect("stdout utf8"),
+            String::from_utf8(stderr).expect("stderr utf8"),
+        )
+    };
+
+    // `--` stops flag parsing; following arg is positional.
+    let (res, _, _) = run_args(&["--", "-format"]);
+    assert_eq!(
+        res.unwrap_err().to_string(),
+        "unexpected argument \"-format\""
+    );
+
+    // Bare `-` is positional.
+    let (res, _, _) = run_args(&["-"]);
+    assert_eq!(res.unwrap_err().to_string(), "unexpected argument \"-\"");
+
+    // Bad flag syntax.
+    for bad in ["---bad", "-=x"] {
+        let (res, _, stderr) = run_args(&[bad]);
+        let msg = format!("bad flag syntax: {bad}");
+        assert_eq!(res.unwrap_err().to_string(), msg);
+        assert!(stderr.contains(&msg));
+    }
+
+    // -check=false with -format runtime skips repo detection.
+    let (res, stdout, _) = run_args(&["-check=false", "-format=runtime"]);
+    res.expect("-check=false should succeed");
+    assert!(
+        stdout
+            .trim()
+            .starts_with(&format!("{DECLARED_RELEASE}-dev+"))
+    );
+
+    // -check=invalid fails boolean parsing.
+    let (res, _, stderr) = run_args(&["-check=invalid"]);
+    let err = res.unwrap_err().to_string();
+    assert!(err.contains("invalid boolean value \"invalid\" for -check"));
+    assert!(stderr.contains("invalid boolean value"));
+
+    // -h and -help print usage and return help error.
+    for flag in ["-h", "-help", "--help"] {
+        let (res, _, stderr) = run_args(&[flag]);
+        assert_eq!(res.unwrap_err().to_string(), "flag: help requested");
+        assert!(stderr.contains("Usage of version:"));
+    }
+
+    // Missing value for string flags.
+    for flag in ["-format", "-root"] {
+        let (res, _, stderr) = run_args(&[flag]);
+        let expected = format!("flag needs an argument: {flag}");
+        assert_eq!(res.unwrap_err().to_string(), expected);
+        assert!(stderr.contains(&expected));
+    }
+
+    // Unknown flag.
+    let (res, _, stderr) = run_args(&["-bogus"]);
+    assert_eq!(
+        res.unwrap_err().to_string(),
+        "flag provided but not defined: -bogus"
+    );
+    assert!(stderr.contains("flag provided but not defined: -bogus"));
+
+    // Stops flag parsing at first positional (does not complain about trailing unknown flag).
+    let (res, _, _) = run_args(&["pos", "-bogus"]);
+    assert_eq!(res.unwrap_err().to_string(), "unexpected argument \"pos\"");
+}
+
+#[test]
+fn test_go_mod_and_json_edge_cases() {
+    let ver = DECLARED_RELEASE;
+
+    // Single-line require block: `require ( noxa vX.Y.Z )`.
+    let root = TempDir::new("noxa-cmd-version-gomod-single");
+    write_valid_declarations(&root.0, ver);
+    write_file(
+        &root.0.join("client").join("go.mod"),
+        &format!("module noxa/client\n\nrequire ( noxa v{ver} )\n"),
+    );
+    check_declarations(&root.0).expect("single-line require block");
+
+    // Empty require block `require ()` followed by valid require.
+    write_file(
+        &root.0.join("client").join("go.mod"),
+        &format!("module noxa/client\n\nrequire ()\nrequire noxa v{ver}\n"),
+    );
+    check_declarations(&root.0).expect("empty require block");
+
+    // Closing `)` on same line as entry inside block.
+    write_file(
+        &root.0.join("client").join("go.mod"),
+        &format!("module noxa/client\n\nrequire (\n\tnoxa v{ver})\n"),
+    );
+    check_declarations(&root.0).expect("inline closing paren");
+
+    // UTF-8 escape in quoted string and UTF-8 comment do not panic.
+    write_file(
+        &root.0.join("client").join("go.mod"),
+        &format!("module \"noxa/\\é\" // café\n\nrequire \"noxa\" \"v{ver}\"\n"),
+    );
+    check_declarations(&root.0).expect("utf-8 escape in go.mod");
+
+    // Extra tokens on require line or block must be rejected.
+    for bad in [
+        format!("module noxa/client\nrequire noxa v{ver} extra\n"),
+        format!("module noxa/client\nrequire (\n\tnoxa v{ver} extra\n)\n"),
+        format!("module noxa/client\nrequire ( noxa v{ver} ) extra\n"),
+    ] {
+        write_file(&root.0.join("client").join("go.mod"), &bad);
+        assert!(
+            check_declarations(&root.0).is_err(),
+            "accepted malformed go.mod: {bad:?}"
+        );
+    }
+
+    // Restore valid go.mod and check JSON null handling in package-lock.json.
+    write_valid_declarations(&root.0, ver);
+    write_file(
+        &root
+            .0
+            .join("client")
+            .join("frontend")
+            .join("package-lock.json"),
+        &format!(
+            "{{\"version\":\"{ver}\",\"packages\":{{\"\":{{\"version\":\"{ver}\"}},\"other\":null}}}}\n"
+        ),
+    );
+    check_declarations(&root.0).expect("null entry in packages map");
+
+    // `{"packages": {"": null}}` decodes cleanly (mismatch reported as version mismatch, not decode error).
+    write_file(
+        &root
+            .0
+            .join("client")
+            .join("frontend")
+            .join("package-lock.json"),
+        "{\"version\":\"\",\"packages\":{\"\":null}}\n",
+    );
+    let err = check_declarations(&root.0).unwrap_err().to_string();
+    assert!(
+        err.contains("client/frontend/package-lock.json is \"\""),
+        "expected version mismatch rather than JSON decode error, got: {err}"
+    );
+
+    // Top-level JSON null in package.json decodes cleanly (fails version match, not decode).
+    write_valid_declarations(&root.0, ver);
+    write_file(
+        &root.0.join("client").join("frontend").join("package.json"),
+        "null\n",
+    );
+    let err = check_declarations(&root.0).unwrap_err().to_string();
+    assert!(
+        err.contains("client/frontend/package.json is \"\""),
+        "expected version mismatch for null package.json, got: {err}"
+    );
+
+    // Trailing non-JSON Unicode whitespace (U+00A0 NBSP) must fail decoding.
+    write_valid_declarations(&root.0, ver);
+    write_file(
+        &root.0.join("client").join("frontend").join("package.json"),
+        &format!("{{\"version\":\"{ver}\"}}\u{00a0}"),
+    );
+    let err = check_declarations(&root.0).unwrap_err().to_string();
+    assert!(
+        err.contains("decoding"),
+        "expected decode error for trailing U+00A0, got: {err}"
+    );
+}

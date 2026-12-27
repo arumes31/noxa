@@ -8,7 +8,8 @@ use ipnet::IpNet;
 use noxa_gocompat_strconv::quote;
 
 use crate::download_origin::{
-    is_4in6, parse_go_atoi, parse_proxy_cidrs, parse_query_allowed_cidrs, validate_https_origin,
+    is_4in6, parse_go_atoi, parse_go_prefix, parse_proxy_cidrs, parse_query_allowed_cidrs,
+    validate_https_origin,
 };
 use crate::duration::GoDuration;
 use crate::ports::{
@@ -765,7 +766,7 @@ impl Config {
             errs.push("webrtc.external_ips requires webrtc.udp_addr".to_string());
         }
         for raw in &self.webrtc.allowed_remote_cidrs {
-            let valid = raw.parse::<IpNet>().ok().is_some_and(|p| !is_4in6(p));
+            let valid = parse_go_prefix(raw).is_some_and(|p| !is_4in6(p));
             if !valid {
                 errs.push(format!(
                     "webrtc.allowed_remote_cidrs contains invalid CIDR {}",
@@ -1099,8 +1100,10 @@ pub fn validate_production_database_url(raw: &str) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let query = parse_query(&parsed.raw_query)
-        .map_err(|_| "database_url query is malformed".to_string())?;
+    let (query, query_err) = parse_query(&parsed.raw_query);
+    if query_err.is_some() {
+        return Err("database_url query is malformed".to_string());
+    }
     for (key, values) in &query {
         if values.len() != 1 {
             return Err("database_url must not contain repeated query parameters".to_string());
@@ -1167,7 +1170,6 @@ pub(crate) fn redact_url(raw: &str) -> String {
     let mut query = parsed.query();
     query.retain(|key, _| !sensitive_query_key(key));
     parsed.raw_query = encode_query(&query);
-    parsed.force_query = false;
     parsed.to_url_string()
 }
 

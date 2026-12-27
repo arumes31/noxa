@@ -155,7 +155,12 @@ fn yaml_to_node(y: &Yaml<'_>) -> Result<Node, Error> {
             for (k, v) in map {
                 let key = yaml_key_to_string(k)?.to_lowercase();
                 let val = yaml_to_node(v)?;
-                out.insert(key, val);
+                if out.insert(key.clone(), val).is_some() {
+                    return Err(Error::new(format!(
+                        "reading config file: duplicate mapping key {}",
+                        quote(key.as_bytes())
+                    )));
+                }
             }
             Ok(Node::Map(out))
         }
@@ -374,6 +379,9 @@ fn apply_env_overrides(tree: &mut BTreeMap<String, Node>, env: &BTreeMap<String,
                 let sub = tree
                     .entry(section.to_string())
                     .or_insert_with(|| Node::Map(BTreeMap::new()));
+                if matches!(sub, Node::Null) {
+                    *sub = Node::Map(BTreeMap::new());
+                }
                 if let Node::Map(map) = sub {
                     map.insert(key.to_string(), Node::Str(val.clone()));
                 }
@@ -647,6 +655,9 @@ fn decode_str(map: &BTreeMap<String, Node>, key: &str, dst: &mut String) -> Resu
     let Some(node) = map.get(key) else {
         return Ok(());
     };
+    if matches!(node, Node::Null) {
+        return Ok(());
+    }
     *dst = node_to_string(key, node)?;
     Ok(())
 }
@@ -669,7 +680,7 @@ fn decode_bool(map: &BTreeMap<String, Node>, key: &str, dst: &mut bool) -> Resul
         return Ok(());
     };
     *dst = match node {
-        Node::Null => false,
+        Node::Null => return Ok(()),
         Node::Bool(b) => *b,
         Node::Int(n) => *n != 0,
         Node::Float(f) => *f != 0.0,
@@ -701,10 +712,17 @@ fn decode_i64(map: &BTreeMap<String, Node>, key: &str, dst: &mut i64) -> Result<
         return Ok(());
     };
     *dst = match node {
-        Node::Null => 0,
+        Node::Null => return Ok(()),
         Node::Int(n) => *n,
         Node::Bool(b) => i64::from(*b),
-        Node::Float(f) => *f as i64,
+        Node::Float(f) => {
+            if !f.is_finite() || *f < (i64::MIN as f64) || *f >= 9_223_372_036_854_775_808.0 {
+                return Err(Error::new(format!(
+                    "unmarshalling config: cannot parse '{key}' as int: non-finite or out-of-range float"
+                )));
+            }
+            *f as i64
+        }
         Node::Str(s) => {
             if s.is_empty() {
                 0
@@ -731,9 +749,17 @@ fn decode_u16(map: &BTreeMap<String, Node>, key: &str, dst: &mut u16) -> Result<
         return Ok(());
     };
     let val = match node {
-        Node::Null => 0i64,
+        Node::Null => return Ok(()),
         Node::Int(n) => *n,
         Node::Bool(b) => i64::from(*b),
+        Node::Float(f) => {
+            if !f.is_finite() || *f < 0.0 || *f > f64::from(u16::MAX) {
+                return Err(Error::new(format!(
+                    "unmarshalling config: '{key}' value {f} out of range for uint16"
+                )));
+            }
+            *f as i64
+        }
         Node::Str(s) => {
             if s.is_empty() {
                 0
@@ -746,7 +772,7 @@ fn decode_u16(map: &BTreeMap<String, Node>, key: &str, dst: &mut u16) -> Result<
                 })?
             }
         }
-        _ => {
+        Node::Seq(_) | Node::Map(_) => {
             return Err(Error::new(format!(
                 "unmarshalling config: '{key}' expected type 'uint16'"
             )));
@@ -761,13 +787,42 @@ fn decode_u16(map: &BTreeMap<String, Node>, key: &str, dst: &mut u16) -> Result<
 }
 
 fn parse_go_int(s: &str) -> Option<i64> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return i64::from_str_radix(hex, 16).ok();
+    if s.is_empty() {
+        return None;
     }
-    if let Some(hex) = s.strip_prefix("-0x").or_else(|| s.strip_prefix("-0X")) {
-        return i64::from_str_radix(&format!("-{hex}"), 16).ok();
+    let (neg, rest) = match s.as_bytes()[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if rest.is_empty() || rest.starts_with(['+', '-']) {
+        return None;
     }
-    s.parse::<i64>().ok()
+    let (radix, digits) =
+        if let Some(h) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16, h)
+        } else if let Some(b) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            (2, b)
+        } else if let Some(o) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            (8, o)
+        } else if rest.len() > 1 && rest.starts_with('0') {
+            (8, &rest[1..])
+        } else {
+            (10, rest)
+        };
+    if digits.is_empty() || digits.starts_with(['+', '-']) {
+        return None;
+    }
+    let mag = u64::from_str_radix(digits, radix).ok()?;
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
 }
 
 fn decode_duration(
@@ -779,7 +834,7 @@ fn decode_duration(
         return Ok(());
     };
     *dst = match node {
-        Node::Null => GoDuration::ZERO,
+        Node::Null => return Ok(()),
         Node::Int(n) => GoDuration::from_nanos(*n),
         Node::Str(s) => parse_go_duration(s)
             .map_err(|e| Error::new(format!("unmarshalling config: '{key}': {e}")))?,
@@ -801,7 +856,7 @@ fn decode_str_vec(
         return Ok(());
     };
     *dst = match node {
-        Node::Null => Vec::new(),
+        Node::Null => return Ok(()),
         Node::Str(s) => {
             if s.is_empty() {
                 Vec::new()

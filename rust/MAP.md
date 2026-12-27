@@ -491,11 +491,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
   for the Rust binary.
 - `noxa-config`: YAML is parsed with pure-Rust `saphyr` (YAML 1.2) rather
   than `viper` / `yaml.v3` / `mapstructure`, so malformed-YAML and
-  type-mismatch error wording is the port's; all validation,
-  `invalid chat_legacy_history`, HTTPS origin, CIDR, and warning texts
-  match Go's. Signed nanosecond durations are `GoDuration` with Go's
-  `time.ParseDuration` and `time.Duration.String`. `Config` is never nil
-  in Rust, so Go's nil-receiver checks are not reachable.
+  type-mismatch error wording is the port's, and YAML 1.1 `<<` merge keys
+  are not expanded (YAML 1.2 anchors and `*alias` references are
+  supported); all validation, `invalid chat_legacy_history`, HTTPS origin,
+  CIDR, and warning texts match Go's. Signed nanosecond durations are
+  `GoDuration` with Go's `time.ParseDuration` and `time.Duration.String`.
+  `Config` is never nil in Rust, so Go's nil-receiver checks are not
+  reachable.
 
 ## Verification crates
 

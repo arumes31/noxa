@@ -65,8 +65,11 @@ pub fn validate_https_origin(value: &str) -> Result<String, String> {
 
 pub(crate) fn parse_ip_with_zone(host: &str) -> Option<(IpAddr, bool)> {
     if let Some((addr_part, zone)) = host.split_once('%') {
+        if zone.is_empty() {
+            return None;
+        }
         let ip: std::net::Ipv6Addr = addr_part.parse().ok()?;
-        return Some((IpAddr::V6(ip), !zone.is_empty()));
+        return Some((IpAddr::V6(ip), true));
     }
     host.parse::<IpAddr>().ok().map(|ip| (ip, false))
 }
@@ -94,10 +97,24 @@ pub(crate) fn is_4in6(net: IpNet) -> bool {
     matches!(net, IpNet::V6(v6) if v6.addr().to_ipv4_mapped().is_some())
 }
 
+/// Parses a CIDR prefix matching Go's `netip.ParsePrefix`: the prefix length
+/// after `/` must be non-empty ASCII digits without `+`/`-` or leading zeros
+/// (except `"0"` itself).
+pub(crate) fn parse_go_prefix(s: &str) -> Option<IpNet> {
+    let (_, bits_str) = s.split_once('/')?;
+    if bits_str.is_empty()
+        || !bits_str.bytes().all(|b| b.is_ascii_digit())
+        || (bits_str.len() > 1 && bits_str.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<IpNet>().ok()
+}
+
 pub(crate) fn parse_proxy_cidrs(raws: &[String]) -> Result<Vec<IpNet>, String> {
     let mut prefixes = Vec::new();
     for raw in raws {
-        let p: IpNet = raw.parse().map_err(|_| {
+        let p = parse_go_prefix(raw).ok_or_else(|| {
             "trusted proxy list must contain canonical, specific IPv4/IPv6 CIDRs (not /0 or mapped IPv6)".to_string()
         })?;
         if p.prefix_len() == 0 || is_4in6(p) || p != p.trunc() {
@@ -119,8 +136,7 @@ pub fn parse_query_allowed_cidrs(raw: &[String]) -> Result<Vec<IpNet>, String> {
         if entry.is_empty() {
             continue;
         }
-        let prefix = entry.parse::<IpNet>().ok();
-        let valid = prefix.filter(|&p| !is_4in6(p) && p == p.trunc());
+        let valid = parse_go_prefix(entry).filter(|&p| !is_4in6(p) && p == p.trunc());
         match valid {
             Some(p) => prefixes.push(p),
             None => {
