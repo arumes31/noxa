@@ -9,11 +9,17 @@ publish.workspace = true
 
 [dependencies]
 aes-gcm = "0.11.1"
+base64 = "0.23.1"
 deadpool-postgres = { version = "0.15.0", default-features = false, features = ["rt_tokio_1", "runtime", "with-time-0_3"] }
 getrandom = "0.4.4"
+noxa-admission = { path = "../noxa-admission" }
 noxa-authorization = { path = "../noxa-authorization" }
+noxa-devicetrust = { path = "../noxa-devicetrust" }
+noxa-e2ee = { path = "../noxa-e2ee" }
+noxa-gocompat-json = { path = "../noxa-gocompat-json" }
 noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
 noxa-netproto = { path = "../noxa-netproto" }
+noxa-olmdir = { path = "../noxa-olmdir" }
 noxa-safecast = { path = "../noxa-safecast" }
 noxa-tlscert = { path = "../noxa-tlscert" }
 noxa-traffic = { path = "../noxa-traffic" }
@@ -34,6 +40,8 @@ zeroize = "1"
 noxa-gocompat-filepath = { path = "../noxa-gocompat-filepath" }
 
 [dev-dependencies]
+ed25519-dalek = "3.0.0"
+noxa-e2ee-ratchet = { path = "../noxa-e2ee-ratchet" }
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
 url = "2"
 

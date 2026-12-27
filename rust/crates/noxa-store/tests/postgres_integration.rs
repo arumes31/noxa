@@ -2,20 +2,39 @@
 //!
 //! Skipped unless `NOXA_TEST_DATABASE_URL` is set in the environment.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use ed25519_dalek::{Signer as _, SigningKey};
+use noxa_admission::{
+    Copy as AdmissionCopy, Manifest, VERSION as ADMISSION_VERSION, expected_binding, freeze,
+};
 use noxa_authorization::{
     Capability, ChannelChangeKind, ChannelPolicy, ChannelTreeChange, Error as AuthError,
     MemberQuery, OverrideEffect, Role, RoleChange, RoleChangeKind, RoleOverride,
 };
-use noxa_netproto::ChannelInviteRequest;
+use noxa_e2ee::{generate_x25519, new_pre_key_bundle};
+use noxa_e2ee_ratchet::{Envelope as RatchetEnvelope, VERSION as RATCHET_VERSION};
+use noxa_netproto::{
+    CallParticipant, CallSession, ChannelInviteRequest, ConversationError, ConversationRequest,
+    ConversationSend, DiscussionError, DiscussionRequest, PollDefinition, PollError,
+    WebhookRequest, device_approval_transcript, device_envelope_key, device_revocation_transcript,
+};
+use noxa_olmdir::{
+    Bundle as OlmBundle, Key as OlmKey, PROTOCOL as OLM_PROTOCOL, RESET_VERSION, Reset as OlmReset,
+    ResetPin, VERSION as OLM_VERSION, publication_digest, verify_reset_chain,
+};
 use noxa_store::{
-    DMKeyBinding, FileRecord, LEGACY_CHAT_CONSISTENCY_CHECKSUM, LEGACY_CHAT_CONSISTENCY_FILENAME,
-    MAX_OPEN_COMPLAINTS, PIICipher, PendingFilter, RoleChannelCreate, RoleChannelSettings, Store,
-    acquire_role_process_lease, add_months, audit_partition_for, load_embedded_migrations,
-    month_start, parse_audit_partition, quote_identifier,
+    DEVICE_KIND_DESKTOP, DEVICE_KIND_WEB, DEVICE_REVOKED_BY_ADMIN_RESET, DEVICE_REVOKED_BY_USER,
+    DMKeyBinding, FileRecord, HistoryChunk, LEGACY_CHAT_CONSISTENCY_CHECKSUM,
+    LEGACY_CHAT_CONSISTENCY_FILENAME, MAX_OPEN_COMPLAINTS, NewDevice, OlmSource, PIICipher,
+    Passkey, PendingFilter, PreKey, PreKeyBundle, PushSubscription, RoleChannelCreate,
+    RoleChannelSettings, SignedRevocation, Store, acquire_role_process_lease, add_months,
+    audit_partition_for, load_embedded_migrations, month_start, olm_key_lifecycle_proof,
+    parse_audit_partition, quote_identifier,
 };
 use noxa_traffic::{Bucket, Counter, Counts, Recorder};
 use time::OffsetDateTime;
@@ -1531,6 +1550,1844 @@ async fn bans_complaints_custom_audit_traffic_retention_and_files() {
             .unwrap_err()
             .is_file_not_found()
     );
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+fn gen_test_ed25519(seed: u8) -> (SigningKey, [u8; 64], String) {
+    let mut s = [0u8; 32];
+    s[0] = seed;
+    s[31] = seed.wrapping_mul(31).wrapping_add(7);
+    let sk = SigningKey::from_bytes(&s);
+    let pk = sk.verifying_key().to_bytes();
+    let mut go_priv = [0u8; 64];
+    go_priv[..32].copy_from_slice(&s);
+    go_priv[32..].copy_from_slice(&pk);
+    let pem = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        STANDARD.encode(pk)
+    );
+    (sk, go_priv, pem)
+}
+
+fn gen_test_x25519_b64() -> String {
+    let kp = generate_x25519().expect("generate x25519");
+    STANDARD.encode(&kp.public)
+}
+
+fn gen_test_olm_curve_nopad() -> String {
+    let kp = generate_x25519().expect("generate x25519");
+    STANDARD_NO_PAD.encode(&kp.public)
+}
+
+fn gen_test_olm_signing_nopad(seed: u8) -> String {
+    let (sk, _, _) = gen_test_ed25519(seed);
+    STANDARD_NO_PAD.encode(sk.verifying_key().to_bytes())
+}
+
+fn olm_key_id(n: u64) -> String {
+    STANDARD_NO_PAD.encode(n.to_be_bytes())
+}
+
+#[tokio::test]
+async fn chat_chatkeys_and_discussions_lifecycle() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_chat").await;
+    let store = Store::new(&dsn, 4, 2, Duration::from_secs(60))
+        .await
+        .expect("open scratch store");
+    store.ensure_fresh_install().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let ch_id: i64 = store
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "INSERT INTO channels(name, topic, description, order_index, channel_type) VALUES('general', '', '', 0, 0) RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // --- chatkeys ---
+    assert_eq!(store.count_scope_keys().await.unwrap(), 0);
+    assert!(store.current_scope_key(ch_id).await.unwrap().is_none());
+    let k1 = store.alloc_scope_key_id(ch_id).await.unwrap();
+    let k2 = store.alloc_scope_key_id(ch_id).await.unwrap();
+    assert_eq!(k1, 1);
+    assert_eq!(k2, 2);
+
+    store
+        .insert_scope_key(ch_id, k1, &[1u8; 56], 1)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .insert_scope_key(ch_id, k1, &[2u8; 56], 1)
+            .await
+            .unwrap_err()
+            .is_unique_violation()
+    );
+    let cur = store.current_scope_key(ch_id).await.unwrap().unwrap();
+    assert_eq!(cur.key_id, 1);
+    assert_eq!(cur.kek_id, 1);
+    assert!(cur.retired_at.is_none());
+
+    store
+        .rotate_scope_key(ch_id, k2, &[3u8; 56], 2)
+        .await
+        .unwrap();
+    assert_eq!(store.count_scope_keys().await.unwrap(), 2);
+    let cur2 = store.current_scope_key(ch_id).await.unwrap().unwrap();
+    assert_eq!(cur2.key_id, 2);
+    assert_eq!(cur2.kek_id, 2);
+    let old1 = store.get_scope_key(ch_id, k1).await.unwrap().unwrap();
+    assert!(old1.retired_at.is_some());
+
+    // --- chat messages, history windows, edits, pins, reactions, settings, bulk delete ---
+    let (m1, ins1) = store
+        .store_chat_message(ch_id, "u1", "Alice", "enc-1", 1, 0, "cid-1")
+        .await
+        .unwrap();
+    assert!(ins1);
+    let (m1_dup, ins1_dup) = store
+        .store_chat_message(ch_id, "u1", "Alice", "enc-1", 1, 0, "cid-1")
+        .await
+        .unwrap();
+    assert!(!ins1_dup);
+    assert_eq!(m1_dup, m1);
+
+    let (m2, _) = store
+        .store_chat_message(ch_id, "u2", "Bob", "enc-2", 1, m1, "cid-2")
+        .await
+        .unwrap();
+    let (m3, _) = store
+        .store_chat_message(ch_id, "u1", "Alice", "enc-3", 2, 0, "cid-3")
+        .await
+        .unwrap();
+    let (gm1, _) = store
+        .store_chat_message(0, "u1", "Alice", "global-1", 1, 0, "")
+        .await
+        .unwrap();
+    assert!(gm1 > 0);
+
+    let got_m2 = store.get_chat_message(m2).await.unwrap().unwrap();
+    assert_eq!(got_m2.reply_to_id, m1);
+    assert_eq!(got_m2.version, 1);
+
+    let hist = store.chat_history(ch_id, 0, 10).await.unwrap();
+    assert_eq!(
+        hist.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m3, m2, m1]
+    );
+    let before_m3 = store.chat_history(ch_id, m3, 10).await.unwrap();
+    assert_eq!(
+        before_m3.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m2, m1]
+    );
+    let around = store.chat_history_around(ch_id, m2, 3).await.unwrap();
+    assert_eq!(
+        around.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m3, m2, m1]
+    );
+    let after = store.chat_history_after(ch_id, m1, 10).await.unwrap();
+    assert_eq!(after.iter().map(|m| m.id).collect::<Vec<_>>(), vec![m3, m2]);
+
+    // Edit & optimistic version conflict.
+    let v2 = store
+        .edit_chat_message(m1, "enc-1-edited", 2, 1)
+        .await
+        .unwrap();
+    assert_eq!(v2, 2);
+    assert!(
+        store
+            .edit_chat_message(m1, "stale", 2, 1)
+            .await
+            .unwrap_err()
+            .is_chat_edit_conflict()
+    );
+
+    // Pins.
+    store.pin_chat_message(ch_id, m1, "u1").await.unwrap();
+    store.pin_chat_message(ch_id, m1, "u1").await.unwrap(); // idempotent
+    store.pin_chat_message(ch_id, m2, "u1").await.unwrap();
+    let pins = store.chat_pins(ch_id).await.unwrap();
+    assert_eq!(pins.len(), 2);
+    assert_eq!(pins[0].message.as_ref().unwrap().body_enc, "enc-1-edited");
+    store.unpin_chat_message(ch_id, m1).await.unwrap();
+    assert_eq!(store.chat_pins(ch_id).await.unwrap().len(), 1);
+
+    // Reactions.
+    let (counts, added) = store.toggle_reaction(m1, "u1", "👍").await.unwrap();
+    assert!(added);
+    assert_eq!(counts.get("👍"), Some(&1));
+    let (counts, added) = store.toggle_reaction(m1, "u2", "👍").await.unwrap();
+    assert!(added);
+    assert_eq!(counts.get("👍"), Some(&2));
+    let page_reacts = store.reactions_for(&[m1, m2]).await.unwrap();
+    assert_eq!(page_reacts[&m1].get("👍"), Some(&2));
+    assert!(page_reacts[&m2].is_empty());
+    let (counts, added) = store.toggle_reaction(m1, "u1", "👍").await.unwrap();
+    assert!(!added);
+    assert_eq!(counts.get("👍"), Some(&1));
+
+    // Server settings.
+    store
+        .set_server_setting("motd", "sealed-motd", 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_server_setting("motd").await.unwrap(),
+        ("sealed-motd".to_owned(), 1)
+    );
+    let mut plain_map = HashMap::new();
+    plain_map.insert("server_name".to_owned(), "noXa".to_owned());
+    plain_map.insert("empty_val".to_owned(), String::new());
+    store.set_server_settings(&plain_map, 0).await.unwrap();
+    let loaded = store
+        .get_plain_server_settings(&[
+            "server_name".to_owned(),
+            "empty_val".to_owned(),
+            "missing".to_owned(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(loaded.get("server_name").map(String::as_str), Some("noXa"));
+    assert_eq!(loaded.get("empty_val").map(String::as_str), Some(""));
+    assert!(!loaded.contains_key("missing"));
+    assert!(
+        store
+            .get_plain_server_settings(&["motd".to_owned()])
+            .await
+            .is_err()
+    );
+
+    // Bulk delete rollback on denied callback, then approve.
+    let denied = store
+        .bulk_delete_chat_messages(
+            ch_id,
+            &[m2, m3],
+            Some(|authors: &HashMap<i64, String>| {
+                assert_eq!(authors.get(&m2).map(String::as_str), Some("u2"));
+                Err(noxa_store::Error::NotFound)
+            }),
+        )
+        .await;
+    assert!(denied.is_err());
+    assert!(
+        store
+            .get_chat_message(m2)
+            .await
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_none()
+    );
+
+    let deleted_ids = store
+        .bulk_delete_chat_messages::<fn(&HashMap<i64, String>) -> Result<(), noxa_store::Error>>(
+            ch_id,
+            &[m2, m3],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted_ids, vec![m2, m3]);
+    assert!(store.chat_pins(ch_id).await.unwrap().is_empty()); // unpinned automatically
+
+    // Single delete + double delete error.
+    store.delete_chat_message(m1).await.unwrap();
+    assert!(store.delete_chat_message(m1).await.is_err());
+    assert_eq!(store.count_plaintext_bodies().await.unwrap(), 0);
+    store.validate_chat_no_plaintext().await.unwrap();
+    assert!(store.legacy_plaintext_page(0, 10).await.unwrap().is_empty());
+    let purged = store.purge_legacy_plaintext().await.unwrap();
+    assert!(purged >= 1);
+
+    // --- discussions ---
+    let cfg = store
+        .discussion(
+            &DiscussionRequest {
+                action: "configure".to_owned(),
+                channel_id: ch_id,
+                forum: true,
+                tags: vec!["bug".to_owned(), "help".to_owned()],
+                auto_archive_hours: 24,
+                ..DiscussionRequest::default()
+            },
+            "u1",
+            "Alice",
+        )
+        .await
+        .unwrap();
+    assert!(cfg.forum);
+    assert_eq!(cfg.auto_archive_hours, 24);
+    assert_eq!(cfg.tags, vec!["bug".to_owned(), "help".to_owned()]);
+
+    let created = store
+        .discussion(
+            &DiscussionRequest {
+                action: "create".to_owned(),
+                channel_id: ch_id,
+                title: "First Thread".to_owned(),
+                tags: vec!["bug".to_owned()],
+                body_enc: "enc-thread-1".to_owned(),
+                key_id: 1,
+                request_id: "req-create-1".to_owned(),
+                ..DiscussionRequest::default()
+            },
+            "u1",
+            "Alice",
+        )
+        .await
+        .unwrap();
+    let tid = created.thread_id;
+    assert!(tid > 0);
+    assert!(created.message_id > 0);
+    assert_eq!(created.threads.len(), 1);
+    assert_eq!(created.messages.len(), 1);
+
+    // Non-member cannot send before joining.
+    let err = store
+        .discussion(
+            &DiscussionRequest {
+                action: "send".to_owned(),
+                channel_id: ch_id,
+                thread_id: tid,
+                body_enc: "enc-reply".to_owned(),
+                key_id: 1,
+                request_id: "req-reply-1".to_owned(),
+                ..DiscussionRequest::default()
+            },
+            "u2",
+            "Bob",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_discussion(), Some(DiscussionError::Membership));
+
+    // Join, send, followers, archive, reopen, delete_message, delete.
+    store
+        .discussion(
+            &DiscussionRequest {
+                action: "join".to_owned(),
+                channel_id: ch_id,
+                thread_id: tid,
+                ..DiscussionRequest::default()
+            },
+            "u2",
+            "Bob",
+        )
+        .await
+        .unwrap();
+    let reply = store
+        .discussion(
+            &DiscussionRequest {
+                action: "send".to_owned(),
+                channel_id: ch_id,
+                thread_id: tid,
+                body_enc: "enc-reply-2".to_owned(),
+                key_id: 1,
+                request_id: "req-reply-2".to_owned(),
+                ..DiscussionRequest::default()
+            },
+            "u2",
+            "Bob",
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.messages.len(), 2);
+
+    let followers = store
+        .discussion_followers(tid, &["u1".to_owned(), "u2".to_owned(), "u3".to_owned()])
+        .await
+        .unwrap();
+    assert!(followers.contains("u1"));
+    assert!(followers.contains("u2"));
+    assert!(!followers.contains("u3"));
+
+    store
+        .discussion(
+            &DiscussionRequest {
+                action: "archive".to_owned(),
+                channel_id: ch_id,
+                thread_id: tid,
+                ..DiscussionRequest::default()
+            },
+            "u1",
+            "Alice",
+        )
+        .await
+        .unwrap();
+    let arch_err = store
+        .discussion(
+            &DiscussionRequest {
+                action: "send".to_owned(),
+                channel_id: ch_id,
+                thread_id: tid,
+                body_enc: "enc-blocked".to_owned(),
+                key_id: 1,
+                request_id: "req-blocked".to_owned(),
+                ..DiscussionRequest::default()
+            },
+            "u1",
+            "Alice",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(arch_err.as_discussion(), Some(DiscussionError::Archived));
+
+    store
+        .discussion(
+            &DiscussionRequest {
+                action: "reopen".to_owned(),
+                channel_id: ch_id,
+                thread_id: tid,
+                ..DiscussionRequest::default()
+            },
+            "u1",
+            "Alice",
+        )
+        .await
+        .unwrap();
+    store
+        .discussion(
+            &DiscussionRequest {
+                action: "delete_message".to_owned(),
+                channel_id: ch_id,
+                thread_id: tid,
+                message_id: reply.message_id,
+                ..DiscussionRequest::default()
+            },
+            "u1",
+            "Alice",
+        )
+        .await
+        .unwrap();
+    store
+        .discussion(
+            &DiscussionRequest {
+                action: "delete".to_owned(),
+                channel_id: ch_id,
+                thread_id: tid,
+                ..DiscussionRequest::default()
+            },
+            "u1",
+            "Alice",
+        )
+        .await
+        .unwrap();
+    let listed = store
+        .discussion(
+            &DiscussionRequest {
+                action: "list".to_owned(),
+                channel_id: ch_id,
+                ..DiscussionRequest::default()
+            },
+            "u1",
+            "Alice",
+        )
+        .await
+        .unwrap();
+    assert!(listed.threads.is_empty());
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+#[tokio::test]
+async fn conversations_read_receipts_and_history_devices_lifecycle() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_conv").await;
+    let store = Store::new(&dsn, 4, 2, Duration::from_secs(60))
+        .await
+        .expect("open scratch store");
+    store.ensure_fresh_install().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let alice_id = store
+        .register_user_with_default_role("uid-alice", "alice", "pw", "")
+        .await
+        .unwrap();
+    let bob_id = store
+        .register_user_with_default_role("uid-bob", "bob", "pw", "")
+        .await
+        .unwrap();
+
+    let (a_root_sk, _, a_root_pem) = gen_test_ed25519(11);
+    let a_root_x = gen_test_x25519_b64();
+    let a_root = store
+        .add_device(
+            NewDevice {
+                principal: "uid-alice".to_owned(),
+                user_id: alice_id,
+                kind: DEVICE_KIND_DESKTOP.to_owned(),
+                name: "Alice Desktop".to_owned(),
+                ed25519_public: a_root_pem,
+                x25519_public: a_root_x,
+                ..NewDevice::default()
+            },
+            5,
+        )
+        .await
+        .unwrap();
+
+    let (_, _, a_web_pem) = gen_test_ed25519(12);
+    let a_web_x = gen_test_x25519_b64();
+    let a_web_sig = a_root_sk
+        .sign(&device_approval_transcript(
+            "uid-alice",
+            &a_root.device_id,
+            &a_web_pem,
+            &a_web_x,
+        ))
+        .to_bytes()
+        .to_vec();
+    let a_web = store
+        .add_device(
+            NewDevice {
+                principal: "uid-alice".to_owned(),
+                user_id: alice_id,
+                kind: DEVICE_KIND_WEB.to_owned(),
+                name: "Alice Web".to_owned(),
+                ed25519_public: a_web_pem,
+                x25519_public: a_web_x,
+                approved_by: a_root.device_id.clone(),
+                approval_signature: a_web_sig,
+                ..NewDevice::default()
+            },
+            5,
+        )
+        .await
+        .unwrap();
+
+    let (_, _, b_root_pem) = gen_test_ed25519(13);
+    let b_root = store
+        .add_device(
+            NewDevice {
+                principal: "uid-bob".to_owned(),
+                user_id: bob_id,
+                kind: DEVICE_KIND_DESKTOP.to_owned(),
+                name: "Bob Desktop".to_owned(),
+                ed25519_public: b_root_pem,
+                x25519_public: gen_test_x25519_b64(),
+                ..NewDevice::default()
+            },
+            5,
+        )
+        .await
+        .unwrap();
+
+    let conv = store
+        .create_conversation("uid-alice", "Secret Group")
+        .await
+        .unwrap();
+    let (rcpts, deleted) = store
+        .change_conversation(
+            "uid-alice",
+            &ConversationRequest {
+                action: "invite".to_owned(),
+                id: conv.id.clone(),
+                revision: conv.revision,
+                target: "uid-bob".to_owned(),
+                ..ConversationRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!deleted);
+    assert!(rcpts.contains(&"uid-bob".to_owned()));
+
+    let (_, deleted) = store
+        .change_conversation(
+            "uid-bob",
+            &ConversationRequest {
+                action: "accept".to_owned(),
+                id: conv.id.clone(),
+                revision: 2,
+                ..ConversationRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!deleted);
+
+    let env_body = STANDARD.encode([0x5au8; 64]);
+    let dev_env_body = STANDARD.encode([0x7bu8; 64]);
+    let mut envelopes = HashMap::new();
+    envelopes.insert("uid-alice".to_owned(), env_body.clone());
+    envelopes.insert("uid-bob".to_owned(), env_body.clone());
+    let mut device_envelopes = HashMap::new();
+    device_envelopes.insert(
+        device_envelope_key("uid-bob", &b_root.device_id),
+        dev_env_body.clone(),
+    );
+
+    let (msg_id, send_rcpts) = store
+        .send_conversation(
+            "uid-alice",
+            &ConversationRequest {
+                action: "send".to_owned(),
+                id: conv.id.clone(),
+                revision: 3,
+                device_id: a_web.device_id.clone(),
+                message: Some(ConversationSend {
+                    epoch: 2,
+                    reference: "ref-1".to_owned(),
+                    envelopes,
+                    device_envelopes,
+                }),
+                ..ConversationRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(msg_id > 0);
+    assert_eq!(send_rcpts.len(), 2);
+
+    // Sign out Alice's web device: history must STILL attach the 2-device sender chain!
+    store
+        .sign_out_device("uid-alice", &a_web.device_id)
+        .await
+        .unwrap();
+
+    let bob_unread = Arc::new(std::sync::Mutex::new(-1i64));
+    let bob_unread_ref = Arc::clone(&bob_unread);
+    store
+        .with_conversations(
+            "uid-bob",
+            &ConversationRequest {
+                action: "list".to_owned(),
+                ..ConversationRequest::default()
+            },
+            move |res| async move {
+                assert_eq!(res.conversations.len(), 1);
+                *bob_unread_ref.lock().unwrap() = res.conversations[0].unread_count;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(*bob_unread.lock().unwrap(), 1);
+
+    store
+        .with_conversations(
+            "uid-bob",
+            &ConversationRequest {
+                action: "history".to_owned(),
+                id: conv.id.clone(),
+                device_id: b_root.device_id.clone(),
+                ..ConversationRequest::default()
+            },
+            |res| {
+                let expected_dev_body = dev_env_body.clone();
+                let web_id = a_web.device_id.clone();
+                let root_id = a_root.device_id.clone();
+                async move {
+                    assert_eq!(res.messages.len(), 1);
+                    let m = &res.messages[0];
+                    assert!(m.device_envelope);
+                    assert_eq!(m.body, expected_dev_body);
+                    assert_eq!(m.sender_device_chain.len(), 2);
+                    assert_eq!(m.sender_device_chain[0].device_id, web_id);
+                    assert_eq!(m.sender_device_chain[1].device_id, root_id);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    store
+        .mark_conversation_read("uid-bob", &conv.id, msg_id)
+        .await
+        .unwrap();
+    let (audience, seen, advanced) = store
+        .share_conversation_read("uid-bob", &conv.id, msg_id)
+        .await
+        .unwrap();
+    assert_eq!(audience, vec!["uid-alice".to_owned()]);
+    assert_eq!(seen, msg_id);
+    assert!(advanced);
+    let (_, _, advanced_again) = store
+        .share_conversation_read("uid-bob", &conv.id, msg_id)
+        .await
+        .unwrap();
+    assert!(!advanced_again);
+
+    store
+        .change_conversation(
+            "uid-alice",
+            &ConversationRequest {
+                action: "delete_message".to_owned(),
+                id: conv.id.clone(),
+                revision: 3,
+                message_id: msg_id,
+                ..ConversationRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (_, deleted) = store
+        .change_conversation(
+            "uid-alice",
+            &ConversationRequest {
+                action: "delete".to_owned(),
+                id: conv.id.clone(),
+                revision: 4,
+                ..ConversationRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(deleted);
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+#[tokio::test]
+async fn devices_passkeys_prekeys_and_device_messages_lifecycle() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_dev").await;
+    let store = Store::new(&dsn, 4, 2, Duration::from_secs(60))
+        .await
+        .expect("open scratch store");
+    store.ensure_fresh_install().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let uid = "uid-dev-1";
+    let user_id = store
+        .register_user_with_default_role(uid, "devuser", "pw", "")
+        .await
+        .unwrap();
+
+    let (root_sk, root_go_priv, root_pem) = gen_test_ed25519(21);
+    let root_x = gen_test_x25519_b64();
+    let root = store
+        .add_device(
+            NewDevice {
+                principal: uid.to_owned(),
+                user_id,
+                kind: DEVICE_KIND_DESKTOP.to_owned(),
+                name: "  My   Laptop  ".to_owned(),
+                ed25519_public: format!("junk\n{root_pem}"),
+                x25519_public: root_x.clone(),
+                ..NewDevice::default()
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(root.first_device);
+    assert_eq!(root.name, "My Laptop");
+    assert_eq!(root.ed25519_public, root_pem);
+
+    let by_key = store.device_by_key(&root_pem).await.unwrap();
+    assert_eq!(by_key.device_id, root.device_id);
+    let renamed = store
+        .rename_device(uid, &root.device_id, "Workstation")
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "Workstation");
+    store
+        .touch_device(&root.device_id, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let claim = [0x42u8; 64];
+    let claimed = store
+        .set_device_key_claim(uid, &root.device_id, &claim)
+        .await
+        .unwrap();
+    assert_eq!(claimed.key_claim, claim);
+
+    assert!(
+        store
+            .add_device(
+                NewDevice {
+                    principal: uid.to_owned(),
+                    user_id,
+                    kind: DEVICE_KIND_WEB.to_owned(),
+                    name: "Dup".to_owned(),
+                    ed25519_public: root_pem.clone(),
+                    x25519_public: gen_test_x25519_b64(),
+                    ..NewDevice::default()
+                },
+                5,
+            )
+            .await
+            .unwrap_err()
+            .is_device_key_in_use()
+    );
+
+    let handle = store.passkey_user_handle(uid).await.unwrap();
+    assert_eq!(handle.len(), 32);
+    let cred_id = b"cred-1".to_vec();
+    store
+        .add_passkey(&Passkey {
+            credential_id: cred_id.clone(),
+            principal: uid.to_owned(),
+            user_handle: handle.clone(),
+            device_id: root.device_id.clone(),
+            name: "YubiKey".to_owned(),
+            credential: br#"{"counter":0}"#.to_vec(),
+            dm_certificate: vec![1, 2, 3],
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_used_at: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.passkey_user_handle(uid).await.unwrap(), handle);
+    assert!(
+        store
+            .add_passkey(&Passkey {
+                credential_id: b"cred-bad".to_vec(),
+                principal: uid.to_owned(),
+                user_handle: vec![0x99u8; 32],
+                device_id: root.device_id.clone(),
+                name: "Wrong Handle".to_owned(),
+                credential: br#"{}"#.to_vec(),
+                dm_certificate: Vec::new(),
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                last_used_at: None,
+            })
+            .await
+            .unwrap_err()
+            .is_passkey_handle_conflict()
+    );
+    assert_eq!(store.passkeys(uid).await.unwrap().len(), 1);
+    assert_eq!(store.passkeys_by_handle(&handle).await.unwrap().len(), 1);
+    store
+        .record_passkey_use(&cred_id, br#"{"counter":5}"#)
+        .await
+        .unwrap();
+    let updated_pk = &store.passkeys(uid).await.unwrap()[0];
+    assert!(updated_pk.last_used_at.is_some());
+
+    let (_, _, web_pem) = gen_test_ed25519(22);
+    let web_x = gen_test_x25519_b64();
+    let web = store
+        .add_device(
+            NewDevice {
+                principal: uid.to_owned(),
+                user_id,
+                kind: DEVICE_KIND_WEB.to_owned(),
+                name: "Phone Web".to_owned(),
+                ed25519_public: web_pem.clone(),
+                x25519_public: web_x.clone(),
+                require_credential_id: Some(cred_id.clone()),
+                ..NewDevice::default()
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(!web.first_device);
+    let (_, _, extra_pem) = gen_test_ed25519(23);
+    assert!(
+        store
+            .add_device(
+                NewDevice {
+                    principal: uid.to_owned(),
+                    user_id,
+                    kind: DEVICE_KIND_WEB.to_owned(),
+                    name: "Third".to_owned(),
+                    ed25519_public: extra_pem,
+                    x25519_public: gen_test_x25519_b64(),
+                    ..NewDevice::default()
+                },
+                2,
+            )
+            .await
+            .unwrap_err()
+            .is_device_limit()
+    );
+
+    let endorse_sig = root_sk
+        .sign(&device_approval_transcript(
+            uid,
+            &root.device_id,
+            &web_pem,
+            &web_x,
+        ))
+        .to_bytes()
+        .to_vec();
+    let endorsed = store
+        .endorse_device(uid, &web.device_id, &root.device_id, &endorse_sig)
+        .await
+        .unwrap();
+    assert_eq!(endorsed.approved_by, root.device_id);
+
+    let chunk0 = HistoryChunk {
+        device_id: web.device_id.clone(),
+        seq: 0,
+        total: 2,
+        from_device_id: root.device_id.clone(),
+        data: vec![0xaa; 32],
+        created_at: OffsetDateTime::UNIX_EPOCH,
+    };
+    store.put_history_chunk(uid, &chunk0, 48).await.unwrap();
+    let chunk1_too_big = HistoryChunk {
+        seq: 1,
+        data: vec![0xbb; 32],
+        ..chunk0.clone()
+    };
+    assert!(
+        store
+            .put_history_chunk(uid, &chunk1_too_big, 48)
+            .await
+            .unwrap_err()
+            .is_history_limit()
+    );
+    let chunks = store
+        .history_chunks(uid, &web.device_id, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(chunks.len(), 1);
+    store
+        .ack_history_chunks(uid, &web.device_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .history_chunks(uid, &web.device_id, 0, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store.put_history_chunk(uid, &chunk0, 100).await.unwrap();
+    let expired_chunks = store
+        .expire_history_chunks(OffsetDateTime::now_utc() + time::Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(expired_chunks, 1);
+
+    let signed_at = OffsetDateTime::now_utc().unix_timestamp();
+    let rev_sig = root_sk
+        .sign(&device_revocation_transcript(
+            uid,
+            &root.device_id,
+            &web.device_id,
+            &web_pem,
+            &web_x,
+            signed_at,
+            DEVICE_REVOKED_BY_USER,
+        ))
+        .to_bytes()
+        .to_vec();
+    store
+        .revoke_device_signed(
+            uid,
+            &web.device_id,
+            &SignedRevocation {
+                signer_device_id: root.device_id.clone(),
+                signed_at,
+                signature: rev_sig.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let revs = store.list_device_revocations(uid, 10).await.unwrap();
+    assert_eq!(revs.len(), 1);
+    assert_eq!(revs[0].device_id, web.device_id);
+    assert_eq!(revs[0].signed.signature, rev_sig);
+
+    let (_, _, idle_pem) = gen_test_ed25519(24);
+    let idle_dev = store
+        .add_device(
+            NewDevice {
+                principal: uid.to_owned(),
+                user_id,
+                kind: DEVICE_KIND_WEB.to_owned(),
+                name: "Idle".to_owned(),
+                ed25519_public: idle_pem,
+                x25519_public: gen_test_x25519_b64(),
+                ..NewDevice::default()
+            },
+            5,
+        )
+        .await
+        .unwrap();
+    store.set_idle_expiry_batch(1);
+    let future = OffsetDateTime::now_utc() + time::Duration::days(10);
+    let past = OffsetDateTime::now_utc() - time::Duration::days(10);
+    let (warned, revoked) = store.expire_idle_devices(future, past).await.unwrap();
+    assert_eq!(warned.len(), 1);
+    assert_eq!(warned[0].device_id, idle_dev.device_id);
+    assert!(revoked.is_empty());
+    let (warned2, revoked2) = store.expire_idle_devices(future, future).await.unwrap();
+    assert!(warned2.is_empty());
+    assert_eq!(revoked2.len(), 1);
+    assert_eq!(revoked2[0].device_id, idle_dev.device_id);
+    assert!(
+        store
+            .device_by_id(uid, &root.device_id)
+            .await
+            .unwrap()
+            .active()
+    );
+
+    store.delete_passkey(uid, &cred_id).await.unwrap();
+    assert!(
+        store
+            .delete_passkey(uid, &cred_id)
+            .await
+            .unwrap_err()
+            .is_passkey_not_found()
+    );
+    let reset = store
+        .reset_devices(uid, "", DEVICE_REVOKED_BY_ADMIN_RESET)
+        .await
+        .unwrap();
+    assert_eq!(reset.len(), 1);
+    assert_eq!(reset[0].device_id, root.device_id);
+
+    // --- X3DH prekeys ---
+    let id_kp = generate_x25519().unwrap();
+    let spk_kp = generate_x25519().unwrap();
+    let otk_kp1 = generate_x25519().unwrap();
+    let otk_kp2 = generate_x25519().unwrap();
+    let signed_bundle = new_pre_key_bundle(&id_kp, &root_go_priv, 7, &spk_kp, 1, &otk_kp1).unwrap();
+    let store_bundle = PreKeyBundle {
+        identity_dh: signed_bundle.identity_dh.clone(),
+        signing_public: signed_bundle.signing_public.clone(),
+        signed_prekey_id: signed_bundle.signed_pre_key_id,
+        signed_prekey: signed_bundle.signed_pre_key.clone(),
+        signature: signed_bundle.signature.clone(),
+        one_time_prekey: None,
+    };
+    let otks = vec![
+        PreKey {
+            key_id: 10,
+            public_key: otk_kp1.public.clone(),
+            signature: Vec::new(),
+            one_time: true,
+        },
+        PreKey {
+            key_id: 11,
+            public_key: otk_kp2.public.clone(),
+            signature: Vec::new(),
+            one_time: true,
+        },
+    ];
+    store
+        .publish_prekey_bundle(user_id, &store_bundle, &otks)
+        .await
+        .unwrap();
+    assert_eq!(store.prekey_identity(user_id).await.unwrap(), id_kp.public);
+    let c1 = store.consume_prekey_bundle(user_id).await.unwrap();
+    assert_eq!(c1.one_time_prekey.as_ref().unwrap().key_id, 10);
+    let c2 = store.consume_prekey(user_id).await.unwrap();
+    assert_eq!(c2.key_id, 11);
+    assert!(
+        store
+            .consume_prekey(user_id)
+            .await
+            .unwrap_err()
+            .is_no_prekey_bundle()
+    );
+    store.publish_prekeys(user_id, &otks[..1]).await.unwrap();
+    assert!(
+        store
+            .consume_prekey(user_id)
+            .await
+            .unwrap_err()
+            .is_no_prekey_bundle()
+    );
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+#[tokio::test]
+async fn push_webhooks_polls_and_calls_lifecycle() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_pwpc").await;
+    let store = Store::new(&dsn, 4, 2, Duration::from_secs(60))
+        .await
+        .expect("open scratch store");
+    store.ensure_fresh_install().await.unwrap();
+    store.migrate().await.unwrap();
+    store.set_pii_cipher(Some(Arc::new(PIICipher::new(&[0x33u8; 32]).unwrap())));
+
+    let alice_uid = "uid-pwpc-alice";
+    let bob_uid = "uid-pwpc-bob";
+    let alice_id = store
+        .register_user_with_default_role(alice_uid, "pwpc_alice", "pw", "")
+        .await
+        .unwrap();
+    let _bob_id = store
+        .register_user_with_default_role(bob_uid, "pwpc_bob", "pw", "")
+        .await
+        .unwrap();
+    let ch_id: i64 = store
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "INSERT INTO channels(name, topic, description, order_index, channel_type) VALUES('alerts', '', '', 0, 0) RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // --- Web Push with sealed binary (non-UTF-8) auth secret ---
+    let (_, _, web_pem) = gen_test_ed25519(31);
+    let web = store
+        .add_device(
+            NewDevice {
+                principal: alice_uid.to_owned(),
+                user_id: alice_id,
+                kind: DEVICE_KIND_WEB.to_owned(),
+                name: "Phone".to_owned(),
+                ed25519_public: web_pem,
+                x25519_public: gen_test_x25519_b64(),
+                ..NewDevice::default()
+            },
+            5,
+        )
+        .await
+        .unwrap();
+    let raw_auth = vec![
+        0xff, 0x00, 0xfe, 0x80, 0x7f, 0x01, 0x99, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40, 0x50,
+        0x60,
+    ];
+    let sub = PushSubscription {
+        device_id: web.device_id.clone(),
+        principal: alice_uid.to_owned(),
+        endpoint: "https://push.example.test/sub/1".to_owned(),
+        p256dh: vec![4u8; 65],
+        auth: raw_auth.clone(),
+        hide_details: false,
+        always_notify: true,
+        filters: Vec::new(),
+        created_at: OffsetDateTime::UNIX_EPOCH,
+        updated_at: OffsetDateTime::UNIX_EPOCH,
+        failures: 0,
+    };
+    store.save_push_subscription(&sub).await.unwrap();
+
+    let raw_db_auth: Vec<u8> = store
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT auth_secret FROM push_subscriptions WHERE device_id = $1",
+            &[&web.device_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(raw_db_auth.len(), 12 + 16 + 16);
+
+    let got_sub = store
+        .push_subscription_for_device(alice_uid, &web.device_id)
+        .await
+        .unwrap();
+    assert_eq!(got_sub.auth, raw_auth);
+    store
+        .set_push_preferences(alice_uid, &web.device_id, true, false)
+        .await
+        .unwrap();
+    store
+        .set_push_filters(alice_uid, &web.device_id, br#"{"chat_level":"mentions"}"#)
+        .await
+        .unwrap();
+    let subs = store.push_subscriptions(alice_uid).await.unwrap();
+    assert_eq!(subs.len(), 1);
+    assert!(subs[0].hide_details);
+    assert!(!subs[0].always_notify);
+    assert_eq!(store.push_accounts().await.unwrap().len(), 1);
+
+    store
+        .record_push_result(&sub.endpoint, false, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .push_subscription_for_device(alice_uid, &web.device_id)
+            .await
+            .unwrap()
+            .failures,
+        1
+    );
+    store
+        .record_push_result(&sub.endpoint, true, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .push_subscription_for_device(alice_uid, &web.device_id)
+            .await
+            .unwrap()
+            .failures,
+        0
+    );
+    store
+        .record_push_result(&sub.endpoint, false, 2)
+        .await
+        .unwrap();
+    store
+        .record_push_result(&sub.endpoint, false, 2)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .push_subscription_for_device(alice_uid, &web.device_id)
+            .await
+            .unwrap_err()
+            .is_device_not_found()
+    );
+
+    // --- Webhooks ---
+    let hook_hash = [0x77u8; 32];
+    let created_hook = store
+        .manage_webhook(
+            &WebhookRequest {
+                action: "create".to_owned(),
+                channel_id: ch_id,
+                id: 0,
+                name: "CI Bot".to_owned(),
+            },
+            alice_id,
+            &hook_hash,
+        )
+        .await
+        .unwrap();
+    assert!(created_hook.id > 0);
+    assert_eq!(created_hook.hooks.len(), 1);
+    assert!(
+        store
+            .authenticate_webhook(created_hook.id, &hook_hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .authenticate_webhook(created_hook.id, &[0x11u8; 32])
+            .await
+            .unwrap()
+    );
+
+    for i in 0..4 {
+        let (ident, msg_id, _, _) = store
+            .deliver_webhook(created_hook.id, &hook_hash, |_h| {
+                Ok((format!("enc-wh-{i}"), 1))
+            })
+            .await
+            .unwrap();
+        assert!(msg_id > 0);
+        assert_eq!(ident.rate_remaining, 4 - i);
+    }
+    assert!(
+        store
+            .deliver_webhook(created_hook.id, &hook_hash, |_h| {
+                Err(noxa_store::Error::WebhookDenied)
+            })
+            .await
+            .unwrap_err()
+            .is_webhook_denied()
+    );
+    assert!(
+        store
+            .deliver_webhook(created_hook.id, &hook_hash, |_h| Ok(("late".to_owned(), 1)))
+            .await
+            .unwrap_err()
+            .is_webhook_rate()
+    );
+    let revoked = store
+        .manage_webhook(
+            &WebhookRequest {
+                action: "revoke".to_owned(),
+                channel_id: ch_id,
+                id: created_hook.id,
+                name: String::new(),
+            },
+            alice_id,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(revoked.hooks.is_empty());
+
+    // --- Polls ---
+    let closes_at = OffsetDateTime::now_utc().unix_timestamp() + 3600;
+    let poll_def = PollDefinition {
+        question: "Lunch?".to_owned(),
+        options: vec!["Pizza".to_owned(), "Sushi".to_owned(), "Tacos".to_owned()],
+        multiple: false,
+        closes_at,
+    };
+    let (poll_id, inserted) = store
+        .store_chat_poll(
+            ch_id,
+            alice_uid,
+            "Alice",
+            "enc-poll",
+            1,
+            "poll-cid-1",
+            &poll_def,
+        )
+        .await
+        .unwrap();
+    assert!(inserted);
+    let (poll_id_dup, inserted_dup) = store
+        .store_chat_poll(
+            ch_id,
+            alice_uid,
+            "Alice",
+            "enc-poll",
+            1,
+            "poll-cid-1",
+            &poll_def,
+        )
+        .await
+        .unwrap();
+    assert!(!inserted_dup);
+    assert_eq!(poll_id_dup, poll_id);
+
+    assert_eq!(
+        store
+            .change_poll(poll_id, alice_uid, &[0, 1], false)
+            .await
+            .unwrap_err()
+            .as_poll(),
+        Some(PollError::Invalid)
+    );
+    let s1 = store
+        .change_poll(poll_id, alice_uid, &[1], false)
+        .await
+        .unwrap();
+    assert_eq!(s1.counts, vec![0, 1, 0]);
+    assert_eq!(s1.total_voters, 1);
+    assert_eq!(s1.choices, vec![1]);
+    let s_read = store.read_poll(poll_id, bob_uid).await.unwrap();
+    assert_eq!(s_read.counts, vec![0, 1, 0]);
+    assert!(s_read.choices.is_empty());
+
+    let s_closed = store
+        .change_poll(poll_id, alice_uid, &[], true)
+        .await
+        .unwrap();
+    assert!(s_closed.closed);
+    assert_eq!(
+        store
+            .change_poll(poll_id, bob_uid, &[0], false)
+            .await
+            .unwrap_err()
+            .as_poll(),
+        Some(PollError::Closed)
+    );
+
+    // --- Private calls ---
+    let conv = store
+        .create_conversation(alice_uid, "Call Group")
+        .await
+        .unwrap();
+    let call_id_1 = "11111111-1111-4111-8111-111111111111".to_owned();
+    let call_id_2 = "22222222-2222-4222-8222-222222222222".to_owned();
+
+    assert_eq!(
+        store
+            .start_private_group_call(bob_uid, &conv.id, |_| Ok(CallSession::default()))
+            .await
+            .unwrap_err()
+            .as_conversation(),
+        Some(ConversationError::Denied)
+    );
+
+    let c1 = store
+        .start_private_group_call(alice_uid, &conv.id, |group| {
+            Ok(CallSession {
+                id: call_id_1.clone(),
+                conversation_id: group.id.clone(),
+                caller: alice_uid.to_owned(),
+                created_at: 1_700_000_100,
+                ring_until: 1_700_000_130,
+                ended_at: 0,
+                revision: 1,
+                key_binding: true,
+                participants: vec![CallParticipant {
+                    unique_id: alice_uid.to_owned(),
+                    client_id: "c1".to_owned(),
+                    state: "accepted".to_owned(),
+                    public_key: String::new(),
+                    device_id: web.device_id.clone(),
+                }],
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(c1.id, call_id_1);
+
+    let mut c1_end = c1.clone();
+    c1_end.revision = 2;
+    c1_end.ended_at = 1_700_000_200;
+    store.save_private_call(&c1_end).await.unwrap();
+    store.save_private_call(&c1).await.unwrap();
+
+    let c2 = CallSession {
+        id: call_id_2.clone(),
+        conversation_id: String::new(),
+        caller: alice_uid.to_owned(),
+        created_at: 1_700_000_300,
+        ring_until: 1_700_000_330,
+        ended_at: 1_700_000_400,
+        revision: 1,
+        key_binding: false,
+        participants: vec![
+            CallParticipant {
+                unique_id: alice_uid.to_owned(),
+                client_id: "c1".to_owned(),
+                state: "left".to_owned(),
+                ..CallParticipant::default()
+            },
+            CallParticipant {
+                unique_id: bob_uid.to_owned(),
+                client_id: "c2".to_owned(),
+                state: "left".to_owned(),
+                ..CallParticipant::default()
+            },
+        ],
+    };
+    store.save_private_call(&c2).await.unwrap();
+
+    let alice_hist = store.private_call_history(alice_uid).await.unwrap();
+    assert_eq!(alice_hist.len(), 2);
+    assert_eq!(alice_hist[0].id, call_id_2);
+    assert_eq!(alice_hist[1].id, call_id_1);
+    assert_eq!(alice_hist[1].revision, 2);
+
+    let before_c2 = store
+        .private_call_history_before(alice_uid, &call_id_2)
+        .await
+        .unwrap();
+    assert_eq!(before_c2.len(), 1);
+    assert_eq!(before_c2[0].id, call_id_1);
+    assert_eq!(store.private_call_history(bob_uid).await.unwrap().len(), 1);
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+#[tokio::test]
+async fn olm_full_lifecycle_directory_admission_delivery_reset_retirement_retention() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_olm").await;
+    let store = Store::new(&dsn, 4, 2, Duration::from_secs(60))
+        .await
+        .expect("open scratch store");
+    store.ensure_fresh_install().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let server = format!("tls-sha256:{}", "a".repeat(64));
+    let alice_uid = "olm-alice";
+    let bob_uid = "olm-bob";
+    let alice_id = store
+        .register_user_with_default_role(alice_uid, "olm_alice", "pw", "")
+        .await
+        .unwrap();
+    let bob_id = store
+        .register_user_with_default_role(bob_uid, "olm_bob", "pw", "")
+        .await
+        .unwrap();
+
+    let (_, alice_go_priv, alice_pem) = gen_test_ed25519(41);
+    let (_, bob_go_priv, bob_pem) = gen_test_ed25519(42);
+    let alice_dev = store
+        .add_device(
+            NewDevice {
+                principal: alice_uid.to_owned(),
+                user_id: alice_id,
+                kind: DEVICE_KIND_DESKTOP.to_owned(),
+                name: "Alice".to_owned(),
+                ed25519_public: alice_pem.clone(),
+                x25519_public: gen_test_x25519_b64(),
+                ..NewDevice::default()
+            },
+            5,
+        )
+        .await
+        .unwrap();
+    let bob_dev = store
+        .add_device(
+            NewDevice {
+                principal: bob_uid.to_owned(),
+                user_id: bob_id,
+                kind: DEVICE_KIND_DESKTOP.to_owned(),
+                name: "Bob".to_owned(),
+                ed25519_public: bob_pem.clone(),
+                x25519_public: gen_test_x25519_b64(),
+                ..NewDevice::default()
+            },
+            5,
+        )
+        .await
+        .unwrap();
+
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+
+    let alice_id_curve = gen_test_olm_curve_nopad();
+    let alice_sign_curve = gen_test_olm_signing_nopad(51);
+    let alice_bundle = OlmBundle {
+        version: OLM_VERSION.to_owned(),
+        protocol: OLM_PROTOCOL.to_owned(),
+        server: server.clone(),
+        principal: alice_uid.to_owned(),
+        device_id: alice_dev.device_id.clone(),
+        account_epoch: 1,
+        generation: 1,
+        issued_at: now - 10,
+        expires_at: now + 3600,
+        identity: alice_id_curve.clone(),
+        signing: alice_sign_curve.clone(),
+        one_time_keys: vec![
+            OlmKey {
+                id: olm_key_id(1),
+                key: gen_test_olm_curve_nopad(),
+            },
+            OlmKey {
+                id: olm_key_id(2),
+                key: gen_test_olm_curve_nopad(),
+            },
+        ],
+        signature: Vec::new(),
+    }
+    .sign(&alice_go_priv)
+    .unwrap();
+    store
+        .publish_olm_bundle(alice_uid, &alice_dev.device_id, &server, &alice_bundle)
+        .await
+        .unwrap();
+    store
+        .publish_olm_bundle(alice_uid, &alice_dev.device_id, &server, &alice_bundle)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .own_olm_bundle(alice_uid, &alice_dev.device_id)
+            .await
+            .unwrap()
+            .identity,
+        alice_id_curve
+    );
+
+    let bob_id_curve = gen_test_olm_curve_nopad();
+    let bob_sign_curve = gen_test_olm_signing_nopad(52);
+    let bob_bundle = OlmBundle {
+        version: OLM_VERSION.to_owned(),
+        protocol: OLM_PROTOCOL.to_owned(),
+        server: server.clone(),
+        principal: bob_uid.to_owned(),
+        device_id: bob_dev.device_id.clone(),
+        account_epoch: 1,
+        generation: 1,
+        issued_at: now - 10,
+        expires_at: now + 3600,
+        identity: bob_id_curve.clone(),
+        signing: bob_sign_curve.clone(),
+        one_time_keys: vec![
+            OlmKey {
+                id: olm_key_id(1),
+                key: gen_test_olm_curve_nopad(),
+            },
+            OlmKey {
+                id: olm_key_id(2),
+                key: gen_test_olm_curve_nopad(),
+            },
+        ],
+        signature: Vec::new(),
+    }
+    .sign(&bob_go_priv)
+    .unwrap();
+    store
+        .publish_olm_bundle(bob_uid, &bob_dev.device_id, &server, &bob_bundle)
+        .await
+        .unwrap();
+
+    let alice_src = OlmSource {
+        server: server.clone(),
+        principal: alice_uid.to_owned(),
+        device: alice_dev.device_id.clone(),
+        signing: alice_pem.clone(),
+        account_epoch: 1,
+        allow_groups: true,
+    };
+    let bob_src = OlmSource {
+        server: server.clone(),
+        principal: bob_uid.to_owned(),
+        device: bob_dev.device_id.clone(),
+        signing: bob_pem.clone(),
+        account_epoch: 1,
+        allow_groups: true,
+    };
+
+    let snap = store
+        .olm_snapshot(&alice_src, "direct", bob_uid, "")
+        .await
+        .unwrap();
+    assert_eq!(snap.rosters.len(), 2);
+    assert_eq!(snap.targets.len(), 2);
+
+    let ctrl_snap = store
+        .olm_control_snapshot(&alice_src, bob_uid, &bob_dev.device_id)
+        .await
+        .unwrap();
+    assert_eq!(ctrl_snap.targets.len(), 2);
+
+    let claim_id = "claim-1";
+    let claim = store
+        .claim_olm_key(
+            alice_uid,
+            &alice_dev.device_id,
+            bob_uid,
+            &bob_dev.device_id,
+            claim_id,
+            now + 600,
+            &server,
+            Some(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim.key_id, olm_key_id(1));
+
+    let mut manifest = Manifest {
+        version: ADMISSION_VERSION.to_owned(),
+        server: server.clone(),
+        sender: alice_uid.to_owned(),
+        device: alice_dev.device_id.clone(),
+        account_epoch: 1,
+        attempt_id: "1".to_owned(),
+        logical_id: "logical-msg-1".to_owned(),
+        purpose: "chat".to_owned(),
+        reference: String::new(),
+        scope: "direct".to_owned(),
+        peer: bob_uid.to_owned(),
+        conversation: String::new(),
+        revision: 0,
+        epoch: 0,
+        deadline: now + 300,
+        rosters: snap.rosters.clone(),
+        targets: snap.targets.clone(),
+        parts: Vec::new(),
+    };
+    let bob_target = snap.targets.iter().find(|t| !t.local).unwrap();
+    let binding = expected_binding(&manifest, bob_target);
+    let env_json = serde_json::json!({
+        "version": RATCHET_VERSION,
+        "session_id": "sess-1",
+        "binding": {
+            "server": binding.server,
+            "conversation": binding.conversation,
+            "sender": binding.sender,
+            "sender_device": binding.sender_device,
+            "recipient": binding.recipient,
+            "recipient_device": binding.recipient_device,
+            "message_id": binding.message_id,
+            "purpose": binding.purpose,
+        },
+        "message": {"type": "prekey", "body": "ciphertext"}
+    });
+    let _ = std::mem::size_of::<RatchetEnvelope>();
+    let env_bytes = serde_json::to_vec(&env_json).unwrap();
+    let copy = AdmissionCopy {
+        principal: bob_uid.to_owned(),
+        device: bob_dev.device_id.clone(),
+        account_epoch: 1,
+        session_id: "sess-1".to_owned(),
+        claim_id: claim_id.to_owned(),
+        envelope: Some(env_bytes),
+    };
+    let parts = freeze(&mut manifest, &[copy]).unwrap();
+    assert_eq!(parts.len(), 1);
+
+    let rcpt_begin = store
+        .begin_olm_attempt(&alice_src, &manifest)
+        .await
+        .unwrap();
+    assert_eq!(rcpt_begin.state, "staging");
+    store
+        .put_olm_part(&alice_src, "1", 0, &parts[0])
+        .await
+        .unwrap();
+    let (rcpt_fin, delivered) = store
+        .finalize_olm_attempt_delivered(&alice_src, "1")
+        .await
+        .unwrap();
+    assert_eq!(rcpt_fin.state, "accepted");
+    assert!(!rcpt_fin.message_id.is_empty());
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].device, bob_dev.device_id);
+
+    let (used_bytes, global_limit) = store.olm_pending_usage().await.unwrap();
+    assert!(used_bytes > 0);
+    assert!(global_limit > used_bytes);
+
+    let delivery_pair = Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+    let delivery_pair_ref = Arc::clone(&delivery_pair);
+    let expected_alice_dev = alice_dev.device_id.clone();
+    let expected_bob_dev = bob_dev.device_id.clone();
+    store
+        .with_olm_deliveries(&bob_src, "", move |page| async move {
+            assert_eq!(page.deliveries.len(), 1);
+            let d = &page.deliveries[0];
+            assert_eq!(d.source_bundle.device_id, expected_alice_dev);
+            assert_eq!(d.target_bundle.device_id, expected_bob_dev);
+            *delivery_pair_ref.lock().unwrap() = (d.id.clone(), d.digest.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (delivery_id, delivery_digest) = delivery_pair.lock().unwrap().clone();
+    assert!(!delivery_id.is_empty());
+
+    assert!(
+        store
+            .ack_olm_delivery(&bob_src, &delivery_id, "0".repeat(64).as_str())
+            .await
+            .unwrap_err()
+            .is_olm_conflict()
+    );
+    store
+        .ack_olm_delivery(&bob_src, &delivery_id, &delivery_digest)
+        .await
+        .unwrap();
+
+    let fence = store
+        .retire_olm_receipt(&alice_src, "1", &rcpt_fin.digest)
+        .await
+        .unwrap();
+    assert_eq!(fence, 1);
+    let retired_status = store.olm_attempt_status(&alice_src, "1").await.unwrap();
+    assert_eq!(retired_status.state, "retired");
+
+    let mut m2 = manifest.clone();
+    m2.attempt_id = "2".to_owned();
+    m2.logical_id = "logical-msg-2".to_owned();
+    let aborted = store.abort_olm_attempt(&alice_src, &m2).await.unwrap();
+    assert_eq!(aborted.state, "aborted");
+
+    let bob_new_id = gen_test_olm_curve_nopad();
+    let bob_new_sign = gen_test_olm_signing_nopad(53);
+    let bob_bundle_e2 = OlmBundle {
+        version: OLM_VERSION.to_owned(),
+        protocol: OLM_PROTOCOL.to_owned(),
+        server: server.clone(),
+        principal: bob_uid.to_owned(),
+        device_id: bob_dev.device_id.clone(),
+        account_epoch: 2,
+        generation: 2,
+        issued_at: now,
+        expires_at: now + 3600,
+        identity: bob_new_id.clone(),
+        signing: bob_new_sign.clone(),
+        one_time_keys: vec![OlmKey {
+            id: olm_key_id(1),
+            key: gen_test_olm_curve_nopad(),
+        }],
+        signature: Vec::new(),
+    }
+    .sign(&bob_go_priv)
+    .unwrap();
+    let pub_dig = publication_digest(&bob_bundle_e2).unwrap();
+    let reset_rec = OlmReset {
+        version: RESET_VERSION.to_owned(),
+        server: server.clone(),
+        principal: bob_uid.to_owned(),
+        device: bob_dev.device_id.clone(),
+        transition_id: "reset-1".to_owned(),
+        old_epoch: 1,
+        old_identity: bob_id_curve.clone(),
+        old_signing: bob_sign_curve.clone(),
+        new_epoch: 2,
+        new_identity: bob_new_id.clone(),
+        new_signing: bob_new_sign.clone(),
+        generation: 2,
+        publication_digest: pub_dig.clone(),
+        reason: "lost".to_owned(),
+        signature: Vec::new(),
+    }
+    .sign(&bob_go_priv)
+    .unwrap();
+    let reset_rcpt = store
+        .reset_olm_account(&bob_src, &reset_rec, &bob_bundle_e2)
+        .await
+        .unwrap();
+    assert_eq!(reset_rcpt.account_epoch, 2);
+    assert_eq!(reset_rcpt.publication_digest, pub_dig);
+
+    let chain = store
+        .olm_reset_chain(&alice_src, &bob_dev.device_id, 1)
+        .await
+        .unwrap();
+    assert_eq!(chain.len(), 1);
+    let (promoted, passed) = verify_reset_chain(
+        &ResetPin {
+            epoch: 1,
+            identity: bob_id_curve,
+            signing: bob_sign_curve,
+        },
+        &ResetPin {
+            epoch: 2,
+            identity: bob_new_id,
+            signing: bob_new_sign,
+        },
+        &bob_go_priv[32..],
+        &server,
+        bob_uid,
+        &bob_dev.device_id,
+        |_| Ok::<_, ()>(chain.clone()),
+    )
+    .unwrap();
+    assert_eq!(promoted.epoch, 2);
+    assert_eq!(passed.len(), 1);
+
+    let closed = store
+        .close_olm_keys(&bob_src, &[olm_key_id(2)])
+        .await
+        .unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].state, "closed");
+    assert_eq!(
+        closed[0].proof,
+        olm_key_lifecycle_proof(&server, &bob_dev.device_id, 1, &olm_key_id(2), "closed")
+    );
+
+    let swept_dir = store.expire_olm_directory().await.unwrap();
+    assert!(swept_dir >= 1);
+    assert_eq!(store.expire_olm_attempts().await.unwrap(), 0);
+    assert_eq!(store.expire_pending_olm_controls().await.unwrap(), 0);
+    assert_eq!(store.expire_abandoned_olm_deliveries().await.unwrap(), 0);
+
+    store
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE olm_deliveries SET received_at = now() - interval '31 days' WHERE id = $1",
+            &[&delivery_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.expire_received_olm().await.unwrap(), 1);
 
     store.close();
     drop_scratch_db(&admin, &dbname).await;

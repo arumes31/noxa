@@ -52,19 +52,19 @@ impl PIICipher {
     /// Encrypts `plain` with a fresh 12-byte random nonce and associated data
     /// `aad`. Output is `nonce (12 bytes) || ciphertext || tag (16 bytes)`.
     pub fn seal(&self, plain: &str, aad: &[u8]) -> Result<Vec<u8>, Error> {
+        self.seal_bytes(plain.as_bytes(), aad)
+    }
+
+    /// Encrypts arbitrary bytes `plain` (such as a 16-byte Web Push auth
+    /// secret) with a fresh 12-byte random nonce and associated data `aad`.
+    pub fn seal_bytes(&self, plain: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
         let mut nonce_bytes = [0u8; PII_NONCE_LEN];
         getrandom::fill(&mut nonce_bytes)
             .map_err(|e| Error::message(format!("generating PII nonce: {e}")))?;
         let nonce = Nonce::from(nonce_bytes);
         let ciphertext = self
             .aead
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plain.as_bytes(),
-                    aad,
-                },
-            )
+            .encrypt(&nonce, Payload { msg: plain, aad })
             .map_err(|_| Error::message("encrypting PII failed"))?;
         let mut out = Vec::with_capacity(PII_NONCE_LEN + ciphertext.len());
         out.extend_from_slice(&nonce_bytes);
@@ -75,14 +75,20 @@ impl PIICipher {
     /// Decrypts and authenticates a blob produced by [`Self::seal`] (or Go's
     /// `PIICipher.seal`) with `aad`.
     pub fn open(&self, blob: &[u8], aad: &[u8]) -> Result<String, Error> {
+        let plain = self.open_bytes(blob, aad)?;
+        String::from_utf8(plain).map_err(|_| Error::message("PII authentication failed"))
+    }
+
+    /// Decrypts and authenticates raw bytes produced by [`Self::seal_bytes`]
+    /// (or Go's `PIICipher.seal`) with `aad`.
+    pub fn open_bytes(&self, blob: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
         if blob.len() < PII_NONCE_LEN + PII_TAG_LEN {
             return Err(Error::message("invalid encrypted PII"));
         }
         let nonce_arr: [u8; PII_NONCE_LEN] =
             blob[..PII_NONCE_LEN].try_into().expect("length checked");
         let nonce = Nonce::from(nonce_arr);
-        let plain = self
-            .aead
+        self.aead
             .decrypt(
                 &nonce,
                 Payload {
@@ -90,8 +96,7 @@ impl PIICipher {
                     aad,
                 },
             )
-            .map_err(|_| Error::message("PII authentication failed"))?;
-        String::from_utf8(plain).map_err(|_| Error::message("PII authentication failed"))
+            .map_err(|_| Error::message("PII authentication failed"))
     }
 }
 

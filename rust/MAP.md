@@ -620,8 +620,17 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `max_idle_time_closed` remain 0. `PIICipher` uses `aes-gcm` with identical 12-byte nonce +
   ciphertext + 16-byte tag format and `voicx:pii:<user_id>:<field>` AAD
   (bidirectional Go↔Rust interop verified via `golden.sh -verify`); OS
-  filesystem error wording on key files is Rust's, and `PIICipher::open`
-  requires valid UTF-8 plaintext.
+  filesystem error wording on key files is Rust's, `PIICipher::open`
+  requires valid UTF-8 plaintext, and `PIICipher::seal_bytes`/`open_bytes`
+  handle raw binary Web Push auth secrets (also verified Go↔Rust both ways).
+  Olm pending ciphertext budgets (`OlmPendingBudgets`) and the idle-expiry
+  account batch size are per-`Store` configurable (defaulting to Go's package
+  globals) rather than mutable process-wide globals. `noxa-store` defines
+  local structs for the four `netproto` result types not yet in
+  `noxa-netproto` (`ConversationResult`, `DiscussionThread`,
+  `DiscussionResult`, `ChatHistoryEntry`) and serializes `CallSession`,
+  `OlmKeyLifecycle`, `admission::Receipt`, and `admission::Copy` in Go's
+  exact JSON wire schema without modifying Lane B verification crates.
 - `noxa-cmd-migrate`: CLI flag parsing (`-timeout`, `-h`/`-help`), usage
   text, exit codes, timeout validation, and config/logger error prefixes
   match Go's `cmd/migrate` (verified against the compiled Go binary in
@@ -763,7 +772,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
 | 3 | `internal/webrtc/` | 13709 | C | part (178 lines): live rtc PeerConnection, Engine, Router fanout, and Voice peer wiring wait for Wave 4D |
 | 4 | `internal/recorder/` | 2672 | C | golden (36 lines) |
-| 4 | `internal/store/` | 9287 | C | part (200 lines): ported foundation, migrations, PII, role process lease, audit partitions, users, spool/E2E keys, full roles RBAC (`roles`, `role_activation`, `role_audit`, `role_channels`, `role_guest`, `role_members`, `role_setup`), `home_channels`, `echo_channel`, `channel_invite`, `bans`/`ban_page`, `complaints`/`complaint_page`, `custom`/`custom_page`, `audit`/`audit_detail`, `traffic`, `retention`, `files`, and `CountScopeKeys`; remaining repositories (`chat`, `chatkeys`, `conversation*`, `discussion`, `devices`, `device_*`, `prekeys`, `passkeys`, `push`, `webhook`, `poll`, `call`, `olm_*`) wait for Wave 4C |
+| 4 | `internal/store/` | 9287 | C | golden (266 lines) |
 | 5 | `cmd/migrate/` | 94 | C | golden (13 lines) |
 | 5 | `cmd/role-setup/` | 173 | C | golden (18 lines) |
 | 5 | `internal/auth/` | 1290 | - | todo |

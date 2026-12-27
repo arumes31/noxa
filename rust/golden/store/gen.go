@@ -18,9 +18,13 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -37,6 +41,8 @@ import (
 
 	"github.com/lib/pq"
 
+	"noxa/internal/e2ee/admission"
+	"noxa/internal/netproto"
 	"noxa/internal/store"
 )
 
@@ -96,7 +102,7 @@ func noTransactionMigration(content []byte) bool {
 	return false
 }
 
-func piiSeal(key []byte, plain string, userID int64, field string) []byte {
+func piiSealAAD(key, plain, aad []byte) []byte {
 	block, err := aes.NewCipher(key)
 	must(err)
 	gcm, err := cipher.NewGCM(block)
@@ -104,27 +110,37 @@ func piiSeal(key []byte, plain string, userID int64, field string) []byte {
 	nonce := make([]byte, gcm.NonceSize())
 	_, err = io.ReadFull(rand.Reader, nonce)
 	must(err)
-	aad := []byte(fmt.Sprintf("voicx:pii:%d:%s", userID, field))
-	return append(nonce, gcm.Seal(nil, nonce, []byte(plain), aad)...)
+	return append(nonce, gcm.Seal(nil, nonce, plain, aad)...)
 }
 
-func piiOpen(key, blob []byte, userID int64, field string) (string, error) {
+func piiOpenAAD(key, blob, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	n := gcm.NonceSize()
 	if len(blob) < n+gcm.Overhead() {
-		return "", errors.New("invalid encrypted PII")
+		return nil, errors.New("invalid encrypted PII")
 	}
-	aad := []byte(fmt.Sprintf("voicx:pii:%d:%s", userID, field))
 	plain, err := gcm.Open(nil, blob[:n], blob[n:], aad)
 	if err != nil {
-		return "", errors.New("PII authentication failed")
+		return nil, errors.New("PII authentication failed")
+	}
+	return plain, nil
+}
+
+func piiSeal(key []byte, plain string, userID int64, field string) []byte {
+	return piiSealAAD(key, []byte(plain), []byte(fmt.Sprintf("voicx:pii:%d:%s", userID, field)))
+}
+
+func piiOpen(key, blob []byte, userID int64, field string) (string, error) {
+	plain, err := piiOpenAAD(key, blob, []byte(fmt.Sprintf("voicx:pii:%d:%s", userID, field)))
+	if err != nil {
+		return "", err
 	}
 	return string(plain), nil
 }
@@ -178,6 +194,39 @@ func runVerify(dir string) {
 	}
 	if checked == 0 {
 		panic("no Rust PII blobs verified")
+	}
+
+	pushManifest, err := os.ReadFile(filepath.Join(dir, "push_auth_blobs.txt"))
+	must(err)
+	pushChecked := 0
+	for _, rawLine := range strings.Split(strings.TrimSpace(string(pushManifest)), "\n") {
+		if rawLine == "" {
+			continue
+		}
+		parts := strings.Split(rawLine, "\t")
+		if len(parts) != 3 {
+			panic("malformed push_auth_blobs.txt line: " + rawLine)
+		}
+		deviceID := parts[0]
+		wantAuth, err := hex.DecodeString(parts[1])
+		must(err)
+		blob, err := hex.DecodeString(parts[2])
+		must(err)
+		aad := []byte("voicx:push:" + deviceID + ":auth")
+		got, err := piiOpenAAD(key, blob, aad)
+		if err != nil {
+			panic(fmt.Sprintf("Go failed to open Rust push auth blob (device=%s): %v", deviceID, err))
+		}
+		if !bytes.Equal(got, wantAuth) {
+			panic(fmt.Sprintf("Go decrypted push auth %x, want %x", got, wantAuth))
+		}
+		if _, err := piiOpenAAD(key, blob, []byte("voicx:push:"+deviceID+"_other:auth")); err == nil {
+			panic("Go accepted Rust push auth blob with wrong deviceID")
+		}
+		pushChecked++
+	}
+	if pushChecked == 0 {
+		panic("no Rust push auth blobs verified")
 	}
 }
 
@@ -353,6 +402,46 @@ func main() {
 	line("const", "MaxOpenComplaints", strconv.Itoa(store.MaxOpenComplaints))
 	line("const", "MaxListedComplaints", strconv.Itoa(store.MaxListedComplaints))
 	line("const", "AuditDetailVersion", strconv.Itoa(store.AuditDetailVersion))
+	line("sentinel", "ErrChatEditConflict", store.ErrChatEditConflict.Error())
+	line("sentinel", "ErrPinLimit", store.ErrPinLimit.Error())
+	line("sentinel", "ErrReactionLimit", store.ErrReactionLimit.Error())
+	line("sentinel", "ErrDeviceNotFound", store.ErrDeviceNotFound.Error())
+	line("sentinel", "ErrDeviceLimit", store.ErrDeviceLimit.Error())
+	line("sentinel", "ErrDeviceKeyInUse", store.ErrDeviceKeyInUse.Error())
+	line("sentinel", "ErrHistoryLimit", store.ErrHistoryLimit.Error())
+	line("sentinel", "ErrNoPreKeyBundle", store.ErrNoPreKeyBundle.Error())
+	line("sentinel", "ErrPasskeyNotFound", store.ErrPasskeyNotFound.Error())
+	line("sentinel", "ErrPasskeyHandleConflict", store.ErrPasskeyHandleConflict.Error())
+	line("sentinel", "ErrWebhookDenied", store.ErrWebhookDenied.Error())
+	line("sentinel", "ErrWebhookRate", store.ErrWebhookRate.Error())
+	line("sentinel", "ErrOlmAuthority", store.ErrOlmAuthority.Error())
+	line("sentinel", "ErrOlmConflict", store.ErrOlmConflict.Error())
+	line("sentinel", "ErrOlmAccountChanged", store.ErrOlmAccountChanged.Error())
+	line("sentinel", "ErrOlmExhausted", store.ErrOlmExhausted.Error())
+	line("sentinel", "ErrOlmLimit", store.ErrOlmLimit.Error())
+	line("sentinel", "ErrOlmRetired", store.ErrOlmRetired.Error())
+	line("sentinel", "ErrOlmIncomplete", store.ErrOlmIncomplete.Error())
+	line("const", "MaxPinsPerChannel", strconv.Itoa(store.MaxPinsPerChannel))
+	line("const", "MaxReactionsPerUser", strconv.Itoa(store.MaxReactionsPerUser))
+	line("const", "MaxReactionLabelsPerMessage", strconv.Itoa(store.MaxReactionLabelsPerMessage))
+	line("const", "DeviceKindDesktop", store.DeviceKindDesktop)
+	line("const", "DeviceKindWeb", store.DeviceKindWeb)
+	line("const", "DeviceRevokedByUser", store.DeviceRevokedByUser)
+	line("const", "DeviceRevokedByAdminReset", store.DeviceRevokedByAdminReset)
+	line("const", "DeviceRevokedIdle", store.DeviceRevokedIdle)
+	line("const", "DeviceRevokedByIntegration", store.DeviceRevokedByIntegration)
+	line("const", "WebhookRateLimit", strconv.Itoa(store.WebhookRateLimit))
+	line("const", "WebhookRateWindowSecs", strconv.FormatInt(int64(store.WebhookRateWindow/time.Second), 10))
+	line("const", "OlmDevicePairClaimsPerDay", strconv.Itoa(store.OlmDevicePairClaimsPerDay))
+	line("const", "OlmTotalClaimsPerDay", strconv.Itoa(store.OlmTotalClaimsPerDay))
+	line("const", "OlmPendingGlobalBytes", strconv.FormatInt(store.OlmPendingGlobalBytes, 10))
+	line("const", "OlmPendingAccountBytes", strconv.FormatInt(store.OlmPendingAccountBytes, 10))
+	line("const", "OlmPendingSenderBytes", strconv.FormatInt(store.OlmPendingSenderBytes, 10))
+	line("const", "OlmPendingSenderControlBytes", strconv.FormatInt(store.OlmPendingSenderControlBytes, 10))
+	line("const", "OlmPendingAccountControlBytes", strconv.FormatInt(store.OlmPendingAccountControlBytes, 10))
+	line("const", "OlmPendingDeviceBytes", strconv.FormatInt(store.OlmPendingDeviceBytes, 10))
+	line("const", "OlmPendingDeviceCopies", strconv.Itoa(store.OlmPendingDeviceCopies))
+	line("const", "OlmAbandonedEpochGraceSecs", strconv.FormatInt(int64(store.OlmAbandonedEpochGrace/time.Second), 10))
 
 	// 2. canonicalMigrationSQL & noTransactionMigration.
 	canonCases := []struct {
@@ -583,4 +672,143 @@ func main() {
 	for _, tc := range settingsCases {
 		line("role_channel_settings_valid", tc.name, strconv.FormatBool(tc.s.Valid()))
 	}
+
+	// 10. NormalizeDeviceName parity.
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"empty", ""},
+		{"spaces", "   \t\n  "},
+		{"collapse", "  My\t\nDesktop   App  "},
+		{"exact_64", strings.Repeat("a", 64)},
+		{"over_64", strings.Repeat("a", 70)},
+		{"utf8_over_64", strings.Repeat("ü", 70)},
+	} {
+		line("norm_dev_name", tc.name, hs(tc.in), hs(store.NormalizeDeviceName(tc.in)))
+	}
+
+	// 11. CanonicalDeviceKey parity.
+	rawKey := make([]byte, 32)
+	for i := range rawKey {
+		rawKey[i] = byte(i + 1)
+	}
+	canonPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rawKey}))
+	wrappedPEM := "prefix\n-----BEGIN PUBLIC KEY-----\r\n" + base64.StdEncoding.EncodeToString(rawKey)[:20] + "\r\n" + base64.StdEncoding.EncodeToString(rawKey)[20:] + "\r\n-----END PUBLIC KEY-----\r\nsuffix\n"
+	headerPEM := "-----BEGIN PUBLIC KEY-----\nFoo: bar\n\n" + base64.StdEncoding.EncodeToString(rawKey) + "\n-----END PUBLIC KEY-----\n"
+	wrongTypePEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rawKey}))
+	shortKeyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rawKey[:31]}))
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"canonical", canonPEM},
+		{"wrapped_with_junk", wrappedPEM},
+		{"with_headers", headerPEM},
+		{"wrong_type", wrongTypePEM},
+		{"short_31", shortKeyPEM},
+		{"opaque_string", "not-a-pem-key"},
+	} {
+		got, ok := store.CanonicalDeviceKey(tc.in)
+		line("canon_dev_key", tc.name, hs(tc.in), strconv.FormatBool(ok), hs(got))
+	}
+
+	// 12. DMTrusted parity (valid chain, broken intermediate, fallback on invalid root).
+	makeDevKey := func(seed byte) (ed25519.PrivateKey, string, string) {
+		s := make([]byte, 32)
+		s[0] = seed
+		s[31] = seed*17 + 3
+		priv := ed25519.NewKeyFromSeed(s)
+		pub := priv.Public().(ed25519.PublicKey)
+		pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub}))
+		x := make([]byte, 32)
+		for i := range x {
+			x[i] = seed + 7
+		}
+		x[0] &= 248
+		x[31] = (x[31] & 127) | 64
+		return priv, pubPEM, base64.StdEncoding.EncodeToString(x)
+	}
+	rootPriv, rootPEM, rootX := makeDevKey(1)
+	childPriv, childPEM, childX := makeDevKey(2)
+	_, grandPEM, grandX := makeDevKey(3)
+	childSig := ed25519.Sign(rootPriv, netproto.DeviceApprovalTranscript("alice", "root", childPEM, childX))
+	grandSig := ed25519.Sign(childPriv, netproto.DeviceApprovalTranscript("alice", "child", grandPEM, grandX))
+	rootDev := store.Device{DeviceID: "root", Kind: store.DeviceKindDesktop, Ed25519Public: rootPEM, X25519Public: rootX, FirstDevice: true}
+	childDev := store.Device{DeviceID: "child", Kind: store.DeviceKindWeb, Ed25519Public: childPEM, X25519Public: childX, ApprovedBy: "root", ApprovalSignature: childSig}
+	grandDev := store.Device{DeviceID: "grand", Kind: store.DeviceKindWeb, Ed25519Public: grandPEM, X25519Public: grandX, ApprovedBy: "child", ApprovalSignature: grandSig}
+	unapprovedDev := store.Device{DeviceID: "unapproved", Kind: store.DeviceKindWeb, Ed25519Public: grandPEM, X25519Public: grandX}
+	revokedChild := childDev
+	revokedChild.RevokedAt = time.Unix(1700000000, 0).UTC()
+
+	dmIDs := func(ds []store.Device) string {
+		ids := make([]string, len(ds))
+		for i, d := range ds {
+			ids[i] = d.DeviceID
+		}
+		return strings.Join(ids, ",")
+	}
+	line("dm_trusted", "full_chain", dmIDs(store.DMTrusted("alice", []store.Device{rootDev, childDev, grandDev, unapprovedDev})))
+	line("dm_trusted", "revoked_intermediate", dmIDs(store.DMTrusted("alice", []store.Device{rootDev, revokedChild, grandDev})))
+	line("dm_trusted", "invalid_root_fallback", dmIDs(store.DMTrusted("alice", []store.Device{childDev, unapprovedDev})))
+
+	// 13. Olm pendingLimit math (1/16 control reserve).
+	for _, tc := range []struct {
+		limit   int64
+		control bool
+	}{
+		{store.OlmPendingGlobalBytes, false},
+		{store.OlmPendingGlobalBytes, true},
+		{store.OlmPendingAccountBytes, false},
+		{store.OlmPendingDeviceBytes, false},
+		{0, false},
+		{15, false},
+		{16, false},
+		{17, false},
+	} {
+		got := tc.limit
+		if !tc.control {
+			got = tc.limit - int64(float64(tc.limit)*(1.0/16))
+		}
+		line("olm_pending_limit", strconv.FormatInt(tc.limit, 10), strconv.FormatBool(tc.control), strconv.FormatInt(got, 10))
+	}
+
+	// 14. OlmKeyLifecycle proof JSON + SHA-256 parity (including HTML-escaped characters).
+	for _, tc := range []struct {
+		name   string
+		server string
+		device string
+		epoch  int64
+		keyID  string
+		state  string
+	}{
+		{"basic", "tls-sha256:" + strings.Repeat("a", 64), "dev-1", 1, "AAAAAAAAAAA", "closed"},
+		{"html_chars", "tls-sha256:" + strings.Repeat("b", 64), `dev<"1">&`, 42, "key&id", "available"},
+	} {
+		rec := store.OlmKeyLifecycle{
+			Server:       tc.server,
+			Device:       tc.device,
+			AccountEpoch: tc.epoch,
+			KeyID:        tc.keyID,
+			State:        tc.state,
+		}
+		b, err := json.Marshal(rec)
+		must(err)
+		line("olm_key_lifecycle_proof", tc.name, hs(tc.server), hs(tc.device), strconv.FormatInt(tc.epoch, 10), hs(tc.keyID), tc.state, admission.Digest(b))
+	}
+
+	// 15. Binary (non-UTF-8) Web Push auth secret PII interop.
+	rawPushAuth := []byte{0xff, 0x00, 0xfe, 0x80, 0x7f, 0x01, 0x99, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60}
+	pushDevID := "web-device-1"
+	pushAAD := []byte("voicx:push:" + pushDevID + ":auth")
+	pushBlob := piiSealAAD(goKey, rawPushAuth, pushAAD)
+	openedPush, err := piiOpenAAD(goKey, pushBlob, pushAAD)
+	must(err)
+	if !bytes.Equal(openedPush, rawPushAuth) {
+		panic("push auth self roundtrip mismatch")
+	}
+	if inDir != "" {
+		must(os.WriteFile(filepath.Join(inDir, "go_push_auth.bin"), pushBlob, 0o600))
+	}
+	line("push_auth_interop", pushDevID, h(rawPushAuth), strconv.Itoa(len(pushBlob)))
 }
