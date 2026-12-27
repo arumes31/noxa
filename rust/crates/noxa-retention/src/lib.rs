@@ -1,11 +1,16 @@
-//! Runs bounded housekeeping away from request paths.
+//! Runs bounded housekeeping away from request paths on `tokio` (ADR-012).
 //!
 //! Go takes the time and its ticker from the runtime. Here both are a
 //! parameter, [`Clock`], so the schedule can be tested without waiting.
 
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, SystemTime};
+
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout, timeout_at};
 
 /// The time between two rounds.
 pub const INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -15,25 +20,34 @@ pub const BATCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WARNING: &str = "retention batch failed";
 
 pub type TaskError = Box<dyn std::error::Error + Send + Sync>;
+pub type BoxFuture = Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>;
 
 /// Tells a worker and its tasks to stop: Go's cancelable context.
-#[derive(Default)]
 pub struct Stop {
-    stopped: Mutex<bool>,
-    wake: Condvar,
+    tx: watch::Sender<bool>,
     children: Mutex<Vec<Weak<Stop>>>,
+}
+
+impl Default for Stop {
+    fn default() -> Self {
+        let (tx, _) = watch::channel(false);
+        Self {
+            tx,
+            children: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl Stop {
     pub fn is_set(&self) -> bool {
-        *self.stopped.lock().expect("stop")
+        *self.tx.borrow()
     }
 
     /// Sets this signal and the ones derived from it.
     pub fn set(&self) {
-        *self.stopped.lock().expect("stop") = true;
-        self.wake.notify_all();
-        for child in self.children.lock().expect("stop").drain(..) {
+        self.tx.send_replace(true);
+        let children = std::mem::take(&mut *self.children.lock().expect("stop"));
+        for child in children {
             if let Some(child) = child.upgrade() {
                 child.set();
             }
@@ -54,24 +68,29 @@ impl Stop {
         child
     }
 
-    /// Waits for `timeout`; true when stopped before it passed.
-    pub fn wait(&self, timeout: Duration) -> bool {
-        let stopped = self.stopped.lock().expect("stop");
-        let (stopped, _) = self
-            .wake
-            .wait_timeout_while(stopped, timeout, |stopped| !*stopped)
-            .expect("stop");
-        *stopped
+    /// Completes once this signal is set.
+    pub async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.wait_for(|&stopped| stopped).await;
+    }
+
+    /// Waits for `duration`; true when stopped before it passed.
+    pub async fn wait(&self, duration: Duration) -> bool {
+        if self.is_set() {
+            return true;
+        }
+        timeout(duration, self.cancelled()).await.is_ok() || self.is_set()
     }
 }
 
 /// What a task gets for one run: Go's context with its timeout.
-pub struct Batch<'a> {
-    stop: &'a Stop,
+#[derive(Clone)]
+pub struct Batch {
+    stop: Arc<Stop>,
     deadline: Instant,
 }
 
-impl Batch<'_> {
+impl Batch {
     /// When the run has to be over.
     pub fn deadline(&self) -> Instant {
         self.deadline
@@ -83,13 +102,15 @@ impl Batch<'_> {
     }
 
     /// Waits until the worker is stopped or the time is up.
-    pub fn wait(&self) {
-        self.stop
-            .wait(self.deadline.saturating_duration_since(Instant::now()));
+    pub async fn wait(&self) {
+        if self.is_done() {
+            return;
+        }
+        let _ = timeout_at(self.deadline, self.stop.cancelled()).await;
     }
 }
 
-type Run = Box<dyn FnMut(&Batch, SystemTime) -> Result<(), TaskError> + Send>;
+type Run = Box<dyn FnMut(Batch, SystemTime) -> BoxFuture + Send>;
 
 pub struct Task {
     pub name: String,
@@ -97,22 +118,22 @@ pub struct Task {
 }
 
 impl Task {
-    pub fn new(
-        name: &str,
-        run: impl FnMut(&Batch, SystemTime) -> Result<(), TaskError> + Send + 'static,
-    ) -> Self {
+    pub fn new<F>(name: &str, mut run: impl FnMut(Batch, SystemTime) -> F + Send + 'static) -> Self
+    where
+        F: Future<Output = Result<(), TaskError>> + Send + 'static,
+    {
         Self {
             name: name.into(),
-            run: Box::new(run),
+            run: Box::new(move |batch, now| Box::pin(run(batch, now))),
         }
     }
 }
 
 /// The time, and the wait between two rounds.
-pub trait Clock {
+pub trait Clock: Send {
     fn now(&self) -> SystemTime;
     /// Waits for the next tick; false when stopped first.
-    fn tick(&mut self, stop: &Stop) -> bool;
+    fn tick(&mut self, stop: &Stop) -> impl Future<Output = bool> + Send;
 }
 
 /// The clock of the machine, ticking every [`INTERVAL`] from its start. A
@@ -134,8 +155,11 @@ impl Clock for SystemClock {
         SystemTime::now()
     }
 
-    fn tick(&mut self, stop: &Stop) -> bool {
-        if stop.wait(self.next.saturating_duration_since(Instant::now())) {
+    async fn tick(&mut self, stop: &Stop) -> bool {
+        if stop.is_set() {
+            return false;
+        }
+        if timeout_at(self.next, stop.cancelled()).await.is_ok() || stop.is_set() {
             return false;
         }
         self.next = after_tick(self.next, Instant::now());
@@ -147,20 +171,26 @@ impl Clock for SystemClock {
 /// ticker keeps one tick that came late and drops the rest: the ticks stay
 /// on their schedule and the ones that passed meanwhile are skipped.
 fn after_tick(due: Instant, now: Instant) -> Instant {
-    let mut next = due + INTERVAL;
-    while next <= now {
-        next += INTERVAL;
+    if now < due {
+        return due + INTERVAL;
     }
-    next
+    let elapsed_nanos = now.saturating_duration_since(due).as_nanos();
+    let step_nanos = INTERVAL.as_nanos();
+    let periods = (elapsed_nanos / step_nanos) + 1;
+    let delta_nanos = periods.saturating_mul(step_nanos);
+    let secs = u64::try_from(delta_nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let nanos = (delta_nanos % 1_000_000_000) as u32;
+    due.checked_add(Duration::new(secs, nanos))
+        .unwrap_or_else(|| now + INTERVAL)
 }
 
 /// Runs every task once and then again after every tick, until stopped. A
 /// failed run is given to `warn` with the task's name, unless the worker
 /// was stopped meanwhile.
-pub fn run(
-    stop: &Stop,
+pub async fn run(
+    stop: &Arc<Stop>,
     clock: &mut impl Clock,
-    warn: &impl Fn(&str, &TaskError),
+    warn: &(impl Fn(&str, &TaskError) + Sync),
     tasks: &mut [Task],
 ) {
     loop {
@@ -169,16 +199,16 @@ pub fn run(
                 return;
             }
             let batch = Batch {
-                stop,
+                stop: Arc::clone(stop),
                 deadline: Instant::now() + BATCH_TIMEOUT,
             };
-            if let Err(error) = (task.run)(&batch, clock.now())
+            if let Err(error) = (task.run)(batch, clock.now()).await
                 && !stop.is_set()
             {
                 warn(&task.name, &error);
             }
         }
-        if !clock.tick(stop) {
+        if !clock.tick(stop).await {
             return;
         }
     }
@@ -188,33 +218,37 @@ pub fn run(
 /// until the caller's signal is set.
 pub struct Worker {
     stop: Arc<Stop>,
-    thread: JoinHandle<()>,
+    handle: JoinHandle<()>,
 }
 
 impl Worker {
     /// Stops and joins the worker, so callers can safely close the database
     /// and recorder afterwards.
-    pub fn stop(self) {
+    pub async fn stop(self) {
         self.stop.set();
-        self.thread.join().expect("retention worker");
+        if let Err(err) = self.handle.await
+            && err.is_panic()
+        {
+            std::panic::resume_unwind(err.into_panic());
+        }
     }
 }
 
-/// Runs the tasks at startup and then every five minutes, on a thread of
-/// its own. The worker gets a signal derived from `parent`: once `parent`
-/// is set nothing runs, and [`Worker::stop`] leaves `parent` alone.
+/// Runs the tasks at startup and then every five minutes, on a `tokio` task.
+/// The worker gets a signal derived from `parent`: once `parent` is set
+/// nothing runs, and [`Worker::stop`] leaves `parent` alone.
 pub fn start(
     parent: &Stop,
-    mut clock: impl Clock + Send + 'static,
-    warn: impl Fn(&str, &TaskError) + Send + 'static,
+    mut clock: impl Clock + 'static,
+    warn: impl Fn(&str, &TaskError) + Send + Sync + 'static,
     mut tasks: Vec<Task>,
 ) -> Worker {
     let stop = parent.child();
-    let thread = {
+    let handle = {
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || run(&stop, &mut clock, &warn, &mut tasks))
+        tokio::spawn(async move { run(&stop, &mut clock, &warn, &mut tasks).await })
     };
-    Worker { stop, thread }
+    Worker { stop, handle }
 }
 
 #[cfg(test)]

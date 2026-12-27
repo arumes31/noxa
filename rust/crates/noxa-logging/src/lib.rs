@@ -2,9 +2,10 @@
 //! messages and the lines it writes, as zap does them in Go.
 //!
 //! [`new`] reads what the operator configured. [`Config::layer`] gives the
-//! `tracing` layer that writes zap's production JSON lines, and
-//! [`Config::level_filter`] the filter to put in front of it, inside a
-//! `tracing_subscriber::reload::Layer` where the level changes at runtime:
+//! `tracing` layer that writes zap's production JSON lines or development
+//! console lines, and [`Config::level_filter`] the filter to put in front of
+//! it, inside a `tracing_subscriber::reload::Layer` where the level changes
+//! at runtime:
 //!
 //! ```
 //! use tracing_subscriber::{prelude::*, reload};
@@ -16,18 +17,21 @@
 //! tracing::subscriber::with_default(subscriber, || tracing::info!("ready"));
 //! ```
 //!
-//! Not ported: the console lines of zap's development mode. A development
-//! configuration writes the JSON lines too, without sampling.
+//! Development mode writes zap's tab-separated console lines with UTC
+//! ISO-8601 timestamps by default (or a fixed timezone offset via
+//! [`JsonLayer::with_offset`]), without sampling.
 
 use std::fmt;
 
 use noxa_gocompat_strconv::quote;
 use tracing_subscriber::filter::LevelFilter;
 
+mod console;
 mod json;
 mod layer;
 mod sampler;
 
+pub use console::encode_console;
 pub use json::{Value, encode};
 pub use layer::JsonLayer;
 pub use sampler::Sampler;
@@ -45,7 +49,7 @@ pub enum Level {
 }
 
 impl Level {
-    /// The name zap writes.
+    /// The name zap writes in JSON mode.
     pub fn name(self) -> &'static str {
         match self {
             Self::Debug => "debug",
@@ -55,6 +59,19 @@ impl Level {
             Self::DPanic => "dpanic",
             Self::Panic => "panic",
             Self::Fatal => "fatal",
+        }
+    }
+
+    /// The upper-case name zap writes in development console mode.
+    pub fn upper_name(self) -> &'static str {
+        match self {
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+            Self::DPanic => "DPANIC",
+            Self::Panic => "PANIC",
+            Self::Fatal => "FATAL",
         }
     }
 
@@ -119,7 +136,7 @@ pub struct Sampling {
 /// What `new` decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// Console-friendly and colored; otherwise structured JSON.
+    /// Human-readable console format (matching `zap.NewDevelopmentConfig`); otherwise structured JSON.
     pub development: bool,
     pub level: Level,
     pub sampling: Option<Sampling>,
@@ -147,10 +164,10 @@ impl Config {
         }
     }
 
-    /// The layer that writes the lines to `writer`, with the sampling of
-    /// this configuration and the clock of the machine.
+    /// The layer that writes the lines to `writer`, with the format and
+    /// sampling of this configuration and the clock of the machine.
     pub fn layer<W: std::io::Write + Send + 'static>(&self, writer: W) -> JsonLayer<W> {
-        JsonLayer::new(writer, self.sampling.map(Sampler::new))
+        JsonLayer::new(writer, self.sampling.map(Sampler::new)).with_development(self.development)
     }
 }
 

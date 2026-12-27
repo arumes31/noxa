@@ -79,6 +79,10 @@ fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let out = port::split_annex_b(arg(args, 0)?)?;
             Ok(serde_json::to_value(out).map_err(|e| e.to_string())?)
         }
+        "SplitAnnexBCount" => {
+            let out = port::split_annex_b_count(arg(args, 0)?)?;
+            Ok(serde_json::to_value(out).map_err(|e| e.to_string())?)
+        }
         "CanonicalH264" => {
             let out = port::canonical_h264(arg(args, 0)?, arg(args, 1)?, arg(args, 2)?)?;
             Ok(serde_json::to_value(out).map_err(|e| e.to_string())?)
@@ -270,6 +274,46 @@ pub unsafe extern "C" fn rust_anything_w_SplitAnnexB(
         let w = &mut wire::Writer::default();
         let out = &port::split_annex_b(ra_arg0)?;
         wire::write_value(w, out, &S_SPLIT_ANNEX_B_OUT)?;
+        Ok(std::mem::take(&mut w.0))
+    });
+    match result {
+        // SAFETY: Go passes a buffer of `out_cap` bytes and valid `out_len` and `held`.
+        Ok(bytes) => unsafe { give(bytes, out, out_cap, out_len, held) },
+        // SAFETY: Go passes a valid `err`.
+        Err(message) => unsafe { fail(err, message) },
+    }
+}
+static S_SPLIT_ANNEX_B_COUNT_0: wire::Schema = wire::Schema::List(&wire::Schema::I64);
+
+/// `func SplitAnnexBCount(b []byte) int`: binary wire.
+///
+/// # Safety
+///
+/// Called by the generated Go wrapper with valid pointers.
+// SAFETY: exported unmangled under a name only rust-anything defines.
+#[unsafe(no_mangle)]
+// SAFETY: callers uphold the contract under `# Safety`.
+pub unsafe extern "C" fn rust_anything_w_SplitAnnexBCount(
+    in_ptr: *const u8,
+    in_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    held: *mut *mut std::ffi::c_void,
+    err: *mut *mut c_char,
+) -> i32 {
+    let input: &[u8] = if in_len == 0 {
+        &[]
+    } else {
+        // SAFETY: Go passes its buffer and length.
+        unsafe { std::slice::from_raw_parts(in_ptr, in_len) }
+    };
+    let result = run(|| {
+        let r = &mut wire::Reader::new(input);
+        let ra_arg0: serde_json::Value = wire::read_value(r, &S_SPLIT_ANNEX_B_COUNT_0)?;
+        let w = &mut wire::Writer::default();
+        let out = &port::split_annex_b_count(ra_arg0)?;
+        w.i64(*out);
         Ok(std::mem::take(&mut w.0))
     });
     match result {

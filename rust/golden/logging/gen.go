@@ -11,13 +11,15 @@
 // and fatal that the logger writes, joined by commas.
 //
 //	entry    nanos  level  msg (hex)  fields  =>  caller (hex)  line (hex)
+//	dev_entry  nanos  offset_secs  level  msg (hex)  fields  =>  caller (hex)  line (hex)
 //
-// One call of the production logger at a time of the program's clock, and
-// the line it wrote to standard error, which this program replaced by a
-// file. A field is key:type:value with a hex key; the types are s (string,
-// hex), e (error with that text, hex), i (int64), u (uint64), b (bool) and
-// f (float64, its bits in hex). The stack trace the logger adds from error
-// on is taken out of the line: it names files and addresses of this run.
+// One call of the production (JSON) or development (console) logger at a time
+// of the program's clock, and the line it wrote to standard error, which this
+// program replaced by a file. A field is key:type:value with a hex key; the
+// types are s (string, hex), e (error with that text, hex), i (int64),
+// u (uint64), b (bool) and f (float64, its bits in hex). The stack trace the
+// logger adds (from error on in production, from warn on in development) is
+// taken out of the line: it names files and addresses of this run.
 //
 //	sampler  id  dev  level
 //	sample   id  nanos  level  msg (hex)  =>  written | dropped
@@ -46,9 +48,18 @@ import (
 )
 
 // clock is the time the loggers see.
-type clock struct{ nanos int64 }
+type clock struct {
+	nanos int64
+	loc   *time.Location
+}
 
-func (c *clock) Now() time.Time                         { return time.Unix(0, c.nanos) }
+func (c *clock) Now() time.Time {
+	loc := c.loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	return time.Unix(0, c.nanos).In(loc)
+}
 func (c *clock) NewTicker(d time.Duration) *time.Ticker { return time.NewTicker(d) }
 
 var (
@@ -144,6 +155,30 @@ func entry(l *zap.Logger, nanos int64, level zapcore.Level, msg string, fields .
 		strings.Join(specs, ","), hex.EncodeToString([]byte(parsed.Caller)), hex.EncodeToString(line))
 }
 
+func devEntry(l *zap.Logger, nanos int64, offsetSecs int, loc *time.Location, level zapcore.Level, msg string, fields ...field) {
+	now.nanos = nanos
+	now.loc = loc
+	defer func() { now.loc = time.UTC }()
+	var zaps []zap.Field
+	var specs []string
+	for _, f := range fields {
+		zaps = append(zaps, f.zap())
+		specs = append(specs, f.String())
+	}
+	write(l, level, msg, zaps...)
+	line := written()
+	if cut := bytes.Index(line, []byte("\nmain.")); cut >= 0 {
+		line = line[:cut+1]
+	}
+	parts := bytes.SplitN(line, []byte("\t"), 4)
+	if len(parts) < 4 {
+		panic(fmt.Sprintf("not a console line: %q", line))
+	}
+	caller := parts[2]
+	fmt.Printf("dev_entry\t%d\t%d\t%s\t%s\t%s\t=>\t%s\t%s\n", nanos, offsetSecs, level, hex.EncodeToString([]byte(msg)),
+		strings.Join(specs, ","), hex.EncodeToString(caller), hex.EncodeToString(line))
+}
+
 var samplers int
 
 // sampled makes a logger and returns a function that logs with it and
@@ -208,6 +243,52 @@ func entries() {
 	}
 	// The same key twice, and many fields.
 	entry(l, next(), zapcore.WarnLevel, "twice", field{"k", "s", "first"}, field{"k", "i", int64(2)}, field{"msg", "s", "not the message"}, field{"level", "s", "x"})
+}
+
+func devEntries() {
+	l := logger(true, "debug")
+	const t = int64(1766750000_123456789)
+	at := t
+	next := func() int64 { at += 1_000_000_007; return at }
+	// Levels. Fatal ends the program and is not driven.
+	for _, level := range []zapcore.Level{zapcore.DebugLevel, zapcore.InfoLevel, zapcore.WarnLevel, zapcore.ErrorLevel, zapcore.DPanicLevel, zapcore.PanicLevel} {
+		devEntry(l, next(), 0, time.UTC, level, "a message at "+level.String())
+		devEntry(l, next(), 0, time.UTC, level, "with fields", field{"dataset", "s", "chat"}, field{"error", "e", "unavailable"})
+	}
+	// Times in UTC and fixed timezone offsets.
+	for _, nanos := range []int64{0, 1, -1, -999_999, -1_000_000, 999_999_999, 1_000_000_000, 1_500_000_000, -1_500_000_000, t, 4102444800_000000001, -9_000_000_000_000_000_001, math.MaxInt64, math.MinInt64} {
+		devEntry(l, nanos, 0, time.UTC, zapcore.InfoLevel, "time "+strconv.FormatInt(nanos, 10))
+	}
+	for _, tz := range []struct {
+		name   string
+		offset int
+	}{
+		{"CET", 2 * 3600},
+		{"EST", -5*3600 - 30*60},
+		{"ZERO", 0},
+	} {
+		devEntry(l, t, tz.offset, time.FixedZone(tz.name, tz.offset), zapcore.InfoLevel, "tz "+tz.name)
+	}
+	// Messages and strings (empty, tabs, newlines, escapes, non-UTF-8).
+	texts := []string{
+		"", " ", "plain", "quote \" backslash \\ slash /", "line\nfeed\rreturn\ttab", "\x00\x01\x1f\x7f", "<&>", "höflich 雪 \U0001F600",
+		"\u2028\u2029", "\xff", "a\xc3", "\xed\xa0\x80", "\ufffd", strings.Repeat("x", 300),
+	}
+	for _, text := range texts {
+		devEntry(l, next(), 0, time.UTC, zapcore.InfoLevel, text, field{text, "s", text}, field{"error", "e", text})
+	}
+	// Numbers and booleans.
+	devEntry(l, next(), 0, time.UTC, zapcore.InfoLevel, "integers",
+		field{"zero", "i", int64(0)}, field{"min", "i", int64(math.MinInt64)}, field{"max", "i", int64(math.MaxInt64)},
+		field{"uzero", "u", uint64(0)}, field{"umax", "u", uint64(math.MaxUint64)}, field{"yes", "b", true}, field{"no", "b", false})
+	for _, f := range []float64{
+		0, math.Copysign(0, -1), 1, -1, 1.5, 0.1, 1e-7, 1e-5, 1e20, 1e21, 1e22, 123456789.125, 1.0 / 3.0,
+		math.MaxFloat64, math.SmallestNonzeroFloat64, math.NaN(), math.Inf(1), math.Inf(-1), 1766750000.1234567,
+	} {
+		devEntry(l, next(), 0, time.UTC, zapcore.InfoLevel, "float", field{"f", "f", f})
+	}
+	// The same key twice, and many fields.
+	devEntry(l, next(), 0, time.UTC, zapcore.WarnLevel, "twice", field{"k", "s", "first"}, field{"k", "i", int64(2)}, field{"msg", "s", "not the message"}, field{"level", "s", "x"})
 }
 
 func samples() {
@@ -301,5 +382,6 @@ func main() {
 		}
 	}
 	entries()
+	devEntries()
 	samples()
 }

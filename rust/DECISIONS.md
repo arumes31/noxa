@@ -454,9 +454,9 @@ the rewrite. The versions are the ones checked that day.
 QUIC is quinn. It requires tokio, and the lockfile must resolve
 quinn-proto 0.11.19 or later because of the advisories of 2026.
 
-Consequences for units already ported: `noxa-retention` (a thread) and
-`noxa-rules` (synchronous traits, no cancellation) move to tokio and async
-traits with cancellation when their units are completed, not before.
+Consequences for units already ported: `noxa-retention` has since moved to
+tokio (with `Stop` / `Batch` cancellation), while `noxa-rules` (synchronous
+traits, no cancellation) moves to tokio and async traits when completed.
 `noxa-logging` gets its logger from item 2, and `noxa-updatepatch` already
 uses the crate of item 4.
 

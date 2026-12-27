@@ -137,6 +137,7 @@ func main() {
 		join(sc3, []byte{0xff}, sc3, []byte{0}, sc4, []byte{0x80}),
 	} {
 		emit("SplitAnnexB", ints(b))
+		emit("SplitAnnexBCount", ints(b))
 	}
 
 	// CanonicalH264: the cases of TestCanonicalH264.
