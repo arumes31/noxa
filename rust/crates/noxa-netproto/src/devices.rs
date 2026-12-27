@@ -53,13 +53,15 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 /// Decodes Go's `encoding/json` `[]byte` (null, base64 ignoring `\r`/`\n` with
 /// trailing bits dropped, or JSON array of byte integers).
+pub(crate) fn decode_go_base64_str(s: &str) -> Result<Vec<u8>, TypeError> {
+    let clean: Vec<u8> = s.bytes().filter(|&b| b != b'\r' && b != b'\n').collect();
+    GO_JSON_BASE64.decode(clean).map_err(|_| TypeError)
+}
+
 pub(crate) fn decode_go_bytes(src: &[u8]) -> Result<Vec<u8>, TypeError> {
     match json::shape(src)? {
         Shape::Null => Ok(Vec::new()),
-        Shape::String(s) => {
-            let clean: Vec<u8> = s.bytes().filter(|&b| b != b'\r' && b != b'\n').collect();
-            GO_JSON_BASE64.decode(clean).map_err(|_| TypeError)
-        }
+        Shape::String(s) => decode_go_base64_str(&s),
         Shape::Array(elems) => {
             let mut out = Vec::with_capacity(elems.len());
             for elem in elems {

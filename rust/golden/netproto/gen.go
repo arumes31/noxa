@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1708,14 +1709,17 @@ func verifyDir(dir string) error {
 	}
 	defer f.Close()
 
-	byName := map[string]wireCodecCase{}
+	byName := make(map[string]wireCodecCase)
 	for _, tc := range wireCodecCases() {
+		if _, dup := byName[tc.name]; dup {
+			return fmt.Errorf("duplicate wireCodecCase %q", tc.name)
+		}
 		byName[tc.name] = tc
 	}
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	verified := 0
+	seen := make(map[string]bool, len(byName))
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
@@ -1738,6 +1742,9 @@ func verifyDir(dir string) error {
 		if !ok {
 			return fmt.Errorf("unknown verify case %q", name)
 		}
+		if seen[name] {
+			return fmt.Errorf("duplicate verify case %q", name)
+		}
 		if uint16(tc.mt) != uint16(mtNum) {
 			return fmt.Errorf("%s: msg type mismatch: got %d want %d", name, mtNum, tc.mt)
 		}
@@ -1752,13 +1759,20 @@ func verifyDir(dir string) error {
 		if !bytes.Equal(re.Payload, raw) {
 			return fmt.Errorf("%s: Go re-Encode differed from Rust:\n  rust: %s\n  go:   %s", name, string(raw), string(re.Payload))
 		}
-		verified++
+		seen[name] = true
 	}
 	if err := scanner.Err(); err != nil {
 		return err
 	}
-	if verified != len(byName) {
-		return fmt.Errorf("verified %d cases, expected %d", verified, len(byName))
+	if len(seen) != len(byName) {
+		var missing []string
+		for name := range byName {
+			if !seen[name] {
+				missing = append(missing, name)
+			}
+		}
+		sort.Strings(missing)
+		return fmt.Errorf("verified %d distinct cases, expected %d (missing: %s)", len(seen), len(byName), strings.Join(missing, ", "))
 	}
 	return nil
 }

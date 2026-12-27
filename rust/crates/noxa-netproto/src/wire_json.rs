@@ -21,7 +21,7 @@ use noxa_gocompat_time::Time;
 use noxa_olmdir::{Bundle, Key, Reset};
 use noxa_traffic::{Counts, Summary};
 
-use crate::devices::decode_go_bytes;
+use crate::devices::decode_go_base64_str;
 use crate::{Frame, MessageType};
 
 /// Error returned by [`encode`], [`decode`], and [`decode_into`].
@@ -58,7 +58,7 @@ impl std::error::Error for CodecError {}
 /// (port of `netproto.Encode`).
 pub fn encode<T: WireEncode>(mt: MessageType, msg: &T) -> Result<Frame, CodecError> {
     let mut payload = Vec::new();
-    msg.wire_encode(&mut payload)
+    msg.wire_encode_at(&mut payload, 1)
         .map_err(|detail| CodecError::Encode {
             msg_type: mt,
             detail,
@@ -93,6 +93,11 @@ pub fn decode<T: WireDecode + Default>(frame: Option<&Frame>) -> Result<T, Codec
 pub trait WireEncode {
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String>;
 
+    /// Encodes a value at JSON container nesting `depth` (1 at the top level).
+    fn wire_encode_at(&self, out: &mut Vec<u8>, _depth: usize) -> Result<(), String> {
+        self.wire_encode(out)
+    }
+
     /// Reports whether Go's `omitempty` omits this value.
     fn wire_is_empty(&self) -> bool {
         false
@@ -106,7 +111,12 @@ pub trait WireDecode {
 
 /// Object-level field encoder/decoder supporting Go embedded struct flattening.
 pub trait WireObject {
-    fn wire_encode_fields(&self, out: &mut Vec<u8>, first: &mut bool) -> Result<(), String>;
+    fn wire_encode_fields(
+        &self,
+        out: &mut Vec<u8>,
+        first: &mut bool,
+        depth: usize,
+    ) -> Result<(), String>;
 
     fn wire_decode_field(
         &mut self,
@@ -129,10 +139,14 @@ pub(crate) fn write_field_key(out: &mut Vec<u8>, first: &mut bool, name: &str) {
 pub(crate) fn encode_object<T: WireObject + ?Sized>(
     obj: &T,
     out: &mut Vec<u8>,
+    depth: usize,
 ) -> Result<(), String> {
+    if depth > json::MAX_DEPTH {
+        return Err("exceeded max depth".into());
+    }
     out.push(b'{');
     let mut first = true;
-    obj.wire_encode_fields(out, &mut first)?;
+    obj.wire_encode_fields(out, &mut first, depth + 1)?;
     out.push(b'}');
     Ok(())
 }
@@ -339,15 +353,39 @@ pub(crate) fn encode_bytes(v: &[u8], out: &mut Vec<u8>) {
 }
 
 pub(crate) fn decode_bytes(slot: &mut Vec<u8>, src: &[u8]) -> Result<(), String> {
-    *slot = decode_go_bytes(src).map_err(|_| "json: cannot unmarshal into []byte".to_string())?;
-    Ok(())
+    match json::shape(src).map_err(|e| e.to_string())? {
+        Shape::Null => {
+            slot.clear();
+            Ok(())
+        }
+        Shape::String(s) => {
+            *slot = decode_go_base64_str(&s)
+                .map_err(|_| "json: cannot unmarshal into []byte".to_string())?;
+            Ok(())
+        }
+        Shape::Array(items) => {
+            if items.is_empty() {
+                slot.clear();
+                return Ok(());
+            }
+            if items.len() > slot.len() {
+                slot.resize_with(items.len(), u8::default);
+            } else {
+                slot.truncate(items.len());
+            }
+            for (dst, raw) in slot.iter_mut().zip(items) {
+                dst.wire_decode(raw)?;
+            }
+            Ok(())
+        }
+        _ => Err("json: cannot unmarshal into []byte".into()),
+    }
 }
 
 // --- RawMessage helpers ---
 
-pub(crate) fn encode_raw(v: &RawMessage, out: &mut Vec<u8>) -> Result<(), String> {
-    // All RawMessage wire fields sit at depth 2 (top-level wire object field).
-    json::marshal_raw(out, v.as_deref(), 2).map_err(|e| e.to_string())
+pub(crate) fn encode_raw(v: &RawMessage, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
+    json::marshal_raw(out, v.as_deref(), depth).map_err(|e| e.to_string())
 }
 
 pub(crate) fn raw_is_empty(v: &RawMessage) -> bool {
@@ -372,6 +410,7 @@ pub(crate) fn decode_any_raw(slot: &mut RawMessage, src: &[u8]) -> Result<(), St
 pub(crate) fn encode_opt_slice<T: WireEncode>(
     slice: Option<&[T]>,
     out: &mut Vec<u8>,
+    depth: usize,
 ) -> Result<(), String> {
     match slice {
         None => {
@@ -379,12 +418,15 @@ pub(crate) fn encode_opt_slice<T: WireEncode>(
             Ok(())
         }
         Some(items) => {
+            if depth > json::MAX_DEPTH {
+                return Err("exceeded max depth".into());
+            }
             out.push(b'[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push(b',');
                 }
-                item.wire_encode(out)?;
+                item.wire_encode_at(out, depth + 1)?;
             }
             out.push(b']');
             Ok(())
@@ -396,12 +438,16 @@ pub(crate) fn encode_opt_slice<T: WireEncode>(
 
 impl<T: WireEncode> WireEncode for Option<T> {
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        self.wire_encode_at(out, 1)
+    }
+
+    fn wire_encode_at(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
         match self {
             None => {
                 out.extend_from_slice(b"null");
                 Ok(())
             }
-            Some(v) => v.wire_encode(out),
+            Some(v) => v.wire_encode_at(out, depth),
         }
     }
 
@@ -432,16 +478,23 @@ impl<T: WireDecode + Default> WireDecode for Option<T> {
 
 impl<T: WireEncode> WireEncode for Vec<T> {
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        self.wire_encode_at(out, 1)
+    }
+
+    fn wire_encode_at(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
         if self.is_empty() {
             out.extend_from_slice(b"null");
             return Ok(());
+        }
+        if depth > json::MAX_DEPTH {
+            return Err("exceeded max depth".into());
         }
         out.push(b'[');
         for (i, item) in self.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            item.wire_encode(out)?;
+            item.wire_encode_at(out, depth + 1)?;
         }
         out.push(b']');
         Ok(())
@@ -460,13 +513,14 @@ impl<T: WireDecode + Default> WireDecode for Vec<T> {
                 Ok(())
             }
             Shape::Array(elems) => {
-                let mut out = Vec::with_capacity(elems.len());
-                for elem in elems {
-                    let mut item = T::default();
-                    item.wire_decode(elem)?;
-                    out.push(item);
+                let len = elems.len();
+                for (i, elem) in elems.into_iter().enumerate() {
+                    if i == self.len() {
+                        self.push(T::default());
+                    }
+                    self[i].wire_decode(elem)?;
                 }
-                *self = out;
+                self.truncate(len);
                 Ok(())
             }
             _ => Err("json: cannot unmarshal into slice".into()),
@@ -476,12 +530,19 @@ impl<T: WireDecode + Default> WireDecode for Vec<T> {
 
 impl<const N: usize> WireEncode for [u64; N] {
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        self.wire_encode_at(out, 1)
+    }
+
+    fn wire_encode_at(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
+        if depth > json::MAX_DEPTH {
+            return Err("exceeded max depth".into());
+        }
         out.push(b'[');
         for (i, v) in self.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            v.wire_encode(out)?;
+            v.wire_encode_at(out, depth + 1)?;
         }
         out.push(b']');
         Ok(())
@@ -509,9 +570,16 @@ impl<const N: usize> WireDecode for [u64; N] {
 
 impl<V: WireEncode> WireEncode for BTreeMap<String, V> {
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        self.wire_encode_at(out, 1)
+    }
+
+    fn wire_encode_at(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
         if self.is_empty() {
             out.extend_from_slice(b"null");
             return Ok(());
+        }
+        if depth > json::MAX_DEPTH {
+            return Err("exceeded max depth".into());
         }
         out.push(b'{');
         for (i, (k, v)) in self.iter().enumerate() {
@@ -520,7 +588,7 @@ impl<V: WireEncode> WireEncode for BTreeMap<String, V> {
             }
             write_string(out, k);
             out.push(b':');
-            v.wire_encode(out)?;
+            v.wire_encode_at(out, depth + 1)?;
         }
         out.push(b'}');
         Ok(())
@@ -553,9 +621,16 @@ impl<V: WireDecode + Default> WireDecode for BTreeMap<String, V> {
 
 impl<V: WireEncode> WireEncode for HashMap<String, V> {
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        self.wire_encode_at(out, 1)
+    }
+
+    fn wire_encode_at(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
         if self.is_empty() {
             out.extend_from_slice(b"null");
             return Ok(());
+        }
+        if depth > json::MAX_DEPTH {
+            return Err("exceeded max depth".into());
         }
         let mut keys: Vec<&String> = self.keys().collect();
         keys.sort();
@@ -566,7 +641,7 @@ impl<V: WireEncode> WireEncode for HashMap<String, V> {
             }
             write_string(out, k);
             out.push(b':');
-            self[k].wire_encode(out)?;
+            self[k].wire_encode_at(out, depth + 1)?;
         }
         out.push(b'}');
         Ok(())
@@ -707,19 +782,19 @@ pub(crate) fn parse_rfc3339_nano(s: &str) -> Result<Time, String> {
     }
     let mut rest = &s[19..];
     let mut nsec = 0i64;
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+    if let Some(after_sep) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(',')) {
+        let digits_len = after_sep.bytes().take_while(u8::is_ascii_digit).count();
         if digits_len == 0 {
             return Err(err());
         }
         let used = digits_len.min(9);
-        let frac_str = &after_dot[..used];
+        let frac_str = &after_sep[..used];
         let mut val: i64 = frac_str.parse().map_err(|_| err())?;
         for _ in used..9 {
             val *= 10;
         }
         nsec = val;
-        rest = &after_dot[digits_len..];
+        rest = &after_sep[digits_len..];
     }
     let offset_secs: i64 = if rest == "Z" {
         0
@@ -769,65 +844,65 @@ impl WireDecode for Time {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __wire_encode_field {
-    ($self:ident, $out:ident, $first:ident, $field:ident : embed) => {
-        $crate::wire_json::WireObject::wire_encode_fields(&$self.$field, $out, $first)?;
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : embed) => {
+        $crate::wire_json::WireObject::wire_encode_fields(&$self.$field, $out, $first, $depth)?;
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal) => {
         $crate::wire_json::write_field_key($out, $first, $tag);
-        $crate::wire_json::WireEncode::wire_encode(&$self.$field, $out)?;
+        $crate::wire_json::WireEncode::wire_encode_at(&$self.$field, $out, $depth)?;
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (omit)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (omit)) => {
         if !$crate::wire_json::WireEncode::wire_is_empty(&$self.$field) {
             $crate::wire_json::write_field_key($out, $first, $tag);
-            $crate::wire_json::WireEncode::wire_encode(&$self.$field, $out)?;
+            $crate::wire_json::WireEncode::wire_encode_at(&$self.$field, $out, $depth)?;
         }
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (str_u64)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (str_u64)) => {
         $crate::wire_json::write_field_key($out, $first, $tag);
         $crate::wire_json::encode_str_u64($self.$field, $out);
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (str_u64_omit)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (str_u64_omit)) => {
         if $self.$field != 0 {
             $crate::wire_json::write_field_key($out, $first, $tag);
             $crate::wire_json::encode_str_u64($self.$field, $out);
         }
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (bytes)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (bytes)) => {
         $crate::wire_json::write_field_key($out, $first, $tag);
         $crate::wire_json::encode_bytes(&$self.$field, $out);
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (bytes_omit)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (bytes_omit)) => {
         if !$self.$field.is_empty() {
             $crate::wire_json::write_field_key($out, $first, $tag);
             $crate::wire_json::encode_bytes(&$self.$field, $out);
         }
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (raw)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (raw)) => {
         $crate::wire_json::write_field_key($out, $first, $tag);
-        $crate::wire_json::encode_raw(&$self.$field, $out)?;
+        $crate::wire_json::encode_raw(&$self.$field, $out, $depth)?;
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (raw_omit)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (raw_omit)) => {
         if !$crate::wire_json::raw_is_empty(&$self.$field) {
             $crate::wire_json::write_field_key($out, $first, $tag);
-            $crate::wire_json::encode_raw(&$self.$field, $out)?;
+            $crate::wire_json::encode_raw(&$self.$field, $out, $depth)?;
         }
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (any_raw_omit)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (any_raw_omit)) => {
         if !$crate::wire_json::raw_is_empty(&$self.$field) {
             $crate::wire_json::write_field_key($out, $first, $tag);
-            $crate::wire_json::encode_raw(&$self.$field, $out)?;
+            $crate::wire_json::encode_raw(&$self.$field, $out, $depth)?;
         }
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (opt_slice)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (opt_slice)) => {
         $crate::wire_json::write_field_key($out, $first, $tag);
-        $crate::wire_json::encode_opt_slice($self.$field.as_deref(), $out)?;
+        $crate::wire_json::encode_opt_slice($self.$field.as_deref(), $out, $depth)?;
     };
-    ($self:ident, $out:ident, $first:ident, $field:ident : $tag:literal (opt_cap_omit)) => {
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (opt_cap_omit)) => {
         if let Some(ref c) = $self.$field
             && !c.as_str().is_empty()
         {
             $crate::wire_json::write_field_key($out, $first, $tag);
-            $crate::wire_json::WireEncode::wire_encode(c, $out)?;
+            $crate::wire_json::WireEncode::wire_encode_at(c, $out, $depth)?;
         }
     };
 }
@@ -914,7 +989,12 @@ macro_rules! __wire_decode_field {
 macro_rules! wire_struct {
     ($ty:ty {}) => {
         impl $crate::wire_json::WireObject for $ty {
-            fn wire_encode_fields(&self, _out: &mut Vec<u8>, _first: &mut bool) -> Result<(), String> {
+            fn wire_encode_fields(
+                &self,
+                _out: &mut Vec<u8>,
+                _first: &mut bool,
+                _depth: usize,
+            ) -> Result<(), String> {
                 Ok(())
             }
             fn wire_decode_field(&mut self, _exact: bool, _name: &str, _value: &[u8]) -> Option<Result<(), String>> {
@@ -923,7 +1003,10 @@ macro_rules! wire_struct {
         }
         impl $crate::wire_json::WireEncode for $ty {
             fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
-                $crate::wire_json::encode_object(self, out)
+                self.wire_encode_at(out, 1)
+            }
+            fn wire_encode_at(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
+                $crate::wire_json::encode_object(self, out, depth)
             }
         }
         impl $crate::wire_json::WireDecode for $ty {
@@ -934,9 +1017,14 @@ macro_rules! wire_struct {
     };
     ($ty:ty { $($field:ident : $spec:tt $(($mode:ident))?),+ $(,)? }) => {
         impl $crate::wire_json::WireObject for $ty {
-            fn wire_encode_fields(&self, out: &mut Vec<u8>, first: &mut bool) -> Result<(), String> {
+            fn wire_encode_fields(
+                &self,
+                out: &mut Vec<u8>,
+                first: &mut bool,
+                depth: usize,
+            ) -> Result<(), String> {
                 $(
-                    $crate::__wire_encode_field!(self, out, first, $field : $spec $(($mode))?);
+                    $crate::__wire_encode_field!(self, out, first, depth, $field : $spec $(($mode))?);
                 )+
                 Ok(())
             }
@@ -949,7 +1037,10 @@ macro_rules! wire_struct {
         }
         impl $crate::wire_json::WireEncode for $ty {
             fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
-                $crate::wire_json::encode_object(self, out)
+                self.wire_encode_at(out, 1)
+            }
+            fn wire_encode_at(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
+                $crate::wire_json::encode_object(self, out, depth)
             }
         }
         impl $crate::wire_json::WireDecode for $ty {
@@ -1210,3 +1301,149 @@ wire_struct!(Manifest {
     targets: "targets",
     parts: "parts",
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AuthChallenge, DeviceInfo, DeviceRequest, DeviceResult, MSG_AUTH_CHALLENGE,
+        MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_WEBHOOK_RESULT, WebhookEntry, WebhookResult,
+    };
+
+    fn nested_arrays(depth: usize) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(depth * 2);
+        raw.resize(depth, b'[');
+        raw.resize(depth * 2, b']');
+        raw
+    }
+
+    #[test]
+    fn enforces_exact_raw_message_nesting_depth_for_passkey_proof() {
+        // DeviceResult.devices[0].passkey_proof sits at depth 4 (max 9997 nested arrays).
+        let ok_list = DeviceResult {
+            devices: vec![DeviceInfo {
+                passkey_proof: Some(nested_arrays(9997)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(encode(MSG_DEVICE_RESULT, &ok_list).is_ok());
+
+        let too_deep_list = DeviceResult {
+            devices: vec![DeviceInfo {
+                passkey_proof: Some(nested_arrays(9998)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(encode(MSG_DEVICE_RESULT, &too_deep_list).is_err());
+
+        // DeviceResult.device.passkey_proof sits at depth 3 (max 9998 nested arrays).
+        let ok_single = DeviceResult {
+            device: Some(DeviceInfo {
+                passkey_proof: Some(nested_arrays(9998)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(encode(MSG_DEVICE_RESULT, &ok_single).is_ok());
+
+        let too_deep_single = DeviceResult {
+            device: Some(DeviceInfo {
+                passkey_proof: Some(nested_arrays(9999)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(encode(MSG_DEVICE_RESULT, &too_deep_single).is_err());
+
+        // DeviceRequest.dm_certificate sits at depth 2 (max 9999 nested arrays).
+        let ok_top = DeviceRequest {
+            dm_certificate: Some(nested_arrays(9999)),
+            ..Default::default()
+        };
+        assert!(encode(MSG_DEVICE_REQUEST, &ok_top).is_ok());
+
+        let too_deep_top = DeviceRequest {
+            dm_certificate: Some(nested_arrays(10000)),
+            ..Default::default()
+        };
+        assert!(encode(MSG_DEVICE_REQUEST, &too_deep_top).is_err());
+    }
+
+    #[test]
+    fn parses_rfc3339_comma_fractional_seconds() {
+        let dot = parse_rfc3339_nano("2026-12-27T06:53:42.12345Z").unwrap();
+        let comma = parse_rfc3339_nano("2026-12-27T06:53:42,12345Z").unwrap();
+        assert_eq!(comma, dot);
+        assert_eq!(
+            format_rfc3339_nano(comma).unwrap(),
+            "2026-12-27T06:53:42.12345Z"
+        );
+
+        let with_tz = parse_rfc3339_nano("2026-12-27T06:53:42,5+02:00").unwrap();
+        assert_eq!(
+            format_rfc3339_nano(with_tz).unwrap(),
+            "2026-12-27T04:53:42.5Z"
+        );
+
+        let truncated = parse_rfc3339_nano("2026-12-27T06:53:42,1234567899Z").unwrap();
+        assert_eq!(
+            format_rfc3339_nano(truncated).unwrap(),
+            "2026-12-27T06:53:42.123456789Z"
+        );
+
+        assert!(parse_rfc3339_nano("2026-12-27T06:53:42,Z").is_err());
+    }
+
+    #[test]
+    fn reuses_existing_slice_elements_on_json_null_like_go() {
+        let mut dst = WebhookResult {
+            hooks: vec![
+                WebhookEntry {
+                    id: 1,
+                    channel_id: 7,
+                    name: "first".into(),
+                    created_at: 100,
+                },
+                WebhookEntry {
+                    id: 2,
+                    channel_id: 8,
+                    name: "second".into(),
+                    created_at: 200,
+                },
+            ],
+            ..Default::default()
+        };
+        let frame = Frame::new(
+            MSG_WEBHOOK_RESULT.raw(),
+            br#"{"hooks":[null,{"id":9}]}"#.to_vec(),
+        );
+        decode_into(Some(&frame), &mut dst).unwrap();
+        assert_eq!(dst.hooks.len(), 2);
+        assert_eq!(dst.hooks[0].id, 1);
+        assert_eq!(dst.hooks[0].name, "first");
+        assert_eq!(dst.hooks[1].id, 9);
+        assert_eq!(dst.hooks[1].name, "second");
+
+        // null followed by [null] starts from zeroed elements (matches Go).
+        let reset_frame = Frame::new(
+            MSG_WEBHOOK_RESULT.raw(),
+            br#"{"hooks":null,"hooks":[null]}"#.to_vec(),
+        );
+        decode_into(Some(&reset_frame), &mut dst).unwrap();
+        assert_eq!(dst.hooks, vec![WebhookEntry::default()]);
+
+        // []byte JSON array also preserves existing element on null.
+        let mut ch = AuthChallenge {
+            challenge: vec![10, 20],
+            scheme: String::new(),
+        };
+        let byte_frame = Frame::new(
+            MSG_AUTH_CHALLENGE.raw(),
+            br#"{"challenge":[null,30]}"#.to_vec(),
+        );
+        decode_into(Some(&byte_frame), &mut ch).unwrap();
+        assert_eq!(ch.challenge, vec![10, 30]);
+    }
+}

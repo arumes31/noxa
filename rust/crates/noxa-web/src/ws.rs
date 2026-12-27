@@ -4,7 +4,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use base64::Engine as _;
@@ -27,6 +27,10 @@ const READ_CHUNK_SIZE: usize = 8192;
 /// Upper bound on reflecting Pong/Close control frames back to a stalled peer.
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Minimum spacing between client `Ping` frames treated as idle keepalives
+/// rather than a rapid non-data frame flood.
+const KEEPALIVE_PING_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Computes RFC 6455 `Sec-WebSocket-Accept` from `Sec-WebSocket-Key`.
 #[must_use]
 pub fn accept_key(client_key: &str) -> String {
@@ -48,6 +52,8 @@ pub struct WsConn {
     read_pos: usize,
     in_fragment: bool,
     eof: bool,
+    #[cfg(test)]
+    now: Box<dyn Fn() -> Instant + Send>,
 }
 
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -67,6 +73,19 @@ impl WsConn {
             read_pos: 0,
             in_fragment: false,
             eof: false,
+            #[cfg(test)]
+            now: Box::new(Instant::now),
+        }
+    }
+
+    fn current_instant(&self) -> Instant {
+        #[cfg(test)]
+        {
+            (self.now)()
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
         }
     }
 
@@ -129,6 +148,7 @@ impl WsConn {
 
     async fn read_next_data_frame(&mut self) -> io::Result<bool> {
         let mut non_data_frames = 0usize;
+        let mut last_ping: Option<Instant> = None;
         loop {
             let Some((fin, opcode, payload)) =
                 read_frame_raw(&mut self.stream, true, self.max_payload_bytes).await?
@@ -197,12 +217,19 @@ impl WsConn {
                 }
                 // Ping -> Pong (payload already bounded to <= 125 bytes by read_frame_raw)
                 0x9 => {
-                    non_data_frames += 1;
-                    if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "too many consecutive empty or control WebSocket frames",
-                        ));
+                    let now = self.current_instant();
+                    let spaced_keepalive = last_ping.is_some_and(|prev| {
+                        now.saturating_duration_since(prev) >= KEEPALIVE_PING_MIN_INTERVAL
+                    });
+                    last_ping = Some(now);
+                    if !spaced_keepalive {
+                        non_data_frames += 1;
+                        if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many consecutive empty or control WebSocket frames",
+                            ));
+                        }
                     }
                     tokio::time::timeout(
                         CONTROL_WRITE_TIMEOUT,
@@ -520,6 +547,89 @@ mod tests {
         }
         let mut buf = [0u8; 16];
         let err = conn.read_bytes(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn allows_spaced_keepalive_pings_on_idle_connection() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let base = Instant::now();
+        let elapsed_ms = Arc::new(AtomicU64::new(0));
+        let clock_ms = Arc::clone(&elapsed_ms);
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+        conn.now = Box::new(move || base + Duration::from_millis(clock_ms.load(Ordering::Relaxed)));
+
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            let n = conn.read_bytes(&mut buf).await?;
+            Ok::<Vec<u8>, io::Error>(buf[..n].to_vec())
+        });
+
+        let step_ms = KEEPALIVE_PING_MIN_INTERVAL.as_millis() as u64;
+        for i in 0..(MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES + 8) {
+            if i > 0 {
+                elapsed_ms.fetch_add(step_ms, Ordering::Relaxed);
+            }
+            let payload = format!("k{i}");
+            write_frame_raw(&mut client, 0x89, payload.as_bytes(), Some([1, 2, 3, 4]))
+                .await
+                .unwrap();
+            let (fin, opcode, pong) = read_frame_raw(&mut client, false, 1024)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(fin);
+            assert_eq!(opcode, 0xA);
+            assert_eq!(pong, payload.as_bytes());
+        }
+
+        write_frame_raw(&mut client, 0x82, b"still alive", Some([5, 6, 7, 8]))
+            .await
+            .unwrap();
+        let data = reader.await.unwrap().unwrap();
+        assert_eq!(data, b"still alive");
+    }
+
+    #[tokio::test]
+    async fn caps_rapid_ping_flood() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let base = Instant::now();
+        let elapsed_ms = Arc::new(AtomicU64::new(0));
+        let clock_ms = Arc::clone(&elapsed_ms);
+
+        let (mut client, server) = tokio::io::duplex(8192);
+        let mut conn = WsConn::new(server, test_addr(), String::new(), 1024);
+        conn.now = Box::new(move || base + Duration::from_millis(clock_ms.load(Ordering::Relaxed)));
+
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            conn.read_bytes(&mut buf).await
+        });
+
+        for i in 0..=MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+            // Advance by half the keepalive interval: still a rapid ping flood.
+            elapsed_ms.fetch_add(500, Ordering::Relaxed);
+            write_frame_raw(&mut client, 0x89, b"p", Some([1, 2, 3, 4]))
+                .await
+                .unwrap();
+            if i < MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                let (fin, opcode, pong) = read_frame_raw(&mut client, false, 1024)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(fin);
+                assert_eq!(opcode, 0xA);
+                assert_eq!(pong, b"p");
+            }
+        }
+
+        let err = reader.await.unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
