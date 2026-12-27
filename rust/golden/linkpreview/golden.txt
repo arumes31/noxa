@@ -1,0 +1,82 @@
+json	yt_json	{"title":"Song","author":"Band"}
+json	x_json	{"author":"Alice","text":"Line 1\nLine 2"}
+json	portal_json_min	{"title":"Clip","author":"Host","description":"Desc","thumbnail":"https://i.vimeocdn.com/a.jpg"}
+json	portal_json_full	{"title":"Stream","author":"Host","description":"Live now","thumbnail":"https://static-cdn.jtvnw.net/a.jpg","live_state":"live","category":"Gaming","starts_at":"2026-10-22T11:00:00Z"}
+preview	err_long_provider	err:link preview unavailable	0
+preview	err_long_resource	err:link preview unavailable	0
+preview	err_http	err:link preview unavailable	0
+preview	err_file	err:link preview unavailable	0
+preview	err_js	err:link preview unavailable	0
+preview	err_userinfo	err:link preview unavailable	0
+preview	err_empty_userinfo	err:link preview unavailable	0
+preview	err_port_444	err:link preview unavailable	0
+preview	err_localhost	err:link preview unavailable	0
+preview	err_sub_localhost	err:link preview unavailable	0
+preview	err_dot_local	err:link preview unavailable	0
+preview	err_single_label	err:link preview unavailable	0
+preview	err_loopback_v4	err:link preview unavailable	0
+preview	err_private_10	err:link preview unavailable	0
+preview	err_linklocal	err:link preview unavailable	0
+preview	err_cgnat	err:link preview unavailable	0
+preview	err_loopback_v6	err:link preview unavailable	0
+preview	err_v4mapped_v6	err:link preview unavailable	0
+preview	err_nat64_v6	err:link preview unavailable	0
+preview	err_opaque	err:link preview unavailable	0
+preview	web_basic	ok:{"title":"Example \u0026 Co","author":"WebAuthor","text":"","description":"Safe text","thumbnail":"jpeg:4x4"}	2
+preview	web_title_only	ok:{"title":"Only \u003cTitle\u003e","author":"","text":"","description":"Second","thumbnail":""}	1
+preview	web_unsafe_thumb	ok:{"title":"Safe Page","author":"","text":"","description":"","thumbnail":""}	1
+preview	web_bad_mime	err:link preview unavailable	1
+preview	web_svg_mime	err:link preview unavailable	1
+preview	web_oversize	err:link preview unavailable	1
+preview	web_404	err:link preview unavailable	1
+preview	web_long_fields	ok:{"title":"öööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööö","author":"ääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääää","text":"","description":"üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü","thumbnail":""}	1
+preview	web_jsonld_depth	ok:{"title":"Depth Safe","author":"","text":"","description":"","thumbnail":""}	1
+preview	web_jsonld_array	ok:{"title":"Array Event","author":"ArrOrg","text":"","description":"ArrDesc","thumbnail":""}	1
+preview	web_jsonld_over32k	ok:{"title":"Still Parsed","author":"","text":"","description":"","thumbnail":""}	1
+preview	web_redir_2hops	ok:{"title":"After 2 Hops","author":"","text":"","description":"","thumbnail":"jpeg:4x4"}	4
+preview	web_redir_too_many	err:link preview unavailable	3
+preview	web_redir_loopback	err:link preview unavailable	1
+preview	web_redir_http	err:link preview unavailable	1
+preview	img_png4	ok:{"title":"","author":"","text":"","description":"","thumbnail":"jpeg:4x4"}	1
+preview	img_trailing	ok:{"title":"","author":"","text":"","description":"","thumbnail":"jpeg:4x4"}	1
+preview	img_wide	ok:{"title":"","author":"","text":"","description":"","thumbnail":"jpeg:640x320"}	1
+preview	img_tall	ok:{"title":"","author":"","text":"","description":"","thumbnail":"jpeg:160x640"}	1
+preview	img_thin	ok:{"title":"","author":"","text":"","description":"","thumbnail":"jpeg:640x1"}	1
+preview	img_huge_dim	err:link preview unavailable	1
+preview	img_jpg8	ok:{"title":"","author":"","text":"","description":"","thumbnail":"jpeg:8x6"}	1
+preview	img_too_many_scans	err:link preview unavailable	1
+preview	img_gif6	ok:{"title":"","author":"","text":"","description":"","thumbnail":"jpeg:6x4"}	1
+preview	img_svg_mime	err:link preview unavailable	1
+preview	img_not_image	err:link preview unavailable	1
+preview	img_oversize	err:link preview unavailable	1
+preview	yt_ok	ok:{"title":"A real title","author":"Creator","text":"","description":"","thumbnail":"jpeg:8x6"}	2
+preview	yt_no_thumb	ok:{"title":"No Thumb Video","author":"Author","text":"","description":"","thumbnail":""}	2
+preview	yt_redir	err:link preview unavailable	1
+preview	yt_oversize	err:link preview unavailable	1
+preview	yt_bad_id	err:link preview unavailable	0
+preview	yt_traversal	err:link preview unavailable	0
+preview	x_ok	ok:{"title":"","author":"Author","text":"Hello \u0026 goodbye\nsecond line","description":"","thumbnail":""}	1
+preview	x_empty_p	err:link preview unavailable	1
+preview	x_long_text	ok:{"title":"","author":"Long","text":"öööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööööö","description":"","thumbnail":""}	1
+preview	x_zero_id	err:link preview unavailable	0
+preview	x_too_long_id	err:link preview unavailable	0
+preview	vimeo_ok	ok:{"title":"The Mountain","author":"Creator","text":"","description":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","thumbnail":"jpeg:8x6"}	2
+preview	vimeo_bad_thumb	ok:{"title":"Bad Thumb","author":"Creator","text":"","description":"","thumbnail":""}	1
+preview	vimeo_bad_id	err:link preview unavailable	0
+preview	daily_ok	ok:{"title":"Daily Clip","author":"DMHost","text":"","description":"","thumbnail":"jpeg:8x6"}	2
+preview	daily_bad_id	err:link preview unavailable	0
+preview	twitch_live	ok:{"title":"Live Adventure","author":"Streamer","text":"","description":"Streaming now","thumbnail":"jpeg:8x6","live_state":"live","category":"FirstTag","starts_at":"2020-01-01T00:00:00Z"}	2
+preview	twitch_sched	ok:{"title":"Future Show","author":"Org","text":"","description":"","thumbnail":"","live_state":"scheduled","starts_at":"2099-05-06T10:34:56Z"}	1
+preview	twitch_offline	ok:{"title":"Ended Show","author":"Maker","text":"","description":"","thumbnail":"","live_state":"offline","starts_at":"2020-01-01T00:00:00Z"}	1
+preview	twitch_clip	ok:{"title":"Clip Title","author":"Clipper","text":"","description":"","thumbnail":"jpeg:8x6"}	2
+preview	twitch_generic	err:link preview unavailable	1
+preview	twitch_bad_chan	err:link preview unavailable	0
+preview	whatnot_home	ok:{"title":"Whatnot Live","author":"","text":"","description":"","thumbnail":"jpeg:8x6"}	2
+preview	whatnot_user_fallback	ok:{"title":"Alice Shop","author":"alice","text":"","description":"","thumbnail":""}	1
+preview	whatnot_generic_prefix	err:link preview unavailable	1
+preview	whatnot_redir_ok	ok:{"title":"Redirected Show","author":"","text":"","description":"","thumbnail":""}	2
+preview	whatnot_redir_bad_path	err:link preview unavailable	1
+preview	whatnot_redir_evil_host	err:link preview unavailable	1
+preview	whatnot_bad_user	err:link preview unavailable	0
+preview	whatnot_bad_uuid	err:link preview unavailable	0
+preview	unknown_provider	err:link preview unavailable	0

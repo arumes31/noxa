@@ -1,0 +1,36 @@
+[package]
+name = "noxa-linkpreview"
+description = "Server-side inert link preview fetcher and metadata extractor (port of internal/linkpreview)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+bytes = "1"
+html5ever = "0.40"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+noxa-netguard = { path = "../noxa-netguard" }
+noxa-netproto = { path = "../noxa-netproto" }
+noxa-tlscert = { path = "../noxa-tlscert" }
+psl = "2"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1.55.0", features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+url = "2"
+webpki-roots = "1"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

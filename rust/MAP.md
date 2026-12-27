@@ -552,6 +552,25 @@ feature `deterministic-for-parity` outside a dev-dependency.
   with RBSP unescaping), `decrypt_opus`, RFC 6184 `H264Depacketizer`, and the
   in-process `Receiver` (`Signaling` + `PeerTransport`). The live `rtc`
   loopback `PeerConnection` (`LoopbackSettings`) waits for `internal/webrtc/`.
+- `noxa-linkpreview`: `Service::preview` runs on tokio (cancelling/dropping a
+  caller's future stops waiting without aborting a shared in-flight fetch or
+  leaking site holds or global slots, matching Go's `context.WithoutCancel`).
+  Outbound HTTPS uses `hyper` HTTP/1.1 + `tokio-rustls` with
+  `noxa-tlscert::provider()` (`aws-lc-rs`, zero `ring`) and `webpki-roots`
+  Mozilla root CAs instead of the OS root store; `SafeHttpsTransport` enforces
+  no proxy, disabled keep-alives (`Connection: close`), single-lookup public-IP
+  dialing via `noxa-netguard` (including IPv6 zone rejection), 16 KiB response
+  header limit (`http1::Builder::max_buf_size`), and bounded streaming body
+  reads. URL parsing uses WHATWG `url::Url` guarded with raw-authority checks
+  for scheme prefix, control bytes, empty `@` userinfo, backslashes, and
+  explicit `:443` vs omitted port; HTML parsing uses `html5ever` (duplicate
+  attributes on the same tag follow HTML5 first-wins semantics instead of Go's
+  last-wins map overwrite). Raster thumbnails decode JPEG/PNG/GIF/WebP via
+  `image`, enforce `jpeg_scans_within` (64 SOS max) and bilinear resizing to
+  640 px, and re-encode JPEG quality 75 (compressed JPEG bytes differ from
+  Go's `image/jpeg`, while decoded format and dimensions match). JSON
+  serialization of `VideoPortalPreview`, `XPostPreview`, and `YouTubePreview`
+  uses `serde_json` (without Go's `\u003c`/`\u003e`/`\u0026` HTML escaping).
 
 ## Verification crates
 
@@ -621,7 +640,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `internal/botvoice/` | 214 | C | golden (159 lines) |
 | 3 | `internal/connectionbenchmark/` | 627 | - | todo |
 | 3 | `internal/devicetrust/` | 179 | - | todo |
-| 3 | `internal/linkpreview/` | 879 | - | todo |
+| 3 | `internal/linkpreview/` | 879 | C | golden (82 lines) |
 | 3 | `internal/metrics/` | 479 | C | golden (272 lines) |
 | 3 | `internal/nativesender/` | 495 | C | part (34 lines): live rtc WebRTC PeerConnection, GCC bandwidth estimator and ICE/DTLS transport wait for internal/webrtc/ |
 | 3 | `internal/nativesender/sendertest/` | 194 | C | part (11 lines): live rtc loopback PeerConnection waits for internal/webrtc/ |
