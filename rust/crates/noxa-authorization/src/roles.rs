@@ -3,27 +3,50 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::capabilities::{Capability, capability_info, wire_name};
+use crate::go_json;
 use crate::role_icons::{IconError, MAX_ROLE_ICON_IMAGES_ENCODED, validate_role_icon};
 
 /// Grants server-wide capabilities; a missing grant never negates another role.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Role {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub name: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub position: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub color: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub icon: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_image: Option<String>,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub hoist: bool,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub mentionable: bool,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub deletion_protected: bool,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub permissions: Vec<Capability>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RoleMember {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub user_id: i64,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub role_ids: Vec<i64>,
 }
 
@@ -33,33 +56,73 @@ wire_name! {
 }
 
 /// Has exactly one subject: a role or a user.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RoleOverride {
+    #[serde(
+        deserialize_with = "go_json::null_is_zero",
+        skip_serializing_if = "go_json::is_zero"
+    )]
     pub role_id: i64,
+    #[serde(
+        deserialize_with = "go_json::null_is_zero",
+        skip_serializing_if = "go_json::is_zero"
+    )]
     pub user_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub capability: Capability,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub effect: OverrideEffect,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelPolicy {
+    #[serde(
+        deserialize_with = "go_json::null_is_zero",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub system_kind: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub channel_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub parent_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub synced: bool,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub overrides: Vec<RoleOverride>,
 }
 
 /// A consistent committed authorization snapshot. User ids are authenticated
 /// database ids; zero is the anonymous guest and never an owner.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RolePolicy {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub revision: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub owner_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub everyone_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub default_member_role_id: i64,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub roles: Vec<Role>,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub members: Vec<RoleMember>,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub channels: Vec<ChannelPolicy>,
 }
 
@@ -150,16 +213,33 @@ reasons! {
     Requires = "requires",
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleDecision {
+    #[serde(default, deserialize_with = "go_json::null_is_zero")]
     pub allowed: bool,
     pub reason: Reason,
     /// The roles that decided, lowest id first.
+    #[serde(
+        default,
+        deserialize_with = "go_json::list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub role_ids: Vec<i64>,
     /// The channel whose overrides decided, or zero.
+    #[serde(
+        default,
+        deserialize_with = "go_json::null_is_zero",
+        skip_serializing_if = "go_json::is_zero"
+    )]
     pub channel_id: i64,
     /// The capability whose absence denied this one.
+    #[serde(
+        default,
+        deserialize_with = "go_json::opt_capability",
+        skip_serializing_if = "go_json::opt_capability_is_empty"
+    )]
     pub requirement: Option<Capability>,
+    #[serde(default, deserialize_with = "go_json::null_is_zero")]
     pub revision: i64,
 }
 

@@ -5,6 +5,7 @@ mod authority;
 mod capabilities;
 mod channel_changes;
 mod error;
+mod go_json;
 mod impact;
 mod role_changes;
 mod role_icons;

@@ -1,41 +1,76 @@
 //! What a change of channel access would do, without saving it.
 
+use serde::{Deserialize, Serialize};
+
 use crate::capabilities::{Capability, channel_capabilities};
 use crate::channel_changes::{ChannelChangeKind, ChannelTreeChange, apply_channel_tree_change};
 use crate::error::{Context, Error};
+use crate::go_json;
 use crate::role_changes::{RoleChange, RoleChangeKind, apply_role_change};
 use crate::roles::{RoleEvaluator, RolePolicy};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AccessImpactChange {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub capability: Capability,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub before: bool,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub after: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemberAccessImpact {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub user_id: i64,
     /// The capabilities that change.
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub changes: Vec<AccessImpactChange>,
     /// Every channel capability, changed or not.
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub permissions: Vec<AccessImpactChange>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RoleAccessImpact {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub role_id: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub name: String,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub changes: Vec<AccessImpactChange>,
 }
 
 /// One channel and the given subjects at the committed base revision. It is
 /// neither a committed change nor a count over the server.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelAccessImpact {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub revision: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub channel_id: i64,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub members: Vec<MemberAccessImpact>,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub roles: Vec<RoleAccessImpact>,
 }
 

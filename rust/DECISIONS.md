@@ -538,18 +538,15 @@ in `internal/e2ee/ratchet/`. The proof covers all six:
 | `noxa-olm-admission-v1` | `src/lib.rs:19` | `manifest.go:15`, `const Version` | `Version=` |
 | `invalid Olm admission` | `src/lib.rs:42` | `manifest.go:23`, `ErrInvalid` | `ErrInvalid=` |
 | `tls-sha256:` | `src/lib.rs:331` | `manifest.go:96`, a literal in the check of a manifest | the four `Server=` lines: the prefix is accepted, and `TLS-SHA256:`, `tls-sha256;` and `sha256:` are refused |
-| `media-key` | `src/payload.rs:193` | `payload.go:104`, a literal in `ExpectedBinding` | `BindingPurpose=control media-key` |
-| `noxa-olm-v1` | `src/payload.rs:13` | `internal/e2ee/ratchet/engine.go:23`, `const Version` | `RatchetVersion=`, and the `Envelope=` line, which `CheckEnvelope` accepts |
+| `media-key` | `src/payload.rs:148` | `payload.go:104`, a literal in `ExpectedBinding` | `BindingPurpose=control media-key` |
+| `noxa-olm-v1` | `noxa-e2ee-ratchet/src/lib.rs:20` | `internal/e2ee/ratchet/engine.go:23`, `const Version` | `RatchetVersion=`, and the `Envelope=` line, which `CheckEnvelope` accepts |
 
 `noxa-olm-v1` is not a constant of this package. `CheckEnvelope` compares
-the version of an envelope with `ratchet.Version`, and
-`internal/e2ee/ratchet/` is not ported (lane C, `todo`), so
-`noxa-admission` holds the text as `RATCHET_VERSION`, next to
-`MAX_PLAINTEXT`, `Binding` and `Envelope` of that unit, until it is.
-`proof/constants.go` prints it from the ratchet package itself and not
-from a copy, so the stand-in cannot drift. This value was named when the
-decision was asked for. When the ratchet is ported the constant moves
-there and the line of the proof with it.
+the version of an envelope with `ratchet.Version`, which `noxa-admission`
+re-exports from `noxa-e2ee-ratchet` as `RATCHET_VERSION` alongside
+`MAX_PLAINTEXT`, `Binding` and `Envelope` (previously stand-ins in
+`noxa-admission` before `noxa-e2ee-ratchet` was ported).
+`proof/constants.go` prints it from the Go ratchet package itself.
 
 Five are not values of the package at all. They are in crates the port
 depends on, and the proof does not cover them. One by one:

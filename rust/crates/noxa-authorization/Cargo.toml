@@ -11,6 +11,10 @@ publish.workspace = true
 noxa-gocompat-base64 = { path = "../noxa-gocompat-base64" }
 noxa-gocompat-png = { path = "../noxa-gocompat-png" }
 noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
 
 [lints]
 workspace = true

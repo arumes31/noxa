@@ -1117,6 +1117,7 @@ dependencies = [
 name = "noxa-admission"
 version = "0.7.1"
 dependencies = [
+ "noxa-e2ee-ratchet",
  "noxa-gocompat-json",
  "noxa-olmdir",
  "serde_json",
@@ -1130,6 +1131,8 @@ dependencies = [
  "noxa-gocompat-base64",
  "noxa-gocompat-png",
  "noxa-gocompat-strconv",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1271,6 +1274,7 @@ name = "noxa-e2ee-ratchet"
 version = "0.7.1"
 dependencies = [
  "base64",
+ "noxa-gocompat-json",
  "serde",
  "serde_json",
  "vodozemac",
@@ -1422,6 +1426,7 @@ version = "0.7.1"
 dependencies = [
  "noxa-gocompat-strings",
  "sha2",
+ "tokio",
 ]
 
 [[package]]

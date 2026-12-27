@@ -236,8 +236,19 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `RoleIconImage` is `Option::unwrap_or_default`. The position of a
   role, the answer of `highest_role` and the limit of `bounded_policy` are
   `i64` where Go has `int`: the port answers like Go on a 64-bit platform,
-  and the recording is from amd64. The Go types have JSON tags; the crate
-  has no JSON form yet, so nothing of it is compared. There is no nil backend,
+  and the recording is from amd64. The JSON form of the wire and policy
+  types (`CapabilityInfo` serialize-only, plus `Role`, `RoleMember`,
+  `RoleOverride`, `ChannelPolicy`, `RolePolicy`, `RoleDecision`,
+  `RoleChange`, `ChannelTreeChange`, `AccessImpactChange`,
+  `MemberAccessImpact`, `RoleAccessImpact`, `ChannelAccessImpact`,
+  `RoleAppearance`, `MemberQuery`, `MemberIdentity`, `MemberPage`) is
+  serde's, matching Go's JSON tags, `omitempty`, `json:"-"` and `null`-is-zero
+  semantics, checked against Go-printed vectors in
+  `rust/authorization-rs/proof/constants.txt` (same serde differences as
+  `noxa-olmdir`: empty slices write `null`, top-level `null` and `-0` are
+  refused, field names are case-sensitive, `<`/`>`/`&`/U+2028/U+2029 are
+  written unescaped, arrays decode as tuple structs, and `RoleDecision`
+  requires a known `Reason`). There is no nil backend,
   callback or evaluator and no zero `Authority`; a closed `Authority` is
   the nearest state. `commit` answers a `CommitError`, which can carry the
   policy the database holds, where Go returns a policy and an error.
@@ -273,12 +284,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   text: "invalid Olm admission", or the text of `encoding/json` where
   `SealPayload` and the last part of `Freeze` return that error. The port
   answers `Error::Invalid` where Go's error is `ErrInvalid`; over the
-  bridge only the text crosses. `Version`, `MaxPlaintext`,
-  `Binding` and `Envelope` of `internal/e2ee/ratchet` are in this crate
-  until that unit is ported. `TestMaxControlEnvelopeFitsCap` is not
-  ported: it encrypts with the ratchet. Who has sent an attempt before
-  (replay) is not in this package; it is in `internal/e2ee/durable` and
-  the server.
+  bridge only the text crosses. `RATCHET_VERSION`, `MAX_PLAINTEXT`,
+  `Binding` and `Envelope` are re-exported from `noxa-e2ee-ratchet`, and
+  `TestMaxControlEnvelopeFitsCap` is ported in `tests/admission.rs`. Who
+  has sent an attempt before (replay) is not in this package; it is in
+  `internal/e2ee/durable` and the server.
 - `noxa-gocompat-json`: `encoding/json` as Go 1.27.5 builds it (on
   `encoding/json/v2` and `jsontext`, with the old behaviour), for what the
   admission wire uses and no more: reading tokens, `Valid`, `Compact`,
@@ -349,8 +359,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   input/output size limits are enforced directly; the 5-second WASM timeout
   and 64 MiB linear-memory cap do not apply. Interoperability with Go's
   `core.wasm` is verified both ways via `testdata/interop-vector.json` and
-  `golden.sh -verify`. `noxa-admission` still keeps its stand-in types
-  until updated separately (ADR-014).
+  `golden.sh -verify`. `Envelope.message` uses `noxa_gocompat_json::RawMessage`,
+  and `noxa-admission` re-exports `VERSION` (as `RATCHET_VERSION`),
+  `MAX_PLAINTEXT`, `Binding` and `Envelope` from this crate.
 - `noxa-e2ee-durable`: uses `redb = "5.0.1"` (pure-Rust single-file ACID B-tree,
   MIT OR Apache-2.0) in place of Go's `bbolt` for local encrypted storage, and
   Rust `std::fs::File::try_lock` / `try_lock_shared` for Unix directory and
@@ -364,6 +375,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   requires closing and reopening the database before further reads/writes (where
   `bbolt` allows continuing on the same handle after clearing `MaxSize`).
   `BBoltLicense` is omitted because `noxa-e2ee-durable` does not link `bbolt`.
+- `noxa-rules`: `Settings` and `Acceptance` are async traits (`Send + Sync`,
+  `&self`), and `Service` methods are async (`&self`); dropping a returned
+  future cancels an in-flight operation on tokio where Go cancels a
+  `context.Context`. The SQL of the acceptance table waits for
+  `internal/store`.
 - `noxa-state`: `Client` has no `net.Conn` field (connection handles live
   in the transport layer), and timestamps (`last_spoke_at`, `connected_at`,
   `created_at`) are `Option<SystemTime>`. `list_clients`, `list_channels`,
@@ -516,7 +532,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | `chatcrypto-rs` | `internal/chatcrypto/` through `rust/chatcrypto-rs/testdata/chatcrypto/` | `noxa-chatcrypto` | 1246 | gated; the key file does not cross |
 | `olmdir-rs` | `internal/e2ee/olmdir/` through `rust/olmdir-rs/testdata/olmdir/` | `noxa-olmdir`, `noxa-gocompat-ed25519` | 4071 | matches; gate open: literals, ADR-011 |
 | `e2ee-rs` | `internal/e2ee/` through `rust/e2ee-rs/testdata/e2ee/` | `noxa-e2ee`, `noxa-gocompat-ed25519` | 1944 | gated; `GenerateX25519` does not cross |
-| `admission-rs` | `internal/e2ee/admission/` through `rust/admission-rs/testdata/admission/` | `noxa-admission`, `noxa-gocompat-json`, `noxa-olmdir` | 11521 | matches; gate open: literals, ADR-014, with the constants proof in `rust/admission-rs/proof/` |
+| `admission-rs` | `internal/e2ee/admission/` through `rust/admission-rs/testdata/admission/` | `noxa-admission`, `noxa-e2ee-ratchet`, `noxa-gocompat-json`, `noxa-olmdir` | 11521 | matches; gate open: literals, ADR-014, with the constants proof in `rust/admission-rs/proof/` |
 
 ## Units
 
@@ -539,7 +555,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
 | 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only |
-| 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store; API provisional (synchronous traits, no cancellation): moves to tokio and async traits when the unit is completed (ADR-012) |
+| 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | part (2556 lines): `NewEngine` with the voice of the server image (only there is the blended style checked) and `Open` wait for that image |
 | 0 | `internal/state/` | 855 | C | golden (69 lines) |

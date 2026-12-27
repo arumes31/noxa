@@ -1,7 +1,7 @@
-//! The tests of `internal/e2ee/admission`, ported. `TestMaxControlEnvelopeFitsCap`
-//! needs the ratchet core, which is not ported, and is left out.
+//! The tests of `internal/e2ee/admission`, ported.
 
 use noxa_admission::*;
+use noxa_e2ee_ratchet::{Engine, OP_NEW_ACCOUNT, OP_OUTBOUND, Request, Response};
 
 fn manifest(purpose: &str) -> Manifest {
     Manifest {
@@ -293,6 +293,147 @@ fn control_vectors_shared() {
         );
         assert_eq!(got, v["want"], "{}", v["name"]);
     }
+}
+
+/// Port of `TestMaxControlEnvelopeFitsCap`: the largest control a client can
+/// produce (every text field at the 128-byte `valid_text` limit, principals at
+/// 120 so the direct conversation binding stays within the core's 256-byte
+/// field limit, control data at `MAX_CONTROL_DATA`, sealed as a session-opening
+/// pre-key Olm message) must fit `MAX_CONTROL_ENVELOPE_BYTES`, and a realistic
+/// channel media-key control stays under half the cap.
+#[test]
+fn max_control_envelope_fits_cap() {
+    let engine = Engine::new();
+    let key = vec![0u8; 32];
+    let call = |mut r: Request| -> Response {
+        r.key = key.clone();
+        engine.apply(&r).unwrap()
+    };
+    let text = |c: &str| c.repeat(128);
+    let m = Manifest {
+        version: VERSION.into(),
+        server: text("s"),
+        sender: "a".repeat(120),
+        device: text("d"),
+        account_epoch: 9_007_199_254_740_991,
+        attempt_id: "9007199254740991".into(),
+        logical_id: text("l"),
+        purpose: "control".into(),
+        scope: "direct".into(),
+        peer: "b".repeat(120),
+        deadline: 9_007_199_254_740_991,
+        ..Manifest::default()
+    };
+    let to = Target {
+        principal: m.peer.clone(),
+        device: text("t"),
+        account_epoch: 9_007_199_254_740_991,
+        ..Target::default()
+    };
+    let data = serde_json::to_vec(&serde_json::json!({
+        "x": "k".repeat(MAX_CONTROL_DATA - 8),
+    }))
+    .unwrap();
+    assert_eq!(data.len(), MAX_CONTROL_DATA);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "kind": "k".repeat(64),
+        "scope": { "type": "c".repeat(64), "id": text("i") },
+        "epoch": MAX_CONTROL_EPOCH,
+        "expires_at": 9_007_199_254_740_991_i64,
+        "data": serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
+    }))
+    .unwrap();
+    parse_control_body(&body).expect("valid control body");
+    let plaintext = String::from_utf8(seal_payload(&m, &to, Some(&body)).unwrap()).unwrap();
+
+    let mut req_a = Request::new(OP_NEW_ACCOUNT, Vec::new());
+    req_a.count = 1;
+    let a = call(req_a);
+    let mut req_b = Request::new(OP_NEW_ACCOUNT, Vec::new());
+    req_b.count = 1;
+    let b = call(req_b);
+    let b_bundle = b.bundle.as_ref().unwrap();
+    let binding = expected_binding(&m, &to);
+    let mut req_send = Request::new(OP_OUTBOUND, Vec::new());
+    req_send.account = a.account.clone();
+    req_send.peer_identity = b_bundle.identity.clone();
+    req_send.one_time_key = b_bundle.one_time_keys[0].key.clone();
+    req_send.binding = Some(binding);
+    req_send.plaintext = plaintext;
+    let send = call(req_send);
+    let envelope = serde_json::to_vec(send.envelope.as_ref().unwrap()).unwrap();
+    assert!(
+        envelope.len() <= MAX_CONTROL_ENVELOPE_BYTES,
+        "largest valid control envelope {} exceeds cap {}",
+        envelope.len(),
+        MAX_CONTROL_ENVELOPE_BYTES
+    );
+
+    // A real channel media-key control (four slot keys, membership digest,
+    // realistic identifiers), also pre-key.
+    let real = Manifest {
+        version: VERSION.into(),
+        server: format!("tls-sha256:{}", "a".repeat(64)),
+        sender: "u".repeat(44),
+        device: format!("d-{}", "0".repeat(36)),
+        account_epoch: 1,
+        attempt_id: "123456789".into(),
+        logical_id: format!("ctl-{}", "0".repeat(36)),
+        purpose: "control".into(),
+        scope: "direct".into(),
+        peer: "p".repeat(44),
+        deadline: 1_893_456_000,
+        ..Manifest::default()
+    };
+    let real_target = Target {
+        principal: real.peer.clone(),
+        device: format!("d-{}", "1".repeat(36)),
+        account_epoch: 1,
+        ..Target::default()
+    };
+    let key44 = format!("{}=", "K".repeat(43));
+    let media_data = serde_json::json!({
+        "v": 1,
+        "client": "c".repeat(36),
+        "session": "s".repeat(36),
+        "kid": 15,
+        "members": "m".repeat(43),
+        "n": 64,
+        "keys": {
+            "mic": key44,
+            "cam": key44,
+            "screen": key44,
+            "screenaudio": key44,
+        },
+    });
+    let media_body = serde_json::to_vec(&serde_json::json!({
+        "kind": "media-key",
+        "scope": { "type": "channel-media", "id": "1234567" },
+        "epoch": 1_893_456_000_123_i64,
+        "expires_at": 1_893_456_120_i64,
+        "data": media_data,
+    }))
+    .unwrap();
+    let media_plain =
+        String::from_utf8(seal_payload(&real, &real_target, Some(&media_body)).unwrap()).unwrap();
+    let real_binding = expected_binding(&real, &real_target);
+    let mut req_c = Request::new(OP_NEW_ACCOUNT, Vec::new());
+    req_c.count = 1;
+    let c = call(req_c);
+    let c_bundle = c.bundle.as_ref().unwrap();
+    let mut req_media = Request::new(OP_OUTBOUND, Vec::new());
+    req_media.account = a.account.clone();
+    req_media.peer_identity = c_bundle.identity.clone();
+    req_media.one_time_key = c_bundle.one_time_keys[0].key.clone();
+    req_media.binding = Some(real_binding);
+    req_media.plaintext = media_plain;
+    let media = call(req_media);
+    let media_envelope = serde_json::to_vec(media.envelope.as_ref().unwrap()).unwrap();
+    assert!(
+        media_envelope.len() <= MAX_CONTROL_ENVELOPE_BYTES / 2,
+        "real media-key control ({}) should be far below the cap",
+        media_envelope.len()
+    );
 }
 
 /// The constants and the words of the port are the Go package's own:

@@ -3,8 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::capabilities::{Capability, channel_capabilities, wire_name};
 use crate::error::Error;
+use crate::go_json;
 use crate::roles::{
     ChannelPolicy, OverrideEffect, Role, RoleEvaluator, RoleMember, RoleOverride, RolePolicy,
 };
@@ -27,18 +30,34 @@ wire_name! {
 /// store; role order is lowest first and includes @everyone. Only the native
 /// transport resolves `member_unique_id`, for the first `MEMBER_ROLES_SET` of
 /// an online verified guest.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RoleChange {
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub kind: RoleChangeKind,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub expected_revision: i64,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub role: Role,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub role_id: i64,
+    #[serde(
+        deserialize_with = "go_json::list",
+        serialize_with = "go_json::write_list"
+    )]
     pub role_ids: Vec<i64>,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub user_id: i64,
+    #[serde(
+        deserialize_with = "go_json::null_is_zero",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub member_unique_id: String,
+    #[serde(deserialize_with = "go_json::null_is_zero")]
     pub channel: ChannelPolicy,
     /// Set by transports whose role message cannot carry the deletion
     /// protection: an update then keeps the stored flag.
+    #[serde(skip)]
     pub keep_deletion_protection: bool,
 }
 
