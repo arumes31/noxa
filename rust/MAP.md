@@ -398,6 +398,30 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `IntegrationScopesSet::scopes` is `Option<Vec<String>>` so omitted (`None`)
   stays distinct from an explicit empty ceiling (`Some(vec![])`). Go's `int`
   fields and arguments are `i64` (matching 64-bit Go).
+- `noxa-health`: the HTTP server runs on tokio, hyper 1, and `tokio-rustls`
+  with `noxa-tlscert::provider()` (`aws-lc-rs`, ADR-012) rather than
+  `net/http` and `crypto/tls`, and logs through `tracing` rather than a
+  `*zap.Logger` parameter. Peer metadata (`remote_addr` and `is_tls`) is
+  carried in `http::Request` extensions (`PeerInfo`), and `/healthz`
+  defaults its build version to `noxa-version`'s `Metadata::default()`
+  (overridable via `Server::set_version`) until Rust binary version
+  stamping lands. The route mux handles exact paths and trailing-slash
+  prefix subtrees without Go 1.22 method/host pattern syntax.
+- `noxa-webpush`: uses `aws-lc-rs` for P-256 ECDH, ES256 VAPID signing, and
+  SEC1 key serialization, `aes-gcm`/`hkdf`/`sha2` for RFC 8291 `aes128gcm`,
+  and hyper 1 + `tokio-rustls` (`noxa-tlscert::provider()`) for outbound
+  delivery. `DeliveryClient` validates resolved addresses with
+  `noxa-netguard::public` (and `public_in_zone` for scoped IPv6) before
+  connecting (and checks `proxy_target_allowed` when a proxy is selected)
+  rather than via a Go `syscall.RawConn` dialer control hook, opens a fresh
+  connection per delivery (no idle connection pool yet), supports `http://`
+  and `https://` proxies (with `Proxy-Authorization` when configured), and
+  rejects unsupported proxy schemes (`socks5://`, `socks5h://`, `ftp://`,
+  etc.) with an explicit transport error. `LoadOrCreateVAPID` uses strict
+  base64 inside PEM blocks (like `noxa-tlscert`) and library wording after
+  `webpush: <path>: ` on malformed DER; Windows has no POSIX `0600` mode
+  bits. `Message.ttl` is a non-negative `std::time::Duration` (negative Go
+  durations clamp to `0`).
 
 ## Verification crates
 
@@ -455,9 +479,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 1 | `internal/broadcast/` | 466 | C | todo |
 | 1 | `internal/config/` | 1150 | C | todo |
 | 1 | `internal/e2ee/admission/` | 562 | B | matches (`admission-rs`, through an adapter); gate open: literals, ADR-014 |
-| 1 | `internal/health/` | 271 | C | todo |
+| 1 | `internal/health/` | 271 | C | golden (116 lines) |
 | 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
-| 1 | `internal/webpush/` | 375 | C | todo |
+| 1 | `internal/webpush/` | 375 | C | golden (88 lines) |
 | 2 | `internal/e2ee/durable/` | 2149 | C | todo |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
