@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 
 use noxa_gocompat_time::Time;
@@ -80,13 +80,14 @@ struct DispatchInner {
     count: usize,
     bytes: usize,
     closed: bool,
+    exited: bool,
     gap: bool,
     dropped: u64,
     pending_lost: bool,
 }
 
 impl DispatchInner {
-    fn new() -> Self {
+    fn new(exited: bool) -> Self {
         Self {
             overflow: 0,
             expired: 0,
@@ -101,6 +102,7 @@ impl DispatchInner {
             count: 0,
             bytes: 0,
             closed: false,
+            exited,
             gap: false,
             dropped: 0,
             pending_lost: false,
@@ -133,11 +135,26 @@ pub type ClockFn = Arc<dyn Fn() -> Time + Send + Sync>;
 struct DispatchShared {
     inner: Mutex<DispatchInner>,
     wake: Condvar,
+    done: Condvar,
+    has_worker: bool,
     cancelled: AtomicBool,
     limits: VideoDispatchLimits,
     now: ClockFn,
     current: CurrentFn,
     emit: EmitFn,
+}
+
+struct WorkerExitGuard {
+    shared: Arc<DispatchShared>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active_at = Time::default();
+        inner.exited = true;
+        self.shared.done.notify_all();
+    }
 }
 
 impl DispatchShared {
@@ -146,7 +163,7 @@ impl DispatchShared {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
         inner.cancelled_packets += inner.count as u64;
-        inner.queue.clear();
+        inner.queue = Vec::new();
         inner.head = 0;
         inner.count = 0;
         inner.bytes = 0;
@@ -212,6 +229,7 @@ impl DispatchShared {
 pub struct VideoIngressDispatch {
     shared: Arc<DispatchShared>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    worker_id: Option<ThreadId>,
 }
 
 impl VideoIngressDispatch {
@@ -233,8 +251,10 @@ impl VideoIngressDispatch {
         limits: VideoDispatchLimits,
     ) -> Self {
         let shared = Arc::new(DispatchShared {
-            inner: Mutex::new(DispatchInner::new()),
+            inner: Mutex::new(DispatchInner::new(false)),
             wake: Condvar::new(),
+            done: Condvar::new(),
+            has_worker: true,
             cancelled: AtomicBool::new(false),
             limits,
             now,
@@ -243,6 +263,10 @@ impl VideoIngressDispatch {
         });
         let worker_shared = Arc::clone(&shared);
         let handle = thread::spawn(move || {
+            let _exit_guard = WorkerExitGuard {
+                shared: Arc::clone(&worker_shared),
+            };
+            let idle_release = Duration::from_nanos(VIDEO_DISPATCH_IDLE_RELEASE as u64);
             loop {
                 match worker_shared.step_one() {
                     Some(true) => continue,
@@ -262,10 +286,10 @@ impl VideoIngressDispatch {
                 if !inner.queue.is_empty() {
                     let (mut guard, res) = worker_shared
                         .wake
-                        .wait_timeout(inner, Duration::from_secs(2))
+                        .wait_timeout(inner, idle_release)
                         .unwrap_or_else(|e| e.into_inner());
                     if res.timed_out() && guard.count == 0 {
-                        guard.queue.clear();
+                        guard.queue = Vec::new();
                         guard.head = 0;
                     }
                     continue;
@@ -276,15 +300,12 @@ impl VideoIngressDispatch {
                     .unwrap_or_else(|e| e.into_inner());
                 drop(inner);
             }
-            let mut inner = worker_shared
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            inner.active_at = Time::default();
         });
+        let worker_id = Some(handle.thread().id());
         Self {
             shared,
             worker: Mutex::new(Some(handle)),
+            worker_id,
         }
     }
 
@@ -298,8 +319,10 @@ impl VideoIngressDispatch {
     ) -> Self {
         Self {
             shared: Arc::new(DispatchShared {
-                inner: Mutex::new(DispatchInner::new()),
+                inner: Mutex::new(DispatchInner::new(true)),
                 wake: Condvar::new(),
+                done: Condvar::new(),
+                has_worker: false,
                 cancelled: AtomicBool::new(false),
                 limits,
                 now,
@@ -307,6 +330,7 @@ impl VideoIngressDispatch {
                 emit,
             }),
             worker: Mutex::new(None),
+            worker_id: None,
         }
     }
 
@@ -355,7 +379,7 @@ impl VideoIngressDispatch {
     }
 
     /// Stops the dispatcher (draining queued items if `drain` is true) and
-    /// joins any worker thread (`finish`).
+    /// blocks every caller until the worker thread has exited (`finish`).
     pub fn finish(&self, drain: bool) {
         if !drain {
             self.cancel();
@@ -364,10 +388,25 @@ impl VideoIngressDispatch {
             inner.closed = true;
             self.shared.wake.notify_all();
         }
+        if !self.shared.has_worker {
+            if drain {
+                while matches!(self.step_one(), Some(true)) {}
+            }
+            return;
+        }
+        if self.worker_id == Some(thread::current().id()) {
+            return;
+        }
         if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
-        } else if drain {
-            while matches!(self.step_one(), Some(true)) {}
+        }
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while !inner.exited {
+            inner = self
+                .shared
+                .done
+                .wait(inner)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 

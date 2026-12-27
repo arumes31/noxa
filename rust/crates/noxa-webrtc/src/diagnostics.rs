@@ -19,6 +19,7 @@ use crate::media_egress::{
 };
 use crate::rtp::{
     MILLISECOND, ReceptionReport, RtpPacket, SECOND, SLOT_CAM, SLOT_SCREEN, is_video_padding,
+    unix_milli,
 };
 use crate::upstream_timing_diagnostic::{
     StreamRouteRequest, StreamTimingDiagnostics, StreamTimingRequest, UpstreamTimingSession,
@@ -219,7 +220,7 @@ impl VideoIngressDiagnostic {
             dispatch: dispatch.map(|d| d.snapshot(now)),
             rid: rid.to_owned(),
             ssrc: inner.ssrc,
-            started_at: inner.started.unix_nano() / MILLISECOND,
+            started_at: unix_milli(inner.started),
             ingress: VideoStreamStageDiagnostics::from(inner.stage.snapshot(now)),
             h264_rejects: inner.h264_rejects.clone(),
             keyframe_requests: inner.keyframe_requests,
@@ -514,7 +515,7 @@ impl AudioIngressDiagnostic {
         Some(VoiceIngressDiagnostics {
             publication: d.token.to_string(),
             ssrc: d.ssrc,
-            started_at: d.started.unix_nano() / MILLISECOND,
+            started_at: unix_milli(d.started),
             age_ms: age,
             stale: age > 15_000,
             packets: d.packets,
@@ -546,7 +547,7 @@ pub fn voice_server_track_from_report(
         ssrc: report.ssrc,
         publisher_id: publisher_id.to_owned(),
         slot: slot.to_owned(),
-        received_at: received_at.unix_nano() / MILLISECOND,
+        received_at: unix_milli(received_at),
         age_ms: age,
         stale: age > 15_000,
         packets_lost: lost,
@@ -690,7 +691,11 @@ where
     }
     let first = read_route()?;
     let second = read_route()?;
-    if first != second || first.peer_id.is_empty() || first.local.protocol != first.remote.protocol
+    if first != second
+        || first.peer_id.is_empty()
+        || first.local_ufrag.is_empty()
+        || first.remote_ufrag.is_empty()
+        || first.local.protocol != first.remote.protocol
     {
         return Err(StreamRouteUnavailableError);
     }
@@ -699,7 +704,7 @@ where
         return Err(StreamRouteUnavailableError);
     }
     Ok(StreamRouteDiagnostics {
-        sampled_at: now.unix_nano() / MILLISECOND,
+        sampled_at: unix_milli(now),
         publisher_id: request.publisher_id.clone(),
         slot: request.slot.clone(),
         generation: request.generation,

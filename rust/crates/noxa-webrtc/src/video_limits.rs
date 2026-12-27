@@ -57,25 +57,29 @@ impl VideoLimitsState {
         *self.bitrate_limit.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Atomically replaces relay bitrate limit and encoded dimension bounds
-    /// (`SetVideoLimits`).
-    pub fn set_video_limits(
+    fn set_video_limits_inner(
         &self,
         bits_per_second: i64,
-        bounds: VideoBounds,
+        bounds: Option<VideoBounds>,
     ) -> Result<(), String> {
-        validate_video_limits(bits_per_second, bounds)?;
+        if !(0..=MAX_VIDEO_BITRATE_LIMIT).contains(&bits_per_second) {
+            return Err("video bitrate limit must be between 0 and 100000000 bits/s".to_owned());
+        }
+        if let Some(b) = bounds {
+            b.validate().map_err(str::to_owned)?;
+        }
         let mut policy = self.policy.write().unwrap_or_else(|e| e.into_inner());
+        let target_bounds = bounds.unwrap_or(policy.bounds);
         let mut limit = self
             .bitrate_limit
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if *limit == bits_per_second && policy.bounds == bounds {
+        if *limit == bits_per_second && policy.bounds == target_bounds {
             return Ok(());
         }
         policy.revision += 1;
-        if policy.bounds != bounds {
-            policy.bounds = bounds;
+        if policy.bounds != target_bounds {
+            policy.bounds = target_bounds;
             policy.bounds_revision += 1;
         }
         if *limit != bits_per_second {
@@ -88,11 +92,28 @@ impl VideoLimitsState {
         Ok(())
     }
 
-    /// Replaces only the bitrate limit, keeping existing dimension bounds
-    /// (`SetVideoBitrateLimit`).
+    /// Atomically replaces relay bitrate limit and encoded dimension bounds
+    /// (`SetVideoLimits`).
+    pub fn set_video_limits(
+        &self,
+        bits_per_second: i64,
+        bounds: VideoBounds,
+    ) -> Result<(), String> {
+        self.set_video_limits_inner(bits_per_second, Some(bounds))
+    }
+
+    /// Atomically replaces only the bitrate limit, keeping existing dimension
+    /// bounds (`SetVideoBitrateLimit`).
     pub fn set_video_bitrate_limit(&self, bits_per_second: i64) -> Result<(), String> {
-        let bounds = self.policy_snapshot().bounds;
-        self.set_video_limits(bits_per_second, bounds)
+        self.set_video_limits_inner(bits_per_second, None)
+    }
+
+    /// Removes the per-client video bitrate budget entry on peer disconnect.
+    pub fn remove_client(&self, client_id: &str) {
+        self.budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(client_id);
     }
 
     /// Checks whether a video packet of `bytes` from `client_id` fits within
@@ -112,6 +133,9 @@ impl VideoLimitsState {
                 if now > existing.at {
                     let secs = (now.sub(existing.at) as f64) / (SECOND as f64);
                     existing.tokens = capacity.min(existing.tokens + secs * capacity);
+                    existing.at = now;
+                } else if now < existing.at {
+                    // Re-anchor on backwards wall-clock jump so future forward ticks refill.
                     existing.at = now;
                 }
                 existing

@@ -104,7 +104,9 @@ fn run_rust_golden() -> Vec<String> {
         let is_inv = err.as_ref().is_err_and(|e| e.is(ErrorKind::InvalidConfig));
         out.push(format!(
             "cfg_val\t{i}\t{}\t{}\t{}\t{ok}\t{is_inv}",
-            d.ffmpeg_path, d.format, d.max_concurrent
+            d.ffmpeg_path.replace('\0', "\\x00"),
+            d.format,
+            d.max_concurrent
         ));
     }
 

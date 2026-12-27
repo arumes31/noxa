@@ -7,13 +7,13 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use cap_std::fs::ReadDir;
+use cap_std::fs::{OpenOptions, ReadDir};
 use noxa_gocompat_time::Time;
 use noxa_webrtc::SECOND;
 
 use crate::channel::{CaptureManifest, ChannelRecorder, MAX_CAPTURE_TRACKS};
 use crate::recording_root::{
-    RecordingRoot, abs_clean_path, open_recording_root, same_cap_and_std_meta,
+    RecordingRoot, abs_clean_path, open_recording_root, verify_opened_regular_file,
     verify_recording_root,
 };
 use crate::{CancelToken, RecorderError, parse_rfc3339, system_time_to_gocompat};
@@ -259,18 +259,19 @@ impl ChannelRecorder {
             ));
         }
 
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
         let file = scan
             .root
-            .open(name)
+            .open_with(name, &opts)
             .map_err(|e| RecorderError::other(e.to_string()))?;
-        let opened = file
-            .metadata()
+        verify_opened_regular_file(&scan.root, name, &info, &file)
             .map_err(|_| RecorderError::other("recording manifest changed during inspection"))?;
-        if !same_cap_and_std_meta(&info, &opened) {
-            return Err(RecorderError::other(
-                "recording manifest changed during inspection",
-            ));
-        }
 
         let mut raw = Vec::new();
         file.take(MAX_MANIFEST_BYTES + 1)

@@ -80,7 +80,9 @@ impl VideoReceiverRecoveryState {
     /// `self.last = now` (`resetStreamReceiverLocked`).
     pub fn try_begin(&mut self, now: Time) -> Result<(), ReceiverRecoveryError> {
         if self.growth >= VIDEO_RECEIVER_RECOVERY_GROWTH_LIMIT
-            || (!self.last.is_zero() && now.sub(self.last) < VIDEO_RECEIVER_RECOVERY_INTERVAL)
+            || (!self.last.is_zero()
+                && now >= self.last
+                && now.sub(self.last) < VIDEO_RECEIVER_RECOVERY_INTERVAL)
         {
             return Err(ReceiverRecoveryError::LimitReached);
         }

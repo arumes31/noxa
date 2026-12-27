@@ -36,10 +36,11 @@ func GoldenRun() []string {
 		{Enabled: true, Dir: "/tmp/rec", VideoArgs: []string{"-c:v", "a\x00b"}, WindowsACLReady: true},
 		{Enabled: true, Dir: "/tmp/rec", AudioArgs: []string{strings.Repeat("x", 4097)}, WindowsACLReady: true},
 	}
+	escNul := func(s string) string { return strings.ReplaceAll(s, "\x00", "\\x00") }
 	for i, c := range cfgCases {
 		d := c.withDefaults()
 		err := d.validate()
-		emit("cfg_val\t%d\t%s\t%s\t%d\t%t\t%t", i, d.FFmpegPath, d.Format, d.MaxConcurrent, err == nil, errors.Is(err, ErrInvalidConfig))
+		emit("cfg_val\t%d\t%s\t%s\t%d\t%t\t%t", i, escNul(d.FFmpegPath), d.Format, d.MaxConcurrent, err == nil, errors.Is(err, ErrInvalidConfig))
 	}
 
 	// 2. FFmpeg args construction (both, audio, video, max_seconds, hardware encoder)

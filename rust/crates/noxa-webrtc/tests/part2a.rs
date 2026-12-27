@@ -7,28 +7,30 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
+use std::time::Duration;
 
 use image::{ImageFormat, RgbImage};
 use noxa_cc::{FEEDBACK_HISTORY_SIZE, PacketStatusChunk, TransportLayerCc};
 use noxa_traffic::Counter;
 use noxa_webrtc::{
-    AudioIngressDiagnostic, ChannelAudio, EchoScope, EmbeddedIpv4, KeyframeRequestOutcome,
-    KeyframeRequestReason, MAX_PREVIEW_BYTES, MAX_VIDEO_STARTUP_DEMAND_BPS, MILLISECOND,
-    MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaDelivery, MediaScopeMode, MeteredMediaUdp,
-    PREVIEW_ATTEMPT_INTERVAL, PREVIEW_CAPTURE_INTERVAL, REPAIR_RECEIPT_STREAMS,
-    REPAIR_RECEIPT_WINDOW, ReceiverRecoveryError, ReceptionReport, RemoteIcePolicy,
-    RepairNackFilter, RtcpGoodbye, RtpCodecCapability, RtpHeader, RtpPacket, SECOND, SLOT_CAM,
-    SLOT_MIC, SLOT_SCREEN, SelectedStreamRoute, StreamRouteRequest, StreamRouteUnavailableError,
-    StreamTimingCoordinator, StreamTimingRequest, Time, VIDEO_RECEIVER_RECOVERY_GROWTH_LIMIT,
-    VIDEO_RECEIVER_RECOVERY_INTERVAL, VideoBounds, VideoDispatchLimits, VideoIngressDiagnostic,
-    VideoIngressDispatch, VideoLimitsState, VideoPreviewCache, VideoPreviewError,
-    VideoReceiverRecoveryState, WhisperConfig, WhisperScopeTable, allow_media_commit,
-    bounded_transport_feedback, build_media_commit, clamp_startup_demand,
-    compute_stream_route_token, diagnostic_video_rid, embedded_ipv4, evaluate_stream_route,
-    gated_media_scope, observe_repair_receipt, rewrite_opus_fmtp, sanitize_offer,
-    unannounced_outputs, validate_stream_route_candidate, validate_video_limits,
-    video_recording_consumer, voice_server_track_from_report,
+    AudioIngressDiagnostic, ChannelAudio, EXTENSION_PROFILE_ONE_BYTE, EXTENSION_PROFILE_TWO_BYTE,
+    EchoScope, EmbeddedIpv4, KeyframeRequestOutcome, KeyframeRequestReason, MAX_PREVIEW_BYTES,
+    MAX_VIDEO_STARTUP_DEMAND_BPS, MILLISECOND, MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8,
+    MediaDelivery, MediaScopeMode, MeteredMediaUdp, PREVIEW_ATTEMPT_INTERVAL,
+    PREVIEW_CAPTURE_INTERVAL, REPAIR_RECEIPT_STREAMS, REPAIR_RECEIPT_WINDOW, ReceiverRecoveryError,
+    ReceptionReport, RemoteIcePolicy, RepairNackFilter, RtcpGoodbye, RtpCodecCapability, RtpError,
+    RtpHeader, RtpPacket, SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SelectedStreamRoute,
+    StreamRouteRequest, StreamRouteUnavailableError, StreamTimingCoordinator, StreamTimingRequest,
+    Time, VIDEO_RECEIVER_RECOVERY_GROWTH_LIMIT, VIDEO_RECEIVER_RECOVERY_INTERVAL, VideoBounds,
+    VideoDispatchLimits, VideoIngressDiagnostic, VideoIngressDispatch, VideoLimitsState,
+    VideoPreviewCache, VideoPreviewError, VideoReceiverRecoveryState, WhisperConfig,
+    WhisperScopeTable, allow_media_commit, bounded_transport_feedback, build_media_commit,
+    clamp_startup_demand, compute_stream_route_token, diagnostic_video_rid, embedded_ipv4,
+    evaluate_stream_route, gated_media_scope, observe_repair_receipt, rewrite_opus_fmtp,
+    sanitize_offer, unannounced_outputs, unix_milli, validate_stream_route_candidate,
+    validate_video_limits, video_recording_consumer, voice_server_track_from_report,
 };
 use noxa_webrtc_nackgen::{NackPair, TransportLayerNack};
 
@@ -354,7 +356,7 @@ fn scopes_media_commit_and_metered_udp() {
     let (busy, res) = gated_media_scope(
         &echo,
         &wt,
-        |_| true,
+        |_, _, write| (false, write()),
         &delivery,
         MediaScopeMode::Try,
         || {
@@ -370,7 +372,7 @@ fn scopes_media_commit_and_metered_udp() {
     let (_, _) = gated_media_scope(
         &echo,
         &wt,
-        |_| true,
+        |_, _, write| (false, write()),
         &delivery,
         MediaScopeMode::Wait,
         || {
@@ -625,4 +627,352 @@ fn diagnostics_stream_timing_coordinator_and_nack_limits() {
     assert!(validate_video_limits(0, VideoBounds::default()).is_ok());
     lim.set_video_bitrate_limit(8_000).unwrap();
     assert!(lim.allow_video_packet("a", true, 500, base));
+}
+
+#[test]
+fn rtp_extension_edge_cases_and_validation() {
+    // M1: 0-length payload on fresh header falls back to two-byte profile.
+    let mut h = RtpHeader {
+        version: 2,
+        ssrc: 1,
+        ..RtpHeader::default()
+    };
+    h.set_extension(3, Vec::new()).unwrap();
+    assert_eq!(h.extension_profile, EXTENSION_PROFILE_TWO_BYTE);
+    let raw = h.marshal().unwrap();
+    let (decoded, _) = RtpHeader::unmarshal(&raw).unwrap();
+    assert_eq!(decoded.extension_profile, EXTENSION_PROFILE_TWO_BYTE);
+    assert_eq!(decoded.get_extension(3), Some(&[][..]));
+
+    // M1: 0-length payload on existing one-byte profile is rejected.
+    let mut one_byte = RtpHeader {
+        version: 2,
+        ssrc: 2,
+        ..RtpHeader::default()
+    };
+    one_byte.set_extension(1, vec![0xaa]).unwrap();
+    assert_eq!(one_byte.extension_profile, EXTENSION_PROFILE_ONE_BYTE);
+    assert_eq!(
+        one_byte.set_extension(2, Vec::new()),
+        Err(RtpError::ExtensionTooLarge)
+    );
+
+    // M1: one-byte unmarshal rejects id == 0 with non-zero length nibble (0x01..=0x0F).
+    let mut bad_raw = RtpHeader {
+        version: 2,
+        extension: true,
+        extension_profile: EXTENSION_PROFILE_ONE_BYTE,
+        ..RtpHeader::default()
+    }
+    .marshal()
+    .unwrap();
+    // Overwrite extension length = 1 word (4 bytes) and append invalid byte 0x01 (id=0, len=2).
+    bad_raw[14] = 0;
+    bad_raw[15] = 1;
+    bad_raw.extend_from_slice(&[0x01, 0xaa, 0xbb, 0x00]);
+    assert_eq!(
+        RtpHeader::unmarshal(&bad_raw),
+        Err(RtpError::InvalidExtension)
+    );
+
+    // M1: marshaling > u16::MAX * 4 bytes of extension data returns ExtensionTooLarge.
+    let huge = RtpHeader {
+        version: 2,
+        extension: true,
+        extension_profile: 0x9999,
+        extensions: vec![(0, vec![0u8; (usize::from(u16::MAX) + 1) * 4])],
+        ..RtpHeader::default()
+    };
+    assert_eq!(huge.marshal(), Err(RtpError::ExtensionTooLarge));
+}
+
+#[test]
+fn video_preview_generation_cleanup_and_clock_rollback() {
+    let cache = VideoPreviewCache::new();
+    let base = Time::from_unix(1_700_000_000, 0);
+    let img1 = make_jpeg(160, 90);
+    let img2 = make_jpeg(320, 180);
+
+    cache
+        .set_video_preview("pub", SLOT_SCREEN, 1, &img1, base, |_, _, _| true)
+        .unwrap();
+    // Cross-generation query must not serve generation 1's preview.
+    assert_eq!(
+        cache.video_preview("pub", SLOT_SCREEN, 2, true).unwrap(),
+        None
+    );
+    assert!(
+        cache
+            .video_preview("pub", SLOT_SCREEN, 1, true)
+            .unwrap()
+            .is_some()
+    );
+
+    // Generation 2 upload after attempt interval is NOT throttled by gen 1's 110s capture interval.
+    let t2 = base.add(PREVIEW_ATTEMPT_INTERVAL);
+    cache
+        .set_video_preview("pub", SLOT_SCREEN, 2, &img2, t2, |_, _, _| true)
+        .unwrap();
+    assert_eq!(
+        cache
+            .video_preview("pub", SLOT_SCREEN, 2, true)
+            .unwrap()
+            .unwrap()
+            .0,
+        img2
+    );
+    assert_eq!(
+        cache.video_preview("pub", SLOT_SCREEN, 1, true).unwrap(),
+        None
+    );
+
+    // Backwards wall-clock jump does not permanently lock out uploads.
+    let earlier = base.add(-10 * SECOND);
+    cache
+        .set_video_preview("pub", SLOT_SCREEN, 2, &img1, earlier, |_, _, _| true)
+        .unwrap();
+
+    // remove_publisher clears both cached preview and attempt budget.
+    cache.remove_publisher("pub");
+    assert_eq!(
+        cache.video_preview("pub", SLOT_SCREEN, 2, true).unwrap(),
+        None
+    );
+    cache
+        .set_video_preview("pub", SLOT_SCREEN, 2, &img2, earlier, |_, _, _| true)
+        .unwrap();
+}
+
+#[test]
+fn video_limits_atomic_bitrate_cleanup_and_clock_rollback() {
+    let lim = VideoLimitsState::new();
+    let bounds = VideoBounds {
+        width: 1280,
+        height: 720,
+    };
+    lim.set_video_limits(80_000, bounds).unwrap();
+    let snap1 = lim.policy_snapshot();
+    lim.set_video_bitrate_limit(8_000).unwrap();
+    let snap2 = lim.policy_snapshot();
+    assert_eq!(snap2.bounds, bounds);
+    assert_eq!(snap2.bounds_revision, snap1.bounds_revision);
+    assert_eq!(snap2.revision, snap1.revision + 1);
+
+    // Exhaust 1000-byte burst at t0.
+    let t0 = Time::from_unix(1_700_000_000, 0);
+    assert!(lim.allow_video_packet("c1", true, 1000, t0));
+    assert!(!lim.allow_video_packet("c1", true, 100, t0));
+
+    // Backwards wall-clock jump re-anchors timestamp so subsequent forward ticks refill.
+    let jumped = t0.add(-60 * SECOND);
+    assert!(!lim.allow_video_packet("c1", true, 100, jumped));
+    assert!(lim.allow_video_packet("c1", true, 500, jumped.add(500 * MILLISECOND)));
+
+    // remove_client deletes budget so reconnecting client starts with full burst.
+    assert!(!lim.allow_video_packet("c1", true, 1000, jumped.add(500 * MILLISECOND)));
+    lim.remove_client("c1");
+    assert!(lim.allow_video_packet("c1", true, 1000, jumped.add(500 * MILLISECOND)));
+
+    // VideoReceiverRecoveryState handles backwards wall-clock jumps gracefully.
+    let mut rec = VideoReceiverRecoveryState::new();
+    assert!(rec.try_begin(t0).is_ok());
+    assert!(rec.try_begin(t0.add(-5 * SECOND)).is_ok());
+    assert_eq!(
+        rec.try_begin(t0.add(-5 * SECOND + MILLISECOND)),
+        Err(ReceiverRecoveryError::LimitReached)
+    );
+}
+
+#[test]
+fn video_ingress_dispatch_concurrent_finish_blocks_all_callers() {
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let finished_emit = Arc::new(AtomicBool::new(false));
+
+    let entered_c = Arc::clone(&entered);
+    let release_c = Arc::clone(&release);
+    let finished_c = Arc::clone(&finished_emit);
+
+    let d = Arc::new(VideoIngressDispatch::new(
+        Arc::new(|| true),
+        Arc::new(move |_, _, _, _| {
+            {
+                let mut e = entered_c.0.lock().unwrap();
+                *e = true;
+                entered_c.1.notify_all();
+            }
+            let mut r = release_c.0.lock().unwrap();
+            while !*r {
+                r = release_c.1.wait(r).unwrap();
+            }
+            finished_c.store(true, Ordering::SeqCst);
+        }),
+    ));
+    let cap = RtpCodecCapability {
+        mime_type: MIME_TYPE_VP8.to_owned(),
+        clock_rate: 90_000,
+        ..RtpCodecCapability::default()
+    };
+    let pkt = RtpPacket {
+        header: RtpHeader {
+            version: 2,
+            ssrc: 1,
+            sequence_number: 1,
+            ..RtpHeader::default()
+        },
+        payload: vec![1, 2, 3],
+        padding_size: 0,
+    };
+    assert!(d.enqueue(&pkt, &cap));
+    {
+        let mut e = entered.0.lock().unwrap();
+        while !*e {
+            e = entered.1.wait(e).unwrap();
+        }
+    }
+
+    let returned = Arc::new(AtomicUsize::new(0));
+    let d1 = Arc::clone(&d);
+    let r1 = Arc::clone(&returned);
+    let h1 = thread::spawn(move || {
+        d1.finish(true);
+        assert!(r1.load(Ordering::SeqCst) <= 2);
+        r1.fetch_add(1, Ordering::SeqCst);
+    });
+    let d2 = Arc::clone(&d);
+    let r2 = Arc::clone(&returned);
+    let h2 = thread::spawn(move || {
+        d2.finish(false);
+        r2.fetch_add(1, Ordering::SeqCst);
+    });
+
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        returned.load(Ordering::SeqCst),
+        0,
+        "neither finish() caller may return before worker exits"
+    );
+
+    {
+        let mut r = release.0.lock().unwrap();
+        *r = true;
+        release.1.notify_all();
+    }
+    h1.join().unwrap();
+    h2.join().unwrap();
+    assert!(finished_emit.load(Ordering::SeqCst));
+    assert_eq!(returned.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn gated_media_scope_holds_watch_lock_and_propagates_try_busy() {
+    let echo = EchoScope::new();
+    let wt = WhisperScopeTable::new();
+    let watch_lock = RwLock::new(true);
+    let delivery = MediaDelivery {
+        sender_id: "pub".to_owned(),
+        recipient_id: "sub".to_owned(),
+        slot: SLOT_CAM.to_owned(),
+        ..MediaDelivery::default()
+    };
+
+    // 1. Watch read lock is held across write().
+    let mut ran = false;
+    let (busy, res) = gated_media_scope(
+        &echo,
+        &wt,
+        |_, mode, write| {
+            let guard = match mode {
+                MediaScopeMode::Wait => watch_lock.read().unwrap(),
+                MediaScopeMode::Try => match watch_lock.try_read() {
+                    Ok(g) => g,
+                    Err(_) => return (true, Ok(())),
+                },
+            };
+            if !*guard {
+                return (false, Ok(()));
+            }
+            (false, write())
+        },
+        &delivery,
+        MediaScopeMode::Try,
+        || {
+            assert!(
+                watch_lock.try_write().is_err(),
+                "watch read lock must remain held across write()"
+            );
+            ran = true;
+            Ok(())
+        },
+    );
+    assert!(!busy && res.is_ok() && ran);
+
+    // 2. Under MediaScopeMode::Try, watch lock contention returns busy = true.
+    let _write_held = watch_lock.write().unwrap();
+    ran = false;
+    let (busy, res) = gated_media_scope(
+        &echo,
+        &wt,
+        |_, mode, write| {
+            let guard = match mode {
+                MediaScopeMode::Wait => watch_lock.read().unwrap(),
+                MediaScopeMode::Try => match watch_lock.try_read() {
+                    Ok(g) => g,
+                    Err(_) => return (true, Ok(())),
+                },
+            };
+            if !*guard {
+                return (false, Ok(()));
+            }
+            (false, write())
+        },
+        &delivery,
+        MediaScopeMode::Try,
+        || {
+            ran = true;
+            Ok(())
+        },
+    );
+    assert!(busy && res.is_ok() && !ran);
+}
+
+#[test]
+fn unix_milli_far_dates_and_empty_ufrag_rejected() {
+    // L1: Year 2500 (~16.7 billion seconds after 1970) would overflow i64 unix_nano,
+    // but unix_milli computes exact milliseconds without overflow.
+    let far = Time::from_unix(16_725_225_600, 456_789_000);
+    assert_eq!(unix_milli(far), 16_725_225_600_456);
+
+    // L3: evaluate_stream_route rejects empty local_ufrag or remote_ufrag.
+    let local = validate_stream_route_candidate(1, "198.51.100.1", 5000, "udp", "host").unwrap();
+    let remote = validate_stream_route_candidate(1, "203.0.113.2", 6000, "udp", "srflx").unwrap();
+    let req = StreamRouteRequest {
+        publisher_id: "pub".to_owned(),
+        slot: SLOT_SCREEN.to_owned(),
+        generation: 1,
+        ssrc: 77,
+        route_token: String::new(),
+    };
+    let empty_local = SelectedStreamRoute {
+        peer_id: "pc-1".to_owned(),
+        local_ufrag: String::new(),
+        remote_ufrag: "ru".to_owned(),
+        local: local.clone(),
+        remote: remote.clone(),
+    };
+    assert_eq!(
+        evaluate_stream_route(&req, 1, "f", 1000, far, || Ok(empty_local.clone())),
+        Err(StreamRouteUnavailableError)
+    );
+    let empty_remote = SelectedStreamRoute {
+        peer_id: "pc-1".to_owned(),
+        local_ufrag: "lu".to_owned(),
+        remote_ufrag: String::new(),
+        local,
+        remote,
+    };
+    assert_eq!(
+        evaluate_stream_route(&req, 1, "f", 1000, far, || Ok(empty_remote.clone())),
+        Err(StreamRouteUnavailableError)
+    );
 }

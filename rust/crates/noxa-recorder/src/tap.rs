@@ -5,7 +5,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 
 use noxa_webrtc::{MediaWriteError, RtcpGoodbye, RtpHeader, RtpPacket, TrackWriter};
@@ -126,6 +126,7 @@ struct RingState {
     write_errors: u64,
     closed: bool,
     aborted: bool,
+    exited: bool,
 }
 
 struct BufferedShared {
@@ -134,12 +135,26 @@ struct BufferedShared {
     max_items: usize,
     state: Mutex<RingState>,
     wake: Condvar,
+    done: Condvar,
+}
+
+struct BufferedWorkerExitGuard {
+    shared: Arc<BufferedShared>,
+}
+
+impl Drop for BufferedWorkerExitGuard {
+    fn drop(&mut self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.exited = true;
+        self.shared.done.notify_all();
+    }
 }
 
 /// Bounded asynchronous RTP writer used for video recording (`tap.go:BufferedTap`).
 pub struct BufferedTap {
     shared: Arc<BufferedShared>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    worker_id: ThreadId,
 }
 
 impl BufferedTap {
@@ -164,11 +179,16 @@ impl BufferedTap {
                 write_errors: 0,
                 closed: false,
                 aborted: false,
+                exited: false,
             }),
             wake: Condvar::new(),
+            done: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let handle = thread::spawn(move || {
+            let _exit_guard = BufferedWorkerExitGuard {
+                shared: Arc::clone(&worker_shared),
+            };
             loop {
                 let raw = {
                     let mut st = worker_shared
@@ -177,7 +197,7 @@ impl BufferedTap {
                         .unwrap_or_else(|e| e.into_inner());
                     loop {
                         if st.aborted {
-                            st.queue.clear();
+                            st.queue = VecDeque::new();
                             st.queued = 0;
                             return;
                         }
@@ -213,9 +233,11 @@ impl BufferedTap {
                 }
             }
         });
+        let worker_id = handle.thread().id();
         Ok(Self {
             shared,
             worker: Mutex::new(Some(handle)),
+            worker_id,
         })
     }
 
@@ -270,6 +292,19 @@ impl BufferedTap {
             .queued
     }
 
+    fn wait_worker_exit(&self) {
+        if thread::current().id() == self.worker_id {
+            return;
+        }
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.exited {
+            st = self.shared.done.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     /// Flushes queued packets, stops the worker thread, and closes the UDP
     /// socket (`BufferedTap.Close`).
     pub fn close(&self) -> Result<(), RecorderError> {
@@ -278,9 +313,7 @@ impl BufferedTap {
             st.closed = true;
             self.shared.wake.notify_all();
         }
-        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
-        }
+        self.wait_worker_exit();
         self.shared.tap.close()
     }
 
@@ -291,16 +324,14 @@ impl BufferedTap {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
             st.aborted = true;
-            st.queue.clear();
+            st.queue = VecDeque::new();
             st.queued = 0;
             self.shared.wake.notify_all();
         }
         let err = self.shared.tap.close();
-        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
-        }
+        self.wait_worker_exit();
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.queue.clear();
+        st.queue = VecDeque::new();
         st.queued = 0;
         err
     }

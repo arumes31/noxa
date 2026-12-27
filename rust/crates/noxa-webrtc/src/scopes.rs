@@ -327,17 +327,23 @@ impl WhisperScopeTable {
 }
 
 /// Evaluates echo, whisper, optional watch, and `source_live` gates together
-/// (`echo_scope.go:gatedMediaScope`).
+/// (`echo_scope.go:gatedMediaScope`). `watch_gate` holds any watch read lock
+/// across `write` (matching [`EchoScope::gated`] and [`WhisperScopeTable::gated`])
+/// and may return `(true, Ok(()))` under [`MediaScopeMode::Try`] when contended.
 pub fn gated_media_scope<W, F>(
     echo: &EchoScope,
     whisper: &WhisperScopeTable,
-    watch_allowed: W,
+    watch_gate: W,
     delivery: &MediaDelivery,
     mode: MediaScopeMode,
     write: F,
 ) -> (bool, Result<(), MediaWriteError>)
 where
-    W: FnOnce(&MediaDelivery) -> bool,
+    W: FnOnce(
+        &MediaDelivery,
+        MediaScopeMode,
+        &mut dyn FnMut() -> Result<(), MediaWriteError>,
+    ) -> (bool, Result<(), MediaWriteError>),
     F: FnOnce() -> Result<(), MediaWriteError>,
 {
     let echo_guard = match mode {
@@ -365,15 +371,23 @@ where
     } else {
         None
     };
-    if !delivery.tap && !watch_slot(&delivery.slot).is_empty() && !watch_allowed(delivery) {
-        return (false, Ok(()));
+    let mut write_opt = Some(write);
+    let mut run_write = || -> Result<(), MediaWriteError> {
+        if let Some(ref live) = delivery.source_live
+            && !live.load(Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        if let Some(w) = write_opt.take() {
+            w()
+        } else {
+            Ok(())
+        }
+    };
+    if !delivery.tap && !watch_slot(&delivery.slot).is_empty() {
+        return watch_gate(delivery, mode, &mut run_write);
     }
-    if let Some(ref live) = delivery.source_live
-        && !live.load(Ordering::Relaxed)
-    {
-        return (false, Ok(()));
-    }
-    (false, write())
+    (false, run_write())
 }
 
 /// Counts output tracks whose `"<stream_id> <track_id>"` MSID is absent from

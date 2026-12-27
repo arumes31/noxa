@@ -50,6 +50,12 @@ pub fn now_time() -> Time {
     }
 }
 
+/// Converts a Go-compatible [`Time`] to Unix milliseconds without `i64`
+/// nanosecond overflow outside years 1678..2262.
+pub fn unix_milli(t: Time) -> i64 {
+    t.unix() * 1000 + i64::from(t.nanosecond()) / 1_000_000
+}
+
 /// Errors produced when mutating or marshaling/unmarshaling RTP packets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtpError {
@@ -142,7 +148,7 @@ impl RtpHeader {
                     if id == 0 || id > 14 {
                         return Err(RtpError::InvalidExtensionId);
                     }
-                    if payload.len() > 16 {
+                    if !(1..=16).contains(&payload.len()) {
                         return Err(RtpError::ExtensionTooLarge);
                     }
                 }
@@ -168,7 +174,7 @@ impl RtpHeader {
             Ok(())
         } else {
             self.extension = true;
-            if payload.len() <= 16 && (1..=14).contains(&id) {
+            if (1..=16).contains(&payload.len()) && (1..=14).contains(&id) {
                 self.extension_profile = EXTENSION_PROFILE_ONE_BYTE;
             } else if id >= 1 && payload.len() <= 255 {
                 self.extension_profile = EXTENSION_PROFILE_TWO_BYTE;
@@ -252,7 +258,8 @@ impl RtpHeader {
             while (buf.len() - payload_start) % 4 != 0 {
                 buf.push(0);
             }
-            let words = ((buf.len() - payload_start) / 4) as u16;
+            let words = u16::try_from((buf.len() - payload_start) / 4)
+                .map_err(|_| RtpError::ExtensionTooLarge)?;
             buf[ext_len_pos..ext_len_pos + 2].copy_from_slice(&words.to_be_bytes());
         }
         Ok(buf)
@@ -310,6 +317,9 @@ impl RtpHeader {
                             continue;
                         }
                         let id = ext_data[i] >> 4;
+                        if id == 0 {
+                            return Err(RtpError::InvalidExtension);
+                        }
                         if id == 15 {
                             break;
                         }

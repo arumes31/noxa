@@ -469,10 +469,12 @@ impl ChannelCapture {
             result: None,
             registered: false,
             ready_sent: false,
+            stop_startup_cancellation: Some(stop_startup_cancellation),
+            cleaned_up: false,
         };
 
-        state.execute(stop_startup_cancellation);
-        state.cleanup();
+        state.execute();
+        // `WorkerState::drop` runs `cleanup()` on both normal return and panic unwind.
     }
 }
 
@@ -528,10 +530,18 @@ struct WorkerState {
     result: Option<RecorderError>,
     registered: bool,
     ready_sent: bool,
+    stop_startup_cancellation: Option<Box<dyn FnOnce() -> bool + Send>>,
+    cleaned_up: bool,
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 impl WorkerState {
-    fn execute(&mut self, stop_startup_cancellation: Box<dyn FnOnce() -> bool + Send>) {
+    fn execute(&mut self) {
         let dir = match abs_clean_path(Path::new(&self.capture.owner.processes.cfg.dir)) {
             Ok(p) => p,
             Err(e) => {
@@ -606,7 +616,8 @@ impl WorkerState {
             Some(writer_arc),
         );
         self.registered = true;
-        if !stop_startup_cancellation() || self.capture.cancel.is_cancelled() {
+        let disarmed = self.stop_startup_cancellation.take().is_some_and(|f| f());
+        if !disarmed || self.capture.cancel.is_cancelled() {
             self.result = Some(RecorderError::sentinel(ErrorKind::Canceled));
             return;
         }
@@ -725,6 +736,16 @@ impl WorkerState {
     }
 
     fn cleanup(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        if let Some(disarm) = self.stop_startup_cancellation.take() {
+            let _ = disarm();
+        }
+        if std::thread::panicking() && self.result.is_none() {
+            self.result = Some(RecorderError::other("channel recording worker panicked"));
+        }
         self.capture.stop();
         let removed_sig = Signal::new();
         if self.registered {
@@ -959,7 +980,6 @@ impl WorkerState {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id);
 
-            let track_index = self.manifest.tracks.len();
             let base_track = CaptureTrack {
                 publisher: d.sender_id.clone(),
                 slot: d.slot.clone(),
@@ -970,14 +990,20 @@ impl WorkerState {
                 start_ms: entry.at.sub(self.started) / MILLISECOND,
                 end_ms: 0,
             };
-            self.manifest.tracks.push(base_track);
 
+            let mut reserved = false;
             let start_res = {
                 let root_ref = self.root.as_ref();
                 let manifest_ref = &mut self.manifest;
                 let manifest_name = &self.manifest_name;
+                let mut pending_track = Some(base_track);
                 let mut reserve_cb = |output_name: &str| -> Result<(), RecorderError> {
-                    manifest_ref.tracks[track_index].file = output_name.to_owned();
+                    let mut track = pending_track
+                        .take()
+                        .ok_or_else(|| RecorderError::other("duplicate track reservation"))?;
+                    track.file = output_name.to_owned();
+                    manifest_ref.tracks.push(track);
+                    reserved = true;
                     write_manifest_parts(root_ref, manifest_name, manifest_ref)
                 };
                 self.capture.owner.processes.start_internal(
@@ -992,6 +1018,7 @@ impl WorkerState {
 
             match start_res {
                 Ok(session) => {
+                    let track_index = self.manifest.tracks.len() - 1;
                     let handle = session.handle.expect("process recorder session has handle");
                     self.children.insert(
                         source.clone(),
@@ -1009,7 +1036,9 @@ impl WorkerState {
                     );
                 }
                 Err(err) => {
-                    self.manifest.tracks[track_index].file.clear();
+                    if reserved {
+                        let _ = self.manifest.tracks.pop();
+                    }
                     if err.is(ErrorKind::Capacity) {
                         self.capture
                             .owned_ids

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use noxa_gocompat_time::Time;
 use serde::{Deserialize, Serialize};
 
-use crate::rtp::{MICROSECOND, MILLISECOND, MINUTE, RtpHeader, SECOND, TIMING_TRANSPORT_URI};
+use crate::rtp::{
+    MICROSECOND, MILLISECOND, MINUTE, RtpHeader, SECOND, TIMING_TRANSPORT_URI, unix_milli,
+};
 
 /// Maximum recording duration of an upstream timing capture (`upstream_timing_diagnostic.go`).
 pub const UPSTREAM_TIMING_DURATION: i64 = 60 * SECOND;
@@ -26,10 +28,6 @@ pub const UPSTREAM_READ_STAGE_THRESHOLD: i64 = 20 * MILLISECOND;
 pub const UPSTREAM_READ_STAGE_ROWS: usize = 2048;
 /// Reserved byte budget for read-stage instrumentation.
 pub const UPSTREAM_READ_STAGE_BUDGET: usize = UPSTREAM_READ_STAGE_ROWS * 128 + 1024;
-
-fn unix_milli(t: Time) -> i64 {
-    t.unix() * 1000 + i64::from(t.nanosecond()) / 1_000_000
-}
 
 fn duration_micros(ns: i64) -> i64 {
     ns / MICROSECOND
@@ -528,7 +526,7 @@ impl UpstreamTimingSession {
     pub fn record_route_end(&self, matches: bool, now: Time) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.route_end = Some(matches);
-        inner.route_end_at = Some(now.unix_nano() / MILLISECOND);
+        inner.route_end_at = Some(unix_milli(now));
     }
 
     /// Stops recording with `reason` at `now` if not already stopped.

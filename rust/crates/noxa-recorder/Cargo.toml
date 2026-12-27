@@ -12,12 +12,16 @@ cap-std = "4"
 getrandom = "0.4"
 noxa-gocompat-time = { path = "../noxa-gocompat-time" }
 noxa-webrtc = { path = "../noxa-webrtc" }
+same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.7", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+command-fds = "0.3"
 
 [lints]
 workspace = true

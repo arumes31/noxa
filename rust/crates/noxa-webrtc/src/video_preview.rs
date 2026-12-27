@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use image::ImageReader;
 use noxa_gocompat_time::Time;
 
-use crate::rtp::{MILLISECOND, SECOND, SLOT_SCREEN};
+use crate::rtp::{SECOND, SLOT_SCREEN, unix_milli};
 use crate::video_watch::PublicationKey;
 
 /// Maximum JPEG preview size in bytes (`video_preview.go:MaxPreviewBytes`).
@@ -49,8 +49,17 @@ impl std::error::Error for VideoPreviewError {}
 
 #[derive(Debug, Clone, Default)]
 struct StoredPreview {
+    generation: u64,
     jpeg: Vec<u8>,
     captured: Time,
+}
+
+fn preview_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PREVIEW_WIDTH);
+    limits.max_image_height = Some(MAX_PREVIEW_HEIGHT);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+    limits
 }
 
 #[derive(Debug, Default)]
@@ -95,6 +104,7 @@ impl VideoPreviewCache {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&last_attempt) = state.budgets.get(publisher)
                 && !last_attempt.is_zero()
+                && now >= last_attempt
                 && now.sub(last_attempt) < PREVIEW_ATTEMPT_INTERVAL
             {
                 return Err(VideoPreviewError::TooFrequent);
@@ -103,7 +113,8 @@ impl VideoPreviewCache {
         }
 
         // Validate JPEG header dimensions and perform full decode outside locks.
-        let reader = ImageReader::with_format(Cursor::new(data), image::ImageFormat::Jpeg);
+        let mut reader = ImageReader::with_format(Cursor::new(data), image::ImageFormat::Jpeg);
+        reader.limits(preview_image_limits());
         let (width, height) = reader
             .into_dimensions()
             .map_err(|_| VideoPreviewError::InvalidDimensions)?;
@@ -111,7 +122,9 @@ impl VideoPreviewCache {
         {
             return Err(VideoPreviewError::InvalidDimensions);
         }
-        ImageReader::with_format(Cursor::new(data), image::ImageFormat::Jpeg)
+        let mut decoder = ImageReader::with_format(Cursor::new(data), image::ImageFormat::Jpeg);
+        decoder.limits(preview_image_limits());
+        decoder
             .decode()
             .map_err(|_| VideoPreviewError::InvalidJpeg)?;
 
@@ -124,7 +137,9 @@ impl VideoPreviewCache {
         };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = state.previews.get(&key)
+            && prev.generation == generation
             && !prev.captured.is_zero()
+            && now >= prev.captured
             && now.sub(prev.captured) < PREVIEW_CAPTURE_INTERVAL
         {
             return Err(VideoPreviewError::TooFrequent);
@@ -132,6 +147,7 @@ impl VideoPreviewCache {
         state.previews.insert(
             key,
             StoredPreview {
+                generation,
                 jpeg: data.to_vec(),
                 captured: now,
             },
@@ -139,8 +155,9 @@ impl VideoPreviewCache {
         Ok(())
     }
 
-    /// Reads the cached preview for `(publisher, slot)` if authorized
-    /// (`VideoPreview`). Returns `Ok(None)` when no preview has been stored yet.
+    /// Reads the cached preview for `(publisher, slot, generation)` if authorized
+    /// (`VideoPreview`). Returns `Ok(None)` when no preview has been stored yet
+    /// for this generation.
     pub fn video_preview(
         &self,
         publisher: &str,
@@ -157,10 +174,9 @@ impl VideoPreviewCache {
         };
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match state.previews.get(&key) {
-            Some(prev) if !prev.captured.is_zero() => Ok(Some((
-                prev.jpeg.clone(),
-                prev.captured.unix_nano() / MILLISECOND,
-            ))),
+            Some(prev) if prev.generation == generation && !prev.captured.is_zero() => {
+                Ok(Some((prev.jpeg.clone(), unix_milli(prev.captured))))
+            }
             _ => Ok(None),
         }
     }
@@ -172,5 +188,12 @@ impl VideoPreviewCache {
             publisher: publisher.to_owned(),
             slot: slot.to_owned(),
         });
+    }
+
+    /// Removes all cached previews and upload-rate budgets for `publisher` on peer disconnect.
+    pub fn remove_publisher(&self, publisher: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.budgets.remove(publisher);
+        state.previews.retain(|k, _| k.publisher != publisher);
     }
 }

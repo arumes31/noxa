@@ -12,12 +12,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use noxa_gocompat_time::Time;
+use noxa_recorder::channel::MAX_CAPTURE_TRACKS;
 use noxa_recorder::recorder::{Signal, StdinWriter, WaitOutcome};
 use noxa_recorder::{
     BufferedTap, CancelToken, CaptureManifest, CaptureTrack, ChannelRecorder, Command, Config,
     ErrorKind, MAX_PRUNE_FILES, Observers, OsCommand, Recorder, RecorderError, RecordingRoot, Tap,
-    TapRouter, build_sdp, build_stream_sdp, default_exec, format_rfc3339_nano_utc,
-    open_recording_root,
+    TapRouter, build_sdp, build_stream_sdp, create_recording_paths, default_exec,
+    format_rfc3339_nano_utc, open_recording_root, parse_rfc3339, secure_recording_output,
+    verify_recording_root,
 };
 use noxa_webrtc::{
     MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaDelivery, MediaWriteError, RtpHeader,
@@ -684,8 +686,23 @@ fn linux_child_traverses_inherited_recording_root_after_rename() {
     cmd.bind_recording_root(&root, &sdp_path, &out_path, sdp_name, out_name)
         .unwrap();
     let bound_args = cmd.args();
-    assert!(bound_args[3].starts_with("/proc/self/fd/"));
-    assert!(bound_args[4].starts_with("/proc/self/fd/"));
+    assert_eq!(bound_args[3], format!("/proc/self/fd/3/{sdp_name}"));
+    assert_eq!(bound_args[4], format!("/proc/self/fd/3/{out_name}"));
+
+    // H1: Unrelated child spawned while bound_root is open in parent must NOT
+    // inherit the recording root FD (parent keeps FD_CLOEXEC set).
+    let probe = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "for f in /proc/self/fd/*; do readlink \"$f\" 2>/dev/null || true; done",
+        ])
+        .output()
+        .unwrap();
+    let probe_out = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        !probe_out.contains(&dir.to_string_lossy().into_owned()),
+        "unrelated child leaked parent recording root fd: {probe_out}"
+    );
 
     let stdin = cmd.stdin_pipe().unwrap();
     cmd.start().unwrap();
@@ -1321,4 +1338,285 @@ fn channel_recorder_rechecks_auth_on_second_commit_before_udp() {
     assert!(done_sig.wait_timeout(Duration::from_secs(2)));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     cr.stop(1).unwrap();
+}
+
+#[test]
+fn channel_capture_capacity_errors_do_not_leak_phantom_tracks() {
+    // H3: Repeated ErrCapacity must not push phantom entries into manifest.tracks.
+    let dir = TempDir::new("cap-phantom");
+    let mut cfg = test_config(dir.path());
+    cfg.max_concurrent = 1;
+    let cr = Arc::new(ChannelRecorder::new(cfg, None));
+    cr.processes().set_exec(Some(Arc::new(|_, _, args| {
+        Some(FakeCommand::auto_exit(
+            args.last().cloned().unwrap_or_default(),
+        ))
+    })));
+    let session = cr
+        .start(&CancelToken::new(), 1, Arc::new(FakeTapRouter::default()))
+        .unwrap();
+    let capture = cr.capture(1).unwrap();
+    let pkt = RtpPacket {
+        header: RtpHeader {
+            version: 2,
+            ssrc: 10,
+            sequence_number: 1,
+            ..RtpHeader::default()
+        },
+        payload: vec![1, 2, 3],
+        padding_size: 0,
+    };
+    // Occupy the single concurrent slot with alice/mic.
+    commit_packet(
+        &capture,
+        &pkt,
+        MediaDelivery {
+            sender_id: "alice".to_owned(),
+            slot: SLOT_MIC.to_owned(),
+            source_epoch: 1,
+            codec: MIME_TYPE_OPUS.to_owned(),
+            ..MediaDelivery::default()
+        },
+    );
+    assert_eq!(cr.processes().session_count(), 1);
+
+    // Send MAX_CAPTURE_TRACKS + 20 distinct publishers that all hit ErrCapacity.
+    for i in 0..(MAX_CAPTURE_TRACKS + 20) {
+        let seen = Signal::new();
+        let seen_c = seen.clone();
+        capture
+            .write_media(
+                &pkt,
+                MediaDelivery {
+                    sender_id: format!("overflow-{i}"),
+                    slot: SLOT_MIC.to_owned(),
+                    source_epoch: 1,
+                    codec: MIME_TYPE_OPUS.to_owned(),
+                    ..MediaDelivery::default()
+                },
+                Arc::new(move |write| {
+                    let res = write();
+                    seen_c.trigger();
+                    res
+                }),
+            )
+            .unwrap();
+        assert!(seen.wait_timeout(Duration::from_secs(2)));
+    }
+
+    // Rotate alice/mic to epoch 2 (finishing epoch 1 and starting a new track).
+    // If phantom tracks had leaked into manifest.tracks, this would fail with
+    // "recording segment limit reached".
+    commit_packet(
+        &capture,
+        &pkt,
+        MediaDelivery {
+            sender_id: "alice".to_owned(),
+            slot: SLOT_MIC.to_owned(),
+            source_epoch: 2,
+            codec: MIME_TYPE_OPUS.to_owned(),
+            ..MediaDelivery::default()
+        },
+    );
+
+    cr.stop(1).unwrap();
+    let raw = fs::read(&session.file_path).unwrap();
+    let manifest: CaptureManifest = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        manifest.error.is_empty(),
+        "unexpected error: {}",
+        manifest.error
+    );
+    assert_eq!(manifest.tracks.len(), 2);
+}
+
+#[test]
+fn cancel_token_callbacks_do_not_leak_on_recorder_and_channel_start() {
+    // H4: Shared CancelToken callback count returns to 0 after start succeeds or fails.
+    let dir = TempDir::new("cancel-leak");
+    let cancel = CancelToken::new();
+    let rec = Arc::new(Recorder::new(test_config(dir.path()), None));
+    rec.set_exec(Some(Arc::new(|_, _, args| {
+        Some(FakeCommand::auto_exit(
+            args.last().cloned().unwrap_or_default(),
+        ))
+    })));
+    let router = Arc::new(FakeTapRouter::default()) as Arc<dyn TapRouter>;
+
+    for ch in 1..=5 {
+        rec.start(&cancel, ch, Arc::clone(&router)).unwrap();
+        assert_eq!(cancel.callback_count(), 0);
+        rec.stop(ch).unwrap();
+    }
+
+    // Pre-launch failure (exec returns None) must also disarm parent callback.
+    rec.set_exec(Some(Arc::new(|_, _, _| None)));
+    assert!(rec.start(&cancel, 99, Arc::clone(&router)).is_err());
+    assert_eq!(cancel.callback_count(), 0);
+
+    // ChannelRecorder success and early failure must both disarm startup callback.
+    let cr = Arc::new(ChannelRecorder::new(test_config(dir.path()), None));
+    cr.start(&cancel, 1, Arc::clone(&router)).unwrap();
+    assert_eq!(cancel.callback_count(), 0);
+    cr.stop(1).unwrap();
+
+    // Early worker failure (CWD rejected as recording root) must disarm callback.
+    let bad_cr = Arc::new(ChannelRecorder::new(
+        test_config(&std::env::current_dir().unwrap()),
+        None,
+    ));
+    assert!(bad_cr.start(&cancel, 2, router).is_err());
+    assert!(wait_until(Duration::from_secs(2), || {
+        cancel.callback_count() == 0
+    }));
+}
+
+#[test]
+fn recorder_and_channel_panic_safety_releases_slots_and_cleans_up() {
+    // H5: Panicking exec callback inside Recorder::start must release the slot,
+    // clean up pre-launch SDP files, and disarm cancel callbacks.
+    let dir = TempDir::new("panic-safety");
+    let mut cfg = test_config(dir.path());
+    cfg.max_concurrent = 1;
+    let rec = Arc::new(Recorder::new(cfg, None));
+    rec.set_exec(Some(Arc::new(|_, _, _| {
+        panic!("simulated exec panic");
+    })));
+    let cancel = CancelToken::new();
+    let router = Arc::new(FakeTapRouter::default()) as Arc<dyn TapRouter>;
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = rec.start(&cancel, 1, Arc::clone(&router));
+    }));
+    assert!(panicked.is_err());
+    assert!(!rec.has_start_reservation(1));
+    assert!(rec.wait_starts_drained(Duration::from_secs(1)));
+    assert_eq!(rec.session_count(), 0);
+    assert_eq!(cancel.callback_count(), 0);
+    assert_eq!(
+        fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "no orphan sdp file may remain after panic"
+    );
+
+    // Slot was freed: a subsequent start on channel 1 succeeds!
+    rec.set_exec(Some(Arc::new(|_, _, args| {
+        Some(FakeCommand::auto_exit(
+            args.last().cloned().unwrap_or_default(),
+        ))
+    })));
+    rec.start(&cancel, 1, Arc::clone(&router)).unwrap();
+    rec.stop(1).unwrap();
+
+    // H5: Panicking router.add_tap in ChannelRecorder worker triggers RAII cleanup
+    // so start() returns an error promptly instead of hanging and frees the channel.
+    struct PanickingRouter;
+    impl TapRouter for PanickingRouter {
+        fn add_tap(
+            &self,
+            _: i64,
+            _: &str,
+            _: Option<Arc<dyn TrackWriter>>,
+            _: Option<Arc<dyn TrackWriter>>,
+        ) {
+            panic!("simulated router panic");
+        }
+        fn remove_tap(&self, _: &str) {}
+    }
+
+    let cr = Arc::new(ChannelRecorder::new(test_config(dir.path()), None));
+    let t0 = Instant::now();
+    let err = cr
+        .start(&cancel, 7, Arc::new(PanickingRouter))
+        .err()
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(err.to_string().contains("panicked"));
+    assert!(wait_until(Duration::from_secs(2), || cr.session_count() == 0));
+    assert_eq!(cancel.callback_count(), 0);
+
+    // Channel 7 is unwedged and can be started again cleanly.
+    cr.start(&cancel, 7, router).unwrap();
+    cr.stop(7).unwrap();
+}
+
+#[test]
+fn buffered_tap_concurrent_close_and_abort_block_until_worker_exits() {
+    // M3: Concurrent close() and abort() both block until worker has exited.
+    let listener = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = i32::from(listener.local_addr().unwrap().port());
+    let tap = Arc::new(BufferedTap::new(port, 64 * 1024).unwrap());
+    let pkt = RtpPacket {
+        header: RtpHeader {
+            version: 2,
+            payload_type: 96,
+            sequence_number: 1,
+            ssrc: 77,
+            ..RtpHeader::default()
+        },
+        payload: vec![0xaa; 500],
+        padding_size: 0,
+    };
+    for _ in 0..32 {
+        tap.write_rtp(&pkt).unwrap();
+    }
+    let t1 = Arc::clone(&tap);
+    let t2 = Arc::clone(&tap);
+    let h1 = thread::spawn(move || t1.close());
+    let h2 = thread::spawn(move || t2.abort());
+    h1.join().unwrap().unwrap();
+    h2.join().unwrap().unwrap();
+    assert!(tap.tap().is_closed());
+    assert_eq!(tap.queued_bytes(), 0);
+}
+
+#[test]
+fn recording_root_format_validation_and_toctou_checks() {
+    // L5 + H2: create_recording_paths validates format; verify_recording_root detects swaps;
+    // secure_recording_output rejects symlinks.
+    let dir = TempDir::new("fmt-toctou");
+    let root = open_recording_root(dir.path()).unwrap();
+    let now = now_time();
+
+    for bad_fmt in ["mkv", "../evil", "", "webm/../../x"] {
+        let err = create_recording_paths(&root, dir.path(), 1, now, bad_fmt, "v=0\n").unwrap_err();
+        assert!(
+            err.is(ErrorKind::InvalidConfig),
+            "format {bad_fmt:?}: {err}"
+        );
+    }
+    let created = create_recording_paths(&root, dir.path(), 1, now, "webm", "v=0\n").unwrap();
+    assert!(created.sdp_path.exists());
+    assert!(verify_recording_root(dir.path(), &root).is_ok());
+
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("real.txt");
+        fs::write(&target, b"ok").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("sym.webm")).unwrap();
+        assert!(secure_recording_output(&root, "sym.webm").is_err());
+        assert!(secure_recording_output(&root, "real.txt").is_ok());
+    }
+    root.close().unwrap();
+}
+
+#[test]
+fn rfc3339_strict_parsing_and_far_timestamps() {
+    // L1 + L2: Year 2500 round-trips without unix_nano overflow; strict T/Z and ASCII digits.
+    let far = Time::from_unix(16_725_225_600, 123_456_789);
+    let formatted = format_rfc3339_nano_utc(far);
+    assert_eq!(formatted, "2500-01-01T00:00:00.123456789Z");
+    assert_eq!(parse_rfc3339(&formatted), Some(far));
+
+    // Reject lowercase t/z and signed numeric fields.
+    for bad in [
+        "2026-08-07t12:00:00Z",
+        "2026-08-07T12:00:00z",
+        "+202-08-07T12:00:00Z",
+        "2026-+8-07T12:00:00Z",
+        "2026-08-07T12:00:00++1:00",
+        "2026-08-07T12:00:00+01:+0",
+    ] {
+        assert_eq!(parse_rfc3339(bad), None, "should reject {bad:?}");
+    }
 }

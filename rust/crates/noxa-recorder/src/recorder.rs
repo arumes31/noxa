@@ -16,7 +16,7 @@ use noxa_webrtc::{TrackWriter, now_time};
 
 use crate::recording_root::{
     RecordingRoot, abs_clean_path, cleanup_failed_recording_files, create_recording_paths,
-    open_recording_root, same_file_meta, secure_recording_output, verify_recording_root,
+    open_recording_root, same_recording_root, secure_recording_output, verify_recording_root,
 };
 use crate::tap::{BufferedTap, Tap};
 use crate::{CancelToken, ErrorKind, RecorderError};
@@ -365,6 +365,11 @@ fn replace_command_arg(args: &mut [String], old_value: &str, new_value: &str) ->
     found
 }
 
+/// Child file descriptor mapped to the retained recording root on Linux
+/// (matching Go's `ExtraFiles[0]` -> fd 3).
+#[cfg(target_os = "linux")]
+const RECORDING_ROOT_CHILD_FD: i32 = 3;
+
 impl Command for OsCommand {
     fn bind_recording_root(
         &self,
@@ -386,14 +391,12 @@ impl Command for OsCommand {
         }
         #[cfg(target_os = "linux")]
         {
-            use std::os::fd::AsRawFd;
+            // Keep FD_CLOEXEC set in the parent; `command-fds` dups this handle
+            // onto child fd 3 post-fork so unrelated children never inherit it
+            // and fd 0/1/2 collisions cannot occur.
             let dir_file = root.open_dot_std()?;
-            rustix::io::fcntl_setfd(&dir_file, rustix::io::FdFlags::empty()).map_err(|e| {
-                RecorderError::other(format!("clearing cloexec on recording root fd: {e}"))
-            })?;
-            let fd = dir_file.as_raw_fd();
-            let stable_sdp = format!("/proc/self/fd/{fd}/{sdp_name}");
-            let stable_out = format!("/proc/self/fd/{fd}/{output_name}");
+            let stable_sdp = format!("/proc/self/fd/{RECORDING_ROOT_CHILD_FD}/{sdp_name}");
+            let stable_out = format!("/proc/self/fd/{RECORDING_ROOT_CHILD_FD}/{output_name}");
             let sdp_str = sdp_path.to_string_lossy();
             let out_str = output_path.to_string_lossy();
 
@@ -450,6 +453,15 @@ impl Command for OsCommand {
             .stderr(Stdio::piped());
         for (k, v) in &inner.env {
             cmd.env(k, v);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(bound_root) = inner.bound_root.take() {
+            use command_fds::{CommandFdExt, FdMapping};
+            cmd.fd_mappings(vec![FdMapping {
+                parent_fd: bound_root.into(),
+                child_fd: RECORDING_ROOT_CHILD_FD,
+            }])
+            .map_err(|e| RecorderError::other(format!("mapping recording root fd: {e}")))?;
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -593,11 +605,14 @@ impl ProcessWait {
     }
 }
 
+type CancelDisarmFn = Box<dyn FnOnce() -> bool + Send>;
+
 pub(crate) struct StartReservation {
     pub(crate) cancel: CancelToken,
     pub(crate) done: Signal,
     pub(crate) process_done: Mutex<Option<Signal>>,
     pub(crate) published: Mutex<Option<Arc<SessionHandle>>>,
+    parent_disarm: Mutex<Option<CancelDisarmFn>>,
     cleanup_err: Mutex<Option<RecorderError>>,
     finish_once: Once,
 }
@@ -606,12 +621,13 @@ impl StartReservation {
     pub(crate) fn new(parent: &CancelToken) -> Arc<Self> {
         let cancel = CancelToken::new();
         let child = cancel.clone();
-        let _ = parent.after_cancel(move || child.cancel());
+        let parent_disarm = parent.after_cancel(move || child.cancel());
         Arc::new(Self {
             cancel,
             done: Signal::new(),
             process_done: Mutex::new(None),
             published: Mutex::new(None),
+            parent_disarm: Mutex::new(Some(parent_disarm)),
             cleanup_err: Mutex::new(None),
             finish_once: Once::new(),
         })
@@ -619,6 +635,14 @@ impl StartReservation {
 
     pub(crate) fn finish(&self) {
         self.finish_once.call_once(|| {
+            if let Some(disarm) = self
+                .parent_disarm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = disarm();
+            }
             self.cancel.cancel();
             self.done.trigger();
         });
@@ -641,6 +665,185 @@ impl StartReservation {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+impl Drop for StartReservation {
+    fn drop(&mut self) {
+        if let Some(disarm) = self
+            .parent_disarm
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = disarm();
+        }
+    }
+}
+
+/// RAII guard that disarms a `CancelToken::after_cancel` callback on drop unless
+/// explicitly disarmed earlier.
+struct CancelDisarmGuard {
+    disarm: Option<CancelDisarmFn>,
+}
+
+impl CancelDisarmGuard {
+    fn new(disarm: CancelDisarmFn) -> Self {
+        Self {
+            disarm: Some(disarm),
+        }
+    }
+
+    fn disarm(&mut self) -> bool {
+        self.disarm.take().is_some_and(|f| f())
+    }
+}
+
+impl Drop for CancelDisarmGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.disarm.take() {
+            let _ = f();
+        }
+    }
+}
+
+/// RAII guard releasing an in-flight channel start slot on early return or panic
+/// unless disarmed on ownership handoff.
+struct StartSlotGuard<'a> {
+    state: &'a Arc<(Mutex<RecorderState>, Condvar)>,
+    channel_id: i64,
+    reservation: Arc<StartReservation>,
+    armed: bool,
+}
+
+impl<'a> StartSlotGuard<'a> {
+    fn new(
+        state: &'a Arc<(Mutex<RecorderState>, Condvar)>,
+        channel_id: i64,
+        reservation: Arc<StartReservation>,
+    ) -> Self {
+        Self {
+            state,
+            channel_id,
+            reservation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartSlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            release_start(self.state, self.channel_id, &self.reservation);
+        }
+    }
+}
+
+/// RAII guard cleaning up pre-launch recording root, created SDP/output files,
+/// cancellation token, and unstarted command on early return or panic.
+struct PreLaunchRootGuard {
+    root: Arc<RecordingRoot>,
+    created_files: Option<(String, String)>,
+    process_cancel: Option<CancelToken>,
+    cmd: Option<Arc<dyn Command>>,
+    armed: bool,
+}
+
+impl PreLaunchRootGuard {
+    fn new(root: Arc<RecordingRoot>) -> Self {
+        Self {
+            root,
+            created_files: None,
+            process_cancel: None,
+            cmd: None,
+            armed: true,
+        }
+    }
+
+    fn set_created_files(&mut self, sdp_name: String, output_name: String) {
+        self.created_files = Some((sdp_name, output_name));
+    }
+
+    fn set_process_cancel(&mut self, cancel: CancelToken) {
+        self.process_cancel = Some(cancel);
+    }
+
+    fn set_cmd(&mut self, cmd: Arc<dyn Command>) {
+        self.cmd = Some(cmd);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.cmd = None;
+        self.process_cancel = None;
+    }
+
+    fn cleanup_with_cause(&mut self, cause: RecorderError) -> RecorderError {
+        self.armed = false;
+        if let Some(cancel) = self.process_cancel.take() {
+            cancel.cancel();
+        }
+        let cmd_err = self.cmd.take().and_then(|c| c.close_before_start().err());
+        let file_err = self
+            .created_files
+            .take()
+            .and_then(|(sdp, out)| cleanup_failed_recording_files(&self.root, &sdp, &out).err());
+        let close_err = self.root.close().err();
+        RecorderError::join([Some(cause), cmd_err, file_err, close_err]).unwrap()
+    }
+}
+
+impl Drop for PreLaunchRootGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(cancel) = self.process_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cmd) = self.cmd.take() {
+            let _ = cmd.close_before_start();
+        }
+        if let Some((sdp, out)) = self.created_files.take() {
+            let _ = cleanup_failed_recording_files(&self.root, &sdp, &out);
+        }
+        let _ = self.root.close();
+    }
+}
+
+/// RAII guard for the post-launch startup window before atomic handoff: if a
+/// panic unwinds before handoff, kills the launched subprocess, closes stdin,
+/// removes partial artifacts, and closes the root.
+struct PostLaunchGuard {
+    cmd: Arc<dyn Command>,
+    stdin: Arc<dyn StdinWriter>,
+    process_cancel: CancelToken,
+    root: Arc<RecordingRoot>,
+    sdp_name: String,
+    output_name: String,
+    armed: bool,
+}
+
+impl PostLaunchGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PostLaunchGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.process_cancel.cancel();
+        let _ = self.stdin.close();
+        let _ = self.cmd.kill();
+        let _ = cleanup_failed_recording_files(&self.root, &self.sdp_name, &self.output_name);
+        let _ = self.root.close();
     }
 }
 
@@ -1094,92 +1297,46 @@ impl Recorder {
             reservation
         };
 
-        let release_guard = |transferred: bool| {
-            if !transferred {
-                release_start(&self.state, channel_id, &start_state);
-            }
-        };
+        let mut slot_guard = StartSlotGuard::new(&self.state, channel_id, Arc::clone(&start_state));
 
-        let root = match open_recording_root(&recording_dir) {
-            Ok(r) => Arc::new(r),
-            Err(e) => {
-                release_guard(false);
-                return Err(e);
-            }
-        };
+        let root = Arc::new(open_recording_root(&recording_dir)?);
+        let mut root_guard = PreLaunchRootGuard::new(Arc::clone(&root));
 
-        if let Some(exp) = expected_root {
-            let check = (|| -> Result<(), RecorderError> {
-                let expected = exp.stat_dot()?;
-                let actual = root.stat_dot()?;
-                if !same_file_meta(&expected, &actual) {
-                    return Err(RecorderError::other(
-                        "recording directory changed during channel session",
-                    ));
-                }
-                Ok(())
-            })();
-            if let Err(e) = check {
-                let _ = root.close();
-                release_guard(false);
-                return Err(e);
-            }
+        if let Some(exp) = expected_root
+            && !same_recording_root(exp, &root)?
+        {
+            return Err(RecorderError::other(
+                "recording directory changed during channel session",
+            ));
         }
 
         let audio_port = if kind != "video" {
-            match free_udp_port_avoiding(0) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = root.close();
-                    release_guard(false);
-                    return Err(RecorderError::wrap("allocating audio port", e));
-                }
-            }
+            free_udp_port_avoiding(0)
+                .map_err(|e| RecorderError::wrap("allocating audio port", e))?
         } else {
             0
         };
         let video_port = if kind != "audio" {
-            match free_udp_port_avoiding(audio_port) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = root.close();
-                    release_guard(false);
-                    return Err(RecorderError::wrap("allocating video port", e));
-                }
-            }
+            free_udp_port_avoiding(audio_port)
+                .map_err(|e| RecorderError::wrap("allocating video port", e))?
         } else {
             0
         };
 
         let started_at = (self.now.lock().unwrap_or_else(|e| e.into_inner()))();
         let sdp = build_stream_sdp(audio_port, video_port, kind);
-        let created = match create_recording_paths(
+        let created = create_recording_paths(
             &root,
             &recording_dir,
             channel_id,
             started_at,
             &self.cfg.format,
             &sdp,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = root.close();
-                release_guard(false);
-                return Err(e);
-            }
-        };
-
-        let cleanup_pre_launch = |cause: RecorderError| -> RecorderError {
-            let file_err =
-                cleanup_failed_recording_files(&root, &created.sdp_name, &created.output_name)
-                    .err();
-            let close_err = root.close().err();
-            release_guard(false);
-            RecorderError::join([Some(cause), file_err, close_err]).unwrap()
-        };
+        )?;
+        root_guard.set_created_files(created.sdp_name.clone(), created.output_name.clone());
 
         if start_state.cancel.is_cancelled() {
-            return Err(cleanup_pre_launch(self.start_cancellation_error(
+            return Err(root_guard.cleanup_with_cause(self.start_cancellation_error(
                 RecorderError::wrap(
                     "recording startup canceled",
                     RecorderError::sentinel(ErrorKind::Canceled),
@@ -1187,34 +1344,34 @@ impl Recorder {
             )));
         }
         if let Err(e) = verify_recording_root(&recording_dir, &root) {
-            return Err(cleanup_pre_launch(e));
+            return Err(root_guard.cleanup_with_cause(e));
         }
         if let Some(reserve_fn) = reserve
             && let Err(e) = reserve_fn(&created.output_name)
         {
-            return Err(cleanup_pre_launch(e));
+            return Err(root_guard.cleanup_with_cause(e));
         }
 
         let process_cancel = CancelToken::new();
+        root_guard.set_process_cancel(process_cancel.clone());
         let pc_clone = process_cancel.clone();
-        let mut stop_startup_cancellation = Some(start_state.cancel.after_cancel(move || {
-            pc_clone.cancel();
-        }));
+        let mut stop_startup_cancellation =
+            CancelDisarmGuard::new(start_state.cancel.after_cancel(move || {
+                pc_clone.cancel();
+            }));
         let args = self.build_stream_args(
             &created.sdp_path.to_string_lossy(),
             &created.out_path.to_string_lossy(),
             kind,
         );
         let Some(cmd) = exec(&process_cancel, &self.cfg.ffmpeg_path, &args) else {
-            if let Some(stop_fn) = stop_startup_cancellation.take() {
-                let _ = stop_fn();
-            }
-            process_cancel.cancel();
-            return Err(cleanup_pre_launch(RecorderError::with_context(
+            let _ = stop_startup_cancellation.disarm();
+            return Err(root_guard.cleanup_with_cause(RecorderError::with_context(
                 ErrorKind::InvalidConfig,
                 "process launcher returned nil",
             )));
         };
+        root_guard.set_cmd(Arc::clone(&cmd));
 
         if let Err(bind_err) = cmd.bind_recording_root(
             &root,
@@ -1223,48 +1380,40 @@ impl Recorder {
             &created.sdp_name,
             &created.output_name,
         ) {
-            process_cancel.cancel();
-            let close_cmd_err = cmd.close_before_start().err();
-            return Err(cleanup_pre_launch(
-                RecorderError::join([
-                    Some(RecorderError::wrap(
-                        "binding ffmpeg to recording root",
-                        bind_err,
-                    )),
-                    close_cmd_err,
-                ])
-                .unwrap(),
-            ));
+            return Err(root_guard.cleanup_with_cause(RecorderError::wrap(
+                "binding ffmpeg to recording root",
+                bind_err,
+            )));
         }
 
         let stdin = match cmd.stdin_pipe() {
             Ok(s) => s,
             Err(e) => {
-                process_cancel.cancel();
-                let close_cmd_err = cmd.close_before_start().err();
-                return Err(cleanup_pre_launch(
-                    RecorderError::join([
-                        Some(RecorderError::wrap("ffmpeg stdin", e)),
-                        close_cmd_err,
-                    ])
-                    .unwrap(),
-                ));
+                return Err(root_guard.cleanup_with_cause(RecorderError::wrap("ffmpeg stdin", e)));
             }
         };
 
         if let Err(start_err) = cmd.start() {
             let pipe_err = stdin.close().err();
-            let cmd_err = cmd.close_before_start().err();
-            process_cancel.cancel();
-            return Err(cleanup_pre_launch(
+            return Err(root_guard.cleanup_with_cause(
                 RecorderError::join([
                     Some(RecorderError::wrap("starting ffmpeg", start_err)),
                     pipe_err,
-                    cmd_err,
                 ])
                 .unwrap(),
             ));
         }
+
+        root_guard.disarm();
+        let mut post_launch_guard = PostLaunchGuard {
+            cmd: Arc::clone(&cmd),
+            stdin: Arc::clone(&stdin),
+            process_cancel: process_cancel.clone(),
+            root: Arc::clone(&root),
+            sdp_name: created.sdp_name.clone(),
+            output_name: created.output_name.clone(),
+            armed: true,
+        };
 
         let process_result = Arc::new(ProcessWait::new());
         *start_state
@@ -1282,11 +1431,13 @@ impl Recorder {
 
         let kill_wait = self.kill_wait_dur();
         let state_arc = Arc::clone(&self.state);
-        let abort_post_launch = |cause: Option<RecorderError>,
-                                 kill: bool,
-                                 extra_session: Option<Arc<SessionHandle>>,
-                                 extra_waits: Vec<Signal>|
+        let mut abort_post_launch = |cause: Option<RecorderError>,
+                                     kill: bool,
+                                     extra_session: Option<Arc<SessionHandle>>,
+                                     extra_waits: Vec<Signal>|
          -> RecorderError {
+            post_launch_guard.disarm();
+            slot_guard.disarm();
             let cleanup_done = Signal::new();
             let cleanup_err_slot: Arc<Mutex<Option<RecorderError>>> = Arc::new(Mutex::new(None));
             {
@@ -1597,7 +1748,7 @@ impl Recorder {
         // Atomic handoff from startup reservation to active session under lock.
         {
             let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-            let disarmed = stop_startup_cancellation.take().is_some_and(|f| f());
+            let disarmed = stop_startup_cancellation.disarm();
             if !disarmed {
                 drop(st);
                 handle.unregister();
@@ -1642,6 +1793,9 @@ impl Recorder {
                 self.state.1.notify_all();
             }
         }
+        drop(abort_post_launch);
+        post_launch_guard.disarm();
+        slot_guard.disarm();
         start_state.finish();
 
         // Spawn monitor thread to finalize the session once the process exits.

@@ -13,7 +13,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use noxa_gocompat_time::Time;
-use noxa_webrtc::SECOND;
 
 pub use channel::{
     CAPTURE_QUEUE_BYTES, CaptureManifest, CaptureTrack, ChannelRecorder,
@@ -270,6 +269,16 @@ impl CancelToken {
         true
     }
 
+    /// Returns the number of currently registered cancellation callbacks.
+    pub fn callback_count(&self) -> usize {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .callbacks
+            .len()
+    }
+
     /// Registers `f` to run when this token is cancelled (or immediately if
     /// already cancelled). Returns a disarm closure that returns `true` iff it
     /// prevented `f` from running (exact semantics of Go `context.AfterFunc`).
@@ -351,10 +360,14 @@ fn utc_parts_to_unix(
 }
 
 fn time_to_unix_parts(t: Time) -> (i64, u32) {
-    let ns = t.unix_nano();
-    let secs = ns.div_euclid(SECOND);
-    let rem = ns.rem_euclid(SECOND) as u32;
-    (secs, rem)
+    (t.unix(), t.nanosecond() as u32)
+}
+
+fn parse_ascii_digits<T: std::str::FromStr>(s: &str) -> Option<T> {
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// Formats `t` in Go's `"20060102-150405.000000000"` UTC layout.
@@ -389,18 +402,18 @@ pub fn parse_rfc3339(s: &str) -> Option<Time> {
     if b.len() < 20
         || b[4] != b'-'
         || b[7] != b'-'
-        || (b[10] != b'T' && b[10] != b't')
+        || b[10] != b'T'
         || b[13] != b':'
         || b[16] != b':'
     {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    let hour: u32 = s[11..13].parse().ok()?;
-    let min: u32 = s[14..16].parse().ok()?;
-    let sec: u32 = s[17..19].parse().ok()?;
+    let year: i64 = parse_ascii_digits(&s[0..4])?;
+    let month: u32 = parse_ascii_digits(&s[5..7])?;
+    let day: u32 = parse_ascii_digits(&s[8..10])?;
+    let hour: u32 = parse_ascii_digits(&s[11..13])?;
+    let min: u32 = parse_ascii_digits(&s[14..16])?;
+    let sec: u32 = parse_ascii_digits(&s[17..19])?;
     let mut rest = &s[19..];
     let mut nsec = 0u32;
     if let Some(after_dot) = rest.strip_prefix('.') {
@@ -409,19 +422,19 @@ pub fn parse_rfc3339(s: &str) -> Option<Time> {
             return None;
         }
         let digits = &after_dot[..digits_len];
-        let val: u32 = digits.parse().ok()?;
+        let val: u32 = parse_ascii_digits(digits)?;
         nsec = val * 10u32.pow(9 - digits_len as u32);
         rest = &after_dot[digits_len..];
     }
-    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+    let offset_secs: i64 = if rest == "Z" {
         0
     } else if rest.len() == 6
         && (rest.starts_with('+') || rest.starts_with('-'))
         && rest.as_bytes()[3] == b':'
     {
         let sign = if rest.starts_with('+') { 1i64 } else { -1i64 };
-        let oh: i64 = rest[1..3].parse().ok()?;
-        let om: i64 = rest[4..6].parse().ok()?;
+        let oh: i64 = parse_ascii_digits(&rest[1..3])?;
+        let om: i64 = parse_ascii_digits(&rest[4..6])?;
         if oh > 23 || om > 59 {
             return None;
         }

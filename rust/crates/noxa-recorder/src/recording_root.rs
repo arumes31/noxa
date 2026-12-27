@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use cap_std::fs::{Dir, OpenOptions, ReadDir};
 use noxa_gocompat_time::Time;
+use same_file::Handle;
 
 use crate::{ErrorKind, RecorderError, format_recording_timestamp, hex_encode};
 
@@ -54,6 +55,15 @@ impl RecordingRoot {
     pub fn stat_dot(&self) -> Result<Metadata, RecorderError> {
         let f = self.open_dot_std()?;
         f.metadata()
+            .map_err(|e| RecorderError::other(format!("inspecting retained recording root: {e}")))
+    }
+
+    /// Returns a platform-native OS file identity [`Handle`] for `"."` on the
+    /// retained directory handle (`GetFileInformationByHandle` on Windows,
+    /// `(dev, ino)` on Unix).
+    pub(crate) fn handle_dot(&self) -> Result<Handle, RecorderError> {
+        let f = self.open_dot_std()?;
+        Handle::from_file(f)
             .map_err(|e| RecorderError::other(format!("inspecting retained recording root: {e}")))
     }
 
@@ -161,22 +171,13 @@ fn is_single_leaf_name(name: &str) -> bool {
         && comps.next().is_none()
 }
 
-/// Reports whether two standard `Metadata` values refer to the same OS file
-/// (matching Go's `os.SameFile`).
-pub(crate) fn same_file_meta(a: &Metadata, b: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        a.dev() == b.dev() && a.ino() == b.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        // On non-Unix platforms without unsafe Win32 file-index calls, fall back
-        // to file type + size + modified timestamp equality when comparing
-        // metadata snapshots of the same path.
-        a.file_type() == b.file_type()
-            && a.len() == b.len()
-            && a.modified().ok() == b.modified().ok()
-    }
+/// Reports whether two [`RecordingRoot`] handles refer to the exact same OS
+/// directory (volume serial + file index on Windows, `(dev, ino)` on Unix).
+pub(crate) fn same_recording_root(
+    a: &RecordingRoot,
+    b: &RecordingRoot,
+) -> Result<bool, RecorderError> {
+    Ok(a.handle_dot()? == b.handle_dot()?)
 }
 
 /// Validates platform-specific directory ownership (`recording_owner_*.go`).
@@ -309,12 +310,12 @@ fn validate_existing_recording_directory(meta: &Metadata) -> Result<(), Recorder
     Ok(())
 }
 
-fn reject_current_working_directory(dir: &Path, info: &Metadata) -> Result<(), RecorderError> {
+fn reject_current_working_directory(dir: &Path, dir_handle: &Handle) -> Result<(), RecorderError> {
     let cwd = std::env::current_dir()
         .map_err(|e| RecorderError::other(format!("resolving current working directory: {e}")))?;
-    let cwd_info = fs::metadata(&cwd)
+    let cwd_handle = Handle::from_path(&cwd)
         .map_err(|e| RecorderError::other(format!("inspecting current working directory: {e}")))?;
-    if same_file_meta(info, &cwd_info) {
+    if dir_handle == &cwd_handle {
         return Err(RecorderError::with_context(
             ErrorKind::InvalidConfig,
             format!(
@@ -340,12 +341,14 @@ pub fn open_recording_root(dir: &Path) -> Result<RecordingRoot, RecorderError> {
         ));
     }
     validate_existing_recording_directory(&before)?;
-    reject_current_working_directory(&abs, &before)?;
+    let before_handle = Handle::from_path(&abs)
+        .map_err(|e| RecorderError::other(format!("inspecting recording dir identity: {e}")))?;
+    reject_current_working_directory(&abs, &before_handle)?;
 
     let opened = Dir::open_ambient_dir(&abs, cap_std::ambient_authority())
         .map_err(|e| RecorderError::other(format!("opening recording root: {e}")))?;
     let root = RecordingRoot::from_dir(opened);
-    if let Err(err) = verify_opened_recording_root(&root, &before) {
+    if let Err(err) = verify_opened_recording_root(&root, &abs, &before, &before_handle) {
         let _ = root.close();
         return Err(err);
     }
@@ -363,21 +366,50 @@ pub fn verify_recording_root(dir: &Path, root: &RecordingRoot) -> Result<(), Rec
             "recording root path is not a real directory",
         ));
     }
-    verify_opened_recording_root(root, &before)
+    let before_handle = Handle::from_path(dir)
+        .map_err(|e| RecorderError::other(format!("inspecting recording root identity: {e}")))?;
+    verify_opened_recording_root(root, dir, &before, &before_handle)
 }
 
-pub(crate) fn verify_opened_recording_root(
+fn verify_opened_recording_root(
     root: &RecordingRoot,
-    expected: &Metadata,
+    dir: &Path,
+    expected_meta: &Metadata,
+    expected_handle: &Handle,
 ) -> Result<(), RecorderError> {
-    let opened = root.stat_dot()?;
-    if !opened.is_dir() || !same_file_meta(expected, &opened) {
+    let opened_file = root.open_dot_std()?;
+    let opened_meta = opened_file
+        .metadata()
+        .map_err(|e| RecorderError::other(format!("inspecting retained recording root: {e}")))?;
+    let opened_handle = Handle::from_file(opened_file)
+        .map_err(|e| RecorderError::other(format!("inspecting retained recording root: {e}")))?;
+    if !opened_meta.is_dir() || &opened_handle != expected_handle {
         return Err(RecorderError::with_context(
             ErrorKind::InvalidConfig,
             "recording root changed while opening",
         ));
     }
-    validate_existing_recording_directory(&opened)?;
+    #[cfg(unix)]
+    if expected_meta.dev() != opened_meta.dev() || expected_meta.ino() != opened_meta.ino() {
+        return Err(RecorderError::with_context(
+            ErrorKind::InvalidConfig,
+            "recording root changed while opening",
+        ));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_meta;
+        let after = fs::symlink_metadata(dir)
+            .map_err(|e| RecorderError::other(format!("re-inspecting recording root path: {e}")))?;
+        if after.file_type().is_symlink() || !after.is_dir() {
+            return Err(RecorderError::with_context(
+                ErrorKind::InvalidConfig,
+                "recording root changed while opening",
+            ));
+        }
+    }
+    let _ = dir;
+    validate_existing_recording_directory(&opened_meta)?;
     Ok(())
 }
 
@@ -400,6 +432,12 @@ pub fn create_recording_paths(
     format: &str,
     sdp: &str,
 ) -> Result<CreatedRecordingPaths, RecorderError> {
+    if !matches!(format, "webm" | "mp4") {
+        return Err(RecorderError::with_context(
+            ErrorKind::InvalidConfig,
+            format!("unsupported output format {format:?}"),
+        ));
+    }
     let prefix = format!(
         "channel-{channel_id}-{}-",
         format_recording_timestamp(started_at)
@@ -447,6 +485,12 @@ fn create_unique_recording_files(
         let base = format!("{prefix}{}", hex_encode(&entropy));
         let sdp_name = format!("{base}.sdp");
         let output_name = format!("{base}.{format}");
+        if !is_single_leaf_name(&sdp_name) || !is_single_leaf_name(&output_name) {
+            return Err(RecorderError::with_context(
+                ErrorKind::InvalidConfig,
+                "recording path name is invalid",
+            ));
+        }
         match root.lstat(&output_name) {
             Ok(_) => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -547,17 +591,16 @@ pub fn secure_recording_output(root: &RecordingRoot, name: &str) -> Result<(), R
     }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
     let file = root
         .open_with(name, &opts)
         .map_err(|e| RecorderError::other(format!("opening recording output: {e}")))?;
-    let opened = file
-        .metadata()
-        .map_err(|e| RecorderError::other(format!("inspecting opened recording output: {e}")))?;
-    if !opened.is_file() || !same_cap_and_std_meta(&before, &opened) {
-        return Err(RecorderError::other(
-            "recording output changed while opening",
-        ));
-    }
+    verify_opened_regular_file(root, name, &before, &file)
+        .map_err(|_| RecorderError::other("recording output changed while opening"))?;
     #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|e| RecorderError::other(format!("restricting recording permissions: {e}")))?;
@@ -566,14 +609,52 @@ pub fn secure_recording_output(root: &RecordingRoot, name: &str) -> Result<(), R
     Ok(())
 }
 
-pub(crate) fn same_cap_and_std_meta(cap_meta: &cap_std::fs::Metadata, std_meta: &Metadata) -> bool {
+/// Verifies that an opened `file` inside `root` is still the exact regular file
+/// previously inspected at `name` (`before`), using `(dev, ino)` on Unix and
+/// Win32 `GetFileInformationByHandle` identity via `same_file::Handle` on Windows.
+pub(crate) fn verify_opened_regular_file(
+    root: &RecordingRoot,
+    name: &str,
+    before: &cap_std::fs::Metadata,
+    file: &File,
+) -> Result<(), RecorderError> {
+    let opened = file
+        .metadata()
+        .map_err(|e| RecorderError::other(format!("inspecting opened recording file: {e}")))?;
+    if !opened.is_file() {
+        return Err(RecorderError::other("recording file is not a regular file"));
+    }
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt as CapMetaExt;
-        cap_meta.dev() == std_meta.dev() && cap_meta.ino() == std_meta.ino()
+        let _ = (root, name);
+        if before.dev() != opened.dev() || before.ino() != opened.ino() {
+            return Err(RecorderError::other("recording file changed while opening"));
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
-        cap_meta.is_file() == std_meta.is_file() && cap_meta.len() == std_meta.len()
+        let _ = before;
+        let after = root
+            .lstat(name)
+            .map_err(|e| RecorderError::other(format!("re-inspecting recording file: {e}")))?;
+        if after.file_type().is_symlink() || !after.is_file() {
+            return Err(RecorderError::other("recording file changed while opening"));
+        }
+        let cloned = file
+            .try_clone()
+            .map_err(|e| RecorderError::other(format!("cloning recording file handle: {e}")))?;
+        let opened_handle = Handle::from_file(cloned)
+            .map_err(|e| RecorderError::other(format!("inspecting opened file handle: {e}")))?;
+        let verify_file = root
+            .open(name)
+            .map_err(|e| RecorderError::other(format!("verifying recording file: {e}")))?;
+        let verify_handle = Handle::from_file(verify_file)
+            .map_err(|e| RecorderError::other(format!("inspecting verify file handle: {e}")))?;
+        if opened_handle != verify_handle {
+            return Err(RecorderError::other("recording file changed while opening"));
+        }
+        Ok(())
     }
 }
