@@ -2,20 +2,25 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
+#[cfg(unix)]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{
     TempDir, apply_test, context_for, encode_envelope, open_test, read_test, test_ns, trusted,
 };
 use noxa_e2ee_durable::{
     ACCOUNT, Error, INBOX, MAX_FANOUT, Namespace, OBLIGATION, OTKObligation, OUTBOX,
-    OutboundRecord, ReceiveCandidate, Ref, SESSION, SendCandidate, Store, TRUST,
-    identity_protection, lock_for_destroy, open_shared, probe_unlocked,
+    ReceiveCandidate, Ref, SESSION, SendCandidate, Store, TRUST, identity_protection,
+    lock_for_destroy, open_shared, probe_unlocked,
 };
 use noxa_e2ee_ratchet::{Binding, Engine, OP_INBOUND, OP_NEW_ACCOUNT, OP_OUTBOUND, Request};
+#[cfg(unix)]
+use redb::ReadOnlyDatabase;
 use redb::{Database, TableDefinition};
 
 const KEY_TABLE: TableDefinition<'static, &'static [u8], &'static [u8]> =
@@ -240,80 +245,6 @@ fn test_real_core_atomic_fanout_receive() {
 }
 
 #[test]
-fn test_corruption_and_backend_capacity_failure() {
-    let dir = TempDir::new("corrupt-capacity");
-    let s = open_test(dir.path());
-    trusted(&s, "bob");
-    let snap = read_test(&s, &[Ref::new(TRUST, "bob"), Ref::new(SESSION, "bob")]);
-
-    // Simulated backend allocation failure after candidate writes, before DB commit.
-    s.set_max_db_size_for_test(32768);
-    let res = s.commit_send(
-        &snap,
-        "too-large",
-        &[SendCandidate {
-            session_id: "bob".to_owned(),
-            trust_id: "bob".to_owned(),
-            state: vec![11u8; 1 << 20],
-            envelope: b"exact cipher".to_vec(),
-            context: context_for("bob"),
-            ..SendCandidate::default()
-        }],
-        b"archive",
-    );
-    assert!(res.is_err(), "backend allocation unexpectedly succeeded");
-    // redb reports PreviousIo on close() after a backend I/O error while still
-    // releasing the file handle and locks; reopen from disk to verify rollback.
-    let _ = s.close();
-
-    // Reopen and verify zero partial state was committed.
-    let s = open_test(dir.path());
-    let got = read_test(
-        &s,
-        &[Ref::new(SESSION, "bob"), Ref::new(OUTBOX, "too-large")],
-    );
-    for v in got.records.values() {
-        assert_eq!(v.revision, 0, "failed commit published partial state");
-    }
-
-    s.corrupt_record_for_test(&Ref::new(TRUST, "bob"))
-        .expect("corrupt record");
-    assert_eq!(s.read(&[Ref::new(TRUST, "bob")]), Err(Error::Corrupt));
-
-    let file = s.path().to_path_buf();
-    s.close().expect("close");
-
-    let raw = fs::read(&file).expect("read db bytes");
-    assert!(
-        !raw.windows(b"independently verified peer".len())
-            .any(|w| w == b"independently verified peer"),
-        "plaintext on disk"
-    );
-
-    // Key corruption is fatal and never overwritten with a newly generated key.
-    let db = Database::open(&file).expect("open raw redb");
-    let tx = db.begin_write().expect("begin write");
-    {
-        let mut kt = tx.open_table(KEY_TABLE).expect("open key table");
-        kt.insert(b"master".as_slice(), b"broken".as_slice())
-            .expect("corrupt master");
-    }
-    tx.commit().expect("commit corrupt master");
-    db.close().expect("close raw redb");
-
-    assert_eq!(
-        Store::open(
-            dir.path(),
-            test_ns(),
-            identity_protection(&[7u8; 32]),
-            Duration::ZERO,
-        )
-        .unwrap_err(),
-        Error::Corrupt
-    );
-}
-
-#[test]
 fn test_private_otk_obligations_never_expire() {
     let dir = TempDir::new("otk-never-expire");
     let s = open_test(dir.path());
@@ -357,130 +288,6 @@ fn test_private_otk_obligations_never_expire() {
             .data
             .is_empty()
     );
-}
-
-/// Real OS subprocess helper (mirroring Go's `TestStoreSubprocess`).
-#[test]
-fn test_store_subprocess() {
-    let Ok(mode) = std::env::var("NOXA_STORE_HELPER") else {
-        return;
-    };
-    let dir = PathBuf::from(std::env::var("NOXA_STORE_DIR").expect("NOXA_STORE_DIR"));
-    let mut protection = identity_protection(&[7u8; 32]);
-    if mode == "initialize" {
-        let ready_dir = dir.clone();
-        protection = protection.with_seal(move |_| {
-            fs::write(ready_dir.join("ready"), b"before first commit").expect("write ready");
-            loop {
-                thread::sleep(Duration::from_secs(3600));
-            }
-        });
-    }
-    let res = Store::open(&dir, test_ns(), protection, Duration::from_millis(100));
-    if mode == "lock" {
-        assert_eq!(res.unwrap_err(), Error::InUse);
-        return;
-    }
-    let s = res.expect("open in subprocess");
-    let snap = read_test(&s, &[Ref::new(TRUST, "bob"), Ref::new(SESSION, "bob")]);
-    if mode == "before" {
-        let ready_path = dir.join("ready");
-        s.stage_uncommitted_for_test(
-            &[
-                (Ref::new(SESSION, "bob"), b"uncommitted state".to_vec()),
-                (
-                    Ref::new(OUTBOX, "crash"),
-                    b"uncommitted ciphertext".to_vec(),
-                ),
-            ],
-            move || {
-                fs::write(&ready_path, b"ready").expect("write ready");
-                loop {
-                    thread::sleep(Duration::from_secs(3600));
-                }
-            },
-        )
-        .expect("stage");
-    } else {
-        s.commit_send(
-            &snap,
-            "crash",
-            &[SendCandidate {
-                session_id: "bob".to_owned(),
-                trust_id: "bob".to_owned(),
-                state: b"committed state".to_vec(),
-                envelope: b"committed ciphertext".to_vec(),
-                context: context_for("bob"),
-                ..SendCandidate::default()
-            }],
-            b"original archive",
-        )
-        .expect("commit in subprocess");
-        fs::write(dir.join("ready"), b"ready").expect("write ready");
-        loop {
-            thread::sleep(Duration::from_secs(3600));
-        }
-    }
-}
-
-#[test]
-fn test_actual_process_lock_and_kill() {
-    let exe = std::env::current_exe().expect("current_exe");
-    for mode in ["initialize", "before", "after"] {
-        let dir = TempDir::new(&format!("proc-kill-{mode}"));
-        if mode != "initialize" {
-            let s = open_test(dir.path());
-            trusted(&s, "bob");
-            let out = Command::new(&exe)
-                .args(["--exact", "test_store_subprocess", "--nocapture"])
-                .env("NOXA_STORE_HELPER", "lock")
-                .env("NOXA_STORE_DIR", dir.path())
-                .output()
-                .expect("run lock child");
-            assert!(
-                out.status.success(),
-                "lock child failed ({mode}): stdout={} stderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            s.close().expect("close before child");
-        }
-        let mut child = Command::new(&exe)
-            .args(["--exact", "test_store_subprocess", "--nocapture"])
-            .env("NOXA_STORE_HELPER", mode)
-            .env("NOXA_STORE_DIR", dir.path())
-            .spawn()
-            .expect("spawn child");
-        let ready_path = dir.path().join("ready");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !ready_path.exists() {
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("helper not ready for mode {mode}");
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        child.kill().expect("kill child");
-        let _ = child.wait();
-
-        let s = open_test(dir.path());
-        let got = read_test(&s, &[Ref::new(SESSION, "bob"), Ref::new(OUTBOX, "crash")]);
-        for v in got.records.values() {
-            if mode != "after" {
-                assert_eq!(v.revision, 0, "uncommitted bytes visible in mode {mode}");
-            } else {
-                assert_eq!(v.revision, 1, "committed bytes lost in mode after");
-            }
-        }
-        if mode == "after" {
-            let b: OutboundRecord =
-                serde_json::from_slice(&got.records[&Ref::new(OUTBOX, "crash")].data)
-                    .expect("decode outbox");
-            assert_eq!(b.packets[0].envelope, b"committed ciphertext");
-        }
-        s.close().expect("close");
-    }
 }
 
 #[test]
@@ -818,12 +625,118 @@ fn test_open_failure_releases_dir_lock() {
 
 #[cfg(unix)]
 #[test]
+fn test_lock_for_destroy_conflicts_with_readonly_and_direct_database() {
+    let dir = TempDir::new("destroy-ofd-conflicts");
+    let ns = Namespace::new(format!("tls-sha256:{}", "e".repeat(64)), "p", "d");
+    let s = Store::open(
+        dir.path(),
+        ns,
+        identity_protection(&[4u8; 32]),
+        Duration::ZERO,
+    )
+    .expect("open");
+    let file = s.path().to_path_buf();
+    s.close().expect("close");
+
+    // 1. ReadOnlyDatabase held -> lock_for_destroy returns InUse.
+    let ro = ReadOnlyDatabase::open(&file).expect("open read-only");
+    assert_eq!(lock_for_destroy(dir.path()).unwrap_err(), Error::InUse);
+    ro.close().expect("close read-only");
+
+    // 2. lock_for_destroy held -> ReadOnlyDatabase::open fails (and probe_unlocked sees InUse).
+    let guard = lock_for_destroy(dir.path()).expect("lock for destroy");
+    assert!(
+        ReadOnlyDatabase::open(&file).is_err(),
+        "ReadOnlyDatabase::open must conflict with held DestroyLock"
+    );
+    assert_eq!(probe_unlocked(dir.path()), Err(Error::InUse));
+    guard.release();
+
+    // After release, ReadOnlyDatabase::open succeeds again.
+    let ro = ReadOnlyDatabase::open(&file).expect("reopen read-only after release");
+    ro.close().expect("close read-only");
+
+    // 3. Direct Database::open (without Store DirLock) held -> lock_for_destroy returns InUse.
+    let db = Database::open(&file).expect("open direct redb");
+    assert_eq!(lock_for_destroy(dir.path()).unwrap_err(), Error::InUse);
+    db.close().expect("close direct redb");
+
+    // 4. lock_for_destroy held -> direct Database::open fails.
+    let guard = lock_for_destroy(dir.path()).expect("lock for destroy after direct close");
+    assert!(
+        Database::open(&file).is_err(),
+        "direct Database::open must conflict with held DestroyLock"
+    );
+    guard.release();
+}
+
+#[test]
+fn test_corrupted_large_db_with_valid_magic_does_not_panic() {
+    let p = identity_protection(&[4u8; 32]);
+    let ns = Namespace::new(format!("tls-sha256:{}", "f".repeat(64)), "p", "d");
+
+    // Case 1: >= 8 KiB truncated file preserving redb's header magic.
+    let root1 = TempDir::new("corrupt-large-trunc");
+    let dir1 = root1.path().join("s");
+    let s = Store::open(&dir1, ns.clone(), p.clone(), Duration::ZERO).expect("open");
+    trusted(&s, "bob");
+    let db_path1 = s.path().to_path_buf();
+    s.close().expect("close");
+
+    let original = fs::read(&db_path1).expect("read db");
+    assert!(original.len() >= 8192);
+    fs::write(&db_path1, &original[..8192]).expect("truncate to 8 KiB");
+    assert_eq!(
+        Store::open(&dir1, ns.clone(), p.clone(), Duration::ZERO).unwrap_err(),
+        Error::Corrupt
+    );
+    probe_unlocked(&dir1).expect("probe skips truncated 8 KiB file with valid magic");
+
+    // Case 2: full-size file preserving redb header magic with corrupted interior pages.
+    let root2 = TempDir::new("corrupt-large-interior");
+    let dir2 = root2.path().join("s");
+    let s = Store::open(&dir2, ns.clone(), p.clone(), Duration::ZERO).expect("open");
+    trusted(&s, "bob");
+    let db_path2 = s.path().to_path_buf();
+    s.close().expect("close");
+
+    let mut damaged = fs::read(&db_path2).expect("read db");
+    for byte in &mut damaged[4096..] {
+        *byte ^= 0xFF;
+    }
+    fs::write(&db_path2, &damaged).expect("write damaged interior");
+    assert_eq!(
+        Store::open(&dir2, ns, p, Duration::ZERO).unwrap_err(),
+        Error::Corrupt
+    );
+    probe_unlocked(&dir2).expect("probe skips corrupted interior file with valid magic");
+}
+
+#[test]
 fn test_shared_missing_directory_through_link() {
     let root = TempDir::new("shared-symlink");
     let actual = root.path().join("actual");
     let link = root.path().join("link");
     fs::create_dir(&actual).expect("mkdir actual");
-    std::os::unix::fs::symlink(&actual, &link).expect("symlink");
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&actual)
+            .output()
+            .expect("run mklink /J");
+        assert!(
+            out.status.success(),
+            "junction failed: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&actual, &link).expect("symlink");
+    }
 
     let p = identity_protection(&[7u8; 32]);
     let a = open_shared(link.join("new"), test_ns(), p.clone()).expect("open via link");

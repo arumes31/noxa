@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use redb::{DatabaseError, ReadOnlyDatabase, StorageError};
+use redb::{DatabaseError, StorageError};
 
 use crate::json_wire::encode_namespace;
 use crate::{Error, Namespace, Protection, Store};
@@ -57,7 +57,7 @@ impl Handle {
         self.once.call_once(|| {
             let mut map = shared_stores()
                 .lock()
-                .expect("shared store registry lock poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
             let should_close = if let Some(entry) = map.get_mut(&self.key) {
                 entry.refs = entry.refs.saturating_sub(1);
                 if entry.refs == 0 {
@@ -68,20 +68,26 @@ impl Handle {
             } else {
                 None
             };
-            drop(map);
+            // Hold the registry lock across store.close() so a concurrent
+            // open_shared() cannot race the underlying file lock release.
             if let Some(store) = should_close
                 && let Err(err) = store.close()
-                && let Ok(mut slot) = self.close_err.lock()
             {
+                let mut slot = self
+                    .close_err
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 *slot = Some(err);
             }
+            drop(map);
         });
-        match self.close_err.lock() {
-            Ok(slot) => match slot.as_ref() {
-                Some(err) => Err(err.clone()),
-                None => Ok(()),
-            },
-            Err(_) => Ok(()),
+        let slot = self
+            .close_err
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match slot.as_ref() {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
         }
     }
 }
@@ -171,12 +177,9 @@ pub fn open_shared(
     if let Err(err) = store.verify_protection(&protection) {
         if let Some(entry) = map.get(&key)
             && entry.refs == 0
+            && let Some(e) = map.remove(&key)
         {
-            let removed = map.remove(&key);
-            drop(map);
-            if let Some(e) = removed {
-                let _ = e.store.close();
-            }
+            let _ = e.store.close();
         }
         return Err(err);
     }
@@ -232,7 +235,10 @@ pub fn probe_unlocked(dir: impl AsRef<Path>) -> Result<(), Error> {
         }
         let deadline = Instant::now() + Duration::from_millis(150);
         loop {
-            match ReadOnlyDatabase::open(&path) {
+            match redb::Builder::new()
+                .set_check_integrity_on_open(true)
+                .open_read_only(&path)
+            {
                 Ok(db) => {
                     db.close().map_err(|e| Error::Backend(e.to_string()))?;
                     break;

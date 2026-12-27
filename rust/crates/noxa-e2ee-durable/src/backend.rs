@@ -55,9 +55,10 @@ impl StorageBackend for BoundedFileBackend {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        if let Some(end) = offset.checked_add(data.len() as u64) {
-            self.check_limit(end)?;
-        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| BackendError::Io(io::Error::other("write offset overflow")))?;
+        self.check_limit(end)?;
         self.inner.write(offset, data)
     }
 

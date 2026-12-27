@@ -13,7 +13,8 @@ use crate::json_wire::{
     decode_namespace, decode_ref, encode_bundle, encode_key_closure, encode_reset,
 };
 use crate::store::{
-    DATA_TABLE, OTKObligation, PublicationRecord, SessionState, Store, encode_json, map_storage_err,
+    DATA_TABLE, OTKObligation, PublicationRecord, SessionState, Store, encode_json,
+    map_storage_err, map_table_err,
 };
 use crate::{
     ACCOUNT, Error, MAX_READS, OBLIGATION, PUBLICATION, Ref, SESSION, Snapshot, TRANSITION,
@@ -37,7 +38,7 @@ pub struct AccountAuthority {
 pub struct RetiredMark {
     pub epoch: i64,
     pub through: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json_wire::null_as_empty_vec")]
     pub above: Vec<i64>,
 }
 
@@ -90,11 +91,9 @@ pub struct KeyClosure {
 impl Store {
     /// Reads the current account authority under `fence`.
     pub fn account_authority(&self, fence: u64) -> Result<AccountAuthority, Error> {
-        self.view(|tx| {
-            let table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence_by_id(&table, fence)?;
+        self.view(|env, tx| {
+            let table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence_by_id(&table, fence)?;
             let retired = match &c.retired {
                 Some(r) if r.epoch == c.account_epoch => RetiredMark {
                     epoch: r.epoch,
@@ -187,14 +186,12 @@ impl Store {
         if r.server != ns.server || r.principal != ns.principal || r.device != ns.device {
             return Err(Error::Invalid);
         }
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let mut c = self.fence(&table, snap)?;
-            self.cas(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let mut c = env.fence(&table, snap)?;
+            env.cas(&table, snap)?;
             let tr_ref = Ref::new(TRANSITION, &r.transition_id);
-            let old = self.get(&table, &tr_ref)?;
+            let old = env.get(&table, &tr_ref)?;
             let mut expected = AccountTransition {
                 account_id: account_id.to_owned(),
                 reset: r.clone(),
@@ -217,7 +214,7 @@ impl Store {
                 }
                 return Ok(());
             }
-            if r.new_epoch != r.old_epoch + 1
+            if r.old_epoch.checked_add(1) != Some(r.new_epoch)
                 || c.account_id == account_id
                 || c.sending_blocked
                 || (recovery && c.account_epoch > r.old_epoch)
@@ -226,7 +223,7 @@ impl Store {
                 return Err(Error::Fenced);
             }
             let ar = Ref::new(ACCOUNT, account_id);
-            let prior = self.get(&table, &ar)?;
+            let prior = env.get(&table, &ar)?;
             if prior.revision != 0 {
                 return Err(Error::Conflict);
             }
@@ -243,7 +240,7 @@ impl Store {
             let mut seen_keys = BTreeSet::new();
             for (id, o) in otks {
                 let key = Ref::new(OBLIGATION, id);
-                let v = self.get(&table, &key)?;
+                let v = env.get(&table, &key)?;
                 if v.revision != 0
                     || o.consumed
                     || o.closed
@@ -263,7 +260,7 @@ impl Store {
                 changes.insert(key, encode_json(o));
             }
             c.sending_blocked = true;
-            self.changes(&mut table, c, snap, changes)
+            env.changes(&mut table, c, snap, changes)
         })
     }
 
@@ -275,14 +272,12 @@ impl Store {
         id: &str,
         receipt: &ResetReceipt,
     ) -> Result<(), Error> {
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let mut c = self.fence(&table, snap)?;
-            self.cas(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let mut c = env.fence(&table, snap)?;
+            env.cas(&table, snap)?;
             let tr_ref = Ref::new(TRANSITION, id);
-            let v = self.get(&table, &tr_ref)?;
+            let v = env.get(&table, &tr_ref)?;
             if v.revision == 0 {
                 return Err(Error::Invalid);
             }
@@ -322,21 +317,19 @@ impl Store {
             c.sending_blocked = false;
             let mut changes = BTreeMap::new();
             changes.insert(tr_ref, encode_json(&t));
-            self.changes(&mut table, c, snap, changes)
+            env.changes(&mut table, c, snap, changes)
         })
     }
 
     /// Abandons a prepared, unpromoted recovery transition and closes its
     /// unpublished candidate OTK obligations in the same commit.
     pub fn abandon_recovery_transition(&self, snap: &Snapshot, id: &str) -> Result<(), Error> {
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let mut c = self.fence(&table, snap)?;
-            self.cas(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let mut c = env.fence(&table, snap)?;
+            env.cas(&table, snap)?;
             let tr_ref = Ref::new(TRANSITION, id);
-            let v = self.get(&table, &tr_ref)?;
+            let v = env.get(&table, &tr_ref)?;
             if v.revision == 0 {
                 return Err(Error::Invalid);
             }
@@ -375,7 +368,7 @@ impl Store {
                 }
             }
             for r in matched_refs {
-                let record = self.get(&table, &r)?;
+                let record = env.get(&table, &r)?;
                 let mut o: OTKObligation =
                     serde_json::from_slice(&record.data).map_err(|_| Error::Corrupt)?;
                 if o.account_id != t.account_id {
@@ -408,7 +401,7 @@ impl Store {
             t.abandoned = true;
             c.sending_blocked = false;
             changes.insert(tr_ref, encode_json(&t));
-            self.changes(&mut table, c, &updated_snap, changes)
+            env.changes(&mut table, c, &updated_snap, changes)
         })
     }
 
@@ -418,12 +411,10 @@ impl Store {
         fence: u64,
         id: &str,
     ) -> Result<AccountTransition, Error> {
-        self.view(|tx| {
-            let table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            self.fence_by_id(&table, fence)?;
-            let v = self.get(&table, &Ref::new(TRANSITION, id))?;
+        self.view(|env, tx| {
+            let table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            env.fence_by_id(&table, fence)?;
+            let v = env.get(&table, &Ref::new(TRANSITION, id))?;
             if v.revision == 0 {
                 return Err(Error::Invalid);
             }
@@ -444,12 +435,10 @@ impl Store {
             return Err(Error::Invalid);
         }
         let ns = decode_namespace(&self.ns).unwrap_or_default();
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence(&table, snap)?;
-            self.cas(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence(&table, snap)?;
+            env.cas(&table, snap)?;
             let ar = Ref::new(ACCOUNT, account_id);
             if !snap.records.contains_key(&ar) {
                 return Err(Error::Invalid);
@@ -458,7 +447,7 @@ impl Store {
             changes.insert(ar, account.to_vec());
             for (id, p) in proofs {
                 let r = Ref::new(OBLIGATION, id);
-                let v = self.get(&table, &r)?;
+                let v = env.get(&table, &r)?;
                 if v.revision == 0 {
                     return Err(Error::Invalid);
                 }
@@ -488,7 +477,7 @@ impl Store {
                 o.closure_proof = p.proof.clone();
                 changes.insert(r, encode_json(&o));
             }
-            self.changes(&mut table, c, snap, changes)
+            env.changes(&mut table, c, snap, changes)
         })
     }
 
@@ -508,17 +497,15 @@ impl Store {
         if r.server != ns.server {
             return Err(Error::Invalid);
         }
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence(&table, snap)?;
-            self.cas(&table, snap)?;
-            self.check_trust(&table, snap, trust_id)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence(&table, snap)?;
+            env.cas(&table, snap)?;
+            env.check_trust(&table, snap, trust_id)?;
             let mut changes = BTreeMap::new();
             for id in ids {
                 let sr = Ref::new(SESSION, id);
-                let v = self.get(&table, &sr)?;
+                let v = env.get(&table, &sr)?;
                 if v.revision == 0 {
                     return Err(Error::Invalid);
                 }
@@ -534,7 +521,7 @@ impl Store {
                 state.retired = true;
                 changes.insert(sr, encode_json(&state));
             }
-            self.changes(&mut table, c, snap, changes)
+            env.changes(&mut table, c, snap, changes)
         })
     }
 }

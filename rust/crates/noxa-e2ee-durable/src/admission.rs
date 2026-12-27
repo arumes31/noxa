@@ -15,8 +15,8 @@ use crate::json_wire::{
     decode_namespace, decode_ref, encode_ref, serde_manifest, serde_opt_receipt, vec_bytes_b64,
 };
 use crate::store::{
-    Control, DATA_TABLE, OutboundRecord, SendCandidate, SendResult, SessionState, Store,
-    encode_json, map_storage_err,
+    Control, DATA_TABLE, OutboundRecord, SendCandidate, SendResult, SessionState, Store, TxEnv,
+    encode_json, map_storage_err, map_table_err,
 };
 use crate::{
     DEVICE_PAIR_SCOPE, Error, INBOX, LOGICAL, OUTBOX, Ref, SESSION, Snapshot, session_ref, valid_id,
@@ -91,7 +91,7 @@ pub(crate) fn check_send_authority(
 }
 
 pub(crate) fn prepare_attempt<T: ReadableTable<&'static [u8], &'static [u8]>>(
-    store: &Store,
+    env: &TxEnv<'_>,
     table: &T,
     c: &mut Control,
     snap: &Snapshot,
@@ -100,14 +100,14 @@ pub(crate) fn prepare_attempt<T: ReadableTable<&'static [u8], &'static [u8]>>(
 ) -> Result<(), Error> {
     let m = &d.manifest;
     let seq = attempt_sequence(&m.attempt_id).map_err(|_| Error::Invalid)?;
-    if seq != c.next_attempt + 1 {
+    if c.next_attempt.checked_add(1) != Some(seq) {
         return Err(Error::Conflict);
     }
     let logical_ref = Ref::new(LOGICAL, &m.logical_id);
     if !snap.records.contains_key(&logical_ref) {
         return Err(Error::Invalid);
     }
-    let r = store.get(table, &logical_ref)?;
+    let r = env.get(table, &logical_ref)?;
     if r.revision > 0 {
         let old: LogicalRecord = serde_json::from_slice(&r.data).map_err(|_| Error::Corrupt)?;
         if old.state != "rejected" && old.state != "aborted" {
@@ -190,12 +190,10 @@ impl Store {
     /// Returns metadata-only resolution info (manifest, manifest digest, and
     /// receipt if any), never exposing local archives or ciphertext parts.
     pub fn attempt_status_request(&self, fence: u64, id: &str) -> Result<AttemptMetadata, Error> {
-        self.view(|tx| {
-            let table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            self.fence_by_id(&table, fence)?;
-            let r = self.get(&table, &Ref::new(OUTBOX, id))?;
+        self.view(|env, tx| {
+            let table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            env.fence_by_id(&table, fence)?;
+            let r = env.get(&table, &Ref::new(OUTBOX, id))?;
             if r.revision == 0 {
                 return Err(Error::Invalid);
             }
@@ -224,14 +222,12 @@ impl Store {
         if !matches!(result.state.as_str(), "accepted" | "rejected" | "aborted") {
             return Err(Error::Invalid);
         }
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let c = self.fence(&table, snap)?;
-            self.cas(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let c = env.fence(&table, snap)?;
+            env.cas(&table, snap)?;
             let out_ref = Ref::new(OUTBOX, id);
-            let r = self.get(&table, &out_ref)?;
+            let r = env.get(&table, &out_ref)?;
             if r.revision == 0 {
                 return Err(Error::Invalid);
             }
@@ -258,7 +254,7 @@ impl Store {
                 return Ok(());
             }
             let lr = Ref::new(LOGICAL, &m.logical_id);
-            let old = self.get(&table, &lr)?;
+            let old = env.get(&table, &lr)?;
             if old.revision == 0 {
                 return Err(Error::Conflict);
             }
@@ -277,7 +273,7 @@ impl Store {
             if result.state == "accepted" {
                 for p in &b.packets {
                     let sr = Ref::new(SESSION, &p.session_id);
-                    let cur = self.get(&table, &sr)?;
+                    let cur = env.get(&table, &sr)?;
                     if cur.revision == 0 {
                         return Err(Error::Corrupt);
                     }
@@ -291,7 +287,7 @@ impl Store {
                     changes.insert(sr, encode_json(&st));
                 }
             }
-            self.changes(&mut table, c, &updated_snap, changes)
+            env.changes(&mut table, c, &updated_snap, changes)
         })
     }
 
@@ -327,17 +323,15 @@ impl Store {
     /// retired `"control"` attempts and their logical records to reclaim
     /// namespace budget.
     pub fn note_retired(&self, snap: &Snapshot, id: &str) -> Result<(), Error> {
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let mut c = self.fence(&table, snap)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let mut c = env.fence(&table, snap)?;
             let out_ref = Ref::new(OUTBOX, id);
             if !snap.records.contains_key(&out_ref) {
                 return Err(Error::Invalid);
             }
-            self.cas(&table, snap)?;
-            let r = self.get(&table, &out_ref)?;
+            env.cas(&table, snap)?;
+            let r = env.get(&table, &out_ref)?;
             if r.revision == 0 {
                 return Err(Error::Invalid);
             }
@@ -363,8 +357,10 @@ impl Store {
             if !mark.has(seq) {
                 mark.above.push(seq);
                 mark.above.sort_unstable();
-                while mark.above.first().copied() == Some(mark.through + 1) {
-                    mark.through += 1;
+                while let Some(next_through) = mark.through.checked_add(1)
+                    && mark.above.first().copied() == Some(next_through)
+                {
+                    mark.through = next_through;
                     mark.above.remove(0);
                 }
                 if mark.above.len() > 1024 {
@@ -373,14 +369,14 @@ impl Store {
                 c.retired = Some(mark);
             }
             if attempt.manifest.purpose == "control" {
-                self.drop_control(&mut table, &mut c, id, &b)?;
+                Self::drop_control(env, &mut table, &mut c, id, &b)?;
             }
-            self.changes(&mut table, c, snap, BTreeMap::new())
+            env.changes(&mut table, c, snap, BTreeMap::new())
         })
     }
 
     fn drop_control(
-        &self,
+        env: &TxEnv<'_>,
         table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
         c: &mut Control,
         id: &str,
@@ -390,14 +386,14 @@ impl Store {
             return Ok(());
         };
         let lr = Ref::new(LOGICAL, &attempt.manifest.logical_id);
-        let v = self.get(table, &lr)?;
+        let v = env.get(table, &lr)?;
         if v.revision > 0
             && let Ok(l) = serde_json::from_slice::<LogicalRecord>(&v.data)
             && l.attempt_id == id
         {
-            self.drop_record(table, c, &lr)?;
+            env.drop_record(table, c, &lr)?;
         }
-        self.drop_record(table, c, &Ref::new(OUTBOX, id))
+        env.drop_record(table, c, &Ref::new(OUTBOX, id))
     }
 
     /// Delete-only sweep that removes up to `limit` (1..=1000) retired control
@@ -411,11 +407,9 @@ impl Store {
         if !(1..=1000).contains(&limit) {
             return Err(Error::Invalid);
         }
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let mut c = self.fence_by_id(&table, fence)?;
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let mut c = env.fence_by_id(&table, fence)?;
             let Some(retired) = c.retired.clone().filter(|r| r.epoch == c.account_epoch) else {
                 return Ok((0, String::new()));
             };
@@ -443,7 +437,7 @@ impl Store {
                         break;
                     }
                     let r = decode_ref(kb).ok_or(Error::Corrupt)?;
-                    let v = self.get(&table, &r)?;
+                    let v = env.get(&table, &r)?;
                     let Ok(b) = serde_json::from_slice::<OutboundRecord>(&v.data) else {
                         continue;
                     };
@@ -465,13 +459,13 @@ impl Store {
                 }
             }
             for (id, b) in &list {
-                self.drop_control(&mut table, &mut c, id, b)?;
+                Self::drop_control(env, &mut table, &mut c, id, b)?;
             }
             let n = list.len();
             if n == 0 {
                 return Ok((0, next));
             }
-            self.put_control(&mut table, &c)?;
+            env.put_control(&mut table, &c)?;
             Ok((n, next))
         })
     }
@@ -481,14 +475,12 @@ impl Store {
         if !valid_id(id) {
             return Err(Error::Invalid);
         }
-        self.update(|tx| {
-            let mut table = tx
-                .open_table(DATA_TABLE)
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let mut c = self.fence(&table, snap)?;
-            self.cas(&table, snap)?;
-            self.drop_record(&mut table, &mut c, &Ref::new(INBOX, id))?;
-            self.put_control(&mut table, &c)
+        self.update(|env, tx| {
+            let mut table = tx.open_table(DATA_TABLE).map_err(map_table_err)?;
+            let mut c = env.fence(&table, snap)?;
+            env.cas(&table, snap)?;
+            env.drop_record(&mut table, &mut c, &Ref::new(INBOX, id))?;
+            env.put_control(&mut table, &c)
         })
     }
 }
