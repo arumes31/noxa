@@ -35,8 +35,8 @@ pub use fs_confined::{
 pub use links::{
     LINK_MIN_READ_RATE, LINK_TOKEN_ATTEMPTS, LINK_TOKEN_BYTES, LINK_TOKEN_HEX_LENGTH, LINK_TTL,
     LINK_WRITE_GRACE, LinkBody, LinkClock, LinkRegistry, MAX_ACTIVE_LINKS, MAX_LINKS_PER_PRINCIPAL,
-    TokenGenerator, format_content_disposition, link_channel, link_token_from_path,
-    valid_link_token,
+    MAX_RETAINED_LINK_FDS, TokenGenerator, format_content_disposition, link_channel,
+    link_token_from_path, valid_link_token,
 };
 pub use orphan_sweep::{
     DEFAULT_ORPHAN_GRACE, MIN_ORPHAN_GRACE, ORPHAN_SWEEP_INTERVAL, OrphanPolicy, OrphanSweepResult,

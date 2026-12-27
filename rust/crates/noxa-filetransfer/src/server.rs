@@ -246,6 +246,26 @@ impl<S: FileStore> Drop for ConnectionGuard<S> {
     }
 }
 
+/// RAII lifecycle guard for detached background tasks (upload finalizer,
+/// `move_file` commit/rollback) so `Server::close()` waits until they settle.
+pub(crate) struct WorkerGuard<S: FileStore> {
+    server: Arc<Server<S>>,
+}
+
+impl<S: FileStore> Drop for WorkerGuard<S> {
+    fn drop(&mut self) {
+        let mut lc = self
+            .server
+            .lifecycle_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lc.active_workers = lc.active_workers.saturating_sub(1);
+        if lc.active_workers == 0 {
+            self.server.workers_zero.notify_waiters();
+        }
+    }
+}
+
 /// RAII guard for an active authenticated transfer slot.
 pub(crate) struct ActiveTransferGuard<S: FileStore> {
     server: Arc<Server<S>>,
@@ -508,6 +528,16 @@ impl<S: FileStore> Server<S> {
     #[must_use]
     pub fn file_path(&self, channel_id: i64, folder: &str, name: &str) -> PathBuf {
         self.cfg.root_dir.join(blob_path(channel_id, folder, name))
+    }
+
+    pub(crate) fn track_worker(self: &Arc<Self>) -> WorkerGuard<S> {
+        self.lifecycle_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_workers += 1;
+        WorkerGuard {
+            server: Arc::clone(self),
+        }
     }
 
     pub(crate) fn open_blob_root(&self) -> Result<BlobRoot, Error> {
@@ -1556,7 +1586,7 @@ impl<S: FileStore> Server<S> {
 
     /// Renames/moves a file within the same channel.
     pub async fn rename_file(
-        &self,
+        self: &Arc<Self>,
         ctx: &RequestContext,
         channel_id: i64,
         folder: &str,
@@ -1572,9 +1602,13 @@ impl<S: FileStore> Server<S> {
 
     /// Relocates a file and its blob, possibly across channels, enforcing quotas,
     /// dedup hard-linking, alias protection, and metadata rollback on disk error.
+    ///
+    /// Runs validation, commit, blob placement, and rollback inside one owned
+    /// task holding `file_ops_mu` so dropping the caller future mid-move
+    /// cannot leave metadata and on-disk blobs out of sync.
     #[allow(clippy::too_many_arguments)]
     pub async fn move_file(
-        &self,
+        self: &Arc<Self>,
         ctx: &RequestContext,
         channel_id: i64,
         folder: &str,
@@ -1590,113 +1624,123 @@ impl<S: FileStore> Server<S> {
         if new_channel_id == 0 {
             new_channel_id = channel_id;
         }
-        let _ops_write = self.file_ops_mu.write().await;
-        self.check_file_owner(ctx, channel_id, &folder, &name)
-            .await?;
-        if self.channel_deleted(channel_id) || self.channel_deleted(new_channel_id) {
-            return Err(Error::ChannelDeleted(None));
-        }
-        if self.is_folder_deleting(channel_id, &folder)
-            || self.is_folder_deleting(new_channel_id, &new_folder)
-        {
-            return Err(Error::other("folder is being deleted"));
-        }
-        if channel_id == new_channel_id && folder == new_folder && name == new_name {
-            return Err(Error::other("nothing to rename"));
-        }
-        if channel_id != new_channel_id {
-            self.check_move_quota(channel_id, &folder, &name, new_channel_id)
+        let ops_write = Arc::clone(&self.file_ops_mu).write_owned().await;
+        let worker_guard = self.track_worker();
+        let this = Arc::clone(self);
+        let ctx = ctx.clone();
+
+        tokio::spawn(async move {
+            let _worker = worker_guard;
+            let _ops_write = ops_write;
+            this.check_file_owner(&ctx, channel_id, &folder, &name)
                 .await?;
-        }
-        match self
-            .store
-            .get_file(new_channel_id, &new_folder, &new_name)
-            .await
-        {
-            Ok(_) => {
-                return Err(Error::FileExists(new_name));
+            if this.channel_deleted(channel_id) || this.channel_deleted(new_channel_id) {
+                return Err(Error::ChannelDeleted(None));
             }
-            Err(e) if e.is_file_not_found() => {}
-            Err(e) => return Err(Error::other(format!("checking move destination: {e}"))),
-        }
-
-        let root = self.open_blob_root_async().await?;
-        let old_path = blob_path(channel_id, &folder, &name);
-        let new_path = blob_path(new_channel_id, &new_folder, &new_name);
-
-        let result = async {
-            let root_mk = Arc::clone(&root);
-            let new_parent = rel_parent(&new_path).to_owned();
-            tokio::task::spawn_blocking(move || root_mk.mkdir_all(&new_parent))
-                .await
-                .map_err(|e| Error::other(format!("creating target folder: {e}")))?
-                .map_err(|e| Error::other(format!("creating target folder: {e}")))?;
-            self.store
-                .move_file(
-                    channel_id,
-                    &folder,
-                    &name,
-                    new_channel_id,
-                    &new_folder,
-                    &new_name,
-                )
-                .await?;
-            if let Err(err) = self
-                .place_moved_blob(
-                    &root,
-                    channel_id,
-                    new_channel_id,
-                    &new_folder,
-                    &new_name,
-                    &old_path,
-                    &new_path,
-                )
+            if this.is_folder_deleting(channel_id, &folder)
+                || this.is_folder_deleting(new_channel_id, &new_folder)
+            {
+                return Err(Error::other("folder is being deleted"));
+            }
+            if channel_id == new_channel_id && folder == new_folder && name == new_name {
+                return Err(Error::other("nothing to rename"));
+            }
+            if channel_id != new_channel_id {
+                this.check_move_quota(channel_id, &folder, &name, new_channel_id)
+                    .await?;
+            }
+            match this
+                .store
+                .get_file(new_channel_id, &new_folder, &new_name)
                 .await
             {
-                let rb = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    self.store.move_file(
-                        new_channel_id,
-                        &new_folder,
-                        &new_name,
+                Ok(_) => {
+                    return Err(Error::FileExists(new_name));
+                }
+                Err(e) if e.is_file_not_found() => {}
+                Err(e) => return Err(Error::other(format!("checking move destination: {e}"))),
+            }
+
+            let root = this.open_blob_root_async().await?;
+            let old_path = blob_path(channel_id, &folder, &name);
+            let new_path = blob_path(new_channel_id, &new_folder, &new_name);
+
+            let result = async {
+                let root_mk = Arc::clone(&root);
+                let new_parent = rel_parent(&new_path).to_owned();
+                tokio::task::spawn_blocking(move || root_mk.mkdir_all(&new_parent))
+                    .await
+                    .map_err(|e| Error::other(format!("creating target folder: {e}")))?
+                    .map_err(|e| Error::other(format!("creating target folder: {e}")))?;
+                this.store
+                    .move_file(
                         channel_id,
                         &folder,
                         &name,
-                    ),
-                )
-                .await;
-                match rb {
-                    Ok(Ok(())) => {
-                        if err.is_name_aliases_existing_file() {
-                            return Err(Error::NameAliasesExistingFile);
+                        new_channel_id,
+                        &new_folder,
+                        &new_name,
+                    )
+                    .await?;
+                if let Err(err) = this
+                    .place_moved_blob(
+                        &root,
+                        channel_id,
+                        new_channel_id,
+                        &new_folder,
+                        &new_name,
+                        &old_path,
+                        &new_path,
+                    )
+                    .await
+                {
+                    let rb = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        this.store.move_file(
+                            new_channel_id,
+                            &new_folder,
+                            &new_name,
+                            channel_id,
+                            &folder,
+                            &name,
+                        ),
+                    )
+                    .await;
+                    match rb {
+                        Ok(Ok(())) => {
+                            if err.is_name_aliases_existing_file() {
+                                return Err(Error::NameAliasesExistingFile);
+                            }
+                            return Err(Error::other(format!("moving file blob: {err}")));
                         }
-                        return Err(Error::other(format!("moving file blob: {err}")));
-                    }
-                    Ok(Err(rb_err)) => {
-                        return Err(Error::other(format!(
-                            "moving file blob: {err} (metadata rollback failed: {rb_err})"
-                        )));
-                    }
-                    Err(_) => {
-                        return Err(Error::other(format!(
-                            "moving file blob: {err} (metadata rollback timed out)"
-                        )));
+                        Ok(Err(rb_err)) => {
+                            return Err(Error::other(format!(
+                                "moving file blob: {err} (metadata rollback failed: {rb_err})"
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(Error::other(format!(
+                                "moving file blob: {err} (metadata rollback timed out)"
+                            )));
+                        }
                     }
                 }
+                Ok(())
             }
-            Ok(())
-        }
-        .await;
+            .await;
 
-        let root_prune = Arc::clone(&root);
-        let new_parent = rel_parent(&new_path).to_owned();
-        let old_parent = rel_parent(&old_path).to_owned();
-        let _ = tokio::task::spawn_blocking(move || {
-            root_prune.prune_empty_dirs(&new_parent);
-            root_prune.prune_empty_dirs(&old_parent);
+            let root_prune = Arc::clone(&root);
+            let new_parent = rel_parent(&new_path).to_owned();
+            let old_parent = rel_parent(&old_path).to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                root_prune.prune_empty_dirs(&new_parent);
+                root_prune.prune_empty_dirs(&old_parent);
+            })
+            .await;
+            result
         })
-        .await;
-        result
+        .await
+        .map_err(|e| Error::other(format!("moving file task failed: {e}")))?
     }
 
     async fn check_move_quota(
@@ -1865,12 +1909,20 @@ impl<S: FileStore> Server<S> {
     ) -> Result<(), Error> {
         let (mut done_rx, result) = self.begin_channel_cleanup(channel_id).await?;
         let wait = async {
-            let _ = done_rx.wait_for(|&done| done).await;
+            done_rx.wait_for(|&done| done).await.map_err(|_| {
+                Error::other(format!(
+                    "waiting for channel {channel_id} file cleanup: worker terminated"
+                ))
+            })?;
             let res = result
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
-                .unwrap_or(Ok(()));
+                .ok_or_else(|| {
+                    Error::other(format!(
+                        "waiting for channel {channel_id} file cleanup: missing cleanup result"
+                    ))
+                })?;
             res.map_err(Error::Other)
         };
         match timeout {
@@ -1947,15 +1999,20 @@ impl<S: FileStore> Server<S> {
             (start, tx_opt, done_rx, result_arc, active)
         };
 
-        self.links.revoke_channel(channel_id).await;
-        for active in &active_list {
-            let _ = active.cancel_tx.send(true);
-        }
-
+        // Spawn the cleanup worker BEFORE any cancellable await so dropping
+        // `begin_channel_cleanup` mid-revocation can never drop `done_tx` and
+        // leave the channel permanently tombstoned with unremoved files.
         if start_cleanup && let Some(done_tx) = done_tx_opt {
             let this = Arc::clone(self);
             let result_worker = Arc::clone(&result_arc);
+            let (revoked_tx, revoked_rx) = oneshot::channel::<()>();
             tokio::spawn(async move {
+                this.links.revoke_channel(channel_id).await;
+                for active in &active_list {
+                    let _ = active.cancel_tx.send(true);
+                }
+                let _ = revoked_tx.send(());
+
                 for active in active_list {
                     let mut rx = active.done_rx.clone();
                     let _ = rx.wait_for(|&d| d).await;
@@ -1992,6 +2049,12 @@ impl<S: FileStore> Server<S> {
                 *result_worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(last_res);
                 let _ = done_tx.send(true);
             });
+            let _ = revoked_rx.await;
+        } else {
+            self.links.revoke_channel(channel_id).await;
+            for active in &active_list {
+                let _ = active.cancel_tx.send(true);
+            }
         }
 
         Ok((done_rx, result_arc))

@@ -2691,5 +2691,271 @@ async fn cr_finalize_upload_is_cancel_safe_and_bounds_stalled_add_file() {
         status.error
     );
     conn_handle2.await.unwrap().unwrap();
-    assert!(!dir.path().join("7/hung.txt").exists());
+    // Because an autocommit upsert timeout has an unknown commit outcome,
+    // the published blob must be preserved rather than deleted, while
+    // `file_ops_mu` is released so subsequent operations succeed.
+    assert_eq!(fs::read(dir.path().join("7/hung.txt")).unwrap(), new_body);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        srv.init_upload(
+            &RequestContext::new(),
+            7,
+            "",
+            "after-timeout.txt",
+            4,
+            "u1",
+            0,
+        ),
+    )
+    .await
+    .expect("file_ops_mu remained locked after add_file timeout")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cr_links_if_range_and_fd_budget_and_prune_before_open() {
+    let dir = TempDir::new("links-cr");
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    fs::write(dir.path().join("7/a.txt"), b"abcdef").unwrap();
+    fs::write(dir.path().join("7/b.txt"), b"123456").unwrap();
+    fs::write(dir.path().join("7/c.txt"), b"xyz789").unwrap();
+
+    let reg = Arc::new(LinkRegistry::new(dir.path()));
+    let clock = Arc::new(Mutex::new(SystemTime::now()));
+    let clock_fn = Arc::clone(&clock);
+    reg.set_clock(Arc::new(move || *clock_fn.lock().unwrap()));
+    reg.set_max_retained_fds(2);
+
+    // Multiple links to the same file share one retained FileIdentity FD.
+    let (tok_a1, _) = reg.create("7/a.txt", "a.txt").unwrap();
+    let (_tok_a2, _) = reg.create("7/a.txt", "a.txt").unwrap();
+    let (_tok_b, _) = reg.create("7/b.txt", "b.txt").unwrap();
+    // Third distinct file exceeds the retained FD budget of 2.
+    assert!(matches!(
+        reg.create("7/c.txt", "c.txt"),
+        Err(Error::TooManyLinks)
+    ));
+
+    // Advance clock past TTL: create-only retry prunes expired links BEFORE
+    // opening files and succeeds immediately.
+    *clock.lock().unwrap() += LINK_TTL + Duration::from_secs(1);
+    let (tok_c, _) = reg.create("7/c.txt", "c.txt").unwrap();
+
+    // Verify `If-Range` matching vs stale date vs ETag on 6-byte file.
+    let _ = tok_a1;
+    let res_full = reg
+        .serve_http_request(
+            &Request::builder()
+                .uri(format!("/dl/{tok_c}"))
+                .body(())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_full.status(), StatusCode::OK);
+    let last_mod = res_full
+        .headers()
+        .get("last-modified")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = res_full.into_body().collect_bytes().await.unwrap();
+
+    // Matching If-Range date -> 206 Partial Content with "789".
+    let req_match = Request::builder()
+        .uri(format!("/dl/{tok_c}"))
+        .header("range", "bytes=3-")
+        .header("if-range", &last_mod)
+        .body(())
+        .unwrap();
+    let res_match = reg.serve_http_request(&req_match).await;
+    assert_eq!(res_match.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res_match
+            .into_body()
+            .collect_bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"789"
+    );
+
+    // Stale If-Range date -> 200 OK with full "xyz789".
+    let req_stale = Request::builder()
+        .uri(format!("/dl/{tok_c}"))
+        .header("range", "bytes=3-")
+        .header("if-range", "Mon, 01 Jan 2001 00:00:00 GMT")
+        .body(())
+        .unwrap();
+    let res_stale = reg.serve_http_request(&req_stale).await;
+    assert_eq!(res_stale.status(), StatusCode::OK);
+    assert_eq!(
+        res_stale
+            .into_body()
+            .collect_bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"xyz789"
+    );
+
+    // ETag If-Range validator (links emit no ETag) -> 200 OK with full body.
+    let req_etag = Request::builder()
+        .uri(format!("/dl/{tok_c}"))
+        .header("range", "bytes=3-")
+        .header("if-range", "\"v1\"")
+        .body(())
+        .unwrap();
+    let res_etag = reg.serve_http_request(&req_etag).await;
+    assert_eq!(res_etag.status(), StatusCode::OK);
+    assert_eq!(
+        res_etag.into_body().collect_bytes().await.unwrap().as_ref(),
+        b"xyz789"
+    );
+}
+
+#[tokio::test]
+async fn cr_detached_finalizer_keeps_auth_lease_and_blocks_server_close() {
+    struct LeaseTrackingGuard {
+        active_leases: Arc<AtomicUsize>,
+        lease_was_active_on_release: Arc<AtomicBool>,
+    }
+    impl AccessGuard for LeaseTrackingGuard {
+        fn authorize<'a>(
+            &'a self,
+            ctx: RequestContext,
+            _principal: Principal,
+            scope: i64,
+            _direction: &'a str,
+            effect: GuardEffect<'a>,
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            let active = Arc::clone(&self.active_leases);
+            let flag = Arc::clone(&self.lease_was_active_on_release);
+            Box::pin(async move {
+                struct LeaseDrop(Arc<AtomicUsize>);
+                impl Drop for LeaseDrop {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                active.fetch_add(1, Ordering::SeqCst);
+                let _lease = LeaseDrop(Arc::clone(&active));
+                let res = effect(ctx.with_mutation_rights(scope, "u1", false)).await;
+                if active.load(Ordering::SeqCst) > 0 {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                res
+            })
+        }
+    }
+
+    let dir = TempDir::new("finalize-lease");
+    let inner = FakeFileStore::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let store = Arc::new(GatedStore {
+        inner: Arc::clone(&inner),
+        list_folders_entered: None,
+        list_folders_release: None,
+        add_file_entered: Some(Arc::clone(&entered)),
+        add_file_release: Some(Arc::clone(&release)),
+    });
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+        store,
+    );
+    let active_leases = Arc::new(AtomicUsize::new(0));
+    let lease_active = Arc::new(AtomicBool::new(false));
+    srv.set_access_guard(Some(Arc::new(LeaseTrackingGuard {
+        active_leases: Arc::clone(&active_leases),
+        lease_was_active_on_release: Arc::clone(&lease_active),
+    })));
+
+    let principal = Principal {
+        user_id: 42,
+        session_id: "s42".into(),
+    };
+    let ctx = RequestContext::new()
+        .with_principal(principal)
+        .with_mutation_rights(7, "u1", false);
+    let body = b"guarded-payload";
+    let (id, tok) = srv
+        .init_upload(&ctx, 7, "", "guarded.txt", body.len() as i64, "u1", 0)
+        .await
+        .unwrap();
+
+    let (mut client, server_side) = tokio::io::duplex(4096);
+    let srv_conn = Arc::clone(&srv);
+    let mut conn_fut = Box::pin(async move {
+        srv_conn
+            .serve_external_conn(server_side, "127.0.0.1:50002")
+            .await
+    });
+    let client_task = tokio::spawn(async move {
+        write_json_async(
+            &mut client,
+            FRAME_INIT,
+            &InitMsg {
+                token: tok,
+                transfer_id: id,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        write_frame_async(&mut client, FRAME_CHUNK, body)
+            .await
+            .unwrap();
+        write_json_async(
+            &mut client,
+            FRAME_DIGEST,
+            &DigestMsg {
+                sha256: sha256_hex(body),
+            },
+        )
+        .await
+        .unwrap();
+        client
+    });
+
+    tokio::select! {
+        res = &mut conn_fut => panic!("serve_external_conn ended early: {res:?}"),
+        _ = entered.notified() => {}
+    }
+
+    // Drop the outer connection future while `add_file` is in flight!
+    drop(conn_fut);
+    let _client = client_task.await.unwrap();
+
+    // Authorization lease MUST still be held by the detached finalizer!
+    assert_eq!(
+        active_leases.load(Ordering::SeqCst),
+        1,
+        "authorization lease dropped before detached finalizer settled"
+    );
+
+    // `Server::close()` MUST wait for the detached finalizer to settle.
+    let srv_close = Arc::clone(&srv);
+    let mut close_handle = tokio::spawn(async move { srv_close.close().await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !close_handle.is_finished(),
+        "Server::close returned before detached finalizer finished"
+    );
+
+    // Release `add_file`; both finalizer and `Server::close()` must complete cleanly.
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), &mut close_handle)
+        .await
+        .expect("Server::close hung after releasing detached finalizer")
+        .unwrap();
+    assert_eq!(active_leases.load(Ordering::SeqCst), 0);
+    assert!(lease_active.load(Ordering::SeqCst));
+    assert_eq!(
+        inner.get_file(7, "", "guarded.txt").await.unwrap().size,
+        body.len() as i64
+    );
 }

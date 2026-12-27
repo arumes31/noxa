@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::header::{
     ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, LAST_MODIFIED, RANGE, REFERRER_POLICY,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, IF_RANGE, LAST_MODIFIED, RANGE, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
@@ -35,6 +35,11 @@ pub const LINK_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub const MAX_ACTIVE_LINKS: usize = 4096;
 pub const MAX_LINKS_PER_PRINCIPAL: usize = 64;
+/// Maximum distinct file descriptors retained across active download links'
+/// `FileIdentity` handles so link creation cannot exhaust process descriptor
+/// headroom (e.g. a 1024 soft limit). Multiple links to the same file
+/// generation share a single `Arc<FileIdentity>`.
+pub const MAX_RETAINED_LINK_FDS: usize = 256;
 pub const LINK_TOKEN_BYTES: usize = 16;
 pub const LINK_TOKEN_HEX_LENGTH: usize = LINK_TOKEN_BYTES * 2;
 pub const LINK_TOKEN_ATTEMPTS: usize = 4;
@@ -223,6 +228,7 @@ struct LinkState {
     access_guard: Option<Arc<dyn AccessGuard>>,
     links: HashMap<String, LinkEntry>,
     max_links: usize,
+    max_retained_fds: usize,
     now: LinkClock,
     new_token: TokenGenerator,
     write_deadline_override: Option<Duration>,
@@ -250,6 +256,7 @@ impl LinkRegistry {
                 access_guard: None,
                 links: HashMap::new(),
                 max_links: MAX_ACTIVE_LINKS,
+                max_retained_fds: MAX_RETAINED_LINK_FDS,
                 now: Arc::new(SystemTime::now),
                 new_token: Arc::new(|| random_hex(LINK_TOKEN_BYTES)),
                 write_deadline_override: None,
@@ -273,6 +280,15 @@ impl LinkRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .max_links = max_links;
+    }
+
+    /// Overrides the distinct retained-FD budget across active links (used by
+    /// tests to verify descriptor-headroom enforcement).
+    pub fn set_max_retained_fds(&self, max_retained_fds: usize) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_retained_fds = max_retained_fds;
     }
 
     pub fn set_clock(&self, clock: LinkClock) {
@@ -343,16 +359,10 @@ impl LinkRegistry {
         if st.revoked_channels.contains(&channel) {
             return Err(Error::ChannelDeleted(None));
         }
-        let root = BlobRoot::open_existing(&self.root_dir)
-            .map_err(|_| Error::other("file not found on disk"))?;
-        let file = root
-            .open_regular_blob(&clean_path)
-            .map_err(|_| Error::other("file not found on disk"))?;
-        let identity = Arc::new(
-            FileIdentity::from_file(&file).map_err(|_| Error::other("file not found on disk"))?,
-        );
-        drop(file);
 
+        // Prune expired links and enforce link/principal/FD budgets BEFORE
+        // opening any new file descriptors so create-only retries recover
+        // after TTL expiry even under tight descriptor limits.
         let now = (st.now)();
         prune_expired_locked(&mut st, now);
         if st.links.len() >= st.max_links {
@@ -369,6 +379,39 @@ impl LinkRegistry {
                 return Err(Error::TooManyLinks);
             }
         }
+        let existing_same_path = st
+            .links
+            .values()
+            .find(|l| l.path == clean_path)
+            .map(|l| Arc::clone(&l.identity));
+        let distinct_fds = distinct_identity_count(&st.links);
+        if existing_same_path.is_none() && distinct_fds >= st.max_retained_fds {
+            return Err(Error::TooManyLinks);
+        }
+
+        let root = BlobRoot::open_existing(&self.root_dir)
+            .map_err(|_| Error::other("file not found on disk"))?;
+        let file = root
+            .open_regular_blob(&clean_path)
+            .map_err(|_| Error::other("file not found on disk"))?;
+        let opened_id =
+            FileIdentity::from_file(&file).map_err(|_| Error::other("file not found on disk"))?;
+        drop(file);
+        drop(root);
+
+        // Reuse an already-retained `Arc<FileIdentity>` when the on-disk file
+        // is still the exact same generation, releasing `opened_id`'s duplicate
+        // descriptor immediately. Otherwise enforce the distinct-FD budget.
+        let identity = match existing_same_path {
+            Some(existing) if existing.same_generation(&opened_id) => existing,
+            _ => {
+                if distinct_fds >= st.max_retained_fds {
+                    return Err(Error::TooManyLinks);
+                }
+                Arc::new(opened_id)
+            }
+        };
+
         let generator = Arc::clone(&st.new_token);
         for _ in 0..LINK_TOKEN_ATTEMPTS {
             let token = generator()?;
@@ -644,20 +687,27 @@ impl LinkRegistry {
             );
         }
 
-        // Parse optional Range header (`bytes=start-end`).
-        let (status, start, len) = match parse_range_header(req.headers(), total_size) {
-            RangeParse::None => (StatusCode::OK, 0, total_size),
-            RangeParse::Valid(s, e) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1),
-            RangeParse::Unsatisfiable => {
-                let mut res = text_response(
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    "invalid range\n",
-                    base_headers,
-                );
-                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
-                    res.headers_mut().insert(CONTENT_RANGE, v);
+        // Honor `If-Range` before applying `Range` (matching Go `http.ServeContent`):
+        // if an `If-Range` validator is present and does not match `mod_time`,
+        // ignore `Range` and return the complete representation.
+        let range_allowed = if_range_allows_range(req.headers(), mod_time);
+        let (status, start, len) = if !range_allowed {
+            (StatusCode::OK, 0, total_size)
+        } else {
+            match parse_range_header(req.headers(), total_size) {
+                RangeParse::None => (StatusCode::OK, 0, total_size),
+                RangeParse::Valid(s, e) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1),
+                RangeParse::Unsatisfiable => {
+                    let mut res = text_response(
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "invalid range\n",
+                        base_headers,
+                    );
+                    if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                        res.headers_mut().insert(CONTENT_RANGE, v);
+                    }
+                    return res;
                 }
-                return res;
             }
         };
 
@@ -1196,6 +1246,105 @@ fn sniff_content_type(data: &[u8]) -> &'static str {
     } else {
         "application/octet-stream"
     }
+}
+
+fn distinct_identity_count(links: &HashMap<String, LinkEntry>) -> usize {
+    let mut seen: HashSet<*const FileIdentity> = HashSet::new();
+    for entry in links.values() {
+        seen.insert(Arc::as_ptr(&entry.identity));
+    }
+    seen.len()
+}
+
+/// Evaluates an optional `If-Range` header against `mod_time` (matching Go's
+/// `net/http.checkIfRange` for responses without an ETag).
+fn if_range_allows_range(headers: &HeaderMap, mod_time: SystemTime) -> bool {
+    let Some(raw) = headers.get(IF_RANGE) else {
+        return true;
+    };
+    let Ok(val) = raw.to_str() else {
+        return false;
+    };
+    let val = val.trim();
+    if val.is_empty() {
+        return true;
+    }
+    // We do not emit ETags on download links, so any entity-tag validator fails.
+    if val.starts_with('"') || val.starts_with("W/") {
+        return false;
+    }
+    let Some(if_range_unix) = parse_http_date_unix(val) else {
+        return false;
+    };
+    let mod_unix = OffsetDateTime::from(mod_time).unix_timestamp();
+    mod_unix == if_range_unix
+}
+
+fn parse_http_month(m: &str) -> Option<time::Month> {
+    match m {
+        "Jan" => Some(time::Month::January),
+        "Feb" => Some(time::Month::February),
+        "Mar" => Some(time::Month::March),
+        "Apr" => Some(time::Month::April),
+        "May" => Some(time::Month::May),
+        "Jun" => Some(time::Month::June),
+        "Jul" => Some(time::Month::July),
+        "Aug" => Some(time::Month::August),
+        "Sep" => Some(time::Month::September),
+        "Oct" => Some(time::Month::October),
+        "Nov" => Some(time::Month::November),
+        "Dec" => Some(time::Month::December),
+        _ => None,
+    }
+}
+
+fn parse_hms(s: &str) -> Option<(u8, u8, u8)> {
+    let mut parts = s.split(':');
+    let h: u8 = parts.next()?.parse().ok()?;
+    let m: u8 = parts.next()?.parse().ok()?;
+    let sec: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((h, m, sec))
+}
+
+/// Parses RFC 7231 / Go `http.ParseTime` HTTP-date formats (IMF-fixdate,
+/// RFC 850, and ANSI C `asctime`) into a UTC Unix timestamp.
+fn parse_http_date_unix(s: &str) -> Option<i64> {
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let (year, month, day, h, m, sec) = if tokens.len() == 6 && tokens[5] == "GMT" {
+        // IMF-fixdate: "Mon, 02 Jan 2006 15:04:05 GMT"
+        let day: u8 = tokens[1].parse().ok()?;
+        let month = parse_http_month(tokens[2])?;
+        let year: i32 = tokens[3].parse().ok()?;
+        let (h, m, sec) = parse_hms(tokens[4])?;
+        (year, month, day, h, m, sec)
+    } else if tokens.len() == 4 && tokens[3] == "GMT" {
+        // RFC 850: "Monday, 02-Jan-06 15:04:05 GMT"
+        let mut dparts = tokens[1].split('-');
+        let day: u8 = dparts.next()?.parse().ok()?;
+        let month = parse_http_month(dparts.next()?)?;
+        let yy: i32 = dparts.next()?.parse().ok()?;
+        if dparts.next().is_some() {
+            return None;
+        }
+        let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+        let (h, m, sec) = parse_hms(tokens[2])?;
+        (year, month, day, h, m, sec)
+    } else if tokens.len() == 5 {
+        // ANSI C asctime: "Mon Jan  2 15:04:05 2006"
+        let month = parse_http_month(tokens[1])?;
+        let day: u8 = tokens[2].parse().ok()?;
+        let (h, m, sec) = parse_hms(tokens[3])?;
+        let year: i32 = tokens[4].parse().ok()?;
+        (year, month, day, h, m, sec)
+    } else {
+        return None;
+    };
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let dt = date.with_hms(h, m, sec).ok()?.assume_utc();
+    Some(dt.unix_timestamp())
 }
 
 fn format_http_date(t: SystemTime) -> String {
