@@ -1,0 +1,30 @@
+const	ChannelTypeTemporary	0
+const	ChannelTypeSemiPermanent	1
+const	ChannelTypePermanent	2
+const	DefaultCleanupDelaySecs	60
+sentinel	ErrChannelNotFound	channel not found
+sentinel	ErrInvalidSpec	invalid channel spec
+parse_type	-256	err	invalid channel type -256
+parse_type	-1	err	invalid channel type -1
+parse_type	0	ok	0
+parse_type	1	ok	1
+parse_type	2	ok	2
+parse_type	3	err	invalid channel type 3
+parse_type	256	err	invalid channel type 256
+parse_type	65536	err	invalid channel type 65536
+move	missing_client	client not found
+move	missing_channel	channel not found
+move	home_channel	text channels have no voice
+move	text_only	text channels have no voice
+move	c1_to_2	true	0	0
+move	c2_full_2	channel is full
+move	c1_2_to_4	true	2	2
+leave	missing	client not found
+leave	not_in_channel	client is not in a channel
+leave	c1	true	4
+remove	missing	client not found
+remove	c2	true	c2	2
+lifecycle	nil_op	true	invalid channel spec: channel lifecycle operation is nil
+lifecycle	missing_ch	true	channel not found
+lifecycle	ok	true	true
+reconcile	nil_cb	true	authorization unavailable

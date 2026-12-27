@@ -1622,6 +1622,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-auth"
+version = "0.7.1"
+dependencies = [
+ "argon2",
+ "base64",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "noxa-devicetrust",
+ "noxa-gocompat-ed25519",
+ "noxa-gocompat-strconv",
+ "noxa-gocompat-time",
+ "noxa-netproto",
+ "noxa-safecast",
+ "noxa-store",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "noxa-authorization"
 version = "0.7.1"
 dependencies = [
@@ -1659,6 +1685,19 @@ version = "0.7.1"
 dependencies = [
  "noxa-gocompat-time",
  "noxa-ntp",
+]
+
+[[package]]
+name = "noxa-channels"
+version = "0.7.1"
+dependencies = [
+ "noxa-authorization",
+ "noxa-state",
+ "noxa-store",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
 ]
 
 [[package]]
@@ -2189,6 +2228,25 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "noxa-turn"
+version = "0.7.1"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "crc32fast",
+ "getrandom 0.4.4",
+ "md-5",
+ "noxa-auth",
+ "noxa-config",
+ "noxa-traffic",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

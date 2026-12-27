@@ -1,0 +1,23 @@
+[package]
+name = "noxa-channels"
+description = "Channel tree lifecycle coordinator, persisted channel loading, temporary channel cleanup, role reconciliation, and dynamic public channel pool (port of internal/channels)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-authorization = { path = "../noxa-authorization" }
+noxa-state = { path = "../noxa-state" }
+noxa-store = { path = "../noxa-store" }
+time = "0.3"
+tokio = { version = "1.55.0", features = ["rt", "sync", "time"] }
+tokio-postgres = { version = "0.7.19", features = ["runtime", "with-time-0_3"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

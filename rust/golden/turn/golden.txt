@@ -1,0 +1,43 @@
+const	CredentialLifetimeSecs	3600
+const	AuthorizationLeaseSecs	15
+sentinel	ErrDenied	relay access unavailable
+cred	733363723374	7573657231	3600	1704067200	1704070800:user1	a8d4ALUK1tq6YtNZYtXEnBaqvkg=
+cred	616e6f746865722d736563726574	6162633d	7200	1700000000	1700007200:abc=	yFPaKEqrGFYGWRheCiuADIjEQmc=
+cred		616e6f6e	60	1750000000	1750000060:anon	+8qXsJDWxkzo0xDp/FM9RkQRy40=
+cred	6b	7569643a776974683a636f6c6f6e73	0	1800000000	1800000000:uid:with:colons	ilKPnKwl2ogbHj5tuUwYjMOkaaQ=
+auth_key	75736572	6e6f7861	70617373	1f4f49c1de5dadaddecd5ebd0792288d
+auth_key	616c696365	6578616d706c652e6f7267	736563726574313233	6fb86950cc2417b45689c7a0eb523ce7
+auth_key		7265616c6d		aa32a016d860b914b6161f0c09ba5725
+dest_policy	10.1.2.3:9999	true	true
+dest_policy	10.1.2.3:5432	false	false
+dest_policy	127.0.0.1:80	false	false
+dest_policy	169.254.169.254:80	false	false
+dest_policy	100.64.0.1:53	false	false
+dest_policy	172.16.0.1:443	false	false
+dest_policy	192.0.0.1:80	false	false
+dest_policy	192.0.2.1:80	false	false
+dest_policy	192.168.1.1:80	false	false
+dest_policy	198.18.0.1:80	false	false
+dest_policy	198.51.100.1:80	false	false
+dest_policy	203.0.113.1:80	false	false
+dest_policy	224.0.0.1:1234	false	false
+dest_policy	240.0.0.1:1234	false	false
+dest_policy	0.0.0.1:80	false	false
+dest_policy	9.9.9.9:1234	true	false
+dest_policy	9.9.9.9:12340	false	false
+dest_policy	8.8.8.8:1234	true	false
+dest_policy	1.1.1.1:443	true	false
+dest_policy	[::ffff:127.0.0.1]:80	false	false
+dest_policy	[::ffff:8.8.8.8]:53	true	false
+dest_policy	[2001:4860:4860::8888]:53	false	false
+dest_policy	8.8.8.8:0	false	false
+gen_validate	valid	12342	12597	true
+gen_validate	single	20000	20000	true
+gen_validate	inverted	20001	20000	false
+gen_validate	max_65535	20000	65535	false
+gen_validate	zero_min	0	20000	false
+mgr	issue_unauth	true
+mgr	idempotent	true	1
+mgr	lifetime_ms	3600000
+mgr	auth	true	false
+mgr	revoke	true	false	false	true
