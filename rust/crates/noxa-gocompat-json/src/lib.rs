@@ -5,6 +5,8 @@
 //!
 //! A document is read without recursion: Go takes 10000 levels of nesting.
 
+mod simplefold_table;
+
 use std::fmt;
 
 use noxa_gocompat_strconv::{is_print, quote};
@@ -781,6 +783,7 @@ impl<T: Decode + Default> Decode for Slice<T> {
             Shape::Array(elements) => {
                 let new_len = elements.len();
                 let buf = self.backing.get_or_insert_with(Vec::new);
+                let mut first_err: Option<TypeError> = None;
                 for (i, element) in elements.into_iter().enumerate() {
                     if i == buf.len() {
                         buf.push(T::default());
@@ -788,10 +791,17 @@ impl<T: Decode + Default> Decode for Slice<T> {
                     if i >= self.len {
                         self.len = i + 1;
                     }
-                    buf[i].decode(element)?;
+                    if let Err(err) = buf[i].decode(element)
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
                 }
                 self.len = new_len;
-                Ok(())
+                match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
             }
             _ => Err(TypeError),
         }
@@ -820,22 +830,34 @@ impl Decode for RawMessage {
     }
 }
 
-/// Canonical single-character representative under Unicode simple case
-/// folding (1-to-1 per scalar value, never expanding `ß` to `SS`).
-fn fold_char(c: char) -> char {
-    if c.is_ascii() {
-        return c.to_ascii_lowercase();
+/// Canonical single-character representative under Go's `unicode.SimpleFold`:
+/// the minimum Unicode scalar value in `c`'s fold orbit (ASCII folds to
+/// uppercase `'A'..='Z'` so Kelvin `U+212A` -> `'K'` and long-s `U+017F` ->
+/// `'S'` match ASCII identically to Go's `strings.EqualFold`, while Turkish
+/// dotless `ı` (`U+0131`) stays distinct from `'i'`/`'I'`).
+fn fold_char(c: char) -> u32 {
+    const MASK21: u64 = 0x1f_ffff;
+    const DELTA_BIAS: i32 = 0x10_0000;
+    let cp = c as u32;
+    if cp < 0x80 {
+        return if (cp as u8).is_ascii_lowercase() {
+            cp - 32
+        } else {
+            cp
+        };
     }
-    let mut upper = c.to_uppercase();
-    let u = match (upper.next(), upper.next()) {
-        (Some(ch), None) => ch,
-        _ => c,
-    };
-    let mut lower = u.to_lowercase();
-    match (lower.next(), lower.next()) {
-        (Some(ch), None) => ch,
-        _ => u,
+    let runs = simplefold_table::SIMPLE_FOLD_RUNS;
+    let idx = runs.partition_point(|&w| ((w & MASK21) as u32) <= cp);
+    if let Some(&w) = idx.checked_sub(1).and_then(|i| runs.get(i)) {
+        let lo = (w & MASK21) as u32;
+        let hi = ((w >> 21) & MASK21) as u32;
+        let stride = if ((w >> 42) & 1) == 1 { 2u32 } else { 1u32 };
+        let delta = (((w >> 43) & MASK21) as i32) - DELTA_BIAS;
+        if cp <= hi && (cp - lo).is_multiple_of(stride) {
+            return (cp as i32 + delta) as u32;
+        }
     }
+    cp
 }
 
 /// Go's `strings.EqualFold`: case-insensitive equality under Unicode simple

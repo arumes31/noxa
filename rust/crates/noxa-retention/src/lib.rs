@@ -46,7 +46,8 @@ impl Stop {
     /// Sets this signal and the ones derived from it.
     pub fn set(&self) {
         self.tx.send_replace(true);
-        for child in self.children.lock().expect("stop").drain(..) {
+        let children = std::mem::take(&mut *self.children.lock().expect("stop"));
+        for child in children {
             if let Some(child) = child.upgrade() {
                 child.set();
             }
@@ -170,11 +171,17 @@ impl Clock for SystemClock {
 /// ticker keeps one tick that came late and drops the rest: the ticks stay
 /// on their schedule and the ones that passed meanwhile are skipped.
 fn after_tick(due: Instant, now: Instant) -> Instant {
-    let mut next = due + INTERVAL;
-    while next <= now {
-        next += INTERVAL;
+    if now < due {
+        return due + INTERVAL;
     }
-    next
+    let elapsed_nanos = now.saturating_duration_since(due).as_nanos();
+    let step_nanos = INTERVAL.as_nanos();
+    let periods = (elapsed_nanos / step_nanos) + 1;
+    let delta_nanos = periods.saturating_mul(step_nanos);
+    let secs = u64::try_from(delta_nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let nanos = (delta_nanos % 1_000_000_000) as u32;
+    due.checked_add(Duration::new(secs, nanos))
+        .unwrap_or_else(|| now + INTERVAL)
 }
 
 /// Runs every task once and then again after every tick, until stopped. A
@@ -219,7 +226,11 @@ impl Worker {
     /// and recorder afterwards.
     pub async fn stop(self) {
         self.stop.set();
-        self.handle.await.expect("retention worker");
+        if let Err(err) = self.handle.await
+            && err.is_panic()
+        {
+            std::panic::resume_unwind(err.into_panic());
+        }
     }
 }
 

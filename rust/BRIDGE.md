@@ -453,7 +453,8 @@ call must still run; the function itself returns no error. The first send
 count of an SSRC is the two random bytes read big-endian, drawn again when
 they are `0xffff`, as `rand.Int(rand.Reader, 0xffff)` does.
 
-358 recorded cases (275 own, 83 generated), all match, gate passed, 486
+383 recorded cases (300 own, 83 generated), all match, gate passed (with
+`SplitAnnexBCount` added as a scalar-return canary adapter helper), 486
 lines of Rust for 426 lines of Go (the adapter and the unit).
 
 ### `internal/chatcrypto/`: lane B for the ring, tests for the key file
@@ -898,10 +899,9 @@ the size of a picture from its WebP header; Go's test decodes the picture.
 
 ### `internal/retention/`
 
-The API of the port is provisional: it runs on a thread. It moves to
-tokio, with cancellation, when the unit is completed (ADR-012), and is not
-rewritten before. The state in the
-map is `part`: the rounds after a tick are checked in Rust only.
+The port (`noxa-retention`) runs on tokio with `Stop` / `Batch` cancellation
+(ADR-012). The state in the map is `part`: the rounds after a tick are
+checked in Rust only.
 
 The port (`noxa-retention`) takes the time and the wait between two rounds
 as a parameter (`Clock`), and the logger as a function that gets the name

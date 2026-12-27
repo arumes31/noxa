@@ -136,7 +136,7 @@ pub struct Sampling {
 /// What `new` decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// Console-friendly and colored; otherwise structured JSON.
+    /// Human-readable console format (matching `zap.NewDevelopmentConfig`); otherwise structured JSON.
     pub development: bool,
     pub level: Level,
     pub sampling: Option<Sampling>,

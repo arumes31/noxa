@@ -7,6 +7,8 @@ all-features = false
 [advisories]
 # Deny known security advisories, unmaintained/unsound crates, and yanked versions.
 yanked = "deny"
+unmaintained = "all"
+unsound = "all"
 ignore = []
 
 [licenses]
@@ -18,10 +20,7 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
-    "Zlib",
     "Unicode-3.0",
-    "CDLA-Permissive-2.0",
-    "OpenSSL",
 ]
 confidence-threshold = 0.93
 

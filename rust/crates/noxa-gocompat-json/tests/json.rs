@@ -494,4 +494,61 @@ fn slice_capacity_reuse_like_go() {
     assert_eq!((s.len(), s.cap()), (0, 0));
     s.decode(br#"[{}]"#).unwrap();
     assert_eq!(s.as_slice(), &[Item::default()]);
+
+    // Mid-array error from len=3 -> 2 truncates length to 2 and from len=3 -> 3
+    // continues decoding remaining elements, matching Go 1.27.5 encoding/json.
+    s.decode(br#"[{"a":1,"b":"x"},{"a":2,"b":"y"},{"a":3,"b":"z"}]"#)
+        .unwrap();
+    assert!(s.decode(br#"[{"a":42},{"a":"bad"}]"#).is_err());
+    assert_eq!(
+        s.as_slice(),
+        &[
+            Item {
+                a: 42,
+                b: "x".into()
+            },
+            Item {
+                a: 2,
+                b: "y".into()
+            },
+        ]
+    );
+    s.decode(br#"[{"a":1,"b":"x"},{"a":2,"b":"y"},{"a":3,"b":"z"}]"#)
+        .unwrap();
+    assert!(s.decode(br#"[{"a":10},{"a":"bad"},{"a":30}]"#).is_err());
+    assert_eq!(
+        s.as_slice(),
+        &[
+            Item {
+                a: 10,
+                b: "x".into()
+            },
+            Item {
+                a: 2,
+                b: "y".into()
+            },
+            Item {
+                a: 30,
+                b: "z".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn equal_fold_matches_go_simple_fold_edge_cases() {
+    use noxa_gocompat_json::equal_fold;
+    // Turkish dotless ı (U+0131) does NOT fold to ASCII i/I in Go SimpleFold.
+    assert!(!equal_fold("i", "\u{0131}"));
+    assert!(!equal_fold("I", "\u{0131}"));
+    assert!(!equal_fold("identity", "\u{0131}dentity"));
+    // Kelvin sign (U+212A) folds to K/k, long s (U+017F) folds to S/s.
+    assert!(equal_fold("k", "\u{212A}"));
+    assert!(equal_fold("K", "\u{212A}"));
+    assert!(equal_fold("s", "\u{017F}"));
+    assert!(equal_fold("S", "\u{017F}"));
+    // Multi-char uppercase fallback pairs that Go SimpleFold DOES match.
+    assert!(equal_fold("\u{0390}", "\u{1FD3}"));
+    assert!(equal_fold("\u{03B0}", "\u{1FE3}"));
+    assert!(equal_fold("\u{FB05}", "\u{FB06}"));
 }

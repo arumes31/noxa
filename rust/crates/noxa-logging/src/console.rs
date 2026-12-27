@@ -42,8 +42,9 @@ fn iso8601(out: &mut Vec<u8>, time_nanos: i64, offset_secs: i32) {
     if offset_secs == 0 {
         out.push(b'Z');
     } else {
-        let sign = if offset_secs < 0 { '-' } else { '+' };
-        let abs_mins = offset_secs.unsigned_abs() / 60;
+        let mins = offset_secs / 60;
+        let sign = if mins < 0 { '-' } else { '+' };
+        let abs_mins = mins.unsigned_abs();
         write!(out, "{sign}{:02}{:02}", abs_mins / 60, abs_mins % 60).expect("write");
     }
 }
