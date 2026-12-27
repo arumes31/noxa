@@ -11,6 +11,8 @@ use base64::engine::general_purpose::{GeneralPurpose, PAD, STANDARD};
 use noxa_gocompat_json::{self as json, Decode, RawMessage, Shape, TypeError};
 use sha2::{Digest as _, Sha256};
 
+use crate::text::go_equal_fold_ascii;
+
 const GO_JSON_BASE64: GeneralPurpose =
     GeneralPurpose::new(&B64_ALPHA, PAD.with_decode_allow_trailing_bits(true));
 
@@ -761,21 +763,21 @@ fn decode_history_header(src: &[u8]) -> Result<HistoryHeader, TypeError> {
         Shape::Null => Ok(h),
         Shape::Object(members) => {
             for (name, val) in members {
-                if name.eq_ignore_ascii_case("v") {
+                if go_equal_fold_ascii(&name, "v") {
                     h.v.decode(val)?;
-                } else if name.eq_ignore_ascii_case("source") {
+                } else if go_equal_fold_ascii(&name, "source") {
                     h.source.decode(val)?;
-                } else if name.eq_ignore_ascii_case("target") {
+                } else if go_equal_fold_ascii(&name, "target") {
                     h.target.decode(val)?;
-                } else if name.eq_ignore_ascii_case("transfer") {
+                } else if go_equal_fold_ascii(&name, "transfer") {
                     h.transfer.decode(val)?;
-                } else if name.eq_ignore_ascii_case("seq") {
+                } else if go_equal_fold_ascii(&name, "seq") {
                     h.seq.decode(val)?;
-                } else if name.eq_ignore_ascii_case("total") {
+                } else if go_equal_fold_ascii(&name, "total") {
                     h.total.decode(val)?;
-                } else if name.eq_ignore_ascii_case("digest") {
+                } else if go_equal_fold_ascii(&name, "digest") {
                     h.digest.decode(val)?;
-                } else if name.eq_ignore_ascii_case("sig") {
+                } else if go_equal_fold_ascii(&name, "sig") {
                     h.signature = decode_go_bytes(val)?;
                 }
             }

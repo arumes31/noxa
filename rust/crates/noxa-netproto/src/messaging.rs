@@ -11,6 +11,7 @@ use noxa_gocompat_base64::decode_std_strict;
 use noxa_gocompat_json::{self as json, Decode, Reader, Shape, TypeError};
 
 use crate::DmDevice;
+use crate::text::go_equal_fold_ascii;
 
 // --- call.go ---
 
@@ -741,6 +742,14 @@ pub struct PollDefinition {
     pub closes_at: i64,
 }
 
+/// Matches Go's 1-to-1 `strings.ToLower` (`unicode.ToLower` per rune, without
+/// Unicode SpecialCasing expansions or context-sensitive final sigma).
+fn go_to_lower(s: &str) -> String {
+    s.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
+}
+
 impl PollDefinition {
     /// Validates the poll against `now_unix` (Unix seconds).
     pub fn validate(&self, now_unix: i64) -> Result<(), PollError> {
@@ -755,7 +764,7 @@ impl PollDefinition {
         }
         let mut seen = HashSet::new();
         for option in &self.options {
-            let normalized = option.trim().to_lowercase();
+            let normalized = go_to_lower(option.trim());
             if normalized.is_empty() || option.chars().count() > 80 || !seen.insert(normalized) {
                 return Err(PollError::Invalid);
             }
@@ -798,13 +807,13 @@ fn decode_poll_json(src: &[u8]) -> Result<PollDefinition, TypeError> {
         Shape::Null => Ok(p),
         Shape::Object(members) => {
             for (name, val) in members {
-                if name.eq_ignore_ascii_case("question") {
+                if go_equal_fold_ascii(&name, "question") {
                     p.question.decode(val)?;
-                } else if name.eq_ignore_ascii_case("options") {
+                } else if go_equal_fold_ascii(&name, "options") {
                     p.options.decode(val)?;
-                } else if name.eq_ignore_ascii_case("multiple") {
+                } else if go_equal_fold_ascii(&name, "multiple") {
                     p.multiple.decode(val)?;
-                } else if name.eq_ignore_ascii_case("closes_at") {
+                } else if go_equal_fold_ascii(&name, "closes_at") {
                     p.closes_at.decode(val)?;
                 } else {
                     return Err(TypeError);

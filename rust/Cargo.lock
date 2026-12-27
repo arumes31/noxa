@@ -980,6 +980,7 @@ dependencies = [
  "base64",
  "noxa-admission",
  "noxa-gocompat-base64",
+ "noxa-gocompat-ed25519",
  "noxa-gocompat-json",
  "noxa-olmdir",
  "noxa-safecast",

@@ -8,8 +8,8 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::MessageType;
 use crate::text::is_unicode_cf;
+use crate::{DmCopy, MessageType};
 
 // --- goodbye.go ---
 
@@ -354,6 +354,7 @@ pub struct ChatSend {
     pub reply_to_id: i64,
     pub client_msg_id: String,
     pub recipient_public_key: String,
+    pub copies: Vec<DmCopy>,
     pub dm_action: String,
     pub ref_client_msg_id: String,
 }
@@ -463,4 +464,26 @@ pub struct RelayResponse {
     pub refresh_at: i64,
     pub expires_at: i64,
     pub ice_servers: Vec<IceServer>,
+}
+
+// --- codec.go (ServerConfig) ---
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerConfig {
+    pub max_clients: i64,
+    pub client_timeout_seconds: i64,
+    pub opus_bitrate: i64,
+    pub opus_fec: bool,
+    pub opus_dtx: bool,
+    pub opus_stereo: bool,
+    pub media_limits_management: bool,
+}
+
+impl ServerConfig {
+    /// Reports whether this complete configuration fits runtime limits.
+    pub fn valid_limits(&self) -> bool {
+        (0..=100_000).contains(&self.max_clients)
+            && (30..=86_400).contains(&self.client_timeout_seconds)
+            && (6_000..=510_000).contains(&self.opus_bitrate)
+    }
 }

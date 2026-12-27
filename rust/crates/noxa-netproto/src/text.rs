@@ -5,7 +5,31 @@
 
 use std::fmt;
 
-// --- Unicode Cf helper (Go 1.27.5 `unicode.Cf`) ---
+// --- Unicode helpers (Go 1.27.5 `unicode.Cf` & `strings.EqualFold`) ---
+
+/// Matches Go's `strings.EqualFold(name, ascii_lower)` for pure lowercase ASCII
+/// targets: in Unicode simple case folding, only U+017F (`ſ`) folds to `'s'`
+/// and U+212A (`K`) folds to `'k'`.
+pub(crate) fn go_equal_fold_ascii(name: &str, ascii_lower: &str) -> bool {
+    let mut a = name.chars();
+    let mut b = ascii_lower.bytes();
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(c), Some(want)) => {
+                let folded = match c {
+                    '\u{017f}' => 's',
+                    '\u{212a}' => 'k',
+                    _ => c.to_ascii_lowercase(),
+                };
+                if folded != want as char {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
 
 /// Matches Go 1.27.5 `unicode.Is(unicode.Cf, r)`.
 pub(crate) fn is_unicode_cf(c: char) -> bool {

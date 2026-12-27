@@ -40,11 +40,29 @@ fn frame_buffer_tier(n: usize) -> Option<usize> {
 }
 
 /// Single control-channel frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Frame {
     pub msg_type: u16,
     pub payload: Vec<u8>,
     pooled_tier: Option<usize>,
+}
+
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        self.msg_type == other.msg_type && self.payload == other.payload
+    }
+}
+
+impl Eq for Frame {}
+
+impl Clone for Frame {
+    fn clone(&self) -> Self {
+        Self {
+            msg_type: self.msg_type,
+            payload: self.payload.clone(),
+            pooled_tier: None,
+        }
+    }
 }
 
 impl Frame {
@@ -66,7 +84,8 @@ impl Frame {
         if POISON_RELEASED_FRAMES.load(Ordering::SeqCst) {
             buf.fill(0xA5);
         }
-        if let Ok(mut pool) = pools()[tier].lock()
+        if buf.capacity() == FRAME_BUFFER_TIERS[tier]
+            && let Ok(mut pool) = pools()[tier].lock()
             && pool.len() < MAX_POOLED_PER_TIER
         {
             pool.push(buf);
@@ -167,22 +186,28 @@ pub fn read_frame_limit<R: Read>(r: &mut R, limit: u32) -> Result<Frame, FrameEr
         return Err(FrameError::TooLarge);
     }
 
-    let mut type_bytes = [0u8; 2];
-    let payload_len = (length - 2) as usize;
-    let mut payload = vec![0u8; payload_len];
+    let n = length as usize;
+    let payload_len = n - 2;
     if payload_len == 0 {
+        let mut type_bytes = [0u8; 2];
         read_full(r, &mut type_bytes, "reading frame body")?;
-    } else {
-        // Read into one contiguous call sequence so 0 bytes -> EOF, partial -> UnexpectedEof.
-        let mut body = vec![0u8; length as usize];
-        read_full(r, &mut body, "reading frame body")?;
-        type_bytes.copy_from_slice(&body[..2]);
-        payload.copy_from_slice(&body[2..]);
+        return Ok(Frame {
+            msg_type: u16::from_be_bytes(type_bytes),
+            payload: Vec::new(),
+            pooled_tier: None,
+        });
     }
 
+    // Read into one contiguous allocation so 0 bytes -> EOF, partial -> UnexpectedEof.
+    let mut body = vec![0u8; n];
+    read_full(r, &mut body, "reading frame body")?;
+    let msg_type = u16::from_be_bytes([body[0], body[1]]);
+    body.copy_within(2.., 0);
+    body.truncate(payload_len);
+
     Ok(Frame {
-        msg_type: u16::from_be_bytes(type_bytes),
-        payload,
+        msg_type,
+        payload: body,
         pooled_tier: None,
     })
 }

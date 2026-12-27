@@ -370,6 +370,14 @@ fn every_line_of_the_golden_file() {
                 .valid_position()
                 .to_string()
             }
+            ["server_config_limits", max_clients, timeout_secs, bitrate] => ServerConfig {
+                max_clients: max_clients.parse().expect("i64"),
+                client_timeout_seconds: timeout_secs.parse().expect("i64"),
+                opus_bitrate: bitrate.parse().expect("i64"),
+                ..Default::default()
+            }
+            .valid_limits()
+            .to_string(),
             ["key_fingerprint", k] => key_fingerprint(&text(k)),
             ["valid_server_binding", b] => valid_server_binding(&text(b)).to_string(),
             ["clock_minutes", v] => match clock_minutes(&text(v)) {

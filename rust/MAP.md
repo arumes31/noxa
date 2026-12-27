@@ -461,7 +461,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 2 | `internal/e2ee/durable/` | 2149 | C | todo |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
-| 2 | `internal/netproto/` | 4277 | C | part (773 lines): JSON Encode/Decode and the wire-only message structs (codec.go and the authorization/diagnostics/media struct-only files) wait for JSON support in noxa-authorization and full Marshal/Unmarshal in noxa-gocompat-json |
+| 2 | `internal/netproto/` | 4277 | C | part (789 lines): JSON Encode/Decode and the wire-only message structs (remaining codec.go types and the authorization/diagnostics/media struct-only files) wait for JSON support in noxa-authorization and full Marshal/Unmarshal in noxa-gocompat-json |
 | 3 | `cmd/e2e/` | 2538 | - | todo |
 | 3 | `cmd/loadtest/` | 1064 | - | todo |
 | 3 | `internal/botvoice/` | 214 | - | todo |

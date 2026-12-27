@@ -438,6 +438,20 @@ func main() {
 		fmt.Printf("position\t%s\t%s\t%s\t%s\t=>\t%t\n",
 			hs(p.Context), fmtOptF64(&p.X), fmtOptF64(&p.Y), fmtOptF64(&p.Z), p.ValidPosition())
 	}
+	for _, sc := range []netproto.ServerConfig{
+		{MaxClients: 0, ClientTimeoutSeconds: 30, OpusBitrate: 6000},
+		{MaxClients: 100, ClientTimeoutSeconds: 120, OpusBitrate: 64000, OpusFEC: true, OpusStereo: true},
+		{MaxClients: 100000, ClientTimeoutSeconds: 86400, OpusBitrate: 510000},
+		{MaxClients: -1, ClientTimeoutSeconds: 30, OpusBitrate: 6000},
+		{MaxClients: 100001, ClientTimeoutSeconds: 30, OpusBitrate: 6000},
+		{MaxClients: 0, ClientTimeoutSeconds: 29, OpusBitrate: 6000},
+		{MaxClients: 0, ClientTimeoutSeconds: 86401, OpusBitrate: 6000},
+		{MaxClients: 0, ClientTimeoutSeconds: 30, OpusBitrate: 5999},
+		{MaxClients: 0, ClientTimeoutSeconds: 30, OpusBitrate: 510001},
+	} {
+		fmt.Printf("server_config_limits\t%d\t%d\t%d\t=>\t%t\n",
+			sc.MaxClients, sc.ClientTimeoutSeconds, sc.OpusBitrate, sc.ValidLimits())
+	}
 
 	// 9. Devices, transcripts, revocation, passkeys, history envelope.
 	for _, k := range []string{"", "  abc  ", "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"} {
@@ -602,8 +616,10 @@ func main() {
 		fmt.Printf("history_encode\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t=>\terr\t%s\n",
 			hs("desk\n"), hs("phone"), hs("t1"), 0, 1, hx(records), hx(sig64), hs(err.Error()))
 	}
+	foldedHistory := []byte(strings.Replace(string(plain), `"source":`, "\"\u017fource\":", 1))
 	for _, cand := range [][]byte{
 		plain,
+		foldedHistory,
 		records,
 		append([]byte(nil), plain[:len(plain)-2]...),
 		[]byte(strings.Replace(string(plain), `"seq":0`, `"seq":1`, 1)),
@@ -877,6 +893,10 @@ func main() {
 		{Question: "  ", Options: []string{"A", "B"}, ClosesAt: now.Add(time.Hour).Unix()},
 		{Question: "Q?", Options: []string{"A"}, ClosesAt: now.Add(time.Hour).Unix()},
 		{Question: "Q?", Options: []string{"Today", " today "}, ClosesAt: now.Add(time.Hour).Unix()},
+		{Question: "Q?", Options: []string{"\u0130", "i"}, ClosesAt: now.Add(time.Hour).Unix()},
+		{Question: "Q?", Options: []string{"\u0130", "i\u0307"}, ClosesAt: now.Add(time.Hour).Unix()},
+		{Question: "Q?", Options: []string{"A\u03A3", "a\u03C3"}, ClosesAt: now.Add(time.Hour).Unix()},
+		{Question: "Q?", Options: []string{"A\u03A3", "a\u03C2"}, ClosesAt: now.Add(time.Hour).Unix()},
 		{Question: "Q?", Options: []string{"A", "B"}, ClosesAt: now.Unix()},
 		{Question: "Q?", Options: []string{"A", "B"}, ClosesAt: now.Add(8 * 24 * time.Hour).Unix()},
 	} {
@@ -895,6 +915,7 @@ func main() {
 	fmt.Printf("poll_encode\t%s\t%s\t%t\t%d\t=>\t%s\n", hs(validPoll.Question), hs(strings.Join(validPoll.Options, "|")), validPoll.Multiple, validPoll.ClosesAt, hs(encPoll))
 	for _, body := range []string{
 		encPoll,
+		netproto.PollPrefix + "{\"que\u017ftion\":\"When?\",\"option\u017f\":[\"A\",\"B\"],\"multiple\":true,\"clo\u017fe\u017f_at\":42}",
 		"ordinary message",
 		netproto.PollPrefix + `{"question":"bad","unknown":true}`,
 		netproto.PollPrefix + `{"question":"ok","options":["a","b"],"multiple":false,"closes_at":5} {}`,

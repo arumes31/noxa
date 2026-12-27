@@ -306,17 +306,22 @@ pub fn decode_olm_directory_request(
     let mut reader = Reader::new(&frame.payload);
     let mut seen_stack: Vec<HashSet<String>> = Vec::new();
     let mut saw_any = false;
-    while let Some(token) = reader.next().map_err(|_| OlmDirectoryError::Json)? {
+    loop {
+        let trailing = saw_any && seen_stack.is_empty();
+        let Some(token) = reader.next().map_err(|_| {
+            if trailing {
+                OlmDirectoryError::Invalid
+            } else {
+                OlmDirectoryError::Json
+            }
+        })?
+        else {
+            break;
+        };
         saw_any = true;
         match token {
-            Token::BeginObject => {
+            Token::BeginObject | Token::BeginArray => {
                 // Entering a container checks `depth > 8` where depth = open - 1.
-                if reader.open() - 1 > 8 {
-                    return Err(OlmDirectoryError::Invalid);
-                }
-                seen_stack.push(HashSet::new());
-            }
-            Token::BeginArray => {
                 if reader.open() - 1 > 8 {
                     return Err(OlmDirectoryError::Invalid);
                 }
@@ -340,9 +345,6 @@ pub fn decode_olm_directory_request(
                 }
             }
         }
-    }
-    if !saw_any {
-        return Err(OlmDirectoryError::Json);
     }
 
     let mut r = OlmDirectoryRequest::default();
