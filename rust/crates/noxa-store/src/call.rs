@@ -9,39 +9,67 @@ use crate::conversation::lock_conversation;
 use crate::error::Error;
 use crate::store::Store;
 
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Serialize, Deserialize)]
 struct CallParticipantWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     unique_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     client_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     state: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     public_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     device_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CallSessionWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     conversation_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     caller: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     created_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     ring_until: i64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "is_zero"
+    )]
     ended_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     revision: i64,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "is_false"
+    )]
     key_binding: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     participants: Vec<CallParticipantWire>,
 }
 
@@ -235,5 +263,29 @@ impl Store {
             result.push(decode_call_session(&raw)?);
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_call_session_accepts_go_null_participants_and_null_scalars() {
+        let session = decode_call_session(r#"{"id":"c1","participants":null}"#).unwrap();
+        assert_eq!(session.id, "c1");
+        assert!(session.participants.is_empty());
+
+        let with_null_scalars = decode_call_session(
+            r#"{"id":"c2","conversation_id":null,"caller":null,"created_at":null,"ring_until":null,"ended_at":null,"revision":null,"key_binding":null,"participants":[{"unique_id":null,"client_id":null,"state":"ringing","public_key":null,"device_id":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_null_scalars.id, "c2");
+        assert_eq!(with_null_scalars.caller, "");
+        assert_eq!(with_null_scalars.created_at, 0);
+        assert!(!with_null_scalars.key_binding);
+        assert_eq!(with_null_scalars.participants.len(), 1);
+        assert_eq!(with_null_scalars.participants[0].unique_id, "");
+        assert_eq!(with_null_scalars.participants[0].state, "ringing");
     }
 }

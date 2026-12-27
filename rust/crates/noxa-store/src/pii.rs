@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::Error;
 use crate::store::Store;
@@ -76,7 +76,11 @@ impl PIICipher {
     /// `PIICipher.seal`) with `aad`.
     pub fn open(&self, blob: &[u8], aad: &[u8]) -> Result<String, Error> {
         let plain = self.open_bytes(blob, aad)?;
-        String::from_utf8(plain).map_err(|_| Error::message("PII authentication failed"))
+        String::from_utf8(plain).map_err(|e| {
+            let mut b = e.into_bytes();
+            b.zeroize();
+            Error::message("PII authentication failed")
+        })
     }
 
     /// Decrypts and authenticates raw bytes produced by [`Self::seal_bytes`]

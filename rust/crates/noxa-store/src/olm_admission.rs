@@ -98,7 +98,7 @@ pub(crate) fn encode_copy(c: &AdmissionCopy) -> Result<Vec<u8>, Error> {
         go_json::write_string(&mut out, &c.claim_id);
     }
     out.extend_from_slice(br#","envelope":"#);
-    go_json::marshal_raw(&mut out, c.envelope.as_deref(), 1)
+    go_json::marshal_raw(&mut out, c.envelope.as_deref(), 2)
         .map_err(|e| Error::message(format!("encoding olm copy: {e}")))?;
     out.push(b'}');
     Ok(out)
@@ -948,8 +948,9 @@ impl Store {
             let mut per_account: HashMap<String, i64> = HashMap::new();
             for c in &copies {
                 let env_len = c.envelope.as_ref().map_or(0, Vec::len) as i64;
-                incoming += env_len;
-                *per_account.entry(c.principal.clone()).or_insert(0) += env_len;
+                incoming = incoming.saturating_add(env_len);
+                let entry = per_account.entry(c.principal.clone()).or_insert(0);
+                *entry = entry.saturating_add(env_len);
             }
 
             let global: i64 = tx
@@ -961,7 +962,7 @@ impl Store {
                 .map_err(|e| Error::database("checking global pending olm bytes", e))?
                 .get(0);
             self.note_pending_usage(global);
-            if global + incoming > pending_limit(budgets.global_bytes, control) {
+            if global.saturating_add(incoming) > pending_limit(budgets.global_bytes, control) {
                 self.note_pending_refusal("global", global);
                 return Err(Error::OlmLimit);
             }
@@ -976,7 +977,7 @@ impl Store {
                     .await
                     .map_err(|e| Error::database("checking sender pending olm bytes", e))?
                     .get(0);
-                if sent + incoming > budgets.sender_bytes {
+                if sent.saturating_add(incoming) > budgets.sender_bytes {
                     return Err(Error::OlmLimit);
                 }
                 let mut principals: Vec<&str> = per_account.keys().map(String::as_str).collect();
@@ -991,7 +992,9 @@ impl Store {
                         .await
                         .map_err(|e| Error::database("checking account pending olm bytes", e))?
                         .get(0);
-                    if held + per_account[p] > pending_limit(budgets.account_bytes, false) {
+                    if held.saturating_add(per_account[p])
+                        > pending_limit(budgets.account_bytes, false)
+                    {
                         return Err(Error::OlmLimit);
                     }
                 }
@@ -1005,7 +1008,7 @@ impl Store {
                     .await
                     .map_err(|e| Error::database("checking sender control pending bytes", e))?
                     .get(0);
-                if sent + incoming > budgets.sender_control_bytes {
+                if sent.saturating_add(incoming) > budgets.sender_control_bytes {
                     return Err(Error::OlmLimit);
                 }
                 for (p, &n) in &per_account {
@@ -1018,7 +1021,7 @@ impl Store {
                         .await
                         .map_err(|e| Error::database("checking account control pending bytes", e))?
                         .get(0);
-                    if held + n > budgets.account_control_bytes {
+                    if held.saturating_add(n) > budgets.account_control_bytes {
                         return Err(Error::OlmLimit);
                     }
                 }
@@ -1039,10 +1042,13 @@ impl Store {
                 let copy_limit = if control {
                     budgets.device_copies
                 } else {
-                    budgets.device_copies - OLM_PENDING_DEVICE_CONTROL_COPIES
+                    budgets
+                        .device_copies
+                        .saturating_sub(OLM_PENDING_DEVICE_CONTROL_COPIES)
                 };
                 if count >= copy_limit
-                    || size + env_len + 1024 > pending_limit(budgets.device_bytes, control)
+                    || size.saturating_add(env_len).saturating_add(1024)
+                        > pending_limit(budgets.device_bytes, control)
                 {
                     return Err(Error::OlmLimit);
                 }

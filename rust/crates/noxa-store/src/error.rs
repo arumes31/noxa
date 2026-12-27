@@ -171,6 +171,10 @@ pub enum Error {
         context: String,
         source: io::Error,
     },
+    Context {
+        context: String,
+        source: Box<Error>,
+    },
     Joined(Vec<Error>),
 }
 
@@ -217,6 +221,7 @@ macro_rules! sentinel_predicates {
             pub fn $fn_name(&self) -> bool {
                 match self {
                     $pat => true,
+                    Self::Context { source, .. } => source.$fn_name(),
                     Self::Joined(errs) => errs.iter().any(Self::$fn_name),
                     _ => false,
                 }
@@ -248,6 +253,13 @@ impl Error {
         Self::Io {
             context: context.into(),
             source,
+        }
+    }
+
+    pub(crate) fn with_context(context: impl Into<String>, source: Error) -> Self {
+        Self::Context {
+            context: context.into(),
+            source: Box::new(source),
         }
     }
 
@@ -316,6 +328,7 @@ impl Error {
                 source: deadpool_postgres::PoolError::Timeout(_),
                 ..
             } => true,
+            Self::Context { source, .. } => source.is_deadline_exceeded(),
             Self::Joined(errs) => errs.iter().any(Self::is_deadline_exceeded),
             _ => false,
         }
@@ -325,6 +338,7 @@ impl Error {
     pub fn as_authorization(&self) -> Option<&AuthError> {
         match self {
             Self::Authorization(err) | Self::StoredRolePolicyInvalid(err) => Some(err),
+            Self::Context { source, .. } => source.as_authorization(),
             Self::Joined(errs) => errs.iter().find_map(Self::as_authorization),
             _ => None,
         }
@@ -334,6 +348,7 @@ impl Error {
     pub fn as_conversation(&self) -> Option<ConversationError> {
         match self {
             Self::Conversation(err) => Some(*err),
+            Self::Context { source, .. } => source.as_conversation(),
             Self::Joined(errs) => errs.iter().find_map(Self::as_conversation),
             _ => None,
         }
@@ -343,6 +358,7 @@ impl Error {
     pub fn as_discussion(&self) -> Option<DiscussionError> {
         match self {
             Self::Discussion(err) => Some(*err),
+            Self::Context { source, .. } => source.as_discussion(),
             Self::Joined(errs) => errs.iter().find_map(Self::as_discussion),
             _ => None,
         }
@@ -352,6 +368,7 @@ impl Error {
     pub fn as_poll(&self) -> Option<PollError> {
         match self {
             Self::Poll(err) => Some(*err),
+            Self::Context { source, .. } => source.as_poll(),
             Self::Joined(errs) => errs.iter().find_map(Self::as_poll),
             _ => None,
         }
@@ -361,6 +378,7 @@ impl Error {
     pub fn as_olmdir(&self) -> Option<OlmDirError> {
         match self {
             Self::OlmDir(err) => Some(*err),
+            Self::Context { source, .. } => source.as_olmdir(),
             Self::Joined(errs) => errs.iter().find_map(Self::as_olmdir),
             _ => None,
         }
@@ -370,6 +388,7 @@ impl Error {
     pub fn as_admission(&self) -> Option<&AdmissionError> {
         match self {
             Self::Admission(err) => Some(err),
+            Self::Context { source, .. } => source.as_admission(),
             Self::Joined(errs) => errs.iter().find_map(Self::as_admission),
             _ => None,
         }
@@ -381,6 +400,7 @@ impl Error {
     pub fn sql_state(&self) -> Option<&str> {
         match self {
             Self::Database { source, .. } => source.as_db_error().map(|db| db.code().code()),
+            Self::Context { source, .. } => source.sql_state(),
             Self::Joined(errs) => errs.iter().find_map(Self::sql_state),
             _ => None,
         }
@@ -405,6 +425,7 @@ impl Error {
                     None
                 }
             }),
+            Self::Context { source, .. } => source.unique_violation_constraint(),
             Self::Joined(errs) => errs.iter().find_map(Self::unique_violation_constraint),
             _ => None,
         }
@@ -488,6 +509,13 @@ impl fmt::Display for Error {
                     write!(f, "{context}: {source}")
                 }
             }
+            Self::Context { context, source } => {
+                if context.is_empty() {
+                    write!(f, "{source}")
+                } else {
+                    write!(f, "{context}: {source}")
+                }
+            }
             Self::Joined(errs) => {
                 for (i, err) in errs.iter().enumerate() {
                     if i > 0 {
@@ -513,6 +541,7 @@ impl std::error::Error for Error {
             Self::Database { source, .. } => Some(source),
             Self::Pool { source, .. } => Some(source),
             Self::Io { source, .. } => Some(source),
+            Self::Context { source, .. } => Some(&**source),
             _ => None,
         }
     }
@@ -550,5 +579,42 @@ mod tests {
 
         let joined = Error::join(Some(Error::message("other")), Some(direct)).unwrap();
         assert!(joined.is_deadline_exceeded());
+    }
+
+    #[test]
+    fn context_error_delegates_predicates_sql_state_and_source() {
+        let timeout = Error::pool(
+            "updating locked devices",
+            deadpool_postgres::PoolError::Timeout(deadpool_postgres::TimeoutType::Wait),
+        );
+        let wrapped = Error::with_context("resetting devices", timeout);
+        assert!(wrapped.is_deadline_exceeded());
+        assert_eq!(wrapped.sql_state(), None);
+        assert!(!wrapped.is_unique_violation());
+        assert!(wrapped.to_string().starts_with("resetting devices: "));
+        let src = wrapped.source().expect("context source");
+        assert!(src.to_string().contains("updating locked devices"));
+
+        let sentinel = Error::with_context("outer", Error::OlmConflict);
+        assert!(sentinel.is_olm_conflict());
+        assert!(sentinel.source().is_some());
+        assert_eq!(sentinel.to_string(), format!("outer: {ERR_OLM_CONFLICT}"));
+
+        let domain = Error::with_context("sending", Error::from(ConversationError::Denied));
+        assert_eq!(domain.as_conversation(), Some(ConversationError::Denied));
+        assert!(domain.source().is_some());
+
+        let nested = Error::with_context(
+            "outer",
+            Error::with_context(
+                "inner",
+                Error::DeadlineExceeded("context deadline exceeded".into()),
+            ),
+        );
+        assert!(nested.is_deadline_exceeded());
+        assert_eq!(
+            nested.to_string(),
+            "outer: inner: context deadline exceeded"
+        );
     }
 }

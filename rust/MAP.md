@@ -772,7 +772,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
 | 3 | `internal/webrtc/` | 13709 | C | part (178 lines): live rtc PeerConnection, Engine, Router fanout, and Voice peer wiring wait for Wave 4D |
 | 4 | `internal/recorder/` | 2672 | C | golden (36 lines) |
-| 4 | `internal/store/` | 9287 | C | golden (266 lines) |
+| 4 | `internal/store/` | 9287 | C | golden (268 lines) |
 | 5 | `cmd/migrate/` | 94 | C | golden (13 lines) |
 | 5 | `cmd/role-setup/` | 173 | C | golden (18 lines) |
 | 5 | `internal/auth/` | 1290 | - | todo |

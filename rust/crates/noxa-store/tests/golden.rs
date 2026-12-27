@@ -5,6 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signer as _, SigningKey};
 use noxa_netproto::device_approval_transcript;
+use noxa_olmdir::{RESET_VERSION, Reset as OlmReset};
 use noxa_store::{
     AUDIT_DETAIL_VERSION, AUDIT_PARTITION_MONTHS_AHEAD, DEFAULT_OLM_PENDING_ACCOUNT_BYTES,
     DEFAULT_OLM_PENDING_ACCOUNT_CONTROL_BYTES, DEFAULT_OLM_PENDING_DEVICE_BYTES,
@@ -27,8 +28,9 @@ use noxa_store::{
     WEBHOOK_RATE_WINDOW, add_months, audit_partition_for, audit_quote_ident, audit_quote_literal,
     canonical_device_key, canonical_migration_sql, compare_index_fingerprints, dm_trusted,
     load_embedded_migrations, month_start, no_transaction_migration, normalize_device_name,
-    olm_key_lifecycle_proof, parse_audit_partition, parse_non_transactional_migration,
-    pending_limit, pii_aad, push_auth_aad, quote_identifier, split_postgresql_statements,
+    olm_key_lifecycle_proof, olm_reset_digest, parse_audit_partition,
+    parse_non_transactional_migration, pending_limit, pii_aad, push_auth_aad, quote_identifier,
+    split_postgresql_statements,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -666,6 +668,32 @@ fn golden() {
                     "push_auth_interop\t{device_id}\t{}\t{}",
                     fields[2],
                     local_blob.len()
+                )
+            }
+            "olm_reset_digest" => {
+                let transition_id = hex_decode_str(fields[2]);
+                let sig: Vec<u8> = (1u8..=64).collect();
+                let rec = OlmReset {
+                    version: RESET_VERSION.to_owned(),
+                    server: format!("tls-sha256:{}", "a".repeat(64)),
+                    principal: "alice".to_owned(),
+                    device: "dev-1".to_owned(),
+                    transition_id,
+                    old_epoch: 1,
+                    old_identity: "A".repeat(43),
+                    old_signing: "B".repeat(43),
+                    new_epoch: 2,
+                    new_identity: "C".repeat(43),
+                    new_signing: "D".repeat(43),
+                    generation: 2,
+                    publication_digest: "e".repeat(64),
+                    reason: "lost".to_owned(),
+                    signature: sig,
+                };
+                let got_digest = olm_reset_digest(&rec).unwrap();
+                format!(
+                    "olm_reset_digest\t{}\t{}\t{got_digest}",
+                    fields[1], fields[2]
                 )
             }
             other => panic!("line {}: unknown kind {other}", index + 1),

@@ -42,6 +42,7 @@ import (
 	"github.com/lib/pq"
 
 	"noxa/internal/e2ee/admission"
+	"noxa/internal/e2ee/olmdir"
 	"noxa/internal/netproto"
 	"noxa/internal/store"
 )
@@ -811,4 +812,38 @@ func main() {
 		must(os.WriteFile(filepath.Join(inDir, "go_push_auth.bin"), pushBlob, 0o600))
 	}
 	line("push_auth_interop", pushDevID, h(rawPushAuth), strconv.Itoa(len(pushBlob)))
+
+	// 16. OlmResetReceipt.digest JSON canonicalization parity (HTML & line-separator escaping).
+	resetSig := make([]byte, 64)
+	for i := range resetSig {
+		resetSig[i] = byte(i + 1)
+	}
+	for _, tc := range []struct {
+		name         string
+		transitionID string
+	}{
+		{"plain", "reset-1"},
+		{"html_and_linesep", "reset-<1>&2>\u2028\u2029"},
+	} {
+		rec := olmdir.Reset{
+			Version:           olmdir.ResetVersion,
+			Server:            "tls-sha256:" + strings.Repeat("a", 64),
+			Principal:         "alice",
+			Device:            "dev-1",
+			TransitionID:      tc.transitionID,
+			OldEpoch:          1,
+			OldIdentity:       strings.Repeat("A", 43),
+			OldSigning:        strings.Repeat("B", 43),
+			NewEpoch:          2,
+			NewIdentity:       strings.Repeat("C", 43),
+			NewSigning:        strings.Repeat("D", 43),
+			Generation:        2,
+			PublicationDigest: strings.Repeat("e", 64),
+			Reason:            "lost",
+			Signature:         resetSig,
+		}
+		b, err := json.Marshal(rec)
+		must(err)
+		line("olm_reset_digest", tc.name, hs(tc.transitionID), admission.Digest(b))
+	}
 }

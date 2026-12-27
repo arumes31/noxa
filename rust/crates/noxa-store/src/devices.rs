@@ -887,7 +887,7 @@ impl Store {
                 &[&reason],
             )
             .await
-            .map_err(|e| Error::message(format!("resetting devices: {e}")))?;
+            .map_err(|e| Error::with_context("resetting devices", e))?;
         Ok(revoked)
     }
 
@@ -914,7 +914,7 @@ impl Store {
                     &[],
                 )
                 .await
-                .map_err(|e| Error::message(format!("revoking idle devices: {e}")))?;
+                .map_err(|e| Error::with_context("revoking idle devices", e))?;
             revoked.extend(batch);
             if !more {
                 break;
@@ -936,7 +936,7 @@ impl Store {
                     &[],
                 )
                 .await
-                .map_err(|e| Error::message(format!("warning idle devices: {e}")))?;
+                .map_err(|e| Error::with_context("warning idle devices", e))?;
             warned.extend(batch);
             if !more {
                 break;

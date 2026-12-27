@@ -34,7 +34,7 @@ use noxa_store::{
     Passkey, PendingFilter, PreKey, PreKeyBundle, PushSubscription, RoleChannelCreate,
     RoleChannelSettings, SignedRevocation, Store, acquire_role_process_lease, add_months,
     audit_partition_for, load_embedded_migrations, month_start, olm_key_lifecycle_proof,
-    parse_audit_partition, quote_identifier,
+    olm_reset_digest, parse_audit_partition, quote_identifier,
 };
 use noxa_traffic::{Bucket, Counter, Counts, Recorder};
 use time::OffsetDateTime;
@@ -3332,6 +3332,22 @@ async fn olm_full_lifecycle_directory_admission_delivery_reset_retirement_retent
         .unwrap();
     assert_eq!(reset_rcpt.account_epoch, 2);
     assert_eq!(reset_rcpt.publication_digest, pub_dig);
+    assert_eq!(reset_rcpt.digest, olm_reset_digest(&reset_rec).unwrap());
+
+    // Verify Error::Context preserves real PostgreSQL SQLSTATE & Error::source().
+    let dup_err = store
+        .register_user_with_default_role(bob_uid, "dup_bob_ctx", "pw", "")
+        .await
+        .unwrap_err();
+    assert_eq!(dup_err.sql_state(), Some("23505"));
+    let ctx_err = noxa_store::Error::Context {
+        context: "wrapping unique violation".to_owned(),
+        source: Box::new(dup_err),
+    };
+    assert_eq!(ctx_err.sql_state(), Some("23505"));
+    assert!(ctx_err.is_unique_violation());
+    assert!(ctx_err.unique_violation_constraint().is_some());
+    assert!(std::error::Error::source(&ctx_err).is_some());
 
     let chain = store
         .olm_reset_chain(&alice_src, &bob_dev.device_id, 1)

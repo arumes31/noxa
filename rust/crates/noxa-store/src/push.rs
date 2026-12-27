@@ -1,6 +1,8 @@
 //! Web Push subscription and preference persistence (port of
 //! `internal/store/push.go`).
 
+use std::borrow::Cow;
+
 use time::OffsetDateTime;
 
 use crate::error::Error;
@@ -76,12 +78,14 @@ impl Store {
     /// Stores or replaces the Web Push subscription of an active web device.
     /// An endpoint moves to the newest device that reports it.
     pub async fn save_push_subscription(&self, p: &PushSubscription) -> Result<(), Error> {
-        let auth_stored = if let Some(cipher) = self.pii_cipher() {
-            cipher
-                .seal_bytes(&p.auth, &push_auth_aad(&p.device_id))
-                .map_err(|e| Error::message(format!("encrypting push auth secret: {e}")))?
+        let auth_stored: Cow<'_, [u8]> = if let Some(cipher) = self.pii_cipher() {
+            Cow::Owned(
+                cipher
+                    .seal_bytes(&p.auth, &push_auth_aad(&p.device_id))
+                    .map_err(|e| Error::message(format!("encrypting push auth secret: {e}")))?,
+            )
         } else {
-            p.auth.clone()
+            Cow::Borrowed(p.auth.as_slice())
         };
 
         let mut client = self.get_client("saving push subscription").await?;
@@ -112,7 +116,7 @@ impl Store {
             .map_err(|e| Error::database("saving push subscription", e))?;
 
             let p256dh = p.p256dh.as_slice();
-            let auth_slice = auth_stored.as_slice();
+            let auth_slice = auth_stored.as_ref();
             let affected = tx
                 .execute(
                     "INSERT INTO push_subscriptions \

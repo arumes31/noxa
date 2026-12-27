@@ -633,7 +633,10 @@ impl Store {
                 }
                 recipients.push(member.unique_id.clone());
                 if inserted {
-                    let body = &message.envelopes[&member.unique_id];
+                    let body = message
+                        .envelopes
+                        .get(&member.unique_id)
+                        .ok_or_else(|| Error::from(ConversationError::Invalid))?;
                     tx.execute(
                         "INSERT INTO private_conversation_envelopes(message_id, recipient_uid, ciphertext) \
                          VALUES($1, $2, $3)",

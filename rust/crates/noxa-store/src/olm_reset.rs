@@ -14,6 +14,22 @@ use crate::store::Store;
 /// Receipt returned when an Olm account-epoch reset transition commits.
 pub type OlmResetReceipt = ResetReceipt;
 
+/// Encodes [`Reset`] identically to Go's `json.Marshal` (escaping `<`, `>`,
+/// `&`, U+2028, and U+2029) so [`OlmResetReceipt::digest`] matches Go
+/// byte-for-byte.
+pub fn encode_olm_reset(r: &Reset) -> Result<Vec<u8>, Error> {
+    let raw =
+        serde_json::to_vec(r).map_err(|e| Error::message(format!("encoding olm reset: {e}")))?;
+    noxa_gocompat_json::compact(&raw, 1, true)
+        .map_err(|e| Error::message(format!("encoding olm reset: {e}")))
+}
+
+/// Computes the exact SHA-256 hex digest Go stores in
+/// [`OlmResetReceipt::digest`] for `r`.
+pub fn olm_reset_digest(r: &Reset) -> Result<String, Error> {
+    Ok(digest(&encode_olm_reset(r)?))
+}
+
 impl Store {
     /// Atomically validates and records a signed Olm account-epoch reset and
     /// installs the replacement bundle, returning its receipt (idempotent by
@@ -33,8 +49,7 @@ impl Store {
         let body_res: Result<OlmResetReceipt, Error> = async {
             source_lock(&tx, a, false).await?;
 
-            let encoded = serde_json::to_vec(r)
-                .map_err(|e| Error::message(format!("encoding olm reset: {e}")))?;
+            let encoded = encode_olm_reset(r)?;
 
             let prior_row = tx
                 .query_opt(
@@ -130,7 +145,9 @@ impl Store {
             .await
             .map_err(|e| Error::database("archiving olm account history", e))?;
 
-            let bundle_bytes = serde_json::to_vec(b)
+            let bundle_raw = serde_json::to_vec(b)
+                .map_err(|e| Error::message(format!("encoding reset bundle: {e}")))?;
+            let bundle_bytes = noxa_gocompat_json::compact(&bundle_raw, 1, true)
                 .map_err(|e| Error::message(format!("encoding reset bundle: {e}")))?;
             let mut new_high: i64 = -1;
             for k in &b.one_time_keys {
@@ -195,7 +212,9 @@ impl Store {
                 digest: digest(&encoded),
                 publication_digest: pub_digest,
             };
-            let receipt_bytes = serde_json::to_vec(&out)
+            let receipt_raw = serde_json::to_vec(&out)
+                .map_err(|e| Error::message(format!("encoding olm reset receipt: {e}")))?;
+            let receipt_bytes = noxa_gocompat_json::compact(&receipt_raw, 1, true)
                 .map_err(|e| Error::message(format!("encoding olm reset receipt: {e}")))?;
             let enc_slice = encoded.as_slice();
             let rcpt_slice = receipt_bytes.as_slice();
@@ -274,5 +293,38 @@ impl Store {
             .await
             .map_err(|e| Error::database("committing olm reset chain read", e))?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_olm_reset_escapes_html_and_line_separators_like_go() {
+        let rec = Reset {
+            version: noxa_olmdir::RESET_VERSION.to_owned(),
+            server: format!("tls-sha256:{}", "a".repeat(64)),
+            principal: "alice".to_owned(),
+            device: "dev-1".to_owned(),
+            transition_id: "reset-<1>&2>\u{2028}\u{2029}".to_owned(),
+            old_epoch: 1,
+            old_identity: "A".repeat(43),
+            old_signing: "B".repeat(43),
+            new_epoch: 2,
+            new_identity: "C".repeat(43),
+            new_signing: "D".repeat(43),
+            generation: 2,
+            publication_digest: "e".repeat(64),
+            reason: "lost".to_owned(),
+            signature: (1u8..=64).collect(),
+        };
+        let encoded = encode_olm_reset(&rec).unwrap();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(
+            text.contains(r#""transition_id":"reset-\u003c1\u003e\u00262\u003e\u2028\u2029""#),
+            "unexpected encoded reset: {text}"
+        );
+        assert_eq!(olm_reset_digest(&rec).unwrap(), digest(&encoded));
     }
 }

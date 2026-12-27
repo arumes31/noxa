@@ -82,7 +82,9 @@ impl Store {
                 return Err(Error::OlmAuthority);
             }
 
-            let encoded = serde_json::to_vec(b).map_err(|_| Error::from(OlmDirError::Invalid))?;
+            let raw = serde_json::to_vec(b).map_err(|_| Error::from(OlmDirError::Invalid))?;
+            let encoded = noxa_gocompat_json::compact(&raw, 1, true)
+                .map_err(|_| Error::from(OlmDirError::Invalid))?;
             if encoded.len() > MAX_BYTES {
                 return Err(OlmDirError::Invalid.into());
             }

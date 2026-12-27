@@ -123,7 +123,7 @@ pub use olm_pending::{
     OLM_PENDING_CONTROL_RESERVE, OLM_PENDING_DEVICE_CONTROL_COPIES, OlmPendingBudgets,
     pending_limit,
 };
-pub use olm_reset::OlmResetReceipt;
+pub use olm_reset::{OlmResetReceipt, encode_olm_reset, olm_reset_digest};
 pub use olm_rosters::OlmRosterSnapshot;
 pub use passkeys::Passkey;
 pub use pii::{PIICipher, pii_aad};

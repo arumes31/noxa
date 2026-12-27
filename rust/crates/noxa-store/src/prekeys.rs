@@ -174,7 +174,7 @@ impl Store {
 
             upsert_prekeys(&tx, user_id, &otks)
                 .await
-                .map_err(|e| Error::message(format!("publishing one-time prekeys: {e}")))?;
+                .map_err(|e| Error::with_context("publishing one-time prekeys", e))?;
             check_stored_prekeys(&tx, user_id).await?;
             Ok(())
         }
@@ -309,7 +309,7 @@ impl Store {
         let body_res: Result<(), Error> = async {
             upsert_prekeys(&tx, user_id, keys)
                 .await
-                .map_err(|e| Error::message(format!("publishing prekeys: {e}")))?;
+                .map_err(|e| Error::with_context("publishing prekeys", e))?;
             check_stored_prekeys(&tx, user_id).await?;
             Ok(())
         }

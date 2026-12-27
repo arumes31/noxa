@@ -92,9 +92,13 @@ fn encode_delivery_page(page: &OlmDeliveryPage) -> Result<Vec<u8>, Error> {
         if i > 0 {
             out.push(b',');
         }
-        let sb = serde_json::to_vec(&d.source_bundle)
+        let sb_raw = serde_json::to_vec(&d.source_bundle)
             .map_err(|e| Error::message(format!("encoding source bundle: {e}")))?;
-        let tb = serde_json::to_vec(&d.target_bundle)
+        let sb = go_json::compact(&sb_raw, 1, true)
+            .map_err(|e| Error::message(format!("encoding source bundle: {e}")))?;
+        let tb_raw = serde_json::to_vec(&d.target_bundle)
+            .map_err(|e| Error::message(format!("encoding target bundle: {e}")))?;
+        let tb = go_json::compact(&tb_raw, 1, true)
             .map_err(|e| Error::message(format!("encoding target bundle: {e}")))?;
         let mb = d
             .manifest
