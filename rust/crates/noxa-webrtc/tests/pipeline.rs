@@ -2327,6 +2327,7 @@ fn extreme_arithmetic_rtp_ticks_audio_continuity_and_observe_reception() {
             ssrc: 99,
             last_sender_report: lsr,
             delay: u32::MAX,
+            ..ReceptionReport::default()
         },
         sent_at.add(-i64::MAX),
     );

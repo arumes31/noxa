@@ -1,0 +1,36 @@
+cfg_val	0	ffmpeg	webm	16	true	false
+cfg_val	1	ffmpeg	mp4	4	true	false
+cfg_val	2	ffmpeg	webm	16	false	true
+cfg_val	3	ffmpeg	mkv	16	false	true
+cfg_val	4	ffmpeg	webm	16	false	true
+cfg_val	5	ffmpeg	webm	65	false	true
+cfg_val	6	ff\x00mpeg	webm	16	false	true
+cfg_val	7	ffmpeg	webm	16	false	true
+cfg_val	8	ffmpeg	webm	16	false	true
+args	def_both	-hide_banner|-loglevel|warning|-protocol_whitelist|file,udp,rtp|-i|in.sdp|-c:a|copy|-c:v|copy|-n|out.webm
+args	def_audio	-hide_banner|-loglevel|warning|-protocol_whitelist|file,udp,rtp|-i|in.sdp|-c:a|copy|-n|out.webm
+args	def_video	-hide_banner|-loglevel|warning|-protocol_whitelist|file,udp,rtp|-i|in.sdp|-c:v|copy|-n|out.webm
+args	cap_both	-hide_banner|-loglevel|warning|-protocol_whitelist|file,udp,rtp|-i|in.sdp|-c:a|libopus|-c:v|h264_nvenc|-preset|p1|-t|14400|-n|out.mp4
+args	cap_video	-hide_banner|-loglevel|warning|-protocol_whitelist|file,udp,rtp|-i|in.sdp|-c:v|h264_nvenc|-preset|p1|-t|14400|-n|out.mp4
+sdp	both	v=0\no=- 0 0 IN IP4 127.0.0.1\ns=noxa recording\nc=IN IP4 127.0.0.1\nt=0 0\nm=audio 40000 RTP/AVP 111\na=rtpmap:111 opus/48000/2\nm=video 40002 RTP/AVP 96\na=rtpmap:96 VP8/90000\n
+sdp	audio	v=0\no=- 0 0 IN IP4 127.0.0.1\ns=noxa recording\nc=IN IP4 127.0.0.1\nt=0 0\nm=audio 40000 RTP/AVP 111\na=rtpmap:111 opus/48000/2\n
+sdp	video	v=0\no=- 0 0 IN IP4 127.0.0.1\ns=noxa recording\nc=IN IP4 127.0.0.1\nt=0 0\nm=video 40002 RTP/AVP 96\na=rtpmap:96 VP8/90000\n
+tap_id	1	1	recorder:1:1
+tap_id	42	7	recorder:42:7
+tap_id	999	123456	recorder:999:123456
+manifest_name	channel-1-0123456789abcdef0123456789abcdef.json	true	1
+manifest_name	channel-42-ffffffffffffffffffffffffffffffff.json	true	42
+manifest_name	channel-0-0123456789abcdef0123456789abcdef.json	false	
+manifest_name	channel-1-0123456789ABCDEF0123456789abcdef.json	false	
+manifest_name	channel-1-0123456789abcdef.json	false	
+manifest_name	../channel-1-0123456789abcdef0123456789abcdef.json	false	
+manifest_name	unrelated.txt	false	
+media_name	channel-1-20260101-120000.000000000-0123456789abcdef01234567.webm	true
+media_name	channel-99-20260807-235959.987654321-abcdef0123456789abcdef01.mp4	true
+media_name	channel-0-20260101-120000.000000000-0123456789abcdef01234567.webm	false
+media_name	channel-1-20260101-120000.000000000-0123456789abcdef01234567.mkv	false
+media_name	channel-1-20260101-120000.00000000-0123456789abcdef01234567.webm	false
+media_name	../channel-1-20260101-120000.000000000-0123456789abcdef01234567.webm	false
+media_name	channel-1-invalid.webm	false
+manifest_json	{"version":1,"channel_id":7,"started_at":"2026-08-07T12:00:00.123456Z","ended_at":"2026-08-07T12:05:00Z","alignment":"server arrival offsets; approximate cross-source alignment","tracks":[{"publisher":"alice","slot":"mic","ssrc":42,"source_epoch":3,"codec":"opus","file":"channel-7-20260807-120000.123456000-0123456789abcdef01234567.webm","start_ms":150,"end_ms":300000}],"notes":["bob cam from 200ms not recorded: unsupported video codec \"video/H264\""]}
+rtcp_bye	81cb00060000002a117265636f7264696e672073746f707065640000

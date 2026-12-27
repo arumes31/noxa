@@ -3,9 +3,11 @@
 package webrtc
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -700,6 +702,260 @@ func GoldenRun() []string {
 		emit("watch_helpers\t%s\t%s\t%s\t%s\t%v\t%v\t%v",
 			watchSlot(SlotCam), watchSlot(SlotScreen), watchSlot(SlotScreenAudio), watchSlot(SlotMic),
 			layerFallback("f"), layerFallback("h"), layerFallback("q"))
+	}
+
+	// 12. Opus per-channel SDP fmtp rewriting
+	{
+		cfgs := []ChannelAudio{
+			{},
+			{Bitrate: 0, FEC: true, DTX: false, Stereo: false},
+			{Bitrate: 64000, FEC: true, DTX: true, Stereo: false},
+			{Bitrate: 96000, FEC: false, DTX: false, Stereo: true},
+			{Bitrate: 128000, FEC: true, DTX: false, Stereo: true},
+		}
+		for i, c := range cfgs {
+			emit("opus_cfg\t%d\t%t\t%t\t%s", i, c.IsZero(), c.IsMusic(), c.fmtp())
+		}
+		sdpCRLF := "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 9\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=rtpmap:9 G722/8000\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n"
+		sdpInsert := "v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 111\na=rtpmap:111 opus/48000/2\nm=audio 9 UDP/TLS/RTP/SAVPF 109\na=rtpmap:109 opus/48000/2\na=fmtp:109 old=1\n"
+		r1 := RewriteOpusFMTP(sdpCRLF, ChannelAudio{Bitrate: 128000, FEC: true, Stereo: true})
+		r2 := RewriteOpusFMTP(sdpInsert, ChannelAudio{Bitrate: 48000, DTX: true})
+		emit("opus_sdp\t0\t%s", strings.ReplaceAll(strings.ReplaceAll(r1, "\r", "\\r"), "\n", "\\n"))
+		emit("opus_sdp\t1\t%s", strings.ReplaceAll(strings.ReplaceAll(r2, "\r", "\\r"), "\n", "\\n"))
+	}
+
+	// 13. Remote ICE SSRF policy
+	{
+		for i, bad := range []string{"not-a-cidr", "10.0.0.0/33", "::ffff:10.0.0.0/104"} {
+			_, err := remoteICEPolicy([]string{bad}, false)
+			emit("ice_bad_cidr\t%d\t%t", i, err != nil)
+		}
+		polDefault, _ := remoteICEPolicy(nil, false)
+		polLoop, _ := remoteICEPolicy(nil, true)
+		polAllow, _ := remoteICEPolicy([]string{"10.0.0.0/8", "fc00::/7", "100.64.0.0/10"}, false)
+		ips := []string{
+			"8.8.8.8",
+			"127.0.0.1",
+			"10.1.2.3",
+			"100.64.0.1",
+			"169.254.169.254",
+			"224.0.0.1",
+			"240.0.0.1",
+			"0.0.0.1",
+			"2606:4700:4700::1111",
+			"::1",
+			"fd00::1",
+			"fe80::1",
+			"ff02::1",
+			"64:ff9b::7f00:1",
+			"64:ff9b::808:808",
+			"64:ff9b:1::808:808",
+			"2002:a00:1::1",
+			"2002:808:808::1",
+			"2001:0::ffff:ffff:80ff:fffe",
+			"2001:0::ffff:ffff:f7f7:f7f7",
+		}
+		for _, ipStr := range ips {
+			ip := net.ParseIP(ipStr)
+			emit("ice_ip\t%s\t%t\t%t\t%t", ipStr, polDefault(ip), polLoop(ip), polAllow(ip))
+		}
+	}
+
+	// 14. Echo scope & Whisper scope
+	{
+		r := NewRouter(nil)
+		r.SetEchoChannel(99)
+		r.JoinChannel(99, "echoA")
+		r.JoinChannel(99, "echoB")
+		r.JoinChannel(1, "alice")
+		r.JoinChannel(1, "bob")
+		r.JoinChannel(2, "carol")
+		r.mu.Lock()
+		epA := r.echoMembers["echoA"]
+		epB := r.echoMembers["echoB"]
+		pubSame := r.echoPublisherAllowedLocked("echoA", "echoA")
+		pubCross := r.echoPublisherAllowedLocked("echoA", "echoB")
+		pubNorm := r.echoPublisherAllowedLocked("alice", "bob")
+		dSelf := MediaDelivery{SenderID: "echoA", RecipientID: "echoA", EchoEpoch: epA}
+		dCross := MediaDelivery{SenderID: "echoA", RecipientID: "echoB", EchoEpoch: epA}
+		dTap := MediaDelivery{SenderID: "echoA", RecipientID: "echoA", EchoEpoch: epA, Tap: true}
+		dStale := MediaDelivery{SenderID: "echoA", RecipientID: "echoA", EchoEpoch: epA + 1}
+		dNorm := MediaDelivery{SenderID: "alice", RecipientID: "bob", EchoEpoch: 0}
+		dNormToEcho := MediaDelivery{SenderID: "alice", RecipientID: "echoA", EchoEpoch: 0}
+		r.echoScopeMu.RLock()
+		allowRes := []bool{
+			r.echoAllowedLocked(dSelf),
+			r.echoAllowedLocked(dCross),
+			r.echoAllowedLocked(dTap),
+			r.echoAllowedLocked(dStale),
+			r.echoAllowedLocked(dNorm),
+			r.echoAllowedLocked(dNormToEcho),
+		}
+		r.echoScopeMu.RUnlock()
+		r.mu.Unlock()
+		emit("echo_scope\t%t:%t\t%t:%t:%t\t%v", epA > 0, epB > 0 && epB != epA, pubSame, pubCross, pubNorm, allowRes)
+
+		r.SetWhisper("alice", []string{"carol"}, nil, true)
+		r.SetWhisper("echoA", []string{"carol"}, nil, true)
+		r.mu.RLock()
+		r.whisperScopeMu.RLock()
+		wAlice := r.whisperScopes["alice"]
+		wEcho := r.whisperScopes["echoA"]
+		wChecks := []bool{
+			r.whisperAllowedLocked(MediaDelivery{SenderID: "alice", RecipientID: "carol", Slot: SlotMic, Whisper: true, WhisperRevision: wAlice.revision}),
+			r.whisperAllowedLocked(MediaDelivery{SenderID: "alice", RecipientID: "bob", Slot: SlotMic, Whisper: true, WhisperRevision: wAlice.revision}),
+			r.whisperAllowedLocked(MediaDelivery{SenderID: "alice", RecipientID: "carol", Slot: SlotMic, Whisper: true, WhisperRevision: wAlice.revision, Tap: true}),
+			r.whisperAllowedLocked(MediaDelivery{SenderID: "alice", RecipientID: "carol", Slot: SlotMic, Whisper: true, WhisperRevision: wAlice.revision + 1}),
+			r.whisperAllowedLocked(MediaDelivery{SenderID: "echoA", RecipientID: "carol", Slot: SlotMic, Whisper: false, WhisperRevision: wEcho.revision}),
+		}
+		r.whisperScopeMu.RUnlock()
+		r.mu.RUnlock()
+		emit("whisper_scope\t%t:%d\t%t:%d\t%v", wAlice.active, wAlice.revision, wEcho.active, wEcho.revision, wChecks)
+	}
+
+	// 15. Publisher access SDP sanitizeOffer
+	{
+		r := NewRouter(nil)
+		tr, _ := pion.NewTrackLocalStaticRTP(pion.RTPCodecCapability{MimeType: pion.MimeTypeOpus, ClockRate: 48000}, "noxa-track-keep", "noxa-stream-keep")
+		r.pubTracks["sub"] = map[string]*pubTrack{"pub": {audio: map[string]*pubSlot{SlotMic: {track: tr}}, video: map[string]*pubSlot{}}}
+		offer := "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:noxa-stream-keep noxa-track-keep\r\na=ssrc:1 msid:noxa-stream-keep noxa-track-keep\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:noxa-stream-stale noxa-track-stale\r\na=ssrc:2 msid:noxa-stream-stale noxa-track-stale\r\na=ssrc-group:FID 2 3\r\na=sendonly\r\n"
+		unann := r.unannouncedOutputs("sub", offer)
+		san, removed := r.sanitizeOffer("sub", offer)
+		emit("sanitize_offer\t%d\t%t\t%s", unann, removed, strings.ReplaceAll(strings.ReplaceAll(san, "\r", "\\r"), "\n", "\\n"))
+	}
+
+	// 16. Video limits validation & token bucket
+	{
+		for i, tc := range []struct {
+			bps int
+			b   VideoBounds
+		}{
+			{0, VideoBounds{}},
+			{-1, VideoBounds{}},
+			{100_000_001, VideoBounds{}},
+			{8_000_000, VideoBounds{1280, 720}},
+			{8_000_000, VideoBounds{1280, 0}},
+		} {
+			err := validateVideoLimits(tc.bps, tc.b)
+			emit("video_limits_val\t%d\t%t", i, err == nil)
+		}
+		r := NewRouter(nil)
+		r.JoinChannel(1, "pub")
+		_ = r.SetVideoLimits(8000, VideoBounds{1280, 720})
+		pol1 := r.videoPolicySnapshot()
+		// 8000 bps = 1000 B/s burst capacity
+		okA := r.allowVideoPacket("pub", 600, base)
+		okB := r.allowVideoPacket("pub", 500, base)
+		okC := r.allowVideoPacket("pub", 500, base.Add(200*time.Millisecond))
+		okD := r.allowVideoPacket("ghost", 10, base)
+		emit("video_limits_bkt\t%d:%d\t%t\t%t\t%t\t%t", pol1.revision, pol1.boundsRevision, okA, okB, okC, okD)
+	}
+
+	// 17. Bounded TWCC feedback & NACK receipt filter
+	{
+		fb := &rtcp.TransportLayerCC{
+			BaseSequenceNumber: 65534,
+			PacketStatusCount:  4,
+			PacketChunks: []rtcp.PacketStatusChunk{
+				&rtcp.RunLengthChunk{PacketStatusSymbol: 1, RunLength: 2},
+				&rtcp.StatusVectorChunk{SymbolSize: 1, SymbolList: []uint16{1, 0, 2, 1}},
+			},
+		}
+		bZero := boundedTransportFeedback(fb, 0)
+		bShort := boundedTransportFeedback(fb, 3)
+		bWrap := boundedTransportFeedback(fb, 65538) // lastSent = 1, distance = 1 - 65534 = 3, count = 4 <= 4
+		vecLen := 0
+		if bWrap != nil {
+			vecLen = len(bWrap.PacketChunks[1].(*rtcp.StatusVectorChunk).SymbolList)
+		}
+		emit("bounded_twcc\t%t\t%t\t%t:%d", bZero == nil, bShort == nil, bWrap != nil, vecLen)
+
+		f := newRepairNACKFilter()
+		var gotAttr interceptor.Attributes
+		reader := f.BindRemoteStream(&interceptor.StreamInfo{SSRC: 77, MimeType: pion.MimeTypeVP8}, interceptor.RTPReaderFunc(func(b []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
+			return 0, a, nil
+		}))
+		_, gotAttr, _ = reader.Read(nil, nil)
+		var cur *repairReceiptToken
+		observeRepairReceipt(&cur, mkH264(77, 100, 90, false, 1), gotAttr)
+		observeRepairReceipt(&cur, mkH264(77, 102, 180, false, 1), interceptor.Attributes{pion.AttributeRtxSsrc: uint32(88)})
+		var filtered []rtcp.Packet
+		writer := f.BindRTCPWriter(interceptor.RTCPWriterFunc(func(pkts []rtcp.Packet, _ interceptor.Attributes) (int, error) {
+			filtered = pkts
+			return len(pkts), nil
+		}))
+		// Request 100, 101, 102 -> 100 and 102 received, only 101 remains!
+		nack := &rtcp.TransportLayerNack{MediaSSRC: 77, Nacks: []rtcp.NackPair{{PacketID: 100, LostPackets: 0b11}}}
+		_, _ = writer.Write([]rtcp.Packet{nack}, nil)
+		rem := filtered[0].(*rtcp.TransportLayerNack).Nacks[0]
+		// Request 100 & 102 only -> completely suppressed (writer not called)
+		filtered = nil
+		_, _ = writer.Write([]rtcp.Packet{&rtcp.TransportLayerNack{MediaSSRC: 77, Nacks: []rtcp.NackPair{{PacketID: 100, LostPackets: 0b10}}}}, nil)
+		emit("nack_receipt\t%d:%d\t%d", rem.PacketID, rem.LostPackets, len(filtered))
+	}
+
+	// 18. Keyframe, audio ingress, voice receiver report & stream route diagnostics
+	{
+		vd := &videoIngressDiagnostic{ssrc: 55, started: base}
+		vd.recordKeyframeRequest(keyframeWatchStart, keyframeRequested, nil)
+		vd.recordKeyframeRequest(keyframeWatchStart, keyframeWriteSucceeded, &base)
+		staleEpoch := base.Add(time.Second)
+		vd.recordKeyframeRequest(keyframeWatchStart, keyframeWriteFailed, &staleEpoch)
+		vd.recordKeyframeRequest(keyframeViewerFeedback, keyframeDeferred, &base)
+		ks := vd.keyframeRequestSnapshot()
+		emit("kf_diag\t%d:%d:%d\t%d", ks.WatchStart.Requests, ks.WatchStart.WriteSucceeded, ks.WatchStart.WriteFailed, ks.ViewerFeedback.Deferred)
+
+		ad := &audioIngressDiagnostic{token: 9, started: base}
+		ad.observe(mkH264(500, 1, 0, false, 1, 2, 3, 4), base)
+		ad.observe(mkH264(500, 2, 960, false, 1, 2, 3, 4), base.Add(20*time.Millisecond))
+		ad.observe(mkH264(500, 3, 1920, false, 1, 2, 3, 4), base.Add(21*time.Millisecond))
+		as := ad.snapshot(base.Add(50 * time.Millisecond))
+		emit("audio_diag\t%s\t%d\t%d\t%d\t%.4f\t%.1f\t%d", as.Publication, as.Packets, as.Bytes, as.AgeMS, as.JitterMS, as.MaxGapMS, as.BurstPackets)
+
+		// Signed 24-bit TotalLost decoding
+		for _, rawLost := range []uint32{0, 12, 0xffffff, 0x800000} {
+			lost := int64(rawLost & 0xffffff)
+			if lost&0x800000 != 0 {
+				lost -= 0x1000000
+			}
+			emit("voice_lost24\t%06x\t%d", rawLost, lost)
+		}
+
+		// Stream route token & candidate validation
+		candL, okL := streamRouteCandidate(&pion.ICECandidate{Component: 1, Address: "198.51.100.1", Port: 5000, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost})
+		candR, okR := streamRouteCandidate(&pion.ICECandidate{Component: 1, Address: "203.0.113.2", Port: 6000, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx})
+		_, okBad := streamRouteCandidate(&pion.ICECandidate{Component: 1, Address: "0.0.0.0", Port: 5000, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost})
+		r := NewRouter(nil)
+		r.JoinChannel(7, "pub")
+		r.publications = map[publicationKey]uint64{{"pub", SlotScreen}: 3}
+		r.videoSources["pub"] = map[string]map[string]uint32{SlotScreen: {"f": 777}}
+		r.videoIngress = map[videoIngressKey]*videoIngressDiagnostic{{"pub", SlotScreen, "f"}: {ssrc: 777, started: base}}
+		peer := &PeerConnectionWrapper{}
+		r.pubPeers["pub"] = peer
+		route, rerr := r.streamRoute(StreamRouteRequest{PublisherID: "pub", Slot: SlotScreen, Generation: 3, SSRC: 777}, func(*PeerConnectionWrapper) (selectedStreamRoute, error) {
+			return selectedStreamRoute{peerID: "pc-1", localUfrag: "lu", remoteUfrag: "ru", local: candL, remote: candR}, nil
+		})
+		emit("stream_route\t%t:%t:%t\t%t\t%s", okL, okR, okBad, rerr == nil, route.RouteToken)
+	}
+
+	// 19. RTP packet & RTCP Goodbye wire marshaling parity
+	{
+		p := &rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				Marker:         true,
+				PayloadType:    111,
+				SequenceNumber: 42,
+				Timestamp:      48000,
+				SSRC:           9001,
+				CSRC:           []uint32{10, 20},
+			},
+			Payload: []byte{0xde, 0xad, 0xbe, 0xef},
+		}
+		_ = p.Header.SetExtension(3, []byte{0x12, 0x34})
+		rawP, _ := p.Marshal()
+		bye, _ := (&rtcp.Goodbye{Sources: []uint32{9001}, Reason: "recording stopped"}).Marshal()
+		emit("rtp_wire\t%s\t%s", hex.EncodeToString(rawP), hex.EncodeToString(bye))
 	}
 
 	return out

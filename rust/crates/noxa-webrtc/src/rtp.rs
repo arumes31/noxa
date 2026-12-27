@@ -50,11 +50,21 @@ pub fn now_time() -> Time {
     }
 }
 
-/// Errors produced when mutating RTP header extensions.
+/// Converts a Go-compatible [`Time`] to Unix milliseconds without `i64`
+/// nanosecond overflow outside years 1678..2262.
+pub fn unix_milli(t: Time) -> i64 {
+    t.unix() * 1000 + i64::from(t.nanosecond()) / 1_000_000
+}
+
+/// Errors produced when mutating or marshaling/unmarshaling RTP packets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtpError {
     InvalidExtensionId,
     ExtensionTooLarge,
+    PacketTooShort,
+    InvalidPadding,
+    InvalidExtension,
+    TooManyCsrcs,
 }
 
 impl fmt::Display for RtpError {
@@ -62,6 +72,10 @@ impl fmt::Display for RtpError {
         match self {
             Self::InvalidExtensionId => write!(f, "invalid RTP header extension ID"),
             Self::ExtensionTooLarge => write!(f, "RTP header extension payload too large"),
+            Self::PacketTooShort => write!(f, "RTP packet buffer too short"),
+            Self::InvalidPadding => write!(f, "invalid RTP padding"),
+            Self::InvalidExtension => write!(f, "invalid RTP header extension"),
+            Self::TooManyCsrcs => write!(f, "RTP header has more than 15 CSRCs"),
         }
     }
 }
@@ -134,7 +148,7 @@ impl RtpHeader {
                     if id == 0 || id > 14 {
                         return Err(RtpError::InvalidExtensionId);
                     }
-                    if payload.len() > 16 {
+                    if !(1..=16).contains(&payload.len()) {
                         return Err(RtpError::ExtensionTooLarge);
                     }
                 }
@@ -160,7 +174,7 @@ impl RtpHeader {
             Ok(())
         } else {
             self.extension = true;
-            if payload.len() <= 16 && (1..=14).contains(&id) {
+            if (1..=16).contains(&payload.len()) && (1..=14).contains(&id) {
                 self.extension_profile = EXTENSION_PROFILE_ONE_BYTE;
             } else if id >= 1 && payload.len() <= 255 {
                 self.extension_profile = EXTENSION_PROFILE_TWO_BYTE;
@@ -175,6 +189,194 @@ impl RtpHeader {
             self.extensions.push((id, payload));
             Ok(())
         }
+    }
+
+    /// Marshals this RTP header to RFC 3550 / RFC 8285 wire bytes, matching
+    /// Pion's `rtp.Header.Marshal()`.
+    pub fn marshal(&self) -> Result<Vec<u8>, RtpError> {
+        if self.csrc.len() > 15 {
+            return Err(RtpError::TooManyCsrcs);
+        }
+        let mut buf = Vec::with_capacity(self.marshal_size());
+        let mut b0 = (self.version & 0x03) << 6;
+        if self.padding {
+            b0 |= 1 << 5;
+        }
+        if self.extension {
+            b0 |= 1 << 4;
+        }
+        b0 |= (self.csrc.len() as u8) & 0x0f;
+        let mut b1 = self.payload_type & 0x7f;
+        if self.marker {
+            b1 |= 1 << 7;
+        }
+        buf.push(b0);
+        buf.push(b1);
+        buf.extend_from_slice(&self.sequence_number.to_be_bytes());
+        buf.extend_from_slice(&self.timestamp.to_be_bytes());
+        buf.extend_from_slice(&self.ssrc.to_be_bytes());
+        for &csrc in &self.csrc {
+            buf.extend_from_slice(&csrc.to_be_bytes());
+        }
+        if self.extension {
+            buf.extend_from_slice(&self.extension_profile.to_be_bytes());
+            let ext_len_pos = buf.len();
+            buf.extend_from_slice(&[0u8, 0u8]);
+            let payload_start = buf.len();
+            match self.extension_profile {
+                EXTENSION_PROFILE_ONE_BYTE => {
+                    for (id, payload) in &self.extensions {
+                        if *id == 0 || *id > 14 {
+                            return Err(RtpError::InvalidExtensionId);
+                        }
+                        if payload.is_empty() || payload.len() > 16 {
+                            return Err(RtpError::ExtensionTooLarge);
+                        }
+                        buf.push((*id << 4) | ((payload.len() as u8) - 1));
+                        buf.extend_from_slice(payload);
+                    }
+                }
+                EXTENSION_PROFILE_TWO_BYTE => {
+                    for (id, payload) in &self.extensions {
+                        if *id == 0 {
+                            return Err(RtpError::InvalidExtensionId);
+                        }
+                        if payload.len() > 255 {
+                            return Err(RtpError::ExtensionTooLarge);
+                        }
+                        buf.push(*id);
+                        buf.push(payload.len() as u8);
+                        buf.extend_from_slice(payload);
+                    }
+                }
+                _ => {
+                    if let Some((_, payload)) = self.extensions.first() {
+                        buf.extend_from_slice(payload);
+                    }
+                }
+            }
+            while (buf.len() - payload_start) % 4 != 0 {
+                buf.push(0);
+            }
+            let words = u16::try_from((buf.len() - payload_start) / 4)
+                .map_err(|_| RtpError::ExtensionTooLarge)?;
+            buf[ext_len_pos..ext_len_pos + 2].copy_from_slice(&words.to_be_bytes());
+        }
+        Ok(buf)
+    }
+
+    /// Unmarshals an RTP header from `raw`, returning `(header, bytes_read)`.
+    pub fn unmarshal(raw: &[u8]) -> Result<(Self, usize), RtpError> {
+        if raw.len() < 12 {
+            return Err(RtpError::PacketTooShort);
+        }
+        let version = raw[0] >> 6;
+        let padding = (raw[0] & (1 << 5)) != 0;
+        let extension = (raw[0] & (1 << 4)) != 0;
+        let cc = usize::from(raw[0] & 0x0f);
+        let marker = (raw[1] & (1 << 7)) != 0;
+        let payload_type = raw[1] & 0x7f;
+        let sequence_number = u16::from_be_bytes([raw[2], raw[3]]);
+        let timestamp = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let ssrc = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+
+        let mut offset = 12;
+        if raw.len() < offset + cc * 4 {
+            return Err(RtpError::PacketTooShort);
+        }
+        let mut csrc = Vec::with_capacity(cc);
+        for _ in 0..cc {
+            csrc.push(u32::from_be_bytes([
+                raw[offset],
+                raw[offset + 1],
+                raw[offset + 2],
+                raw[offset + 3],
+            ]));
+            offset += 4;
+        }
+        let mut extension_profile = 0u16;
+        let mut extensions = Vec::new();
+        if extension {
+            if raw.len() < offset + 4 {
+                return Err(RtpError::PacketTooShort);
+            }
+            extension_profile = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
+            let ext_words = usize::from(u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]));
+            offset += 4;
+            let ext_end = offset + ext_words * 4;
+            if raw.len() < ext_end {
+                return Err(RtpError::PacketTooShort);
+            }
+            let ext_data = &raw[offset..ext_end];
+            match extension_profile {
+                EXTENSION_PROFILE_ONE_BYTE => {
+                    let mut i = 0;
+                    while i < ext_data.len() {
+                        if ext_data[i] == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        let id = ext_data[i] >> 4;
+                        if id == 0 {
+                            return Err(RtpError::InvalidExtension);
+                        }
+                        if id == 15 {
+                            break;
+                        }
+                        let len = usize::from(ext_data[i] & 0x0f) + 1;
+                        i += 1;
+                        if i + len > ext_data.len() {
+                            return Err(RtpError::InvalidExtension);
+                        }
+                        extensions.push((id, ext_data[i..i + len].to_vec()));
+                        i += len;
+                    }
+                }
+                EXTENSION_PROFILE_TWO_BYTE => {
+                    let mut i = 0;
+                    while i < ext_data.len() {
+                        if ext_data[i] == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        if i + 2 > ext_data.len() {
+                            return Err(RtpError::InvalidExtension);
+                        }
+                        let id = ext_data[i];
+                        let len = usize::from(ext_data[i + 1]);
+                        i += 2;
+                        if i + len > ext_data.len() {
+                            return Err(RtpError::InvalidExtension);
+                        }
+                        extensions.push((id, ext_data[i..i + len].to_vec()));
+                        i += len;
+                    }
+                }
+                _ => {
+                    if !ext_data.is_empty() {
+                        extensions.push((0, ext_data.to_vec()));
+                    }
+                }
+            }
+            offset = ext_end;
+        }
+        Ok((
+            Self {
+                version,
+                padding,
+                extension,
+                marker,
+                payload_type,
+                sequence_number,
+                timestamp,
+                ssrc,
+                csrc,
+                extension_profile,
+                extensions,
+                padding_size: 0,
+            },
+            offset,
+        ))
     }
 }
 
@@ -201,6 +403,88 @@ impl RtpPacket {
     /// `rtp.Packet.MarshalSize()`.
     pub fn marshal_size(&self) -> usize {
         self.header.marshal_size() + self.payload.len() + self.effective_padding_size() as usize
+    }
+
+    /// Marshals this RTP packet to wire bytes, matching Pion's `rtp.Packet.Marshal()`.
+    pub fn marshal(&self) -> Result<Vec<u8>, RtpError> {
+        let pad = self.effective_padding_size();
+        if self.header.padding && pad == 0 {
+            return Err(RtpError::InvalidPadding);
+        }
+        let mut header = self.header.clone();
+        if pad > 0 {
+            header.padding = true;
+        }
+        let mut buf = header.marshal()?;
+        buf.extend_from_slice(&self.payload);
+        if pad > 0 {
+            buf.resize(buf.len() + usize::from(pad) - 1, 0);
+            buf.push(pad);
+        }
+        Ok(buf)
+    }
+
+    /// Unmarshals an RTP packet from wire bytes, matching Pion's `rtp.Packet.Unmarshal()`.
+    pub fn unmarshal(raw: &[u8]) -> Result<Self, RtpError> {
+        let (mut header, offset) = RtpHeader::unmarshal(raw)?;
+        let mut end = raw.len();
+        let mut pad = 0u8;
+        if header.padding {
+            if end <= offset {
+                return Err(RtpError::InvalidPadding);
+            }
+            pad = raw[end - 1];
+            if pad == 0 || usize::from(pad) > end - offset {
+                return Err(RtpError::InvalidPadding);
+            }
+            end -= usize::from(pad);
+            header.padding_size = pad;
+        }
+        Ok(Self {
+            header,
+            payload: raw[offset..end].to_vec(),
+            padding_size: pad,
+        })
+    }
+}
+
+/// RTCP Goodbye packet (RFC 3550 §6.6, PT=203), matching Pion's `rtcp.Goodbye`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RtcpGoodbye {
+    pub sources: Vec<u32>,
+    pub reason: String,
+}
+
+impl RtcpGoodbye {
+    /// Marshals this RTCP BYE packet to wire bytes, matching Pion's `rtcp.Goodbye.Marshal()`.
+    pub fn marshal(&self) -> Result<Vec<u8>, RtpError> {
+        if self.sources.len() > 31 || self.reason.len() > 255 {
+            return Err(RtpError::InvalidPadding);
+        }
+        let reason_bytes = self.reason.as_bytes();
+        let raw_len = 4
+            + self.sources.len() * 4
+            + if reason_bytes.is_empty() {
+                0
+            } else {
+                1 + reason_bytes.len()
+            };
+        let padded_len = raw_len.div_ceil(4) * 4;
+        let words_minus_one = ((padded_len / 4) - 1) as u16;
+        let mut buf = Vec::with_capacity(padded_len);
+        // V=2, P=0, SC=len(sources), PT=203 (BYE)
+        buf.push(0x80 | (self.sources.len() as u8 & 0x1f));
+        buf.push(203);
+        buf.extend_from_slice(&words_minus_one.to_be_bytes());
+        for &src in &self.sources {
+            buf.extend_from_slice(&src.to_be_bytes());
+        }
+        if !reason_bytes.is_empty() {
+            buf.push(reason_bytes.len() as u8);
+            buf.extend_from_slice(reason_bytes);
+        }
+        buf.resize(padded_len, 0);
+        Ok(buf)
     }
 }
 
@@ -259,6 +543,9 @@ pub struct SenderReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReceptionReport {
     pub ssrc: u32,
+    pub fraction_lost: u8,
+    pub total_lost: u32,
+    pub jitter: u32,
     pub last_sender_report: u32,
     pub delay: u32,
 }
