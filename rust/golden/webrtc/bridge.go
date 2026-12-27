@@ -1,0 +1,536 @@
+//go:build ignore
+
+package webrtc
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
+	pion "github.com/pion/webrtc/v4"
+)
+
+// GoldenRun executes deterministic scenarios directly against internal/webrtc's
+// unexported and exported media-pipeline implementations and returns lines.
+func GoldenRun() []string {
+	var out []string
+	emit := func(format string, args ...any) {
+		out = append(out, fmt.Sprintf(format, args...))
+	}
+
+	// 1. rtpSequenceDelta
+	for _, pair := range [][2]uint16{
+		{0, 0}, {1, 0}, {0, 1}, {0, 65535}, {65535, 0},
+		{32767, 0}, {32768, 0}, {100, 65500}, {65500, 100},
+	} {
+		emit("seq_delta\t%d\t%d\t%d", pair[0], pair[1], rtpSequenceDelta(pair[0], pair[1]))
+	}
+
+	// 2. Codec admission & capability masks
+	h264Cases := []pion.RTPCodecCapability{
+		{MimeType: pion.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"},
+		{MimeType: "video/h264", ClockRate: 90000, SDPFmtpLine: "PACKETIZATION-MODE=1;PROFILE-LEVEL-ID=42002A"},
+		{MimeType: pion.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "packetization-mode=0;profile-level-id=42001f"},
+		{MimeType: pion.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "packetization-mode=1;profile-level-id=42e01f"},
+		{MimeType: pion.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "packetization-mode=1;packetization-mode=1;profile-level-id=42001f"},
+		{MimeType: pion.MimeTypeH264, ClockRate: 48000, SDPFmtpLine: "packetization-mode=1;profile-level-id=42001f"},
+		{MimeType: pion.MimeTypeVP8, ClockRate: 90000, SDPFmtpLine: "packetization-mode=1;profile-level-id=42001f"},
+	}
+	for i, c := range h264Cases {
+		emit("admit_h264\t%d\t%t", i, admittedH264Codec(c))
+	}
+
+	h265Cases := []pion.RTPCodecCapability{
+		{MimeType: pion.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: "profile-id=1;tier-flag=0;level-id=120;tx-mode=SRST;sprop-max-don-diff=0;interop-constraints=B00000000000"},
+		{MimeType: "video/h265", ClockRate: 90000, SDPFmtpLine: "level-id=93"},
+		{MimeType: pion.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: "profile-id=2;level-id=120"},
+		{MimeType: pion.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: "tier-flag=1;level-id=120"},
+		{MimeType: pion.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: "tx-mode=MRST;level-id=120"},
+		{MimeType: pion.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: "sprop-max-don-diff=1;level-id=120"},
+		{MimeType: pion.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: "level-id=99"},
+		{MimeType: pion.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: "profile-id=1;tier-flag=0"},
+		{MimeType: pion.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: "level-id=120;level-id=120"},
+	}
+	for i, c := range h265Cases {
+		lvl, ok := admittedH265Level(c)
+		emit("admit_h265\t%d\t%d\t%t", i, lvl, ok)
+	}
+
+	rtxCases := []pion.RTPCodecCapability{
+		{MimeType: pion.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=96"},
+		{MimeType: pion.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=127"},
+		{MimeType: pion.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=128"},
+		{MimeType: pion.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=96;apt=96"},
+		{MimeType: pion.MimeTypeRTX, ClockRate: 48000, SDPFmtpLine: "apt=96"},
+	}
+	for i, c := range rtxCases {
+		apt, ok := repairFormatPayload(c)
+		if !ok {
+			apt = 0
+		}
+		emit("rtx_apt\t%d\t%d\t%t", i, apt, ok)
+	}
+
+	formatCapCases := []struct {
+		codecs []string
+		level  uint8
+	}{
+		{nil, 0},
+		{[]string{"vp8"}, 0},
+		{[]string{"vp8", "h264"}, 0},
+		{[]string{"vp8", "h264", "h265"}, 120},
+		{[]string{"vp8", "h265"}, 93},
+		{[]string{"vp8", "h265"}, 0},
+		{[]string{"vp8", "h264"}, 120},
+		{[]string{"h264"}, 0},
+		{[]string{"vp8", "vp8"}, 0},
+		{[]string{"vp8", "av1"}, 0},
+	}
+	for i, tc := range formatCapCases {
+		mask, ok := videoFormatCapabilities(tc.codecs, tc.level)
+		emit("fmt_caps\t%d\t%d\t%t", i, mask, ok)
+	}
+
+	// 3. H.264 forwarding
+	base := time.Unix(1_700_000_000, 0).UTC()
+	mkH264 := func(ssrc uint32, seq uint16, ts uint32, marker bool, payload ...byte) *rtp.Packet {
+		return &rtp.Packet{Header: rtp.Header{Version: 2, SSRC: ssrc, SequenceNumber: seq, Timestamp: ts, Marker: marker}, Payload: payload}
+	}
+	mkPad := func(ssrc uint32, seq uint16, ts uint32) *rtp.Packet {
+		return &rtp.Packet{Header: rtp.Header{Version: 2, SSRC: ssrc, SequenceNumber: seq, Timestamp: ts, Padding: true, PaddingSize: 1}}
+	}
+	{
+		var reasons []string
+		f := h264ForwardFrame{onReject: func(r h264RejectReason, m h264DiscontinuityMask) {
+			reasons = append(reasons, fmt.Sprintf("%d:%d", r, m))
+		}}
+		steps := []struct {
+			pkt *rtp.Packet
+			dt  time.Duration
+		}{
+			{mkH264(7, 1, 90, false, 24, 0, 2, 0x67, 1, 0, 2, 0x68, 2), 0},
+			{mkH264(7, 2, 90, false, 0x7c, 0x85, 3), 10 * time.Millisecond},
+			{mkPad(7, 3, 0), 20 * time.Millisecond},
+			{mkH264(7, 4, 90, true, 0x7c, 0x45, 4), 30 * time.Millisecond},
+			// Complete delta with gap (5 skipped -> 6)
+			{mkH264(7, 6, 180, true, 0x41, 9), 40 * time.Millisecond},
+			// Start FU, then discontinuity on SSRC+TS+Seq (mask=7)
+			{mkH264(7, 7, 270, false, 0x7c, 0x81, 5), 50 * time.Millisecond},
+			{mkH264(8, 9, 360, true, 0x41, 6), 60 * time.Millisecond},
+			// Malformed forbidden bit -> rejected ts=450, then later slice of ts=450 suppressed
+			{mkH264(8, 10, 450, false, 0x81, 1), 70 * time.Millisecond},
+			{mkH264(8, 11, 450, true, 0x65, 1), 80 * time.Millisecond},
+			// Idle timeout on unfinished unit
+			{mkH264(8, 12, 540, false, 0x7c, 0x81, 1), 90 * time.Millisecond},
+			{mkH264(8, 13, 540, true, 0x7c, 0x41, 2), 90*time.Millisecond + h264ForwardIdleWait + time.Millisecond},
+			// Empty FU + reserved bit
+			{mkH264(8, 14, 630, false, 0x7c, 0xa1), 4 * time.Second},
+			{mkH264(8, 15, 630, true, 0x7c, 0x61), 4*time.Second + time.Millisecond},
+		}
+		for i, st := range steps {
+			pkts, key, lost := f.push(st.pkt, base.Add(st.dt))
+			emit("h264_fwd\t%d\t%d\t%t\t%t", i, len(pkts), key, lost)
+		}
+		emit("h264_fwd_rejects\t%s", strings.Join(reasons, ","))
+	}
+
+	// 4. H.265 forwarding + RASL/RADL continuity
+	hevcNAL := func(kind byte, first bool) []byte {
+		b := byte(1)
+		if first {
+			b = 0x80
+		}
+		return []byte{kind << 1, 1, b}
+	}
+	hevcAP := func(nals ...[]byte) []byte {
+		b := []byte{48 << 1, 1}
+		for _, n := range nals {
+			b = append(b, byte(len(n)>>8), byte(len(n)))
+			b = append(b, n...)
+		}
+		return b
+	}
+	{
+		var f h265ForwardFrame
+		steps := []struct {
+			pkt *rtp.Packet
+			dt  time.Duration
+		}{
+			// Separate configuration units before IRAP (kind 19)
+			{mkH264(7, 1, 90, true, hevcNAL(32, false)...), 0},
+			{mkH264(7, 2, 180, true, hevcNAL(33, false)...), 1 * time.Millisecond},
+			{mkH264(7, 3, 270, true, hevcNAL(34, false)...), 2 * time.Millisecond},
+			{mkH264(7, 4, 360, true, hevcNAL(19, true)...), 3 * time.Millisecond},
+			// Interleaved padding inside FU
+			{mkH264(7, 5, 450, false, 98, 1, 0x81, 0x80), 4 * time.Millisecond},
+			{mkPad(7, 6, 0), 5 * time.Millisecond},
+			{mkH264(7, 7, 450, true, 98, 1, 0x41, 1), 6 * time.Millisecond},
+			// Malformed: empty FU
+			{mkH264(7, 8, 540, true, 98, 1, 0x93), 7 * time.Millisecond},
+			// Suppressed later slice of rejected ts=540
+			{mkH264(7, 9, 540, true, hevcNAL(19, true)...), 8 * time.Millisecond},
+			// Recovery with AP containing VPS+SPS+PPS+CRA(21)
+			{mkH264(7, 10, 630, true, hevcAP(hevcNAL(32, false), hevcNAL(33, false), hevcNAL(34, false), hevcNAL(21, true))...), 9 * time.Millisecond},
+		}
+		var craUnit []*rtp.Packet
+		for i, st := range steps {
+			pkts, key, lost := f.push(st.pkt, base.Add(st.dt))
+			vcl, hasVCL := h265UnitVCLType(pkts)
+			emit("h265_fwd\t%d\t%d\t%t\t%t\t%d\t%t", i, len(pkts), key, lost, vcl, hasVCL)
+			if i == len(steps)-1 {
+				craUnit = pkts
+			}
+		}
+		// RASL/RADL handling on fresh vs existing continuity
+		var fresh videoContinuity
+		rasl := []*rtp.Packet{mkH264(7, 11, 720, true, hevcNAL(9, true)...)}
+		radl := []*rtp.Packet{mkH264(7, 12, 810, true, hevcNAL(7, true)...)}
+		trail := []*rtp.Packet{mkH264(7, 13, 900, true, hevcNAL(1, true)...)}
+		okCRA := fresh.beginH265Frame(craUnit, true)
+		outCRA, okT1 := fresh.translateH265(craUnit[0], base, true)
+		okRASL := fresh.beginH265Frame(rasl, false)
+		okRADL := fresh.beginH265Frame(radl, false)
+		outRADL, okT2 := fresh.translateH265(radl[0], base.Add(10*time.Millisecond), false)
+		okTrail := fresh.beginH265Frame(trail, false)
+		outTrail, okT3 := fresh.translateH265(trail[0], base.Add(20*time.Millisecond), false)
+		emit("h265_cont\t%t\t%t:%d\t%t\t%t:%t:%d\t%t:%t:%d",
+			okCRA, okT1, outCRA.SequenceNumber, okRASL, okRADL, okT2, outRADL.SequenceNumber, okTrail, okT3, outTrail.SequenceNumber)
+	}
+
+	// 5. VP8 bounds & continuity + Audio continuity
+	vp8Key := func(ssrc uint32, seq uint16, ts uint32, w, h uint16, pic uint16, tl0, key byte) *rtp.Packet {
+		p := []byte{0x90, 0xe0, 0x80 | byte(pic>>8), byte(pic), tl0, key & 0x1f, 0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, byte(w), byte(w >> 8), byte(h), byte(h >> 8)}
+		return &rtp.Packet{Header: rtp.Header{Version: 2, SSRC: ssrc, SequenceNumber: seq, Timestamp: ts, Marker: true}, Payload: p}
+	}
+	vp8Delta := func(ssrc uint32, seq uint16, ts uint32, pic uint16, tl0, key byte) *rtp.Packet {
+		p := []byte{0x90, 0xe0, 0x80 | byte(pic>>8), byte(pic), tl0, key & 0x1f, 0x11, 0x00, 0x00, 0x01}
+		return &rtp.Packet{Header: rtp.Header{Version: 2, SSRC: ssrc, SequenceNumber: seq, Timestamp: ts, Marker: true}, Payload: p}
+	}
+	{
+		insp := vp8BoundsInspector{bounds: VideoBounds{1280, 720}}
+		pkts := []*rtp.Packet{
+			vp8Key(1, 1, 90, 640, 360, 10, 1, 1),
+			vp8Delta(1, 2, 180, 11, 1, 1),
+			vp8Key(1, 3, 270, 1920, 1080, 12, 2, 2),
+			vp8Delta(1, 4, 360, 13, 2, 2),
+			vp8Key(1, 5, 450, 1280, 720, 14, 3, 3),
+		}
+		for i, p := range pkts {
+			emit("vp8_bounds\t%d\t%t", i, insp.accept(p))
+		}
+	}
+	{
+		var vc videoContinuity
+		p1, ok1 := vc.translate(vp8Key(1, 100, 1000, 640, 360, 50, 5, 3), base)
+		p2, ok2 := vc.translate(vp8Delta(1, 101, 4000, 51, 5, 3), base.Add(33*time.Millisecond))
+		// Switch to SSRC 2: delta rejected, keyframe accepted with continuity offsets
+		_, ok3 := vc.translate(vp8Delta(2, 500, 9000, 10, 1, 1), base.Add(66*time.Millisecond))
+		p4, ok4 := vc.translate(vp8Key(2, 501, 12000, 640, 360, 11, 1, 1), base.Add(100*time.Millisecond))
+		emit("vp8_cont\t%t:%d:%d\t%t:%d:%d\t%t\t%t:%d:%d:%x",
+			ok1, p1.SequenceNumber, p1.Timestamp,
+			ok2, p2.SequenceNumber, p2.Timestamp,
+			ok3,
+			ok4, p4.SequenceNumber, p4.Timestamp, p4.Payload[:6])
+	}
+	{
+		var ac audioContinuity
+		a1, ok1 := ac.translate(mkH264(10, 50, 4800, false, 1, 2, 3), 1, 48000, base, 0, false)
+		_, ok2 := ac.translate(mkH264(11, 51, 5760, false, 1, 2, 3), 1, 48000, base.Add(20*time.Millisecond), 0, false)
+		a3, ok3 := ac.translate(mkH264(11, 900, 1000, false, 1, 2, 3), 2, 48000, base.Add(40*time.Millisecond), 5760, true)
+		emit("audio_cont\t%t:%d:%d\t%t\t%t:%d:%d",
+			ok1, a1.SequenceNumber, a1.Timestamp, ok2, ok3, a3.SequenceNumber, a3.Timestamp)
+	}
+
+	// 5b. H.264 bounds inspector (Baseline 640x360 SPS/PPS + encrypted prefix)
+	{
+		ue := func(value uint32) string {
+			n := value + 1
+			var b strings.Builder
+			for x := n; x > 1; x >>= 1 {
+				b.WriteByte('0')
+			}
+			for bit := 31; bit >= 0; bit-- {
+				if n>>bit == 0 {
+					continue
+				}
+				for ; bit >= 0; bit-- {
+					if n&(1<<bit) != 0 {
+						b.WriteByte('1')
+					} else {
+						b.WriteByte('0')
+					}
+				}
+			}
+			return b.String()
+		}
+		packBits := func(bits string) []byte {
+			bits += "1"
+			out := make([]byte, (len(bits)+7)/8)
+			for i, b := range bits {
+				if b == '1' {
+					out[i/8] |= 1 << (7 - i%8)
+				}
+			}
+			return out
+		}
+		// 640x360: 40x23 MBs, crop bottom = (368-360)/2 = 4
+		spsBits := ue(0) + ue(0) + ue(2) + ue(1) + "0" + ue(39) + ue(22) + "11" + "1" + ue(0) + ue(0) + ue(0) + ue(4) + "0"
+		sps640 := append([]byte{0x67, 66, 0xe0, 31}, packBits(spsBits)...)
+		pps0 := []byte{0x68, 0xce, 0x3c, 0x80}
+		emit("h264_sps_preflight\t%t", preflightH264SPS(sps640))
+		spsID, spsVal, spsErr := parseH264SPS(sps640, VideoBounds{1280, 720})
+		ppsID, ppsVal, ppsErr := parseH264PPS(pps0)
+		_, _, spsOverErr := parseH264SPS(sps640, VideoBounds{320, 240})
+		emit("h264_params\t%t:%d:%d:%d\t%t:%d:%d:%d\t%t",
+			spsErr == nil, spsID, spsVal.width, spsVal.height,
+			ppsErr == nil, ppsID, ppsVal.sps, ppsVal.initialQP,
+			spsOverErr != nil)
+		emit("h264_prefix\t%t\t%t",
+			validH264TemporalPrefix([]byte{0x0e, 0xc0, 0x80, 0x03, 0x00}),
+			validH264TemporalPrefix([]byte{0x0e, 0x40, 0x80, 0x03, 0x00}))
+	}
+
+	// 6. Video reorder buffer & adaptive wait
+	for _, rtt := range []time.Duration{-1, 0, time.Millisecond, 25 * time.Millisecond, 26 * time.Millisecond, 100 * time.Millisecond, 500 * time.Millisecond, 1150 * time.Millisecond, 2 * time.Second} {
+		emit("adaptive_wait\t%d\t%d", rtt.Nanoseconds(), adaptiveVideoRepairWait(rtt).Nanoseconds())
+	}
+	{
+		var q videoReorder
+		var seqs []string
+		collect := func(p *rtp.Packet, _ string) {
+			seqs = append(seqs, fmt.Sprintf("%d", p.SequenceNumber))
+		}
+		q.push(mkH264(1, 65534, 1, false, 1, 2), pion.MimeTypeVP8, base, collect)
+		q.push(mkH264(1, 0, 3, false, 1, 2), pion.MimeTypeVP8, base, collect)
+		q.push(mkH264(1, 2, 5, false, 1, 2), pion.MimeTypeVP8, base.Add(50*time.Millisecond), collect)
+		d1 := q.deadline().Sub(base).Nanoseconds()
+		q.applyRepairWait(q.epoch, adaptiveVideoRepairWait(50*time.Millisecond), base.Add(60*time.Millisecond), base.Add(70*time.Millisecond))
+		d2 := q.deadline().Sub(base).Nanoseconds()
+		q.push(mkH264(1, 65535, 2, false, 1, 2), pion.MimeTypeVP8, base.Add(80*time.Millisecond), collect)
+		d3 := q.deadline().Sub(base).Nanoseconds()
+		q.flush(base.Add(349*time.Millisecond), false, collect)
+		nBefore := len(seqs)
+		q.flush(base.Add(350*time.Millisecond), false, collect)
+		emit("reorder\t%d\t%d\t%d\t%d\t%s\t%d", d1, d2, d3, nBefore, strings.Join(seqs, ","), len(q.pending))
+	}
+
+	// 7. GOP cache
+	{
+		var c gopCache
+		k := []*rtp.Packet{mkH264(5, 65535, 90, false, 0x67, 1), mkH264(5, 0, 90, true, 0x65, 2)}
+		d := []*rtp.Packet{mkH264(5, 1, 180, true, 0x41, 3)}
+		next := mkH264(5, 2, 270, true, 0x41, 4)
+		c.observe(pion.MimeTypeH264, k, true, false, base)
+		c.observe(pion.MimeTypeH264, d, false, false, base.Add(16*time.Millisecond))
+		u, pk, by := c.size()
+		snapOK := len(c.snapshotBefore(base.Add(32*time.Millisecond), next, pion.MimeTypeH264))
+		snapBadSeq := len(c.snapshotBefore(base.Add(32*time.Millisecond), mkH264(5, 3, 270, true, 0x41, 4), pion.MimeTypeH264))
+		snapBadMime := len(c.snapshotBefore(base.Add(32*time.Millisecond), next, pion.MimeTypeH265))
+		stale := c.servable(base.Add(16*time.Millisecond+gopCacheLiveness+time.Millisecond), pion.MimeTypeH264)
+		c.observe(pion.MimeTypeH264, []*rtp.Packet{next}, false, true, base.Add(32*time.Millisecond))
+		afterLost := c.servable(base.Add(32*time.Millisecond), pion.MimeTypeH264)
+		emit("gop_cache\t%d:%d:%d\t%d\t%d\t%d\t%t\t%t", u, pk, by, snapOK, snapBadSeq, snapBadMime, stale, afterLost)
+	}
+
+	// 8. Media timing: NTP/RTP math, SourceTimingTable, EgressTiming
+	ntpBase := uint64(0xee7d5acecf557fff)
+	for _, d := range []time.Duration{0, time.Millisecond, -time.Millisecond, 1500 * time.Millisecond, -90 * time.Second, time.Duration(-1 << 63)} {
+		added := ntpAdd(ntpBase, d)
+		diff := ntpDuration(added, ntpBase)
+		emit("ntp_math\t%d\t%016x\t%d", d.Nanoseconds(), added, diff.Nanoseconds())
+	}
+	for _, d := range []time.Duration{0, time.Millisecond, -time.Millisecond, 33333 * time.Microsecond, 30 * time.Hour} {
+		emit("rtp_ticks\t%d\t%d\t%d", d.Nanoseconds(), rtpTicks(d, 90000), rtpTicks(d, 48000))
+	}
+	emit("server_ntp\t%016x", serverNTP(base))
+	{
+		var table sourceTimingTable
+		o1, o2 := new(int), new(int)
+		table.bind("pub", 1, o1)
+		table.bind("pub", 2, o2)
+		ntp0 := uint64(0xee000000) << 32
+		ok1 := table.observe("pub", o1, &rtcp.SenderReport{SSRC: 1, NTPTime: ntp0, RTPTime: 1000}, 90000, base)
+		ok2 := table.observe("pub", o2, &rtcp.SenderReport{SSRC: 2, NTPTime: ntp0, RTPTime: 777777}, 90000, base)
+		// Reordered report rejected
+		okReord := table.observe("pub", o1, &rtcp.SenderReport{SSRC: 1, NTPTime: ntp0 - (1 << 32), RTPTime: 500}, 90000, base.Add(time.Second))
+		// Clock step back with advancing RTP accepted
+		okStep := table.observe("pub", o1, &rtcp.SenderReport{SSRC: 1, NTPTime: ntp0 - (1 << 32), RTPTime: 91000}, 90000, base.Add(time.Second))
+		// Reset o1 to ntp0 for preservingOffset check
+		o3 := new(int)
+		table.bind("pub", 1, o3)
+		_ = table.observe("pub", o3, &rtcp.SenderReport{SSRC: 1, NTPTime: ntp0, RTPTime: 1000}, 90000, base)
+		off, okOff := table.preservingOffset("pub", 1, 5000, 2, 777777+2*90000, base)
+		eq := table.outputMappingsEqual("pub", 1, 5000, 2, off, base)
+		emit("src_timing\t%t\t%t\t%t\t%t\t%d:%t\t%t", ok1, ok2, okReord, okStep, off, okOff, eq)
+
+		// EgressTiming generations, holdoff, fallback, reception RTT
+		r := NewRouter(nil)
+		r.JoinChannel(1, "pub")
+		r.JoinChannel(1, "viewer")
+		_, _ = r.claimSlot("pub", SlotMic)
+		r.mu.RLock()
+		delivery := r.mediaOutputLocked("pub", "viewer", SlotMic, false, nil).delivery
+		r.mu.RUnlock()
+		ro1, ro2 := new(int), new(int)
+		r.sourceTiming.bind("pub", 1, ro1)
+		r.sourceTiming.bind("pub", 2, ro2)
+		r.sourceTiming.observe("pub", ro1, &rtcp.SenderReport{SSRC: 1, NTPTime: ntp0 | 0x12345678, RTPTime: 0}, 48000, base)
+		r.sourceTiming.observe("pub", ro2, &rtcp.SenderReport{SSRC: 2, NTPTime: ntp0 | 0x12345678, RTPTime: 1_000_000}, 48000, base)
+		es := &mediaEgressStream{active: true}
+		es.timing.observeSent(&rtp.Header{SSRC: 99, Timestamp: 480}, 10, &mediaTicket{router: r, delivery: delivery, timingSSRC: 1, timingTimestamp: 480}, base)
+		sr1, gen1, okSR1 := es.senderReport(48000, base)
+		c1 := es.timing.commitReport(sr1, gen1, base)
+		es.timing.observeReception(rtcp.ReceptionReport{SSRC: 99, LastSenderReport: uint32((sr1.NTPTime >> 16) & 0xffffffff), Delay: 6554}, base.Add(150*time.Millisecond))
+		rtt, _ := es.timing.roundTrip()
+		// Discontinuous switch to source 2
+		es.timing.observeSent(&rtp.Header{SSRC: 99, Timestamp: 960}, 10, &mediaTicket{router: r, delivery: delivery, timingSSRC: 2, timingTimestamp: 1_000_480}, base.Add(20*time.Millisecond))
+		_, _, okHold := es.senderReport(48000, base.Add(30*time.Millisecond))
+		at2 := base.Add(20*time.Millisecond + timingGenerationHoldoff)
+		sr2, gen2, okSR2 := es.senderReport(48000, at2)
+		emit("egress_timing\t%t:%d:%016x:%d:%t\t%d\t%t\t%t:%d:%d",
+			okSR1, gen1, sr1.NTPTime, sr1.RTPTime, c1, rtt.Nanoseconds(), okHold, okSR2, gen2, sr2.RTPTime)
+	}
+
+	// 9. Upstream timing diagnostics
+	{
+		extID := timingExtensionID(&interceptor.StreamInfo{RTPHeaderExtensions: []interceptor.RTPHeaderExtension{{ID: 3, URI: timingTransportURI}}})
+		dupID := timingExtensionID(&interceptor.StreamInfo{RTPHeaderExtensions: []interceptor.RTPHeaderExtension{{ID: 3, URI: timingTransportURI}, {ID: 4, URI: timingTransportURI}}})
+		fb := &rtcp.TransportLayerCC{
+			Header:     rtcp.Header{Count: rtcp.FormatTCC, Type: rtcp.TypeTransportSpecificFeedback},
+			SenderSSRC: 10, MediaSSRC: 999, BaseSequenceNumber: 65535, PacketStatusCount: 3, ReferenceTime: 0xffffff, FbPktCount: 255,
+			PacketChunks: []rtcp.PacketStatusChunk{&rtcp.StatusVectorChunk{Type: rtcp.TypeTCCStatusVectorChunk, SymbolSize: 1, SymbolList: []uint16{1, 0, 2}}},
+			RecvDeltas:   []*rtcp.RecvDelta{{Type: 1, Delta: 250}, {Type: 2, Delta: -500}},
+		}
+		row, budget, err := copyTimingFeedback(fb)
+		emit("twcc_copy\t%d\t%d\t%v\t%d\t%04x\t%v", extID, dupID, err == nil, budget, row.Chunks[0], row.DeltasUS)
+
+		badTWCC := []*rtcp.TransportLayerCC{
+			// nonquantized delta
+			{PacketStatusCount: 1, PacketChunks: []rtcp.PacketStatusChunk{&rtcp.RunLengthChunk{Type: rtcp.TypeTCCRunLengthChunk, PacketStatusSymbol: 1, RunLength: 1}}, RecvDeltas: []*rtcp.RecvDelta{{Type: 1, Delta: 251}}},
+			// zero run
+			{PacketStatusCount: 1, PacketChunks: []rtcp.PacketStatusChunk{&rtcp.RunLengthChunk{Type: rtcp.TypeTCCRunLengthChunk, PacketStatusSymbol: 1, RunLength: 0}}, RecvDeltas: []*rtcp.RecvDelta{{Type: 1, Delta: 250}}},
+			// missing delta
+			{PacketStatusCount: 2, PacketChunks: []rtcp.PacketStatusChunk{&rtcp.RunLengthChunk{Type: rtcp.TypeTCCRunLengthChunk, PacketStatusSymbol: 1, RunLength: 2}}, RecvDeltas: []*rtcp.RecvDelta{{Type: 1, Delta: 250}}},
+			// bad one-bit symbol
+			{PacketStatusCount: 1, PacketChunks: []rtcp.PacketStatusChunk{&rtcp.StatusVectorChunk{Type: rtcp.TypeTCCStatusVectorChunk, SymbolSize: 0, SymbolList: []uint16{2}}}, RecvDeltas: []*rtcp.RecvDelta{{Type: 2, Delta: -250}}},
+		}
+		for i, bad := range badTWCC {
+			_, _, berr := copyTimingFeedback(bad)
+			emit("twcc_err\t%d\t%s", i, berr.Error())
+		}
+
+		s := &upstreamTimingSession{
+			scope:      StreamTimingRequest{StreamRouteRequest: StreamRouteRequest{SSRC: 42, Generation: 7, RouteToken: "tok"}, PeerID: "p1", IngressStartedAt: 1000},
+			started:    base,
+			done:       make(chan struct{}),
+			reason:     "recording",
+			readStages: newUpstreamReadStageState(),
+			bytes:      upstreamReadStageBudget,
+		}
+		h := rtp.Header{Version: 2, SSRC: 42, SequenceNumber: 65535}
+		_ = h.SetExtension(3, []byte{0xff, 0xff})
+		s.recordRTP(h, 3, base.Add(10*time.Millisecond))
+		idx := s.beginFeedback([]rtcp.Packet{fb}, base.Add(20*time.Millisecond))
+		s.endFeedback(idx, 28, nil, base.Add(25*time.Millisecond))
+		s.beginReadStage(1, "ordinary", time.Time{}, base.Add(5*time.Millisecond))
+		s.endReadStage(1, "ordinary", base.Add(5*time.Millisecond), base.Add(30*time.Millisecond), "packet")
+		s.stop("complete", base.Add(50*time.Millisecond))
+		snap := s.snapshot(base.Add(60 * time.Millisecond))
+		emit("upstream_diag\t%s\t%t\t%t\t%d\t%d\t%d\t%d\t%d:%d",
+			snap.Reason, snap.Settled, snap.Complete, snap.RTPCount, snap.FeedbackCount, snap.BudgetBytes,
+			len(snap.ReadStages.Rows), snap.ReadStages.Read.Count, snap.ReadStages.Read.MaxUS)
+	}
+
+	// 10. Media pacer & egress
+	{
+		reg := &mediaEgressRegistry{}
+		s := &mediaEgressStream{active: true, registry: reg}
+		s.outputSSRC.Store(500)
+		pkt := mkH264(500, 10, 900, true, 0x65, 1, 2, 3)
+		pkt.CSRC = []uint32{77}
+		prepared, okPrep := s.prepare(pkt, MediaTicketForGolden(SlotCam))
+		var restoredCSRC []uint32
+		n, reason, err := s.writeResultKind(&prepared.Header, prepared.Payload, nil, interceptor.RTPWriterFunc(func(h *rtp.Header, p []byte, _ interceptor.Attributes) (int, error) {
+			restoredCSRC = append([]uint32(nil), h.CSRC...)
+			return h.MarshalSize() + len(p), nil
+		}), mediaPacketPrimary)
+		// Repair key extraction
+		ps := &pacedStream{rtxSSRC: 600}
+		rtxHdr := prepared.Header
+		rtxHdr.SSRC = 600
+		rk := queuedRepairKey(ps, &rtxHdr, []byte{0x00, 0x0a, 0x99})
+		// Invalid ticket & inactive stream
+		_, rInvalid, _ := s.writeResultKind(&rtp.Header{SSRC: 500}, []byte{1}, nil, nil, mediaPacketPrimary)
+		// Backoff failure progression
+		f1, okB1 := s.backOff(false)
+		f2, okB2 := s.backOff(false)
+		s.stop()
+		_, rInactive, _ := s.writeResultKind(&prepared.Header, prepared.Payload, nil, nil, mediaPacketPrimary)
+		emit("media_egress\t%t:%d:%d\t%d:%d:%v:%v\t%d:%d\t%d\t%d:%t:%d:%t\t%d",
+			okPrep, prepared.CSRC[0], prepared.CSRC[1], n, reason, err == nil, restoredCSRC,
+			rk.ticket, rk.sequence, rInvalid, f1, okB1, f2, okB2, rInactive)
+	}
+	{
+		p := &mediaPacer{streams: make(map[uint32]*pacedStream), bitrate: 800_000}
+		d0 := p.videoDrain(0)
+		d1 := p.videoDrain(15000)
+		p.SetTargetBitrate(0)
+		dZero := p.videoDrain(1)
+		p.SetTargetBitrate(800_000)
+		// Populate 6 of 10 bins with 15000 bytes each => 150 KB/s > 1.2 * 100 KB/s => overloaded
+		p.advanceInputLocked(base)
+		for i := 0; i < 6; i++ {
+			p.advanceInputLocked(base.Add(time.Duration(i) * mediaInputBin))
+			p.inputBins[p.inputBin] = 15000
+		}
+		overloaded := p.sourceOverloadedLocked(base.Add(5*mediaInputBin), float64(p.bitrate)/8)
+		emit("media_pacer\t%d\t%d\t%d\t%t", d0.Nanoseconds(), d1.Nanoseconds(), dZero.Nanoseconds(), overloaded)
+	}
+
+	// 11. Video watch state machine & startup sequencing
+	{
+		r := NewRouter(nil)
+		r.JoinChannel(1, "pub")
+		r.JoinChannel(1, "subA")
+		r.JoinChannel(1, "subB")
+		gen1, err1 := r.PublishVideoWithFormats("pub", SlotScreen, 0, true, "source", []string{"vp8", "h264", "h265"}, 120, 1)
+		sessA := r.VideoWatchSession("subA")
+		sessB := r.VideoWatchSession("subB")
+		stA1, eA1 := r.WatchVideoWithFormats("subA", "pub", SlotScreen, gen1, 1, sessA, true, []string{"vp8", "h264", "h265"}, 120)
+		stA1Dup, eA1Dup := r.WatchVideoWithFormats("subA", "pub", SlotScreen, gen1, 1, sessA, true, []string{"vp8", "h264", "h265"}, 120)
+		stA2, eA2 := r.WatchVideoWithFormats("subA", "pub", SlotScreen, gen1, 2, sessA, true, []string{"vp8", "h264", "h265"}, 120)
+		stB1, eB1 := r.WatchVideoWithFormats("subB", "pub", SlotScreen, gen1, 1, sessB, true, []string{"vp8", "h264"}, 0)
+		pubsForPub := r.VideoPublications("pub")
+		pubsForSub := r.VideoPublications("subA")
+		watching, watchers := r.videoWatchPairs("pub")
+		qLowErr := r.SetStreamVideoQuality("subA", "pub", SlotScreen, gen1, sessA, "low")
+		qHighErr := r.SetStreamVideoQuality("subA", "pub", SlotScreen, gen1, sessA, "high")
+		// Stop subB -> codec upgrades back to h265
+		_, _ = r.WatchVideoWithFormats("subB", "pub", SlotScreen, gen1, 2, sessB, false, []string{"vp8", "h264"}, 0)
+		pubsAfterStop := r.VideoPublications("pub")
+		// Stale revision rejected
+		_, eStale := r.WatchVideoWithFormats("subB", "pub", SlotScreen, gen1, 1, sessB, true, []string{"vp8"}, 0)
+		emit("watch_pub\t%d:%t\t%d:%d\t%t:%t\t%t:%t\t%t:%t\t%t:%t",
+			gen1, err1 == nil, sessA, sessB, stA1, eA1 == nil, stA1Dup, eA1Dup == nil, stA2, eA2 == nil, stB1, eB1 == nil)
+		emit("watch_view\t%d:%t:%s:%d\t%t:%v\t%d:%d\t%t:%t\t%s:%d\t%t",
+			*pubsForPub[0].ViewerCount, *pubsForPub[0].UploadActive, pubsForPub[0].Codec, pubsForPub[0].HEVCLevelID,
+			pubsForSub[0].ViewerCount == nil, pubsForSub[0].Viewers,
+			len(watching), len(watchers),
+			qLowErr != nil, qHighErr == nil,
+			pubsAfterStop[0].Codec, pubsAfterStop[0].HEVCLevelID,
+			errors.Is(eStale, ErrVideoWatch))
+		emit("watch_helpers\t%s\t%s\t%s\t%s\t%v\t%v\t%v",
+			watchSlot(SlotCam), watchSlot(SlotScreen), watchSlot(SlotScreenAudio), watchSlot(SlotMic),
+			layerFallback("f"), layerFallback("h"), layerFallback("q"))
+	}
+
+	return out
+}
+
+func MediaTicketForGolden(slot string) mediaTicket {
+	return mediaTicket{delivery: MediaDelivery{SenderID: "pub", RecipientID: "sub", Slot: slot}, videoSource: 500}
+}

@@ -1,0 +1,20 @@
+[package]
+name = "noxa-webrtc"
+description = "Core deterministic and stateful WebRTC RTP media pipeline (port of internal/webrtc)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom = "0.4"
+noxa-gocompat-time = { path = "../noxa-gocompat-time" }
+noxa-safecast = { path = "../noxa-safecast" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true
