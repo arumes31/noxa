@@ -359,8 +359,7 @@ impl Broadcaster {
 
         let start_watch = {
             let mut st = queue.state.lock().expect("lock");
-            if (handle.is_some() || st.watching)
-                && !st.lossy
+            if !st.lossy
                 && reg
                     .recovers
                     .as_ref()
