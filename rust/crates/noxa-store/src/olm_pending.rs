@@ -111,6 +111,12 @@ impl Store {
                         )\
                     ) \
                     ORDER BY d.id LIMIT 1000 FOR UPDATE OF d SKIP LOCKED\
+                 ), released AS (\
+                    UPDATE olm_directory_keys k SET lifecycle = 'received' \
+                    FROM olm_sessions s JOIN abandoned a ON s.initial_delivery = a.id \
+                    WHERE k.device_id = s.target_device AND k.account_epoch = s.target_epoch \
+                      AND k.request_id = s.claim_id AND k.claimed_device = s.source_device \
+                      AND k.claimed_epoch = s.source_epoch AND k.lifecycle = 'admitted'\
                  ) UPDATE olm_deliveries d SET state = 'received', received_at = now(), copy = ''::bytea \
                  FROM abandoned a WHERE d.id = a.id",
                 &[&grace_secs],

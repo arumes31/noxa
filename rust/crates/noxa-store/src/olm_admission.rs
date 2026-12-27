@@ -249,6 +249,27 @@ pub(crate) async fn load_attempt(
         .await
         .map_err(|e| Error::database("loading olm attempt", e))?;
     let Some(row) = row else {
+        // Recheck fence under READ COMMITTED in case retirement committed between reads.
+        let retired_now: i64 = tx
+            .query_one(
+                "SELECT COALESCE((\
+                    SELECT retired_through FROM olm_attempt_fences \
+                    WHERE server = $1 AND device_id = $2 AND account_epoch = $3\
+                 ), 0)",
+                &[&a.server, &a.device, &a.account_epoch],
+            )
+            .await
+            .map_err(|e| Error::database("rechecking olm attempt fence", e))?
+            .get(0);
+        if seq <= retired_now {
+            return Ok(LoadedAttempt::Retired(Receipt {
+                state: "retired".to_owned(),
+                attempt_id: id.to_owned(),
+                server: a.server.clone(),
+                account_epoch: a.account_epoch,
+                ..Receipt::default()
+            }));
+        }
         return Ok(LoadedAttempt::Absent);
     };
     let mb: Vec<u8> = row.get(0);
