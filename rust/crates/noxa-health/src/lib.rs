@@ -821,7 +821,7 @@ impl Server {
                     .http1()
                     .timer(TokioTimer::new())
                     .header_read_timeout(timeouts.read_header_timeout)
-                    .max_buf_size(timeouts.max_header_bytes);
+                    .max_buf_size(timeouts.max_header_bytes.max(8192));
                 builder
                     .http2()
                     .timer(TokioTimer::new())

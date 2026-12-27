@@ -33,32 +33,53 @@ pub fn parse_retry_after(value: &str, now: OffsetDateTime) -> Duration {
 }
 
 fn parse_month(s: &str) -> Option<Month> {
-    match s {
-        "Jan" => Some(Month::January),
-        "Feb" => Some(Month::February),
-        "Mar" => Some(Month::March),
-        "Apr" => Some(Month::April),
-        "May" => Some(Month::May),
-        "Jun" => Some(Month::June),
-        "Jul" => Some(Month::July),
-        "Aug" => Some(Month::August),
-        "Sep" => Some(Month::September),
-        "Oct" => Some(Month::October),
-        "Nov" => Some(Month::November),
-        "Dec" => Some(Month::December),
-        _ => None,
+    if s.eq_ignore_ascii_case("Jan") {
+        Some(Month::January)
+    } else if s.eq_ignore_ascii_case("Feb") {
+        Some(Month::February)
+    } else if s.eq_ignore_ascii_case("Mar") {
+        Some(Month::March)
+    } else if s.eq_ignore_ascii_case("Apr") {
+        Some(Month::April)
+    } else if s.eq_ignore_ascii_case("May") {
+        Some(Month::May)
+    } else if s.eq_ignore_ascii_case("Jun") {
+        Some(Month::June)
+    } else if s.eq_ignore_ascii_case("Jul") {
+        Some(Month::July)
+    } else if s.eq_ignore_ascii_case("Aug") {
+        Some(Month::August)
+    } else if s.eq_ignore_ascii_case("Sep") {
+        Some(Month::September)
+    } else if s.eq_ignore_ascii_case("Oct") {
+        Some(Month::October)
+    } else if s.eq_ignore_ascii_case("Nov") {
+        Some(Month::November)
+    } else if s.eq_ignore_ascii_case("Dec") {
+        Some(Month::December)
+    } else {
+        None
     }
 }
 
 fn is_short_weekday(s: &str) -> bool {
-    matches!(s, "Sun" | "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat")
+    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        .iter()
+        .any(|d| s.eq_ignore_ascii_case(d))
 }
 
 fn is_long_weekday(s: &str) -> bool {
-    matches!(
-        s,
-        "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday"
-    )
+    [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ]
+    .iter()
+    .any(|d| s.eq_ignore_ascii_case(d))
 }
 
 fn parse_two_digits(s: &str) -> Option<u8> {

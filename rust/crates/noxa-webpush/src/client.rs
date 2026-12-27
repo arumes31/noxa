@@ -611,17 +611,20 @@ where
 async fn collect_response(resp: Response<hyper::body::Incoming>) -> Result<HttpResponse, Error> {
     let (parts, mut body) = resp.into_parts();
     let mut collected = Vec::new();
-    while collected.len() < MAX_RESPONSE_DRAIN {
-        match body.frame().await {
-            Some(Ok(frame)) => {
-                if let Some(data) = frame.data_ref() {
-                    let take = (MAX_RESPONSE_DRAIN - collected.len()).min(data.len());
-                    collected.extend_from_slice(&data[..take]);
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while collected.len() < MAX_RESPONSE_DRAIN {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        let take = (MAX_RESPONSE_DRAIN - collected.len()).min(data.len());
+                        collected.extend_from_slice(&data[..take]);
+                    }
                 }
+                Some(Err(_)) | None => break,
             }
-            Some(Err(_)) | None => break,
         }
-    }
+    })
+    .await;
     Ok(HttpResponse {
         status: parts.status,
         headers: parts.headers,
@@ -663,9 +666,7 @@ pub(crate) fn proxy_from_values(
         return Ok(None);
     }
     let raw = match target.scheme() {
-        "https" => https_proxy
-            .filter(|v| !v.is_empty())
-            .or_else(|| http_proxy.filter(|v| !v.is_empty())),
+        "https" => https_proxy.filter(|v| !v.is_empty()),
         "http" => http_proxy.filter(|v| !v.is_empty()),
         _ => None,
     };
@@ -739,9 +740,19 @@ fn matches_no_proxy(host: &str, port: Option<u16>, no_proxy: &str) -> bool {
             }
             continue;
         }
-        let domain = entry_host.trim_start_matches('.');
-        if !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}"))) {
-            return true;
+        let normalized = entry_host
+            .strip_prefix("*.")
+            .map_or(entry_host, |_| &entry_host[1..]);
+        let subdomain_only = normalized.starts_with('.');
+        let domain = normalized.trim_start_matches('.');
+        if !domain.is_empty() {
+            if subdomain_only {
+                if host.ends_with(&format!(".{domain}")) {
+                    return true;
+                }
+            } else if host == domain || host.ends_with(&format!(".{domain}")) {
+                return true;
+            }
         }
     }
     false
@@ -809,13 +820,14 @@ mod tests {
     #[test]
     fn test_proxy_from_values_parity() {
         let https_target = Url::parse("https://push.example/send").unwrap();
-        // HTTPS falls back to HTTP_PROXY when HTTPS_PROXY is unset.
-        let p = proxy_from_values(&https_target, Some("http://fallback:8080"), None, None)
-            .expect("ok")
-            .expect("proxy");
-        assert_eq!(p.as_str(), "http://fallback:8080/");
+        // Go 1.27.5 does NOT fall back to HTTP_PROXY for https URLs.
+        assert!(
+            proxy_from_values(&https_target, Some("http://http-only:8080"), None, None)
+                .expect("ok")
+                .is_none()
+        );
 
-        // HTTPS prefers HTTPS_PROXY when both are set.
+        // HTTPS uses HTTPS_PROXY when set.
         let p = proxy_from_values(
             &https_target,
             Some("http://http-p:8080"),
@@ -826,10 +838,27 @@ mod tests {
         .expect("proxy");
         assert_eq!(p.as_str(), "https://https-p:8443/");
 
+        // Subdomain-only NO_PROXY (.push.example and *.push.example) do not match bare host.
+        let sub_target = Url::parse("https://sub.push.example/send").unwrap();
+        for rule in [".push.example", "*.push.example"] {
+            assert!(
+                proxy_from_values(&https_target, None, Some("http://p:8080"), Some(rule))
+                    .expect("ok")
+                    .is_some(),
+                "rule {rule} must not bypass bare host"
+            );
+            assert!(
+                proxy_from_values(&sub_target, None, Some("http://p:8080"), Some(rule))
+                    .expect("ok")
+                    .is_none(),
+                "rule {rule} must bypass subdomain"
+            );
+        }
+
         // Trailing dot and subdomain matching in NO_PROXY.
         let dotted = Url::parse("https://sub.push.example./send").unwrap();
         assert!(
-            proxy_from_values(&dotted, Some("http://p:8080"), None, Some("push.example"))
+            proxy_from_values(&dotted, None, Some("http://p:8080"), Some("push.example"))
                 .expect("ok")
                 .is_none()
         );
@@ -837,12 +866,12 @@ mod tests {
         // IPv6 bracket stripping and CIDR matching in NO_PROXY.
         let v6 = Url::parse("https://[fd00::42]:443/send").unwrap();
         assert!(
-            proxy_from_values(&v6, Some("http://p:8080"), None, Some("fd00::/8"))
+            proxy_from_values(&v6, None, Some("http://p:8080"), Some("fd00::/8"))
                 .expect("ok")
                 .is_none()
         );
         assert!(
-            proxy_from_values(&v6, Some("http://p:8080"), None, Some("[fd00::42]"))
+            proxy_from_values(&v6, None, Some("http://p:8080"), Some("[fd00::42]"))
                 .expect("ok")
                 .is_none()
         );
@@ -861,8 +890,8 @@ mod tests {
         assert!(
             proxy_from_values(
                 &port_match,
-                Some("http://p:8080"),
                 None,
+                Some("http://p:8080"),
                 Some("push.example:8443")
             )
             .expect("ok")
@@ -871,8 +900,8 @@ mod tests {
         assert!(
             proxy_from_values(
                 &port_other,
-                Some("http://p:8080"),
                 None,
+                Some("http://p:8080"),
                 Some("push.example:8443")
             )
             .expect("ok")

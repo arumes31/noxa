@@ -37,6 +37,9 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> bool {
     {
         return false;
     }
+    if has_malformed_percent_escape(endpoint) {
+        return false;
+    }
     let Ok(parsed) = Url::parse(endpoint) else {
         return false;
     };
@@ -59,6 +62,9 @@ pub(crate) fn endpoint_origin(endpoint: &str) -> Result<String, String> {
     if endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err("invalid control or whitespace character in URL".into());
     }
+    if has_malformed_percent_escape(endpoint) {
+        return Err("invalid URL escape".into());
+    }
     let parsed = Url::parse(endpoint).map_err(|e| e.to_string())?;
     let scheme = parsed.scheme();
     let host = if let Some((scheme_raw, rest)) = endpoint.split_once("://") {
@@ -76,6 +82,36 @@ pub(crate) fn endpoint_origin(endpoint: &str) -> Result<String, String> {
         parsed.host_str().unwrap_or("")
     };
     Ok(format!("{scheme}://{host}"))
+}
+
+fn has_malformed_percent_escape(s: &str) -> bool {
+    // Go's url.Parse validates percent-escapes in path and fragment (not query).
+    let before_query = s.split('?').next().unwrap_or(s);
+    let check = |part: &str| {
+        let bytes = part.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    return true;
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        false
+    };
+    if check(before_query) {
+        return true;
+    }
+    if let Some((_, frag)) = s.split_once('#') {
+        return check(frag);
+    }
+    false
 }
 
 fn parse_ip_with_zone(s: &str) -> Option<(IpAddr, &str)> {
