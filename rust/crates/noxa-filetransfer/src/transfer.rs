@@ -413,6 +413,11 @@ impl<S: FileStore> Server<S> {
                             )
                             .await);
                     }
+                    if let Err(e) = file.flush().await {
+                        drop(file);
+                        self.discard_partial(root, &tmp_path, resumable).await;
+                        return Err(Error::other(format!("flushing file: {e}")));
+                    }
                     if let Err(e) = file.sync_all().await {
                         drop(file);
                         self.discard_partial(root, &tmp_path, resumable).await;
@@ -834,12 +839,36 @@ impl<S: FileStore> Server<S> {
             let root_dedup = Arc::clone(root);
             let fp = final_path.to_owned();
             let tp = tmp_path.to_owned();
+            let expected_sum = sum.to_owned();
+            let expected_size = u64::try_from(size).ok();
             linked = tokio::task::spawn_blocking(move || {
-                if let Ok(info) = root_dedup.lstat(&existing_path)
-                    && !info.file_type().is_symlink()
-                    && info.is_file()
-                    && root_dedup.hard_link(&existing_path, &fp).is_ok()
-                {
+                // Verify the deduplication candidate's actual on-disk size and
+                // SHA-256 before hard-linking and discarding our verified temp
+                // upload so a corrupted or truncated peer blob can never be
+                // silently propagated.
+                let Ok(mut f) = root_dedup.open_regular_blob(&existing_path) else {
+                    return false;
+                };
+                let Ok(meta) = f.metadata() else {
+                    return false;
+                };
+                if expected_size.is_some_and(|s| meta.len() != s) {
+                    return false;
+                }
+                let mut h = Sha256::new();
+                let mut buf = [0u8; 32 * 1024];
+                loop {
+                    match f.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => h.update(&buf[..n]),
+                        Err(_) => return false,
+                    }
+                }
+                drop(f);
+                if hex_encode(&h.finalize()) != expected_sum {
+                    return false;
+                }
+                if root_dedup.hard_link(&existing_path, &fp).is_ok() {
                     let _ = root_dedup.remove_file(&tp);
                     true
                 } else {
@@ -1082,14 +1111,33 @@ impl<S: FileStore> Server<S> {
             }
             _ => {}
         }
-        with_store_deadline(
+        match tokio::time::timeout_at(
             store_deadline,
-            &format!("rotating {from:?} to {to:?}"),
             self.store
                 .rename_file(tr.channel_id, &tr.folder, from, &tr.folder, to),
         )
         .await
-        .map_err(|e| Error::other(format!("rotating {from:?} to {to:?}: {e}")))?;
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(Error::other(format!("rotating {from:?} to {to:?}: {e}")));
+            }
+            Err(_) => {
+                // Dropping the rename future on timeout does not guarantee
+                // PostgreSQL rolled it back. Record the DB step with
+                // `disk_moved = false` so `undo_rotation` reconciles `to -> from`
+                // in the DB (ignoring NotFound if the rename never committed)
+                // without moving the untouched on-disk blob.
+                rot.done.push(RotationStep {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                    disk_moved: false,
+                });
+                return Err(Error::other(format!(
+                    "rotating {from:?} to {to:?} timed out"
+                )));
+            }
+        }
         if let Err(e) = self.do_rotate_rename(root, &old_path, &new_path).await
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -1110,32 +1158,39 @@ impl<S: FileStore> Server<S> {
             }
             return Err(Error::other(format!("rotating {from:?} to {to:?}: {e}")));
         }
-        rot.done.push((from.to_owned(), to.to_owned()));
+        rot.done.push(RotationStep {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            disk_moved: true,
+        });
         Ok(())
     }
 
     async fn undo_rotation(&self, tr: &Transfer, root: &Arc<BlobRoot>, rot: RotationState) {
-        for (from, to) in rot.done.into_iter().rev() {
-            let to_path = blob_path(tr.channel_id, &tr.folder, &to);
-            let from_path = blob_path(tr.channel_id, &tr.folder, &from);
-            if let Err(e) = self.do_rotate_rename(root, &to_path, &from_path).await
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                tracing::error!(from = to, error = %e, "version rotate undo (disk) failed");
+        for step in rot.done.into_iter().rev() {
+            if step.disk_moved {
+                let to_path = blob_path(tr.channel_id, &tr.folder, &step.to);
+                let from_path = blob_path(tr.channel_id, &tr.folder, &step.from);
+                if let Err(e) = self.do_rotate_rename(root, &to_path, &from_path).await
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    tracing::error!(from = step.to, error = %e, "version rotate undo (disk) failed");
+                }
             }
             match tokio::time::timeout(
                 ROTATION_STORE_TIMEOUT,
                 self.store
-                    .rename_file(tr.channel_id, &tr.folder, &to, &tr.folder, &from),
+                    .rename_file(tr.channel_id, &tr.folder, &step.to, &tr.folder, &step.from),
             )
             .await
             {
                 Ok(Ok(())) => {}
+                Ok(Err(e)) if !step.disk_moved && e.is_file_not_found() => {}
                 Ok(Err(e)) => {
-                    tracing::error!(from = to, error = %e, "version rotate undo (db) failed");
+                    tracing::error!(from = step.to, error = %e, "version rotate undo (db) failed");
                 }
                 Err(_) => {
-                    tracing::error!(from = to, "version rotate undo (db) timed out");
+                    tracing::error!(from = step.to, "version rotate undo (db) timed out");
                 }
             }
         }
@@ -1305,9 +1360,15 @@ impl<S: FileStore> Server<S> {
     }
 }
 
+struct RotationStep {
+    from: String,
+    to: String,
+    disk_moved: bool,
+}
+
 #[derive(Default)]
 struct RotationState {
-    done: Vec<(String, String)>,
+    done: Vec<RotationStep>,
     aside: Option<String>,
 }
 

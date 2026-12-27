@@ -2812,6 +2812,58 @@ async fn cr_links_if_range_and_fd_budget_and_prune_before_open() {
         res_etag.into_body().collect_bytes().await.unwrap().as_ref(),
         b"xyz789"
     );
+
+    // Matching If-Modified-Since -> 304 Not Modified with empty body.
+    let req_ims = Request::builder()
+        .uri(format!("/dl/{tok_c}"))
+        .header("if-modified-since", &last_mod)
+        .body(())
+        .unwrap();
+    let res_ims = reg.serve_http_request(&req_ims).await;
+    assert_eq!(res_ims.status(), StatusCode::NOT_MODIFIED);
+    assert!(
+        res_ims
+            .into_body()
+            .collect_bytes()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Stale If-Unmodified-Since -> 412 Precondition Failed with empty body.
+    let req_ius = Request::builder()
+        .uri(format!("/dl/{tok_c}"))
+        .header("if-unmodified-since", "Mon, 01 Jan 2001 00:00:00 GMT")
+        .body(())
+        .unwrap();
+    let res_ius = reg.serve_http_request(&req_ius).await;
+    assert_eq!(res_ius.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(
+        res_ius
+            .into_body()
+            .collect_bytes()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Satisfiable multipart byte range -> 200 OK full body (never 416).
+    let req_multi = Request::builder()
+        .uri(format!("/dl/{tok_c}"))
+        .header("range", "bytes=0-1,4-5")
+        .body(())
+        .unwrap();
+    let res_multi = reg.serve_http_request(&req_multi).await;
+    assert_eq!(res_multi.status(), StatusCode::OK);
+    assert_eq!(
+        res_multi
+            .into_body()
+            .collect_bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"xyz789"
+    );
 }
 
 #[tokio::test]

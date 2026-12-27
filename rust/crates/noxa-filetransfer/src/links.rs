@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::header::{
     ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, IF_RANGE, LAST_MODIFIED, RANGE, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, IF_MODIFIED_SINCE, IF_RANGE, IF_UNMODIFIED_SINCE,
+    LAST_MODIFIED, RANGE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
@@ -687,6 +687,23 @@ impl LinkRegistry {
             );
         }
 
+        // Evaluate conditional request preconditions (`If-Unmodified-Since`,
+        // `If-Modified-Since`) after authorization and before range selection,
+        // matching Go's `http.ServeContent`.
+        if let Some(precond_status) = check_preconditions(req.headers(), mod_time) {
+            drop(file);
+            drop(active_guard);
+            let mut res = Response::new(LinkBody::empty());
+            *res.status_mut() = precond_status;
+            *res.headers_mut() = base_headers;
+            if precond_status == StatusCode::NOT_MODIFIED
+                && let Ok(lm) = HeaderValue::from_str(&format_http_date(mod_time))
+            {
+                res.headers_mut().insert(LAST_MODIFIED, lm);
+            }
+            return res;
+        }
+
         // Honor `If-Range` before applying `Range` (matching Go `http.ServeContent`):
         // if an `If-Range` validator is present and does not match `mod_time`,
         // ignore `Range` and return the complete representation.
@@ -1256,6 +1273,27 @@ fn distinct_identity_count(links: &HashMap<String, LinkEntry>) -> usize {
     seen.len()
 }
 
+/// Evaluates `If-Unmodified-Since` (412) and `If-Modified-Since` (304)
+/// preconditions against `mod_time` (matching Go's `http.ServeContent`).
+fn check_preconditions(headers: &HeaderMap, mod_time: SystemTime) -> Option<StatusCode> {
+    let mod_unix = OffsetDateTime::from(mod_time).unix_timestamp();
+    if let Some(raw) = headers
+        .get(IF_UNMODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        && let Some(ius_unix) = parse_http_date_unix(raw.trim())
+        && mod_unix > ius_unix
+    {
+        return Some(StatusCode::PRECONDITION_FAILED);
+    }
+    if let Some(raw) = headers.get(IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok())
+        && let Some(ims_unix) = parse_http_date_unix(raw.trim())
+        && mod_unix <= ims_unix
+    {
+        return Some(StatusCode::NOT_MODIFIED);
+    }
+    None
+}
+
 /// Evaluates an optional `If-Range` header against `mod_time` (matching Go's
 /// `net/http.checkIfRange` for responses without an ETag).
 fn if_range_allows_range(headers: &HeaderMap, mod_time: SystemTime) -> bool {
@@ -1378,7 +1416,13 @@ fn parse_range_header(headers: &HeaderMap, total: u64) -> RangeParse {
     let Some(spec) = raw.strip_prefix("bytes=") else {
         return RangeParse::None;
     };
-    if spec.contains(',') || total == 0 {
+    if spec.contains(',') {
+        // Per RFC 9110 §14.1.2, servers that do not emit multipart byte ranges
+        // ignore the Range header and return the complete representation rather
+        // than rejecting satisfiable ranges with 416.
+        return RangeParse::None;
+    }
+    if total == 0 {
         return RangeParse::Unsatisfiable;
     }
     let Some((start_s, end_s)) = spec.split_once('-') else {
