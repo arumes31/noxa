@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 
 use crate::READ_TIMEOUT;
-use crate::stream::{ControlStream, TcpControlStream, TlsControlStream};
+use crate::stream::{ControlStream, DeadlineTcpStream, TcpControlStream, TlsControlStream};
 
 /// TLS dial mode selected by `-tls`, `-tls-fingerprint`, or `-tls-insecure`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -174,7 +174,7 @@ pub fn control_tls_config(
     if mode.verify {
         modes += 1;
     }
-    if !mode.pin.trim().is_empty() {
+    if !mode.pin.is_empty() {
         modes += 1;
     }
     if mode.insecure {
@@ -184,7 +184,7 @@ pub fn control_tls_config(
         return Err("choose only one of -tls, -tls-fingerprint, or -tls-insecure".to_owned());
     }
 
-    if !mode.pin.trim().is_empty() {
+    if !mode.pin.is_empty() {
         let config = fingerprint_verified_tls_config(&mode.pin)?;
         return Ok(Some(ControlTlsConfig {
             config,
@@ -276,33 +276,39 @@ pub fn connect_tcp_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, S
 }
 
 /// Drives a blocking rustls client handshake to completion within a single
-/// absolute `deadline`.
-pub(crate) fn complete_tls_handshake(
+/// absolute `deadline` enforced on every underlying socket read and write.
+pub fn complete_tls_handshake(
     conn: &mut ClientConnection,
-    sock: &mut TcpStream,
+    sock: &mut DeadlineTcpStream,
     deadline: Instant,
 ) -> Result<(), String> {
     let res = (|| {
+        sock.set_read_deadline(Some(deadline))
+            .map_err(|e| e.to_string())?;
+        sock.set_write_deadline(Some(deadline))
+            .map_err(|e| e.to_string())?;
         while conn.is_handshaking() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if Instant::now() >= deadline {
                 return Err("TLS handshake timeout".to_owned());
             }
-            let bounded = remaining.max(Duration::from_millis(1));
-            sock.set_read_timeout(Some(bounded))
-                .map_err(|e| e.to_string())?;
-            sock.set_write_timeout(Some(bounded))
-                .map_err(|e| e.to_string())?;
             match conn.complete_io(sock) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err("TLS handshake timeout".to_owned());
+                }
                 Err(e) => return Err(e.to_string()),
             }
         }
         Ok(())
     })();
-    let _ = sock.set_read_timeout(None);
-    let _ = sock.set_write_timeout(None);
+    let _ = sock.set_read_deadline(None);
+    let _ = sock.set_write_deadline(None);
     res
 }
 
@@ -316,7 +322,7 @@ pub fn dial_tcp(addr: &str, mode: &ControlTlsMode) -> Result<Box<dyn ControlStre
     };
     let mut conn = ClientConnection::new(Arc::new(tls_cfg.config), tls_cfg.server_name)
         .map_err(|e| e.to_string())?;
-    let mut sock = tcp;
+    let mut sock = DeadlineTcpStream::new(tcp);
     complete_tls_handshake(&mut conn, &mut sock, deadline)?;
     if !LOGGED_FP.swap(true, Ordering::AcqRel)
         && let Some(certs) = conn.peer_certificates()

@@ -144,15 +144,16 @@ async fn test_pinned_tls_handshake() {
 #[test]
 fn test_result_rejects_incomplete_load() {
     let cases = [
-        ("success", 3, 3, 3, 0, 0, 0, 3, false),
-        ("connect_failure", 2, 2, 2, 1, 0, 0, 2, true),
-        ("observed_auth_failure", 3, 2, 2, 0, 1, 0, 2, true),
-        ("webrtc_failure", 3, 3, 2, 0, 0, 1, 2, true),
-        ("clients_never_started", 2, 2, 2, 0, 0, 0, 2, true),
-        ("sender_only_evidence", 3, 3, 3, 0, 0, 0, 0, true),
-        ("one_receiver_missing", 3, 3, 3, 0, 0, 0, 2, true),
+        ("success", 3, 3, 3, 0, 0, 0, 3, 3, false),
+        ("connect_failure", 2, 2, 2, 1, 0, 0, 2, 2, true),
+        ("observed_auth_failure", 3, 2, 2, 0, 1, 0, 2, 2, true),
+        ("webrtc_failure", 3, 3, 2, 0, 0, 1, 2, 2, true),
+        ("clients_never_started", 2, 2, 2, 0, 0, 0, 2, 2, true),
+        ("sender_only_evidence", 3, 3, 3, 0, 0, 0, 3, 0, true),
+        ("one_receiver_missing", 3, 3, 3, 0, 0, 0, 3, 2, true),
+        ("one_sender_missing", 3, 3, 3, 0, 0, 0, 2, 3, true),
     ];
-    for (name, connects, auth, media, cf, af, mf, receivers, want_err) in cases {
+    for (name, connects, auth, media, cf, af, mf, senders, receivers, want_err) in cases {
         let st = Stats::new();
         st.connects_ok.store(connects, Ordering::Relaxed);
         st.auth_ok.store(auth, Ordering::Relaxed);
@@ -161,7 +162,9 @@ fn test_result_rejects_incomplete_load() {
         st.connects_fail.store(cf, Ordering::Relaxed);
         st.auth_fail.store(af, Ordering::Relaxed);
         st.webrtc_fail.store(mf, Ordering::Relaxed);
-        st.rtp_sent.store(100, Ordering::Relaxed);
+        for i in 0..senders {
+            st.record_sent_rtp(i);
+        }
         for i in 0..receivers {
             st.record_received_rtp(i);
         }
@@ -190,12 +193,18 @@ fn test_result_rejects_premature_control_session_failure() {
     let st = Stats::new();
     st.connects_ok.store(1, Ordering::Relaxed);
     st.auth_ok.store(1, Ordering::Relaxed);
-    st.session_fail.store(1, Ordering::Relaxed);
+    st.chat_participants.store(1, Ordering::Relaxed);
     let opts = Options {
         clients: 1,
         ..Options::default()
     };
-    assert!(st.result(&opts).is_err());
+    st.result(&opts)
+        .expect("healthy confirmed session must pass before session_fail is set");
+    st.session_fail.store(1, Ordering::Relaxed);
+    let err = st
+        .result(&opts)
+        .expect_err("session_fail must reject even with chat_participants == clients");
+    assert!(err.contains("control sessions failed"), "err={err}");
 }
 
 #[test]
@@ -413,8 +422,27 @@ async fn test_loadtest_requires_selected_authorization_model() {
             .await;
             srv.await.expect("server");
             if received != AUTHORIZATION_MODEL_ROLES_V1 {
-                assert_eq!(st.auth_fail.load(Ordering::Relaxed), 1);
-                assert_eq!(st.auth_ok.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    st.auth_fail.load(Ordering::Relaxed),
+                    1,
+                    "selected={selected:?} received={received:?}"
+                );
+                assert_eq!(
+                    st.auth_ok.load(Ordering::Relaxed),
+                    0,
+                    "selected={selected:?} received={received:?}"
+                );
+            } else {
+                assert_eq!(
+                    st.auth_ok.load(Ordering::Relaxed),
+                    1,
+                    "selected={selected:?} received={received:?}"
+                );
+                assert_eq!(
+                    st.auth_fail.load(Ordering::Relaxed),
+                    0,
+                    "selected={selected:?} received={received:?}"
+                );
             }
         }
     }
@@ -1475,12 +1503,17 @@ fn test_split_host_port_and_go_int_parsing() {
     assert_eq!(split_host_port("[::1]:12333").unwrap(), ("::1", "12333"));
 
     for (raw, want) in [
+        ("+1", 1),
+        ("0x1", 1),
         ("010", 8),
         ("0o75", 61),
         ("0b1010_0001", 0b1010_0001),
         ("1_000", 1000),
+        ("0x_100", 256),
         ("0x_1f", 0x1f),
         ("-010", -8),
+        ("-9223372036854775808", i64::MIN),
+        ("9223372036854775807", i64::MAX),
     ] {
         let args = vec!["-channel".to_owned(), raw.to_owned()];
         match parse_args(&args).expect(raw) {
@@ -1488,8 +1521,325 @@ fn test_split_host_port_and_go_int_parsing() {
             ParsedArgs::Help => panic!("unexpected help"),
         }
     }
-    for bad in ["_10", "10_", "1__0", "0x", "0x_"] {
+    for bad in [
+        "_10", "10_", "1__0", "0x", "0x_", "++1", "+-1", "-+1", "--1", "0x+1", "0x-1", "0b+1",
+        "0o+1",
+    ] {
         let args = vec!["-channel".to_owned(), bad.to_owned()];
-        assert!(parse_args(&args).is_err(), "expected error for {bad}");
+        let err = parse_args(&args).expect_err(&format!("expected syntax error for {bad}"));
+        assert!(err.ends_with(": parse error"), "raw={bad} err={err}");
     }
+    for overflow in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "99999999999999999999999999",
+    ] {
+        let args = vec!["-channel".to_owned(), overflow.to_owned()];
+        let err = parse_args(&args).expect_err(&format!("expected range error for {overflow}"));
+        assert!(
+            err.ends_with(": value out of range"),
+            "raw={overflow} err={err}"
+        );
+    }
+}
+
+#[test]
+fn test_control_tls_config_rejects_whitespace_fingerprint() {
+    let ws = Options {
+        addr: "127.0.0.1:12333".to_owned(),
+        tls_pin: "   ".to_owned(),
+        ..Options::default()
+    };
+    let err = match control_tls_config(&ws) {
+        Ok(_) => panic!("whitespace fingerprint must not fall back to plaintext"),
+        Err(e) => e,
+    };
+    assert!(err.contains("32 SHA-256 bytes"), "err={err}");
+
+    let conflict = Options {
+        addr: "127.0.0.1:12333".to_owned(),
+        tls_verify: true,
+        tls_pin: " ".to_owned(),
+        ..Options::default()
+    };
+    let err2 = match control_tls_config(&conflict) {
+        Ok(_) => panic!("whitespace fingerprint + -tls must fail as conflicting modes"),
+        Err(e) => e,
+    };
+    assert!(err2.contains("choose only one"), "err2={err2}");
+
+    let padded = Options {
+        addr: "127.0.0.1:12333".to_owned(),
+        tls_pin: format!("  {}  ", "ab".repeat(32)),
+        ..Options::default()
+    };
+    assert!(
+        control_tls_config(&padded)
+            .expect("padded valid fingerprint accepted")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn test_control_writer_poisons_all_clones_after_interrupted_write() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (mut reader, writer) = tokio::io::duplex(16);
+    let cw1 = ControlWriter::new(writer).with_write_timeout(Duration::from_millis(50));
+    let cw2 = cw1.clone();
+
+    let big = Frame::new(MSG_CHAT_SEND.raw(), vec![b'x'; 256]);
+    let err = cw1
+        .write_frame(&big)
+        .await
+        .expect_err("stalled frame must time out");
+    assert!(err.is_timeout(), "got {err}");
+
+    // Drain any partial bytes so the pipe has room again.
+    let mut drained = [0u8; 64];
+    let _ = tokio::time::timeout(Duration::from_millis(50), reader.read(&mut drained)).await;
+
+    // Subsequent writes through any clone must be rejected immediately without
+    // writing bytes onto the desynchronized stream.
+    let small = Frame::new(noxa_netproto::MSG_PONG.raw(), Vec::new());
+    let err2 = cw2
+        .write_frame(&small)
+        .await
+        .expect_err("poisoned writer clone must reject subsequent writes");
+    assert!(
+        matches!(err2, ProtocolError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+        "got {err2}"
+    );
+    let extra = tokio::time::timeout(Duration::from_millis(50), reader.read(&mut drained)).await;
+    assert!(
+        extra.is_err(),
+        "poisoned writer must not emit any bytes: {extra:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_read_webrtc_answer_propagates_pong_write_failure() {
+    // Separate read and write pipes so dropping `dead_r` breaks PONG writes
+    // immediately while `c_r` remains open for the server's PING.
+    let (mut c_r, mut p_w) = tokio::io::duplex(4096);
+    let (dead_r, c_w) = tokio::io::duplex(64);
+    drop(dead_r);
+    let writer = ControlWriter::new(c_w);
+
+    let srv = tokio::spawn(async move {
+        let _ = send_msg(&mut p_w, noxa_netproto::MSG_PING, &noxa_netproto::Ping).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let start = Instant::now();
+    let err = read_webrtc_answer(&mut c_r, &writer, Duration::from_secs(5), |_| Ok(()))
+        .await
+        .expect_err("PONG write failure must propagate");
+    assert!(
+        matches!(err, ProtocolError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+        "expected BrokenPipe from PONG write, got {err}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(1), "err={err}");
+    srv.abort();
+}
+
+#[test]
+fn test_cli_main_tls_fingerprint_logging_does_not_deadlock_stdout() {
+    let dir = std::env::temp_dir().join(format!("noxa-lt-cli-tls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (cert, _fingerprint) =
+        noxa_tlscert::ensure(&dir, None, None, &["localhost"]).expect("cert");
+    let server_cfg = ServerConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13")
+        .with_no_client_auth()
+        .with_single_cert(cert.chain.clone(), cert.key.clone_key())
+        .expect("server cert");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let srv_thread = std::thread::spawn(move || {
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            addr_tx.send(addr).expect("send addr");
+            let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+            if let Ok((sock, _)) = listener.accept().await
+                && let Ok(mut tls) = acceptor.accept(sock).await
+            {
+                let _ = read_frame_async(&mut tls).await;
+                let _ = send_msg(
+                    &mut tls,
+                    MSG_AUTH_RESPONSE,
+                    &AuthResponse {
+                        ok: false,
+                        reason: "done".to_owned(),
+                        ..AuthResponse::default()
+                    },
+                )
+                .await;
+            }
+        });
+    });
+    let addr = addr_rx.recv().expect("recv addr");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let cli_thread = std::thread::spawn(move || {
+        let args = vec![
+            "-addr".to_owned(),
+            addr.to_string(),
+            "-anonymous".to_owned(),
+            "-tls-insecure".to_owned(),
+            "-clients".to_owned(),
+            "1".to_owned(),
+            "-duration".to_owned(),
+            "200ms".to_owned(),
+            "-ramp".to_owned(),
+            "0s".to_owned(),
+        ];
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        let code = noxa_cmd_loadtest::cli_main("noxa-loadtest", &args, &mut stdout, &mut stderr);
+        let _ = done_tx.send(code);
+    });
+
+    let code = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cli_main must not deadlock when TLS logs server fingerprint to stdout");
+    assert_eq!(code, 1);
+    cli_thread.join().expect("cli join");
+    srv_thread.join().expect("srv join");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_opus_publisher_waits_for_delayed_connection_and_publishes_rtp() {
+    fn strip_candidates(sdp: &str) -> (String, Vec<String>) {
+        let mut kept = String::with_capacity(sdp.len());
+        let mut cands = Vec::new();
+        for line in sdp.split_inclusive('\n') {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if let Some(cand) = trimmed.strip_prefix("a=")
+                && cand.starts_with("candidate:")
+            {
+                cands.push(cand.to_owned());
+                continue;
+            }
+            kept.push_str(line);
+        }
+        (kept, cands)
+    }
+
+    let srv_engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("server engine");
+    let remote = srv_engine.new_peer_connection("remote").expect("remote pc");
+    let (track_tx, track_rx) = std::sync::mpsc::channel();
+    remote.set_on_track(Arc::new(move |t| {
+        let _ = track_tx.send(t);
+    }));
+
+    let (conn, peer) = tokio::io::duplex(65536);
+    let (mut c_r, c_w) = tokio::io::split(conn);
+    let (mut p_r, mut p_w) = tokio::io::split(peer);
+    let writer = ControlWriter::new(c_w);
+
+    let remote_srv = Arc::clone(&remote);
+    let srv = tokio::spawn(async move {
+        let frame = read_frame_async(&mut p_r)
+            .await
+            .expect("read initial offer");
+        let initial: WebRTCOffer = decode(Some(&frame)).expect("decode offer");
+        let (offer_no_ice, offer_cands) = strip_candidates(&initial.sdp);
+        let answer_sdp = remote_srv
+            .handle_offer(&offer_no_ice)
+            .expect("handle_offer");
+        let (answer_no_ice, answer_cands) = strip_candidates(&answer_sdp);
+        send_msg(
+            &mut p_w,
+            MSG_WEBRTC_ANSWER,
+            &WebRTCAnswer {
+                sdp: answer_no_ice,
+                ..WebRTCAnswer::default()
+            },
+        )
+        .await
+        .expect("send answer");
+        (offer_cands, answer_cands)
+    });
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let st = Arc::new(Stats::new());
+    let pub_handle = start_opus_publisher(
+        &mut c_r,
+        &writer,
+        &[],
+        false,
+        true,
+        cancel_rx,
+        Arc::clone(&st),
+        0,
+        |_| Ok(()),
+    )
+    .await
+    .expect("start_opus_publisher");
+    let (offer_cands, answer_cands) = srv.await.expect("server task");
+    assert!(!offer_cands.is_empty() && !answer_cands.is_empty());
+
+    // Delay ICE/DTLS establishment beyond multiple 20ms pacing intervals while
+    // the publisher is already running. Neither pre-connection errors nor
+    // premature rtp_sent counts may occur.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(st.webrtc_ok.load(Ordering::Relaxed), 0);
+    assert_eq!(st.webrtc_fail.load(Ordering::Relaxed), 0);
+    assert_eq!(st.rtp_sent.load(Ordering::Relaxed), 0);
+    assert_eq!(st.rtp_send_participants.load(Ordering::Relaxed), 0);
+
+    for cand in &offer_cands {
+        remote
+            .add_ice_candidate(cand, Some("0"), Some(0))
+            .expect("add offer cand");
+    }
+    for cand in &answer_cands {
+        pub_handle
+            .peer()
+            .add_ice_candidate(cand, Some("0"), Some(0))
+            .expect("add answer cand");
+    }
+
+    // Wait for ICE/DTLS to connect and RTP packets to be published and received.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && (st.webrtc_ok.load(Ordering::Relaxed) == 0
+            || st.rtp_send_participants.load(Ordering::Relaxed) == 0)
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(st.webrtc_ok.load(Ordering::Relaxed), 1);
+    assert_eq!(st.webrtc_fail.load(Ordering::Relaxed), 0);
+    assert!(st.rtp_sent.load(Ordering::Relaxed) >= 1);
+    assert_eq!(st.rtp_send_participants.load(Ordering::Relaxed), 1);
+
+    let remote_track = track_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("remote peer must receive published Opus track");
+    let pkt = remote_track
+        .read_rtp_timeout(Duration::from_secs(3))
+        .expect("read_rtp_timeout")
+        .expect("remote peer must receive Opus RTP packet");
+    assert_eq!(pkt.payload, vec![0xF8, 0xFF, 0xFE]);
+
+    let _ = cancel_tx.send(true);
+    pub_handle.close().await;
+    remote.close();
+    srv_engine.close();
 }

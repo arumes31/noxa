@@ -24,8 +24,8 @@ use crate::role_native::validate_role_native_error;
 use crate::role_profile::CheckCtx;
 use crate::role_scenarios::RoleScenario;
 use crate::stream::{
-    ControlStream, TcpControlStream, TlsControlStream, clear_e2e_read_deadline, read_frame_sync,
-    write_frame_sync, write_msg,
+    ControlStream, DeadlineTcpStream, TcpControlStream, TlsControlStream, clear_e2e_read_deadline,
+    read_frame_sync, write_frame_sync, write_msg,
 };
 use crate::tls::{
     complete_tls_handshake, connect_tcp_timeout, fingerprint_verified_tls_config, join_host_port,
@@ -129,8 +129,9 @@ pub fn dial_file_transfer(
     let server_name =
         server_name_for_address(addr).map_err(|e| format!("file transfer TLS: {e}"))?;
     let deadline = Instant::now() + READ_TIMEOUT;
-    let mut sock = connect_tcp_timeout(addr, deadline.saturating_duration_since(Instant::now()))
+    let tcp = connect_tcp_timeout(addr, deadline.saturating_duration_since(Instant::now()))
         .map_err(|e| format!("file transfer TLS: {e}"))?;
+    let mut sock = DeadlineTcpStream::new(tcp);
     let mut conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
         .map_err(|e| format!("file transfer TLS: {e}"))?;
     complete_tls_handshake(&mut conn, &mut sock, deadline)

@@ -3,8 +3,9 @@
 //! plus health/UDP checks in `cmd/e2e/main.go`).
 
 use std::io::Write;
-use std::net::{ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Empty};
 use hyper::Request;
@@ -136,58 +137,61 @@ pub fn http_get(raw_url: &str) -> Result<(u16, String), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    rt.block_on(tokio::time::timeout(READ_TIMEOUT, async move {
-        let tcp = TcpStream::connect(&authority)
-            .await
-            .map_err(|e| e.to_string())?;
-        let req = Request::builder()
-            .method("GET")
-            .uri(&path)
-            .header("host", &authority)
-            .header("connection", "close")
-            .body(Empty::<hyper::body::Bytes>::new())
-            .map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        tokio::time::timeout(READ_TIMEOUT, async move {
+            let tcp = TcpStream::connect(&authority)
+                .await
+                .map_err(|e| e.to_string())?;
+            let req = Request::builder()
+                .method("GET")
+                .uri(&path)
+                .header("host", &authority)
+                .header("connection", "close")
+                .body(Empty::<hyper::body::Bytes>::new())
+                .map_err(|e| e.to_string())?;
 
-        let resp = if let Some(server_name) = tls_server_name {
-            let connector = TlsConnector::from(Arc::new(system_verified_tls_config()));
-            let tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| e.to_string())?;
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-                .await
-                .map_err(|e| e.to_string())?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await.map_err(|e| e.to_string())?
-        } else {
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|e| e.to_string())?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await.map_err(|e| e.to_string())?
-        };
+            let resp = if let Some(server_name) = tls_server_name {
+                let connector = TlsConnector::from(Arc::new(system_verified_tls_config()));
+                let tls = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                sender.send_request(req).await.map_err(|e| e.to_string())?
+            } else {
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                sender.send_request(req).await.map_err(|e| e.to_string())?
+            };
 
-        let status = resp.status().as_u16();
-        let mut body = resp.into_body();
-        let mut collected = Vec::new();
-        while let Some(frame_res) = body.frame().await {
-            let frame = frame_res.map_err(|e| e.to_string())?;
-            if let Some(data) = frame.data_ref() {
-                let remaining = (1usize << 20).saturating_sub(collected.len());
-                if remaining == 0 {
-                    break;
+            let status = resp.status().as_u16();
+            let mut body = resp.into_body();
+            let mut collected = Vec::new();
+            while let Some(frame_res) = body.frame().await {
+                let frame = frame_res.map_err(|e| e.to_string())?;
+                if let Some(data) = frame.data_ref() {
+                    let remaining = (1usize << 20).saturating_sub(collected.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = data.len().min(remaining);
+                    collected.extend_from_slice(&data[..take]);
                 }
-                let take = data.len().min(remaining);
-                collected.extend_from_slice(&data[..take]);
             }
-        }
-        Ok((status, String::from_utf8_lossy(&collected).into_owned()))
-    }))
-    .map_err(|_| "request timed out".to_owned())?
+            Ok((status, String::from_utf8_lossy(&collected).into_owned()))
+        })
+        .await
+        .map_err(|_| "request timed out".to_owned())?
+    })
 }
 
 pub fn check_healthz(c: &mut CheckCtx) -> Result<(), String> {
@@ -217,6 +221,59 @@ pub fn check_metrics(c: &mut CheckCtx) -> Result<(), String> {
     Ok(())
 }
 
+/// Probes `addrs` for a UDP PING/PONG reply, preferring IPv4 (matching Go's
+/// `ResolveUDPAddr`) and retrying the full ping/pong exchange across remaining
+/// addresses within a shared `timeout` budget.
+pub fn check_udp_addrs(addrs: &[SocketAddr], timeout: Duration) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("no UDP addresses to probe".to_owned());
+    }
+    let mut ordered = addrs.to_vec();
+    ordered.sort_by_key(|a| a.is_ipv6());
+
+    let deadline = Instant::now() + timeout;
+    let mut last_err = None;
+    for (idx, target) in ordered.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_err
+                .map(|e: std::io::Error| e.to_string())
+                .unwrap_or_else(|| "i/o timeout".to_owned()));
+        }
+        let left = (ordered.len() - idx) as u32;
+        let attempt_timeout = (remaining / left).max(Duration::from_millis(1));
+        let bind_addr = if target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let sock = match UdpSocket::bind(bind_addr).and_then(|s| {
+            s.connect(target)?;
+            s.set_read_timeout(Some(attempt_timeout))?;
+            Ok(s)
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if let Err(e) = sock.send(&[UDP_MSG_PING]) {
+            last_err = Some(e);
+            continue;
+        }
+        let mut buf = [0u8; 64];
+        match sock.recv(&mut buf) {
+            Ok(n) if n >= 1 && buf[0] == UDP_MSG_PONG => return Ok(()),
+            Ok(n) => return Err(format!("reply = {}, want pong", hex::encode(&buf[..n]))),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "UDP ping/pong failed".to_owned()))
+}
+
 pub fn check_udp(c: &mut CheckCtx) -> Result<(), String> {
     let addrs: Vec<_> = c
         .opts
@@ -224,39 +281,10 @@ pub fn check_udp(c: &mut CheckCtx) -> Result<(), String> {
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .collect();
-    let mut sock = None;
-    let mut last_err = None;
-    for target in addrs {
-        let bind_addr = if target.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        match UdpSocket::bind(bind_addr).and_then(|s| {
-            s.connect(target)?;
-            Ok(s)
-        }) {
-            Ok(s) => {
-                sock = Some(s);
-                break;
-            }
-            Err(e) => last_err = Some(e),
-        }
+    if addrs.is_empty() {
+        return Err(format!("unable to resolve {}", c.opts.udp_addr));
     }
-    let sock = sock.ok_or_else(|| {
-        last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| format!("unable to resolve {}", c.opts.udp_addr))
-    })?;
-    sock.set_read_timeout(Some(READ_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    sock.send(&[UDP_MSG_PING]).map_err(|e| e.to_string())?;
-    let mut buf = [0u8; 64];
-    let n = sock.recv(&mut buf).map_err(|e| e.to_string())?;
-    if n < 1 || buf[0] != UDP_MSG_PONG {
-        return Err(format!("reply = {}, want pong", hex::encode(&buf[..n])));
-    }
-    Ok(())
+    check_udp_addrs(&addrs, READ_TIMEOUT)
 }
 
 /// Validates that guest (0), Alice, and Bob hold baseline public chat

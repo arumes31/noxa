@@ -144,7 +144,7 @@ pub fn control_tls_config(opts: &Options) -> Result<Option<ControlTlsConfig>, St
     if opts.tls_verify {
         modes += 1;
     }
-    if !opts.tls_pin.trim().is_empty() {
+    if !opts.tls_pin.is_empty() {
         modes += 1;
     }
     if opts.tls_insecure {
@@ -154,7 +154,7 @@ pub fn control_tls_config(opts: &Options) -> Result<Option<ControlTlsConfig>, St
         return Err("choose only one of -tls, -tls-fingerprint, or -tls-insecure".to_owned());
     }
 
-    if !opts.tls_pin.trim().is_empty() {
+    if !opts.tls_pin.is_empty() {
         let config = fingerprint_verified_tls_config(&opts.tls_pin)?;
         return Ok(Some(ControlTlsConfig {
             config,

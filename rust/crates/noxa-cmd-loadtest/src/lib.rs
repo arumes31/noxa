@@ -103,9 +103,24 @@ fn parse_go_bool(s: &str) -> Option<bool> {
     }
 }
 
-fn parse_go_int64(s: &str) -> Option<i64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoIntError {
+    Syntax,
+    Range,
+}
+
+impl GoIntError {
+    fn as_go_flag_message(self) -> &'static str {
+        match self {
+            Self::Syntax => "parse error",
+            Self::Range => "value out of range",
+        }
+    }
+}
+
+fn parse_go_int64(s: &str) -> Result<i64, GoIntError> {
     if s.is_empty() {
-        return None;
+        return Err(GoIntError::Syntax);
     }
     let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
@@ -115,7 +130,7 @@ fn parse_go_int64(s: &str) -> Option<i64> {
         (false, s)
     };
     if rest.is_empty() {
-        return None;
+        return Err(GoIntError::Syntax);
     }
     let (radix, digits, saw_prefix) =
         if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
@@ -130,35 +145,38 @@ fn parse_go_int64(s: &str) -> Option<i64> {
             (10u32, rest, false)
         };
     if digits.is_empty() {
-        return None;
+        return Err(GoIntError::Syntax);
     }
     let mut clean = String::with_capacity(digits.len());
     let mut prev_underscore = false;
     for (idx, b) in digits.bytes().enumerate() {
         if b == b'_' {
             if (idx == 0 && !saw_prefix) || prev_underscore || idx + 1 == digits.len() {
-                return None;
+                return Err(GoIntError::Syntax);
             }
             prev_underscore = true;
         } else {
+            if !b.is_ascii() || !(b as char).is_digit(radix) {
+                return Err(GoIntError::Syntax);
+            }
             prev_underscore = false;
             clean.push(b as char);
         }
     }
     if clean.is_empty() {
-        return None;
+        return Err(GoIntError::Syntax);
     }
-    let mag = u64::from_str_radix(&clean, radix).ok()?;
+    let mag = u64::from_str_radix(&clean, radix).map_err(|_| GoIntError::Range)?;
     if neg {
         if mag == (i64::MAX as u64) + 1 {
-            Some(i64::MIN)
+            Ok(i64::MIN)
         } else if mag <= i64::MAX as u64 {
-            Some(-(mag as i64))
+            Ok(-(mag as i64))
         } else {
-            None
+            Err(GoIntError::Range)
         }
     } else {
-        i64::try_from(mag).ok()
+        i64::try_from(mag).map_err(|_| GoIntError::Range)
     }
 }
 
@@ -244,10 +262,11 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 } else {
                     return Err(format!("flag needs an argument: -{name}"));
                 };
-                let v = parse_go_int64(&raw).ok_or_else(|| {
+                let v = parse_go_int64(&raw).map_err(|err| {
                     format!(
-                        "invalid value {} for flag -{name}: parse error",
-                        quote(raw.as_bytes())
+                        "invalid value {} for flag -{name}: {}",
+                        quote(raw.as_bytes()),
+                        err.as_go_flag_message()
                     )
                 })?;
                 match name {
@@ -366,6 +385,8 @@ pub struct Stats {
     pub webrtc_ok: AtomicI64,
     pub webrtc_fail: AtomicI64,
     pub rtp_sent: AtomicI64,
+    rtp_senders: Mutex<HashSet<usize>>,
+    pub rtp_send_participants: AtomicI64,
     pub rtp_recv: AtomicI64,
     pub rtp_receivers: AtomicI64,
     receiver_packets: Mutex<BTreeMap<usize, i64>>,
@@ -434,6 +455,15 @@ impl Stats {
             .cloned()
     }
 
+    /// Records one sent RTP packet for client `index`.
+    pub fn record_sent_rtp(&self, index: usize) {
+        let mut set = self.rtp_senders.lock().expect("lock");
+        if set.insert(index) {
+            self.rtp_send_participants.fetch_add(1, Ordering::Relaxed);
+        }
+        self.rtp_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records one received RTP packet for client `index`.
     pub fn record_received_rtp(&self, index: usize) {
         let mut map = self.receiver_packets.lock().expect("lock");
@@ -498,6 +528,7 @@ impl Stats {
             if self.webrtc_ok.load(Ordering::Relaxed) != want
                 || self.webrtc_fail.load(Ordering::Relaxed) != 0
                 || self.rtp_sent.load(Ordering::Relaxed) == 0
+                || self.rtp_send_participants.load(Ordering::Relaxed) != want
             {
                 return Err(
                     "not all requested clients established WebRTC and published RTP successfully"
@@ -1026,7 +1057,7 @@ async fn run_client_session<R, W>(
                         }
                     }
                     MSG_PING => {
-                        let _ = reader_writer.write_msg(MSG_PONG, &Pong).await;
+                        reader_writer.write_msg(MSG_PONG, &Pong).await?;
                     }
                     MSG_ICE_CANDIDATE => {
                         if let Some(ref pc) = reader_pc

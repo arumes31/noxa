@@ -208,6 +208,7 @@ where
         .map_err(|e| ProtocolError::Message(e.to_string()))?;
 
     let connected = Arc::new(AtomicBool::new(false));
+    let (connected_tx, mut connected_rx) = watch::channel(false);
     let st_state = Arc::clone(&stats);
     let cancel_state = cancel_rx.clone();
     engine.set_peer_state_handler(Arc::new(move |_cid: &str, state: ConnectionState| {
@@ -217,6 +218,7 @@ where
                 .is_ok()
         {
             st_state.webrtc_ok.fetch_add(1, Ordering::Relaxed);
+            let _ = connected_tx.send(true);
         }
         if state == ConnectionState::Failed && !*cancel_state.borrow() {
             st_state.webrtc_fail.fetch_add(1, Ordering::Relaxed);
@@ -365,10 +367,32 @@ where
     let mut parent_cancel_rx = cancel_rx;
     let st_send = Arc::clone(&stats);
     let sender_task = tokio::spawn(async move {
+        // Wait until ICE/DTLS reaches Connected before transmitting RTP so
+        // pre-connection writes are never dropped by SRTP or counted prematurely.
+        while !*connected_rx.borrow() {
+            tokio::select! {
+                _ = parent_cancel_rx.changed() => {
+                    if *parent_cancel_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = local_cancel_rx.changed() => {
+                    if *local_cancel_rx.borrow() {
+                        return;
+                    }
+                }
+                res = connected_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        if *parent_cancel_rx.borrow() || *local_cancel_rx.borrow() {
+            return;
+        }
         let mut ticker = tokio::time::interval(Duration::from_millis(20));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate first tick so packets are paced at 20ms.
-        ticker.tick().await;
         loop {
             tokio::select! {
                 _ = parent_cancel_rx.changed() => {
@@ -400,7 +424,7 @@ where
                         }
                         return;
                     }
-                    st_send.rtp_sent.fetch_add(1, Ordering::Relaxed);
+                    st_send.record_sent_rtp(index);
                     sequence = sequence.wrapping_add(1);
                     timestamp = timestamp.wrapping_add(960);
                 }

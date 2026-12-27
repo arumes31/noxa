@@ -44,8 +44,8 @@ pub use role_native::{
 };
 pub use role_profile::{
     CheckCtx, ROLE_CHECK_NAMES, canonical_role_policy, check_healthz, check_metrics, check_readyz,
-    check_role_profile_baseline, check_udp, format_check_failure, http_get, parse_http_target,
-    run_role_checks, validate_e2e_profile, verify_role_policy_restored,
+    check_role_profile_baseline, check_udp, check_udp_addrs, format_check_failure, http_get,
+    parse_http_target, run_role_checks, validate_e2e_profile, verify_role_policy_restored,
 };
 pub use role_protocol::{
     e2e_advertised_models, e2e_authorization_model, e2e_check_authorization_model,
@@ -57,11 +57,11 @@ pub use role_scenarios::{
     expect_role_query_error, join_errors, prepare_role_scenario,
 };
 pub use stream::{
-    ControlStream, TcpControlStream, TlsControlStream, clear_e2e_read_deadline, read_frame_sync,
-    report_e2e_cleanup_error, write_frame_sync, write_msg,
+    ControlStream, DeadlineTcpStream, TcpControlStream, TlsControlStream, clear_e2e_read_deadline,
+    read_frame_sync, report_e2e_cleanup_error, write_frame_sync, write_msg,
 };
 pub use tls::{
-    ControlTlsConfig, ControlTlsMode, control_tls_config, dial_tcp,
+    ControlTlsConfig, ControlTlsMode, complete_tls_handshake, control_tls_config, dial_tcp,
     fingerprint_verified_tls_config, is_loopback_endpoint, join_host_port, parse_tls_fingerprint,
     server_name_for_address, server_name_for_host, split_host_port, verify_pinned_certs,
 };
@@ -162,9 +162,24 @@ fn parse_go_bool(s: &str) -> Option<bool> {
     }
 }
 
-fn parse_go_int64(s: &str) -> Option<i64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoIntError {
+    Syntax,
+    Range,
+}
+
+impl GoIntError {
+    fn as_go_flag_message(self) -> &'static str {
+        match self {
+            Self::Syntax => "parse error",
+            Self::Range => "value out of range",
+        }
+    }
+}
+
+fn parse_go_int64(s: &str) -> Result<i64, GoIntError> {
     if s.is_empty() {
-        return None;
+        return Err(GoIntError::Syntax);
     }
     let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
@@ -174,7 +189,7 @@ fn parse_go_int64(s: &str) -> Option<i64> {
         (false, s)
     };
     if rest.is_empty() {
-        return None;
+        return Err(GoIntError::Syntax);
     }
     let (radix, digits, saw_prefix) =
         if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
@@ -189,35 +204,38 @@ fn parse_go_int64(s: &str) -> Option<i64> {
             (10u32, rest, false)
         };
     if digits.is_empty() {
-        return None;
+        return Err(GoIntError::Syntax);
     }
     let mut clean = String::with_capacity(digits.len());
     let mut prev_underscore = false;
     for (idx, b) in digits.bytes().enumerate() {
         if b == b'_' {
             if (idx == 0 && !saw_prefix) || prev_underscore || idx + 1 == digits.len() {
-                return None;
+                return Err(GoIntError::Syntax);
             }
             prev_underscore = true;
         } else {
+            if !b.is_ascii() || !(b as char).is_digit(radix) {
+                return Err(GoIntError::Syntax);
+            }
             prev_underscore = false;
             clean.push(b as char);
         }
     }
     if clean.is_empty() {
-        return None;
+        return Err(GoIntError::Syntax);
     }
-    let mag = u64::from_str_radix(&clean, radix).ok()?;
+    let mag = u64::from_str_radix(&clean, radix).map_err(|_| GoIntError::Range)?;
     if neg {
         if mag == (i64::MAX as u64) + 1 {
-            Some(i64::MIN)
+            Ok(i64::MIN)
         } else if mag <= i64::MAX as u64 {
-            Some(-(mag as i64))
+            Ok(-(mag as i64))
         } else {
-            None
+            Err(GoIntError::Range)
         }
     } else {
-        i64::try_from(mag).ok()
+        i64::try_from(mag).map_err(|_| GoIntError::Range)
     }
 }
 
@@ -325,10 +343,11 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 } else {
                     return Err("flag needs an argument: -file-payload".to_owned());
                 };
-                opts.file_payload = parse_go_int64(&raw).ok_or_else(|| {
+                opts.file_payload = parse_go_int64(&raw).map_err(|err| {
                     format!(
-                        "invalid value {} for flag -file-payload: parse error",
-                        quote(raw.as_bytes())
+                        "invalid value {} for flag -file-payload: {}",
+                        quote(raw.as_bytes()),
+                        err.as_go_flag_message()
                     )
                 })?;
                 explicit.insert(name.to_owned());

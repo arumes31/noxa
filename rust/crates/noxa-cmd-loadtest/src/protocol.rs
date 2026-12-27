@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::{self, Read};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -75,10 +76,33 @@ impl From<io::Error> for ProtocolError {
     }
 }
 
+struct PoisonGuard<'a> {
+    poisoned: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for PoisonGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.poisoned.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn poisoned_writer_error() -> ProtocolError {
+    ProtocolError::Io(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "control writer closed after interrupted write",
+    ))
+}
+
 /// Serialized async control-channel writer shared between the signaling reader
 /// and periodic traffic writer so header and payload bytes never interleave.
+/// Any failed, timed-out, or cancelled mid-frame write poisons all clones so
+/// subsequent writes cannot corrupt framing.
 pub struct ControlWriter<W> {
     inner: Arc<Mutex<W>>,
+    poisoned: Arc<AtomicBool>,
     write_timeout: Duration,
     cancel_rx: Option<watch::Receiver<bool>>,
 }
@@ -87,6 +111,7 @@ impl<W> Clone for ControlWriter<W> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            poisoned: Arc::clone(&self.poisoned),
             write_timeout: self.write_timeout,
             cancel_rx: self.cancel_rx.clone(),
         }
@@ -97,6 +122,7 @@ impl<W: AsyncWrite + Unpin> ControlWriter<W> {
     pub fn new(writer: W) -> Self {
         Self {
             inner: Arc::new(Mutex::new(writer)),
+            poisoned: Arc::new(AtomicBool::new(false)),
             write_timeout: CONTROL_WRITE_TIMEOUT,
             cancel_rx: None,
         }
@@ -107,6 +133,7 @@ impl<W: AsyncWrite + Unpin> ControlWriter<W> {
     pub fn with_cancel(writer: W, cancel_rx: watch::Receiver<bool>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(writer)),
+            poisoned: Arc::new(AtomicBool::new(false)),
             write_timeout: CONTROL_WRITE_TIMEOUT,
             cancel_rx: Some(cancel_rx),
         }
@@ -120,9 +147,26 @@ impl<W: AsyncWrite + Unpin> ControlWriter<W> {
     }
 
     pub async fn write_frame(&self, frame: &Frame) -> Result<(), ProtocolError> {
+        if frame.payload.len() > MAX_PAYLOAD_SIZE {
+            return Err(ProtocolError::Message("netproto: frame too large".into()));
+        }
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(poisoned_writer_error());
+        }
         let write_op = async {
             let mut w = self.inner.lock().await;
-            write_frame_async(&mut *w, frame).await
+            if self.poisoned.load(Ordering::Acquire) {
+                return Err(poisoned_writer_error());
+            }
+            let mut guard = PoisonGuard {
+                poisoned: &self.poisoned,
+                armed: true,
+            };
+            let res = write_frame_async(&mut *w, frame).await;
+            if res.is_ok() {
+                guard.armed = false;
+            }
+            res
         };
         let timed = tokio::time::timeout(self.write_timeout, write_op);
         if let Some(mut cancel_rx) = self.cancel_rx.clone() {
@@ -363,7 +407,7 @@ where
                     return Ok((answer, candidates, early_offer));
                 }
                 MSG_PING => {
-                    let _ = writer.write_msg(MSG_PONG, &Pong).await;
+                    writer.write_msg(MSG_PONG, &Pong).await?;
                 }
                 _ => {}
             }

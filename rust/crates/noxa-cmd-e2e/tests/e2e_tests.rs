@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,18 +17,18 @@ use noxa_cmd_e2e::nacl::{
     random_bytes,
 };
 use noxa_cmd_e2e::{
-    Client, ControlStream, ControlTlsMode, FT_CHUNK, LineReader, MAX_DOWNLOAD_FILE_BYTES, Options,
-    ParsedArgs, QueryEncode, QuerySession, READ_TIMEOUT, RoleScenario, TcpControlStream,
-    chaos_join, check_chaos_outage_reply, check_denied_role_channel_delete,
-    check_role_channel_lifecycle, check_role_lifecycle, check_role_profile_baseline,
-    control_tls_config, dial_auth, dial_file_transfer, dial_guest, dial_query, download_file,
-    e2e_advertised_models, e2e_query_json, e2e_seal_dm, e2e_seal_scope, escape_e2e_query,
-    expect_role_native_error, fetch_pub, fingerprint_verified_tls_config, parse_args,
-    parse_http_target, parse_tls_fingerprint, prepare_role_scenario, query_response_timeout,
-    read_event_raw, read_of_type_raw, read_role_chat, read_role_chat_rejection,
-    read_role_file_denial, role_scenario_history, run_checks, server_name_for_address,
-    server_name_for_host, split_host_port, verify_pinned_certs, verify_role_policy_restored,
-    wait_for_role_membership,
+    Client, ControlStream, ControlTlsMode, DeadlineTcpStream, FT_CHUNK, LineReader,
+    MAX_DOWNLOAD_FILE_BYTES, Options, ParsedArgs, QueryEncode, QuerySession, READ_TIMEOUT,
+    RoleScenario, TcpControlStream, TlsControlStream, chaos_join, check_chaos_outage_reply,
+    check_denied_role_channel_delete, check_role_channel_lifecycle, check_role_lifecycle,
+    check_role_profile_baseline, check_udp_addrs, complete_tls_handshake, control_tls_config,
+    dial_auth, dial_file_transfer, dial_guest, dial_query, download_file, e2e_advertised_models,
+    e2e_query_json, e2e_seal_dm, e2e_seal_scope, escape_e2e_query, expect_role_native_error,
+    fetch_pub, fingerprint_verified_tls_config, http_get, parse_args, parse_http_target,
+    parse_tls_fingerprint, prepare_role_scenario, query_response_timeout, read_event_raw,
+    read_of_type_raw, read_role_chat, read_role_chat_rejection, read_role_file_denial,
+    role_scenario_history, run_checks, server_name_for_address, server_name_for_host,
+    split_host_port, verify_pinned_certs, verify_role_policy_restored, wait_for_role_membership,
 };
 use noxa_netproto::{
     AuthResponse, Authenticate, ChannelKey, ChatBroadcast, ChatHistoryResponse, ChatSend,
@@ -1049,18 +1049,35 @@ fn test_e2e_query_response_limit_counts_raw_carriage_returns() {
 
 #[test]
 fn test_role_scenario_preflight_rejects_unsafe_identities_before_writes() {
-    for kind in [
-        "same identifiers",
-        "not owner",
-        "missing member",
-        "ambiguous member",
-        "stale member",
-        "owner target",
-        "assigned target",
-    ] {
+    let cases = [
+        (
+            "same identifiers",
+            "role scenarios require two distinct test account unique IDs",
+        ),
+        (
+            "not owner",
+            "role scenarios require the actual server owner as the Query actor",
+        ),
+        (
+            "missing member",
+            "exact test account unique ID was not found",
+        ),
+        ("ambiguous member", "member lookup is stale or incomplete"),
+        ("stale member", "member lookup is stale or incomplete"),
+        (
+            "owner target",
+            "role scenarios require unassigned non-owner test accounts without role-management authority",
+        ),
+        (
+            "assigned target",
+            "role scenarios require unassigned non-owner test accounts without role-management authority",
+        ),
+    ];
+
+    let build_fixture = |actor_id: i64, alice_page: &MemberPage| -> SharedBuf {
         let conn = SharedBuf::new();
-        let mut state = RoleState {
-            actor_id: 1,
+        let state = RoleState {
+            actor_id,
             policy: RolePolicy {
                 revision: 7,
                 owner_id: 1,
@@ -1074,21 +1091,61 @@ fn test_role_scenario_preflight_rejects_unsafe_identities_before_writes() {
             },
             ..RoleState::default()
         };
-        if kind == "not owner" {
-            state.actor_id = 2;
-        }
         conn.queue_query_result(&state);
 
-        let mut page = MemberPage {
+        let alice_json = serde_json::to_string(alice_page).unwrap();
+        conn.push_input(
+            format!(
+                "data={}\nerror id=0 msg=ok\n",
+                escape_e2e_query(&alice_json)
+            )
+            .as_bytes(),
+        );
+
+        let bob_page = MemberPage {
             revision: 7,
             entries: vec![MemberIdentity {
-                user_id: 2,
-                unique_id: "alice".to_owned(),
+                user_id: 3,
+                unique_id: "bob".to_owned(),
                 manageable: true,
                 ..MemberIdentity::default()
             }],
             more: false,
         };
+        let bob_json = serde_json::to_string(&bob_page).unwrap();
+        conn.push_input(
+            format!("data={}\nerror id=0 msg=ok\n", escape_e2e_query(&bob_json)).as_bytes(),
+        );
+        conn
+    };
+
+    // Valid fixture control: must succeed with no mutation commands written.
+    let valid_alice = MemberPage {
+        revision: 7,
+        entries: vec![MemberIdentity {
+            user_id: 2,
+            unique_id: "alice".to_owned(),
+            manageable: true,
+            ..MemberIdentity::default()
+        }],
+        more: false,
+    };
+    let valid_conn = build_fixture(1, &valid_alice);
+    let scenario = prepare_role_scenario(
+        QuerySession::from_stream(Box::new(valid_conn.clone())),
+        "alice",
+        "bob",
+    )
+    .expect("valid preflight fixture must succeed");
+    assert_eq!(scenario.owner_id, 1);
+    assert_eq!(scenario.revision, 7);
+    assert_eq!(scenario.alice.user_id, 2);
+    assert_eq!(scenario.bob.user_id, 3);
+    let valid_out = valid_conn.output_string();
+    assert!(!valid_out.contains("rolechange") && !valid_out.contains("channelchange"));
+
+    for (kind, want_err) in cases {
+        let mut page = valid_alice.clone();
         match kind {
             "missing member" => page.entries[0].unique_id = "someone-else".to_owned(),
             "ambiguous member" => page.more = true,
@@ -1097,10 +1154,8 @@ fn test_role_scenario_preflight_rejects_unsafe_identities_before_writes() {
             "assigned target" => page.entries[0].role_ids = vec![20],
             _ => {}
         }
-        let page_json = serde_json::to_string(&page).unwrap();
-        conn.push_input(
-            format!("data={}\nerror id=0 msg=ok\n", escape_e2e_query(&page_json)).as_bytes(),
-        );
+        let actor_id = if kind == "not owner" { 2 } else { 1 };
+        let conn = build_fixture(actor_id, &page);
 
         let bob = if kind == "same identifiers" {
             "alice"
@@ -1108,10 +1163,11 @@ fn test_role_scenario_preflight_rejects_unsafe_identities_before_writes() {
             "bob"
         };
         let q = QuerySession::from_stream(Box::new(conn.clone()));
-        assert!(
-            prepare_role_scenario(q, "alice", bob).is_err(),
-            "unsafe fixture accepted: {kind}"
-        );
+        let err = match prepare_role_scenario(q, "alice", bob) {
+            Ok(_) => panic!("unsafe fixture accepted: {kind}"),
+            Err(e) => e,
+        };
+        assert_eq!(err, want_err, "case {kind}");
         let out = conn.output_string();
         assert!(!out.contains("rolechange") && !out.contains("channelchange"));
     }
@@ -1492,11 +1548,15 @@ fn test_split_host_port_and_go_int_parsing() {
     assert_eq!(split_host_port("[::1]:12333").unwrap(), ("::1", "12333"));
 
     for (raw, want) in [
+        ("+1", 1),
+        ("0x1", 1),
         ("0100", 64),
         ("0o100", 64),
         ("0b1000_0000", 128),
         ("65_536", 65536),
         ("0x_100", 256),
+        ("-9223372036854775808", i64::MIN),
+        ("9223372036854775807", i64::MAX),
     ] {
         let args = vec!["-file-payload".to_owned(), raw.to_owned()];
         match parse_args(&args).expect(raw) {
@@ -1504,8 +1564,246 @@ fn test_split_host_port_and_go_int_parsing() {
             ParsedArgs::Help => panic!("unexpected help"),
         }
     }
-    for bad in ["_10", "10_", "1__0", "0x", "0x_"] {
+    for bad in [
+        "_10", "10_", "1__0", "0x", "0x_", "++1", "+-1", "-+1", "--1", "0x+1", "0x-1", "0b+1",
+        "0o+1",
+    ] {
         let args = vec!["-file-payload".to_owned(), bad.to_owned()];
-        assert!(parse_args(&args).is_err(), "expected error for {bad}");
+        let err = parse_args(&args).expect_err(&format!("expected syntax error for {bad}"));
+        assert!(err.ends_with(": parse error"), "raw={bad} err={err}");
     }
+    for overflow in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "99999999999999999999999999",
+    ] {
+        let args = vec!["-file-payload".to_owned(), overflow.to_owned()];
+        let err = parse_args(&args).expect_err(&format!("expected range error for {overflow}"));
+        assert!(
+            err.ends_with(": value out of range"),
+            "raw={overflow} err={err}"
+        );
+    }
+}
+
+#[test]
+fn test_http_get_from_synchronous_context() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut req_buf = [0u8; 512];
+        let _ = sock.read(&mut req_buf);
+        let _ =
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let _ = sock.flush();
+    });
+
+    let (status, body) =
+        http_get(&format!("http://{addr}/healthz")).expect("sync http_get must not panic");
+    assert_eq!(status, 200);
+    assert_eq!(body, "ok");
+    srv.join().expect("server thread");
+}
+
+#[test]
+fn test_tls_control_stream_and_handshake_enforce_absolute_deadline_on_fragmented_reads() {
+    let dir = std::env::temp_dir().join(format!("noxa-e2e-tls-dl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (cert, fingerprint) = noxa_tlscert::ensure(&dir, None, None, &["localhost"]).expect("cert");
+
+    // Part 1: Fragmented TLS record trickled 1 byte every 25ms must hit a 120ms
+    // absolute deadline instead of resetting the relative timeout on each read.
+    let client_cfg = fingerprint_verified_tls_config(&fingerprint).expect("client cfg");
+    let server_cfg = ServerConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13")
+        .with_no_client_auth()
+        .with_single_cert(cert.chain.clone(), cert.key.clone_key())
+        .expect("server cert");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+        conn.complete_io(&mut sock).expect("server handshake");
+        conn.writer()
+            .write_all(&[0x5Au8; 256])
+            .expect("encrypt payload");
+        let mut record_bytes = Vec::new();
+        conn.write_tls(&mut record_bytes).expect("write_tls");
+        assert!(record_bytes.len() > 40);
+        for chunk in record_bytes.chunks(1) {
+            if sock.write_all(chunk).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+
+    let tcp = TcpStream::connect(addr).expect("connect");
+    let mut sock = DeadlineTcpStream::new(tcp);
+    let mut client_conn = rustls::ClientConnection::new(
+        Arc::new(client_cfg),
+        server_name_for_address(&addr.to_string()).expect("server name"),
+    )
+    .expect("client conn");
+    complete_tls_handshake(
+        &mut client_conn,
+        &mut sock,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .expect("client handshake");
+    let mut tls = TlsControlStream::new(StreamOwned::new(client_conn, sock));
+    tls.set_read_deadline(Some(Instant::now() + Duration::from_millis(120)))
+        .expect("set deadline");
+    let start = Instant::now();
+    let mut out = [0u8; 256];
+    let err = tls
+        .read(&mut out)
+        .expect_err("slow fragmented TLS record must time out at absolute deadline");
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(
+            err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+        "unexpected error kind: {err}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(80) && elapsed < Duration::from_millis(600),
+        "fragmented TLS read elapsed={elapsed:?}"
+    );
+    let _ = tls.close();
+    let _ = srv.join();
+
+    // Part 2: Slow fragmented TLS handshake trickled 1 byte every 25ms must hit
+    // the 120ms absolute handshake deadline.
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind2");
+    let addr2 = listener2.local_addr().expect("addr2");
+    let srv2 = thread::spawn(move || {
+        let (mut sock, _) = listener2.accept().expect("accept2");
+        let mut req = [0u8; 512];
+        let _ = sock.read(&mut req);
+        // Header claims a 200-byte handshake record, dripped 1 byte at a time.
+        let mut bogus = vec![0x16u8, 0x03, 0x03, 0x00, 200];
+        bogus.extend_from_slice(&[0x02u8; 200]);
+        for chunk in bogus.chunks(1) {
+            if sock.write_all(chunk).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+
+    let client_cfg2 = fingerprint_verified_tls_config(&fingerprint).expect("client cfg2");
+    let tcp2 = TcpStream::connect(addr2).expect("connect2");
+    let mut sock2 = DeadlineTcpStream::new(tcp2);
+    let mut client_conn2 = rustls::ClientConnection::new(
+        Arc::new(client_cfg2),
+        server_name_for_address(&addr2.to_string()).expect("server name2"),
+    )
+    .expect("client conn2");
+    let start2 = Instant::now();
+    let err2 = complete_tls_handshake(
+        &mut client_conn2,
+        &mut sock2,
+        Instant::now() + Duration::from_millis(120),
+    )
+    .expect_err("slow fragmented handshake must time out");
+    let elapsed2 = start2.elapsed();
+    assert!(err2.contains("timeout"), "err2={err2}");
+    assert!(
+        elapsed2 >= Duration::from_millis(80) && elapsed2 < Duration::from_millis(600),
+        "fragmented handshake elapsed={elapsed2:?}"
+    );
+    let _ = sock2.shutdown(std::net::Shutdown::Both);
+    let _ = srv2.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_control_tls_config_rejects_whitespace_fingerprint() {
+    let ws = ControlTlsMode {
+        pin: "   ".to_owned(),
+        ..ControlTlsMode::default()
+    };
+    let err = match control_tls_config("127.0.0.1:12333", &ws) {
+        Ok(_) => panic!("whitespace fingerprint must not fall back to plaintext"),
+        Err(e) => e,
+    };
+    assert!(err.contains("32 SHA-256 bytes"), "err={err}");
+
+    let conflict = ControlTlsMode {
+        verify: true,
+        pin: " ".to_owned(),
+        insecure: false,
+    };
+    let err2 = match control_tls_config("127.0.0.1:12333", &conflict) {
+        Ok(_) => panic!("whitespace fingerprint + -tls must fail as conflicting modes"),
+        Err(e) => e,
+    };
+    assert!(err2.contains("choose only one"), "err2={err2}");
+
+    let padded = ControlTlsMode {
+        pin: format!("  {}  ", "ab".repeat(32)),
+        ..ControlTlsMode::default()
+    };
+    assert!(
+        control_tls_config("127.0.0.1:12333", &padded)
+            .expect("padded fingerprint accepted")
+            .is_some()
+    );
+}
+
+#[test]
+fn test_check_udp_prefers_ipv4_and_retries_across_addresses() {
+    let server = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+    server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let server_addr = server.local_addr().expect("addr");
+    let srv = thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        for _ in 0..2 {
+            if let Ok((n, peer)) = server.recv_from(&mut buf)
+                && n >= 1
+                && buf[0] == noxa_netproto::UDP_MSG_PING
+            {
+                let _ = server.send_to(&[noxa_netproto::UDP_MSG_PONG], peer);
+            }
+        }
+    });
+
+    // IPv6 listed before IPv4: IPv4 preference probes the IPv4 server first and succeeds.
+    let ipv6_unused = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), server_addr.port());
+    check_udp_addrs(&[ipv6_unused, server_addr], Duration::from_secs(1))
+        .expect("IPv4-first probe must succeed when ::1 appears before 127.0.0.1");
+
+    // Closed IPv4 address followed by working IPv4 server: retries and succeeds.
+    let dead_sock = UdpSocket::bind("127.0.0.1:0").expect("bind dead");
+    let dead_addr = dead_sock.local_addr().expect("dead addr");
+    drop(dead_sock);
+    check_udp_addrs(&[dead_addr, server_addr], Duration::from_secs(1))
+        .expect("probe must retry next address after failure");
+
+    srv.join().expect("udp server");
+
+    // Wrong reply byte fails immediately with protocol mismatch.
+    let bad_server = UdpSocket::bind("127.0.0.1:0").expect("bind bad udp");
+    bad_server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let bad_addr = bad_server.local_addr().expect("bad addr");
+    let bad_srv = thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        if let Ok((_, peer)) = bad_server.recv_from(&mut buf) {
+            let _ = bad_server.send_to(&[0xFF], peer);
+        }
+    });
+    let err =
+        check_udp_addrs(&[bad_addr], Duration::from_secs(1)).expect_err("non-pong reply must fail");
+    assert!(err.contains("want pong"), "err={err}");
+    bad_srv.join().expect("bad udp server");
 }
