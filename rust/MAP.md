@@ -349,6 +349,19 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `core.wasm` is verified both ways via `testdata/interop-vector.json` and
   `golden.sh -verify`. `noxa-admission` still keeps its stand-in types
   until updated separately (ADR-014).
+- `noxa-e2ee-durable`: uses `redb = "5.0.1"` (pure-Rust single-file ACID B-tree,
+  MIT OR Apache-2.0) in place of Go's `bbolt` for local encrypted storage, and
+  Rust `std::fs::File::try_lock` / `try_lock_shared` for Unix directory and
+  destroy locking (zero `unsafe`). On-disk `.db` files are intentionally local
+  per-engine databases (as documented in `internal/e2ee/durable/README.md`) and
+  not exchanged across engines; all wire envelopes, signed directory bundles,
+  reset transitions, reset receipts, key-closure proofs, and admission
+  manifests/parts/receipts remain 100% byte-for-byte interoperable with Go
+  (verified both ways in `rust/golden/e2ee-durable/gen.go` and `golden.sh -verify`).
+  After a simulated backend I/O error (`set_max_db_size_for_test`), `redb`
+  requires closing and reopening the database before further reads/writes (where
+  `bbolt` allows continuing on the same handle after clearing `MaxSize`).
+  `BBoltLicense` is omitted because `noxa-e2ee-durable` does not link `bbolt`.
 - `noxa-state`: `Client` has no `net.Conn` field (connection handles live
   in the transport layer), and timestamps (`last_spoke_at`, `connected_at`,
   `created_at`) are `Option<SystemTime>`. `list_clients`, `list_channels`,
@@ -509,7 +522,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 1 | `internal/health/` | 271 | C | golden (116 lines) |
 | 1 | `internal/mediacc/cc/` | 268 | B | gated (`cc-rs`, through an adapter) |
 | 1 | `internal/webpush/` | 375 | C | golden (88 lines) |
-| 2 | `internal/e2ee/durable/` | 2149 | C | todo |
+| 2 | `internal/e2ee/durable/` | 2149 | C | golden (17 lines) |
 | 2 | `internal/integrationevents/` | 136 | C | todo |
 | 2 | `internal/mediacc/gcc/` | 1513 | C | todo |
 | 2 | `internal/netproto/` | 4277 | C | part (789 lines): JSON Encode/Decode and the wire-only message structs (remaining codec.go types and the authorization/diagnostics/media struct-only files) wait for JSON support in noxa-authorization and full Marshal/Unmarshal in noxa-gocompat-json |

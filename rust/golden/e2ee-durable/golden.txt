@@ -1,0 +1,17 @@
+const	account	session	trust	outbox	inbox	publication	claim	obligation	logical	transition	device-pair	160	512	2097152	33554432	134217728	100000
+errors	ratchet store: stale revision	ratchet store: identity inactive or replaced	ratchet store: peer revoked	ratchet store: unreadable protected state	ratchet store: capacity exhausted	ratchet store: invalid operation	ratchet store: in use by another process	ratchet store: local key protection unavailable
+helpers	olm:abc	3:42
+open_errors	unavailable	invalid
+init_retry	true	ok	durable ratchet store (2c4a07d3bae6520002a0601a115c52e158bd307f0c3f468f9604b0d2ea94e118.db)
+publication	ok	alice-signed-pub	ok	fenced
+send_flow	ok	false	ok	true	true	conflict	ok	1	dm-1	conflict	ok	ok
+recv_flow	ok	hello bob	ok	hello bob	conflict	ok	ok	expired
+replace_retire	ok	conflict	ok
+claim	ok	claim-req-1	ok	true
+admission	ok	ok	true	ok	ok	true	ok	1	true
+forget	invalid	ok
+retire_key	ok	conflict
+transitions	ok	ok	ok	ok	fenced	conflict	ok	epoch-2	2	false	0
+peer_retire_revoke	ok	ok	revoked
+locks_logout_shared	in_use	in_use	ok	fenced	ok	ok	ok	ok	corrupt	true
+interop	ok
