@@ -93,6 +93,39 @@ impl CommandError {
             Self::Other(err.to_string())
         }
     }
+
+    /// Precedence matching Go's `errors.Join` + diagnostic `switch` order.
+    fn precedence(&self) -> u8 {
+        match self {
+            Self::OwnerNotFound => 0,
+            Self::SchemaUnavailable => 1,
+            Self::FreshDatabaseRequired => 2,
+            Self::AlreadyActive => 3,
+            Self::NotReady => 4,
+            Self::ProcessBusy => 5,
+            Self::DeadlineExceeded => 6,
+            Self::Canceled => 7,
+            Self::Other(_) => 8,
+        }
+    }
+}
+
+fn merge_cleanup_result(
+    work_res: Result<RoleSetupReport, CommandError>,
+    close_res: Result<(), CommandError>,
+) -> Result<RoleSetupReport, CommandError> {
+    match (work_res, close_res) {
+        (Ok(report), Ok(())) => Ok(report),
+        (Ok(_), Err(close_err)) => Err(close_err),
+        (Err(work_err), Ok(())) => Err(work_err),
+        (Err(work_err), Err(close_err)) => {
+            if close_err.precedence() < work_err.precedence() {
+                Err(close_err)
+            } else {
+                Err(work_err)
+            }
+        }
+    }
 }
 
 /// Parsed CLI options for `role-setup`.
@@ -455,11 +488,7 @@ pub async fn activate_database(
         .map_err(|_| CommandError::DeadlineExceeded)
         .and_then(|res| res.map_err(CommandError::from_store));
 
-    match (work_res, close_res) {
-        (Ok(report), Ok(())) => Ok(report),
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
-    }
+    merge_cleanup_result(work_res, close_res)
 }
 
 async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
@@ -533,6 +562,41 @@ mod tests {
         ));
         assert_eq!(err, CommandError::DeadlineExceeded);
         assert_eq!(err.diagnostic(), "inspection query deadline exceeded");
+    }
+
+    #[test]
+    fn preserves_lease_cleanup_deadline_when_kek_load_fails() {
+        let merged = merge_cleanup_result(
+            Err(CommandError::Other("chat KEK ring missing".to_owned())),
+            Err(CommandError::DeadlineExceeded),
+        );
+        assert_eq!(merged, Err(CommandError::DeadlineExceeded));
+        assert_eq!(
+            merged.unwrap_err().diagnostic(),
+            "inspection query deadline exceeded"
+        );
+
+        assert_eq!(
+            merge_cleanup_result(
+                Err(CommandError::Canceled),
+                Err(CommandError::DeadlineExceeded),
+            ),
+            Err(CommandError::DeadlineExceeded)
+        );
+        assert_eq!(
+            merge_cleanup_result(
+                Err(CommandError::AlreadyActive),
+                Err(CommandError::DeadlineExceeded),
+            ),
+            Err(CommandError::AlreadyActive)
+        );
+        assert_eq!(
+            merge_cleanup_result(
+                Err(CommandError::Other("kek error".to_owned())),
+                Err(CommandError::Other("close error".to_owned())),
+            ),
+            Err(CommandError::Other("kek error".to_owned()))
+        );
     }
 
     #[tokio::test]

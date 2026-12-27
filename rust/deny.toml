@@ -21,12 +21,19 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
+    "Zlib",
 ]
 confidence-threshold = 0.93
+
+[[licenses.exceptions]]
+# Mozilla root CA bundle data license (Linux Foundation permissive data license).
+allow = ["CDLA-Permissive-2.0"]
+crate = "webpki-roots"
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
     { crate = "ring", use-instead = "aws-lc-rs", reason = "ADR-012 pins aws-lc-rs as the single TLS crypto provider (X25519MLKEM768)" },
 ]
