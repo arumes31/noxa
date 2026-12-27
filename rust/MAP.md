@@ -902,6 +902,27 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `identity.json`, and stripped `bookmarks.json` is verified by
   `rust/golden/client/gen.go -verify`. Wave 7B+ client runtime, networking,
   E2EE orchestration, voice/video, and desktop UI bindings wait.
+- `noxa-client-updater`: ports the portable desktop auto-updater engine from
+  `client/updater*.go`, `client/update_reconnect.go`,
+  `client/update_transition_guard.go`, and `client/update_window.go` with zero
+  `unsafe` and zero `ring`. Uses `hyper` HTTP/1.1 + `tokio-rustls` backed by
+  `noxa-tlscert::provider()` (`aws-lc-rs`, ADR-012) and `webpki-roots` for
+  policy-checked HTTPS downloads (per-hop redirect validation, exact-origin
+  loopback test exception, bounded streaming into `cap-std::fs::Dir`),
+  `noxa-update` for Ed25519 signed manifests, `noxa-updatepatch` for zstd
+  delta updates with automatic full-client fallback, `noxa-version` for SemVer
+  upgrade checks, a pure-Rust Windows AMD64 PE32+ structural validator,
+  pure-Rust staged atomic replacement (in place of `minio/selfupdate`),
+  `rustix` `renameat2(RENAME_NOREPLACE)` on Linux (`ExclusiveRename` trait
+  failing closed with `Unsupported` on non-Linux until a platform adapter is
+  injected), zero-handle `FileIdentity` backup/reservation checks, loopback
+  40/41-byte readiness and handover-v1 signaling, and zeroized OS-protected
+  reconnect envelopes (`noxa-devicetrust` public-key validation). Windows Win32
+  process-supervisor handoff, DPAPI protection, `MoveFileW` mapped-exe renames,
+  and `GetWindowPlacement`/`SetWindowPlacement` plug in behind portable traits
+  (`ProcessLauncher`, `HandoverPlatform`, `SecretProtector`,
+  `WindowPlacementBackend`, `ExclusiveRename`) without `unsafe` in portable
+  code; logging goes through `tracing`.
 
 ## Verification crates
 

@@ -1,0 +1,250 @@
+//! Verified updater-owned backup capture and identity-bound post-update cleanup
+//! (port of `client/updater_cleanup*.go`).
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
+
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
+use same_file::Handle;
+use sha2::{Digest, Sha256};
+
+use crate::Error;
+use crate::commit::{COMMIT_RETRY_BUDGET, COMMIT_RETRY_STEP, WINDOWS_SHARING_VIOLATION_ERRNO};
+use crate::recovery::hash_update_executable;
+
+const BACKUP_PREFIX: &str = ".noxa-previous-";
+const BACKUP_SUFFIX: &str = ".exe";
+const WINDOWS_ACCESS_DENIED_ERRNO: i32 = 5;
+
+/// Compares two cleaned paths (case-insensitively on Windows, exact on Unix).
+#[must_use]
+pub fn same_update_path(a: &Path, b: &Path) -> bool {
+    let a = normalize_path(a);
+    let b = normalize_path(b);
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// Reports whether `previous` is an updater-owned backup sibling of `target`.
+///
+/// Requires both paths to be absolute, distinct, in the same parent directory,
+/// and for `previous`'s filename to match `.noxa-previous-*.exe`.
+#[must_use]
+pub fn updater_owned_backup(target: &Path, previous: &Path) -> bool {
+    let Some(name) = previous.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let (Some(target_dir), Some(prev_dir)) = (target.parent(), previous.parent()) else {
+        return false;
+    };
+    target.is_absolute()
+        && previous.is_absolute()
+        && !same_update_path(target, previous)
+        && same_update_path(target_dir, prev_dir)
+        && name.starts_with(BACKUP_PREFIX)
+        && name.ends_with(BACKUP_SUFFIX)
+}
+
+/// Represents one exact updater-owned backup file from an authenticated update
+/// transaction. Never sweeps directories for unrelated backups.
+#[derive(Debug)]
+pub struct VerifiedUpdateBackup {
+    path: PathBuf,
+    identity: Handle,
+    hash: [u8; 32],
+}
+
+impl VerifiedUpdateBackup {
+    /// Returns the backup path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the expected SHA-256 digest of the backup.
+    #[must_use]
+    pub fn hash(&self) -> [u8; 32] {
+        self.hash
+    }
+
+    /// Verifies that `file` has the exact same file identity and SHA-256 digest.
+    pub fn verify(&self, file: &mut File) -> Result<(), Error> {
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(Error::msg("update backup identity changed"));
+        }
+        let actual = Handle::from_file(file.try_clone()?)?;
+        if actual != self.identity {
+            return Err(Error::msg("update backup identity changed"));
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        if digest != self.hash {
+            return Err(Error::msg("update backup contents changed"));
+        }
+        Ok(())
+    }
+
+    /// Removes this verified backup ONLY if `target` still matches
+    /// `expected_new_hash` and the backup retains its original identity and hash.
+    ///
+    /// Already-removed backups return `Ok(())`.
+    pub fn remove(&self, target: &Path, expected_new_hash: [u8; 32]) -> Result<(), Error> {
+        let deadline = Instant::now() + COMMIT_RETRY_BUDGET;
+        for attempt in 0..20 {
+            let installed = hash_update_executable(target)
+                .map_err(|_| Error::msg("replacement changed before backup cleanup"))?;
+            if installed != expected_new_hash {
+                return Err(Error::msg("replacement changed before backup cleanup"));
+            }
+            match remove_update_backup_file(self) {
+                Ok(()) => return Ok(()),
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => {
+                    if attempt >= 19 || !is_retryable_cleanup(&err) || Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(err);
+                    }
+                    std::thread::sleep(COMMIT_RETRY_STEP.min(remaining));
+                    if Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Err(Error::msg("backup cleanup retries exhausted"))
+    }
+}
+
+/// Captures file identity and verifies contents of `previous` before launching
+/// the updated executable.
+pub fn capture_update_backup(
+    target: &Path,
+    previous: &Path,
+    expected_hash: [u8; 32],
+) -> Result<VerifiedUpdateBackup, Error> {
+    if !updater_owned_backup(target, previous) {
+        return Err(Error::msg("invalid updater-owned backup path"));
+    }
+    let dir_path = target
+        .parent()
+        .ok_or_else(|| Error::msg("invalid updater-owned backup path"))?;
+    let name = previous
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::msg("invalid updater-owned backup path"))?;
+
+    let root = Dir::open_ambient_dir(dir_path, ambient_authority())?;
+    let meta = root.symlink_metadata(name)?;
+    if !meta.file_type().is_file() {
+        return Err(Error::msg("update backup identity changed"));
+    }
+    let mut std_file = root.open(name)?.into_std();
+    let identity = Handle::from_file(std_file.try_clone()?)?;
+    let backup = VerifiedUpdateBackup {
+        path: previous.to_path_buf(),
+        identity,
+        hash: expected_hash,
+    };
+    backup.verify(&mut std_file)?;
+    Ok(backup)
+}
+
+/// Best-effort backup cleanup called after startup confirmation and stability.
+///
+/// Cleanup failure never invalidates a healthy update; the verified backup is
+/// retained and the error is logged.
+pub fn finish_update_backup_cleanup(
+    target: &Path,
+    expected_new_hash: [u8; 32],
+    backup: Result<VerifiedUpdateBackup, Error>,
+) {
+    let res = backup.and_then(|b| b.remove(target, expected_new_hash));
+    if let Err(err) = res {
+        tracing::warn!(
+            error = %err,
+            "update succeeded; previous executable retained after cleanup failure"
+        );
+    }
+}
+
+fn remove_update_backup_file(backup: &VerifiedUpdateBackup) -> Result<(), Error> {
+    let dir_path = backup
+        .path
+        .parent()
+        .ok_or_else(|| Error::msg("invalid updater-owned backup path"))?;
+    let name = backup
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::msg("invalid updater-owned backup path"))?;
+
+    let root = Dir::open_ambient_dir(dir_path, ambient_authority())?;
+    let meta = root.symlink_metadata(name)?;
+    if !meta.file_type().is_file() {
+        return Err(Error::msg("update backup identity changed"));
+    }
+    let mut file = root.open(name)?.into_std();
+    backup.verify(&mut file)?;
+    drop(file);
+
+    let after = root.symlink_metadata(name)?;
+    if !after.file_type().is_file() {
+        return Err(Error::msg("update backup identity changed"));
+    }
+    let current = Handle::from_path(&backup.path)?;
+    if current != backup.identity {
+        return Err(Error::msg("update backup identity changed"));
+    }
+    // Check one final time via symlink_metadata before removing inside root.
+    if !fs::symlink_metadata(&backup.path)?.file_type().is_file() {
+        return Err(Error::msg("update backup identity changed"));
+    }
+    root.remove_file(name)?;
+    Ok(())
+}
+
+fn is_retryable_cleanup(err: &Error) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    match err {
+        Error::Io(io_err) => matches!(
+            io_err.raw_os_error(),
+            Some(WINDOWS_SHARING_VIOLATION_ERRNO | WINDOWS_ACCESS_DENIED_ERRNO)
+        ),
+        _ => false,
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}

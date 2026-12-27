@@ -1,0 +1,585 @@
+//! Bounded HTTP/HTTPS update client with per-hop URL policy validation,
+//! TLS via `noxa-tlscert::provider()` (`aws-lc-rs`, zero `ring`), progress
+//! sampling, and cancellation-safe downloads (port of HTTP client & download
+//! helpers in `client/updater.go`).
+
+use std::future::Future;
+use std::io::Write;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use cap_std::fs::{Dir, OpenOptions};
+use http::{Method, Request, StatusCode, header};
+use http_body_util::{BodyExt as _, Empty};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_rustls::TlsConnector;
+use url::Url;
+
+use crate::Error;
+use crate::operation::CancelToken;
+use crate::url_policy::{MAX_UPDATE_REDIRECTS, UpdateUrlPolicy};
+
+/// Timeout for GitHub release metadata queries.
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Overall timeout for downloading and verifying an update.
+pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Maximum release metadata JSON size (1 MiB).
+pub const MAX_RELEASE_METADATA_SIZE: u64 = 1 << 20;
+
+/// Maximum downloadable client asset size (512 MiB).
+pub const MAX_CLIENT_ASSET_SIZE: u64 = 512 << 20;
+
+const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const PROGRESS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Download progress event payload matching Go's `updateProgress`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UpdateProgress {
+    pub downloaded_bytes: i64,
+    pub total_bytes: i64,
+    pub percent: i32,
+    pub bytes_per_second: f64,
+    /// `true` during a delta-patch download; the full-client fallback clears it.
+    pub patch: bool,
+}
+
+/// Throttles progress callbacks to 250 ms intervals and computes transfer speed.
+#[derive(Debug, Clone)]
+pub struct UpdateProgressSampler {
+    last_time: Instant,
+    last_bytes: i64,
+}
+
+impl UpdateProgressSampler {
+    /// Creates a sampler anchored at `start`.
+    #[must_use]
+    pub fn new(start: Instant) -> Self {
+        Self {
+            last_time: start,
+            last_bytes: 0,
+        }
+    }
+
+    /// Evaluates whether a progress sample should be emitted at `now`.
+    ///
+    /// Matches `updateProgressSampler.sample` in `client/updater.go`:
+    /// - throttles non-complete updates to `>= 250ms`
+    /// - avoids emitting a duplicate final sample when `written > 0 && written == last_bytes`
+    /// - sets `percent = -1` when `total <= 0`, clamped to `100` otherwise
+    /// - avoids divide-by-zero when `elapsed == 0`
+    pub fn sample(
+        &mut self,
+        written: i64,
+        total: i64,
+        now: Instant,
+        complete: bool,
+    ) -> Option<UpdateProgress> {
+        let elapsed = now.saturating_duration_since(self.last_time);
+        if (!complete && elapsed < PROGRESS_SAMPLE_INTERVAL)
+            || (complete && written > 0 && written == self.last_bytes)
+        {
+            return None;
+        }
+        let mut progress = UpdateProgress {
+            downloaded_bytes: written,
+            total_bytes: total,
+            percent: -1,
+            bytes_per_second: 0.0,
+            patch: false,
+        };
+        if total > 0 {
+            let pct = written.saturating_mul(100) / total;
+            progress.percent = pct.clamp(0, 100) as i32;
+        }
+        let secs = elapsed.as_secs_f64();
+        if secs > 0.0 {
+            progress.bytes_per_second = (written - self.last_bytes) as f64 / secs;
+        }
+        self.last_time = now;
+        self.last_bytes = written;
+        Some(progress)
+    }
+}
+
+/// Outbound HTTP GET request issued by [`UpdateHttpClient`].
+#[derive(Debug, Clone)]
+pub struct UpdateRequest {
+    pub url: Url,
+    pub accept: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+/// Streaming response body yielded by an [`UpdateTransport`].
+pub struct ResponseBody {
+    rx: mpsc::Receiver<Result<Bytes, Error>>,
+}
+
+impl ResponseBody {
+    /// Creates a response body backed by an mpsc chunk receiver.
+    #[must_use]
+    pub fn from_receiver(rx: mpsc::Receiver<Result<Bytes, Error>>) -> Self {
+        Self { rx }
+    }
+
+    /// Creates a response body from an in-memory byte buffer.
+    #[must_use]
+    pub fn from_bytes(data: impl Into<Bytes>) -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        let bytes = data.into();
+        if !bytes.is_empty() {
+            let _ = tx.try_send(Ok(bytes));
+        }
+        Self { rx }
+    }
+
+    /// Reads the next chunk, returning `None` at EOF.
+    pub async fn next_chunk(&mut self) -> Option<Result<Bytes, Error>> {
+        self.rx.recv().await
+    }
+}
+
+/// Single-hop HTTP response returned by an [`UpdateTransport`].
+pub struct UpdateResponse {
+    pub status: StatusCode,
+    pub content_length: Option<u64>,
+    pub location: Option<String>,
+    pub body: ResponseBody,
+}
+
+impl std::fmt::Debug for UpdateResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateResponse")
+            .field("status", &self.status)
+            .field("content_length", &self.content_length)
+            .field("location", &self.location)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Boxed future returned by [`UpdateTransport::round_trip`].
+pub type RoundTripFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<UpdateResponse, Error>> + Send + 'a>>;
+
+/// Single-hop HTTP transport abstraction (no automatic redirect following).
+pub trait UpdateTransport: Send + Sync {
+    fn round_trip<'a>(&'a self, req: UpdateRequest) -> RoundTripFuture<'a>;
+}
+
+/// Production HTTP/1.1 + HTTPS transport using `hyper`, `tokio-rustls`,
+/// `noxa-tlscert::provider()` (`aws-lc-rs`, zero `ring`), and `webpki-roots`.
+pub struct HttpsUpdateTransport {
+    tls: TlsConnector,
+}
+
+impl Default for HttpsUpdateTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpsUpdateTransport {
+    /// Builds a transport trusting Mozilla root CAs (`webpki-roots`).
+    #[must_use]
+    pub fn new() -> Self {
+        let roots = RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        Self::with_root_store(roots)
+    }
+
+    /// Builds a transport with a custom [`RootCertStore`] (useful for HTTPS tests).
+    #[must_use]
+    pub fn with_root_store(roots: RootCertStore) -> Self {
+        let provider = Arc::new(noxa_tlscert::provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs provider supports safe TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Self {
+            tls: TlsConnector::from(Arc::new(config)),
+        }
+    }
+}
+
+impl UpdateTransport for HttpsUpdateTransport {
+    fn round_trip<'a>(&'a self, req: UpdateRequest) -> RoundTripFuture<'a> {
+        Box::pin(async move { self.send_once(req).await })
+    }
+}
+
+impl HttpsUpdateTransport {
+    async fn send_once(&self, req: UpdateRequest) -> Result<UpdateResponse, Error> {
+        let scheme = req.url.scheme();
+        let use_tls = match scheme {
+            "https" => true,
+            "http" => false,
+            other => {
+                return Err(Error::UrlPolicy(format!(
+                    "unsupported update URL scheme {other:?}"
+                )));
+            }
+        };
+        let host = req
+            .url
+            .host_str()
+            .ok_or_else(|| Error::UrlPolicy("invalid update URL".into()))?;
+        let port = req
+            .url
+            .port_or_known_default()
+            .ok_or_else(|| Error::UrlPolicy("invalid update URL".into()))?;
+
+        let tcp = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| Error::Http("connect timed out".into()))?
+            .map_err(|e| Error::Http(format!("connect {host}:{port}: {e}")))?;
+
+        let path_and_query = match req.url.query() {
+            Some(q) => format!("{}?{q}", req.url.path()),
+            None => req.url.path().to_owned(),
+        };
+        let host_header = match req.url.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.to_owned(),
+        };
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(path_and_query)
+            .header(header::HOST, host_header)
+            .header(header::CONNECTION, "close");
+        if let Some(accept) = &req.accept {
+            builder = builder.header(header::ACCEPT, accept.as_str());
+        }
+        if let Some(ua) = &req.user_agent {
+            builder = builder.header(header::USER_AGENT, ua.as_str());
+        }
+        let http_req = builder
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| Error::Http(format!("create request: {e}")))?;
+
+        if use_tls {
+            let server_name_host = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
+            let server_name = ServerName::try_from(server_name_host.to_owned())
+                .map_err(|_| Error::Http("invalid TLS server name".into()))?;
+            let tls_stream = tokio::time::timeout(DIAL_TIMEOUT, self.tls.connect(server_name, tcp))
+                .await
+                .map_err(|_| Error::Http("TLS handshake timed out".into()))?
+                .map_err(|e| Error::Http(format!("TLS handshake: {e}")))?;
+            drive_http1(tls_stream, http_req).await
+        } else {
+            drive_http1(tcp, http_req).await
+        }
+    }
+}
+
+async fn drive_http1<S>(stream: S, req: Request<Empty<Bytes>>) -> Result<UpdateResponse, Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = http1::handshake(io)
+        .await
+        .map_err(|e| Error::Http(format!("HTTP handshake: {e}")))?;
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| Error::Http(format!("HTTP request failed: {e}")))?;
+    let status = resp.status();
+    let content_length = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let mut incoming = resp.into_body();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Error>>(8);
+    tokio::spawn(async move {
+        // Keep sender and connection alive while streaming response body.
+        let _sender = sender;
+        let _conn = conn_task;
+        while let Some(frame) = incoming.frame().await {
+            match frame {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                        && tx.send(Ok(data)).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(Error::Http(format!("read update response: {e}"))))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(UpdateResponse {
+        status,
+        content_length,
+        location,
+        body: ResponseBody::from_receiver(rx),
+    })
+}
+
+/// Policy-enforcing HTTP client for update metadata and asset downloads.
+pub struct UpdateHttpClient {
+    policy: UpdateUrlPolicy,
+    transport: Arc<dyn UpdateTransport>,
+}
+
+impl UpdateHttpClient {
+    /// Creates an HTTP client with the default production HTTPS transport.
+    #[must_use]
+    pub fn new(policy: UpdateUrlPolicy) -> Self {
+        Self {
+            policy,
+            transport: Arc::new(HttpsUpdateTransport::new()),
+        }
+    }
+
+    /// Creates an HTTP client with a custom transport (for tests or custom roots).
+    #[must_use]
+    pub fn with_transport(policy: UpdateUrlPolicy, transport: Arc<dyn UpdateTransport>) -> Self {
+        Self { policy, transport }
+    }
+
+    /// Returns the URL policy enforced by this client.
+    #[must_use]
+    pub fn policy(&self) -> &UpdateUrlPolicy {
+        &self.policy
+    }
+
+    /// Executes a GET request with redirect validation BEFORE contacting any
+    /// redirect target (up to [`MAX_UPDATE_REDIRECTS`]).
+    pub async fn get(
+        &self,
+        raw_url: &str,
+        accept: Option<&str>,
+        user_agent: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<UpdateResponse, Error> {
+        let mut current = self.policy.parse_url(raw_url)?;
+        for redirects in 0..=MAX_UPDATE_REDIRECTS {
+            cancel.check()?;
+            let req = UpdateRequest {
+                url: current.clone(),
+                accept: accept.map(ToOwned::to_owned),
+                user_agent: user_agent.map(ToOwned::to_owned),
+            };
+            let resp = tokio::select! {
+                res = self.transport.round_trip(req) => res?,
+                () = cancel.cancelled() => {
+                    cancel.check()?;
+                    return Err(Error::Cancelled);
+                }
+            };
+            if is_redirect(resp.status) {
+                let Some(loc) = resp.location.as_deref() else {
+                    return Ok(resp);
+                };
+                if redirects >= MAX_UPDATE_REDIRECTS {
+                    return Err(Error::Http("too many update redirects".into()));
+                }
+                let next = current
+                    .join(loc)
+                    .map_err(|e| Error::UrlPolicy(format!("parse update URL: {e}")))?;
+                // Validate the destination BEFORE making the next request.
+                self.policy.validate_url(&next)?;
+                current = next;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(Error::Http("too many update redirects".into()))
+    }
+
+    /// Reads an HTTP response body into memory, enforcing `max_bytes` and cancellation.
+    pub async fn read_limited(
+        mut body: ResponseBody,
+        max_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        loop {
+            cancel.check()?;
+            let chunk = tokio::select! {
+                chunk = body.next_chunk() => chunk,
+                () = cancel.cancelled() => {
+                    cancel.check()?;
+                    return Err(Error::Cancelled);
+                }
+            };
+            match chunk {
+                None => return Ok(out),
+                Some(Err(e)) => return Err(e),
+                Some(Ok(bytes)) => {
+                    let next_len = (out.len() as u64).saturating_add(bytes.len() as u64);
+                    if next_len > max_bytes {
+                        return Err(Error::Http(format!(
+                            "response exceeds {max_bytes}-byte limit"
+                        )));
+                    }
+                    out.extend_from_slice(&bytes);
+                }
+            }
+        }
+    }
+
+    /// Downloads `raw_url` into `dest_name` inside `dest_root`, enforcing
+    /// `max_bytes`, URL policy, cancellation, and progress reporting.
+    ///
+    /// On any error or cancellation, any partial file written to `dest_root` is
+    /// removed before returning.
+    pub async fn download_to<F>(
+        &self,
+        cancel: &CancelToken,
+        raw_url: &str,
+        dest_root: &Dir,
+        dest_name: &str,
+        max_bytes: u64,
+        mut on_progress: Option<F>,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(UpdateProgress),
+    {
+        let resp = self
+            .get(raw_url, None, None, cancel)
+            .await
+            .map_err(|e| match e {
+                Error::Cancelled | Error::UrlPolicy(_) => e,
+                other => Error::Http(format!("download failed: {other}")),
+            })?;
+        if resp.status != StatusCode::OK {
+            return Err(Error::Http(format!(
+                "download failed: {}",
+                format_status(resp.status)
+            )));
+        }
+        if let Some(len) = resp.content_length
+            && len > max_bytes
+        {
+            return Err(Error::Http(format!(
+                "download exceeds {max_bytes}-byte limit"
+            )));
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut out = dest_root
+            .open_with(dest_name, &opts)
+            .map_err(|e| Error::msg(format!("create update file: {e}")))?;
+
+        let total: i64 = resp
+            .content_length
+            .and_then(|v| i64::try_from(v).ok())
+            .unwrap_or(-1);
+        let mut written: u64 = 0;
+        let mut sampler = UpdateProgressSampler::new(Instant::now());
+        let mut body = resp.body;
+
+        let write_result: Result<(), Error> = async {
+            loop {
+                cancel.check()?;
+                let chunk = tokio::select! {
+                    chunk = body.next_chunk() => chunk,
+                    () = cancel.cancelled() => {
+                        cancel.check()?;
+                        return Err(Error::Cancelled);
+                    }
+                };
+                match chunk {
+                    None => break,
+                    Some(Err(e)) => return Err(e),
+                    Some(Ok(bytes)) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        if written > max_bytes.saturating_sub(bytes.len() as u64)
+                            || (bytes.len() as u64) > max_bytes
+                        {
+                            return Err(Error::Http(format!(
+                                "download exceeds {max_bytes}-byte limit"
+                            )));
+                        }
+                        out.write_all(&bytes)
+                            .map_err(|e| Error::msg(format!("write update file: {e}")))?;
+                        written += bytes.len() as u64;
+                        if let Some(cb) = on_progress.as_mut()
+                            && let Some(p) =
+                                sampler.sample(written as i64, total, Instant::now(), false)
+                        {
+                            cb(p);
+                        }
+                    }
+                }
+            }
+            if let Some(cb) = on_progress.as_mut()
+                && let Some(p) = sampler.sample(written as i64, total, Instant::now(), true)
+            {
+                cb(p);
+            }
+            out.sync_all()
+                .map_err(|e| Error::msg(format!("sync update file: {e}")))?;
+            Ok(())
+        }
+        .await;
+
+        drop(out);
+        if let Err(err) = write_result {
+            let _ = dest_root.remove_file(dest_name);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+fn is_redirect(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+/// Formats an HTTP status code like Go's `resp.Status` (e.g., `"503 Service Unavailable"`).
+#[must_use]
+pub fn format_status(status: StatusCode) -> String {
+    match status.canonical_reason() {
+        Some(reason) => format!("{} {reason}", status.as_u16()),
+        None => status.as_u16().to_string(),
+    }
+}
