@@ -1,6 +1,6 @@
 [package]
 name = "noxa-client"
-description = "Foundational client core: identity, TOFU pins, settings & migration, credential storage, bookmark export, and security helpers (port of client/ Wave 7A)"
+description = "Foundational client core and Double Ratchet orchestration layer (port of client/ Wave 7A + Wave 7C-1)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,11 +13,17 @@ cap-std = "4"
 getrandom = "0.4.4"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+noxa-admission = { path = "../noxa-admission" }
 noxa-auth = { path = "../noxa-auth" }
+noxa-devicetrust = { path = "../noxa-devicetrust" }
 noxa-e2ee = { path = "../noxa-e2ee" }
+noxa-e2ee-durable = { path = "../noxa-e2ee-durable" }
+noxa-e2ee-ratchet = { path = "../noxa-e2ee-ratchet" }
+noxa-gocompat-json = { path = "../noxa-gocompat-json" }
 noxa-netproto = { path = "../noxa-netproto" }
+noxa-olmdir = { path = "../noxa-olmdir" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11.3"
 subtle = "2.6"
 time = { version = "0.3", features = ["formatting", "macros"] }

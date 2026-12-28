@@ -9,6 +9,7 @@ pub mod identity;
 pub mod identity_local_data;
 pub mod keyprotect;
 pub mod login_passwords;
+pub mod ratchet;
 pub mod security;
 pub mod settings;
 pub mod tofu;
