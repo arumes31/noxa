@@ -30,18 +30,19 @@ use noxa_netproto::{
     ControlCloseReason, Error as ProtoError, FAST_HEARTBEAT_INTERVAL, Frame, GOODBYE_REASON_UPDATE,
     Goodbye, IceServer, KeyPublish, MAX_FRAME_SIZE, MAX_PAYLOAD_SIZE, MSG_AUTH_CHALLENGE,
     MSG_AUTH_RESPONSE, MSG_AUTH_SIGNATURE, MSG_AUTHENTICATE, MSG_AVATAR_DATA, MSG_AVATAR_GET,
-    MSG_CHANNEL_ICON_GET, MSG_CHANNEL_KEY, MSG_CHAT_BROADCAST, MSG_CHAT_KEY_BUNDLE,
-    MSG_CLIENT_INFO_QUERY, MSG_CONVERSATION_REQUEST, MSG_DEVICE_EVENT, MSG_DEVICE_REQUEST,
-    MSG_DEVICE_RESULT, MSG_EMOJI_GET, MSG_ERROR, MSG_EVENT, MSG_FILE_LINK_RESPONSE,
-    MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_GOODBYE, MSG_HANDOVER_COMMIT, MSG_ICE_CANDIDATE,
-    MSG_JOIN_CHANNEL, MSG_KEY_PUBLISH, MSG_KEY_RESPONSE, MSG_LINK_PREVIEW_REQUEST,
-    MSG_MEDIA_LIMITS_CHANGED, MSG_PING, MSG_POLL_REQUEST, MSG_PONG, MSG_POW_CHALLENGE,
-    MSG_RELAY_REQUEST, MSG_RELAY_RESPONSE, MSG_SERVER_BANNER_GET, MSG_SERVER_ICON_GET,
-    MSG_SERVER_INFO_QUERY, MSG_SERVER_RULES, MSG_SNAPSHOT, MSG_SPOKEN_NAME_GET,
-    MSG_SUBSCRIPTION_STATE, MSG_WEBHOOK_REQUEST, MSG_WEBHOOK_RESULT, MSG_WEBRTC_OFFER, MediaLimits,
-    MessageType, Ping, Pong, PowChallenge, REASON_HANDOVER_UNAVAILABLE, REASON_NO_SERVER_BINDING,
-    REASON_SERVER_BUSY, RelayResponse, WireEncode, decode, encode, normalize_display_name,
-    parse_restarting_reason, solve_pow,
+    MSG_CHANNEL_ICON_GET, MSG_CHANNEL_INVITE_REQUEST, MSG_CHANNEL_INVITE_RESULT, MSG_CHANNEL_KEY,
+    MSG_CHAT_BROADCAST, MSG_CHAT_KEY_BUNDLE, MSG_CLIENT_INFO_QUERY, MSG_CONVERSATION_REQUEST,
+    MSG_DEVICE_EVENT, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_EMOJI_GET, MSG_ERROR, MSG_EVENT,
+    MSG_FILE_LINK_RESPONSE, MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_GOODBYE, MSG_HANDOVER_COMMIT,
+    MSG_ICE_CANDIDATE, MSG_JOIN_CHANNEL, MSG_KEY_PUBLISH, MSG_KEY_RESPONSE,
+    MSG_LINK_PREVIEW_REQUEST, MSG_MEDIA_LIMITS_CHANGED, MSG_PING, MSG_POLL_REQUEST, MSG_PONG,
+    MSG_POW_CHALLENGE, MSG_RELAY_REQUEST, MSG_RELAY_RESPONSE, MSG_ROLE_CHANNEL_CHANGE,
+    MSG_SERVER_BANNER_GET, MSG_SERVER_ICON_GET, MSG_SERVER_INFO_QUERY, MSG_SERVER_RULES,
+    MSG_SNAPSHOT, MSG_SPOKEN_NAME_GET, MSG_SUBSCRIPTION_STATE, MSG_WEBHOOK_REQUEST,
+    MSG_WEBHOOK_RESULT, MSG_WEBRTC_OFFER, MediaLimits, MessageType, Ping, Pong, PowChallenge,
+    REASON_HANDOVER_UNAVAILABLE, REASON_NO_SERVER_BINDING, REASON_SERVER_BUSY, RelayResponse,
+    ServerRules, WireEncode, decode, encode, normalize_display_name, parse_restarting_reason,
+    solve_pow,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -63,7 +64,7 @@ use super::media_control::{
     MediaRoster, decode_media_limits_changed, has_complete_auth_media_limits, is_roster_event,
     spawn_relay_renewal_loop,
 };
-use super::private_calls::{CALL_SIGNAL_SPACING, is_private_call_read};
+use super::private_calls::is_private_call_read;
 use super::session_control::is_shield_read;
 use super::stream_diag::is_stream_diagnostics_read;
 use super::transport_probe::{
@@ -404,6 +405,9 @@ pub const fn is_sensitive_frame(kind: MessageType) -> bool {
             | MSG_AUTH_RESPONSE
             | MSG_AUTH_SIGNATURE
             | MSG_JOIN_CHANNEL
+            | MSG_ROLE_CHANNEL_CHANGE
+            | MSG_CHANNEL_INVITE_REQUEST
+            | MSG_CHANNEL_INVITE_RESULT
             | MSG_RELAY_RESPONSE
             | MSG_DEVICE_REQUEST
             | MSG_DEVICE_RESULT
@@ -686,6 +690,11 @@ impl fmt::Display for FrameReadErr {
 
 // --- Outbound bounded queue & transport handle ---
 
+struct EnqueuedWrite {
+    done_rx: oneshot::Receiver<Result<(), ConnError>>,
+    tee_copy: Option<Frame>,
+}
+
 struct OutboundWrite {
     frame: Frame,
     timeout: Duration,
@@ -792,6 +801,17 @@ impl fmt::Debug for ConnectCredentials {
     }
 }
 
+#[derive(Default)]
+struct ScopedResumeToken {
+    server: String,
+    account: String,
+    token: Zeroizing<String>,
+}
+
+fn normalize_resume_server(server: &str) -> String {
+    normalize_server_addr(server).unwrap_or_else(|_| server.trim().to_ascii_lowercase())
+}
+
 struct ConnState {
     transport: Option<ActiveTransport>,
     epoch: u64,
@@ -806,7 +826,7 @@ struct ConnState {
     is_guest: bool,
     keyless: bool,
     authorization_model: String,
-    resume_token: Zeroizing<String>,
+    resume_token: ScopedResumeToken,
     handover_begin: Option<HandoverBeginFn>,
     handover_committed: bool,
     caps: ConnCapabilities,
@@ -854,7 +874,7 @@ impl Default for ConnState {
             is_guest: false,
             keyless: false,
             authorization_model: String::new(),
-            resume_token: Zeroizing::new(String::new()),
+            resume_token: ScopedResumeToken::default(),
             handover_begin: None,
             handover_committed: false,
             caps: ConnCapabilities::default(),
@@ -911,7 +931,8 @@ pub struct ConnManager {
     state: Mutex<ConnState>,
     request_gates: Mutex<HashMap<MessageType, Arc<tokio::sync::Mutex<()>>>>,
     audio_state_mu: Arc<tokio::sync::Mutex<()>>,
-    call_signal_next: tokio::sync::Mutex<Option<Instant>>,
+    lobby_privacy_mu: tokio::sync::Mutex<()>,
+    call_signal_pace_mu: tokio::sync::Mutex<Option<Instant>>,
     scope_keys: ScopeKeyStore,
 }
 
@@ -975,7 +996,8 @@ impl ConnManager {
             state: Mutex::new(state),
             request_gates: Mutex::new(HashMap::new()),
             audio_state_mu: Arc::new(tokio::sync::Mutex::new(())),
-            call_signal_next: tokio::sync::Mutex::new(None),
+            lobby_privacy_mu: tokio::sync::Mutex::new(()),
+            call_signal_pace_mu: tokio::sync::Mutex::new(None),
             scope_keys: ScopeKeyStore::new(),
         })
     }
@@ -1000,6 +1022,29 @@ impl ConnManager {
     pub fn set_identity(&self, id: Identity) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.identity = Some(id);
+    }
+
+    /// Stores an in-memory session resume token scoped strictly to
+    /// `(server, account)` so it is only replayed when reconnecting to the
+    /// same server identity and login identity.
+    pub fn set_resume_token(&self, server: &str, account: &str, token: Zeroizing<String>) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if token.is_empty() {
+            st.resume_token = ScopedResumeToken::default();
+        } else {
+            st.resume_token = ScopedResumeToken {
+                server: normalize_resume_server(server),
+                account: account.to_owned(),
+                token,
+            };
+        }
+    }
+
+    /// Returns a zeroizing copy of the stored session resume token, if any.
+    #[must_use]
+    pub fn resume_token_snapshot(&self) -> Zeroizing<String> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.resume_token.token.clone()
     }
 
     /// Enables or disables debug-console frame telemetry (`debugFrames`).
@@ -1200,15 +1245,30 @@ impl ConnManager {
         self.audio_state_mu.lock().await
     }
 
-    pub(crate) async fn pace_call_signal(&self) {
-        let mut next = self.call_signal_next.lock().await;
-        if let Some(deadline) = *next {
-            let now = Instant::now();
-            if deadline > now {
-                tokio::time::sleep(deadline - now).await;
-            }
+    pub(crate) async fn lobby_privacy_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lobby_privacy_mu.lock().await
+    }
+
+    pub(crate) async fn call_signal_pace_lock(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, Option<Instant>> {
+        self.call_signal_pace_mu.lock().await
+    }
+
+    pub(crate) fn next_relay_renewal_sleep(&self, epoch: u64) -> Option<Duration> {
+        const MIN_SLEEP: Duration = Duration::from_secs(1);
+        const MAX_SLEEP: Duration = Duration::from_secs(30);
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.transport.is_none() || st.closed || st.epoch != epoch || !st.caps.managed_relay {
+            return None;
         }
-        *next = Some(Instant::now() + CALL_SIGNAL_SPACING);
+        let sleep = match st.relay_refresh_at {
+            Some(at) => at
+                .saturating_duration_since(Instant::now())
+                .clamp(MIN_SLEEP, MAX_SLEEP),
+            None => MIN_SLEEP,
+        };
+        Some(sleep)
     }
 
     pub(crate) fn relay_refresh_due(&self, epoch: u64) -> Option<bool> {
@@ -1310,7 +1370,7 @@ impl ConnManager {
     /// tests) and starts its writer, read, and heartbeat tasks. Returns the
     /// newly assigned connection epoch.
     pub fn attach_stream(self: &Arc<Self>, dialed: DialedStream) -> u64 {
-        let epoch = self.install_transport(dialed);
+        let epoch = self.install_transport_with(dialed, |_| {});
         self.spawn_connection_loops(epoch);
         epoch
     }
@@ -1501,10 +1561,22 @@ impl ConnManager {
         mut auth_msg: Authenticate,
         signer: Option<ChallengeSigner>,
     ) -> Result<(), ConnError> {
+        let resume_server = normalize_resume_server(if trust_addr.is_empty() {
+            addr
+        } else {
+            trust_addr
+        });
+        let login_account = auth_msg.username.clone();
+
         let (handover_begin, has_heartbeat) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.reconnect_terminal = false;
-            auth_msg.resume_token = (*st.resume_token).clone();
+            if !st.resume_token.token.is_empty()
+                && st.resume_token.server == resume_server
+                && st.resume_token.account == login_account
+            {
+                auth_msg.resume_token = (*st.resume_token.token).clone();
+            }
             let hb = st.handover_begin.take();
             st.handover_committed = false;
             (hb, !self.heartbeat_interval.is_zero())
@@ -1705,7 +1777,15 @@ impl ConnManager {
             }
             if parsed.ok {
                 let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                st.resume_token = Zeroizing::new(parsed.resume_token.clone());
+                st.resume_token = if parsed.resume_token.is_empty() {
+                    ScopedResumeToken::default()
+                } else {
+                    ScopedResumeToken {
+                        server: resume_server.clone(),
+                        account: login_account.clone(),
+                        token: Zeroizing::new(parsed.resume_token.clone()),
+                    }
+                };
             }
             if parsed.ok
                 && parsed.media_limits_revision != 0
@@ -1763,16 +1843,18 @@ impl ConnManager {
         let motd = self.open_motd(&resp);
 
         // Publish our signed E2EE key before installing the transport so an
-        // early peer close fails Connect cleanly without emitting disconnected.
-        if let Ok(id) = self.identity()
-            && let Ok(record) = signed_e2e_key_record(&id, &resp.unique_id)
-        {
-            let key_frame = encode(MSG_KEY_PUBLISH, &KeyPublish { public_key: record })
-                .map_err(|e| ConnError::Protocol(e.to_string()))?;
-            self.write_handshake_frame(&mut dialed.stream, &key_frame)
-                .await
-                .map_err(|e| ConnError::Io(format!("e2e key publish failed: {e}")))?;
-        }
+        // early peer close or signing error fails Connect cleanly without
+        // emitting disconnected (matching Go publishE2EKeyConn).
+        let id = self
+            .identity()
+            .map_err(|e| ConnError::Io(format!("e2e key publish failed: {e}")))?;
+        let record = signed_e2e_key_record(&id, &resp.unique_id)
+            .map_err(|e| ConnError::Io(format!("e2e key publish failed: {e}")))?;
+        let key_frame = encode(MSG_KEY_PUBLISH, &KeyPublish { public_key: record })
+            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        self.write_handshake_frame(&mut dialed.stream, &key_frame)
+            .await
+            .map_err(|e| ConnError::Io(format!("e2e key publish failed: {e}")))?;
 
         let caps = parse_capabilities(&resp.capabilities);
         let is_guest = if resp
@@ -1785,22 +1867,31 @@ impl ConnManager {
             auth_msg.anonymous
         };
         let keyless = resp.unique_id.starts_with("guest:");
+        let addr_owned = addr.to_owned();
+        let display_name = auth_msg.nickname;
+        let hide_lobby_presence = auth_msg.hide_lobby_presence;
 
-        let epoch = self.install_transport(dialed);
-        {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.addr = addr.to_owned();
+        let epoch = self.install_transport_with(dialed, move |st| {
+            st.addr = addr_owned;
             st.client_id = resp.client_id;
-            st.resume_token = Zeroizing::new(resp.resume_token);
+            st.resume_token = if resp.resume_token.is_empty() {
+                ScopedResumeToken::default()
+            } else {
+                ScopedResumeToken {
+                    server: resume_server,
+                    account: login_account,
+                    token: Zeroizing::new(resp.resume_token),
+                }
+            };
             st.unique_id = resp.unique_id;
             st.device_id = resp.device_id;
             st.nickname = resp.nickname;
-            st.display_name = auth_msg.nickname;
+            st.display_name = display_name;
             st.is_guest = is_guest;
             st.keyless = keyless;
             st.authorization_model = resp.authorization_model;
             st.caps = caps;
-            st.lobby_privacy_applied = auth_msg.hide_lobby_presence;
+            st.lobby_privacy_applied = hide_lobby_presence;
             st.ice_servers = resp.ice_servers;
             st.recommended_version = resp.client_recommended_version;
             st.relay_lease = RelayResponse::default();
@@ -1812,7 +1903,7 @@ impl ConnManager {
             st.probe_until = None;
             st.transfer_epoch = st.transfer_epoch.wrapping_add(1);
             st.accepting_transfers = true;
-        }
+        });
 
         self.spawn_connection_loops(epoch);
         if caps.managed_relay {
@@ -1870,7 +1961,11 @@ impl ConnManager {
         res
     }
 
-    fn install_transport(self: &Arc<Self>, dialed: DialedStream) -> u64 {
+    fn install_transport_with(
+        self: &Arc<Self>,
+        dialed: DialedStream,
+        init: impl FnOnce(&mut ConnState),
+    ) -> u64 {
         let (read_half, mut write_half) = tokio::io::split(dialed.stream);
         let (tx, mut rx) = mpsc::channel::<OutboundWrite>(SEND_QUEUE_CAPACITY);
         let (shutdown_tx, mut shutdown_rx_read) = watch::channel(false);
@@ -1893,6 +1988,7 @@ impl ConnManager {
                 shutdown_tx,
                 probe_tx,
             });
+            init(&mut st);
             (epoch, old, waiters)
         };
         if let Some(old) = old_shutdown {
@@ -1901,6 +1997,7 @@ impl ConnManager {
         notify_waiters_closed(waiters);
 
         // Writer task: owns write_half exclusively; zero mutexes held across I/O.
+        // Each in-flight write races against shutdown so stalled sockets close promptly.
         let weak_writer = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
@@ -1909,14 +2006,31 @@ impl ConnManager {
                     _ = wait_shutdown(&mut shutdown_rx_write) => return,
                     maybe_msg = rx.recv() => {
                         let Some(msg) = maybe_msg else { return };
-                        let write_res = if !msg.timeout.is_zero() {
-                            match tokio::time::timeout(msg.timeout, write_frame_async(&mut write_half, &msg.frame)).await {
-                                Ok(r) => r,
-                                Err(_) => Err(ConnError::Timeout("write timeout".to_owned())),
+                        let write_fut = async {
+                            if !msg.timeout.is_zero() {
+                                match tokio::time::timeout(
+                                    msg.timeout,
+                                    write_frame_async(&mut write_half, &msg.frame),
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
+                                    Err(_) => Err(ConnError::Timeout("write timeout".to_owned())),
+                                }
+                            } else {
+                                write_frame_async(&mut write_half, &msg.frame).await
                             }
-                        } else {
-                            write_frame_async(&mut write_half, &msg.frame).await
                         };
+                        let (write_res, was_shutdown) = tokio::select! {
+                            biased;
+                            _ = wait_shutdown(&mut shutdown_rx_write) => (Err(ConnError::Closed), true),
+                            res = write_fut => (res, false),
+                        };
+                        if was_shutdown {
+                            drop(write_half);
+                            let _ = msg.done.send(Err(ConnError::Closed));
+                            return;
+                        }
                         let failed = write_res.is_err();
                         let close_reason = match &write_res {
                             Err(ConnError::Timeout(_)) => CONTROL_CLOSE_WRITE_TIMEOUT,
@@ -1926,6 +2040,7 @@ impl ConnManager {
                         };
                         let _ = msg.done.send(write_res);
                         if failed {
+                            drop(write_half);
                             if let Some(cm) = weak_writer.upgrade() {
                                 cm.terminate_epoch(epoch, true, close_reason);
                             }
@@ -1960,7 +2075,7 @@ impl ConnManager {
                         let Some(cm) = weak_reader.upgrade() else {
                             return;
                         };
-                        cm.clear_probe();
+                        cm.clear_probe(epoch);
                         cm.dispatch_from(epoch, frame).await;
                     }
                     Err(err) => {
@@ -2001,8 +2116,12 @@ impl ConnManager {
                 if !cm.is_epoch_active(epoch) {
                     return;
                 }
-                if cm.write_on(epoch, MSG_PING, &Ping).await.is_err() {
-                    return;
+                match cm.write_on(epoch, MSG_PING, &Ping).await {
+                    Ok(()) => {}
+                    Err(ConnError::SendQueueFull) => {
+                        warn!("heartbeat skipped: control send queue full epoch={epoch}");
+                    }
+                    Err(_) => return,
                 }
             }
         });
@@ -2059,16 +2178,22 @@ impl ConnManager {
         }
     }
 
-    /// Clears a pending liveness probe once any frame arrives (`clearProbe`).
-    pub fn clear_probe(&self) {
+    /// Clears a pending liveness probe once any frame arrives on `epoch` (`clearProbe`).
+    pub fn clear_probe(&self, epoch: u64) {
         let probe_tx = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(probe_tx) = st
+                .transport
+                .as_ref()
+                .filter(|t| t.epoch == epoch && st.epoch == epoch)
+                .map(|t| t.probe_tx.clone())
+            else {
+                return;
+            };
             st.probe_until = None;
-            st.transport.as_ref().map(|t| t.probe_tx.clone())
+            probe_tx
         };
-        if let Some(tx) = probe_tx {
-            let _ = tx.send(None);
-        }
+        let _ = probe_tx.send(None);
     }
 
     /// Sends a ping and shortens the read deadline to `timeout` so a dead
@@ -2128,8 +2253,11 @@ impl ConnManager {
         self.write_frame_on(expected_epoch, frame).await
     }
 
-    /// Writes a pre-encoded control frame pinned to `expected_epoch`.
-    pub async fn write_frame_on(&self, expected_epoch: u64, frame: Frame) -> Result<(), ConnError> {
+    fn enqueue_frame_on(
+        &self,
+        expected_epoch: u64,
+        frame: Frame,
+    ) -> Result<EnqueuedWrite, ConnError> {
         let (tx, debug_frames) = {
             let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(t) = &st.transport else {
@@ -2156,6 +2284,12 @@ impl ConnManager {
             mpsc::error::TrySendError::Full(_) => ConnError::SendQueueFull,
             mpsc::error::TrySendError::Closed(_) => ConnError::Closed,
         })?;
+        Ok(EnqueuedWrite { done_rx, tee_copy })
+    }
+
+    /// Writes a pre-encoded control frame pinned to `expected_epoch`.
+    pub async fn write_frame_on(&self, expected_epoch: u64, frame: Frame) -> Result<(), ConnError> {
+        let EnqueuedWrite { done_rx, tee_copy } = self.enqueue_frame_on(expected_epoch, frame)?;
         let res = done_rx.await.map_err(|_| ConnError::Closed)?;
         if res.is_ok()
             && let Some(f) = tee_copy
@@ -2217,6 +2351,19 @@ impl ConnManager {
         msg: &T,
         timeout: Duration,
     ) -> Result<Frame, ConnError> {
+        // Capture entry epoch BEFORE awaiting the per-reply gate so an
+        // unpinned request cannot slip onto a reconnected session.
+        let target_epoch = match expected_epoch {
+            Some(want) => want,
+            None => {
+                let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(t) = &st.transport else {
+                    return Err(ConnError::NotConnected);
+                };
+                t.epoch
+            }
+        };
+
         let gate = self.request_gate(reply);
         let _guard = gate.lock().await;
 
@@ -2229,9 +2376,7 @@ impl ConnManager {
             let Some(t) = &st.transport else {
                 return Err(ConnError::NotConnected);
             };
-            if let Some(want) = expected_epoch
-                && t.epoch != want
-            {
+            if t.epoch != target_epoch {
                 return Err(ConnError::NotConnected);
             }
             if st.pending.contains_key(&reply) {
@@ -2256,21 +2401,40 @@ impl ConnManager {
             (epoch, req_id)
         };
 
-        if let Err(err) = self.write_frame_on(epoch, frame).await {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if st.epoch == epoch
-                && st
-                    .pending
-                    .get(&reply)
-                    .is_some_and(|p| p.id == req_id && !p.abandoned)
-            {
-                st.pending.remove(&reply);
+        // Cancellation-safe RAII guard ensuring a dropped future always cleans
+        // up, drains, or terminates the pending slot.
+        let mut pending_guard = PendingRequestGuard {
+            cm: self,
+            epoch,
+            reply,
+            req_id,
+            drainable,
+            sent: false,
+            finished: false,
+        };
+
+        let EnqueuedWrite { done_rx, tee_copy } = self.enqueue_frame_on(epoch, frame)?;
+        pending_guard.sent = true;
+        let write_res = match done_rx.await {
+            Ok(res) => res,
+            Err(_) => {
+                pending_guard.finished = true;
+                return Err(ConnError::Closed);
             }
+        };
+        if let Err(err) = write_res {
+            // The writer task already terminated `epoch` on write failure; mark
+            // finished so Drop does not double-abandon or double-terminate.
+            pending_guard.finished = true;
             return Err(err);
+        }
+        if let Some(f) = tee_copy {
+            self.tee_frame_if_enabled("out", &f, true);
         }
 
         match tokio::time::timeout(timeout, res_rx).await {
             Ok(Ok(Ok(reply_frame))) => {
+                pending_guard.finished = true;
                 if MessageType(reply_frame.msg_type) == MSG_ERROR {
                     if let Ok(err_body) = decode::<ProtoError>(Some(&reply_frame)) {
                         return Err(ConnError::Server(err_body));
@@ -2279,9 +2443,16 @@ impl ConnManager {
                 }
                 Ok(reply_frame)
             }
-            Ok(Ok(Err(err))) => Err(err),
-            Ok(Err(_)) => Err(ConnError::Closed),
+            Ok(Ok(Err(err))) => {
+                pending_guard.finished = true;
+                Err(err)
+            }
+            Ok(Err(_)) => {
+                pending_guard.finished = true;
+                Err(ConnError::Closed)
+            }
             Err(_) => {
+                pending_guard.finished = true;
                 if drainable {
                     self.abandon_request(epoch, reply, req_id);
                 } else {
@@ -2317,26 +2488,55 @@ impl ConnManager {
         };
 
         let weak = self.self_weak.clone();
-        tokio::spawn(async move {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.terminate_epoch_if_abandoned(epoch, reply, req_id);
+            return;
+        };
+        handle.spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel_rx => {}
                 () = tokio::time::sleep(drain_delay) => {
-                    let Some(cm) = weak.upgrade() else {
-                        return;
-                    };
-                    let still_abandoned = {
-                        let st = cm.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        st.epoch == epoch
-                            && st.transport.is_some()
-                            && st.pending.get(&reply).is_some_and(|p| p.id == req_id && p.abandoned)
-                    };
-                    if still_abandoned {
-                        cm.terminate_epoch(epoch, true, CONTROL_CLOSE_REQUEST_DRAIN_TIMEOUT);
+                    if let Some(cm) = weak.upgrade() {
+                        cm.terminate_epoch_if_abandoned(epoch, reply, req_id);
                     }
                 }
             }
         });
+    }
+
+    fn terminate_epoch_if_abandoned(
+        &self,
+        expected_epoch: u64,
+        reply: MessageType,
+        req_id: u64,
+    ) -> bool {
+        let (shutdown_tx, waiters) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let matches = st
+                .transport
+                .as_ref()
+                .is_some_and(|t| t.epoch == expected_epoch)
+                && st
+                    .pending
+                    .get(&reply)
+                    .is_some_and(|p| p.id == req_id && p.abandoned);
+            if !matches {
+                return false;
+            }
+            let shutdown_tx = st.transport.take().map(|t| t.shutdown_tx);
+            let waiters = detach_state_locked(&mut st);
+            (shutdown_tx, waiters)
+        };
+        info!(
+            "control connection closed reason={CONTROL_CLOSE_REQUEST_DRAIN_TIMEOUT} epoch={expected_epoch}"
+        );
+        if let Some(tx) = shutdown_tx {
+            let _ = tx.send(true);
+        }
+        notify_waiters_closed(waiters);
+        self.emit("disconnected", Value::String(String::new()));
+        true
     }
 
     // --- Frame Dispatch ---
@@ -2476,23 +2676,42 @@ impl ConnManager {
         match mt {
             MSG_SNAPSHOT => {
                 let text = String::from_utf8_lossy(&frame.payload).into_owned();
-                {
+                let accepted = {
                     let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.last_snapshot = text.clone();
-                    st.media_roster.note_snapshot(&frame.payload);
+                    if check_source && (st.transport.is_none() || st.epoch != epoch) {
+                        false
+                    } else {
+                        st.last_snapshot = text.clone();
+                        st.media_roster.note_snapshot(&frame.payload);
+                        true
+                    }
+                };
+                if accepted {
+                    self.emit("snapshot", Value::String(text));
                 }
-                self.emit("snapshot", Value::String(text));
             }
             MSG_EVENT => {
                 if is_olm_doorbell(&frame.payload) {
-                    self.emit("olm_pending", Value::String(String::new()));
+                    if !check_source || self.is_epoch_active(epoch) {
+                        self.emit("olm_pending", Value::String(String::new()));
+                    }
                     return;
                 }
                 let text = String::from_utf8_lossy(&frame.payload).into_owned();
-                if is_roster_event(&frame.payload) {
-                    self.note_roster_event(&text);
+                let accepted = if is_roster_event(&frame.payload) {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if check_source && (st.transport.is_none() || st.epoch != epoch) {
+                        false
+                    } else {
+                        st.media_roster.note_event(&text);
+                        true
+                    }
+                } else {
+                    !check_source || self.is_epoch_active(epoch)
+                };
+                if accepted {
+                    self.emit("event", Value::String(text));
                 }
-                self.emit("event", Value::String(text));
             }
             MSG_CHANNEL_KEY => {
                 let text = String::from_utf8_lossy(&frame.payload).into_owned();
@@ -2508,15 +2727,39 @@ impl ConnManager {
             }
             MSG_SUBSCRIPTION_STATE => {
                 let text = String::from_utf8_lossy(&frame.payload).into_owned();
-                {
+                let accepted = {
                     let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.last_subscriptions = text.clone();
+                    if check_source && (st.transport.is_none() || st.epoch != epoch) {
+                        false
+                    } else {
+                        st.last_subscriptions = text.clone();
+                        true
+                    }
+                };
+                if accepted {
+                    self.emit("subscriptions", Value::String(text));
                 }
-                self.emit("subscriptions", Value::String(text));
             }
             MSG_SERVER_RULES => {
+                if check_source && !self.is_epoch_active(epoch) {
+                    return;
+                }
                 let text = String::from_utf8_lossy(&frame.payload).into_owned();
                 self.emit("server_rules", Value::String(text));
+                if check_source
+                    && self
+                        .republish_e2e_key_after_rules(epoch, &frame)
+                        .await
+                        .is_err()
+                {
+                    self.emit(
+                        "servererror",
+                        Value::String(
+                            "encryption identity publish failed after accepting server rules"
+                                .to_owned(),
+                        ),
+                    );
+                }
             }
             MSG_ICE_CANDIDATE => {
                 let text = String::from_utf8_lossy(&frame.payload).into_owned();
@@ -2556,44 +2799,110 @@ impl ConnManager {
         }
     }
 
+    /// Tracks pending server rules prompts and republishes the signed E2EE key
+    /// record once rules are accepted on the same connection epoch
+    /// (`republishE2EKeyAfterRules` in `client/e2e.go`).
+    async fn republish_e2e_key_after_rules(&self, epoch: u64, frame: &Frame) -> Result<(), String> {
+        if !matches!(
+            serde_json::from_slice::<Value>(&frame.payload),
+            Ok(Value::Object(_))
+        ) {
+            return Ok(());
+        }
+        let Ok(rules) = decode::<ServerRules>(Some(frame)) else {
+            return Ok(());
+        };
+        let (id, uid) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.transport.as_ref().is_none_or(|t| t.epoch != epoch)
+                || st.epoch != epoch
+                || st.closed
+            {
+                return Ok(());
+            }
+            if !rules.hash.is_empty() {
+                st.rules_pending = true;
+                return Ok(());
+            }
+            if !rules.text.is_empty() || !st.rules_pending {
+                return Ok(());
+            }
+            st.rules_pending = false;
+            let Some(id) = st.identity.clone() else {
+                return Ok(());
+            };
+            if st.unique_id.is_empty() {
+                return Ok(());
+            }
+            (id, st.unique_id.clone())
+        };
+        let record = signed_e2e_key_record(&id, &uid)?;
+        let current = {
+            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.transport.as_ref().is_some_and(|t| t.epoch == epoch)
+                && st.epoch == epoch
+                && !st.closed
+                && st.unique_id == uid
+                && st.identity.as_ref().is_some_and(|cur| {
+                    cur.public_key == id.public_key && cur.x25519_public == id.x25519_public
+                })
+        };
+        if !current {
+            return Ok(());
+        }
+        self.write_on(epoch, MSG_KEY_PUBLISH, &KeyPublish { public_key: record })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     // --- Disconnect & Termination ---
 
-    /// Deliberately closes the connection after a bounded best-effort `Goodbye`
-    /// frame (`disconnect` in `client/conn.go`).
+    /// Deliberately closes the connection after detaching state and sending a
+    /// bounded best-effort `Goodbye` frame (`disconnect` in `client/conn.go`).
     pub async fn disconnect(&self) {
-        let tx = {
-            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.transport.as_ref().map(|t| (t.epoch, t.tx.clone()))
-        };
-        if let Some((epoch, tx)) = tx {
-            let goodbye = Goodbye {
-                reason: if is_quit_for_update() {
-                    GOODBYE_REASON_UPDATE.to_owned()
-                } else {
-                    String::new()
-                },
-            };
-            if let Ok(frame) = encode(MSG_GOODBYE, &goodbye) {
-                let (done_tx, done_rx) = oneshot::channel();
-                if tx
-                    .try_send(OutboundWrite {
-                        frame,
-                        timeout: GOODBYE_WRITE_TIMEOUT,
-                        done: done_tx,
-                    })
-                    .is_ok()
-                {
-                    let _ = tokio::time::timeout(GOODBYE_WRITE_TIMEOUT, done_rx).await;
-                }
+        let detached = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(transport) = st.transport.take() {
+                let waiters = detach_state_locked(&mut st);
+                Some((
+                    transport.epoch,
+                    transport.tx,
+                    transport.shutdown_tx,
+                    waiters,
+                ))
+            } else {
+                let waiters = drain_pending_locked(&mut st);
+                drop(st);
+                notify_waiters_closed(waiters);
+                None
             }
-            self.terminate_epoch(epoch, false, CONTROL_CLOSE_LOCAL);
-        } else {
-            let waiters = {
-                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                drain_pending_locked(&mut st)
-            };
-            notify_waiters_closed(waiters);
+        };
+        let Some((epoch, tx, shutdown_tx, waiters)) = detached else {
+            return;
+        };
+        let goodbye = Goodbye {
+            reason: if is_quit_for_update() {
+                GOODBYE_REASON_UPDATE.to_owned()
+            } else {
+                String::new()
+            },
+        };
+        if let Ok(frame) = encode(MSG_GOODBYE, &goodbye) {
+            let (done_tx, done_rx) = oneshot::channel();
+            if tx
+                .try_send(OutboundWrite {
+                    frame,
+                    timeout: GOODBYE_WRITE_TIMEOUT,
+                    done: done_tx,
+                })
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(GOODBYE_WRITE_TIMEOUT, done_rx).await;
+            }
         }
+        let _ = shutdown_tx.send(true);
+        info!("control connection closed reason={CONTROL_CLOSE_LOCAL} epoch={epoch}");
+        notify_waiters_closed(waiters);
     }
 
     /// Single unexpected-termination owner: detaches only `expected_epoch`,
@@ -2676,6 +2985,40 @@ impl ConnManager {
         };
         if let Ok(val) = serde_json::to_value(summary) {
             self.emit("debug_frame", val);
+        }
+    }
+}
+
+struct PendingRequestGuard<'a> {
+    cm: &'a ConnManager,
+    epoch: u64,
+    reply: MessageType,
+    req_id: u64,
+    drainable: bool,
+    sent: bool,
+    finished: bool,
+}
+
+impl Drop for PendingRequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if !self.sent {
+            let mut st = self.cm.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.epoch == self.epoch
+                && st
+                    .pending
+                    .get(&self.reply)
+                    .is_some_and(|p| p.id == self.req_id && !p.abandoned)
+            {
+                st.pending.remove(&self.reply);
+            }
+        } else if self.drainable {
+            self.cm.abandon_request(self.epoch, self.reply, self.req_id);
+        } else {
+            self.cm
+                .terminate_epoch(self.epoch, true, CONTROL_CLOSE_REQUEST_TIMEOUT);
         }
     }
 }

@@ -54,7 +54,8 @@ pub async fn set_audio_state(cm: &ConnManager, muted: bool, deafened: bool) -> R
     }
     let effective_muted = muted || deafened;
     let frame = cm
-        .request(
+        .request_on(
+            snap.epoch,
             MSG_AUDIO_STATE_SET,
             MSG_AUDIO_STATE_SAVED,
             &AudioStateSet {
@@ -409,10 +410,10 @@ pub async fn refresh_relay(cm: &ConnManager, epoch: u64) -> Result<(), String> {
 }
 
 /// Spawns the background relay-lease renewal loop for `epoch` using a `Weak`
-/// manager reference (`relayRenewalLoop`).
+/// manager reference (`relayRenewalLoop`), dynamically pacing sleeps to the
+/// lease's `refresh_at` deadline (clamped to `[1s, 30s]`).
 pub fn spawn_relay_renewal_loop(cm: Weak<ConnManager>, epoch: u64) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             let Some(manager) = cm.upgrade() else {
                 return;
@@ -421,8 +422,11 @@ pub fn spawn_relay_renewal_loop(cm: Weak<ConnManager>, epoch: u64) {
                 return;
             }
             let _ = refresh_relay(&manager, epoch).await;
+            let Some(sleep_dur) = manager.next_relay_renewal_sleep(epoch) else {
+                return;
+            };
             drop(manager);
-            tick.tick().await;
+            tokio::time::sleep(sleep_dur).await;
         }
     });
 }
@@ -656,11 +660,13 @@ pub async fn get_spoken_name(
 /// Executes a media control mutation (priority speaker, whisper, screen share,
 /// or video quality), awaiting `MediaControlSaved` in role mode (`mediaControl`).
 pub async fn media_control(cm: &ConnManager, mut want: MediaControlSaved) -> Result<(), String> {
-    let ack = cm.uses_role_authorization();
+    let snap = cm.session_snapshot();
+    let ack = snap.authorization_model == AUTHORIZATION_MODEL_ROLES_V1;
     if !ack {
         return match want.operation {
             MSG_PRIORITY_SPEAKER => cm
-                .write(
+                .write_on(
+                    snap.epoch,
                     MSG_PRIORITY_SPEAKER,
                     &PrioritySpeaker {
                         active: want.active,
@@ -670,7 +676,8 @@ pub async fn media_control(cm: &ConnManager, mut want: MediaControlSaved) -> Res
                 .await
                 .map_err(|e| e.to_string()),
             MSG_WHISPER_SET => cm
-                .write(
+                .write_on(
+                    snap.epoch,
                     MSG_WHISPER_SET,
                     &WhisperSet {
                         unique_ids: want.unique_ids,
@@ -682,7 +689,8 @@ pub async fn media_control(cm: &ConnManager, mut want: MediaControlSaved) -> Res
                 .await
                 .map_err(|e| e.to_string()),
             MSG_SCREEN_SHARE => cm
-                .write(
+                .write_on(
+                    snap.epoch,
                     MSG_SCREEN_SHARE,
                     &ScreenShare {
                         active: want.active,
@@ -693,7 +701,8 @@ pub async fn media_control(cm: &ConnManager, mut want: MediaControlSaved) -> Res
                 .await
                 .map_err(|e| e.to_string()),
             MSG_VIDEO_QUALITY => cm
-                .write(
+                .write_on(
+                    snap.epoch,
                     MSG_VIDEO_QUALITY,
                     &VideoQuality {
                         quality: want.quality,
@@ -710,14 +719,15 @@ pub async fn media_control(cm: &ConnManager, mut want: MediaControlSaved) -> Res
         };
     }
 
-    want.client_id = cm.client_id_snapshot();
+    want.client_id = snap.client_id;
     if want.client_id.is_empty() {
         return Err("not authenticated".to_owned());
     }
     let timeout = Duration::from_secs(10);
     let frame = match want.operation {
         MSG_PRIORITY_SPEAKER => {
-            cm.request(
+            cm.request_on(
+                snap.epoch,
                 MSG_PRIORITY_SPEAKER,
                 MSG_MEDIA_CONTROL_SAVED,
                 &PrioritySpeaker {
@@ -729,7 +739,8 @@ pub async fn media_control(cm: &ConnManager, mut want: MediaControlSaved) -> Res
             .await
         }
         MSG_WHISPER_SET => {
-            cm.request(
+            cm.request_on(
+                snap.epoch,
                 MSG_WHISPER_SET,
                 MSG_MEDIA_CONTROL_SAVED,
                 &WhisperSet {
@@ -743,7 +754,8 @@ pub async fn media_control(cm: &ConnManager, mut want: MediaControlSaved) -> Res
             .await
         }
         MSG_SCREEN_SHARE => {
-            cm.request(
+            cm.request_on(
+                snap.epoch,
                 MSG_SCREEN_SHARE,
                 MSG_MEDIA_CONTROL_SAVED,
                 &ScreenShare {
@@ -756,7 +768,8 @@ pub async fn media_control(cm: &ConnManager, mut want: MediaControlSaved) -> Res
             .await
         }
         MSG_VIDEO_QUALITY => {
-            cm.request(
+            cm.request_on(
+                snap.epoch,
                 MSG_VIDEO_QUALITY,
                 MSG_MEDIA_CONTROL_SAVED,
                 &VideoQuality {
@@ -944,9 +957,9 @@ struct RosterEventDataWire {
     #[serde(default)]
     channel_id: Option<i64>,
     #[serde(default)]
-    status: String,
+    status: Option<String>,
     #[serde(default)]
-    media_device: String,
+    media_device: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1044,6 +1057,12 @@ impl MediaRoster {
                 if let Some(uid) = d.unique_id {
                     entry.unique_id = uid;
                 }
+                if let Some(status) = d.status {
+                    entry.status = status;
+                }
+                if let Some(device) = d.media_device {
+                    entry.device = device;
+                }
                 entry.channel = channel;
                 self.entries.insert(d.client_id, entry);
             }
@@ -1064,12 +1083,12 @@ impl MediaRoster {
             }
             "status_changed" => {
                 if let Some(entry) = self.entries.get_mut(&d.client_id) {
-                    entry.status = d.status;
+                    entry.status = d.status.unwrap_or_default();
                 }
             }
             "media_device_changed" => {
                 if let Some(entry) = self.entries.get_mut(&d.client_id) {
-                    entry.device = d.media_device;
+                    entry.device = d.media_device.unwrap_or_default();
                 }
             }
             _ => {}

@@ -417,6 +417,53 @@ async fn dial_pinned_quic(
     finish_dial_attempt(res, &state)
 }
 
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.take()
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let handle = self
+            .0
+            .as_mut()
+            .expect("AbortOnDrop polled after completion or take");
+        match Pin::new(handle).poll(cx) {
+            std::task::Poll::Ready(out) => {
+                self.0 = None;
+                std::task::Poll::Ready(out)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Dials a secured control transport, racing QUIC (given `quic_head_start`)
 /// against TCP/TLS 1.3 (`dialPinned` in `client/conn_quic.go`).
 ///
@@ -439,10 +486,9 @@ pub async fn dial_pinned(
     let addr_q = addr.to_owned();
     let canonical_q = canonical_addr.to_owned();
     let ks_q = known_servers.clone();
-    let mut quic_task =
-        tokio::spawn(
-            async move { dial_pinned_quic(quic.as_ref(), &addr_q, ks_q, &canonical_q).await },
-        );
+    let mut quic_task = AbortOnDrop::new(tokio::spawn(async move {
+        dial_pinned_quic(quic.as_ref(), &addr_q, ks_q, &canonical_q).await
+    }));
 
     // Give QUIC a head start before launching TCP/TLS.
     tokio::select! {
@@ -458,10 +504,9 @@ pub async fn dial_pinned(
     let addr_t = addr.to_owned();
     let canonical_t = canonical_addr.to_owned();
     let ks_t = known_servers;
-    let mut tcp_task =
-        tokio::spawn(
-            async move { dial_pinned_tcp(&addr_t, ks_t, &canonical_t, dial_timeout).await },
-        );
+    let mut tcp_task = AbortOnDrop::new(tokio::spawn(async move {
+        dial_pinned_tcp(&addr_t, ks_t, &canonical_t, dial_timeout).await
+    }));
 
     tokio::select! {
         res = &mut quic_task => {
@@ -482,17 +527,24 @@ pub async fn dial_pinned(
             if !tcp_res.is_final() {
                 // TCP failed for an ordinary reason: allow an almost-finished
                 // QUIC handshake up to 1s to win.
-                if let Ok(Ok(q)) = tokio::time::timeout(Duration::from_secs(1), &mut quic_task).await
-                    && q.is_final()
-                {
-                    return q;
+                match tokio::time::timeout(Duration::from_secs(1), &mut quic_task).await {
+                    Ok(Ok(q)) if q.is_final() => return q,
+                    Ok(_) => return tcp_res,
+                    Err(_) => {}
                 }
             }
-            // Give a losing QUIC attempt up to 2s to finish and drop cleanly,
-            // matching Go's pre-auth slot cleanup grace window.
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(2), quic_task).await;
-            });
+            // Give a still-pending losing QUIC attempt up to 2s to finish and
+            // drop cleanly, then abort it so pre-auth slots never leak.
+            if let Some(mut handle) = quic_task.take() {
+                tokio::spawn(async move {
+                    if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                        .await
+                        .is_err()
+                    {
+                        handle.abort();
+                    }
+                });
+            }
             tcp_res
         }
     }
@@ -683,13 +735,15 @@ impl ConnectionBenchmarkManager {
         let runner = Arc::clone(&self.runner);
         let timeout = self.timeout;
         let run_id = id.clone();
+        let watch_cm = Arc::downgrade(&cm);
+        drop(cm);
 
         tokio::spawn(async move {
             // Watch the original connection's epoch and cancel immediately if
             // it disconnects or reconnects.
             let watch_cancel = cancel_tx.clone();
             let mut watch_stop = cancel_rx.clone();
-            let watch_cm = Arc::downgrade(&cm);
+            let watcher_cm = watch_cm.clone();
             let watcher = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(200));
                 tick.tick().await;
@@ -698,7 +752,7 @@ impl ConnectionBenchmarkManager {
                         biased;
                         _ = wait_cancelled(&mut watch_stop) => return,
                         _ = tick.tick() => {
-                            let still_owned = watch_cm
+                            let still_owned = watcher_cm
                                 .upgrade()
                                 .is_some_and(|m| m.is_epoch_active(epoch));
                             if !still_owned {
@@ -727,6 +781,7 @@ impl ConnectionBenchmarkManager {
             let was_cancelled = *cancel_rx.borrow();
             let _ = cancel_tx.send(true);
             let _ = watcher.await;
+            let epoch_still_active = watch_cm.upgrade().is_some_and(|c| c.is_epoch_active(epoch));
 
             let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
             if st.status.id != run_id {
@@ -739,7 +794,7 @@ impl ConnectionBenchmarkManager {
                     st.status.phase = "failed".to_owned();
                     st.status.error = "The connection test timed out.".to_owned();
                 }
-                Ok(_) if was_cancelled => {
+                Ok(_) if was_cancelled || !epoch_still_active => {
                     st.status.phase = "cancelled".to_owned();
                 }
                 Ok(Err(_)) => {

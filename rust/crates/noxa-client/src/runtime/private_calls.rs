@@ -2,7 +2,7 @@
 //! participant key binding, and call signal pacing (port of
 //! `client/private_calls.go`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use noxa_e2ee::parse_key_record;
 use noxa_netproto::{
@@ -437,8 +437,17 @@ pub async fn send_private_call_description(
 
     let plain = Zeroizing::new(serde_json::to_string(&description).map_err(|e| e.to_string())?);
     let sealed = seal_dm(&plain, &peer_pub, &own_priv)?;
-    cm.pace_call_signal().await;
-    private_call_request(
+    // Serialize pacing across the actual request send so queued callers waiting
+    // behind a slow MSG_CALL_RESULT cannot burst above the 32/s server budget.
+    let mut next_slot = cm.call_signal_pace_lock().await;
+    if let Some(deadline) = *next_slot {
+        let now = Instant::now();
+        if deadline > now {
+            tokio::time::sleep(deadline - now).await;
+        }
+    }
+    *next_slot = Some(Instant::now() + CALL_SIGNAL_SPACING);
+    let res = private_call_request(
         cm,
         CallRequest {
             action: "signal".to_owned(),
@@ -449,7 +458,9 @@ pub async fn send_private_call_description(
         },
     )
     .await
-    .map(|_| ())
+    .map(|_| ());
+    *next_slot = Some(Instant::now() + CALL_SIGNAL_SPACING);
+    res
 }
 
 /// Answers a peer's native screen sub-connection (`SendPrivateCallScreenReplyForTab`).

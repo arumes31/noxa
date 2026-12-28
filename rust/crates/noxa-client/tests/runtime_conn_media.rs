@@ -24,21 +24,23 @@ use noxa_netproto::{
     ClientRemoved, Error as ProtoError, Frame, Goodbye, IceServer, IngressShieldSet,
     IngressShieldStatus, JoinChannel, KeyPublish, KickClient, MSG_AUDIO_STATE_SAVED,
     MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MSG_AUTH_SIGNATURE, MSG_AUTHENTICATE, MSG_AVATAR_DATA,
-    MSG_AVATAR_GET, MSG_CALL_REQUEST, MSG_CALL_RESULT, MSG_CHANNEL_JOINED, MSG_CHANNEL_KEY,
-    MSG_CHAT_KEY_BUNDLE, MSG_CHAT_SEND, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE,
-    MSG_CLIENT_MOVED, MSG_CLIENT_REMOVED, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ERROR,
-    MSG_FILE_LINK_RESPONSE, MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_GOODBYE, MSG_HANDOVER_COMMIT,
-    MSG_INGRESS_SHIELD, MSG_INGRESS_SHIELD_RESULT, MSG_JOIN_CHANNEL, MSG_KEY_PUBLISH,
-    MSG_KEY_RESPONSE, MSG_MEDIA_CONTROL_SAVED, MSG_MEDIA_LIMITS_CHANGED, MSG_MEDIA_LIMITS_SAVED,
+    MSG_AVATAR_GET, MSG_CALL_REQUEST, MSG_CALL_RESULT, MSG_CHANNEL_INVITE_REQUEST,
+    MSG_CHANNEL_INVITE_RESULT, MSG_CHANNEL_JOINED, MSG_CHANNEL_KEY, MSG_CHAT_KEY_BUNDLE,
+    MSG_CHAT_SEND, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE, MSG_CLIENT_MOVED,
+    MSG_CLIENT_REMOVED, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ERROR, MSG_FILE_LINK_RESPONSE,
+    MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_GOODBYE, MSG_HANDOVER_COMMIT, MSG_INGRESS_SHIELD,
+    MSG_INGRESS_SHIELD_RESULT, MSG_JOIN_CHANNEL, MSG_KEY_PUBLISH, MSG_KEY_RESPONSE,
+    MSG_MEDIA_CONTROL_SAVED, MSG_MEDIA_LIMITS_CHANGED, MSG_MEDIA_LIMITS_SAVED,
     MSG_MEDIA_LIMITS_SET, MSG_PING, MSG_PONG, MSG_POSITION_UPDATE, MSG_POW_CHALLENGE,
-    MSG_PRIORITY_SPEAKER, MSG_RELAY_RESPONSE, MSG_SCREEN_SHARE, MSG_SERVER_CONFIG_QUERY,
-    MSG_SERVER_CONFIG_RESPONSE, MSG_SERVER_INFO_QUERY, MSG_SERVER_INFO_RESPONSE,
+    MSG_PRIORITY_SPEAKER, MSG_RELAY_RESPONSE, MSG_ROLE_CHANNEL_CHANGE, MSG_SCREEN_SHARE,
+    MSG_SERVER_CONFIG_QUERY, MSG_SERVER_CONFIG_RESPONSE, MSG_SERVER_CONFIG_SET,
+    MSG_SERVER_INFO_QUERY, MSG_SERVER_INFO_RESPONSE, MSG_SERVER_RULES, MSG_SET_STATUS,
     MSG_SPOKEN_NAME_DATA, MSG_SPOKEN_NAME_GET, MSG_STATUS_SAVED, MSG_VIDEO_QUALITY,
     MSG_VIDEO_STREAM_CONTROL, MSG_VIDEO_STREAM_RESULT, MSG_VOICE_QUEUE_RESULT, MSG_VOICE_TELEMETRY,
     MSG_WEBHOOK_REQUEST, MSG_WEBHOOK_RESULT, MSG_WHISPER_SET, MediaControlSaved, MediaLimits,
     MediaLimitsChanged, MediaLimitsSaved, MessageType, MoveClient, POW_ALGORITHM, Ping, Pong,
-    PowChallenge, RelayRequest, RelayResponse, ServerConfig, ServerInfoQuery, SetStatus,
-    SpokenNameData, SpokenNameGet, StatusSaved, VideoSenderDiagnostics, VideoStream,
+    PowChallenge, RelayRequest, RelayResponse, ServerConfig, ServerInfoQuery, ServerRules,
+    SetStatus, SpokenNameData, SpokenNameGet, StatusSaved, VideoSenderDiagnostics, VideoStream,
     VideoStreamControl, VideoStreamDiagnostics, VideoStreamResult, VoiceQueueRequest,
     VoiceQueueResult, VoiceReceiverDiagnostics, VoiceTelemetry, decode, encode, pow_solution_valid,
 };
@@ -879,6 +881,40 @@ async fn request_correlation_origin_errors_drain_and_redaction() {
     let pong = read_frame_async(&mut server).await.unwrap();
     assert_eq!(MessageType(pong.msg_type), MSG_PONG);
 
+    // Issue a second MSG_AVATAR_GET after drain to prove the abandoned slot was cleared.
+    let cm_after_drain = Arc::clone(&cm);
+    let second_req = tokio::spawn(async move {
+        cm_after_drain
+            .request(
+                MSG_AVATAR_GET,
+                MSG_AVATAR_DATA,
+                &AvatarGet::default(),
+                Duration::from_secs(2),
+            )
+            .await
+    });
+    let f_second = read_frame_async(&mut server).await.unwrap();
+    assert_eq!(MessageType(f_second.msg_type), MSG_AVATAR_GET);
+    write_frame_async(
+        &mut server,
+        &encode(
+            MSG_AVATAR_DATA,
+            &AvatarData {
+                unique_id: "new".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let second_frame = second_req
+        .await
+        .unwrap()
+        .expect("second avatar get succeeds");
+    let second_avatar = decode::<AvatarData>(Some(&second_frame)).unwrap();
+    assert_eq!(second_avatar.unique_id, "new");
+
     // Stale epoch dispatch_from is ignored.
     cm.dispatch_from(
         epoch.wrapping_add(99),
@@ -915,7 +951,7 @@ async fn request_correlation_origin_errors_drain_and_redaction() {
     assert!(!cm.connected());
     assert_eq!(sink.count("disconnected"), 1);
 
-    // Verify redaction of all 14 sensitive frame types + UTF-8-safe truncation > 4000 bytes.
+    // Verify redaction of all 17 sensitive frame types + UTF-8-safe truncation > 4000 bytes.
     let redact_sink = RecordingSink::new();
     let cm_r = ConnManager::new(ConnConfig {
         sink: Some(redact_sink.clone()),
@@ -927,6 +963,9 @@ async fn request_correlation_origin_errors_drain_and_redaction() {
         MSG_AUTH_RESPONSE,
         MSG_AUTH_SIGNATURE,
         MSG_JOIN_CHANNEL,
+        MSG_ROLE_CHANNEL_CHANGE,
+        MSG_CHANNEL_INVITE_REQUEST,
+        MSG_CHANNEL_INVITE_RESULT,
         MSG_RELAY_RESPONSE,
         MSG_DEVICE_REQUEST,
         MSG_DEVICE_RESULT,
@@ -2247,4 +2286,616 @@ async fn private_calls_authentication_subconnections_key_binding_and_stop() {
 
     // Ensure json! macro stays used/clean
     let _ = json!({"ok": true});
+}
+
+// --- 13. Pre-merge Review Regression Tests ---
+
+#[tokio::test]
+async fn atomic_session_install_before_reader_start_no_race() {
+    let dir = temp_dir("atomic-install");
+    let (acceptor, _fp) = spawn_tls_server_cert(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let (pong_tx, pong_rx) = tokio::sync::oneshot::channel();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let _auth = read_frame_async(&mut tls).await.unwrap();
+        let resp = AuthResponse {
+            ok: true,
+            client_id: "c-atomic".to_owned(),
+            unique_id: "u-atomic".to_owned(),
+            authorization_model: AUTHORIZATION_MODEL_ROLES_V1.to_owned(),
+            capabilities: vec![CAPABILITY_FAST_HEARTBEAT.to_owned()],
+            media_limits: Some(MediaLimits {
+                video_max_bitrate: 4_000_000,
+                video_max_width: 1920,
+                video_max_height: 1080,
+            }),
+            media_limits_revision: 10,
+            ..Default::default()
+        };
+        write_frame_async(&mut tls, &encode(MSG_AUTH_RESPONSE, &resp).unwrap())
+            .await
+            .unwrap();
+        let _kp = read_frame_async(&mut tls).await.unwrap();
+        // Immediately push an older media-limits revision (5 <= 10) right after KeyPublish.
+        // Because session state is populated atomically BEFORE the reader spawns, rev 5 MUST be ignored.
+        write_frame_async(
+            &mut tls,
+            &encode(
+                MSG_MEDIA_LIMITS_CHANGED,
+                &MediaLimitsChanged {
+                    limits: MediaLimits {
+                        video_max_bitrate: 500_000,
+                        video_max_width: 640,
+                        video_max_height: 360,
+                    },
+                    revision: 5,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        // Barrier ping so we know reader processed the frame.
+        write_frame_async(&mut tls, &encode(MSG_PING, &Ping).unwrap())
+            .await
+            .unwrap();
+        let pong = read_frame_async(&mut tls).await.unwrap();
+        assert_eq!(MessageType(pong.msg_type), MSG_PONG);
+        let _ = pong_tx.send(());
+        let _ = read_frame_async(&mut tls).await;
+    });
+
+    let sink = RecordingSink::new();
+    let cm = ConnManager::new(ConnConfig {
+        sink: Some(sink.clone()),
+        identity: Some(Identity::generate("Atomic").unwrap()),
+        heartbeat_interval: Duration::ZERO,
+        ..Default::default()
+    });
+    cm.connect_named(ConnectCredentials {
+        addr,
+        nickname: "Atomic".to_owned(),
+        ..Default::default()
+    })
+    .await
+    .expect("connect");
+
+    tokio::time::timeout(Duration::from_secs(5), pong_rx)
+        .await
+        .expect("barrier pong timeout")
+        .expect("barrier pong");
+    assert_eq!(cm.media_limits_snapshot().video_max_bitrate, 4_000_000);
+    assert_eq!(sink.count("media_limits_changed"), 0);
+    cm.disconnect().await;
+    srv.await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn deliberate_disconnect_does_not_emit_disconnected_when_peer_closes_on_goodbye() {
+    let sink = RecordingSink::new();
+    let cm = ConnManager::new(ConnConfig {
+        sink: Some(sink.clone()),
+        heartbeat_interval: Duration::ZERO,
+        ..Default::default()
+    });
+    let (_ep, mut server) = attach_duplex(&cm);
+    let srv = tokio::spawn(async move {
+        let f = read_frame_async(&mut server).await.unwrap();
+        assert_eq!(MessageType(f.msg_type), MSG_GOODBYE);
+        // Immediately close socket upon receiving Goodbye.
+        drop(server);
+    });
+
+    cm.disconnect().await;
+    srv.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!cm.connected());
+    assert_eq!(sink.count("disconnected"), 0);
+}
+
+#[tokio::test]
+async fn request_future_cancellation_drains_read_and_terminates_mutation() {
+    // Part A: cancelling a drainable request abandons & drains it without closing the connection.
+    let sink_a = RecordingSink::new();
+    let cm_a = ConnManager::new(ConnConfig {
+        sink: Some(sink_a.clone()),
+        heartbeat_interval: Duration::ZERO,
+        request_drain_timeout: Duration::from_secs(2),
+        ..Default::default()
+    });
+    let (_ep_a, mut server_a) = attach_duplex(&cm_a);
+
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let (release_late_tx, release_late_rx) = tokio::sync::oneshot::channel();
+    let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
+    let srv_a = tokio::spawn(async move {
+        let f1 = read_frame_async(&mut server_a).await.unwrap();
+        assert_eq!(MessageType(f1.msg_type), MSG_AVATAR_GET);
+        let _ = seen_tx.send(());
+        // Wait until caller verified PendingRequestExists, then send late reply + barrier.
+        let _ = release_late_rx.await;
+        write_frame_async(
+            &mut server_a,
+            &encode(
+                MSG_AVATAR_DATA,
+                &AvatarData {
+                    unique_id: "late".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        write_frame_async(&mut server_a, &encode(MSG_PING, &Ping).unwrap())
+            .await
+            .unwrap();
+        let pong = read_frame_async(&mut server_a).await.unwrap();
+        assert_eq!(MessageType(pong.msg_type), MSG_PONG);
+        let _ = drained_tx.send(());
+
+        let f2 = read_frame_async(&mut server_a).await.unwrap();
+        assert_eq!(MessageType(f2.msg_type), MSG_AVATAR_GET);
+        write_frame_async(
+            &mut server_a,
+            &encode(
+                MSG_AVATAR_DATA,
+                &AvatarData {
+                    unique_id: "fresh".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    });
+
+    {
+        let avatar_req = AvatarGet::default();
+        let mut req_fut = Box::pin(cm_a.request(
+            MSG_AVATAR_GET,
+            MSG_AVATAR_DATA,
+            &avatar_req,
+            Duration::from_secs(5),
+        ));
+        tokio::select! {
+            _ = &mut req_fut => panic!("request should still be pending"),
+            _ = seen_rx => {}
+        }
+        // Dropping req_fut here cancels it after the frame was sent!
+    }
+    assert!(cm_a.connected());
+    assert_eq!(sink_a.count("disconnected"), 0);
+    // Immediate retry sees abandoned slot still draining.
+    let immediate = cm_a
+        .request(
+            MSG_AVATAR_GET,
+            MSG_AVATAR_DATA,
+            &AvatarGet::default(),
+            Duration::from_millis(50),
+        )
+        .await;
+    assert!(matches!(immediate, Err(ConnError::PendingRequestExists(_))));
+
+    // Release server to send late reply + barrier, then subsequent request succeeds.
+    let _ = release_late_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), drained_rx)
+        .await
+        .expect("drain barrier timeout")
+        .expect("drain barrier");
+    let fresh = cm_a
+        .request(
+            MSG_AVATAR_GET,
+            MSG_AVATAR_DATA,
+            &AvatarGet::default(),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("fresh avatar request after cancelled drain");
+    assert_eq!(
+        decode::<AvatarData>(Some(&fresh)).unwrap().unique_id,
+        "fresh"
+    );
+    srv_a.await.unwrap();
+    cm_a.disconnect().await;
+
+    // Part B: cancelling a non-drainable mutation terminates the epoch immediately.
+    let sink_b = RecordingSink::new();
+    let cm_b = ConnManager::new(ConnConfig {
+        sink: Some(sink_b.clone()),
+        heartbeat_interval: Duration::ZERO,
+        ..Default::default()
+    });
+    let (_ep_b, mut server_b) = attach_duplex(&cm_b);
+    let (mut_seen_tx, mut_seen_rx) = tokio::sync::oneshot::channel();
+    let srv_b = tokio::spawn(async move {
+        let f = read_frame_async(&mut server_b).await.unwrap();
+        assert_eq!(MessageType(f.msg_type), MSG_SERVER_CONFIG_SET);
+        let _ = mut_seen_tx.send(());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    {
+        let cfg_req = ServerConfig::default();
+        let mut req_fut = Box::pin(cm_b.request(
+            MSG_SERVER_CONFIG_SET,
+            MSG_SERVER_CONFIG_RESPONSE,
+            &cfg_req,
+            Duration::from_secs(5),
+        ));
+        tokio::select! {
+            _ = &mut req_fut => panic!("mutation should still be pending"),
+            _ = mut_seen_rx => {}
+        }
+        // Drop cancels non-drainable request -> must terminate epoch.
+    }
+    assert!(!cm_b.connected());
+    assert_eq!(sink_b.count("disconnected"), 1);
+    srv_b.abort();
+}
+
+struct DelayedNonFinalQuicDialer(Duration);
+
+impl QuicDialer for DelayedNonFinalQuicDialer {
+    fn dial_quic<'a>(
+        &'a self,
+        _addr: &'a str,
+        _tls_config: rustls::ClientConfig,
+        _state: Arc<Mutex<TofuHandshakeState>>,
+    ) -> BoxFuture<'a, Result<DialedStream, ConnError>> {
+        let delay = self.0;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Err(ConnError::Transport("quic unreachable".to_owned()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn dial_pinned_quic_fast_non_final_failure_does_not_double_poll() {
+    // Listener accepts and immediately drops so TCP/TLS fails fast (non-final).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let srv = tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await {
+            drop(tcp);
+        }
+    });
+
+    // QUIC takes 40ms (> 5ms head start) and returns a non-final error inside the 1s grace window.
+    let quic: Arc<dyn QuicDialer> = Arc::new(DelayedNonFinalQuicDialer(Duration::from_millis(40)));
+    let res = dial_pinned(
+        &addr,
+        None,
+        &addr,
+        true,
+        Duration::from_millis(5),
+        Duration::from_secs(2),
+        Some(quic),
+    )
+    .await;
+    assert!(res.stream.is_none());
+    assert!(res.err.is_some());
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_token_scoping_across_servers_and_accounts() {
+    let dir = temp_dir("resume-scope");
+    let (acceptor_a, _fp_a) = spawn_tls_server_cert(&dir);
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap().to_string();
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap().to_string();
+
+    let seen_b = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_b_srv = Arc::clone(&seen_b);
+    let acceptor_b = acceptor_a.clone();
+    let srv_b = tokio::spawn(async move {
+        // Server B expects 2 connections:
+        // 1) no matching scoped token -> empty resume_token
+        // 2) explicit caller-supplied auth_msg.resume_token preserved
+        for _ in 0..2 {
+            let (tcp, _) = listener_b.accept().await.unwrap();
+            let mut tls = acceptor_b.accept(tcp).await.unwrap();
+            let f = read_frame_async(&mut tls).await.unwrap();
+            let auth = decode::<Authenticate>(Some(&f)).unwrap();
+            seen_b_srv.lock().unwrap().push(auth.resume_token);
+            let resp = AuthResponse {
+                ok: false,
+                reason: "denied".to_owned(),
+                ..Default::default()
+            };
+            let _ = write_frame_async(&mut tls, &encode(MSG_AUTH_RESPONSE, &resp).unwrap()).await;
+        }
+    });
+
+    let seen_a = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_a_srv = Arc::clone(&seen_a);
+    let srv_a = tokio::spawn(async move {
+        // Server A handles 2 connections: bob (wrong account) and alice (matching account).
+        for _ in 0..2 {
+            let (tcp, _) = listener_a.accept().await.unwrap();
+            let mut tls = acceptor_a.accept(tcp).await.unwrap();
+            let f = read_frame_async(&mut tls).await.unwrap();
+            let auth = decode::<Authenticate>(Some(&f)).unwrap();
+            seen_a_srv.lock().unwrap().push(auth.resume_token);
+            let resp = AuthResponse {
+                ok: false,
+                reason: "denied".to_owned(),
+                ..Default::default()
+            };
+            let _ = write_frame_async(&mut tls, &encode(MSG_AUTH_RESPONSE, &resp).unwrap()).await;
+        }
+    });
+
+    let cm = ConnManager::new(ConnConfig {
+        identity: Some(Identity::generate("Scope").unwrap()),
+        heartbeat_interval: Duration::ZERO,
+        ..Default::default()
+    });
+    cm.set_resume_token(&addr_a, "alice", Zeroizing::new("secret-tok-a".to_owned()));
+    assert_eq!(*cm.resume_token_snapshot(), "secret-tok-a");
+
+    // 1. Connecting to Server B as alice must NOT leak Server A's token.
+    let _ = cm
+        .connect_with(
+            &addr_b,
+            &addr_b,
+            Authenticate {
+                username: "alice".to_owned(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+
+    // 2. Explicit caller-supplied resume_token is preserved when no scoped token matches.
+    let _ = cm
+        .connect_with(
+            &addr_b,
+            &addr_b,
+            Authenticate {
+                username: "alice".to_owned(),
+                resume_token: "explicit-caller-tok".to_owned(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+
+    // 3. Connecting to Server A as bob must NOT leak alice's token.
+    let _ = cm
+        .connect_with(
+            &addr_a,
+            &addr_a,
+            Authenticate {
+                username: "bob".to_owned(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+
+    // 4. Connecting to Server A as alice MUST reuse the scoped token.
+    let _ = cm
+        .connect_with(
+            &addr_a,
+            &addr_a,
+            Authenticate {
+                username: "alice".to_owned(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+
+    srv_b.await.unwrap();
+    srv_a.await.unwrap();
+    assert_eq!(
+        *seen_b.lock().unwrap(),
+        vec!["".to_owned(), "explicit-caller-tok".to_owned()]
+    );
+    assert_eq!(
+        *seen_a.lock().unwrap(),
+        vec!["".to_owned(), "secret-tok-a".to_owned()]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lobby_privacy_serializes_concurrent_toggles() {
+    let cm = ConnManager::new(ConnConfig {
+        heartbeat_interval: Duration::ZERO,
+        ..Default::default()
+    });
+    let (_ep, mut server) = attach_duplex(&cm);
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "c-lp",
+        "u-lp",
+        "d-lp",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities {
+            lobby_privacy: true,
+            ..Default::default()
+        },
+    );
+
+    let srv = tokio::spawn(async move {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let f = read_frame_async(&mut server).await.unwrap();
+            assert_eq!(MessageType(f.msg_type), MSG_SET_STATUS);
+            let req = decode::<SetStatus>(Some(&f)).unwrap();
+            let hidden = req.hide_lobby_presence.expect("hide_lobby_presence");
+            received.push(hidden);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            write_frame_async(
+                &mut server,
+                &encode(
+                    MSG_STATUS_SAVED,
+                    &StatusSaved {
+                        client_id: "c-lp".to_owned(),
+                        hide_lobby_presence: Some(hidden),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        received
+    });
+
+    // Launch two concurrent toggles; the dedicated lobby_privacy_mu must serialize
+    // the full snapshot -> request -> state-commit sequence cleanly.
+    let cm1 = Arc::clone(&cm);
+    let cm2 = Arc::clone(&cm);
+    let t1 = tokio::spawn(async move { apply_connection_lobby_privacy(&cm1, true).await });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let t2 = tokio::spawn(async move { apply_connection_lobby_privacy(&cm2, false).await });
+
+    t1.await.unwrap().expect("first toggle");
+    t2.await.unwrap().expect("second toggle");
+    let order = srv.await.unwrap();
+    assert_eq!(order, vec![true, false]);
+
+    // A redundant toggle to the already-applied value (`false`) must be a no-op (no frame sent).
+    apply_connection_lobby_privacy(&cm, false)
+        .await
+        .expect("idempotent false");
+    cm.disconnect().await;
+}
+
+#[test]
+fn media_roster_user_joined_installs_initial_media_device_and_status() {
+    let mut roster = MediaRoster::new();
+    roster.note_snapshot(
+        br#"{"root_channels":[{"id":7,"clients":[{"client_id":"self","unique_id":"u-self","media_device":"dev-self","status":"online","channel_id":7}]}]}"#,
+    );
+
+    // Visible newcomer announces media_device and status directly in user_joined.
+    roster.note_event(
+        r#"{"type":"user_joined","data":{"client_id":"c-new","unique_id":"u-new","channel_id":7,"status":"online","media_device":"dev-new"}}"#,
+    );
+    // Invisible newcomer announces media_device and status="invisible" directly in user_joined.
+    roster.note_event(
+        r#"{"type":"user_joined","data":{"client_id":"c-inv","unique_id":"u-inv","channel_id":7,"status":"invisible","media_device":"dev-inv"}}"#,
+    );
+
+    let ok_req = MediaKeyRequest {
+        kind: MEDIA_KEY_CONTROL_KIND.to_owned(),
+        scope: MediaControlScope {
+            scope_type: "channel-media".to_owned(),
+            id: "7".to_owned(),
+        },
+        principal: "u-new".to_owned(),
+        device: "dev-new".to_owned(),
+        ..Default::default()
+    };
+    assert!(
+        roster
+            .check_channel_media_key_target("self", "dev-self", &ok_req)
+            .is_ok()
+    );
+
+    let inv_req = MediaKeyRequest {
+        principal: "u-inv".to_owned(),
+        device: "dev-inv".to_owned(),
+        ..ok_req
+    };
+    assert!(
+        roster
+            .check_channel_media_key_target("self", "dev-self", &inv_req)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn rules_acceptance_republishes_signed_e2e_key_record() {
+    let sink = RecordingSink::new();
+    let id = Identity::generate("Rules").unwrap();
+    let uid = id.unique_id().unwrap();
+    let (expected_pub, _) = id.x25519().unwrap();
+    let cm = ConnManager::new(ConnConfig {
+        sink: Some(sink.clone()),
+        identity: Some(id),
+        heartbeat_interval: Duration::ZERO,
+        ..Default::default()
+    });
+    let (_ep, mut server) = attach_duplex(&cm);
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "c-rules",
+        &uid,
+        "dev-rules",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+    );
+
+    // 1. Rules prompt sets rules_pending (no KeyPublish yet).
+    write_frame_async(
+        &mut server,
+        &encode(
+            MSG_SERVER_RULES,
+            &ServerRules {
+                text: "Be respectful".to_owned(),
+                hash: "rules-v1".to_owned(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    // 2. Null payload must NOT clear rules_pending or publish a key.
+    write_frame_async(
+        &mut server,
+        &Frame::new(MSG_SERVER_RULES.raw(), b"null".to_vec()),
+    )
+    .await
+    .unwrap();
+    // 3. Acceptance ACK (empty text & hash) MUST republish the signed E2EE key record!
+    write_frame_async(
+        &mut server,
+        &encode(MSG_SERVER_RULES, &ServerRules::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let kp_frame = tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut server))
+        .await
+        .expect("key publish timeout")
+        .expect("key publish frame");
+    assert_eq!(MessageType(kp_frame.msg_type), MSG_KEY_PUBLISH);
+    let kp = decode::<KeyPublish>(Some(&kp_frame)).unwrap();
+    let parsed =
+        noxa_e2ee::parse_key_record(&kp.public_key, &uid).expect("valid signed key record");
+    assert_eq!(parsed.public_key(), expected_pub);
+    assert_eq!(sink.count("server_rules"), 3);
+    assert_eq!(sink.count("servererror"), 0);
+    cm.disconnect().await;
+}
+
+#[test]
+fn stream_diagnostic_exporter_recovers_from_poisoned_mutex() {
+    let exporter = Arc::new(StreamDiagnosticExporter::new());
+    let exp_clone = Arc::clone(&exporter);
+    let _ = std::thread::spawn(move || {
+        let _ = exp_clone.save_with(r#"{"ok":true}"#, || -> Result<Option<PathBuf>, String> {
+            panic!("simulated dialog panic");
+        });
+    })
+    .join();
+
+    // After a panic while holding the gate, subsequent exports recover instead of
+    // returning Busy permanently.
+    let outcome = exporter.save_with(r#"{"ok":true}"#, || Ok(None));
+    assert_eq!(outcome, SaveDiagnosticOutcome::Cancelled);
 }

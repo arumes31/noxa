@@ -68,8 +68,10 @@ impl StreamDiagnosticExporter {
     where
         F: FnOnce() -> Result<Option<PathBuf>, String>,
     {
-        let Ok(_guard) = self.gate.try_lock() else {
-            return SaveDiagnosticOutcome::Busy;
+        let _guard = match self.gate.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return SaveDiagnosticOutcome::Busy,
         };
         save_stream_diagnostics(contents, pick_path, |path, data| {
             write_private_file_atomic(path, data).map_err(|e| e.to_string())

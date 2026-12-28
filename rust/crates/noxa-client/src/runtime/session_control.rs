@@ -74,6 +74,7 @@ pub fn is_shield_read(send: MessageType, payload: &[u8]) -> bool {
 /// updating local state only after an explicit matching `StatusSaved` reply
 /// (`applyConnectionLobbyPrivacy`).
 pub async fn apply_connection_lobby_privacy(cm: &ConnManager, hidden: bool) -> Result<(), String> {
+    let _guard = cm.lobby_privacy_lock().await;
     let (connected, supported, applied, client_id, epoch) = cm.lobby_privacy_snapshot();
     if !connected || hidden == applied {
         return Ok(());
@@ -88,7 +89,8 @@ pub async fn apply_connection_lobby_privacy(cm: &ConnManager, hidden: bool) -> R
         ..Default::default()
     };
     let frame = cm
-        .request(
+        .request_on(
+            epoch,
             MSG_SET_STATUS,
             MSG_STATUS_SAVED,
             &req,
