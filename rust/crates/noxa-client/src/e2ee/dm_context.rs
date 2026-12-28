@@ -3,7 +3,8 @@
 //! `client/chat_dm_history.go` needed by DM changes, disappearing messages,
 //! and history copy).
 
-use std::fs;
+use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +35,12 @@ pub const DM_HISTORY_EXT: &str = ".vcxdm";
 
 /// Default search scan cap (`chatSearchDefaultMax`).
 pub const DM_SEARCH_DEFAULT_MAX: usize = 10_000;
+
+/// Maximum per-peer `.vcxdm` file size read during `peers()` enumeration (64 MiB).
+const MAX_DM_HISTORY_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum deduplicated `cleared_keys` tombstones retained per peer log.
+const MAX_CLEARED_KEYS: usize = 4096;
 
 /// Error returned when the tab, active identity, or activation generation
 /// changed since the caller captured a [`DmHistoryContext`]
@@ -305,7 +312,7 @@ impl DmHistoryStore {
         identity: &Identity,
         fence: Arc<DeletionFence>,
     ) -> Result<Self, String> {
-        let (public_key, _priv) = identity.x25519()?;
+        let public_key = identity.x25519_public()?;
         let key = dm_history_key(identity)?;
         Ok(Self {
             dir: dir.into(),
@@ -365,6 +372,9 @@ impl DmHistoryStore {
         }
         let path = self.path(&log.peer);
         let _flock = lock_state_dir(&self.dir, ".dmhistory.lock").map_err(|e| e.to_string())?;
+        if self.fence.is_deleted(&self.identity_key) {
+            return Err(ERR_IDENTITY_DELETED.to_owned());
+        }
         reject_existing_symlink(&path).map_err(|e| e.to_string())?;
         let raw = Zeroizing::new(serde_json::to_vec(&log).map_err(|e| e.to_string())?);
         let blob = seal_file(&raw, &self.key)?;
@@ -410,9 +420,19 @@ impl DmHistoryStore {
             if meta.is_symlink() || !meta.is_file() {
                 continue;
             }
-            let Ok(blob) = fs::read(self.dir.join(&file_name)) else {
+            let Ok(file) = root_dir.open(&file_name) else {
                 continue;
             };
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let limit = (MAX_DM_HISTORY_FILE_BYTES as u64).saturating_add(1);
+            let mut blob = Vec::new();
+            if file.take(limit).read_to_end(&mut blob).is_err()
+                || blob.len() > MAX_DM_HISTORY_FILE_BYTES
+            {
+                continue;
+            }
             let Ok(l) = self.open(&blob) else {
                 continue;
             };
@@ -505,14 +525,17 @@ impl DmHistoryStore {
         res
     }
 
-    /// Appends one message under `dm_mu`, deduplicating by `(client_msg_id,
-    /// is_self, protocol)` and applying any pending changes that arrived early
-    /// (`App.dmHistoryAppendWith`).
+    /// Appends one message under `dm_mu`, enforcing clear-history tombstones,
+    /// deduplicating by `(client_msg_id, is_self, protocol)`, and applying any
+    /// pending legacy changes that arrived early (`App.dmHistoryAppendWith`).
+    ///
+    /// Lock order: acquires `dm_mu` first, then briefly locks `pending`
+    /// (matching [`super::dm_changes::dm_history_apply_change_with`]).
     #[allow(clippy::too_many_arguments)]
     pub fn append_locked(
         &self,
         dm_mu: &Mutex<()>,
-        pending: &mut DmPendingChanges,
+        pending: &Mutex<DmPendingChanges>,
         peer: &str,
         nickname: &str,
         mut entry: DmEntry,
@@ -528,6 +551,7 @@ impl DmHistoryStore {
         if !nickname.is_empty() {
             l.nickname = nickname.to_owned();
         }
+        let explicit_sent_at = entry.sent_at > 0;
         if entry.seq == 0 {
             entry.seq = l.messages.last().map_or(1, |m| m.seq.saturating_add(1));
         }
@@ -535,6 +559,19 @@ impl DmHistoryStore {
             entry.sent_at = now_unix;
         }
         normalize_dm_encryption(&mut entry);
+        // Enforce clear-history tombstones so replayed cleared records do not
+        // return after a conversation clear.
+        if l.cleared_at > 0.0 {
+            if explicit_sent_at && (entry.sent_at as f64) <= l.cleared_at {
+                return Ok(());
+            }
+            if !entry.client_msg_id.is_empty() && !l.cleared_keys.is_empty() {
+                let semantic = ratchet_semantic_key(&entry.from_unique_id, &entry.client_msg_id);
+                if l.cleared_keys.iter().any(|k| k == &semantic) {
+                    return Ok(());
+                }
+            }
+        }
         if !entry.client_msg_id.is_empty()
             && l.messages.iter().any(|old| {
                 old.client_msg_id == entry.client_msg_id
@@ -544,11 +581,19 @@ impl DmHistoryStore {
         {
             return Ok(());
         }
-        let path_str = self.path(peer).to_string_lossy().into_owned();
-        let pending_list = pending.take(&path_str, &entry.client_msg_id, now_inst);
-        for change in pending_list {
-            if change.from == entry.from_unique_id {
-                apply_dm_change_entry(&mut entry, &change);
+        // Only legacy entries consume pending legacy changes; ratchet records
+        // are modified exclusively by authenticated noxa-olm-v1 edits/deletes.
+        if entry.protocol.is_empty() && !entry.client_msg_id.is_empty() {
+            let path_str = self.path(peer).to_string_lossy().into_owned();
+            let pending_list = pending.lock().unwrap_or_else(PoisonError::into_inner).take(
+                &path_str,
+                &entry.client_msg_id,
+                now_inst,
+            );
+            for change in pending_list {
+                if change.from == entry.from_unique_id {
+                    apply_dm_change_entry(&mut entry, &change);
+                }
             }
         }
         l.messages.push(entry);
@@ -566,12 +611,25 @@ impl DmHistoryStore {
         let cleared_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| (d.as_millis() as f64) / 1000.0);
-        let mut cleared_keys = l.cleared_keys;
+        let mut seen_keys: HashSet<String> = HashSet::with_capacity(l.cleared_keys.len());
+        let mut cleared_keys = Vec::with_capacity(l.cleared_keys.len());
+        for k in l.cleared_keys {
+            if seen_keys.insert(k.clone()) {
+                cleared_keys.push(k);
+            }
+        }
         for e in &l.messages {
             if e.protocol == RATCHET_PROTOCOL && ((e.sent_at.saturating_add(1)) as f64) > cleared_at
             {
-                cleared_keys.push(ratchet_semantic_key(&e.from_unique_id, &e.client_msg_id));
+                let key = ratchet_semantic_key(&e.from_unique_id, &e.client_msg_id);
+                if seen_keys.insert(key.clone()) {
+                    cleared_keys.push(key);
+                }
             }
+        }
+        if cleared_keys.len() > MAX_CLEARED_KEYS {
+            let excess = cleared_keys.len() - MAX_CLEARED_KEYS;
+            cleared_keys.drain(..excess);
         }
         let cleared = DmLog {
             peer: peer.to_owned(),
@@ -671,12 +729,13 @@ impl DmHistoryContextGuard {
         owner.identity_uid = identity.unique_id()?;
         let store = DmHistoryStore::for_identity(dir, &identity, Arc::clone(&self.fence))?;
 
-        let (active_id2, has_cm2, cm_matches_active2, activation_gen2, _id_gen2) =
+        let (active_id2, has_cm2, cm_matches_active2, activation_gen2, id_gen2) =
             host.tab_snapshot(tab_id);
         let still_valid = active_id2 == tab_id
             && has_cm2 == has_cm
             && cm_matches_active2 == cm_matches_active
-            && activation_gen2 == activation_gen;
+            && activation_gen2 == activation_gen
+            && id_gen2 == identity_gen;
         if !still_valid || expected.is_some_and(|exp| *exp != owner) {
             return Err(ERR_DM_HISTORY_CONTEXT_CHANGED.to_owned());
         }
@@ -717,10 +776,9 @@ impl DmHistoryContextGuard {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         store.append_locked(
             &self.dm_mu,
-            &mut pending,
+            &self.pending,
             peer,
             nickname,
             entry,

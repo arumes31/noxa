@@ -7,9 +7,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -29,9 +29,9 @@ use noxa_client::e2ee::{
     ERR_MEDIA_KEY_TARGET, FetchClaim, HistoryChunkEnv, LegacyDmReplay, MAX_ASYNC_DECRYPTS,
     MEDIA_KEY_CONTROL_KIND, MISSING_KEY_TEXT, MediaControlScope, MediaKeyDiag,
     MediaKeyFailureLimiter, MediaKeyRequest, MediaRosterEntry, OlmTrustExpectation,
-    OwnDeviceRevocations, PUB_KEY_CACHE_CAPACITY, PUB_KEY_CACHE_TTL, PeerConfirmationRegistry,
-    PeerKeyLookup, PubKeyCache, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT, RequestFailure,
-    RevocationNoticeTracker, ScopeDecryptWork, ScopeKeyStore, SignedRevocationPin,
+    OwnDeviceRevocations, OwnRevocationsStore, PUB_KEY_CACHE_CAPACITY, PUB_KEY_CACHE_TTL,
+    PeerConfirmationRegistry, PeerKeyLookup, PubKeyCache, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT,
+    RequestFailure, RevocationNoticeTracker, ScopeDecryptWork, ScopeKeyStore, SignedRevocationPin,
     SignedRevocationsStore, apply_device_revocations, apply_dm_change_entry,
     apply_ratchet_disappearing_entry, build_confirm_device_request, build_dm_copies,
     build_history_chunks, build_secure_webrtc_offer, call_media_target_allowed,
@@ -52,7 +52,7 @@ use noxa_client::e2ee::{
 };
 use noxa_client::ratchet::{RATCHET_PROTOCOL, RatchetControl, RatchetRecord};
 use noxa_client::{DeletionFence, Identity};
-use noxa_e2ee::sign_key_record;
+use noxa_e2ee::{parse_key_record, sign_key_record};
 use noxa_netproto::{
     CAPABILITY_MEDIA_E2EE, CallParticipant, CallRequest, CallResult, CallSession, ChannelKey,
     ChatBroadcast, ChatSend, DEVICE_ACTION_ENDORSE, DEVICE_ACTION_HISTORY_PUT,
@@ -62,7 +62,7 @@ use noxa_netproto::{
     Error as WireError, Frame, HISTORY_PROVENANCE_AUTHENTICATED, KeyResponse, LINK_STATE_APPROVED,
     LINK_STATE_PENDING, MAX_LISTED_REVOCATIONS, MEDIA_E2EE_VERSION, MSG_CHAT_SEND,
     MSG_DEVICE_EVENT, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_PUBLISH, MSG_KEY_REQUEST,
-    MSG_KEY_RESPONSE, MSG_SERVER_RULES, MessageType, ServerRules, WireDecode as _,
+    MSG_KEY_RESPONSE, MSG_SERVER_RULES, MessageType, ServerRules, WireDecode as _, WireEncode as _,
     decode_history_chunk, device_approval_transcript, device_key_claim_ref,
     device_key_claim_transcript, device_link_binding_transcript, device_revocation_transcript,
     encode as encode_frame, history_chunk_transcript, key_fingerprint, link_claim_transcript,
@@ -370,7 +370,7 @@ fn scope_key_store_monotonic_refusal_and_follower_replay() {
     // Follower queue preserves distinct plaintexts.
     let results = Arc::new(Mutex::new(Vec::new()));
     let r0 = Arc::clone(&results);
-    let (leader, queued, lwork) = store.queue_pull(
+    let (leader, queued, epoch, lwork) = store.queue_pull(
         7,
         3,
         ScopeDecryptWork {
@@ -383,7 +383,7 @@ fn scope_key_store_monotonic_refusal_and_follower_replay() {
         let r = Arc::clone(&results);
         let l = label.to_owned();
         let l2 = label.to_owned();
-        let (is_l, q, w) = store.queue_pull(
+        let (is_l, q, ep, w) = store.queue_pull(
             7,
             3,
             ScopeDecryptWork {
@@ -391,11 +391,12 @@ fn scope_key_store_monotonic_refusal_and_follower_replay() {
                 emit: Box::new(move |t| r.lock().unwrap().push(format!("{l2}:{t}"))),
             },
         );
-        assert!(!is_l && q && w.is_none());
+        assert!(!is_l && q && ep == epoch && w.is_none());
     }
     let lw = lwork.unwrap();
     let lt = (lw.resolve)();
-    let followers = store.finish_queued_pull(7, 3);
+    let (followers, still_current) = store.finish_queued_pull(7, 3, epoch);
+    assert!(still_current);
     (lw.emit)(lt);
     for f in followers {
         let t = (f.resolve)();
@@ -1647,28 +1648,28 @@ fn dm_identity_trust_tofu_confirmation_substitution_and_reset() {
 
     let initial = signed_record_for("peer", pub_x, &first);
     let replacement = signed_record_for("peer", pub_x, &second);
-    let (path, server) = store
+    let target = store
         .peer_pin_path(&me, "trust-test.invalid:9987", "peer")
         .unwrap();
 
     // First contact pins automatically.
     assert_eq!(
         store
-            .verify_peer_record_at("peer", &initial, false, &path, &server, None, || {})
+            .verify_peer_record_at("peer", &initial, false, &target, None, || {})
             .unwrap(),
         pub_x
     );
     // Replacement without prompt records pending & fails closed.
     assert_eq!(
         store
-            .verify_peer_record_at("peer", &replacement, false, &path, &server, None, || {})
+            .verify_peer_record_at("peer", &replacement, false, &target, None, || {})
             .unwrap_err(),
         ERR_DM_IDENTITY_CHANGED
     );
     // While pending, even the old identity is blocked.
     assert_eq!(
         store
-            .verify_peer_record_at("peer", &initial, false, &path, &server, None, || {})
+            .verify_peer_record_at("peer", &initial, false, &target, None, || {})
             .unwrap_err(),
         ERR_DM_IDENTITY_CHANGED
     );
@@ -1686,8 +1687,7 @@ fn dm_identity_trust_tofu_confirmation_substitution_and_reset() {
                 "peer",
                 &replacement,
                 true,
-                &path,
-                &server,
+                &target,
                 Some(&(confirmer as _)),
                 || {}
             )
@@ -1699,7 +1699,7 @@ fn dm_identity_trust_tofu_confirmation_substitution_and_reset() {
     // Retired key is refused; confirmed key stays usable; same-signer rotation succeeds.
     assert_eq!(
         store
-            .verify_peer_record_at("peer", &initial, false, &path, &server, None, || {})
+            .verify_peer_record_at("peer", &initial, false, &target, None, || {})
             .unwrap_err(),
         ERR_DM_IDENTITY_CHANGED
     );
@@ -1707,7 +1707,7 @@ fn dm_identity_trust_tofu_confirmation_substitution_and_reset() {
     let rotated = signed_record_for("peer", rotated_x, &second);
     assert_eq!(
         store
-            .verify_peer_record_at("peer", &rotated, false, &path, &server, None, || {})
+            .verify_peer_record_at("peer", &rotated, false, &target, None, || {})
             .unwrap(),
         rotated_x
     );
@@ -1741,37 +1741,39 @@ fn dm_identity_trust_tofu_confirmation_substitution_and_reset() {
     let key_uid = unique_id_from_public_key(&owner.public_key).unwrap();
     let genuine = signed_record_for(&key_uid, pub_x, &owner);
     let forged = signed_record_for(&key_uid, pub_x, &gen_identity("attacker"));
-    let (kpath, ksrv) = store
+    let ktarget = store
         .peer_pin_path(&me, "trust-test.invalid:9987", &key_uid)
         .unwrap();
     store
-        .verify_peer_record_at(&key_uid, &genuine, false, &kpath, &ksrv, None, || {})
+        .verify_peer_record_at(&key_uid, &genuine, false, &ktarget, None, || {})
         .unwrap();
     assert_eq!(
         store
-            .verify_peer_record_at(&key_uid, &forged, true, &kpath, &ksrv, None, || {})
+            .verify_peer_record_at(&key_uid, &forged, true, &ktarget, None, || {})
             .unwrap_err(),
         ERR_DM_IDENTITY_SUBSTITUTED
     );
     assert!(
         store
-            .verify_peer_record_at(&key_uid, &genuine, false, &kpath, &ksrv, None, || {})
+            .verify_peer_record_at(&key_uid, &genuine, false, &ktarget, None, || {})
             .is_ok()
     );
 
     // Corrupt pin fails closed.
-    fs::write(&path, b"corrupt").unwrap();
-    assert!(read_dm_pin(&path).is_err());
+    fs::write(&target.path, b"corrupt").unwrap();
+    assert!(read_dm_pin(&target.path).is_err());
 
     // PeerConfirmationRegistry requires native confirmation to trust.
     let reg = PeerConfirmationRegistry::new();
-    let (change, rx) = reg.open(ContactIdentityChange {
-        server: server.clone(),
-        contact: "peer".to_owned(),
-        old_fingerprint: "a".repeat(64),
-        new_fingerprint: "b".repeat(64),
-        ..Default::default()
-    });
+    let (change, rx) = reg
+        .open(ContactIdentityChange {
+            server: target.server.clone(),
+            contact: "peer".to_owned(),
+            old_fingerprint: "a".repeat(64),
+            new_fingerprint: "b".repeat(64),
+            ..Default::default()
+        })
+        .expect("registry open");
     assert!(
         reg.answer_with_native_check(&change.request_id, true, None)
             .is_err()
@@ -1795,12 +1797,12 @@ fn dm_binding_retries_only_stale_key_preserving_client_msg_id() {
     ctrl.update_state(|st| st.supports_dm_devices = false);
 
     // Pin initial key & cache it.
-    let (pin_path, pin_srv) = ctrl
+    let pin_target = ctrl
         .trust
         .peer_pin_path(&me, "chat.example.test:9987", "peer")
         .unwrap();
     ctrl.trust
-        .verify_peer_record_at("peer", &old_rec, false, &pin_path, &pin_srv, None, || {})
+        .verify_peer_record_at("peer", &old_rec, false, &pin_target, None, || {})
         .unwrap();
     ctrl.pub_keys
         .put_at("peer", old_pub, ctrl.pub_keys.epoch(), Some(&old_rec));
@@ -1963,7 +1965,7 @@ fn dm_context_changes_disappearing_and_history_copy() {
     store
         .append_locked(
             guard.dm_mutex(),
-            &mut pending.lock().unwrap(),
+            &pending,
             "bob",
             "Bob",
             DmEntry {
@@ -2016,7 +2018,7 @@ fn dm_context_changes_disappearing_and_history_copy() {
     store
         .append_locked(
             guard.dm_mutex(),
-            &mut pending.lock().unwrap(),
+            &pending,
             "bob",
             "Bob",
             DmEntry {
@@ -2322,14 +2324,903 @@ fn dm_identity_trust_and_history_reject_symlinks() {
         let fence = Arc::new(DeletionFence::new());
         let trust = DmTrustStore::new(&dir, Arc::clone(&fence));
         let me = gen_identity("me");
-        let (path, _srv) = trust
+        let pin_target = trust
             .peer_pin_path(&me, "sym.invalid:9987", "peer")
             .unwrap();
         let target = dir.join("outside.txt");
         fs::write(&target, b"secret").unwrap();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        symlink(&target, &path).unwrap();
-        assert!(read_dm_pin(&path).is_err());
+        fs::create_dir_all(pin_target.path.parent().unwrap()).unwrap();
+        symlink(&target, &pin_target.path).unwrap();
+        assert!(read_dm_pin(&pin_target.path).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+// --- Regression tests for Wave 7C-2 review fixes -----------------------------
+
+#[test]
+fn regression_dm_append_lock_order_ratchet_skip_and_cleared_tombstones() {
+    let dir = temp_dir("reg-dm-append");
+    let fence = Arc::new(DeletionFence::new());
+    let me = gen_identity("me");
+    let store = DmHistoryStore::for_identity(&dir, &me, Arc::clone(&fence)).unwrap();
+    let dm_mu = Arc::new(Mutex::new(()));
+    let pending = Arc::new(Mutex::new(DmPendingChanges::new()));
+    let now = Instant::now();
+
+    // 1. Pending legacy change MUST NOT touch a ratchet entry.
+    assert!(
+        !dm_history_apply_change_with(
+            &dm_mu,
+            &pending,
+            &store,
+            "bob",
+            DmChange {
+                action: DM_ACTION_DELETE.to_owned(),
+                reference: "ratchet-1".to_owned(),
+                from: "bob".to_owned(),
+                body: String::new(),
+                at: 100,
+            },
+            now,
+        )
+        .unwrap()
+    );
+    assert_eq!(pending.lock().unwrap().len(), 1);
+    store
+        .append_locked(
+            &dm_mu,
+            &pending,
+            "bob",
+            "Bob",
+            DmEntry {
+                from_unique_id: "bob".to_owned(),
+                body: "keep ratchet body".to_owned(),
+                sent_at: 1_700_000_010,
+                client_msg_id: "ratchet-1".to_owned(),
+                enc_verified: true,
+                enc_mode: "e2e".to_owned(),
+                protocol: RATCHET_PROTOCOL.to_owned(),
+                ..Default::default()
+            },
+            1_700_000_010,
+            now,
+        )
+        .unwrap();
+    let msgs = store.messages("bob").unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].body, "keep ratchet body");
+    assert!(!msgs[0].deleted);
+    assert_eq!(
+        pending.lock().unwrap().len(),
+        1,
+        "legacy pending change must not be consumed by a ratchet entry"
+    );
+
+    // 2. Clear-history tombstones block replayed past entries and future cleared_keys.
+    let far_future = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3600;
+    store
+        .append_locked(
+            &dm_mu,
+            &pending,
+            "bob",
+            "Bob",
+            DmEntry {
+                from_unique_id: "bob".to_owned(),
+                body: "clock ahead msg".to_owned(),
+                sent_at: far_future,
+                client_msg_id: "ahead-1".to_owned(),
+                enc_verified: true,
+                enc_mode: "e2e".to_owned(),
+                protocol: RATCHET_PROTOCOL.to_owned(),
+                ..Default::default()
+            },
+            far_future,
+            now,
+        )
+        .unwrap();
+    store.clear_locked(&dm_mu, "bob").unwrap();
+    // Replay old message (sent_at <= cleared_at): MUST be dropped.
+    store
+        .append_locked(
+            &dm_mu,
+            &pending,
+            "bob",
+            "Bob",
+            DmEntry {
+                from_unique_id: "bob".to_owned(),
+                body: "replayed old".to_owned(),
+                sent_at: 1_000,
+                client_msg_id: "old-1".to_owned(),
+                enc_verified: true,
+                enc_mode: "e2e".to_owned(),
+                ..Default::default()
+            },
+            1_000,
+            now,
+        )
+        .unwrap();
+    // Replay clock-ahead message (in cleared_keys): MUST be dropped.
+    store
+        .append_locked(
+            &dm_mu,
+            &pending,
+            "bob",
+            "Bob",
+            DmEntry {
+                from_unique_id: "bob".to_owned(),
+                body: "replayed ahead".to_owned(),
+                sent_at: far_future,
+                client_msg_id: "ahead-1".to_owned(),
+                enc_verified: true,
+                enc_mode: "e2e".to_owned(),
+                protocol: RATCHET_PROTOCOL.to_owned(),
+                ..Default::default()
+            },
+            far_future,
+            now,
+        )
+        .unwrap();
+    assert!(
+        store.messages("bob").unwrap().is_empty(),
+        "replayed cleared messages must not reappear"
+    );
+    // Brand-new message (sent_at: 0) immediately after clear MUST still land.
+    store
+        .append_locked(
+            &dm_mu,
+            &pending,
+            "bob",
+            "Bob",
+            DmEntry {
+                from_unique_id: "bob".to_owned(),
+                body: "brand new".to_owned(),
+                sent_at: 0,
+                client_msg_id: "fresh-1".to_owned(),
+                enc_verified: true,
+                enc_mode: "e2e".to_owned(),
+                ..Default::default()
+            },
+            far_future,
+            now,
+        )
+        .unwrap();
+    assert_eq!(store.messages("bob").unwrap().len(), 1);
+
+    // 3. Concurrent append_locked + dm_history_apply_change_with never deadlock (consistent lock order).
+    let s1 = store.clone();
+    let d1 = Arc::clone(&dm_mu);
+    let p1 = Arc::clone(&pending);
+    let t1 = thread::spawn(move || {
+        for i in 0..20 {
+            let _ = s1.append_locked(
+                &d1,
+                &p1,
+                "carol",
+                "Carol",
+                DmEntry {
+                    from_unique_id: "carol".to_owned(),
+                    body: format!("m-{i}"),
+                    sent_at: 0,
+                    client_msg_id: format!("c-{i}"),
+                    enc_verified: true,
+                    enc_mode: "e2e".to_owned(),
+                    ..Default::default()
+                },
+                1_700_000_000 + i,
+                Instant::now(),
+            );
+        }
+    });
+    let s2 = store.clone();
+    let d2 = Arc::clone(&dm_mu);
+    let p2 = Arc::clone(&pending);
+    let t2 = thread::spawn(move || {
+        for i in 0..20 {
+            let _ = dm_history_apply_change_with(
+                &d2,
+                &p2,
+                &s2,
+                "carol",
+                DmChange {
+                    action: DM_ACTION_EDIT.to_owned(),
+                    reference: format!("c-{i}"),
+                    from: "carol".to_owned(),
+                    body: format!("edited-{i}"),
+                    at: 1_700_000_100 + i,
+                },
+                Instant::now(),
+            );
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    // 4. DmHistoryContextGuard::capture checks id_gen2 == identity_gen.
+    struct FlakyGenHost {
+        dir: PathBuf,
+        id: Identity,
+        calls: AtomicUsize,
+    }
+    impl DmHistoryHost for FlakyGenHost {
+        fn dm_history_dir(&self) -> Result<PathBuf, String> {
+            Ok(self.dir.clone())
+        }
+        fn tab_snapshot(&self, tab_id: &str) -> (String, bool, bool, u64, u64) {
+            let id_gen = self.calls.fetch_add(1, Ordering::SeqCst) as u64;
+            (tab_id.to_owned(), true, true, 1, id_gen)
+        }
+        fn resolve_identity(&self, _tab_id: &str) -> Result<Identity, String> {
+            Ok(self.id.clone())
+        }
+    }
+    let guard = DmHistoryContextGuard::new(Arc::clone(&fence));
+    let host = FlakyGenHost {
+        dir: dir.clone(),
+        id: me,
+        calls: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        guard.context_for_tab(&host, "tab-1").unwrap_err(),
+        ERR_DM_HISTORY_CONTEXT_CHANGED
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_trust_on_confirmed_outside_lock_pin_target_fence_and_registry_cap() {
+    let dir = temp_dir("reg-trust");
+    let fence = Arc::new(DeletionFence::new());
+    let store = DmTrustStore::new(&dir, Arc::clone(&fence));
+    let me = gen_identity("me");
+    let v1 = gen_identity("v1");
+    let v2 = gen_identity("v2");
+    let (pub_x, _) = generate_keypair().unwrap();
+    let rec1 = signed_record_for("peer", pub_x, &v1);
+    let rec2 = signed_record_for("peer", pub_x, &v2);
+    let target = store
+        .peer_pin_path(&me, "trust.invalid:9987", "peer")
+        .unwrap();
+
+    store
+        .verify_peer_record_at("peer", &rec1, false, &target, None, || {})
+        .unwrap();
+    assert_eq!(
+        store
+            .verify_peer_record_at("peer", &rec2, false, &target, None, || {})
+            .unwrap_err(),
+        ERR_DM_IDENTITY_CHANGED
+    );
+
+    // on_confirmed must run ONCE and OUTSIDE trust_mu so calling back into
+    // store (ratchet_reset_pending / clear_ratchet_reset) does not deadlock.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let confirmer = Arc::new(|_: &str, _: &str, _: &str, _: &str| true);
+    store
+        .verify_peer_record_at(
+            "peer",
+            &rec2,
+            true,
+            &target,
+            Some(&(confirmer as _)),
+            || {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                let token = store
+                    .ratchet_reset_pending(&me, "trust.invalid:9987", "peer")
+                    .unwrap()
+                    .expect("ratchet reset token committed before on_confirmed");
+                store
+                    .clear_ratchet_reset(&me, "trust.invalid:9987", "peer", &token)
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // PinTarget deletion fence cannot be defeated even if captured before deletion
+    // (no evictable global owners map), and on_confirmed is NOT called on write_pin failure.
+    let v3 = gen_identity("v3");
+    let rec3 = signed_record_for("peer", pub_x, &v3);
+    assert_eq!(
+        store
+            .verify_peer_record_at("peer", &rec3, false, &target, None, || {})
+            .unwrap_err(),
+        ERR_DM_IDENTITY_CHANGED
+    );
+    fence.mark_deleted(&me.public_key);
+    let fail_calls = Arc::new(AtomicUsize::new(0));
+    let fc = Arc::clone(&fail_calls);
+    let confirmer2 = Arc::new(|_: &str, _: &str, _: &str, _: &str| true);
+    let err = store
+        .verify_peer_record_at(
+            "peer",
+            &rec3,
+            true,
+            &target,
+            Some(&(confirmer2 as _)),
+            || {
+                fc.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, noxa_client::identity_local_data::ERR_IDENTITY_DELETED);
+    assert_eq!(
+        fail_calls.load(Ordering::SeqCst),
+        0,
+        "on_confirmed must never fire when write_pin fails"
+    );
+
+    // PeerConfirmationRegistry rejects at capacity instead of clearing existing prompts.
+    let reg = PeerConfirmationRegistry::new();
+    let mut ids = Vec::new();
+    for i in 0..noxa_client::e2ee::MAX_PENDING_CONFIRMATIONS {
+        let (ch, _rx) = reg
+            .open(ContactIdentityChange {
+                server: "s".to_owned(),
+                contact: format!("u-{i}"),
+                old_fingerprint: "a".repeat(64),
+                new_fingerprint: "b".repeat(64),
+                ..Default::default()
+            })
+            .expect("under cap");
+        ids.push(ch.request_id);
+    }
+    assert!(
+        reg.open(ContactIdentityChange {
+            server: "s".to_owned(),
+            contact: "overflow".to_owned(),
+            old_fingerprint: "a".repeat(64),
+            new_fingerprint: "b".repeat(64),
+            ..Default::default()
+        })
+        .is_none(),
+        "overflow must be rejected without clearing existing prompts"
+    );
+    assert!(
+        reg.lookup(&ids[0]).is_some(),
+        "existing legitimate prompt must survive capacity rejection"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_scope_key_store_epoch_disconnect_and_dm_change_saturation() {
+    // 1. ScopeKeyStore epoch prevents old leader from stealing a new session's pull.
+    let store = ScopeKeyStore::new();
+    let (leader1, q1, epoch1, _w1) = store.queue_pull(
+        9,
+        1,
+        ScopeDecryptWork {
+            resolve: Box::new(|| "old".to_owned()),
+            emit: Box::new(|_| {}),
+        },
+    );
+    assert!(leader1 && q1);
+    store.clear();
+    let (leader2, q2, epoch2, _w2) = store.queue_pull(
+        9,
+        1,
+        ScopeDecryptWork {
+            resolve: Box::new(|| "new".to_owned()),
+            emit: Box::new(|_| {}),
+        },
+    );
+    assert!(leader2 && q2 && epoch2 != epoch1);
+    let (followers_old, still_current_old) = store.finish_queued_pull(9, 1, epoch1);
+    assert!(!still_current_old && followers_old.is_empty());
+    assert_eq!(
+        store.stats().2,
+        1,
+        "new session's in_flight pull must remain intact"
+    );
+    let (_, still_current_new) = store.finish_queued_pull(9, 1, epoch2);
+    assert!(still_current_new);
+    assert_eq!(store.stats().2, 0);
+
+    // 2. on_disconnect clears media_roster.
+    let dir = temp_dir("reg-sat");
+    let me = gen_identity("me");
+    let (transport, ctrl) = make_controller(&dir, me.clone());
+    ctrl.set_media_roster(HashMap::from([(
+        "c1".to_owned(),
+        MediaRosterEntry {
+            channel: 1,
+            unique_id: "alice".to_owned(),
+            device: "d1".to_owned(),
+            status: "online".to_owned(),
+        },
+    )]));
+    assert!(!ctrl.media_roster().is_empty());
+    ctrl.on_disconnect();
+    assert!(ctrl.media_roster().is_empty());
+
+    // 3. DM change under decrypt worker saturation is queued and drained (not dropped).
+    let (transport2, ctrl2) = make_controller(&dir, me.clone());
+    let me_uid = me.unique_id().unwrap();
+    let (me_pub, me_priv) = me.x25519().unwrap();
+    let peer = gen_identity("peer");
+    let peer_uid = peer.unique_id().unwrap();
+    let (peer_pub, peer_priv) = peer.x25519().unwrap();
+    let peer_rec = signed_record_for(&peer_uid, peer_pub, &peer);
+    let pin_target = ctrl2
+        .trust
+        .peer_pin_path(&me, "chat.example.test:9987", &peer_uid)
+        .unwrap();
+    ctrl2
+        .trust
+        .verify_peer_record_at(&peer_uid, &peer_rec, false, &pin_target, None, || {})
+        .unwrap();
+    ctrl2.dm_devices.put_pinned(
+        &peer_uid,
+        vec![DmTrustedDevice {
+            device_id: "peer-dev".to_owned(),
+            kind: "desktop".to_owned(),
+            x25519: peer_pub,
+            signing: load_public_key(&peer.public_key).unwrap(),
+            first: true,
+        }],
+        ctrl2.dm_devices.epoch(),
+        Instant::now(),
+        &parse_key_record(&peer_rec, &peer_uid)
+            .unwrap()
+            .fingerprint(),
+    );
+
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rec_c = Arc::clone(&recorded);
+    ctrl2.set_dm_change_recorder(Some(Arc::new(move |p, c| {
+        rec_c
+            .lock()
+            .unwrap()
+            .push(format!("{p}:{}:{}", c.action, c.body));
+        p.to_owned()
+    })));
+
+    // Saturate all MAX_ASYNC_DECRYPTS slots.
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    for _ in 0..MAX_ASYNC_DECRYPTS {
+        let g = Arc::clone(&gate);
+        assert!(ctrl2.start_decrypt("blocker", move |_| {
+            let mut open = g.0.lock().unwrap();
+            while !*open {
+                open = g.1.wait(open).unwrap();
+            }
+        }));
+    }
+    let sealed_edit = seal_dm("saturated edit body", &me_pub, &peer_priv).unwrap();
+    let _ = me_priv;
+    let edit_chat = ChatBroadcast {
+        from_unique_id: peer_uid.clone(),
+        to_unique_id: me_uid,
+        text: sealed_edit,
+        enc: true,
+        direct: true,
+        recipient_device_id: "dev-desktop".to_owned(),
+        sender_device_id: "peer-dev".to_owned(),
+        sender_device_key: BASE64_STD.encode(peer_pub),
+        dm_action: DM_ACTION_EDIT.to_owned(),
+        ref_client_msg_id: "msg-42".to_owned(),
+        ..Default::default()
+    };
+    let mut raw_chat = Vec::new();
+    edit_chat.wire_encode(&mut raw_chat).unwrap();
+    let payload = format!(
+        r#"{{"type":"chat","data":{}}}"#,
+        std::str::from_utf8(&raw_chat).unwrap()
+    );
+    assert!(ctrl2.maybe_decrypt_event(&payload).is_none());
+
+    // Release blockers; finishing workers must drain the queued DM change!
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !recorded.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![format!("{peer_uid}:edit:saturated edit body")],
+        "DM change under worker saturation must be drained and never silently dropped"
+    );
+    let events = transport2.events();
+    assert!(
+        events
+            .iter()
+            .any(|(name, body)| name == "event" && body.contains("dm_changed")),
+        "drained DM change must emit dm_changed event"
+    );
+    let _ = transport;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_revocations_deleted_fence_and_transitive_approver() {
+    let dir = temp_dir("reg-rev");
+    let fence = Arc::new(DeletionFence::new());
+    let trust = Arc::new(DmTrustStore::new(&dir, Arc::clone(&fence)));
+    let me = gen_identity("me");
+    let own_store = OwnRevocationsStore::new();
+    let signed_store = SignedRevocationsStore::new();
+
+    // Empty addr still returns empty Ok, while deleted identity propagates ERR_IDENTITY_DELETED.
+    assert!(
+        own_store
+            .load(&trust, &me, "", "me")
+            .unwrap()
+            .devices
+            .is_empty()
+    );
+    assert!(
+        signed_store
+            .load_pins(&trust, &me, "", "peer")
+            .unwrap()
+            .is_empty()
+    );
+    fence.mark_deleted(&me.public_key);
+    assert_eq!(
+        own_store
+            .load(&trust, &me, "srv.invalid:9987", "me")
+            .unwrap_err(),
+        noxa_client::identity_local_data::ERR_IDENTITY_DELETED
+    );
+    assert_eq!(
+        signed_store
+            .load_pins(&trust, &me, "srv.invalid:9987", "peer")
+            .unwrap_err(),
+        noxa_client::identity_local_data::ERR_IDENTITY_DELETED
+    );
+    assert_eq!(
+        signed_store
+            .pin(&trust, Some(&me), "srv.invalid:9987", "peer", &[])
+            .unwrap_err(),
+        noxa_client::identity_local_data::ERR_IDENTITY_DELETED
+    );
+
+    // Transitive revoked approver: root approves mid, mid approves leaf;
+    // directory response includes root's signed revocation of mid in the same listing ->
+    // dm_device_list MUST drop BOTH mid and leaf!
+    let dir2 = temp_dir("reg-rev-trans");
+    let me2 = gen_identity("me2");
+    let peer_root = gen_identity("peer-root");
+    let peer_mid = gen_identity("peer-mid");
+    let peer_leaf = gen_identity("peer-leaf");
+    let peer_uid = peer_root.unique_id().unwrap();
+    let (root_x, _) = peer_root.x25519().unwrap();
+    let (mid_x, _) = peer_mid.x25519().unwrap();
+    let (leaf_x, _) = peer_leaf.x25519().unwrap();
+    let root_x_b64 = BASE64_STD.encode(root_x);
+    let mid_x_b64 = BASE64_STD.encode(mid_x);
+    let leaf_x_b64 = BASE64_STD.encode(leaf_x);
+    let peer_rec = signed_record_for(&peer_uid, root_x, &peer_root);
+
+    let mid_approval = sign_challenge(
+        &peer_root.private_key,
+        &device_approval_transcript(&peer_uid, "root", &peer_mid.public_key, &mid_x_b64),
+    )
+    .unwrap()
+    .to_vec();
+    let leaf_approval = sign_challenge(
+        &peer_mid.private_key,
+        &device_approval_transcript(&peer_uid, "mid", &peer_leaf.public_key, &leaf_x_b64),
+    )
+    .unwrap()
+    .to_vec();
+    let rev_sig = sign_challenge(
+        &peer_root.private_key,
+        &device_revocation_transcript(
+            &peer_uid,
+            "root",
+            "mid",
+            &peer_mid.public_key,
+            &mid_x_b64,
+            1_800_000_000,
+            DEVICE_REVOCATION_REASON_USER,
+        ),
+    )
+    .unwrap()
+    .to_vec();
+
+    let (transport, ctrl) = make_controller(&dir2, me2.clone());
+    let resp = KeyResponse {
+        unique_id: peer_uid.clone(),
+        public_key: peer_rec,
+        devices: vec![
+            DmDevice {
+                device_id: "root".to_owned(),
+                kind: "desktop".to_owned(),
+                ed25519_public: peer_root.public_key.clone(),
+                x25519_public: root_x_b64,
+                first_device: true,
+                ..Default::default()
+            },
+            DmDevice {
+                device_id: "mid".to_owned(),
+                kind: "desktop".to_owned(),
+                ed25519_public: peer_mid.public_key.clone(),
+                x25519_public: mid_x_b64.clone(),
+                approved_by: "root".to_owned(),
+                approval_signature: mid_approval,
+                ..Default::default()
+            },
+            DmDevice {
+                device_id: "leaf".to_owned(),
+                kind: "mobile".to_owned(),
+                ed25519_public: peer_leaf.public_key.clone(),
+                x25519_public: leaf_x_b64,
+                approved_by: "mid".to_owned(),
+                approval_signature: leaf_approval,
+                ..Default::default()
+            },
+        ],
+        revocations: vec![DeviceRevocation {
+            device_id: "mid".to_owned(),
+            ed25519_public: peer_mid.public_key.clone(),
+            x25519_public: mid_x_b64,
+            revoked_at: 1_800_000_000,
+            reason: DEVICE_REVOCATION_REASON_USER.to_owned(),
+            signer_device_id: "root".to_owned(),
+            signed_at: 1_800_000_000,
+            signature: rev_sig,
+        }],
+    };
+    transport.set_request_handler(move |_, _, _, _| Ok(wire_frame(MSG_KEY_RESPONSE, &resp)));
+
+    let trusted = ctrl.dm_device_list(&peer_uid, true).unwrap();
+    let ids: Vec<&str> = trusted.iter().map(|d| d.device_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["root"],
+        "both revoked approver `mid` and its descendant `leaf` must be excluded"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn regression_disappearing_fail_closed_sweep_race_retry_and_stale_cache() {
+    let dir = temp_dir("reg-disappear");
+    let fence = Arc::new(DeletionFence::new());
+    let me = gen_identity("me");
+    let store = DmHistoryStore::for_identity(&dir, &me, Arc::clone(&fence)).unwrap();
+    let dm_mu = Mutex::new(());
+
+    // 1. disappearing_ttl: missing -> Ok(0), valid -> Ok(300), corrupt -> Err.
+    assert_eq!(
+        DmDisappearState::disappearing_ttl(&dm_mu, &store, "peer").unwrap(),
+        0
+    );
+    store
+        .save(DmLog {
+            peer: "peer".to_owned(),
+            disappearing: 300,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        DmDisappearState::disappearing_ttl(&dm_mu, &store, "peer").unwrap(),
+        300
+    );
+    fs::write(store.path("peer"), b"corrupt-ciphertext").unwrap();
+    assert!(
+        DmDisappearState::disappearing_ttl(&dm_mu, &store, "peer").is_err(),
+        "corrupt log must fail closed instead of returning 0"
+    );
+    let _ = fs::remove_file(store.path("peer"));
+
+    // 2. Sweep retry on save failure: does NOT emit dm_expired when save fails,
+    // and retries cleanly once fence/storage allows saving.
+    store
+        .save(DmLog {
+            peer: "carol".to_owned(),
+            messages: vec![DmEntry {
+                from_unique_id: "carol".to_owned(),
+                body: "secret plaintext".to_owned(),
+                sent_at: 100,
+                client_msg_id: "c1".to_owned(),
+                ttl: 30,
+                expires_at: 130,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let disappear = DmDisappearState::new();
+    let now_inst = Instant::now();
+    // Simulate save failure via deletion fence:
+    fence.mark_deleted(&me.public_key);
+    let mut emitted = Vec::new();
+    disappear.sweep(&dm_mu, &store, &[], false, 150, now_inst, |p, l| {
+        emitted.push((p.to_owned(), l.len()));
+    });
+    assert!(
+        emitted.is_empty(),
+        "dm_expired must NOT be emitted when store.save fails"
+    );
+    // Still plaintext on disk, and next sweep must retry once storage recovers.
+    assert_eq!(store.messages("carol").unwrap()[0].body, "secret plaintext");
+    let fence2 = Arc::new(DeletionFence::new());
+    let store_ok = DmHistoryStore::for_identity(&dir, &me, fence2).unwrap();
+    disappear.sweep(&dm_mu, &store_ok, &[], false, 155, now_inst, |p, l| {
+        emitted.push((p.to_owned(), l.len()));
+    });
+    assert_eq!(emitted, vec![("carol".to_owned(), 1)]);
+    assert!(store_ok.messages("carol").unwrap()[0].body.is_empty());
+
+    // 3. Sweep preserves note_disappearing(t > seen) arriving mid-sweep.
+    let disappear2 = DmDisappearState::new();
+    disappear2.note_disappearing(1000);
+    // Store an entry due at 1000 and during on_expired note a new expiry at 1005.
+    store_ok
+        .save(DmLog {
+            peer: "dave".to_owned(),
+            messages: vec![DmEntry {
+                from_unique_id: "dave".to_owned(),
+                body: "first".to_owned(),
+                sent_at: 970,
+                client_msg_id: "d1".to_owned(),
+                ttl: 30,
+                expires_at: 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    disappear2.sweep(&dm_mu, &store_ok, &[], false, 1000, now_inst, |_, _| {
+        // Simulates concurrent note_disappearing(1005) while sweep is running.
+        store_ok
+            .save(DmLog {
+                peer: "eve".to_owned(),
+                messages: vec![DmEntry {
+                    from_unique_id: "eve".to_owned(),
+                    body: "second".to_owned(),
+                    sent_at: 975,
+                    client_msg_id: "e1".to_owned(),
+                    ttl: 30,
+                    expires_at: 1005,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        disappear2.note_disappearing(1005);
+    });
+    let mut second_emitted = Vec::new();
+    disappear2.sweep(&dm_mu, &store_ok, &[], false, 1005, now_inst, |p, l| {
+        second_emitted.push((p.to_owned(), l.len()));
+    });
+    assert_eq!(
+        second_emitted,
+        vec![("eve".to_owned(), 1)],
+        "expiry noted mid-sweep must not be dropped"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_call_cache_epoch_media_debug_redaction_and_device_link_order() {
+    // 1. CallMediaStateCache epoch rejects stale writeback after clear().
+    let cache = CallMediaStateCache::new();
+    let now = Instant::now();
+    let calls = AtomicUsize::new(0);
+    let _ = cache
+        .fetch("call-1", false, now, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            cache.clear(); // disconnect during in-flight RPC
+            Ok(CallResult {
+                call: Some(CallSession {
+                    id: "call-1".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let (_, from_cache) = cache
+        .fetch("call-1", false, now, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(CallResult {
+                call: Some(CallSession {
+                    id: "call-1".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert!(!from_cache && calls.load(Ordering::SeqCst) == 2);
+
+    // 2. MediaKeyEvent & MediaKeyRequest redact `data` in Debug output.
+    let req = MediaKeyRequest {
+        logical_id: "l1".to_owned(),
+        principal: "alice".to_owned(),
+        device: "d1".to_owned(),
+        kind: MEDIA_KEY_CONTROL_KIND.to_owned(),
+        scope: MediaControlScope {
+            scope_type: "channel-media".to_owned(),
+            id: "1".to_owned(),
+        },
+        epoch: 1,
+        expires_at: 100,
+        data: br#"{"secret_key":"SUPER_SECRET_KEY_MATERIAL"}"#.to_vec(),
+    };
+    let dbg_req = format!("{req:?}");
+    assert!(!dbg_req.contains("SUPER_SECRET_KEY_MATERIAL"));
+    assert!(dbg_req.contains("[REDACTED]"));
+
+    let ev = noxa_client::e2ee::MediaKeyEvent {
+        sender: "alice".to_owned(),
+        sender_device: "d1".to_owned(),
+        kind: MEDIA_KEY_CONTROL_KIND.to_owned(),
+        scope: req.scope.clone(),
+        epoch: 1,
+        expires_at: 100,
+        data: Some(
+            serde_json::value::RawValue::from_string(
+                r#"{"secret_key":"ANOTHER_SECRET_KEY"}"#.to_owned(),
+            )
+            .unwrap(),
+        ),
+    };
+    let dbg_ev = format!("{ev:?}");
+    assert!(!dbg_ev.contains("ANOTHER_SECRET_KEY"));
+    assert!(dbg_ev.contains("[REDACTED]"));
+
+    // 3. build_device_link_view rejects control/whitespace URLs without mutating existing pending link.
+    let me = gen_identity("me");
+    let links = noxa_client::e2ee::DeviceLinkState::new();
+    links.set_only_link(
+        "existing".to_owned(),
+        noxa_client::e2ee::DeviceLinkKeys {
+            secret: vec![9u8; 32],
+            code: "123456".to_owned(),
+            claimed_ed25519: String::new(),
+            claimed_x25519: String::new(),
+        },
+    );
+    let bad_res = noxa_netproto::DeviceResult {
+        link_id: "bad-link".to_owned(),
+        secret: vec![1u8; 32],
+        url: "https://chat.example.test/link\nmalicious".to_owned(),
+        code: "654-321".to_owned(),
+        ..Default::default()
+    };
+    assert!(
+        noxa_client::e2ee::build_device_link_view(&bad_res, &me, "chat.example.test:9987", &links)
+            .is_err()
+    );
+    assert!(
+        links.get("existing").is_some(),
+        "failed build_device_link_view must not overwrite existing pending link"
+    );
+
+    // 4. build_dm_copies rejects recipients with empty device IDs (deduplicated count check).
+    let (pub_x, priv_x) = generate_keypair().unwrap();
+    assert!(
+        build_dm_copies(
+            "hi",
+            &priv_x,
+            &[DmTrustedDevice {
+                device_id: String::new(),
+                kind: "desktop".to_owned(),
+                x25519: pub_x,
+                signing: [1u8; 32],
+                first: true,
+            }],
+            &[],
+            "self-dev",
+        )
+        .is_err()
+    );
 }

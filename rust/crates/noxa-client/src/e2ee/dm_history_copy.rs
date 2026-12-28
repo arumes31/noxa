@@ -178,28 +178,29 @@ pub fn build_history_chunks<F>(
 where
     F: FnMut(&[u8]) -> Result<Vec<u8>, String>,
 {
-    let max_plain = MAX_HISTORY_CHUNK - HISTORY_SEAL_OVERHEAD - HISTORY_ENVELOPE_RESERVE;
+    const CHUNK_OVERHEAD: usize = HISTORY_SEAL_OVERHEAD + HISTORY_ENVELOPE_RESERVE;
+    let max_plain = MAX_HISTORY_CHUNK - CHUNK_OVERHEAD;
     let max_chunks = usize::try_from(MAX_HISTORY_CHUNKS).unwrap_or(256);
 
-    let mut groups: Vec<Vec<Vec<u8>>> = Vec::new();
-    let mut current: Vec<Vec<u8>> = Vec::new();
+    let mut groups: Vec<Vec<Zeroizing<Vec<u8>>>> = Vec::new();
+    let mut current: Vec<Zeroizing<Vec<u8>>> = Vec::new();
     let mut size: usize = 2; // "[]"
     let mut total: usize = 0;
     let mut kept: usize = 0;
 
-    let flush = |groups: &mut Vec<Vec<Vec<u8>>>,
-                 current: &mut Vec<Vec<u8>>,
+    let flush = |groups: &mut Vec<Vec<Zeroizing<Vec<u8>>>>,
+                 current: &mut Vec<Zeroizing<Vec<u8>>>,
                  size: &mut usize,
                  total: &mut usize| {
         if !current.is_empty() {
             groups.push(std::mem::take(current));
-            *total = total.saturating_add(*size + HISTORY_SEAL_OVERHEAD);
+            *total = total.saturating_add(*size + CHUNK_OVERHEAD);
         }
         *size = 2;
     };
 
     for msg in messages {
-        let mut raw = Vec::new();
+        let mut raw = Zeroizing::new(Vec::new());
         msg.wire_encode(&mut raw).map_err(|e| e.to_string())?;
         if raw.len().saturating_add(2) > max_plain {
             continue;
@@ -218,7 +219,7 @@ where
         if total
             .saturating_add(size)
             .saturating_add(add)
-            .saturating_add(HISTORY_SEAL_OVERHEAD)
+            .saturating_add(CHUNK_OVERHEAD)
             > MAX_HISTORY_BYTES
         {
             break;
@@ -232,7 +233,7 @@ where
     let total_chunks = groups.len();
     let mut chunks = Vec::with_capacity(total_chunks);
     for (seq, group) in groups.into_iter().rev().enumerate() {
-        let mut records = Vec::new();
+        let mut records = Zeroizing::new(Vec::new());
         records.push(b'[');
         for (idx, raw) in group.into_iter().rev().enumerate() {
             if idx > 0 {

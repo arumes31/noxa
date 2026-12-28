@@ -32,14 +32,15 @@ pub use chat_e2ee::{
     ATTACHMENT_GCM_HEADER, CacheClock, DECRYPT_FAILED_TEXT, DM_HISTORY_KEY_LABEL,
     DM_MODE_DOWNGRADED, DmChangeRecorder, E2eeConnectionState, E2eeController, E2eeDiagnostics,
     E2eeTransport, E2eeTransportError, ERR_PEER_NO_E2E_KEY, FetchClaim, LEGACY_DM_REPLAY_CAP,
-    LegacyDmReplay, MAX_ASYNC_DECRYPTS, MAX_KEY_REQUEST, MAX_SCOPE_DECRYPT_WAITERS,
-    MISSING_KEY_TEXT, PUB_KEY_CACHE_CAPACITY, PUB_KEY_CACHE_TTL, PeerKeyLookup, PubKeyCache,
-    RATCHET_CIPHER_DESCRIPTION, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT, RequestFailure,
-    SCOPE_KEY_RETRY, SCOPE_KEY_WAIT, ScopeDecryptWork, ScopeKeyStore, TrustResetHook,
-    compute_safety_number, dm_history_key, finish_event_field, json_int64, json_uint32, open_dm,
-    open_file, open_file_limited, open_scope, opened_chat_text, parse_dm_public_key, present_chat,
-    rewrap_chat, scope_of, seal_channel_key_anonymous, seal_dm, seal_file, seal_scope,
-    sealed_attachment_size_for_plaintext, signed_e2e_key_record, unseal_channel_key, verified_mode,
+    LegacyDmReplay, MAX_ASYNC_DECRYPTS, MAX_KEY_REQUEST, MAX_PENDING_DM_CHANGE_DECRYPTS,
+    MAX_SCOPE_DECRYPT_WAITERS, MISSING_KEY_TEXT, PUB_KEY_CACHE_CAPACITY, PUB_KEY_CACHE_TTL,
+    PeerKeyLookup, PubKeyCache, RATCHET_CIPHER_DESCRIPTION, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT,
+    RequestFailure, SCOPE_KEY_RETRY, SCOPE_KEY_WAIT, ScopeDecryptWork, ScopeKeyStore,
+    TrustResetHook, compute_safety_number, dm_history_key, finish_event_field, json_int64,
+    json_uint32, open_dm, open_file, open_file_limited, open_scope, opened_chat_text,
+    parse_dm_public_key, present_chat, rewrap_chat, scope_of, seal_channel_key_anonymous, seal_dm,
+    seal_file, seal_scope, sealed_attachment_size_for_plaintext, signed_e2e_key_record,
+    unseal_channel_key, verified_mode,
 };
 pub use device_revocations::{
     OwnDeviceRevocations, OwnRevocationsStore, own_revocations_path, read_own_revocations,
@@ -91,7 +92,8 @@ pub use dm_identity_trust::{
     ChangeEventEmitter, ContactIdentityChange, DmIdentityPin, DmTrustStore,
     ERR_DM_IDENTITY_CHANGED, ERR_DM_IDENTITY_SUBSTITUTED, MAX_DECLINED_RECORDS, MAX_DM_PIN_BYTES,
     MAX_PENDING_CONFIRMATIONS, MAX_RETIRED_IDENTITIES, NativeKeyConfirmer,
-    PEER_CONFIRMATION_TIMEOUT, PeerChangeConfirmer, PeerConfirmationRegistry, read_dm_pin,
+    PEER_CONFIRMATION_TIMEOUT, PeerChangeConfirmer, PeerConfirmationRegistry, PinTarget,
+    read_dm_pin,
 };
 pub use media_e2ee::{
     DOORBELL_DRAIN_INTERVAL, ERR_CONNECTION_BENCHMARK_E2EE, ERR_MEDIA_KEY_SCOPE,

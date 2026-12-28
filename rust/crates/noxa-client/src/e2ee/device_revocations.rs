@@ -104,14 +104,14 @@ pub fn own_revocations_path(
     addr: &str,
     principal: &str,
 ) -> Result<PathBuf, String> {
+    if trust.fence().is_deleted(&identity.public_key) {
+        return Err(ERR_IDENTITY_DELETED.to_owned());
+    }
     let local = noxa_auth::load_public_key(&identity.public_key).map_err(|e| e.to_string())?;
     let server =
         canonical_server_destination(addr).map_err(|_| "server identity unavailable".to_owned())?;
     if server.is_empty() || principal.is_empty() {
         return Err("server identity unavailable".to_owned());
-    }
-    if trust.fence().is_deleted(&identity.public_key) {
-        return Err(ERR_IDENTITY_DELETED.to_owned());
     }
     Ok(dm_pin_path_for(
         trust.root(),
@@ -184,7 +184,7 @@ impl OwnRevocationsStore {
 
     /// Returns the devices revoked from this desktop (`ownRevokedDevices`).
     /// Without an identity/server namespace, returns an empty record; an
-    /// unreadable record is an error.
+    /// unreadable record or deleted identity is an error.
     pub fn load(
         &self,
         trust: &DmTrustStore,
@@ -192,8 +192,10 @@ impl OwnRevocationsStore {
         addr: &str,
         principal: &str,
     ) -> Result<OwnDeviceRevocations, String> {
-        let Ok(path) = own_revocations_path(trust, identity, addr, principal) else {
-            return Ok(OwnDeviceRevocations::default());
+        let path = match own_revocations_path(trust, identity, addr, principal) {
+            Ok(p) => p,
+            Err(err) if err == ERR_IDENTITY_DELETED => return Err(err),
+            Err(_) => return Ok(OwnDeviceRevocations::default()),
         };
         let _guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
         read_own_revocations(&path)

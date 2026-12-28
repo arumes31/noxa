@@ -4,6 +4,7 @@
 //! `client/media_roster.go`).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -70,7 +71,7 @@ impl From<&MediaControlScope> for ControlScope {
 }
 
 /// Frontend view of one delivered media-key control (`mediaKeyEvent`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MediaKeyEvent {
     pub sender: String,
     pub sender_device: String,
@@ -80,6 +81,20 @@ pub struct MediaKeyEvent {
     pub expires_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Box<RawValue>>,
+}
+
+impl fmt::Debug for MediaKeyEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaKeyEvent")
+            .field("sender", &self.sender)
+            .field("sender_device", &self.sender_device)
+            .field("kind", &self.kind)
+            .field("scope", &self.scope)
+            .field("epoch", &self.epoch)
+            .field("expires_at", &self.expires_at)
+            .field("data", &self.data.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Builds a [`MediaKeyEvent`] from a delivered [`RatchetControl`] if and only
@@ -103,7 +118,7 @@ pub fn media_key_event_from_control(ctl: &RatchetControl) -> Option<MediaKeyEven
 }
 
 /// Request from the frontend to send one `"media-key"` control (`MediaKeyRequest`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaKeyRequest {
     pub logical_id: String,
     pub principal: String,
@@ -114,6 +129,28 @@ pub struct MediaKeyRequest {
     pub expires_at: i64,
     #[serde(default, with = "raw_json_bytes")]
     pub data: Vec<u8>,
+}
+
+impl fmt::Debug for MediaKeyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaKeyRequest")
+            .field("logical_id", &self.logical_id)
+            .field("principal", &self.principal)
+            .field("device", &self.device)
+            .field("kind", &self.kind)
+            .field("scope", &self.scope)
+            .field("epoch", &self.epoch)
+            .field("expires_at", &self.expires_at)
+            .field(
+                "data",
+                &if self.data.is_empty() {
+                    "[EMPTY]"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
 }
 
 mod raw_json_bytes {

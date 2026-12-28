@@ -254,16 +254,10 @@ pub fn build_device_link_view(
     {
         return Err("invalid device link response".to_owned());
     }
-    links.set_only_link(
-        result.link_id.clone(),
-        DeviceLinkKeys {
-            secret: result.secret.clone(),
-            code: result.code.replace('-', ""),
-            claimed_ed25519: String::new(),
-            claimed_x25519: String::new(),
-        },
-    );
     let base = result.url.split('#').next().unwrap_or("");
+    if base.is_empty() || base.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("invalid device link response".to_owned());
+    }
     let parsed = Url::parse(base).map_err(|_| "invalid device link response".to_owned())?;
     let host = parsed
         .host_str()
@@ -288,6 +282,15 @@ pub fn build_device_link_view(
     let fragment = serializer.finish();
     let full_url = format!("{base}#{fragment}");
     let qr = device_link_qr(&full_url)?;
+    links.set_only_link(
+        result.link_id.clone(),
+        DeviceLinkKeys {
+            secret: result.secret.clone(),
+            code: result.code.replace('-', ""),
+            claimed_ed25519: String::new(),
+            claimed_x25519: String::new(),
+        },
+    );
     Ok(DeviceLinkView {
         link_id: result.link_id.clone(),
         url: full_url,
@@ -599,7 +602,7 @@ pub fn build_publish_key_claim_request(
     identity: &Identity,
 ) -> Result<DeviceRequest, String> {
     let signing = canonical_public_key(&identity.public_key).map_err(|e| e.to_string())?;
-    let (encryption, _) = identity.x25519()?;
+    let encryption = identity.x25519_public()?;
     let transcript = device_key_claim_transcript(
         &device_key_claim_ref(principal),
         &signing,
@@ -712,7 +715,7 @@ where
         return Ok(Vec::new());
     }
     let pinned = load_public_key(&identity.public_key).map_err(|e| e.to_string())?;
-    let (encryption, _) = identity.x25519()?;
+    let encryption = identity.x25519_public()?;
 
     let filtered_first = without_revoked_approvers(&directory.devices, &pins, own_revoked);
     let trusted = verify_dm_devices(principal, &pinned, encryption, &filtered_first)?;
@@ -758,6 +761,16 @@ where
             continue;
         }
         if !valid_claimed_device_keys(&target.ed25519_public, &target.x25519_public) {
+            continue;
+        }
+        // Reject locally/signed/server-revoked target devices before endorsing.
+        let target_dm = noxa_netproto::DmDevice {
+            device_id: target.device_id.clone(),
+            ed25519_public: target.ed25519_public.clone(),
+            first_device: target.first_device,
+            ..Default::default()
+        };
+        if revoked_pred(&target_dm) {
             continue;
         }
         if verify_passkey_proof(

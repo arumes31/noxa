@@ -48,6 +48,7 @@ struct CachedCallState {
     id: String,
     call: CallSession,
     fetched: Option<Instant>,
+    epoch: u64,
 }
 
 /// Short-lived cache of the active private call's server state
@@ -70,16 +71,19 @@ impl CallMediaStateCache {
                 id: String::new(),
                 call: CallSession::default(),
                 fetched: None,
+                epoch: 0,
             }),
         }
     }
 
-    /// Clears any cached call state (e.g. on disconnect).
+    /// Clears any cached call state and bumps the epoch so in-flight fetches
+    /// from a previous session cannot repopulate the cache (e.g. on disconnect).
     pub fn clear(&self) {
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         st.id.clear();
         st.call = CallSession::default();
         st.fetched = None;
+        st.epoch = st.epoch.wrapping_add(1);
     }
 
     /// Returns `(call, from_cache)` for `id`, reusing a state fetched within
@@ -94,16 +98,18 @@ impl CallMediaStateCache {
     where
         F: FnMut(CallRequest) -> Result<CallResult, String>,
     {
-        if !fresh {
+        let epoch = {
             let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if st.id == id
+            if !fresh
+                && st.id == id
                 && st
                     .fetched
                     .is_some_and(|t| now.saturating_duration_since(t) < CALL_MEDIA_STATE_TTL)
             {
                 return Ok((st.call.clone(), true));
             }
-        }
+            st.epoch
+        };
         let result = request_call(CallRequest {
             action: "get".to_owned(),
             id: id.to_owned(),
@@ -111,11 +117,14 @@ impl CallMediaStateCache {
         })
         .map_err(|_| ERR_CALL_MEDIA_SCOPE.to_owned())?;
         let call = result.call.ok_or_else(|| ERR_CALL_MEDIA_SCOPE.to_owned())?;
+        let fetched_at = Instant::now().max(now);
         {
             let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            st.id = id.to_owned();
-            st.call = call.clone();
-            st.fetched = Some(now);
+            if st.epoch == epoch {
+                st.id = id.to_owned();
+                st.call = call.clone();
+                st.fetched = Some(fetched_at);
+            }
         }
         Ok((call, false))
     }

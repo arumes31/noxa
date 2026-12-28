@@ -203,6 +203,7 @@ pub fn build_dm_copies(
             targets.push(d);
         }
     }
+    let recipient_count = targets.len();
     for d in own {
         if d.device_id == self_device_id
             && !d.device_id.is_empty()
@@ -216,7 +217,7 @@ pub fn build_dm_copies(
             targets.push(d);
         }
     }
-    if recipients.is_empty() || recipients.len() > MAX_DM_COPIES {
+    if recipient_count == 0 || recipient_count > MAX_DM_COPIES {
         return Err("cannot address this contact's devices; try again".to_owned());
     }
     if targets.len() > MAX_DM_COPIES {

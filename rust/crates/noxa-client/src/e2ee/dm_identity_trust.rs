@@ -121,14 +121,17 @@ impl PeerConfirmationRegistry {
         }
     }
 
-    /// Registers a pending confirmation dialog and returns `(change_with_id, rx)`.
+    /// Registers a pending confirmation dialog and returns
+    /// `Some((change_with_id, rx))`, or `None` if the pending table is at
+    /// [`MAX_PENDING_CONFIRMATIONS`] (protecting existing active prompts).
+    #[must_use]
     pub fn open(
         &self,
         mut change: ContactIdentityChange,
-    ) -> (ContactIdentityChange, Receiver<bool>) {
+    ) -> Option<(ContactIdentityChange, Receiver<bool>)> {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.pending.len() >= MAX_PENDING_CONFIRMATIONS {
-            st.pending.clear();
+            return None;
         }
         st.serial = st.serial.wrapping_add(1);
         change.request_id = st.serial.to_string();
@@ -140,7 +143,7 @@ impl PeerConfirmationRegistry {
                 change: change.clone(),
             },
         );
-        (change, rx)
+        Some((change, rx))
     }
 
     /// Returns the change a still-pending request asks about.
@@ -204,13 +207,15 @@ impl PeerConfirmationRegistry {
     ) -> PeerChangeConfirmer {
         let reg = self.clone();
         Arc::new(move |server, uid, old_fp, new_fp| {
-            let (change, rx) = reg.open(ContactIdentityChange {
+            let Some((change, rx)) = reg.open(ContactIdentityChange {
                 request_id: String::new(),
                 server: server.to_owned(),
                 contact: uid.to_owned(),
                 old_fingerprint: old_fp.to_owned(),
                 new_fingerprint: new_fp.to_owned(),
-            });
+            }) else {
+                return false;
+            };
             let req_id = change.request_id.clone();
             emitter(&change);
             let res = rx.recv_timeout(timeout).unwrap_or(false);
@@ -253,21 +258,25 @@ pub fn read_dm_pin(path: &Path) -> Result<DmIdentityPin, String> {
     Ok(pin)
 }
 
-#[derive(Clone)]
-struct DmPinOwner {
-    tag: String,
-    public_key: String,
+/// Resolved contact pin path together with its canonical server name and
+/// owning local identity metadata, carrying the deletion-fence binding
+/// directly without an evictable global map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinTarget {
+    pub path: PathBuf,
+    pub server: String,
+    pub owner_tag: String,
+    pub owner_public_key: String,
 }
 
 /// Shared contact identity trust store scoped to one storage root directory
 /// (analogous to `dmTrustRootOverride`, `dmTrustMu`, `contactPinMoveMu`,
-/// `dmPinOwners`, `dmDeclined`, and `peerConfirmations` in Go).
+/// `dmDeclined`, and `peerConfirmations` in Go).
 pub struct DmTrustStore {
     root: PathBuf,
     fence: Arc<DeletionFence>,
     trust_mu: Mutex<()>,
     pin_move_mu: Mutex<()>,
-    owners: Mutex<HashMap<PathBuf, DmPinOwner>>,
     declined: Mutex<HashMap<String, Instant>>,
     confirmations: PeerConfirmationRegistry,
 }
@@ -282,7 +291,6 @@ impl DmTrustStore {
             fence,
             trust_mu: Mutex::new(()),
             pin_move_mu: Mutex::new(()),
-            owners: Mutex::new(HashMap::new()),
             declined: Mutex::new(HashMap::new()),
             confirmations: PeerConfirmationRegistry::new(),
         }
@@ -310,38 +318,30 @@ impl DmTrustStore {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Computes and registers the pin path and canonical server name for
-    /// `(identity, addr, uid)` (`peerPinPath`).
+    /// Computes the typed [`PinTarget`] (pin path, canonical server name, and
+    /// owner metadata) for `(identity, addr, uid)` (`peerPinPath`).
     pub fn peer_pin_path(
         &self,
         identity: &Identity,
         addr: &str,
         uid: &str,
-    ) -> Result<(PathBuf, String), String> {
+    ) -> Result<PinTarget, String> {
+        if self.fence.is_deleted(&identity.public_key) {
+            return Err(ERR_IDENTITY_DELETED.to_owned());
+        }
         let local = noxa_auth::load_public_key(&identity.public_key).map_err(|e| e.to_string())?;
         let server = canonical_server_destination(addr)
             .map_err(|_| "server identity unavailable".to_owned())?;
         if server.is_empty() {
             return Err("server identity unavailable".to_owned());
         }
-        if self.fence.is_deleted(&identity.public_key) {
-            return Err(ERR_IDENTITY_DELETED.to_owned());
-        }
         let path = dm_pin_path_for(&self.root, &local, &server, uid);
-        {
-            let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
-            if owners.len() >= MAX_DECLINED_RECORDS {
-                owners.clear();
-            }
-            owners.insert(
-                path.clone(),
-                DmPinOwner {
-                    tag: dm_pin_owner_tag(&local),
-                    public_key: identity.public_key.clone(),
-                },
-            );
-        }
-        Ok((path, server))
+        Ok(PinTarget {
+            path,
+            server,
+            owner_tag: dm_pin_owner_tag(&local),
+            owner_public_key: identity.public_key.clone(),
+        })
     }
 
     /// Reads a contact pin under `trust_mu`.
@@ -351,32 +351,27 @@ impl DmTrustStore {
     }
 
     /// Writes `pin` atomically under `pin_move_mu` + cross-process lock,
-    /// re-checking the owner's deletion fence and rejecting symlinks (`writeDMPin`).
-    pub fn write_pin(&self, path: &Path, mut pin: DmIdentityPin) -> Result<(), String> {
+    /// re-checking `target`'s deletion fence and rejecting symlinks (`writeDMPin`).
+    pub fn write_pin(&self, target: &PinTarget, mut pin: DmIdentityPin) -> Result<(), String> {
         let _move_guard = self
             .pin_move_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(owner) = self
-            .owners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(path)
-            .cloned()
-        {
-            if self.fence.is_deleted(&owner.public_key) {
-                return Err(ERR_IDENTITY_DELETED.to_owned());
-            }
-            pin.owner = owner.tag;
+        if !target.owner_public_key.is_empty() && self.fence.is_deleted(&target.owner_public_key) {
+            return Err(ERR_IDENTITY_DELETED.to_owned());
         }
-        let parent = path
+        if !target.owner_tag.is_empty() {
+            pin.owner = target.owner_tag.clone();
+        }
+        let parent = target
+            .path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let _flock = lock_state_dir(parent, ".dm-identities.lock").map_err(|e| e.to_string())?;
-        reject_existing_symlink(path).map_err(|e| e.to_string())?;
+        reject_existing_symlink(&target.path).map_err(|e| e.to_string())?;
         let raw = serde_json::to_vec(&pin).map_err(|e| e.to_string())?;
-        write_private_file_atomic(path, &raw).map_err(|e| e.to_string())
+        write_private_file_atomic(&target.path, &raw).map_err(|e| e.to_string())
     }
 
     /// Returns whether the user previously explicitly declined `(path, fingerprint)`.
@@ -389,20 +384,20 @@ impl DmTrustStore {
             .contains_key(&key)
     }
 
-    /// Verifies `encoded` against the persistent trust pin at `path`
+    /// Verifies `encoded` against the persistent trust pin at `target`
     /// (`verifyPeerRecordAt`).
     ///
-    /// - `on_confirmed` is invoked (after forgetting caches & persisting the new
-    ///   pin) when the user explicitly confirms a key change; callers use it to
-    ///   forget cached device lists and trigger `apply_ratchet_trust_reset(uid)`.
+    /// - `on_confirmed` is invoked **once**, **after** `write_pin` succeeds and
+    ///   **after** `trust_mu` is released, so callers can safely forget cached
+    ///   device lists and call back into [`DmTrustStore`] (e.g.
+    ///   `ratchet_reset_pending` / `clear_ratchet_reset`) without deadlocking.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_peer_record_at<F>(
         &self,
         uid: &str,
         encoded: &str,
         prompt: bool,
-        path: &Path,
-        server: &str,
+        target: &PinTarget,
         confirmer: Option<&PeerChangeConfirmer>,
         mut on_confirmed: F,
     ) -> Result<[u8; 32], String>
@@ -414,14 +409,14 @@ impl DmTrustStore {
 
         let expected = {
             let _guard = self.trust_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut pin = read_dm_pin(path)?;
+            let mut pin = read_dm_pin(&target.path)?;
             if pin.version == 0 {
                 let fresh = DmIdentityPin {
                     version: 1,
                     fingerprint,
                     ..Default::default()
                 };
-                self.write_pin(path, fresh)?;
+                self.write_pin(target, fresh)?;
                 return Ok(record.public_key());
             }
             // Key-derived UID: a different key can only be a substitution.
@@ -431,7 +426,7 @@ impl DmTrustStore {
                 }
                 if !pin.pending.is_empty() {
                     pin.pending.clear();
-                    self.write_pin(path, pin.clone())?;
+                    self.write_pin(target, pin.clone())?;
                 }
             }
             if pin.pending.is_empty() && pin.fingerprint == fingerprint {
@@ -440,9 +435,13 @@ impl DmTrustStore {
             if !prompt && pin.retired.iter().any(|fp| fp == &fingerprint) {
                 return Err(ERR_DM_IDENTITY_CHANGED.to_owned());
             }
+            // Matches Go `client/dm_identity_trust.go::verifyPeerRecordAt`:
+            // A detected change intentionally blocks BOTH identities until an
+            // explicit confirmation decision (never clearing `pending` when a
+            // stale/original key is re-offered for non-key-derived UIDs).
             if pin.fingerprint != fingerprint && pin.pending != encoded {
                 pin.pending = encoded.to_owned();
-                self.write_pin(path, pin.clone())?;
+                self.write_pin(target, pin.clone())?;
             }
             pin
         };
@@ -451,8 +450,8 @@ impl DmTrustStore {
             return Err(ERR_DM_IDENTITY_CHANGED.to_owned());
         }
         let confirm = confirmer.expect("checked is_some");
-        let decline_key = format!("{}\x00{fingerprint}", path.display());
-        if !confirm(server, uid, &expected.fingerprint, &fingerprint) {
+        let decline_key = format!("{}\x00{fingerprint}", target.path.display());
+        if !confirm(&target.server, uid, &expected.fingerprint, &fingerprint) {
             let mut dec = self.declined.lock().unwrap_or_else(PoisonError::into_inner);
             if dec.len() >= MAX_DECLINED_RECORDS {
                 dec.clear();
@@ -465,30 +464,32 @@ impl DmTrustStore {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&decline_key);
 
-        let _guard = self.trust_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        let current = read_dm_pin(path)?;
-        if current.fingerprint != expected.fingerprint || current.pending != expected.pending {
-            return Err("contact identity changed again; retry verification".to_owned());
-        }
-        let mut retired = current.retired;
-        if !retired.iter().any(|fp| fp == &current.fingerprint) {
-            if retired.len() >= MAX_RETIRED_IDENTITIES {
-                return Err("contact identity history is full".to_owned());
+        {
+            let _guard = self.trust_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let current = read_dm_pin(&target.path)?;
+            if current.fingerprint != expected.fingerprint || current.pending != expected.pending {
+                return Err("contact identity changed again; retry verification".to_owned());
             }
-            retired.push(current.fingerprint);
+            let mut retired = current.retired;
+            if !retired.iter().any(|fp| fp == &current.fingerprint) {
+                if retired.len() >= MAX_RETIRED_IDENTITIES {
+                    return Err("contact identity history is full".to_owned());
+                }
+                retired.push(current.fingerprint);
+            }
+            self.write_pin(
+                target,
+                DmIdentityPin {
+                    version: 1,
+                    fingerprint: fingerprint.clone(),
+                    pending: String::new(),
+                    retired,
+                    ratchet_reset: fingerprint,
+                    owner: String::new(),
+                },
+            )?;
         }
-        on_confirmed();
-        self.write_pin(
-            path,
-            DmIdentityPin {
-                version: 1,
-                fingerprint: fingerprint.clone(),
-                pending: String::new(),
-                retired,
-                ratchet_reset: fingerprint,
-                owner: String::new(),
-            },
-        )?;
+        // Invoked exactly once after `write_pin` commits and `trust_mu` is dropped.
         on_confirmed();
         Ok(record.public_key())
     }
@@ -504,8 +505,8 @@ impl DmTrustStore {
         own_pub: [u8; 32],
     ) -> Result<[u8; 32], String> {
         if uid != own_uid {
-            let (path, server) = self.peer_pin_path(identity, addr, uid)?;
-            return self.verify_peer_record_at(uid, encoded, false, &path, &server, None, || {});
+            let target = self.peer_pin_path(identity, addr, uid)?;
+            return self.verify_peer_record_at(uid, encoded, false, &target, None, || {});
         }
         let record = parse_key_record(encoded, uid).map_err(|e| e.to_string())?;
         let signing =
@@ -533,10 +534,10 @@ impl DmTrustStore {
         if record.public_key() != key {
             return false;
         }
-        let Ok((path, _)) = self.peer_pin_path(identity, addr, uid) else {
+        let Ok(target) = self.peer_pin_path(identity, addr, uid) else {
             return false;
         };
-        let Ok(pin) = self.read_pin(&path) else {
+        let Ok(pin) = self.read_pin(&target.path) else {
             return false;
         };
         pin.pending.is_empty() && pin.fingerprint == record.fingerprint()
@@ -564,8 +565,8 @@ impl DmTrustStore {
         addr: &str,
         uid: &str,
     ) -> Result<Option<String>, String> {
-        let (path, _) = self.peer_pin_path(identity, addr, uid)?;
-        let pin = self.read_pin(&path)?;
+        let target = self.peer_pin_path(identity, addr, uid)?;
+        let pin = self.read_pin(&target.path)?;
         if pin.version == 1
             && pin.pending.is_empty()
             && !pin.ratchet_reset.is_empty()
@@ -585,9 +586,9 @@ impl DmTrustStore {
         uid: &str,
         token: &str,
     ) -> Result<(), String> {
-        let (path, _) = self.peer_pin_path(identity, addr, uid)?;
+        let target = self.peer_pin_path(identity, addr, uid)?;
         let _guard = self.trust_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut pin = read_dm_pin(&path)?;
+        let mut pin = read_dm_pin(&target.path)?;
         if pin.version != 1
             || pin.ratchet_reset.is_empty()
             || pin.ratchet_reset != token
@@ -596,6 +597,6 @@ impl DmTrustStore {
             return Ok(());
         }
         pin.ratchet_reset.clear();
-        self.write_pin(&path, pin)
+        self.write_pin(&target, pin)
     }
 }

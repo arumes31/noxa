@@ -123,6 +123,10 @@ pub const SCOPE_KEY_RETRY: Duration = Duration::from_secs(2);
 /// (`maxScopeDecryptWaiters`).
 pub const MAX_SCOPE_DECRYPT_WAITERS: usize = 64;
 
+/// Maximum pending DM change decrypts buffered when all async decrypt workers
+/// are busy.
+pub const MAX_PENDING_DM_CHANGE_DECRYPTS: usize = 64;
+
 /// Maximum opened legacy NaCl DM box hashes kept in memory
 /// (`legacyDMReplayCap`).
 pub const LEGACY_DM_REPLAY_CAP: usize = 4096;
@@ -233,7 +237,9 @@ pub fn open_dm(
         .map_err(|_| "invalid DM ciphertext".to_owned())?;
     let plain = box_open(&raw[NACL_NONCE_LEN..], &nonce, sender_pub, recipient_priv)
         .ok_or_else(|| "DM decryption failed (wrong key or tampered)".to_owned())?;
-    String::from_utf8(plain.to_vec()).map_err(|_| "DM decryption failed (invalid UTF-8)".to_owned())
+    std::str::from_utf8(&plain)
+        .map(str::to_owned)
+        .map_err(|_| "DM decryption failed (invalid UTF-8)".to_owned())
 }
 
 /// Encrypts a channel/global message with a 32-byte scope key (`sealScope`).
@@ -259,7 +265,8 @@ pub fn open_scope(blob_b64: &str, key: &[u8; 32]) -> Result<String, String> {
         .map_err(|_| "invalid scope ciphertext".to_owned())?;
     let plain = secretbox_open(&raw[NACL_NONCE_LEN..], &nonce, key)
         .ok_or_else(|| "scope decryption failed (wrong key or tampered)".to_owned())?;
-    String::from_utf8(plain.to_vec())
+    std::str::from_utf8(&plain)
+        .map(str::to_owned)
         .map_err(|_| "scope decryption failed (invalid UTF-8)".to_owned())
 }
 
@@ -397,7 +404,7 @@ pub fn dm_history_key(identity: &Identity) -> Result<Zeroizing<[u8; 32]>, String
 
 /// Signs this identity's `KeyRecord` for `uid` (`signedE2EKeyRecord`).
 pub fn signed_e2e_key_record(identity: &Identity, uid: &str) -> Result<String, String> {
-    let (pub_key, _) = identity.x25519()?;
+    let pub_key = identity.x25519_public()?;
     let private = load_private_key(&identity.private_key).map_err(|e| e.to_string())?;
     sign_key_record(uid, &pub_key, &private[..]).map_err(|e| e.to_string())
 }
@@ -831,6 +838,7 @@ struct ScopeKeyStoreInner {
     in_flight: HashSet<ScopeKeyPullKey>,
     waiters: HashMap<ScopeKeyPullKey, Vec<ScopeDecryptWork>>,
     generation: u64,
+    epoch: u64,
 }
 
 /// Per-scope (channel ID, `0` = global) chat key store with refusal tracking,
@@ -857,9 +865,19 @@ impl ScopeKeyStore {
                 in_flight: HashSet::new(),
                 waiters: HashMap::new(),
                 generation: 0,
+                epoch: 0,
             }),
             updated: Condvar::new(),
         }
+    }
+
+    /// Returns the monotonic epoch (incremented on every [`Self::clear`]).
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .epoch
     }
 
     /// Installs the scope's current generation (advancing `latest` monotonically).
@@ -978,37 +996,48 @@ impl ScopeKeyStore {
 
     /// Claims leader ownership or queues `work` as a follower (capped at
     /// [`MAX_SCOPE_DECRYPT_WAITERS`]) (`queuePull`).
-    /// Returns `(is_leader, accepted_or_queued, returned_work_if_leader)`.
+    /// Returns `(is_leader, accepted_or_queued, epoch, returned_work_if_leader)`.
     pub fn queue_pull(
         &self,
         scope: i64,
         key_id: u32,
         work: ScopeDecryptWork,
-    ) -> (bool, bool, Option<ScopeDecryptWork>) {
+    ) -> (bool, bool, u64, Option<ScopeDecryptWork>) {
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let epoch = st.epoch;
         let pk = ScopeKeyPullKey { scope, key_id };
         if st.in_flight.contains(&pk) {
             let waiters = st.waiters.entry(pk).or_default();
             if waiters.len() >= MAX_SCOPE_DECRYPT_WAITERS {
-                return (false, false, None);
+                return (false, false, epoch, None);
             }
             waiters.push(work);
-            return (false, true, None);
+            return (false, true, epoch, None);
         }
         st.in_flight.insert(pk);
-        (true, true, Some(work))
+        (true, true, epoch, Some(work))
     }
 
-    /// Finishes an in-flight pull and returns all queued followers
-    /// (`finishQueuedPull`).
-    pub fn finish_queued_pull(&self, scope: i64, key_id: u32) -> Vec<ScopeDecryptWork> {
+    /// Finishes an in-flight pull bound to `epoch` and returns
+    /// `(queued_followers, still_current)` (`finishQueuedPull`).
+    /// If [`Self::clear`] advanced the epoch in the meantime, leaves the newer
+    /// session's state untouched and returns `(Vec::new(), false)`.
+    pub fn finish_queued_pull(
+        &self,
+        scope: i64,
+        key_id: u32,
+        epoch: u64,
+    ) -> (Vec<ScopeDecryptWork>, bool) {
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.epoch != epoch {
+            return (Vec::new(), false);
+        }
         let pk = ScopeKeyPullKey { scope, key_id };
         let waiters = st.waiters.remove(&pk).unwrap_or_default();
         st.in_flight.remove(&pk);
         st.generation = st.generation.wrapping_add(1);
         self.updated.notify_all();
-        waiters
+        (waiters, true)
     }
 
     /// Returns `(total_scope_keys, total_refused_keys, pending_key_pulls)`.
@@ -1020,7 +1049,7 @@ impl ScopeKeyStore {
         (keys, refused, st.in_flight.len())
     }
 
-    /// Clears all keys, refusals, and wakes any waiters.
+    /// Clears all keys, refusals, advances the epoch, and wakes any waiters.
     pub fn clear(&self) {
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         st.keys.clear();
@@ -1028,6 +1057,7 @@ impl ScopeKeyStore {
         st.refused.clear();
         st.in_flight.clear();
         st.waiters.clear();
+        st.epoch = st.epoch.wrapping_add(1);
         st.generation = st.generation.wrapping_add(1);
         self.updated.notify_all();
     }
@@ -1214,6 +1244,7 @@ impl Drop for DecryptPermit {
 pub struct E2eeController {
     transport: Arc<dyn E2eeTransport>,
     state: Mutex<E2eeConnectionState>,
+    disconnect_cv: Condvar,
     pub pub_keys: PubKeyCache,
     pub scope_keys: ScopeKeyStore,
     pub dm_devices: DmDeviceCache,
@@ -1232,6 +1263,7 @@ pub struct E2eeController {
     ratchet_consumer: Mutex<Option<Arc<RatchetConsumer>>>,
     ratchet_blocked_reason: Mutex<String>,
     active_decrypts: Arc<AtomicUsize>,
+    pending_dm_changes: Mutex<VecDeque<(u64, ChatBroadcast, String)>>,
 }
 
 impl E2eeController {
@@ -1241,6 +1273,7 @@ impl E2eeController {
         Self {
             transport,
             state: Mutex::new(E2eeConnectionState::default()),
+            disconnect_cv: Condvar::new(),
             pub_keys: PubKeyCache::new(),
             scope_keys: ScopeKeyStore::new(),
             dm_devices: DmDeviceCache::new(),
@@ -1259,6 +1292,7 @@ impl E2eeController {
             ratchet_consumer: Mutex::new(None),
             ratchet_blocked_reason: Mutex::new(String::new()),
             active_decrypts: Arc::new(AtomicUsize::new(0)),
+            pending_dm_changes: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -1336,7 +1370,8 @@ impl E2eeController {
             .clone()
     }
 
-    /// Resets per-connection caches on disconnect (waking any blocked key pulls).
+    /// Resets per-connection caches on disconnect (waking any blocked key pulls
+    /// and directory retry waits).
     pub fn on_disconnect(&self) {
         self.update_state(|st| {
             st.conn_id = None;
@@ -1344,6 +1379,7 @@ impl E2eeController {
             st.closed = true;
             st.rules_pending = false;
         });
+        self.disconnect_cv.notify_all();
         self.pub_keys.clear();
         self.scope_keys.clear();
         self.dm_devices.clear();
@@ -1352,6 +1388,45 @@ impl E2eeController {
         self.call_media_cache.clear();
         self.media_failures.clear();
         self.revocation_notices.clear();
+        self.media_roster
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.pending_dm_changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Waits up to `delay`, returning `false` early if the connection disconnects
+    /// or its epoch/conn_id changes.
+    fn wait_retry_or_disconnect(
+        &self,
+        conn_epoch: u64,
+        conn_id: Option<u64>,
+        delay: Duration,
+    ) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + delay;
+        loop {
+            if st.closed
+                || st.conn_epoch != conn_epoch
+                || (conn_id.is_some() && st.conn_id != conn_id)
+            {
+                return false;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return true;
+            };
+            if rem.is_zero() {
+                return true;
+            }
+            let (guard, _) = self
+                .disconnect_cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            st = guard;
+        }
     }
 
     fn require_identity(&self) -> Result<Identity, String> {
@@ -1467,7 +1542,7 @@ impl E2eeController {
         let Ok(id) = self.require_identity() else {
             return String::new();
         };
-        let Ok((pub_key, _)) = id.x25519() else {
+        let Ok(pub_key) = id.x25519_public() else {
             return String::new();
         };
         BASE64_STD.encode(pub_key)
@@ -1616,7 +1691,7 @@ impl E2eeController {
             return Ok(d);
         };
         let id = self.require_identity()?;
-        let (own, _) = id.x25519()?;
+        let own = id.x25519_public()?;
         let (safety_number, digest) = compute_safety_number(&own, &peer);
         d.safety_number = safety_number;
         d.peer_key_available = true;
@@ -1677,41 +1752,33 @@ impl E2eeController {
     /// and `Failed`, with epoch-guarded in-flight coalescing and bounded
     /// retry-after backoff (`lookupPeerPubKey`).
     pub fn lookup_peer_pub_key(&self, unique_id: &str) -> ([u8; 32], PeerKeyLookup) {
-        let (done, epoch) = match self.pub_keys.get_or_claim_fetch(unique_id) {
-            FetchClaim::Cached { key, .. } => {
-                if self.verified_cached_peer(unique_id, key) {
-                    return (key, PeerKeyLookup::Found);
-                }
-                return self.lookup_peer_pub_key(unique_id);
-            }
-            FetchClaim::Follower { done, .. } => {
-                wait_done(&done);
-                if let Some(key) = self.pub_keys.get(unique_id) {
+        let mut leader_claim = None;
+        for _ in 0..3u8 {
+            match self.pub_keys.get_or_claim_fetch(unique_id) {
+                FetchClaim::Cached { key, .. } => {
                     if self.verified_cached_peer(unique_id, key) {
                         return (key, PeerKeyLookup::Found);
                     }
-                    return ([0u8; 32], PeerKeyLookup::Failed);
+                    // Cache entry was invalidated against the persistent pin; retry boundedly.
                 }
-                match self.pub_keys.get_or_claim_fetch(unique_id) {
-                    FetchClaim::Cached { key, .. } => {
+                FetchClaim::Follower { done, .. } => {
+                    wait_done(&done);
+                    if let Some(key) = self.pub_keys.get(unique_id) {
                         if self.verified_cached_peer(unique_id, key) {
-                            return (key, PeerKeyLookup::Found);
-                        }
-                        return self.lookup_peer_pub_key(unique_id);
-                    }
-                    FetchClaim::Follower { done: done2, .. } => {
-                        wait_done(&done2);
-                        if let Some(key) = self.pub_keys.get(unique_id)
-                            && self.verified_cached_peer(unique_id, key)
-                        {
                             return (key, PeerKeyLookup::Found);
                         }
                         return ([0u8; 32], PeerKeyLookup::Failed);
                     }
-                    FetchClaim::Leader { done, epoch } => (done, epoch),
+                    // Leader finished without caching; retry boundedly to claim or observe.
+                }
+                FetchClaim::Leader { done, epoch } => {
+                    leader_claim = Some((done, epoch));
+                    break;
                 }
             }
-            FetchClaim::Leader { done, epoch } => (done, epoch),
+        }
+        let Some((done, epoch)) = leader_claim else {
+            return ([0u8; 32], PeerKeyLookup::Failed);
         };
 
         struct FinishGuard<'a> {
@@ -1735,8 +1802,7 @@ impl E2eeController {
         let Some(identity) = st.identity else {
             return ([0u8; 32], PeerKeyLookup::Failed);
         };
-        let Ok((pin_path, pin_server)) = self.trust.peer_pin_path(&identity, &st.addr, unique_id)
-        else {
+        let Ok(pin_target) = self.trust.peer_pin_path(&identity, &st.addr, unique_id) else {
             return ([0u8; 32], PeerKeyLookup::Failed);
         };
         if self.state().conn_id != st.conn_id {
@@ -1803,8 +1869,7 @@ impl E2eeController {
             unique_id,
             &resp.public_key,
             true,
-            &pin_path,
-            &pin_server,
+            &pin_target,
             confirmer.as_ref(),
             || {
                 self.dm_devices.forget(&[unique_id]);
@@ -1838,12 +1903,13 @@ impl E2eeController {
     }
 
     /// Requests `uid`'s key record + device directory, honouring one short
-    /// rate-limit pause (`requestDeviceDirectory`).
+    /// disconnect-aware rate-limit pause (`requestDeviceDirectory`).
     pub fn request_device_directory(
         &self,
         conn_id: Option<u64>,
         uid: &str,
     ) -> Result<KeyResponse, String> {
+        let conn_epoch = self.state().conn_epoch;
         for attempt in 0..2u8 {
             match self.request_wire::<KeyRequest, KeyResponse>(
                 conn_id,
@@ -1866,7 +1932,10 @@ impl E2eeController {
                         && rf.response.retry_after_ms > 0
                         && rf.response.retry_after_ms <= 5_000 =>
                 {
-                    thread::sleep(Duration::from_millis(rf.response.retry_after_ms as u64));
+                    let delay = Duration::from_millis(rf.response.retry_after_ms as u64);
+                    if !self.wait_retry_or_disconnect(conn_epoch, conn_id, delay) {
+                        return Err("not connected".to_owned());
+                    }
                 }
                 Err(err) => return Err(err.to_string()),
             }
@@ -1886,7 +1955,7 @@ impl E2eeController {
             .clone()
             .ok_or_else(|| "no active identity".to_owned())?;
 
-        let pin_info = if uid != own_uid {
+        let pin_target = if uid != own_uid {
             Some(self.trust.peer_pin_path(&identity, &st.addr, uid)?)
         } else {
             None
@@ -1902,10 +1971,10 @@ impl E2eeController {
                         .load(&self.trust, &identity, &st.addr, &own_uid)?;
                 return Ok(without_own_revoked_devices(devices, &own_revoked));
             }
-            if let Some((ref pin_path, _)) = pin_info
+            if let Some(ref target) = pin_target
                 && let Err(err) = self
                     .trust
-                    .cached_devices_still_pinned(pin_path, &cached_pin)
+                    .cached_devices_still_pinned(&target.path, &cached_pin)
             {
                 self.dm_devices.forget(&[uid]);
                 return Err(err);
@@ -1916,21 +1985,20 @@ impl E2eeController {
         let resp = self.request_device_directory(conn_id, uid)?;
         let (signing, encryption, verified_pin) = if uid == own_uid {
             let sig = load_public_key(&identity.public_key).map_err(|e| e.to_string())?;
-            let (enc, _) = identity.x25519()?;
+            let enc = identity.x25519_public()?;
             (sig.to_vec(), enc, String::new())
         } else if !resp.devices.is_empty() {
             if resp.public_key.is_empty() {
                 return Err(ERR_DM_DEVICES_UNVERIFIED.to_owned());
             }
-            let (pin_path, pin_server) = pin_info
+            let target = pin_target
                 .as_ref()
                 .ok_or_else(|| "server identity unavailable".to_owned())?;
             let enc = self.trust.verify_peer_record_at(
                 uid,
                 &resp.public_key,
                 false,
-                pin_path,
-                pin_server,
+                target,
                 None,
                 || {},
             )?;
@@ -1940,7 +2008,21 @@ impl E2eeController {
             (Vec::new(), [0u8; 32], String::new())
         };
 
-        let mut devices = verify_dm_devices(uid, &signing, encryption, &resp.devices)?;
+        let stored_pins =
+            self.signed_revocations
+                .load_pins(&self.trust, &identity, &st.addr, uid)?;
+        let own_revoked = if uid == own_uid {
+            self.own_revocations
+                .load(&self.trust, &identity, &st.addr, &own_uid)?
+        } else {
+            OwnDeviceRevocations::default()
+        };
+
+        // Drop already-revoked approvers before walking the initial chain so a
+        // previously revoked device cannot vouch for descendants or sign new
+        // revocations.
+        let initial_list = without_revoked_approvers(&resp.devices, &stored_pins, &own_revoked);
+        let mut devices = verify_dm_devices(uid, &signing, encryption, &initial_list)?;
         let consumer = self
             .ratchet_consumer
             .lock()
@@ -1965,15 +2047,10 @@ impl E2eeController {
         }
         devices = filtered;
 
-        let own_revoked = if uid == own_uid {
-            self.own_revocations
-                .load(&self.trust, &identity, &st.addr, &own_uid)?
-        } else {
-            OwnDeviceRevocations::default()
-        };
-
+        // Re-walk the approval chain without any approvers revoked in this
+        // listing (or locally) so transitive descendants are never trusted.
         let reduced = without_revoked_approvers(&resp.devices, &pins, &own_revoked);
-        if reduced.len() != resp.devices.len() {
+        if reduced.len() != initial_list.len() {
             let reverified = verify_dm_devices(uid, &signing, encryption, &reduced)?;
             devices = without_pinned_revocations(&reverified, &pins);
         }
@@ -2032,7 +2109,7 @@ impl E2eeController {
         let Ok(id) = self.require_identity() else {
             return false;
         };
-        let Ok((pub_key, _)) = id.x25519() else {
+        let Ok(pub_key) = id.x25519_public() else {
             return false;
         };
         let st = self.state();
@@ -2203,7 +2280,8 @@ impl E2eeController {
     }
 
     /// Runs a bounded background decrypt task (`startDecrypt`). Returns `false`
-    /// immediately on saturation without queuing unbounded closures.
+    /// immediately on saturation without queuing unbounded closures. Any worker
+    /// drains buffered DM change events before releasing its permit.
     pub fn start_decrypt(
         self: &Arc<Self>,
         name: &'static str,
@@ -2215,9 +2293,28 @@ impl E2eeController {
         let this = Arc::clone(self);
         let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
             let _permit = permit;
-            work(this);
+            work(Arc::clone(&this));
+            this.drain_pending_dm_changes();
         });
         spawned.is_ok()
+    }
+
+    fn drain_pending_dm_changes(&self) {
+        loop {
+            let next = self
+                .pending_dm_changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            let Some((epoch, chat, payload)) = next else {
+                return;
+            };
+            let st = self.state();
+            if st.closed || st.conn_epoch != epoch {
+                continue;
+            }
+            self.decrypt_dm_sync(chat, &payload);
+        }
     }
 
     /// Decrypts a live event envelope (`"chat"`, `"chat_edited"`,
@@ -2246,7 +2343,9 @@ impl E2eeController {
         data: &serde_json::Value,
         payload: &str,
     ) -> Option<String> {
-        let raw_data = serde_json::to_vec(data).ok()?;
+        let Ok(raw_data) = serde_json::to_vec(data) else {
+            return Some(payload.to_owned());
+        };
         let mut chat = ChatBroadcast::default();
         if chat.wire_decode(&raw_data).is_err() {
             return Some(payload.to_owned());
@@ -2265,9 +2364,39 @@ impl E2eeController {
             }
             chat.direct = true;
             let payload_owned = payload.to_owned();
-            let _ = self.start_decrypt("decryptDM", move |ctrl| {
+            let chat_fallback = chat.clone();
+            let payload_fallback = payload_owned.clone();
+            if !self.start_decrypt("decryptDM", move |ctrl| {
                 ctrl.decrypt_dm_sync(chat, &payload_owned);
-            });
+            }) {
+                // Worker pool is saturated: buffer in a bounded queue drained
+                // by finishing workers so DM edits/deletes are never silently
+                // dropped, and kick a drain worker in case a slot just opened.
+                let epoch = self.state().conn_epoch;
+                let dropped = {
+                    let mut q = self
+                        .pending_dm_changes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if q.len() < MAX_PENDING_DM_CHANGE_DECRYPTS {
+                        q.push_back((epoch, chat_fallback, payload_fallback));
+                        None
+                    } else {
+                        Some(chat_fallback)
+                    }
+                };
+                if let Some(dropped_chat) = dropped {
+                    warn!(
+                        action = %dropped_chat.dm_action,
+                        reference = %dropped_chat.ref_client_msg_id,
+                        "dm change: decrypt worker pool and pending queue saturated; dropping change"
+                    );
+                } else {
+                    let _ = self.start_decrypt("decryptDM", |_ctrl| {
+                        // `start_decrypt` automatically drains `pending_dm_changes`.
+                    });
+                }
+            }
             return None;
         }
 
@@ -2422,7 +2551,7 @@ impl E2eeController {
         key_id: u32,
         work: ScopeDecryptWork,
     ) -> bool {
-        let (leader, queued, leader_work) = self.scope_keys.queue_pull(scope, key_id, work);
+        let (leader, queued, epoch, leader_work) = self.scope_keys.queue_pull(scope, key_id, work);
         if !queued {
             return false;
         }
@@ -2431,16 +2560,50 @@ impl E2eeController {
         }
         let leader_work = leader_work.expect("leader returned work");
         if !self.start_decrypt("chatKeyFetch", move |ctrl| {
-            ctrl.await_scope_key(scope, key_id);
+            struct ScopePullGuard {
+                ctrl: Arc<E2eeController>,
+                scope: i64,
+                key_id: u32,
+                epoch: u64,
+                finished: bool,
+            }
+            impl Drop for ScopePullGuard {
+                fn drop(&mut self) {
+                    if !self.finished {
+                        // Release `in_flight` and drop any queued follower
+                        // closures so a panic never leaks `in_flight` or forms
+                        // an `Arc<E2eeController>` cycle.
+                        let _ = self.ctrl.scope_keys.finish_queued_pull(
+                            self.scope,
+                            self.key_id,
+                            self.epoch,
+                        );
+                    }
+                }
+            }
+            let mut guard = ScopePullGuard {
+                ctrl: Arc::clone(&ctrl),
+                scope,
+                key_id,
+                epoch,
+                finished: false,
+            };
+            ctrl.await_scope_key(scope, key_id, epoch);
             let text = (leader_work.resolve)();
-            let followers = ctrl.scope_keys.finish_queued_pull(scope, key_id);
+            let (followers, still_current) =
+                ctrl.scope_keys.finish_queued_pull(scope, key_id, epoch);
+            guard.finished = true;
+            if !still_current {
+                return;
+            }
             (leader_work.emit)(text);
             for cb in followers {
                 let t = (cb.resolve)();
                 (cb.emit)(t);
             }
         }) {
-            for cb in self.scope_keys.finish_queued_pull(scope, key_id) {
+            let (followers, _) = self.scope_keys.finish_queued_pull(scope, key_id, epoch);
+            for cb in followers {
                 (cb.emit)(MISSING_KEY_TEXT.to_owned());
             }
             return false;
@@ -2448,10 +2611,13 @@ impl E2eeController {
         true
     }
 
-    fn await_scope_key(&self, scope: i64, key_id: u32) {
+    fn await_scope_key(&self, scope: i64, key_id: u32, epoch: u64) {
         let deadline = Instant::now() + SCOPE_KEY_WAIT;
         loop {
-            if self.scope_keys.has(scope, key_id) || self.scope_keys.is_refused(scope, key_id) {
+            if self.scope_keys.epoch() != epoch
+                || self.scope_keys.has(scope, key_id)
+                || self.scope_keys.is_refused(scope, key_id)
+            {
                 return;
             }
             if Instant::now() >= deadline {

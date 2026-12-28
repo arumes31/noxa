@@ -921,8 +921,19 @@ feature `deterministic-for-parity` outside a dev-dependency.
   files: consumer, control, readiness, receive, recovery, send, session,
   store, tombstone, trust, and wire envelopes) backed by `noxa-e2ee-ratchet`,
   `noxa-e2ee-durable`, `noxa-admission`, and `noxa-olmdir`, with zero `unsafe`
-  and zero `ring`. Wave 7C-2+ client E2EE/DM/device orchestration, runtime
-  networking, voice/video, and desktop UI bindings wait.
+  and zero `ring`. Wave 7C-2 adds the client E2EE, Media E2EE, Devices,
+  Revocations, Olm Directory, and Direct Messaging layer (`e2ee/` porting all
+  14 Go files: `e2e.go`, `media_e2ee.go`, `call_media_e2ee.go`, `devices.go`,
+  `device_revocations.go`, `signed_device_revocations.go`, `olm_directory.go`,
+  `dm_binding.go`, `dm_changes.go`, `dm_context.go`, `dm_devices.go`,
+  `dm_disappearing.go`, `dm_history_copy.go`, and `dm_identity_trust.go`) using
+  pure-Rust NaCl `secretbox`/`box`/`box_seal_anonymous` (`crypto_secretbox`,
+  `x25519-dalek`, `salsa20`, `blake2`), `noxa-e2ee`, `noxa-devicetrust`, and
+  `noxa-deviceproof` with zero `unsafe` and zero `ring`; Wave 7C-2 hardens
+  `DmTrustStore` with typed `PinTarget` deletion-fenced writes, epoch-guarded
+  `ScopeKeyStore`/`CallMediaStateCache`, fail-closed `disappearing_ttl`, and
+  bounded DM-change worker saturation buffering. Wave 7D+ runtime networking,
+  voice/video, and desktop UI bindings wait.
 - `noxa-client-updater`: ports the portable desktop auto-updater engine from
   `client/updater*.go`, `client/update_reconnect.go`,
   `client/update_transition_guard.go`, and `client/update_window.go` with zero
@@ -1030,7 +1041,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
-| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data, identity, TOFU, settings, storage & security helpers ported; Wave 7B+ runtime, networking, E2EE orchestration, voice/video, and desktop UI wait |
+| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), and Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files) ported; Wave 7D+ runtime networking, voice/video, and desktop UI wait |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | part (41 lines): Wave 6A core hub, transport, auth, sessions & presence + Wave 6C-1 channels, chat, keys/migrate, chatx, conversations, discussions, polls, webhooks & moderation ported; Waves 6B/6D/6E devices/voice/roles wait |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |

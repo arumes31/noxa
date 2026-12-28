@@ -40,6 +40,9 @@ pub const DM_REDACT_RETRY: Duration = Duration::from_secs(30);
 /// archives before being considered fully redacted (`dmRedactGiveUp`).
 pub const DM_REDACT_GIVE_UP: usize = 5;
 
+/// Maximum per-key miss entries retained in memory for pending redactions.
+const MAX_REDACT_MISSES: usize = 4096;
+
 /// Reports whether `seconds` is one of the offered disappearing-message timers.
 #[must_use]
 pub const fn is_offered_disappear_option(seconds: i64) -> bool {
@@ -179,16 +182,22 @@ impl DmDisappearState {
     }
 
     /// Returns the current conversation disappearing timer in seconds (`0` = off)
-    /// (`dmDisappearingTTL`).
-    #[must_use]
-    pub fn disappearing_ttl(dm_mu: &Mutex<()>, store: &DmHistoryStore, peer: &str) -> i64 {
+    /// (`dmDisappearingTTL`). Fails closed on unreadable/corrupt local history
+    /// so callers never send a permanent message when a timer cannot be loaded.
+    pub fn disappearing_ttl(
+        dm_mu: &Mutex<()>,
+        store: &DmHistoryStore,
+        peer: &str,
+    ) -> Result<i64, String> {
         if peer.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let _guard = dm_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        match store.load(peer) {
-            Ok(l) if valid_disappear_ttl(l.disappearing) => l.disappearing,
-            _ => 0,
+        let log = store.load(peer)?;
+        if valid_disappear_ttl(log.disappearing) {
+            Ok(log.disappearing)
+        } else {
+            Ok(0)
         }
     }
 
@@ -269,10 +278,20 @@ impl DmDisappearState {
 
         for p in store.peers() {
             let _guard = dm_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            let Ok(mut log) = store.load(&p.unique_id) else {
-                continue;
+            let mut log = match store.load(&p.unique_id) {
+                Ok(l) => l,
+                Err(err) => {
+                    warn!(peer = %p.unique_id, error = %err, "disappearing messages: failed to load log; retrying next sweep");
+                    let retry = now_unix.max(1);
+                    if next == 0 || retry < next {
+                        next = retry;
+                    }
+                    continue;
+                }
             };
             let mut changed = false;
+            let mut peer_expired = Vec::new();
+            let mut peer_need_redact = false;
             for e in &mut log.messages {
                 if e.expired {
                     if !e.redacted && e.protocol == RATCHET_PROTOCOL {
@@ -295,19 +314,28 @@ impl DmDisappearState {
                 e.edited = false;
                 e.redacted = e.protocol != RATCHET_PROTOCOL;
                 if !e.redacted {
-                    need_redact = true;
+                    peer_need_redact = true;
                 }
-                expired
-                    .entry(log.peer.clone())
-                    .or_default()
-                    .push(DmExpiredMessage {
-                        from: e.from_unique_id.clone(),
-                        client_msg_id: e.client_msg_id.clone(),
-                    });
+                peer_expired.push(DmExpiredMessage {
+                    from: e.from_unique_id.clone(),
+                    client_msg_id: e.client_msg_id.clone(),
+                });
                 changed = true;
             }
-            if changed && let Err(err) = store.save(log) {
-                warn!(error = %err, "disappearing messages: failed to save expired log");
+            if changed {
+                let peer_key = log.peer.clone();
+                if let Err(err) = store.save(log) {
+                    warn!(peer = %peer_key, error = %err, "disappearing messages: failed to save expired log; retrying next sweep");
+                    let retry = now_unix.max(1);
+                    if next == 0 || retry < next {
+                        next = retry;
+                    }
+                } else {
+                    if peer_need_redact {
+                        need_redact = true;
+                    }
+                    expired.entry(peer_key).or_default().extend(peer_expired);
+                }
             }
         }
         (expired, need_redact, next)
@@ -371,6 +399,7 @@ impl DmDisappearState {
                 return cached.clone();
             }
         }
+        let generation = self.reopened.load(Ordering::SeqCst);
         let mut out = HashMap::new();
         for p in store.peers() {
             let log = {
@@ -390,7 +419,9 @@ impl DmDisappearState {
             }
         }
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        st.pending = Some(out.clone());
+        if self.reopened.load(Ordering::SeqCst) == generation {
+            st.pending = Some(out.clone());
+        }
         out
     }
 
@@ -438,10 +469,14 @@ impl DmDisappearState {
 
         {
             let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            st.misses.retain(|k, _| pending.contains_key(k));
             for (k, archive) in &pending {
                 if done.contains(k) || blocked.contains(k) {
                     st.misses.remove(k);
                 } else if archive.is_empty() && all_sessions {
+                    if !st.misses.contains_key(k) && st.misses.len() >= MAX_REDACT_MISSES {
+                        continue;
+                    }
                     let count = st.misses.entry(k.clone()).or_insert(0);
                     *count += 1;
                     if *count >= self.redact_give_up {
@@ -471,15 +506,21 @@ impl DmDisappearState {
     ) where
         F: FnMut(&str, &[DmExpiredMessage]),
     {
-        let (seen, due, mut redact, mut pending_redact) = {
-            let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let (due, mut redact, mut pending_redact) = {
+            let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let seen = st.next;
             let due = seen == 0 || (seen > 0 && seen <= now_unix);
+            if due {
+                // Reset `next` before scanning so any `note_disappearing(at)`
+                // arriving mid-sweep (even for `at > seen`) is captured and
+                // merged with the scan result below.
+                st.next = -1;
+            }
             let redact = st.redact
                 && st
                     .redact_at
                     .is_none_or(|at| now_inst.saturating_duration_since(at) >= self.redact_retry);
-            (seen, due, redact, st.redact)
+            (due, redact, st.redact)
         };
         if !due && !redact {
             return;
@@ -497,14 +538,13 @@ impl DmDisappearState {
                 on_expired(peer, list);
             }
             let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let current = st.next;
-            if current != seen && current > 0 && (next <= 0 || current < next) {
-                // Keep earlier expiry noted while sweep ran.
-            } else if next > 0 {
-                st.next = next;
-            } else {
-                st.next = -1;
-            }
+            let noted = st.next;
+            st.next = match (noted > 0, next > 0) {
+                (true, true) => noted.min(next),
+                (true, false) => noted,
+                (false, true) => next,
+                (false, false) => -1,
+            };
         }
         if redact && pending_redact {
             pending_redact =

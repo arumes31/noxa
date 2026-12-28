@@ -1,7 +1,7 @@
 //! Signed device revocation pinning, filtering, and notification
 //! (port of `client/signed_device_revocations.go`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -29,6 +29,9 @@ const MAX_SIGNED_REVOCATIONS_BYTES: usize = 256 * 1024;
 
 /// Maximum per-session revocation notice entries kept in memory.
 const MAX_REVOCATION_NOTICES: usize = 4096;
+
+/// Maximum per-session revocation baseline accounts kept in memory.
+const MAX_REVOCATION_BASELINES: usize = 4096;
 
 /// One verified signed device revocation (`signedRevocationPin`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,14 +79,14 @@ pub fn signed_revocations_path(
     addr: &str,
     uid: &str,
 ) -> Result<PathBuf, String> {
+    if trust.fence().is_deleted(&identity.public_key) {
+        return Err(ERR_IDENTITY_DELETED.to_owned());
+    }
     let local = noxa_auth::load_public_key(&identity.public_key).map_err(|e| e.to_string())?;
     let server =
         canonical_server_destination(addr).map_err(|_| "server identity unavailable".to_owned())?;
     if server.is_empty() || uid.is_empty() {
         return Err("server identity unavailable".to_owned());
-    }
-    if trust.fence().is_deleted(&identity.public_key) {
-        return Err(ERR_IDENTITY_DELETED.to_owned());
     }
     Ok(dm_pin_path_for(
         trust.root(),
@@ -116,8 +119,8 @@ impl SignedRevocationsStore {
     }
 
     /// Reads `uid`'s currently pinned signed revocations. Returns an empty
-    /// list when no pin namespace is available; returns an error if the stored
-    /// file is unreadable or corrupt.
+    /// list when no pin namespace is available; returns an error if the
+    /// identity is deleted or the stored file is unreadable/corrupt.
     pub fn load_pins(
         &self,
         trust: &DmTrustStore,
@@ -125,8 +128,10 @@ impl SignedRevocationsStore {
         addr: &str,
         uid: &str,
     ) -> Result<Vec<SignedRevocationPin>, String> {
-        let Ok(path) = signed_revocations_path(trust, identity, addr, uid) else {
-            return Ok(Vec::new());
+        let path = match signed_revocations_path(trust, identity, addr, uid) {
+            Ok(p) => p,
+            Err(err) if err == ERR_IDENTITY_DELETED => return Err(err),
+            Err(_) => return Ok(Vec::new()),
         };
         let _guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(read_signed_revocations(&path)?.pins)
@@ -145,11 +150,16 @@ impl SignedRevocationsStore {
         let Some(identity) = identity else {
             return Ok((Vec::new(), Vec::new()));
         };
+        if trust.fence().is_deleted(&identity.public_key) {
+            return Err(ERR_IDENTITY_DELETED.to_owned());
+        }
         let Ok(root) = noxa_auth::load_public_key(&identity.public_key) else {
             return Ok((Vec::new(), Vec::new()));
         };
-        let Ok(path) = signed_revocations_path(trust, identity, addr, uid) else {
-            return Ok((Vec::new(), Vec::new()));
+        let path = match signed_revocations_path(trust, identity, addr, uid) {
+            Ok(p) => p,
+            Err(err) if err == ERR_IDENTITY_DELETED => return Err(err),
+            Err(_) => return Ok((Vec::new(), Vec::new())),
         };
         let _move_guard = trust.lock_pin_move();
         if trust.fence().is_deleted(&identity.public_key) {
@@ -331,6 +341,9 @@ impl RevocationNoticeTracker {
         };
 
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.baseline.contains(uid) && st.baseline.len() >= MAX_REVOCATION_BASELINES {
+            st.baseline.clear();
+        }
         let baseline = st.baseline.insert(uid.to_owned());
         if st.notices.len() >= MAX_REVOCATION_NOTICES {
             st.notices.clear();
@@ -406,11 +419,34 @@ pub fn apply_device_revocations(
     if !pins.is_empty()
         && let Some(c) = consumer
     {
+        let kept_ids: HashSet<&str> = filtered.iter().map(|d| d.device_id.as_str()).collect();
+        let kept_first_ids: HashSet<&str> = filtered
+            .iter()
+            .filter(|d| d.first)
+            .map(|d| d.device_id.as_str())
+            .collect();
+        let mut to_revoke: BTreeSet<&str> = BTreeSet::new();
+        // Apply the same first-device self-revocation rule as
+        // `without_pinned_revocations`: a pin naming the first device only
+        // revokes it in ratchet if the first device was actually dropped
+        // (i.e. self-revoked).
         for p in &pins {
-            if let Err(err) = c.revoke_device(uid, &p.device_id) {
+            if !kept_first_ids.contains(p.device_id.as_str()) {
+                to_revoke.insert(p.device_id.as_str());
+            }
+        }
+        // Also propagate any relisted/renamed device IDs removed by
+        // `without_pinned_revocations` via a matching signing key.
+        for d in devices {
+            if !kept_ids.contains(d.device_id.as_str()) {
+                to_revoke.insert(d.device_id.as_str());
+            }
+        }
+        for device_id in to_revoke {
+            if let Err(err) = c.revoke_device(uid, device_id) {
                 warn!(
                     uid = %uid,
-                    device_id = %p.device_id,
+                    device_id = %device_id,
                     error = %err,
                     "devices: recording signed revocation in secure messaging failed"
                 );
