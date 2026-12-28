@@ -1495,6 +1495,12 @@ impl ChatContentExtension {
                 )
                 .await;
         };
+        let _action = client.lock_role_action().await;
+        if let Err(err) = server.require_role_access(client, 0, &Capability::MANAGE_CHAT_FILTERS) {
+            drop(_action);
+            drop(_guard);
+            return server.send_role_error(client, origin, err).await;
+        }
         let Some(chat_store) = self.chat_store.as_ref() else {
             return server
                 .send_error_for(

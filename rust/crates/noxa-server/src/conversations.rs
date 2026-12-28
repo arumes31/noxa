@@ -492,16 +492,45 @@ impl ChatContentExtension {
             .unwrap_or_default();
 
         if is_read {
-            let mut result = match backend.read_conversations(&uid, &req).await {
-                Ok(res) => res,
-                Err(err) => return self.conversation_error(server, client, origin, err).await,
-            };
-            for c in &mut result.conversations {
-                apply_conversation_calls(c, &uid, &calls);
-            }
-            return server
-                .write_committed_reply(client, MSG_CONVERSATION_RESULT, &result)
+            // Deliver inside the store's membership read transaction so a
+            // concurrent removal cannot complete before the reply is written.
+            let dispatch_err: std::sync::Arc<Mutex<Option<DispatchError>>> =
+                std::sync::Arc::new(Mutex::new(None));
+            let dispatch_err_cb = std::sync::Arc::clone(&dispatch_err);
+            let uid_cb = uid.clone();
+            let calls_ref = &calls;
+            let deliver: crate::content_store::ConversationDeliverFn<'_> =
+                Box::new(move |mut result| {
+                    Box::pin(async move {
+                        for c in &mut result.conversations {
+                            apply_conversation_calls(c, &uid_cb, calls_ref);
+                        }
+                        if let Err(err) = server
+                            .write_committed_reply(client, MSG_CONVERSATION_RESULT, &result)
+                            .await
+                        {
+                            *dispatch_err_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            return Err(ContentStoreError::Unavailable(
+                                "conversation reply delivery failed".into(),
+                            ));
+                        }
+                        Ok(())
+                    })
+                });
+            let res = backend
+                .read_conversations_deliver(&uid, &req, deliver)
                 .await;
+            if let Some(err) = dispatch_err
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                return Err(err);
+            }
+            return match res {
+                Ok(()) => Ok(()),
+                Err(err) => self.conversation_error(server, client, origin, err).await,
+            };
         }
 
         let mut result = ConversationResult {

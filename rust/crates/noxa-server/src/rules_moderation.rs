@@ -639,6 +639,10 @@ impl ChatContentExtension {
                     result.pending = true;
                 }
             }
+        } else if server.deps.recorder.is_some() {
+            // Never report cleanup_pending=false when recordings are enabled on
+            // the server but no recording-revocation hook is wired.
+            result.pending = true;
         }
 
         let action = if result.saved {

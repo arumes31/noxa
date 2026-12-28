@@ -774,7 +774,14 @@ impl ChatContentExtension {
             None
         };
 
-        let mut binding: Option<DMKeyBinding> = None;
+        let mut binding: Option<DMKeyBinding> = if !msg.client_msg_id.is_empty() {
+            Some(DMKeyBinding {
+                client_msg_id: msg.client_msg_id.clone(),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
         if !msg.recipient_public_key.is_empty() {
             let Some(recipient_key) = canonical_dm_key(&msg.recipient_public_key) else {
                 drop(meta_guard);

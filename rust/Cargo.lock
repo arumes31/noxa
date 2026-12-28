@@ -2412,6 +2412,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "idna",
+ "image",
  "noxa-auth",
  "noxa-authorization",
  "noxa-broadcast",

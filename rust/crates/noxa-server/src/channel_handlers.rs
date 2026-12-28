@@ -233,7 +233,7 @@ impl ChatContentExtension {
 
         // Channel 0 is the connected lobby: leaving requires no join permission.
         if msg.channel_id == 0 {
-            let rotated_scope = {
+            let (rotated_scope, ack_res) = {
                 let _meta = server.role_metadata_mu.lock().await;
                 let _action = client.lock_role_action().await;
                 if let Err(err) = server.require_role_session(client) {
@@ -249,13 +249,13 @@ impl ChatContentExtension {
                             .await;
                     }
                 };
-                self.acknowledge_join(server, client, &requested).await?;
-                rotated
+                let ack = self.acknowledge_join(server, client, &requested).await;
+                (rotated, ack)
             };
             if let Some(scope) = rotated_scope {
                 self.rotate_and_redistribute_scope_key(server, scope).await;
             }
-            return Ok(());
+            return ack_res;
         }
 
         // Pre-check CONNECT, channel existence, text_only, rules, and password requirement.
@@ -387,7 +387,7 @@ impl ChatContentExtension {
         }
 
         // Re-check policy and commit under role_metadata_mu + client.lock_role_action().
-        let rotated_scope = {
+        let (rotated_scope, ack_res) = {
             let _meta = server.role_metadata_mu.lock().await;
             let _action = client.lock_role_action().await;
             let evaluator =
@@ -476,13 +476,13 @@ impl ChatContentExtension {
                         .await;
                 }
             };
-            self.acknowledge_join(server, client, &msg).await?;
-            rotated
+            let ack = self.acknowledge_join(server, client, &msg).await;
+            (rotated, ack)
         };
         if let Some(scope) = rotated_scope {
             self.rotate_and_redistribute_scope_key(server, scope).await;
         }
-        Ok(())
+        ack_res
     }
 
     /// Leaves the client's current channel to the lobby (`leaveOwnChannelInContext`).
@@ -1227,6 +1227,9 @@ async fn do_rotate_and_redistribute(
         }
 
         // Bounded concurrency fan-out matching Go's runReconcileFanout.
+        // Re-verify fresh channel authorization under the client's role-action
+        // lock right before delivering each sealed key so a policy revocation
+        // or kick that completed during key rotation/sealing blocks delivery.
         if let Some(srv_arc) = server.upgrade_self() {
             let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_KEY_FANOUT));
             let mut handles = Vec::with_capacity(deliveries.len());
@@ -1237,6 +1240,19 @@ async fn do_rotate_and_redistribute(
                     let Ok(_permit) = sem.acquire_owned().await else {
                         return;
                     };
+                    let _action = c.lock_role_action().await;
+                    if c.session_revoked() || c.is_closed() {
+                        return;
+                    }
+                    let Ok(fresh_eval) = srv.role_evaluator() else {
+                        return;
+                    };
+                    if !fresh_eval
+                        .evaluate(c.user_id(), scope, &Capability::VIEW_CHANNEL)
+                        .allowed
+                    {
+                        return;
+                    }
                     if let Err(err) = srv
                         .write_metadata_reply(&c, noxa_netproto::MSG_CHANNEL_KEY, &ck)
                         .await
@@ -1255,6 +1271,19 @@ async fn do_rotate_and_redistribute(
             }
         } else {
             for (c, ck) in deliveries {
+                let _action = c.lock_role_action().await;
+                if c.session_revoked() || c.is_closed() {
+                    continue;
+                }
+                let Ok(fresh_eval) = server.role_evaluator() else {
+                    continue;
+                };
+                if !fresh_eval
+                    .evaluate(c.user_id(), scope, &Capability::VIEW_CHANNEL)
+                    .allowed
+                {
+                    continue;
+                }
                 let _ = server
                     .write_metadata_reply(&c, noxa_netproto::MSG_CHANNEL_KEY, &ck)
                     .await;

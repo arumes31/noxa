@@ -357,7 +357,7 @@ impl IncomingWebhookProcessor {
             > = Arc::new(std::sync::Mutex::new(None));
             let held_reservation_cb = Arc::clone(&held_reservation);
 
-            let eval = evaluator.clone();
+            let authority_cb = server.deps.authority.clone();
             let sm_clone = Arc::clone(sm);
             let content_owned = payload.content.clone();
             let expected_channel_id = hook_pre.channel_id;
@@ -374,13 +374,27 @@ impl IncomingWebhookProcessor {
                 if !creator_allowed || creator_banned {
                     return Err(ContentStoreError::WebhookDenied);
                 }
+                // Re-fetch a fresh role-policy snapshot AFTER the database
+                // `FOR UPDATE` row lock is acquired, right before commit, so
+                // a permission revoked during the ban lookup, scope-key
+                // preparation, or row-lock wait blocks message insertion
+                // without holding a policy lease across DB lock waits.
+                let fresh_eval = authority_cb
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ContentStoreError::Unavailable("role authority unavailable".into())
+                    })?
+                    .evaluator()
+                    .map_err(|_| {
+                        ContentStoreError::Unavailable("role policy unavailable".into())
+                    })?;
                 for cap in [
                     Capability::VIEW_CHANNEL,
                     Capability::READ_HISTORY,
                     Capability::MANAGE_CHANNELS,
                     Capability::SEND_MESSAGES,
                 ] {
-                    if !eval
+                    if !fresh_eval
                         .evaluate(hook.creator_id, hook.channel_id, &cap)
                         .allowed
                     {
@@ -394,7 +408,7 @@ impl IncomingWebhookProcessor {
                     return Err(ContentStoreError::WebhookDenied);
                 };
                 if ch.slow_mode_seconds > 0
-                    && !eval
+                    && !fresh_eval
                         .evaluate(
                             hook.creator_id,
                             hook.channel_id,

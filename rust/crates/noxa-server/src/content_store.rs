@@ -439,7 +439,30 @@ pub trait ConversationStore: Send + Sync {
         uid: &str,
         req: &ConversationRequest,
     ) -> Result<ConversationResult, ContentStoreError>;
+
+    /// Reads conversations and runs `deliver` while the store still holds the
+    /// membership read locks, so a concurrent removal cannot complete before
+    /// the reply reaches the reader. The default reads then delivers.
+    async fn read_conversations_deliver<'a>(
+        &'a self,
+        uid: &'a str,
+        req: &'a ConversationRequest,
+        deliver: ConversationDeliverFn<'a>,
+    ) -> Result<(), ContentStoreError> {
+        let res = self.read_conversations(uid, req).await?;
+        deliver(res).await
+    }
 }
+
+/// Reply-delivery callback for [`ConversationStore::read_conversations_deliver`].
+pub type ConversationDeliverFn<'a> = Box<
+    dyn FnOnce(
+            ConversationResult,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), ContentStoreError>> + Send + 'a>,
+        > + Send
+        + 'a,
+>;
 
 /// Forum/thread discussion persistence surface (`discussionStore` in `discussion.go`).
 #[async_trait]
@@ -1059,6 +1082,35 @@ impl ConversationStore for PgContentStore {
             .map_err(ContentStoreError::from)?;
         Ok(captured)
     }
+
+    async fn read_conversations_deliver<'a>(
+        &'a self,
+        uid: &'a str,
+        req: &'a ConversationRequest,
+        deliver: ConversationDeliverFn<'a>,
+    ) -> Result<(), ContentStoreError> {
+        let slot: Arc<Mutex<Option<ContentStoreError>>> = Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&slot);
+        self.store
+            .with_conversations(uid, req, move |res| {
+                let fut = deliver(ConversationResult {
+                    action: res.action,
+                    conversations: res.conversations,
+                    messages: res.messages,
+                    message_id: 0,
+                });
+                async move {
+                    if let Err(err) = fut.await {
+                        *slot_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                    }
+                    Ok(())
+                }
+            })
+            .await
+            .map_err(ContentStoreError::from)?;
+        let delivered = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        delivered.map_or(Ok(()), Err)
+    }
 }
 
 #[async_trait]
@@ -1237,6 +1289,17 @@ pub fn decode_asset_image(
             "image dimensions exceed allowed limits".into(),
         ));
     }
+    // Structural checks above bound dimensions before allocation; a full
+    // decode then rejects images whose pixel data is missing or corrupt
+    // (Go `image.Decode` parity).
+    let format = match ext {
+        ".png" => image::ImageFormat::Png,
+        ".gif" => image::ImageFormat::Gif,
+        ".webp" => image::ImageFormat::WebP,
+        _ => image::ImageFormat::Jpeg,
+    };
+    image::load_from_memory_with_format(&raw, format)
+        .map_err(|_| ContentStoreError::Invalid("image data could not be decoded".into()))?;
     Ok((raw, ext, content_type))
 }
 

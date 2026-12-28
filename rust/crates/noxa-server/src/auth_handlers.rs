@@ -1438,18 +1438,10 @@ impl TcpServer {
         if client.session_revoked() {
             return Err(DispatchError::Protocol("session revoked".into()));
         }
-        // Guests have no users row, so no offline spool. Replay runs outside
-        // any policy lease (see ChatContentExtension::deliver_spooled).
-        if !id.guest
-            && id.user_id > 0
-            && let Some(ext) = self.deps.extension_dispatcher.as_ref()
-        {
-            ext.on_authenticated(self, client, id.user_id).await;
-        }
-        if client.is_closed() || client.session_revoked() {
-            return Err(DispatchError::Protocol("session revoked".into()));
-        }
         // Arm the rules gate after identity and the tree reach the client.
+        // Post-auth extension hooks (such as offline spool replay) run in
+        // `transport.rs` immediately after `auth_deadline` is cleared so slow
+        // spool lookups cannot trip `CONTROL_CLOSE_AUTH_TIMEOUT`.
         self.send_pending_rules(client, id.guest).await;
         if client.is_closed() || client.session_revoked() {
             return Err(DispatchError::Protocol("session revoked".into()));

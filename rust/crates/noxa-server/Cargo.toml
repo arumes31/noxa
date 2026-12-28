@@ -16,6 +16,7 @@ crypto_secretbox = "0.1.1"
 getrandom = "0.4.4"
 hex = "0.4.3"
 idna = "1.1.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 noxa-auth = { path = "../noxa-auth" }
 noxa-authorization = { path = "../noxa-authorization" }
 noxa-broadcast = { path = "../noxa-broadcast" }
