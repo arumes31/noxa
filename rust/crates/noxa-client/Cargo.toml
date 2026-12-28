@@ -9,12 +9,15 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.23.1"
+blake2 = "0.10.6"
 cap-std = "4"
+crypto_secretbox = "0.1.1"
 getrandom = "0.4.4"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 noxa-admission = { path = "../noxa-admission" }
 noxa-auth = { path = "../noxa-auth" }
+noxa-deviceproof = { path = "../noxa-deviceproof" }
 noxa-devicetrust = { path = "../noxa-devicetrust" }
 noxa-e2ee = { path = "../noxa-e2ee" }
 noxa-e2ee-durable = { path = "../noxa-e2ee-durable" }
@@ -22,12 +25,15 @@ noxa-e2ee-ratchet = { path = "../noxa-e2ee-ratchet" }
 noxa-gocompat-json = { path = "../noxa-gocompat-json" }
 noxa-netproto = { path = "../noxa-netproto" }
 noxa-olmdir = { path = "../noxa-olmdir" }
+salsa20 = "0.10.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11.3"
 subtle = "2.6"
 time = { version = "0.3", features = ["formatting", "macros"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+url = "2"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

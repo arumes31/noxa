@@ -59,3 +59,17 @@ pub use tofu::{
     KnownServers, TofuError, TrustStatus, decode_known_servers, known_servers_path,
     normalize_fingerprint, normalize_server_addr, secure_equal_fold,
 };
+
+pub mod e2ee;
+pub use e2ee::{
+    CallMediaStateCache, ContactIdentityChange, DeviceEventView, DeviceLinkKeys, DeviceLinkState,
+    DeviceLinkView, DeviceRevokedEvent, DeviceView, DmChange, DmChangedEvent, DmDeviceCache,
+    DmDisappearState, DmEntry, DmExpiredMessage, DmExpiry, DmHistoryContext, DmHistoryContextGuard,
+    DmHistoryHost, DmHistoryStore, DmIdentityPin, DmLog, DmPeer, DmPendingChanges, DmSearchResult,
+    DmTrustStore, DmTrustedDevice, E2eeConnectionState, E2eeController, E2eeDiagnostics,
+    E2eeTransport, E2eeTransportError, HistoryChunkEnv, HistoryCopyProgress, LegacyDmReplay,
+    MediaControlScope, MediaE2eeStatus, MediaKeyDiag, MediaKeyEvent, MediaKeyFailureLimiter,
+    MediaKeyRequest, MediaKeyResult, MediaRosterEntry, OwnDeviceRevocations, OwnRevocationsStore,
+    PeerConfirmationRegistry, PeerKeyLookup, PubKeyCache, RequestFailure, RevocationNoticeTracker,
+    ScopeKeyStore, SignedRevocationPin, SignedRevocationRecord, SignedRevocationsStore,
+};
