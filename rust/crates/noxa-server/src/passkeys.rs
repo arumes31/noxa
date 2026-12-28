@@ -1447,10 +1447,22 @@ impl TcpServer {
         }
 
         let mut user_id = 0i64;
-        if let Some(auth_backend) = self.deps.auth.as_ref()
-            && let Ok(user) = auth_backend.lookup_user(&principal).await
-        {
-            user_id = user.id;
+        if let Some(auth_backend) = self.deps.auth.as_ref() {
+            match auth_backend.lookup_user(&principal).await {
+                Ok(user) => user_id = user.id,
+                Err(BackendError::UserNotFound) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "passkey login user lookup failed");
+                    return self
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "user lookup unavailable",
+                        )
+                        .await;
+                }
+            }
         }
         let name = if req.platform.is_empty() {
             "Phone".to_string()

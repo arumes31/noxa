@@ -80,6 +80,7 @@ pub struct ResumeEntry {
     pub at: Time,
     pub claimed: bool,
     pub standby: Option<Arc<Client>>,
+    pub(crate) revocation_epoch: u64,
 }
 
 /// Computes the identity+signing-key binding string for a resume token.
@@ -97,6 +98,10 @@ type ClockFn = Arc<dyn Fn() -> Time + Send + Sync>;
 struct ResumeStoreInner {
     by_hash: HashMap<[u8; 32], String>,
     by_client: HashMap<String, ResumeEntry>,
+    epoch: u64,
+    revoked_accounts: HashMap<String, (u64, Time)>,
+    revoked_devices: HashMap<(String, String), (u64, Time)>,
+    revoked_bindings: HashMap<String, (u64, Time)>,
 }
 
 /// In-memory store of resume tokens and parked sessions.
@@ -119,6 +124,10 @@ impl ResumeStore {
             inner: Mutex::new(ResumeStoreInner {
                 by_hash: HashMap::new(),
                 by_client: HashMap::new(),
+                epoch: 0,
+                revoked_accounts: HashMap::new(),
+                revoked_devices: HashMap::new(),
+                revoked_bindings: HashMap::new(),
             }),
         }
     }
@@ -182,6 +191,7 @@ impl ResumeStore {
                 return String::new();
             }
         }
+        let revocation_epoch = inner.epoch;
         let hash: [u8; 32] = Sha256::digest(token).into();
         inner.by_hash.insert(hash, client_id.clone());
         inner.by_client.insert(
@@ -197,6 +207,7 @@ impl ResumeStore {
                 at: Time::default(),
                 claimed: false,
                 standby: None,
+                revocation_epoch,
             },
         );
         URL_SAFE_NO_PAD.encode(token)
@@ -282,11 +293,39 @@ impl ResumeStore {
     }
 
     /// Puts a taken entry back when the resuming login was refused afterwards.
+    /// Rejects reinstatement if the entry's owner, account, or device was
+    /// revoked while checked out.
     pub fn reinstate(&self, mut entry: ResumeEntry) {
         let now = self.now();
         let grace_nanos = RESUME_GRACE_WINDOW.as_nanos() as i64;
+        if entry.owner.session_revoked() {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.by_client.contains_key(&entry.client_id) || now.sub(entry.at) > grace_nanos {
+            return;
+        }
+        if inner
+            .revoked_accounts
+            .get(&entry.unique_id)
+            .is_some_and(|&(ep, _)| ep > entry.revocation_epoch)
+        {
+            return;
+        }
+        if inner
+            .revoked_bindings
+            .get(&entry.binding)
+            .is_some_and(|&(ep, _)| ep > entry.revocation_epoch)
+        {
+            return;
+        }
+        let dev_id = entry.owner.current_device_id();
+        if !dev_id.is_empty()
+            && inner
+                .revoked_devices
+                .get(&(entry.unique_id.clone(), dev_id))
+                .is_some_and(|&(ep, _)| ep > entry.revocation_epoch)
+        {
             return;
         }
         entry.claimed = false;
@@ -322,12 +361,21 @@ impl ResumeStore {
         }
     }
 
-    /// Revokes every token for `unique_id`.
+    /// Revokes every token for `unique_id` and records a grace-window tombstone
+    /// so entries temporarily checked out via [`Self::take_parked`] cannot be
+    /// reinstated.
     pub fn revoke_account(&self, unique_id: &str) {
         if unique_id.is_empty() {
             return;
         }
+        let now = self.now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.epoch = inner.epoch.saturating_add(1);
+        let ep = inner.epoch;
+        inner
+            .revoked_accounts
+            .insert(unique_id.to_owned(), (ep, now));
+        Self::prune_revocations_locked(&mut inner, now);
         let ids: Vec<String> = inner
             .by_client
             .iter()
@@ -340,7 +388,9 @@ impl ResumeStore {
     }
 
     /// Revokes every live or parked token of `unique_id` belonging to any
-    /// device in `device_ids` or bound to any signing key in `signing_keys`.
+    /// device in `device_ids` or bound to any signing key in `signing_keys`,
+    /// and records grace-window tombstones so checked-out entries cannot be
+    /// reinstated.
     pub fn revoke_devices(
         &self,
         unique_id: &str,
@@ -350,12 +400,26 @@ impl ResumeStore {
         if unique_id.is_empty() || (device_ids.is_empty() && signing_keys.is_empty()) {
             return;
         }
+        let now = self.now();
         let bindings: std::collections::HashSet<String> = signing_keys
             .iter()
             .filter(|k| !k.is_empty())
             .map(|k| resume_binding(unique_id, k))
             .collect();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.epoch = inner.epoch.saturating_add(1);
+        let ep = inner.epoch;
+        for &dev_id in device_ids {
+            if !dev_id.is_empty() {
+                inner
+                    .revoked_devices
+                    .insert((unique_id.to_owned(), dev_id.to_owned()), (ep, now));
+            }
+        }
+        for binding in &bindings {
+            inner.revoked_bindings.insert(binding.clone(), (ep, now));
+        }
+        Self::prune_revocations_locked(&mut inner, now);
         let ids: Vec<String> = inner
             .by_client
             .iter()
@@ -374,6 +438,19 @@ impl ResumeStore {
         for id in ids {
             Self::delete_by_client_locked(&mut inner, &id);
         }
+    }
+
+    fn prune_revocations_locked(inner: &mut ResumeStoreInner, now: Time) {
+        let grace_nanos = RESUME_GRACE_WINDOW.as_nanos() as i64;
+        inner
+            .revoked_accounts
+            .retain(|_, &mut (_, at)| now.sub(at) <= grace_nanos);
+        inner
+            .revoked_devices
+            .retain(|_, &mut (_, at)| now.sub(at) <= grace_nanos);
+        inner
+            .revoked_bindings
+            .retain(|_, &mut (_, at)| now.sub(at) <= grace_nanos);
     }
 
     /// Expires a parked entry matching `(client_id, at)`.

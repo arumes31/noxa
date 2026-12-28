@@ -1430,10 +1430,28 @@ impl TcpServer {
         if can_view {
             self.attach_chat_keys_and_motd(client, &mut resp).await;
         }
-        if client.session_revoked() {
-            return Err(DispatchError::Protocol("session revoked".into()));
+        if self.deps.authority.is_some() {
+            let _action = client.lock_role_action().await;
+            if client.session_revoked() || client.is_closed() {
+                return Err(DispatchError::Protocol("session revoked".into()));
+            }
+            if self
+                .require_role_access(client, GLOBAL_CHAT_SCOPE, &Capability::VIEW_CHANNEL)
+                .is_err()
+            {
+                resp.chat_keys.clear();
+                resp.motd.clear();
+                resp.motd_enc = false;
+                resp.motd_key_id = 0;
+            }
+            self.write_metadata_reply(client, MSG_AUTH_RESPONSE, &resp)
+                .await?;
+        } else {
+            if client.session_revoked() || client.is_closed() {
+                return Err(DispatchError::Protocol("session revoked".into()));
+            }
+            self.write_message(client, MSG_AUTH_RESPONSE, &resp).await?;
         }
-        self.write_message(client, MSG_AUTH_RESPONSE, &resp).await?;
 
         self.send_snapshot(client).await?;
         self.send_subscription_state(client).await?;

@@ -107,13 +107,7 @@ impl TcpServer {
                 )
                 .await;
         };
-        let has_key_manager = self.chat_keys.is_some()
-            || self
-                .deps
-                .chat_key_sealer
-                .as_ref()
-                .is_some_and(|s| s.configured());
-        if !has_key_manager {
+        if !self.has_chat_key_manager() {
             return self
                 .send_error_for(
                     client,
@@ -184,13 +178,7 @@ impl TcpServer {
         {
             return Err(DispatchError::Protocol("permission denied".into()));
         }
-        let has_key_manager = self.chat_keys.is_some()
-            || self
-                .deps
-                .chat_key_sealer
-                .as_ref()
-                .is_some_and(|s| s.configured());
-        if !has_key_manager {
+        if !self.has_chat_key_manager() {
             return Err(DispatchError::Protocol(
                 "chat key manager unavailable".into(),
             ));
@@ -209,10 +197,12 @@ impl TcpServer {
         match self.seal_current_scope_key(scope, &pub_key).await {
             Ok(Some(key)) => {
                 if self.deps.authority.is_some() {
-                    // Re-verify VIEW_CHANNEL under role_metadata_mu after the async
-                    // seal operation so a revoked client cannot receive the key.
+                    // Re-verify VIEW_CHANNEL under role_metadata_mu -> client.role_action
+                    // after the async seal operation so a revoked client cannot receive the key.
                     let _meta = self.role_metadata_mu.lock().await;
+                    let _action = client.lock_role_action().await;
                     if client.session_revoked()
+                        || client.is_closed()
                         || self
                             .require_role_access(client, scope, &Capability::VIEW_CHANNEL)
                             .is_err()

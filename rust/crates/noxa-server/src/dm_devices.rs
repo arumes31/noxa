@@ -357,16 +357,36 @@ impl TcpServer {
                 .any(|s| s.current_device_id() == dev)
         };
 
-        if client.user_id() <= 0 && self.deps.spool.is_some() {
-            for c in &msg.copies {
-                let t = &targets[&c.device_id];
-                let to_uid = *user_ids.get(&t.principal).unwrap_or(&0);
-                if c.device_id != sender_device
-                    && to_uid > 0
-                    && !is_live(&t.principal, &c.device_id)
-                {
+        // Pre-flight: never send partial live copies if any required copy
+        // cannot be delivered live or spooled.
+        for c in &msg.copies {
+            if c.device_id == sender_device {
+                continue;
+            }
+            let t = &targets[&c.device_id];
+            if is_live(&t.principal, &c.device_id) {
+                continue;
+            }
+            let to_uid = *user_ids.get(&t.principal).unwrap_or(&0);
+            if client.user_id() <= 0 && (to_uid > 0 || t.principal == msg.to_unique_id) {
+                return self
+                    .send_error_for(client, origin, ERR_CODE_NOT_FOUND, ERR_GUEST_OFFLINE)
+                    .await;
+            }
+            if t.principal == msg.to_unique_id {
+                if to_uid <= 0 {
                     return self
-                        .send_error_for(client, origin, ERR_CODE_NOT_FOUND, ERR_GUEST_OFFLINE)
+                        .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "recipient is offline")
+                        .await;
+                }
+                if self.deps.spool.is_none() {
+                    return self
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "offline message delivery is unavailable",
+                        )
                         .await;
                 }
             }
@@ -435,10 +455,27 @@ impl TcpServer {
                 continue;
             }
             let to_user_id = *user_ids.get(&t.principal).unwrap_or(&0);
-            if client.user_id() <= 0 && to_user_id > 0 && self.deps.spool.is_some() {
+            if client.user_id() <= 0 && (to_user_id > 0 || t.principal == msg.to_unique_id) {
                 return self
                     .send_error_for(client, origin, ERR_CODE_NOT_FOUND, ERR_GUEST_OFFLINE)
                     .await;
+            }
+            if t.principal == msg.to_unique_id {
+                if to_user_id <= 0 {
+                    return self
+                        .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "recipient is offline")
+                        .await;
+                }
+                if self.deps.spool.is_none() {
+                    return self
+                        .send_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "offline message delivery is unavailable",
+                        )
+                        .await;
+                }
             }
             let Some(spool) = self.deps.spool.as_ref() else {
                 continue;
@@ -515,11 +552,21 @@ impl TcpServer {
         let Some(message) = request.message.as_ref() else {
             return Ok(true);
         };
-        let Ok(members) = backend
+        let members = match backend
             .conversation_members(&client.unique_id(), &request.id)
             .await
-        else {
-            return Ok(true);
+        {
+            Ok(v) => v,
+            Err(_) => {
+                self.send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "conversation membership unavailable",
+                )
+                .await?;
+                return Ok(false);
+            }
         };
         if client.is_web_transport() {
             let own = match self.dm_devices(&client.unique_id()).await {

@@ -1533,25 +1533,72 @@ impl TcpServer {
         if self.deps.push_sender.is_none() {
             return;
         }
-        let mut targets: HashSet<String> = mentioned.iter().cloned().collect();
+        let mut targets: HashSet<String> = HashSet::new();
+        let accounts = store.push_accounts().await.ok().unwrap_or_default();
+        let account_user_ids: HashMap<&str, i64> = accounts
+            .iter()
+            .map(|a| (a.principal.as_str(), a.user_id))
+            .collect();
+
+        let evaluator = if self.deps.authority.is_some() {
+            match self.role_evaluator() {
+                Ok(eval) => Some(eval),
+                Err(_) if channel_id > 0 => return,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        for uid in mentioned {
+            if let Some(eval) = evaluator.as_ref()
+                && channel_id > 0
+            {
+                let mut user_id = account_user_ids.get(uid.as_str()).copied().unwrap_or(0);
+                if user_id <= 0
+                    && let Some(session) = self.client_by_unique_id(uid)
+                {
+                    user_id = session.user_id();
+                }
+                if user_id <= 0
+                    && let Some(auth_backend) = self.deps.auth.as_ref()
+                    && let Ok(user) = auth_backend.lookup_user(uid).await
+                {
+                    user_id = user.id;
+                }
+                if user_id <= 0
+                    || !eval
+                        .evaluate(user_id, channel_id, &Capability::VIEW_CHANNEL)
+                        .allowed
+                {
+                    continue;
+                }
+            }
+            targets.insert(uid.clone());
+        }
+
         if body.contains('@') {
             let lower = body.to_lowercase();
-            if let Ok(accounts) = store.push_accounts().await {
-                let candidates: Vec<_> = accounts
-                    .into_iter()
-                    .filter(|a| {
-                        !targets.contains(&a.principal) && mentions_nickname(&lower, &a.nickname)
-                    })
-                    .collect();
-                if !candidates.is_empty()
-                    && let Ok(eval) = self.role_evaluator()
-                {
+            let candidates: Vec<_> = accounts
+                .into_iter()
+                .filter(|a| {
+                    !targets.contains(&a.principal) && mentions_nickname(&lower, &a.nickname)
+                })
+                .collect();
+            if !candidates.is_empty() {
+                if let Some(eval) = evaluator.as_ref() {
                     for account in candidates {
                         if account.user_id > 0
                             && eval
                                 .evaluate(account.user_id, channel_id, &Capability::VIEW_CHANNEL)
                                 .allowed
                         {
+                            targets.insert(account.principal);
+                        }
+                    }
+                } else if self.deps.authority.is_none() {
+                    for account in candidates {
+                        if account.user_id > 0 {
                             targets.insert(account.principal);
                         }
                     }

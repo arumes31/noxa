@@ -120,7 +120,15 @@ impl TcpServer {
             MSG_INGRESS_SHIELD => self.handle_ingress_shield(client, mt, frame).await,
             MSG_BAN_LIST => self.handle_ban_list(client, mt, frame).await,
             MSG_SERVER_RULES_ACCEPT => self.handle_server_rules_accept(client, mt, frame).await,
-            MSG_DEVICE_REQUEST => self.handle_device_request(client, mt, frame).await,
+            MSG_DEVICE_REQUEST => {
+                if self.deps.devices.is_none()
+                    && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+                    && ext.dispatch(self, client, mt, frame).await?
+                {
+                    return Ok(());
+                }
+                self.handle_device_request(client, mt, frame).await
+            }
             MSG_KEY_PUBLISH => self.handle_key_publish(client, mt, frame).await,
             MSG_KEY_REQUEST => self.handle_key_request(client, mt, frame).await,
             MSG_CHAT_KEY_REQUEST => self.handle_chat_key_request(client, mt, frame).await,

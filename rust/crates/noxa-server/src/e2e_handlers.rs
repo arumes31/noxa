@@ -598,29 +598,55 @@ impl TcpServer {
             return Ok(());
         }
         if let Some(ck) = self.seal_current_scope_key(scope, &pub_key).await? {
-            self.write_message(client, MSG_CHANNEL_KEY, &ck).await?;
+            if self.deps.authority.is_some() {
+                let _action = client.lock_role_action().await;
+                if client.session_revoked() || client.is_closed() {
+                    return Ok(());
+                }
+                match self.require_role_access(client, scope, &Capability::VIEW_CHANNEL) {
+                    Ok(_) => {}
+                    Err(AuthzError::RoleForbidden) => return Ok(()),
+                    Err(err) => return Err(DispatchError::Protocol(err.to_string())),
+                }
+                self.write_metadata_reply(client, MSG_CHANNEL_KEY, &ck)
+                    .await?;
+            } else {
+                self.write_message(client, MSG_CHANNEL_KEY, &ck).await?;
+            }
         }
         Ok(())
     }
 
-    /// Seals the current scope key using either `deps.chat_key_sealer` or the
-    /// built-in `ChatKeyManager` (wired from `deps.scope_keys` + `deps.chat_kek`).
+    /// Reports whether either the built-in `ChatKeyManager` or a configured
+    /// custom `deps.chat_key_sealer` is available.
+    #[must_use]
+    pub(crate) fn has_chat_key_manager(&self) -> bool {
+        self.chat_keys.is_some()
+            || self
+                .deps
+                .chat_key_sealer
+                .as_ref()
+                .is_some_and(|s| s.configured())
+    }
+
+    /// Seals the current scope key using the built-in `ChatKeyManager` (when
+    /// configured) or falling back to a configured custom `deps.chat_key_sealer`.
+    /// Uses the same precedence as [`Self::do_rotate_scope_key`].
     pub(crate) async fn seal_current_scope_key(
         &self,
         scope: i64,
         x25519_pub: &str,
     ) -> Result<Option<ChannelKey>, DispatchError> {
-        if let Some(sealer) = self.deps.chat_key_sealer.as_ref() {
-            if !sealer.configured() {
-                return Ok(None);
-            }
-            return sealer
+        if let Some(mgr) = self.chat_keys.as_ref() {
+            return mgr
                 .seal_current_for(scope, x25519_pub)
                 .await
                 .map_err(|e| DispatchError::Protocol(e.to_string()));
         }
-        if let Some(mgr) = self.chat_keys.as_ref() {
-            return mgr
+        if let Some(sealer) = self.deps.chat_key_sealer.as_ref()
+            && sealer.configured()
+        {
+            return sealer
                 .seal_current_for(scope, x25519_pub)
                 .await
                 .map_err(|e| DispatchError::Protocol(e.to_string()));
@@ -796,13 +822,7 @@ impl TcpServer {
         if channel_id == 0 || self.deps.state.is_none() {
             return;
         }
-        let has_manager = self.chat_keys.is_some()
-            || self
-                .deps
-                .chat_key_sealer
-                .as_ref()
-                .is_some_and(|s| s.configured());
-        if !has_manager {
+        if !self.has_chat_key_manager() {
             return;
         }
         let window_secs = self
@@ -860,11 +880,27 @@ impl TcpServer {
             return;
         }
         if let Ok(Some(ck)) = self.seal_current_scope_key(channel_id, &pub_key).await {
-            let _ = tokio::time::timeout(
-                ROLE_WRITE_CEILING,
-                self.write_message(client, MSG_CHANNEL_KEY, &ck),
-            )
-            .await;
+            if self.deps.authority.is_some() {
+                let _action = client.lock_role_action().await;
+                if self.is_stopping()
+                    || client.session_revoked()
+                    || client.is_closed()
+                    || self
+                        .require_role_access(client, channel_id, &Capability::VIEW_CHANNEL)
+                        .is_err()
+                {
+                    return;
+                }
+                let _ = self
+                    .write_metadata_reply(client, MSG_CHANNEL_KEY, &ck)
+                    .await;
+            } else {
+                let _ = tokio::time::timeout(
+                    ROLE_WRITE_CEILING,
+                    self.write_message(client, MSG_CHANNEL_KEY, &ck),
+                )
+                .await;
+            }
         }
     }
 
@@ -882,7 +918,9 @@ impl TcpServer {
                 tracing::warn!(channel_id, error = %err, "chat key rotation failed");
                 return;
             }
-        } else if let Some(sealer) = self.deps.chat_key_sealer.as_ref() {
+        } else if let Some(sealer) = self.deps.chat_key_sealer.as_ref()
+            && sealer.configured()
+        {
             sealer.rotate_scope_key(channel_id).await;
         } else {
             return;
@@ -1510,6 +1548,128 @@ mod tests {
         assert!(
             denied_res.is_err(),
             "denied client without VIEW_CHANNEL must not receive rotated scope key"
+        );
+    }
+
+    #[tokio::test]
+    async fn do_rotate_scope_key_rechecks_view_channel_after_async_seal() {
+        use crate::deps::RoleAuthorityBackend;
+        use noxa_authorization::RoleEvaluator;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ToggleAuth {
+            allow: AtomicBool,
+        }
+        #[async_trait]
+        impl RoleAuthorityBackend for ToggleAuth {
+            fn evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+                let perms = if self.allow.load(Ordering::SeqCst) {
+                    vec![Capability::VIEW_CHANNEL]
+                } else {
+                    Vec::new()
+                };
+                RoleEvaluator::new(RolePolicy {
+                    revision: 1,
+                    owner_id: 99,
+                    everyone_id: 1,
+                    roles: vec![Role {
+                        id: 1,
+                        name: "@everyone".to_string(),
+                        permissions: perms,
+                        ..Default::default()
+                    }],
+                    channels: vec![ChannelPolicy {
+                        channel_id: 10,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .map_err(AuthzError::from)
+            }
+            async fn refresh_if_changed(&self, _: i64, _: bool) -> Result<(), AuthzError> {
+                Ok(())
+            }
+        }
+
+        struct RevokingSealer {
+            auth: Arc<ToggleAuth>,
+            rotations: AtomicUsize,
+        }
+        #[async_trait]
+        impl ChatKeySealer for RevokingSealer {
+            fn configured(&self) -> bool {
+                true
+            }
+            async fn seal_current_for(
+                &self,
+                scope: i64,
+                _: &str,
+            ) -> Result<Option<ChannelKey>, BackendError> {
+                // Revoke VIEW_CHANNEL while the async seal is in flight.
+                self.auth.allow.store(false, Ordering::SeqCst);
+                Ok(Some(ChannelKey {
+                    channel_id: scope,
+                    key_id: 2,
+                    sealed_key: "sealed".to_string(),
+                }))
+            }
+            async fn rotate_scope_key(&self, _: i64) {
+                self.rotations.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let auth = Arc::new(ToggleAuth {
+            allow: AtomicBool::new(true),
+        });
+        let sealer = Arc::new(RevokingSealer {
+            auth: Arc::clone(&auth),
+            rotations: AtomicUsize::new(0),
+        });
+        let state = Arc::new(StateManager::new());
+        state.add_channel(Channel {
+            channel_id: 10,
+            name: "Restricted".to_string(),
+            ..Default::default()
+        });
+        let server = TcpServer::new(
+            Config::default(),
+            Deps {
+                state: Some(Arc::clone(&state)),
+                authority: Some(auth),
+                chat_key_sealer: Some(Arc::clone(&sealer) as Arc<dyn ChatKeySealer>),
+                ..Default::default()
+            },
+        );
+        let (s1, mut r1) = duplex(16 * 1024);
+        let c1 = Client::new(
+            "c-rev".to_string(),
+            "127.0.0.1:1001".to_string(),
+            false,
+            String::new(),
+            "tls",
+            Some(Box::new(s1)),
+        );
+        c1.set_identity("u1", "User1", 1, false);
+        server.register_client(&c1);
+        state.add_client(StateClient {
+            client_id: "c-rev".to_string(),
+            unique_id: "u1".to_string(),
+            user_id: 1,
+            e2e_public_key: STANDARD.encode([0x22u8; 32]),
+            ..Default::default()
+        });
+        state.move_client("c-rev", 10).unwrap();
+
+        server.do_rotate_scope_key(10).await;
+        assert_eq!(sealer.rotations.load(Ordering::SeqCst), 1);
+        let res = tokio::time::timeout(
+            Duration::from_millis(80),
+            read_frame_limit_async(&mut r1, 64 * 1024),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "client whose VIEW_CHANNEL was revoked during async seal must not receive MSG_CHANNEL_KEY"
         );
     }
 }

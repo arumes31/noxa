@@ -520,7 +520,13 @@ impl TcpServer {
                     .await;
             }
         };
-        let (session_key, _) = client.auth_signing_key();
+        let session_key = client.device_session_key();
+        if session_key.is_empty() || !client.key_proven() {
+            response.error = "authority-required".to_string();
+            return self
+                .write_message(client, MSG_OLM_DIRECTORY_RESULT, &response)
+                .await;
+        }
         let Ok(signed) = load_public_key(&session_key) else {
             response.error = "authority-required".to_string();
             return self
@@ -685,7 +691,13 @@ impl TcpServer {
                 .write_message(client, MSG_OLM_ADMISSION_RESULT, &response)
                 .await;
         };
-        let (signing, _) = client.auth_signing_key();
+        let signing = client.device_session_key();
+        if signing.is_empty() || !client.key_proven() {
+            response.error = "authority-required".to_string();
+            return self
+                .write_message(client, MSG_OLM_ADMISSION_RESULT, &response)
+                .await;
+        }
         let source = OlmSource {
             server: binding,
             principal: client.unique_id(),

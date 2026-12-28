@@ -1142,6 +1142,11 @@ impl OlmAdmissionStore for PgStoreBackend {
             .map_err(BackendError::from)
     }
 
+    // `noxa_store::Store::with_olm_deliveries` executes a read-only transaction,
+    // commits and drops its DB connection before invoking the delivery callback,
+    // and never marks deliveries as received (reception is acknowledged
+    // separately by `ack_olm_delivery`), so capturing the page and returning
+    // `Ok(())` preserves the exact store semantics without holding locks.
     async fn olm_deliveries_page(
         &self,
         source: &OlmSource,
