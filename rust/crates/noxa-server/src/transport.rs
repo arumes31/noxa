@@ -596,6 +596,7 @@ impl TcpServer {
         self.register_client(&client);
 
         let mut auth_deadline: Option<tokio::time::Instant> = Some(initial_auth_deadline);
+        let mut passkey_window_granted = false;
         let mut pow_window_granted = false;
         let mut standby_window_granted = false;
 
@@ -733,6 +734,23 @@ impl TcpServer {
                     "dispatch error"
                 );
                 break;
+            }
+
+            // Discoverable passkey login needs user interaction beyond the
+            // ordinary handshake timeout: extend the pre-auth deadline once for
+            // unauthenticated web transports (tcp.go:1206-1215).
+            if let Some(curr) = auth_deadline
+                && !passkey_window_granted
+                && client.is_web_transport()
+                && !client.is_authed()
+                && let Some(pk_dl) = client.passkey_login_deadline()
+                && let Ok(rem) = pk_dl.duration_since(SystemTime::now())
+            {
+                let next_dl = tokio::time::Instant::now() + rem;
+                if next_dl > curr {
+                    auth_deadline = Some(next_dl);
+                    passkey_window_granted = true;
+                }
             }
 
             // First PoW challenge extends pre-auth deadline once.
@@ -876,8 +894,13 @@ impl TcpServer {
             }
             last_ping = now;
 
-            if !stalled && timeout_secs > 0 {
-                let idle = SystemTime::now()
+            // Unauthenticated web passkey ceremonies and update-handover
+            // standbys have their own bounded pre-auth deadlines enforced by
+            // the read loop; do not cut them off early on small
+            // `client_timeout_seconds` while the browser is at the chooser.
+            let sys_now = SystemTime::now();
+            if !stalled && timeout_secs > 0 && !inactivity_check_suppressed(&client, sys_now) {
+                let idle = sys_now
                     .duration_since(client.last_activity())
                     .unwrap_or(Duration::ZERO);
                 if idle > Duration::from_secs(timeout_secs as u64) {
@@ -902,5 +925,57 @@ impl TcpServer {
                 )
                 .await;
         }
+    }
+}
+
+/// Reports whether `ping_loop` should skip the `client_timeout_seconds`
+/// inactivity close because `client` is unauthenticated and inside an active
+/// bounded pre-auth window (discoverable passkey ceremony or handover standby).
+pub(crate) fn inactivity_check_suppressed(client: &Client, now: SystemTime) -> bool {
+    if client.is_authed() {
+        return false;
+    }
+    client.passkey_login_deadline().is_some_and(|dl| now < dl)
+        || client.handover_deadline().is_some_and(|dl| now < dl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::passkeys::PasskeyCeremony;
+
+    #[test]
+    fn passkey_and_handover_windows_suppress_inactivity_close_only_preauth() {
+        let client = Client::new(
+            "c-pk".to_string(),
+            "127.0.0.1:1234".to_string(),
+            true,
+            String::new(),
+            "web",
+            None,
+        );
+        let now = SystemTime::now();
+        assert!(!inactivity_check_suppressed(&client, now));
+
+        // Active discoverable passkey ceremony suppresses pre-auth inactivity close.
+        client.set_passkey_ceremony(Some(PasskeyCeremony {
+            action: noxa_netproto::DEVICE_ACTION_PASSKEY_LOGIN_FINISH.to_string(),
+            challenge: "ch".to_string(),
+            user_handle: Vec::new(),
+            nonce: Vec::new().into(),
+            ed_public: String::new(),
+            x_public: String::new(),
+            expires: now + Duration::from_secs(60),
+        }));
+        assert!(inactivity_check_suppressed(&client, now));
+        // Once the ceremony deadline passes, inactivity close resumes.
+        assert!(!inactivity_check_suppressed(
+            &client,
+            now + Duration::from_secs(61)
+        ));
+
+        // Once authenticated, inactivity close is no longer suppressed.
+        client.set_identity("alice", "Alice", 1, false);
+        assert!(!inactivity_check_suppressed(&client, now));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "noxa-server"
-description = "Core control-channel TCP/TLS/UDP server, ingress shield, pre-auth admission, auth & sessions, presence, subscriptions, server config & overview (port of internal/server)"
+description = "Control-channel TCP/TLS/UDP server, ingress shield, pre-auth admission, auth & sessions, presence, subscriptions, server config & overview, devices, passkeys, E2EE, Olm, push, channels, chat, conversations, polls, webhooks & moderation (port of internal/server)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,13 +17,18 @@ getrandom = "0.4.4"
 hex = "0.4.3"
 idna = "1.1.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+noxa-admission = { path = "../noxa-admission" }
 noxa-auth = { path = "../noxa-auth" }
 noxa-authorization = { path = "../noxa-authorization" }
 noxa-broadcast = { path = "../noxa-broadcast" }
 noxa-channels = { path = "../noxa-channels" }
 noxa-chatcrypto = { path = "../noxa-chatcrypto" }
 noxa-config = { path = "../noxa-config" }
+noxa-defaultavatars = { path = "../noxa-defaultavatars" }
+noxa-devicetrust = { path = "../noxa-devicetrust" }
 noxa-e2ee = { path = "../noxa-e2ee" }
+noxa-gocompat-ed25519 = { path = "../noxa-gocompat-ed25519" }
+noxa-gocompat-json = { path = "../noxa-gocompat-json" }
 noxa-gocompat-time = { path = "../noxa-gocompat-time" }
 noxa-metrics = { path = "../noxa-metrics" }
 noxa-netguard = { path = "../noxa-netguard" }
@@ -38,6 +43,7 @@ noxa-tlscert = { path = "../noxa-tlscert" }
 noxa-traffic = { path = "../noxa-traffic" }
 noxa-turn = { path = "../noxa-turn" }
 noxa-version = { path = "../noxa-version" }
+noxa-webpush = { path = "../noxa-webpush" }
 noxa-webrtc = { path = "../noxa-webrtc" }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-pki-types = "1.16.0"
@@ -52,7 +58,7 @@ tokio-postgres = { version = "0.7.19", features = ["runtime", "with-time-0_3"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 url = "2.5.9"
-x25519-dalek = "3.0.0"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 zeroize = "1"
 
 [dev-dependencies]

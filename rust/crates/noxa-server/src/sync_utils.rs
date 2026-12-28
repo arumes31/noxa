@@ -182,6 +182,11 @@ impl SlidingRateLimiter {
         }
     }
 
+    #[must_use]
+    pub fn max_events(&self) -> usize {
+        self.max_events
+    }
+
     /// Returns `true` if `key` may perform one event at `now`.
     pub fn allow(&self, key: &str, now: Instant) -> bool {
         self.allow_with_retry(key, now).is_ok()
@@ -191,32 +196,36 @@ impl SlidingRateLimiter {
     /// `Err(retry_after)` indicating the remaining wait until the oldest
     /// timestamp in the sliding window expires.
     pub fn allow_with_retry(&self, key: &str, now: Instant) -> Result<(), Duration> {
-        if self.max_events == 0 || self.window.is_zero() {
+        self.allow_limit_with_retry(key, now, self.max_events)
+    }
+
+    /// Returns `true` if `key` may perform one event at `now` under an explicit
+    /// dynamic `limit` (e.g. scaled by encrypted voice recipients).
+    pub fn allow_limit(&self, key: &str, now: Instant, limit: usize) -> bool {
+        self.allow_limit_with_retry(key, now, limit).is_ok()
+    }
+
+    /// Checks whether `key` is within `limit` in the current window and returns
+    /// `Ok(())` or `Err(retry_after)`.
+    pub fn allow_limit_with_retry(
+        &self,
+        key: &str,
+        now: Instant,
+        limit: usize,
+    ) -> Result<(), Duration> {
+        if limit == 0 || self.window.is_zero() {
             return Ok(());
         }
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(key) && map.len() >= SLIDING_LIMITER_MAX_KEYS {
-            map.retain(|_, q| {
-                while q
-                    .front()
-                    .is_some_and(|&ts| now.saturating_duration_since(ts) >= self.window)
-                {
-                    q.pop_front();
-                }
-                !q.is_empty()
-            });
+            Self::prune_map(&mut map, now, self.window);
             if map.len() >= SLIDING_LIMITER_MAX_KEYS {
                 return Err(self.window);
             }
         }
         let queue = map.entry(key.to_owned()).or_default();
-        while queue
-            .front()
-            .is_some_and(|&ts| now.saturating_duration_since(ts) >= self.window)
-        {
-            queue.pop_front();
-        }
-        if queue.len() >= self.max_events {
+        Self::prune_queue(queue, now, self.window);
+        if queue.len() >= limit {
             let retry = queue
                 .front()
                 .map(|&oldest| {
@@ -228,5 +237,61 @@ impl SlidingRateLimiter {
         }
         queue.push_back(now);
         Ok(())
+    }
+
+    /// Like [`Self::allow`], except when the key table is already at capacity
+    /// for a brand-new key it skips tracking rather than failing closed
+    /// server-wide (matching Go's `allowOrSkip` for secondary per-target caps).
+    pub fn allow_or_skip(&self, key: &str, now: Instant) -> bool {
+        if self.max_events == 0 || self.window.is_zero() {
+            return true;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(key) && map.len() >= SLIDING_LIMITER_MAX_KEYS {
+            Self::prune_map(&mut map, now, self.window);
+            if map.len() >= SLIDING_LIMITER_MAX_KEYS {
+                return true;
+            }
+        }
+        let queue = map.entry(key.to_owned()).or_default();
+        Self::prune_queue(queue, now, self.window);
+        if queue.len() >= self.max_events {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+
+    /// Refunds the most recent event recorded for `key` (used when a paired
+    /// account or secondary limiter rejects after the primary limiter passed).
+    pub fn refund(&self, key: &str, now: Instant) {
+        if self.window.is_zero() {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(queue) = map.get_mut(key) else {
+            return;
+        };
+        Self::prune_queue(queue, now, self.window);
+        queue.pop_back();
+        if queue.is_empty() {
+            map.remove(key);
+        }
+    }
+
+    fn prune_queue(queue: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+        while queue
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) >= window)
+        {
+            queue.pop_front();
+        }
+    }
+
+    fn prune_map(map: &mut HashMap<String, VecDeque<Instant>>, now: Instant, window: Duration) {
+        map.retain(|_, q| {
+            Self::prune_queue(q, now, window);
+            !q.is_empty()
+        });
     }
 }

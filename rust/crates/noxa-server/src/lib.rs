@@ -1,5 +1,5 @@
-//! Core foundation of `noxa-server` (Phase 6 Wave 6A — port of `internal/server/`
-//! Part 1 of 5):
+//! Control-channel server (`noxa-server`, Phase 6 Waves 6A + 6B + 6C-1 — port
+//! of `internal/server/`):
 //! - Hub, dependencies, cancellable concurrency primitives & verified secrets cache
 //! - Control TCP + TLS 1.3 (`aws-lc-rs`, zero `ring`) & external stream transport
 //! - UDP ping/pong probe listener & per-IP token-bucket rate limiter
@@ -9,16 +9,31 @@
 //! - Presence status, pokes, reconnect/update grace & channel subscriptions
 //! - Runtime server configuration, overview snapshots, ban listing, display/spoken
 //!   names & scheduled shutdown / terminal events
-//! - Modular frame dispatcher with [`ExtensionDispatcher`] hooks for Waves 6B–6E.
+//! - Linked devices, link ceremony, signed revocations, idle expiry & DM device
+//!   binding/fanout/endorsement/history transfer (Wave 6B)
+//! - WebAuthn passkeys, E2EE key directory, `ChatKeyManager` scope key rotation &
+//!   X3DH prekeys (Wave 6B)
+//! - Olm authenticated directory, admission ledger, rate budgets & doorbells (Wave 6B)
+//! - Web Push delivery/retry/filters/read-sync & avatar/icon/banner/complaint/
+//!   client-info/screenshare extras (Wave 6B)
+//! - Channels, chat, chat keys/migration/chatx, conversations, discussions,
+//!   polls, webhooks, rules & moderation (Wave 6C-1)
+//! - Modular frame dispatcher with [`ExtensionDispatcher`] hooks for Waves 6C–6E.
 
 pub mod auth_handlers;
 pub mod budget;
 pub mod client_minimum;
 pub mod config_overview;
 pub mod deps;
+pub mod devices;
 pub mod dispatch;
+pub mod dm_devices;
+pub mod e2e_handlers;
 pub mod hub;
+pub mod olm;
+pub mod passkeys;
 pub mod presence;
+pub mod push_extras;
 pub mod session_resume;
 pub mod shield;
 pub mod subscriptions;
@@ -54,14 +69,24 @@ pub use config_overview::{
 };
 pub use deps::{
     AuditStore, AuthBackend, AuthServiceBackend, AuthorityHandle, BackendError, BanAdminStore,
-    ChannelBackend, ChannelManagerBackend, ChatKeySealer, Deps, DeviceProofHook, EventBusHook,
-    ExtensionDispatcher, FileTransferBackend, IceServersFn, ObserveSnapshotFn, PgStoreBackend,
-    RecorderServiceBackend, RecordingBackend, RoleAuthorityBackend, RulesBackend, ScopeKeyStore,
-    ServerSettingsStore, SpeechNamesBackend, SpeechNamesServiceBackend, StaticRoleAuthority,
-    TrafficHistoryBackend, TrafficRecorderBackend, VerifyServerPasswordFn, VoiceBackend,
-    WebRtcVoiceBackend,
+    ChannelBackend, ChannelManagerBackend, ChatKeySealer, ComplaintStore,
+    ConversationMembersBackend, Deps, DeviceMessageStore, DeviceProofHook, DeviceStore,
+    EventBusHook, ExtensionDispatcher, FileTransferBackend, IceServersFn, ObserveSnapshotFn,
+    OlmAdmissionStore, OlmDirectoryStore, PasskeyStore, PgStoreBackend, PreKeyStore, PushSender,
+    PushStore, RecorderServiceBackend, RecordingBackend, RoleAuthorityBackend, RulesBackend,
+    ScopeKeyStore, ServerSettingsStore, SpeechNamesBackend, SpeechNamesServiceBackend,
+    SpoolBackend, StaticRoleAuthority, TrafficHistoryBackend, TrafficRecorderBackend,
+    VerifyServerPasswordFn, VoiceBackend, WebPushSender, WebRtcVoiceBackend,
+};
+pub use devices::{
+    DEVICE_EXPIRY_INTERVAL, DEVICE_IDLE_REVOKE, DEVICE_IDLE_WARN, DEVICE_LINK_MAX_PROOF_FAILURES,
+    DEVICE_LINK_TTL, DeviceLinks, DeviceSessionIndex, EVENTBUS_DEVICE_CHANGED_TYPE,
+    LINK_CODE_ALPHABET, LINK_CODE_LENGTH, device_info, format_link_code, normalize_link_code,
+    valid_device_x25519, verify_revocation_signature,
 };
 pub use dispatch::allowed_while_rules_pending;
+pub use dm_devices::{HISTORY_PAGE, HISTORY_TTL};
+pub use e2e_handlers::{KEY_LOOKUP_WINDOW, KEY_LOOKUPS_PER_WINDOW, MAX_PUBLISHED_ONE_TIME_PREKEYS};
 pub use hub::{
     COMMITTED_REPLY_TIMEOUT, Client, ClientStats, DispatchError, ERR_CODE_CONFLICT,
     ERR_CODE_MALFORMED, ERR_CODE_NOT_AUTHENTICATED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
@@ -72,11 +97,29 @@ pub use hub::{
     TcpServer, UserEvent, event_envelope, ewma_rtt, goodbye_is_update, new_client_id,
     snapshot_recovers, structural_payload, system_time_to_go,
 };
+pub use olm::{
+    EVENT_OLM_PENDING, MEDIA_E2EE_MAX_VOICE, MediaSeatTracker, OLM_ACCOUNT_ADMISSION_FRAMES,
+    OLM_ACCOUNT_CONTROL_BEGINS, OLM_ADMISSION_FRAMES, OLM_BUDGET_WINDOW, OLM_CONTROL_BEGINS,
+    OLM_CONTROLS_PER_TARGET, OLM_DOORBELL_INTERVAL, OLM_DRAIN_FRAMES, OlmBudgets, OlmDoorbells,
+};
+pub use passkeys::{
+    PASSKEY_CEREMONY_TTL, PasskeyCeremony, StoredAuthenticator, StoredCredential,
+    StoredCredentialFlags, passkey_infos, verify_passkey_certificate_issuer,
+};
 pub use presence::{
     EVENT_POKE, EVENT_STATUS_CHANGED, MAX_POKE_ENTRIES, MAX_STATUS_MESSAGE, POKE_COOLDOWN,
     PRESENCE_DEPARTURE_WINDOW, PRESENCE_RECONNECT_WINDOW, PRESENCE_STALE_AFTER,
     PRESENCE_TRACKER_MAX, PRESENCE_UPDATE_WINDOW, PokeTracker, PresenceTracker,
     classify_departure_reason, is_valid_status, updating_ghost,
+};
+pub use push_extras::{
+    DEFAULT_PUSH_DESKTOP_DELAY, EVENT_AVATAR_CHANGED, EVENT_CHANNEL_ICON_CHANGED,
+    EVENT_SCREENSHARE_CHANGED, EVENT_SERVER_BANNER_CHANGED, MAX_COMPLAINT_REASON_BYTES,
+    MAX_MENTION_PUSHES, PUSH_CALL_TTL, PUSH_CONCURRENCY, PUSH_DESKTOP_ACTIVE_WINDOW,
+    PUSH_KIND_CALL, PUSH_KIND_CLEAR, PUSH_KIND_CONVERSATION, PUSH_KIND_DM, PUSH_KIND_MENTION,
+    PUSH_KIND_POKE, PUSH_MAX_FAILURES, PUSH_MESSAGE_TTL, PUSH_PER_USER, PUSH_RECORD_TIMEOUT,
+    PUSH_SEND_DEADLINE, PUSH_SHOWN_MEMORY, PushNotice, PushState, ValidatedImage, decode_image,
+    in_quiet_hours, push_filtered, push_topic, read_tag, silent_push_revokes,
 };
 pub use session_resume::{
     DEFAULT_HANDOVER_COMMIT_WINDOW, DEFAULT_HANDOVER_STANDBY_WINDOW, EVENT_STREAM_WATCH_RESUME,

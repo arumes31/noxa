@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use noxa_admission::{Manifest as OlmManifest, Receipt as OlmReceipt};
 use noxa_auth::{AuthService, Ban, LoginFailureLimiter, User};
 use noxa_authorization::{
     Authority, Background, Capability, Context as AuthContext, Error as AuthzError, PolicyBackend,
@@ -20,18 +21,30 @@ use noxa_broadcast::Broadcaster;
 use noxa_channels::ChannelManager;
 use noxa_chatcrypto::KekRing;
 use noxa_metrics::Sink as MetricsSink;
-use noxa_netproto::{ChannelKey, Frame, IceServer, MessageType};
+use noxa_netproto::{ChannelKey, ConversationMember, Frame, IceServer, MessageType};
+use noxa_olmdir::{Bundle as OlmBundle, Reset as OlmReset};
 use noxa_recorder::Recorder as ChannelMediaRecorder;
 use noxa_rules::Pending as RulesPending;
 use noxa_speechnames::{Error as SpeechError, Service as SpeechService, Synthesizer};
 use noxa_state::{Client as StateClient, Manager as StateManager};
-use noxa_store::{AuditEntry, BanRecord, ScopeKey, Store};
+use noxa_store::{
+    AuditEntry, BanRecord, Complaint, DMKeyBinding, Device,
+    DeviceRevocation as StoreDeviceRevocation, HistoryChunk as StoreHistoryChunk, NewDevice,
+    OlmClaim, OlmDeliveredDevice, OlmDeliveryPage, OlmKeyLifecycle, OlmResetReceipt,
+    OlmRosterSnapshot, OlmSource, Passkey, PreKey, PreKeyBundle as StorePreKeyBundle, PushAccount,
+    PushSubscription, ScopeKey, SignedRevocation, Store,
+};
 use noxa_traffic::{
     Counter as TrafficCounter, Recorder as TrafficRecorder, Store as TrafficStore,
     Summary as TrafficSummary,
 };
 use noxa_turn::Manager as TurnManager;
+use noxa_webpush::{
+    Error as WebPushError, Message as WebPushMessage, Sender as WebPushClient,
+    Subscription as WebPushSubscription,
+};
 use noxa_webrtc::Voice as WebRtcVoice;
+use time::OffsetDateTime;
 
 use crate::hub::{Client, TcpServer};
 
@@ -39,7 +52,26 @@ use crate::hub::{Client, TcpServer};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
     UserNotFound,
+    NotFound,
+    DeviceNotFound,
+    DeviceLimit,
+    DeviceKeyInUse,
     DeviceRevoked,
+    HistoryLimit,
+    NoPreKeyBundle,
+    PasskeyNotFound,
+    PasskeyHandleConflict,
+    ComplaintLimit,
+    SpoolFull,
+    OlmAuthority,
+    OlmConflict,
+    OlmAccountChanged,
+    OlmExhausted,
+    OlmLimit,
+    OlmRetired,
+    OlmIncomplete,
+    OlmInvalid,
+    AdmissionInvalid,
     Unavailable(String),
     Internal(String),
 }
@@ -48,7 +80,28 @@ impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UserNotFound => f.write_str("user not found"),
+            Self::NotFound => f.write_str("not found"),
+            Self::DeviceNotFound => f.write_str("device not found"),
+            Self::DeviceLimit => f.write_str("device limit reached"),
+            Self::DeviceKeyInUse => f.write_str("device key already registered"),
             Self::DeviceRevoked => f.write_str("device revoked"),
+            Self::HistoryLimit => f.write_str("history copy is too large"),
+            Self::NoPreKeyBundle => f.write_str("no prekey bundle available"),
+            Self::PasskeyNotFound => f.write_str("passkey not found"),
+            Self::PasskeyHandleConflict => {
+                f.write_str("passkey user handle changed; retry the registration")
+            }
+            Self::ComplaintLimit => f.write_str("complaint limit reached"),
+            Self::SpoolFull => f.write_str("recipient mailbox is full"),
+            Self::OlmAuthority => f.write_str("Olm device authority required"),
+            Self::OlmConflict => f.write_str("Olm publication conflict"),
+            Self::OlmAccountChanged => f.write_str("Olm account-change-required"),
+            Self::OlmExhausted => f.write_str("Olm keys exhausted"),
+            Self::OlmLimit => f.write_str("Olm directory limit reached"),
+            Self::OlmRetired => f.write_str("Olm attempt retired"),
+            Self::OlmIncomplete => f.write_str("Olm attempt incomplete"),
+            Self::OlmInvalid => f.write_str("invalid Olm directory bundle"),
+            Self::AdmissionInvalid => f.write_str("invalid Olm admission"),
             Self::Unavailable(msg) => f.write_str(msg),
             Self::Internal(msg) => f.write_str(msg),
         }
@@ -68,7 +121,47 @@ impl From<noxa_auth::Error> for BackendError {
 
 impl From<noxa_store::Error> for BackendError {
     fn from(err: noxa_store::Error) -> Self {
-        Self::Internal(err.to_string())
+        if err.is_device_not_found() {
+            Self::DeviceNotFound
+        } else if err.is_device_limit() {
+            Self::DeviceLimit
+        } else if err.is_device_key_in_use() {
+            Self::DeviceKeyInUse
+        } else if err.is_history_limit() {
+            Self::HistoryLimit
+        } else if err.is_no_prekey_bundle() {
+            Self::NoPreKeyBundle
+        } else if err.is_passkey_not_found() {
+            Self::PasskeyNotFound
+        } else if err.is_passkey_handle_conflict() {
+            Self::PasskeyHandleConflict
+        } else if err.is_complaint_limit() {
+            Self::ComplaintLimit
+        } else if err.is_spool_full() {
+            Self::SpoolFull
+        } else if err.is_olm_authority() {
+            Self::OlmAuthority
+        } else if err.is_olm_conflict() {
+            Self::OlmConflict
+        } else if err.is_olm_account_changed() {
+            Self::OlmAccountChanged
+        } else if err.is_olm_exhausted() {
+            Self::OlmExhausted
+        } else if err.is_olm_limit() {
+            Self::OlmLimit
+        } else if err.is_olm_retired() {
+            Self::OlmRetired
+        } else if err.is_olm_incomplete() {
+            Self::OlmIncomplete
+        } else if err.as_olmdir().is_some() {
+            Self::OlmInvalid
+        } else if err.as_admission().is_some() {
+            Self::AdmissionInvalid
+        } else if err.is_not_found() {
+            Self::NotFound
+        } else {
+            Self::Internal(err.to_string())
+        }
     }
 }
 
@@ -242,6 +335,16 @@ pub trait ChannelBackend: Send + Sync {
         client_id: &str,
         channel_id: i64,
     ) -> Result<i64, BackendError>;
+
+    /// Runs a bounded channel-specific operation while deletion and
+    /// same-channel lifecycle mutation are excluded.
+    async fn with_channel_lifecycle(
+        &self,
+        _channel_id: i64,
+        operation: Box<dyn FnOnce() -> Result<(), BackendError> + Send>,
+    ) -> Result<(), BackendError> {
+        operation()
+    }
 }
 
 /// Production [`ChannelBackend`] wrapping `Arc<noxa_channels::ChannelManager>`.
@@ -282,6 +385,31 @@ impl ChannelBackend for ChannelManagerBackend {
             .move_client_within_capacity(client_id, channel_id, None)
             .await
             .map_err(|e| BackendError::Internal(e.to_string()))
+    }
+
+    async fn with_channel_lifecycle(
+        &self,
+        channel_id: i64,
+        operation: Box<dyn FnOnce() -> Result<(), BackendError> + Send>,
+    ) -> Result<(), BackendError> {
+        let mut op_err: Option<BackendError> = None;
+        let res = self
+            .inner
+            .with_channel_lifecycle(channel_id, || {
+                if let Err(err) = operation() {
+                    op_err = Some(err);
+                }
+                Ok(())
+            })
+            .await;
+        if let Some(err) = op_err {
+            return Err(err);
+        }
+        match res {
+            Ok(()) => Ok(()),
+            Err(noxa_channels::Error::ChannelNotFound) => Err(BackendError::NotFound),
+            Err(err) => Err(BackendError::Internal(err.to_string())),
+        }
     }
 }
 
@@ -460,6 +588,712 @@ impl ServerSettingsStore for PgStoreBackend {
     ) -> Result<(), BackendError> {
         self.inner
             .set_server_setting(key, value, key_id)
+            .await
+            .map_err(BackendError::from)
+    }
+}
+
+#[async_trait]
+impl DeviceStore for PgStoreBackend {
+    async fn add_device(&self, d: NewDevice, limit: i64) -> Result<Device, BackendError> {
+        self.inner
+            .add_device(d, limit)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn device_by_key(&self, ed25519_public: &str) -> Result<Device, BackendError> {
+        self.inner
+            .device_by_key(ed25519_public)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn device_by_id(&self, principal: &str, device_id: &str) -> Result<Device, BackendError> {
+        self.inner
+            .device_by_id(principal, device_id)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn list_devices(
+        &self,
+        principal: &str,
+        include_revoked: bool,
+    ) -> Result<Vec<Device>, BackendError> {
+        self.inner
+            .list_devices(principal, include_revoked)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn touch_device(&self, device_id: &str, at: OffsetDateTime) -> Result<(), BackendError> {
+        self.inner
+            .touch_device(device_id, at)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn mark_device_key_proven(&self, device_id: &str) -> Result<(), BackendError> {
+        self.inner
+            .mark_device_key_proven(device_id)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn set_device_key_claim(
+        &self,
+        principal: &str,
+        device_id: &str,
+        claim: &[u8],
+    ) -> Result<Device, BackendError> {
+        self.inner
+            .set_device_key_claim(principal, device_id, claim)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn rename_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+        name: &str,
+    ) -> Result<Device, BackendError> {
+        self.inner
+            .rename_device(principal, device_id, name)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn revoke_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+        reason: &str,
+    ) -> Result<Device, BackendError> {
+        self.inner
+            .revoke_device(principal, device_id, reason)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn sign_out_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+    ) -> Result<Device, BackendError> {
+        self.inner
+            .sign_out_device(principal, device_id)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn reset_devices(
+        &self,
+        principal: &str,
+        keep: &str,
+        reason: &str,
+    ) -> Result<Vec<Device>, BackendError> {
+        self.inner
+            .reset_devices(principal, keep, reason)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    fn supports_signed_revocations(&self) -> bool {
+        true
+    }
+
+    async fn revoke_device_signed(
+        &self,
+        principal: &str,
+        device_id: &str,
+        sig: &SignedRevocation,
+    ) -> Result<Device, BackendError> {
+        self.inner
+            .revoke_device_signed(principal, device_id, sig)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn list_device_revocations(
+        &self,
+        principal: &str,
+        limit: i64,
+    ) -> Result<Vec<StoreDeviceRevocation>, BackendError> {
+        self.inner
+            .list_device_revocations(principal, limit)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn expire_idle_devices(
+        &self,
+        warn_before: OffsetDateTime,
+        revoke_before: OffsetDateTime,
+    ) -> Result<(Vec<Device>, Vec<Device>), BackendError> {
+        self.inner
+            .expire_idle_devices(warn_before, revoke_before)
+            .await
+            .map_err(BackendError::from)
+    }
+}
+
+#[async_trait]
+impl DeviceMessageStore for PgStoreBackend {
+    async fn endorse_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+        approver_id: &str,
+        signature: &[u8],
+    ) -> Result<Device, BackendError> {
+        self.inner
+            .endorse_device(principal, device_id, approver_id, signature)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn put_history_chunk(
+        &self,
+        principal: &str,
+        chunk: StoreHistoryChunk,
+        max_bytes: i64,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .put_history_chunk(principal, &chunk, max_bytes)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn history_chunks(
+        &self,
+        principal: &str,
+        device_id: &str,
+        from: i32,
+        limit: i64,
+    ) -> Result<Vec<StoreHistoryChunk>, BackendError> {
+        self.inner
+            .history_chunks(principal, device_id, from, limit)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn ack_history_chunks(
+        &self,
+        principal: &str,
+        device_id: &str,
+        through: i32,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .ack_history_chunks(principal, device_id, through)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn expire_history_chunks(&self, before: OffsetDateTime) -> Result<i64, BackendError> {
+        self.inner
+            .expire_history_chunks(before)
+            .await
+            .map_err(BackendError::from)
+    }
+}
+
+#[async_trait]
+impl PasskeyStore for PgStoreBackend {
+    async fn passkey_user_handle(&self, principal: &str) -> Result<Vec<u8>, BackendError> {
+        self.inner
+            .passkey_user_handle(principal)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn add_passkey(&self, p: &Passkey) -> Result<(), BackendError> {
+        self.inner.add_passkey(p).await.map_err(BackendError::from)
+    }
+
+    async fn passkeys(&self, principal: &str) -> Result<Vec<Passkey>, BackendError> {
+        self.inner
+            .passkeys(principal)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn passkeys_by_handle(&self, handle: &[u8]) -> Result<Vec<Passkey>, BackendError> {
+        self.inner
+            .passkeys_by_handle(handle)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn record_passkey_use(
+        &self,
+        credential_id: &[u8],
+        credential: &[u8],
+    ) -> Result<(), BackendError> {
+        self.inner
+            .record_passkey_use(credential_id, credential)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn delete_passkey(
+        &self,
+        principal: &str,
+        credential_id: &[u8],
+    ) -> Result<(), BackendError> {
+        self.inner
+            .delete_passkey(principal, credential_id)
+            .await
+            .map_err(BackendError::from)
+    }
+}
+
+#[async_trait]
+impl PreKeyStore for PgStoreBackend {
+    async fn publish_prekey_bundle(
+        &self,
+        user_id: i64,
+        bundle: &StorePreKeyBundle,
+        one_time: &[PreKey],
+    ) -> Result<(), BackendError> {
+        self.inner
+            .publish_prekey_bundle(user_id, bundle, one_time)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn prekey_identity(&self, user_id: i64) -> Result<Vec<u8>, BackendError> {
+        self.inner
+            .prekey_identity(user_id)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn consume_prekey_bundle(&self, user_id: i64) -> Result<StorePreKeyBundle, BackendError> {
+        self.inner
+            .consume_prekey_bundle(user_id)
+            .await
+            .map_err(BackendError::from)
+    }
+}
+
+#[async_trait]
+impl OlmDirectoryStore for PgStoreBackend {
+    async fn publish_olm_bundle(
+        &self,
+        principal: &str,
+        device_id: &str,
+        server_binding: &str,
+        bundle: &OlmBundle,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .publish_olm_bundle(principal, device_id, server_binding, bundle)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn claim_olm_key(
+        &self,
+        principal: &str,
+        device_id: &str,
+        target: &str,
+        target_device: &str,
+        request_id: &str,
+        claim_until: i64,
+        server_binding: &str,
+        expected_epoch: Option<i64>,
+    ) -> Result<OlmClaim, BackendError> {
+        self.inner
+            .claim_olm_key(
+                principal,
+                device_id,
+                target,
+                target_device,
+                request_id,
+                claim_until,
+                server_binding,
+                expected_epoch,
+            )
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn expire_olm_directory(&self) -> Result<i64, BackendError> {
+        self.inner
+            .expire_olm_directory()
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn own_olm_bundle(
+        &self,
+        principal: &str,
+        device_id: &str,
+    ) -> Result<OlmBundle, BackendError> {
+        self.inner
+            .own_olm_bundle(principal, device_id)
+            .await
+            .map_err(BackendError::from)
+    }
+}
+
+#[async_trait]
+impl OlmAdmissionStore for PgStoreBackend {
+    async fn olm_snapshot(
+        &self,
+        source: &OlmSource,
+        scope: &str,
+        peer: &str,
+        conversation: &str,
+    ) -> Result<OlmRosterSnapshot, BackendError> {
+        self.inner
+            .olm_snapshot(source, scope, peer, conversation)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn olm_control_snapshot(
+        &self,
+        source: &OlmSource,
+        peer: &str,
+        target_device: &str,
+    ) -> Result<OlmRosterSnapshot, BackendError> {
+        self.inner
+            .olm_control_snapshot(source, peer, target_device)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn begin_olm_attempt(
+        &self,
+        source: &OlmSource,
+        manifest: &OlmManifest,
+    ) -> Result<OlmReceipt, BackendError> {
+        self.inner
+            .begin_olm_attempt(source, manifest)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn put_olm_part(
+        &self,
+        source: &OlmSource,
+        attempt_id: &str,
+        part: usize,
+        data: &[u8],
+    ) -> Result<(), BackendError> {
+        self.inner
+            .put_olm_part(source, attempt_id, part, data)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn finalize_olm_attempt_delivered(
+        &self,
+        source: &OlmSource,
+        attempt_id: &str,
+    ) -> Result<(OlmReceipt, Vec<OlmDeliveredDevice>), BackendError> {
+        self.inner
+            .finalize_olm_attempt_delivered(source, attempt_id)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn olm_attempt_status(
+        &self,
+        source: &OlmSource,
+        attempt_id: &str,
+    ) -> Result<OlmReceipt, BackendError> {
+        self.inner
+            .olm_attempt_status(source, attempt_id)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn abort_olm_attempt(
+        &self,
+        source: &OlmSource,
+        manifest: &OlmManifest,
+    ) -> Result<OlmReceipt, BackendError> {
+        self.inner
+            .abort_olm_attempt(source, manifest)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn retire_olm_receipt(
+        &self,
+        source: &OlmSource,
+        attempt_id: &str,
+        digest: &str,
+    ) -> Result<i64, BackendError> {
+        self.inner
+            .retire_olm_receipt(source, attempt_id, digest)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn ack_olm_delivery(
+        &self,
+        source: &OlmSource,
+        delivery_id: &str,
+        digest: &str,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .ack_olm_delivery(source, delivery_id, digest)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn close_olm_keys(
+        &self,
+        source: &OlmSource,
+        keys: &[String],
+    ) -> Result<Vec<OlmKeyLifecycle>, BackendError> {
+        self.inner
+            .close_olm_keys(source, keys)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn reset_olm_account(
+        &self,
+        source: &OlmSource,
+        reset: &OlmReset,
+        bundle: &OlmBundle,
+    ) -> Result<OlmResetReceipt, BackendError> {
+        self.inner
+            .reset_olm_account(source, reset, bundle)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn olm_reset_chain(
+        &self,
+        source: &OlmSource,
+        target_device: &str,
+        after_epoch: i64,
+    ) -> Result<Vec<OlmReset>, BackendError> {
+        self.inner
+            .olm_reset_chain(source, target_device, after_epoch)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    // `noxa_store::Store::with_olm_deliveries` executes a read-only transaction,
+    // commits and drops its DB connection before invoking the delivery callback,
+    // and never marks deliveries as received (reception is acknowledged
+    // separately by `ack_olm_delivery`), so capturing the page and returning
+    // `Ok(())` preserves the exact store semantics without holding locks.
+    async fn olm_deliveries_page(
+        &self,
+        source: &OlmSource,
+        after: &str,
+    ) -> Result<OlmDeliveryPage, BackendError> {
+        let out = Arc::new(tokio::sync::Mutex::new(None));
+        let out_clone = Arc::clone(&out);
+        self.inner
+            .with_olm_deliveries(source, after, move |page| {
+                let out_inner = Arc::clone(&out_clone);
+                async move {
+                    *out_inner.lock().await = Some(page);
+                    Ok(())
+                }
+            })
+            .await
+            .map_err(BackendError::from)?;
+        Ok(out.lock().await.take().unwrap_or_default())
+    }
+
+    async fn expire_olm_attempts(&self) -> Result<usize, BackendError> {
+        self.inner
+            .expire_olm_attempts()
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn expire_received_olm(&self) -> Result<i64, BackendError> {
+        self.inner
+            .expire_received_olm()
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn expire_pending_olm_controls(&self) -> Result<i64, BackendError> {
+        self.inner
+            .expire_pending_olm_controls()
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn expire_abandoned_olm_deliveries(&self) -> Result<i64, BackendError> {
+        self.inner
+            .expire_abandoned_olm_deliveries()
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn olm_pending_usage(&self) -> Result<(i64, i64), BackendError> {
+        self.inner
+            .olm_pending_usage()
+            .await
+            .map_err(BackendError::from)
+    }
+}
+
+#[async_trait]
+impl PushStore for PgStoreBackend {
+    async fn save_push_subscription(&self, sub: &PushSubscription) -> Result<(), BackendError> {
+        self.inner
+            .save_push_subscription(sub)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn set_push_preferences(
+        &self,
+        principal: &str,
+        device_id: &str,
+        hide_details: bool,
+        always_notify: bool,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .set_push_preferences(principal, device_id, hide_details, always_notify)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn set_push_filters(
+        &self,
+        principal: &str,
+        device_id: &str,
+        filters: &[u8],
+    ) -> Result<(), BackendError> {
+        self.inner
+            .set_push_filters(principal, device_id, filters)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn push_subscription_for_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+    ) -> Result<PushSubscription, BackendError> {
+        self.inner
+            .push_subscription_for_device(principal, device_id)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn push_subscriptions(
+        &self,
+        principal: &str,
+    ) -> Result<Vec<PushSubscription>, BackendError> {
+        self.inner
+            .push_subscriptions(principal)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn push_accounts(&self) -> Result<Vec<PushAccount>, BackendError> {
+        self.inner.push_accounts().await.map_err(BackendError::from)
+    }
+
+    async fn delete_push_subscription(
+        &self,
+        principal: &str,
+        device_id: &str,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .delete_push_subscription(principal, device_id)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn delete_push_endpoint(&self, endpoint: &str) -> Result<(), BackendError> {
+        self.inner
+            .delete_push_endpoint(endpoint)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn record_push_result(
+        &self,
+        endpoint: &str,
+        ok: bool,
+        max_failures: i32,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .record_push_result(endpoint, ok, max_failures)
+            .await
+            .map_err(BackendError::from)
+    }
+}
+
+#[async_trait]
+impl ComplaintStore for PgStoreBackend {
+    async fn add_complaint(
+        &self,
+        reporter_unique_id: &str,
+        target_unique_id: &str,
+        reason: &str,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .add_complaint(reporter_unique_id, target_unique_id, reason)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn list_complaints(&self) -> Result<Vec<Complaint>, BackendError> {
+        self.inner
+            .list_complaints()
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn delete_complaints_against(
+        &self,
+        target_unique_id: &str,
+        from_unique_id: &str,
+    ) -> Result<i64, BackendError> {
+        self.inner
+            .delete_complaints_against(target_unique_id, from_unique_id)
+            .await
+            .map_err(BackendError::from)
+    }
+
+    async fn list_complaint_page(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<Complaint>, BackendError> {
+        self.inner
+            .list_complaint_page(after_id, limit)
+            .await
+            .map_err(BackendError::from)
+    }
+}
+
+#[async_trait]
+impl SpoolBackend for PgStoreBackend {
+    async fn spool_message(
+        &self,
+        from_user_id: i64,
+        to_user_id: i64,
+        from_unique_id: &str,
+        message: &str,
+        binding: &DMKeyBinding,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .spool_message(
+                from_user_id,
+                to_user_id,
+                from_unique_id,
+                message,
+                Some(binding),
+            )
             .await
             .map_err(BackendError::from)
     }
@@ -686,6 +1520,407 @@ pub trait DeviceProofHook: Send + Sync {
     fn olm_directory_available(&self) -> bool {
         false
     }
+
+    /// Optional hook to verify a passkey delegation certificate issuer (`deviceproof.CertificateIssuer`).
+    /// Returns `Ok(Some(issuer_ed25519_raw))` when verified by an external hook,
+    /// `Ok(None)` to use the server's built-in chain verifier, or `Err(...)` on rejection.
+    fn verify_passkey_certificate(
+        &self,
+        _cert: &noxa_netproto::PasskeyCertificate,
+        _principal: &str,
+        _pinned_root_ed25519: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>, BackendError> {
+        Ok(None)
+    }
+}
+
+/// Device persistence backend (`DeviceStore` + `deviceExpiryStore` +
+/// `deviceRevocationStore` in Go).
+#[async_trait]
+pub trait DeviceStore: Send + Sync {
+    async fn add_device(&self, d: NewDevice, limit: i64) -> Result<Device, BackendError>;
+    async fn device_by_key(&self, ed25519_public: &str) -> Result<Device, BackendError>;
+    async fn device_by_id(&self, principal: &str, device_id: &str) -> Result<Device, BackendError>;
+    async fn list_devices(
+        &self,
+        principal: &str,
+        include_revoked: bool,
+    ) -> Result<Vec<Device>, BackendError>;
+    async fn touch_device(&self, device_id: &str, at: OffsetDateTime) -> Result<(), BackendError>;
+    async fn mark_device_key_proven(&self, device_id: &str) -> Result<(), BackendError>;
+    async fn set_device_key_claim(
+        &self,
+        principal: &str,
+        device_id: &str,
+        claim: &[u8],
+    ) -> Result<Device, BackendError>;
+    async fn rename_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+        name: &str,
+    ) -> Result<Device, BackendError>;
+    async fn revoke_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+        reason: &str,
+    ) -> Result<Device, BackendError>;
+    async fn sign_out_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+    ) -> Result<Device, BackendError>;
+    async fn reset_devices(
+        &self,
+        principal: &str,
+        keep: &str,
+        reason: &str,
+    ) -> Result<Vec<Device>, BackendError>;
+
+    /// Reports whether this backend supports signed device revocations.
+    fn supports_signed_revocations(&self) -> bool {
+        false
+    }
+
+    async fn revoke_device_signed(
+        &self,
+        principal: &str,
+        device_id: &str,
+        _sig: &SignedRevocation,
+    ) -> Result<Device, BackendError> {
+        self.revoke_device(principal, device_id, noxa_store::DEVICE_REVOKED_BY_USER)
+            .await
+    }
+
+    async fn list_device_revocations(
+        &self,
+        _principal: &str,
+        _limit: i64,
+    ) -> Result<Vec<StoreDeviceRevocation>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    async fn expire_idle_devices(
+        &self,
+        _warn_before: OffsetDateTime,
+        _revoke_before: OffsetDateTime,
+    ) -> Result<(Vec<Device>, Vec<Device>), BackendError> {
+        Ok((Vec::new(), Vec::new()))
+    }
+}
+
+/// Device endorsement and sealed history-copy backend (`DeviceMessageStore` in `dm_devices.go`).
+#[async_trait]
+pub trait DeviceMessageStore: Send + Sync {
+    async fn endorse_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+        approver_id: &str,
+        signature: &[u8],
+    ) -> Result<Device, BackendError>;
+    async fn put_history_chunk(
+        &self,
+        principal: &str,
+        chunk: StoreHistoryChunk,
+        max_bytes: i64,
+    ) -> Result<(), BackendError>;
+    async fn history_chunks(
+        &self,
+        principal: &str,
+        device_id: &str,
+        from: i32,
+        limit: i64,
+    ) -> Result<Vec<StoreHistoryChunk>, BackendError>;
+    async fn ack_history_chunks(
+        &self,
+        principal: &str,
+        device_id: &str,
+        through: i32,
+    ) -> Result<(), BackendError>;
+    async fn expire_history_chunks(&self, before: OffsetDateTime) -> Result<i64, BackendError>;
+}
+
+/// WebAuthn passkey credential store (`PasskeyStore` in `passkeys.go`).
+#[async_trait]
+pub trait PasskeyStore: Send + Sync {
+    async fn passkey_user_handle(&self, principal: &str) -> Result<Vec<u8>, BackendError>;
+    async fn add_passkey(&self, p: &Passkey) -> Result<(), BackendError>;
+    async fn passkeys(&self, principal: &str) -> Result<Vec<Passkey>, BackendError>;
+    async fn passkeys_by_handle(&self, handle: &[u8]) -> Result<Vec<Passkey>, BackendError>;
+    async fn record_passkey_use(
+        &self,
+        credential_id: &[u8],
+        credential: &[u8],
+    ) -> Result<(), BackendError>;
+    async fn delete_passkey(
+        &self,
+        principal: &str,
+        credential_id: &[u8],
+    ) -> Result<(), BackendError>;
+}
+
+/// Asynchronous X3DH prekey bundle store (`PreKeyStore` in `prekeys.go`).
+#[async_trait]
+pub trait PreKeyStore: Send + Sync {
+    async fn publish_prekey_bundle(
+        &self,
+        user_id: i64,
+        bundle: &StorePreKeyBundle,
+        one_time: &[PreKey],
+    ) -> Result<(), BackendError>;
+    async fn prekey_identity(&self, user_id: i64) -> Result<Vec<u8>, BackendError>;
+    async fn consume_prekey_bundle(&self, user_id: i64) -> Result<StorePreKeyBundle, BackendError>;
+}
+
+/// Authenticated Olm device directory store (`olmDirectoryStore` in `olm_directory.go`).
+#[async_trait]
+pub trait OlmDirectoryStore: Send + Sync {
+    async fn publish_olm_bundle(
+        &self,
+        principal: &str,
+        device_id: &str,
+        server_binding: &str,
+        bundle: &OlmBundle,
+    ) -> Result<(), BackendError>;
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_olm_key(
+        &self,
+        principal: &str,
+        device_id: &str,
+        target: &str,
+        target_device: &str,
+        request_id: &str,
+        claim_until: i64,
+        server_binding: &str,
+        expected_epoch: Option<i64>,
+    ) -> Result<OlmClaim, BackendError>;
+    async fn expire_olm_directory(&self) -> Result<i64, BackendError>;
+    async fn own_olm_bundle(
+        &self,
+        principal: &str,
+        device_id: &str,
+    ) -> Result<OlmBundle, BackendError>;
+}
+
+/// Olm message admission, delivery paging, reset, and retention store
+/// (`olm_admission.go` and `device_expiry.go`).
+#[async_trait]
+pub trait OlmAdmissionStore: Send + Sync {
+    async fn olm_snapshot(
+        &self,
+        source: &OlmSource,
+        scope: &str,
+        peer: &str,
+        conversation: &str,
+    ) -> Result<OlmRosterSnapshot, BackendError>;
+    async fn olm_control_snapshot(
+        &self,
+        source: &OlmSource,
+        peer: &str,
+        target_device: &str,
+    ) -> Result<OlmRosterSnapshot, BackendError>;
+    async fn begin_olm_attempt(
+        &self,
+        source: &OlmSource,
+        manifest: &OlmManifest,
+    ) -> Result<OlmReceipt, BackendError>;
+    async fn put_olm_part(
+        &self,
+        source: &OlmSource,
+        attempt_id: &str,
+        part: usize,
+        data: &[u8],
+    ) -> Result<(), BackendError>;
+    async fn finalize_olm_attempt_delivered(
+        &self,
+        source: &OlmSource,
+        attempt_id: &str,
+    ) -> Result<(OlmReceipt, Vec<OlmDeliveredDevice>), BackendError>;
+    async fn olm_attempt_status(
+        &self,
+        source: &OlmSource,
+        attempt_id: &str,
+    ) -> Result<OlmReceipt, BackendError>;
+    async fn abort_olm_attempt(
+        &self,
+        source: &OlmSource,
+        manifest: &OlmManifest,
+    ) -> Result<OlmReceipt, BackendError>;
+    async fn retire_olm_receipt(
+        &self,
+        source: &OlmSource,
+        attempt_id: &str,
+        digest: &str,
+    ) -> Result<i64, BackendError>;
+    async fn ack_olm_delivery(
+        &self,
+        source: &OlmSource,
+        delivery_id: &str,
+        digest: &str,
+    ) -> Result<(), BackendError>;
+    async fn close_olm_keys(
+        &self,
+        source: &OlmSource,
+        keys: &[String],
+    ) -> Result<Vec<OlmKeyLifecycle>, BackendError>;
+    async fn reset_olm_account(
+        &self,
+        source: &OlmSource,
+        reset: &OlmReset,
+        bundle: &OlmBundle,
+    ) -> Result<OlmResetReceipt, BackendError>;
+    async fn olm_reset_chain(
+        &self,
+        source: &OlmSource,
+        target_device: &str,
+        after_epoch: i64,
+    ) -> Result<Vec<OlmReset>, BackendError>;
+    async fn olm_deliveries_page(
+        &self,
+        source: &OlmSource,
+        after: &str,
+    ) -> Result<OlmDeliveryPage, BackendError>;
+    async fn expire_olm_attempts(&self) -> Result<usize, BackendError> {
+        Ok(0)
+    }
+    async fn expire_received_olm(&self) -> Result<i64, BackendError> {
+        Ok(0)
+    }
+    async fn expire_pending_olm_controls(&self) -> Result<i64, BackendError> {
+        Ok(0)
+    }
+    async fn expire_abandoned_olm_deliveries(&self) -> Result<i64, BackendError> {
+        Ok(0)
+    }
+    async fn olm_pending_usage(&self) -> Result<(i64, i64), BackendError> {
+        Ok((0, 0))
+    }
+}
+
+/// Web Push subscription store (`PushStore` in `push.go`).
+#[async_trait]
+pub trait PushStore: Send + Sync {
+    async fn save_push_subscription(&self, sub: &PushSubscription) -> Result<(), BackendError>;
+    async fn set_push_preferences(
+        &self,
+        principal: &str,
+        device_id: &str,
+        hide_details: bool,
+        always_notify: bool,
+    ) -> Result<(), BackendError>;
+    async fn set_push_filters(
+        &self,
+        principal: &str,
+        device_id: &str,
+        filters: &[u8],
+    ) -> Result<(), BackendError>;
+    async fn push_subscription_for_device(
+        &self,
+        principal: &str,
+        device_id: &str,
+    ) -> Result<PushSubscription, BackendError>;
+    async fn push_subscriptions(
+        &self,
+        principal: &str,
+    ) -> Result<Vec<PushSubscription>, BackendError>;
+    async fn push_accounts(&self) -> Result<Vec<PushAccount>, BackendError>;
+    async fn delete_push_subscription(
+        &self,
+        principal: &str,
+        device_id: &str,
+    ) -> Result<(), BackendError>;
+    async fn delete_push_endpoint(&self, endpoint: &str) -> Result<(), BackendError>;
+    async fn record_push_result(
+        &self,
+        endpoint: &str,
+        ok: bool,
+        max_failures: i32,
+    ) -> Result<(), BackendError>;
+}
+
+/// Web Push delivery sender (`PushSender` in `push.go`).
+#[async_trait]
+pub trait PushSender: Send + Sync {
+    async fn send(
+        &self,
+        sub: &WebPushSubscription,
+        msg: &WebPushMessage,
+    ) -> Result<(), WebPushError>;
+    fn public_key(&self) -> String;
+}
+
+/// Production [`PushSender`] wrapping `Arc<noxa_webpush::Sender>`.
+pub struct WebPushSender {
+    inner: Arc<WebPushClient>,
+}
+
+impl WebPushSender {
+    #[must_use]
+    pub fn new(inner: Arc<WebPushClient>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl PushSender for WebPushSender {
+    async fn send(
+        &self,
+        sub: &WebPushSubscription,
+        msg: &WebPushMessage,
+    ) -> Result<(), WebPushError> {
+        self.inner.send(sub, msg).await
+    }
+
+    fn public_key(&self) -> String {
+        self.inner.public_key()
+    }
+}
+
+/// Complaint persistence backend (`ComplaintStore` in `extras.go`).
+#[async_trait]
+pub trait ComplaintStore: Send + Sync {
+    async fn add_complaint(
+        &self,
+        reporter_unique_id: &str,
+        target_unique_id: &str,
+        reason: &str,
+    ) -> Result<(), BackendError>;
+    async fn list_complaints(&self) -> Result<Vec<Complaint>, BackendError>;
+    async fn delete_complaints_against(
+        &self,
+        target_unique_id: &str,
+        from_unique_id: &str,
+    ) -> Result<i64, BackendError>;
+    async fn list_complaint_page(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<Complaint>, BackendError>;
+}
+
+/// Offline direct-message spool backend (`SpoolStore` in `dm_devices.go`).
+#[async_trait]
+pub trait SpoolBackend: Send + Sync {
+    async fn spool_message(
+        &self,
+        from_user_id: i64,
+        to_user_id: i64,
+        from_unique_id: &str,
+        message: &str,
+        binding: &DMKeyBinding,
+    ) -> Result<(), BackendError>;
+}
+
+/// Conversation membership lookup hook (`conversationMembersStore` in `dm_devices.go`).
+#[async_trait]
+pub trait ConversationMembersBackend: Send + Sync {
+    async fn conversation_members(
+        &self,
+        unique_id: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<ConversationMember>, BackendError>;
 }
 
 /// Scope key sealing hook for Waves 6A/6C (subscriptions and auth MOTD/chat key delivery).
@@ -898,7 +2133,22 @@ pub struct Deps {
     pub traffic_history: Option<Arc<dyn TrafficHistoryBackend>>,
     pub event_bus: Option<Arc<dyn EventBusHook>>,
     pub device_proof: Option<Arc<dyn DeviceProofHook>>,
+    pub devices: Option<Arc<dyn DeviceStore>>,
+    pub device_messages: Option<Arc<dyn DeviceMessageStore>>,
+    pub passkeys: Option<Arc<dyn PasskeyStore>>,
+    pub prekeys: Option<Arc<dyn PreKeyStore>>,
+    pub olm_directory: Option<Arc<dyn OlmDirectoryStore>>,
+    pub olm_admission: Option<Arc<dyn OlmAdmissionStore>>,
+    pub push_store: Option<Arc<dyn PushStore>>,
+    pub push_sender: Option<Arc<dyn PushSender>>,
+    pub complaints: Option<Arc<dyn ComplaintStore>>,
+    pub spool: Option<Arc<dyn SpoolBackend>>,
+    pub conversation_members: Option<Arc<dyn ConversationMembersBackend>>,
     pub extension_dispatcher: Option<Arc<dyn ExtensionDispatcher>>,
+    /// Enables `MsgOlmAdmissionRequest` handling (matches `TCPServer.olmAdmissionEnabled`).
+    pub olm_admission_enabled: bool,
+    /// Requires channel media E2EE (matches `TCPServer.mediaE2EE`).
+    pub media_e2ee: bool,
     /// Reports whether media limits management is enabled (set by Wave 6D).
     pub media_limits_management: bool,
 }
