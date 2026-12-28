@@ -196,6 +196,27 @@ impl Store {
     where
         F: FnOnce(&Conversation) -> Result<CallSession, Error>,
     {
+        self.start_private_group_call_async(
+            uid,
+            group_id,
+            move |group| async move { build(&group) },
+        )
+        .await
+    }
+
+    /// Native-async variant of [`Self::start_private_group_call`] whose builder
+    /// runs directly on the caller's Tokio task without spawning or blocking
+    /// threads.
+    pub async fn start_private_group_call_async<F, Fut>(
+        &self,
+        uid: &str,
+        group_id: &str,
+        build: F,
+    ) -> Result<CallSession, Error>
+    where
+        F: FnOnce(Conversation) -> Fut,
+        Fut: std::future::Future<Output = Result<CallSession, Error>>,
+    {
         let mut client = self.get_client("starting private group call").await?;
         let tx = client
             .transaction()
@@ -210,7 +231,7 @@ impl Store {
             if member.pending {
                 return Err(ConversationError::Denied.into());
             }
-            let call = build(&group)?;
+            let call = build(group).await?;
             save_private_call_on(&tx, &call).await?;
             Ok(call)
         }

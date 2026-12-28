@@ -520,6 +520,33 @@ impl ExtensionDispatcher for MediaExtension {
     async fn on_disconnect(&self, server: &Arc<TcpServer>, client: &Arc<Client>) {
         self.on_client_disconnect(server, &client.id()).await;
     }
+
+    fn carry_media_seat(
+        &self,
+        server: &TcpServer,
+        client_id: &str,
+        channel_id: i64,
+    ) -> Option<Result<crate::media_e2ee::SeatUndo, noxa_netproto::MediaE2eeChannelFull>> {
+        Some(self.seats.carry_media_seat(
+            &self.e2ee,
+            server,
+            self.voice.as_deref(),
+            client_id,
+            channel_id,
+        ))
+    }
+
+    fn park_media_seat(&self, client_id: &str) {
+        self.seats.park(client_id);
+    }
+
+    fn park_media_seat_from(&self, client_id: &str, channel_id: i64) {
+        self.seats.park_from(client_id, channel_id);
+    }
+
+    fn release_media_seat(&self, client_id: &str) {
+        self.seats.release(client_id);
+    }
 }
 
 #[cfg(test)]

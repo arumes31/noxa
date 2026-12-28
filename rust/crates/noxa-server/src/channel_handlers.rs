@@ -123,6 +123,9 @@ impl ChatContentExtension {
                 voice.leave_channel(&member.client_id, member.channel_id);
             }
         }
+        for member in &result.members {
+            server.park_media_seat_from(&member.client_id, member.channel_id);
+        }
         server
             .push_subscription_state_to(&result.subscriber_ids)
             .await;
@@ -515,6 +518,7 @@ impl ChatContentExtension {
             }
         };
 
+        server.park_media_seat(&cid);
         sm.set_priority_speaker(&cid, false);
         sm.set_sharing(&cid, false);
         let rotated_scope = if previous_channel_id > 0 {
@@ -554,15 +558,26 @@ impl ChatContentExtension {
         let Some(sm) = server.deps.state.as_ref() else {
             return Err("state backend unavailable".into());
         };
+        let undo_seat = server
+            .carry_media_seat(client_id, channel_id)
+            .map_err(|e| e.to_string())?;
         let previous_channel_id = if let Some(channels) = server.deps.channels.as_ref() {
-            channels
+            match channels
                 .move_client_within_capacity(client_id, channel_id)
                 .await
-                .map_err(|e| e.to_string())?
+            {
+                Ok(prev) => prev,
+                Err(err) => {
+                    undo_seat.undo();
+                    return Err(err.to_string());
+                }
+            }
         } else {
             let prev = sm.get_client(client_id).map_or(0, |c| c.channel_id);
-            sm.move_client_within_capacity(client_id, channel_id)
-                .map_err(|e| e.to_string())?;
+            if let Err(err) = sm.move_client_within_capacity(client_id, channel_id) {
+                undo_seat.undo();
+                return Err(err.to_string());
+            }
             prev
         };
 
@@ -924,7 +939,8 @@ impl ChatContentExtension {
         {
             Ok(scope) => scope,
             Err(err) => {
-                if err.contains("channel is full") {
+                if !err.contains(MEDIA_E2EE_REASON_CHANNEL_FULL) && err.contains("channel is full")
+                {
                     return Err(AuthzError::RoleConflict);
                 }
                 return Err(AuthzError::Unavailable(Some(err)));

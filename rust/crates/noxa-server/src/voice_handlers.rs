@@ -774,6 +774,81 @@ pub trait ChannelLifecycleBackend: Send + Sync {
 
 /// Acquires `role_metadata_mu` and either shared (`read_only`) or exclusive
 /// `client.role_action_mu`, refreshes the `RoleEvaluator` under the locks,
+/// validates channel membership & `capability` (when `active` is true), runs
+/// `effect` purely in-memory, and releases both locks before returning so
+/// callers perform socket writes outside `role_metadata_mu`.
+pub(crate) async fn run_with_role_channel_lease<T, F, Fut>(
+    server: &TcpServer,
+    client: &Client,
+    origin: MessageType,
+    capability: &Capability,
+    active: bool,
+    read_only: bool,
+    effect: F,
+) -> Result<Option<T>, DispatchError>
+where
+    F: FnOnce(Option<RoleEvaluator>, i64) -> Fut,
+    Fut: Future<Output = Result<T, DispatchError>>,
+{
+    let outcome = {
+        let _meta = server.role_metadata_mu.lock().await;
+        let _action_read = if read_only {
+            Some(client.read_role_action().await)
+        } else {
+            None
+        };
+        let _action_write = if read_only {
+            None
+        } else {
+            Some(client.lock_role_action().await)
+        };
+
+        let check: Result<(Option<RoleEvaluator>, i64), AuthzError> = (|| {
+            let evaluator = if server.deps.authority.is_some() {
+                Some(server.require_role_session(client)?)
+            } else {
+                None
+            };
+            let state = server
+                .deps
+                .state
+                .as_ref()
+                .ok_or(AuthzError::Unavailable(None))?;
+            let (channel_id, _) = state
+                .client_channel_state(&client.id())
+                .ok_or(AuthzError::RoleForbidden)?;
+            if active {
+                if channel_id <= 0 || client.rules_blocked() {
+                    return Err(AuthzError::RoleForbidden);
+                }
+                if let Some(ref eval) = evaluator
+                    && !eval
+                        .evaluate(client.user_id(), channel_id, capability)
+                        .allowed
+                {
+                    return Err(AuthzError::RoleForbidden);
+                }
+            }
+            Ok((evaluator, channel_id))
+        })();
+
+        match check {
+            Ok((evaluator, channel_id)) => Ok(effect(evaluator, channel_id).await),
+            Err(err) => Err(err),
+        }
+    };
+
+    match outcome {
+        Ok(res) => res.map(Some),
+        Err(err) => {
+            server.send_role_error(client, origin, err).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Acquires `role_metadata_mu` and either shared (`read_only`) or exclusive
+/// `client.role_action_mu`, refreshes the `RoleEvaluator` under the locks,
 /// validates channel membership & `capability` (when `active` is true), and
 /// executes `effect`. Drops both locks before writing slow role errors.
 pub async fn with_role_channel_lease<F, Fut>(
@@ -789,62 +864,17 @@ where
     F: FnOnce(Option<RoleEvaluator>, i64) -> Fut,
     Fut: Future<Output = Result<(), DispatchError>>,
 {
-    let _meta = server.role_metadata_mu.lock().await;
-    let _action_read = if read_only {
-        Some(client.read_role_action().await)
-    } else {
-        None
-    };
-    let _action_write = if read_only {
-        None
-    } else {
-        Some(client.lock_role_action().await)
-    };
-
-    let check: Result<(Option<RoleEvaluator>, i64), AuthzError> = (|| {
-        let evaluator = if server.deps.authority.is_some() {
-            Some(server.require_role_session(client)?)
-        } else {
-            None
-        };
-        let state = server
-            .deps
-            .state
-            .as_ref()
-            .ok_or(AuthzError::Unavailable(None))?;
-        let (channel_id, _) = state
-            .client_channel_state(&client.id())
-            .ok_or(AuthzError::RoleForbidden)?;
-        if active {
-            if channel_id <= 0 || client.rules_blocked() {
-                return Err(AuthzError::RoleForbidden);
-            }
-            if let Some(ref eval) = evaluator
-                && !eval
-                    .evaluate(client.user_id(), channel_id, capability)
-                    .allowed
-            {
-                return Err(AuthzError::RoleForbidden);
-            }
-        }
-        Ok((evaluator, channel_id))
-    })();
-
-    let (evaluator, channel_id) = match check {
-        Ok(ok) => ok,
-        Err(err) => {
-            drop(_action_write);
-            drop(_action_read);
-            drop(_meta);
-            return server.send_role_error(client, origin, err).await;
-        }
-    };
-    effect(evaluator, channel_id).await
+    let _ = run_with_role_channel_lease(
+        server, client, origin, capability, active, read_only, effect,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Sends an asynchronous signaling frame (`ICECandidate`, renegotiation offer)
 /// after re-acquiring a fresh shared channel lease (`writeVoiceSignal` in
-/// `role_media_controls.go`).
+/// `role_media_controls.go`). Releases `role_metadata_mu` before writing to the
+/// client socket so a slow peer never stalls server-wide metadata operations.
 pub async fn write_voice_signal<T: WireEncode>(
     server: &TcpServer,
     client: &Client,
@@ -854,27 +884,28 @@ pub async fn write_voice_signal<T: WireEncode>(
     if server.deps.authority.is_some() && server.require_role_session(client).is_err() {
         return Ok(());
     }
-    let _meta = server.role_metadata_mu.lock().await;
-    let _action = client.read_role_action().await;
-    let Some(state) = server.deps.state.as_ref() else {
-        return Ok(());
-    };
-    let Some((channel_id, _)) = state.client_channel_state(&client.id()) else {
-        return Ok(());
-    };
-    if channel_id <= 0 || client.rules_blocked() {
-        return Ok(());
-    }
-    if server.deps.authority.is_some() {
-        let Ok(eval) = server.require_role_session(client) else {
+    let authorized = {
+        let _meta = server.role_metadata_mu.lock().await;
+        let _action = client.read_role_action().await;
+        let Some(state) = server.deps.state.as_ref() else {
             return Ok(());
         };
-        if !eval
-            .evaluate(client.user_id(), channel_id, &Capability::CONNECT)
-            .allowed
-        {
+        let Some((channel_id, _)) = state.client_channel_state(&client.id()) else {
             return Ok(());
+        };
+        if channel_id <= 0 || client.rules_blocked() {
+            false
+        } else if server.deps.authority.is_some() {
+            server.require_role_session(client).is_ok_and(|eval| {
+                eval.evaluate(client.user_id(), channel_id, &Capability::CONNECT)
+                    .allowed
+            })
+        } else {
+            true
         }
+    };
+    if !authorized {
+        return Ok(());
     }
     server.write_message(client, kind, body).await
 }
@@ -1719,7 +1750,19 @@ pub async fn handle_webrtc_offer(
             .await;
     }
 
-    with_role_channel_lease(
+    enum OfferOutcome {
+        Answer {
+            sdp: String,
+            undo: crate::media_e2ee::SeatUndo,
+        },
+        Error {
+            code: u16,
+            message: String,
+        },
+        PeerReset,
+    }
+
+    let Some(outcome) = run_with_role_channel_lease(
         server,
         client,
         origin,
@@ -1728,21 +1771,18 @@ pub async fn handle_webrtc_offer(
         false,
         |evaluator, channel_id| async move {
             if let Some(reason) = e2ee.offer_rejection(server, client, &msg) {
-                return server
-                    .send_metadata_error_for(client, origin, ERR_CODE_PERMISSION_DENIED, &reason)
-                    .await;
+                return Ok(OfferOutcome::Error {
+                    code: ERR_CODE_PERMISSION_DENIED,
+                    message: reason,
+                });
             }
             let Some(undo) =
                 seats.take_media_seat(e2ee, server, Some(voice.as_ref()), client, channel_id)
             else {
-                return server
-                    .send_metadata_error_for(
-                        client,
-                        origin,
-                        ERR_CODE_PERMISSION_DENIED,
-                        &MediaE2eeChannelFull.to_string(),
-                    )
-                    .await;
+                return Ok(OfferOutcome::Error {
+                    code: ERR_CODE_PERMISSION_DENIED,
+                    message: MediaE2eeChannelFull.to_string(),
+                });
             };
             if let Some(ref eval) = evaluator {
                 refresh_role_publishers(
@@ -1752,25 +1792,70 @@ pub async fn handle_webrtc_offer(
                     eval,
                 );
             }
-            let (answered, res) =
-                apply_webrtc_offer(server, voice.as_ref(), e2ee, client, origin, &msg).await;
-            if !answered {
-                undo.undo();
+            match apply_webrtc_offer_locked(server, voice.as_ref(), client, &msg) {
+                Ok(sdp) => Ok(OfferOutcome::Answer { sdp, undo }),
+                Err(VoiceBackendError::OfferCollision) => {
+                    undo.undo();
+                    Ok(OfferOutcome::Error {
+                        code: ERR_CODE_UNAVAILABLE,
+                        message: PeerError::OfferCollision.to_string(),
+                    })
+                }
+                Err(VoiceBackendError::PeerReset) => {
+                    undo.undo();
+                    tracing::warn!(client_id = %client.id(), "webrtc offer failed with peer reset");
+                    Ok(OfferOutcome::PeerReset)
+                }
+                Err(err) => {
+                    undo.undo();
+                    tracing::warn!(client_id = %client.id(), error = %err, "webrtc offer failed");
+                    Ok(OfferOutcome::Error {
+                        code: ERR_CODE_UNAVAILABLE,
+                        message: "webrtc offer failed".to_string(),
+                    })
+                }
             }
-            res
         },
     )
-    .await
+    .await?
+    else {
+        return Ok(());
+    };
+
+    match outcome {
+        OfferOutcome::Answer { sdp, undo } => {
+            let res = server
+                .write_message(
+                    client,
+                    MSG_WEBRTC_ANSWER,
+                    &WebRTCAnswer {
+                        sdp,
+                        peer: String::new(),
+                    },
+                )
+                .await;
+            if res.is_err() {
+                undo.undo();
+                return res;
+            }
+            e2ee.announce_media_device(server, client);
+            Ok(())
+        }
+        OfferOutcome::Error { code, message } => {
+            server.send_error_for(client, origin, code, &message).await
+        }
+        OfferOutcome::PeerReset => Err(DispatchError::Protocol(
+            PeerError::PeerReset(String::new()).to_string(),
+        )),
+    }
 }
 
-async fn apply_webrtc_offer(
+fn apply_webrtc_offer_locked(
     server: &Arc<TcpServer>,
     voice: &dyn MediaVoiceBackend,
-    e2ee: &MediaE2eeConfig,
     client: &Arc<Client>,
-    origin: MessageType,
     msg: &WebRTCOffer,
-) -> (bool, Result<(), DispatchError>) {
+) -> Result<String, VoiceBackendError> {
     let cid = client.id();
     let mut slots = HashMap::with_capacity(msg.tracks.len());
     for t in &msg.tracks {
@@ -1792,54 +1877,7 @@ async fn apply_webrtc_offer(
         state.set_sharing(&cid, sharing);
     }
 
-    match offer_res {
-        Ok(answer) => {
-            let res = server
-                .write_message(
-                    client,
-                    MSG_WEBRTC_ANSWER,
-                    &WebRTCAnswer {
-                        sdp: answer,
-                        peer: String::new(),
-                    },
-                )
-                .await;
-            if res.is_err() {
-                return (false, res);
-            }
-            e2ee.announce_media_device(server, client);
-            (true, Ok(()))
-        }
-        Err(VoiceBackendError::OfferCollision) => (
-            false,
-            server
-                .send_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_UNAVAILABLE,
-                    &PeerError::OfferCollision.to_string(),
-                )
-                .await,
-        ),
-        Err(VoiceBackendError::PeerReset) => {
-            tracing::warn!(client_id = %cid, "webrtc offer failed with peer reset");
-            (
-                false,
-                Err(DispatchError::Protocol(
-                    PeerError::PeerReset(String::new()).to_string(),
-                )),
-            )
-        }
-        Err(err) => {
-            tracing::warn!(client_id = %cid, error = %err, "webrtc offer failed");
-            (
-                false,
-                server
-                    .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "webrtc offer failed")
-                    .await,
-            )
-        }
-    }
+    offer_res
 }
 
 async fn handle_native_offer(
@@ -1871,7 +1909,12 @@ async fn handle_native_offer(
             .await;
     }
 
-    with_role_channel_lease(
+    enum NativeOfferOutcome {
+        Answer(String),
+        Error { code: u16, message: String },
+    }
+
+    let Some(outcome) = run_with_role_channel_lease(
         server,
         client,
         origin,
@@ -1880,9 +1923,10 @@ async fn handle_native_offer(
         false,
         |_eval, _channel_id| async move {
             if let Some(reason) = e2ee.offer_rejection(server, client, &msg) {
-                return server
-                    .send_metadata_error_for(client, origin, ERR_CODE_PERMISSION_DENIED, &reason)
-                    .await;
+                return Ok(NativeOfferOutcome::Error {
+                    code: ERR_CODE_PERMISSION_DENIED,
+                    message: reason,
+                });
             }
             let mut slots = HashMap::with_capacity(msg.tracks.len());
             for t in &msg.tracks {
@@ -1892,51 +1936,50 @@ async fn handle_native_offer(
             }
             let on_candidate = make_ice_candidate_callback(server, client, PEER_NATIVE);
             match voice.handle_native_offer(&cid, &msg.sdp, &slots, Some(on_candidate)) {
-                Ok(answer) => {
-                    server
-                        .write_message(
-                            client,
-                            MSG_WEBRTC_ANSWER,
-                            &WebRTCAnswer {
-                                sdp: answer,
-                                peer: PEER_NATIVE.to_string(),
-                            },
-                        )
-                        .await
-                }
-                Err(VoiceBackendError::NativeSlot(err_msg)) => {
-                    server
-                        .send_error_for(client, origin, ERR_CODE_MALFORMED, &err_msg)
-                        .await
-                }
-                Err(VoiceBackendError::NoPeer) => {
-                    server
-                        .send_error_for(
-                            client,
-                            origin,
-                            ERR_CODE_UNAVAILABLE,
-                            "the native media peer needs an established voice session",
-                        )
-                        .await
-                }
+                Ok(answer) => Ok(NativeOfferOutcome::Answer(answer)),
+                Err(VoiceBackendError::NativeSlot(err_msg)) => Ok(NativeOfferOutcome::Error {
+                    code: ERR_CODE_MALFORMED,
+                    message: err_msg,
+                }),
+                Err(VoiceBackendError::NoPeer) => Ok(NativeOfferOutcome::Error {
+                    code: ERR_CODE_UNAVAILABLE,
+                    message: "the native media peer needs an established voice session".to_string(),
+                }),
                 Err(err) => {
                     if matches!(err, VoiceBackendError::PeerReset) {
                         let _ = voice.close_native_peer(&cid);
                     }
                     tracing::warn!(client_id = %cid, error = %err, "native webrtc offer failed");
-                    server
-                        .send_error_for(
-                            client,
-                            origin,
-                            ERR_CODE_UNAVAILABLE,
-                            "native webrtc offer failed",
-                        )
-                        .await
+                    Ok(NativeOfferOutcome::Error {
+                        code: ERR_CODE_UNAVAILABLE,
+                        message: "native webrtc offer failed".to_string(),
+                    })
                 }
             }
         },
     )
-    .await
+    .await?
+    else {
+        return Ok(());
+    };
+
+    match outcome {
+        NativeOfferOutcome::Answer(answer) => {
+            server
+                .write_message(
+                    client,
+                    MSG_WEBRTC_ANSWER,
+                    &WebRTCAnswer {
+                        sdp: answer,
+                        peer: PEER_NATIVE.to_string(),
+                    },
+                )
+                .await
+        }
+        NativeOfferOutcome::Error { code, message } => {
+            server.send_error_for(client, origin, code, &message).await
+        }
+    }
 }
 
 fn make_ice_candidate_callback(
@@ -2008,28 +2051,30 @@ pub async fn handle_webrtc_answer(
             )
             .await;
     }
-    with_role_channel_lease(
+    let Some(answer_ok) = run_with_role_channel_lease(
         server,
         client,
         origin,
         &Capability::CONNECT,
         true,
         true,
-        |_eval, _ch| async move {
-            if voice.handle_answer(&client.id(), &msg.sdp).is_err() {
-                return server
-                    .send_error_for(
-                        client,
-                        origin,
-                        ERR_CODE_NOT_FOUND,
-                        "webrtc answer failed: no active session",
-                    )
-                    .await;
-            }
-            Ok(())
-        },
+        |_eval, _ch| async move { Ok(voice.handle_answer(&client.id(), &msg.sdp).is_ok()) },
     )
-    .await
+    .await?
+    else {
+        return Ok(());
+    };
+    if !answer_ok {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_NOT_FOUND,
+                "webrtc answer failed: no active session",
+            )
+            .await;
+    }
+    Ok(())
 }
 
 /// Handles `MsgICECandidate` (`handleICECandidate` in `voice.go`).
@@ -2155,7 +2200,11 @@ pub async fn handle_whisper_set(
             .await;
     }
 
-    with_role_channel_lease(
+    let ack_requested = msg.ack_requested;
+    let active = msg.active;
+    let unique_ids = msg.unique_ids.clone();
+    let channel_ids = msg.channel_ids.clone();
+    let Some(outcome) = run_with_role_channel_lease(
         server,
         client,
         origin,
@@ -2168,24 +2217,10 @@ pub async fn handle_whisper_set(
             }
             if !msg.active {
                 voice.set_whisper(&client.id(), &[], &[], false);
-                return acknowledge_media_control(
-                    server,
-                    client,
-                    msg.ack_requested,
-                    MediaControlSaved {
-                        operation: MSG_WHISPER_SET,
-                        active: msg.active,
-                        unique_ids: msg.unique_ids,
-                        channel_ids: msg.channel_ids,
-                        ..Default::default()
-                    },
-                )
-                .await;
+                return Ok(Ok(()));
             }
             let Some(state) = server.deps.state.as_ref() else {
-                return server
-                    .send_role_error(client, origin, AuthzError::Unavailable(None))
-                    .await;
+                return Ok(Err(AuthzError::Unavailable(None)));
             };
             let all_clients = server.all_clients();
             let mut client_ids = Vec::with_capacity(msg.unique_ids.len());
@@ -2224,46 +2259,49 @@ pub async fn handle_whisper_set(
                     break;
                 }
                 let Some(target) = picked else {
-                    return server
-                        .send_role_error(client, origin, AuthzError::RoleForbidden)
-                        .await;
+                    return Ok(Err(AuthzError::RoleForbidden));
                 };
                 client_ids.push(target.id());
             }
             for &dest in &msg.channel_ids {
                 if dest <= 0 || state.get_channel(dest).is_none() {
-                    return server
-                        .send_role_error(client, origin, AuthzError::RoleForbidden)
-                        .await;
+                    return Ok(Err(AuthzError::RoleForbidden));
                 }
                 if let Some(ref eval) = evaluator
                     && !eval
                         .evaluate(client.user_id(), dest, &Capability::WHISPER)
                         .allowed
                 {
-                    return server
-                        .send_role_error(client, origin, AuthzError::RoleForbidden)
-                        .await;
+                    return Ok(Err(AuthzError::RoleForbidden));
                 }
             }
             let cid_refs: Vec<&str> = client_ids.iter().map(String::as_str).collect();
             voice.set_whisper(&client.id(), &cid_refs, &msg.channel_ids, true);
+            Ok(Ok(()))
+        },
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    match outcome {
+        Ok(()) => {
             acknowledge_media_control(
                 server,
                 client,
-                msg.ack_requested,
+                ack_requested,
                 MediaControlSaved {
                     operation: MSG_WHISPER_SET,
-                    active: msg.active,
-                    unique_ids: msg.unique_ids,
-                    channel_ids: msg.channel_ids,
+                    active,
+                    unique_ids,
+                    channel_ids,
                     ..Default::default()
                 },
             )
             .await
-        },
-    )
-    .await
+        }
+        Err(err) => server.send_role_error(client, origin, err).await,
+    }
 }
 
 /// Handles `MsgPositionUpdate` (`handlePositionUpdate` in `voice.go` +
@@ -2369,7 +2407,7 @@ pub async fn handle_priority_speaker(
             )
             .await;
     }
-    with_role_channel_lease(
+    let Some(()) = run_with_role_channel_lease(
         server,
         client,
         origin,
@@ -2388,17 +2426,21 @@ pub async fn handle_priority_speaker(
                     active: msg.active,
                 },
             );
-            acknowledge_media_control(
-                server,
-                client,
-                msg.ack_requested,
-                MediaControlSaved {
-                    operation: MSG_PRIORITY_SPEAKER,
-                    active: msg.active,
-                    ..Default::default()
-                },
-            )
-            .await
+            Ok(())
+        },
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    acknowledge_media_control(
+        server,
+        client,
+        msg.ack_requested,
+        MediaControlSaved {
+            operation: MSG_PRIORITY_SPEAKER,
+            active: msg.active,
+            ..Default::default()
         },
     )
     .await
@@ -2434,7 +2476,7 @@ pub async fn handle_screen_share(
             )
             .await;
     }
-    with_role_channel_lease(
+    let Some(()) = run_with_role_channel_lease(
         server,
         client,
         origin,
@@ -2458,18 +2500,22 @@ pub async fn handle_screen_share(
             if let Some(bc) = server.deps.broadcast.as_ref() {
                 bc.broadcast_to_channel(channel_id, &payload);
             }
-            acknowledge_media_control(
-                server,
-                client,
-                msg.ack_requested,
-                MediaControlSaved {
-                    operation: MSG_SCREEN_SHARE,
-                    active: msg.active,
-                    max_height: msg.max_height,
-                    ..Default::default()
-                },
-            )
-            .await
+            Ok(())
+        },
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    acknowledge_media_control(
+        server,
+        client,
+        msg.ack_requested,
+        MediaControlSaved {
+            operation: MSG_SCREEN_SHARE,
+            active: msg.active,
+            max_height: msg.max_height,
+            ..Default::default()
         },
     )
     .await
@@ -2506,7 +2552,17 @@ pub async fn handle_video_quality(
             )
             .await;
     };
-    with_role_channel_lease(
+    let ack_requested = msg.ack_requested;
+    let saved = MediaControlSaved {
+        operation: MSG_VIDEO_QUALITY,
+        quality: msg.quality.clone(),
+        publisher_id: msg.publisher_id.clone(),
+        slot: msg.slot.clone(),
+        generation: msg.generation,
+        session: msg.session,
+        ..Default::default()
+    };
+    let Some(res) = run_with_role_channel_lease(
         server,
         client,
         origin,
@@ -2530,29 +2586,19 @@ pub async fn handle_video_quality(
             } else {
                 voice.set_video_quality(&client.id(), &msg.quality)
             };
-            if let Err(err) = res {
-                return server
-                    .send_error_for(client, origin, ERR_CODE_MALFORMED, &err)
-                    .await;
-            }
-            acknowledge_media_control(
-                server,
-                client,
-                msg.ack_requested,
-                MediaControlSaved {
-                    operation: MSG_VIDEO_QUALITY,
-                    quality: msg.quality,
-                    publisher_id: msg.publisher_id,
-                    slot: msg.slot,
-                    generation: msg.generation,
-                    session: msg.session,
-                    ..Default::default()
-                },
-            )
-            .await
+            Ok(res)
         },
     )
-    .await
+    .await?
+    else {
+        return Ok(());
+    };
+    if let Err(err) = res {
+        return server
+            .send_error_for(client, origin, ERR_CODE_MALFORMED, &err)
+            .await;
+    }
+    acknowledge_media_control(server, client, ack_requested, saved).await
 }
 
 /// Handles `MsgRecordingControl` (`handleRecordingControl` in `voice.go` +
@@ -2867,7 +2913,7 @@ pub async fn handle_voice_telemetry(
         }
     };
 
-    with_role_channel_lease(
+    let Some(channel_changed) = run_with_role_channel_lease(
         server,
         client,
         origin,
@@ -2876,20 +2922,13 @@ pub async fn handle_voice_telemetry(
         true,
         |_eval, channel_id| async move {
             if channel_id != report.channel_id {
-                return server
-                    .send_error_for(
-                        client,
-                        origin,
-                        ERR_CODE_CONFLICT,
-                        "voice diagnostics channel changed",
-                    )
-                    .await;
+                return Ok(true);
             }
             let Some(state) = server.deps.state.as_ref() else {
-                return Ok(());
+                return Ok(false);
             };
             let Some(member) = state.get_client(&client.id()) else {
-                return Ok(());
+                return Ok(false);
             };
             let sample = client.overview_sample();
             if sample.voice_telemetry_epoch == member.channel_epoch
@@ -2897,15 +2936,29 @@ pub async fn handle_voice_telemetry(
                     .voice_telemetry_mono
                     .is_some_and(|at| at.elapsed() < VOICE_TELEMETRY_MIN_INTERVAL)
             {
-                return Ok(());
+                return Ok(false);
             }
             let now = SystemTime::now();
             voice_state.retain_voice_history(&client.id(), &report, member.channel_epoch, now);
             client.set_voice_telemetry(report, member.channel_epoch, now);
-            Ok(())
+            Ok(false)
         },
     )
-    .await
+    .await?
+    else {
+        return Ok(());
+    };
+    if channel_changed {
+        return server
+            .send_error_for(
+                client,
+                origin,
+                ERR_CODE_CONFLICT,
+                "voice diagnostics channel changed",
+            )
+            .await;
+    }
+    Ok(())
 }
 
 /// Handles `MsgVoiceQueueRequest` (`handleVoiceQueue` in `voice_queue.go`).

@@ -2130,6 +2130,31 @@ pub trait ExtensionDispatcher: Send + Sync {
     /// Cleans up extension-owned per-client state on disconnect (e.g. awaited
     /// offline spool receipts, media seats, voice/relay/private-call state).
     async fn on_disconnect(&self, _server: &Arc<TcpServer>, _client: &Arc<Client>) {}
+
+    /// Moves a seated encrypted-voice session with a channel move. Returns
+    /// `Some(Ok(SeatUndo))` to commit (or roll back on move failure),
+    /// `Some(Err(MediaE2eeChannelFull))` if the destination channel is at the
+    /// 64-seat encrypted-voice cap, or `None` if this extension does not own
+    /// media seats.
+    fn carry_media_seat(
+        &self,
+        _server: &TcpServer,
+        _client_id: &str,
+        _channel_id: i64,
+    ) -> Option<Result<crate::media_e2ee::SeatUndo, noxa_netproto::MediaE2eeChannelFull>> {
+        None
+    }
+
+    /// Parks a session's encrypted-voice seat when leaving to lobby.
+    fn park_media_seat(&self, _client_id: &str) {}
+
+    /// Parks a session's encrypted-voice seat only while still seated in
+    /// `channel_id` (used when deleting a channel subtree).
+    fn park_media_seat_from(&self, _client_id: &str, _channel_id: i64) {}
+
+    /// Releases a session's encrypted-voice seat (used on disconnect or
+    /// moderation removal).
+    fn release_media_seat(&self, _client_id: &str) {}
 }
 
 /// Server password verifier callback type.

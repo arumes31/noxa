@@ -3012,6 +3012,45 @@ impl TcpServer {
         Ok(())
     }
 
+    /// Moves a seated encrypted-voice session with a channel move via the
+    /// configured [`ExtensionDispatcher`], if any.
+    pub fn carry_media_seat(
+        &self,
+        client_id: &str,
+        channel_id: i64,
+    ) -> Result<crate::media_e2ee::SeatUndo, noxa_netproto::MediaE2eeChannelFull> {
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref()
+            && let Some(res) = ext.carry_media_seat(self, client_id, channel_id)
+        {
+            return res;
+        }
+        Ok(crate::media_e2ee::SeatUndo::noop())
+    }
+
+    /// Parks a session's encrypted-voice seat via the configured
+    /// [`ExtensionDispatcher`], if any.
+    pub fn park_media_seat(&self, client_id: &str) {
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.park_media_seat(client_id);
+        }
+    }
+
+    /// Parks a session's encrypted-voice seat only while still seated in
+    /// `channel_id` via the configured [`ExtensionDispatcher`], if any.
+    pub fn park_media_seat_from(&self, client_id: &str, channel_id: i64) {
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.park_media_seat_from(client_id, channel_id);
+        }
+    }
+
+    /// Releases a session's encrypted-voice seat via the configured
+    /// [`ExtensionDispatcher`], if any.
+    pub fn release_media_seat(&self, client_id: &str) {
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.release_media_seat(client_id);
+        }
+    }
+
     // --- Disconnect cleanup (tcp.go onDisconnect) ---
 
     /// Performs idempotent post-disconnect cleanup for `client`.
@@ -3043,6 +3082,13 @@ impl TcpServer {
         let revoked = client.session_revoked();
         let mut departure = client.departure_reason().to_string();
         let mut kept = false;
+        let mut removed_departure: Option<(
+            noxa_state::Client,
+            String,
+            noxa_gocompat_time::Time,
+            String,
+            crate::session_resume::PreparedPark,
+        )> = None;
 
         {
             let _meta = if self.deps.authority.is_some() {
@@ -3084,63 +3130,18 @@ impl TcpServer {
                         let (key, _) = client.presence_session_key();
                         if !key.is_empty() {
                             let now = system_time_to_go(SystemTime::now());
-                            let raw_dep = client.departure_reason();
-                            let parked_reason =
-                                self.park_session(client, &removed, raw_dep, revoked, now);
-                            if !parked_reason.is_empty() {
-                                departure = parked_reason.to_string();
-                                kept = true;
-                            } else if raw_dep == DEPARTURE_UPDATING {
-                                departure.clear();
-                            } else {
-                                departure = raw_dep.to_string();
-                            }
-                            self.presence.note_departure(
-                                &cid,
-                                &key,
-                                &departure,
-                                channel_id,
-                                was_invisible,
-                                now,
-                            );
-                            if (departure == DEPARTURE_UPDATING
-                                || departure == DEPARTURE_RECONNECTING)
-                                && !client.is_resume_takeover()
-                            {
-                                let mut ghost = updating_ghost(&removed);
-                                ghost.lost_aloud = departure == DEPARTURE_RECONNECTING
-                                    && client.is_fast_heartbeat();
-                                self.presence.note_updating(
-                                    &key,
-                                    ghost,
-                                    &departure,
-                                    was_invisible,
-                                    now,
-                                );
-                                let srv_weak = Arc::downgrade(self);
-                                let key_owned = key.clone();
-                                let cid_owned = cid.clone();
-                                let uid_owned = client.unique_id();
-                                let nick_owned = client.nickname();
-                                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                                    handle.spawn(async move {
-                                        tokio::time::sleep(PRESENCE_UPDATE_WINDOW).await;
-                                        if let Some(srv) = srv_weak.upgrade() {
-                                            srv.expire_updating_departure(
-                                                &key_owned,
-                                                &cid_owned,
-                                                &uid_owned,
-                                                &nick_owned,
-                                                now,
-                                            )
-                                            .await;
-                                        }
-                                    });
-                                }
-                            }
+                            let raw_dep = client.departure_reason().to_string();
+                            // Snapshot parked state (including video_watch_pairs)
+                            // BEFORE voice teardown, but do not publish the parked
+                            // entry into `self.resume` until AFTER `ext.on_disconnect`
+                            // finishes so a resumed session reusing `cid` can never
+                            // race stale extension disconnect cleanup.
+                            let prepared = self.prepare_park_session(client, &removed);
+                            removed_departure = Some((removed, key, now, raw_dep, prepared));
                         }
                     }
                 }
+                self.release_media_seat(&cid);
                 if let Some(voice) = self.deps.voice.as_ref()
                     && let Err(err) = voice.close_peer(&cid)
                 {
@@ -3153,8 +3154,55 @@ impl TcpServer {
         if already_cleaned {
             return;
         }
+        // Run extension disconnect cleanup strictly BEFORE publishing the
+        // parked resume entry (and before `transport.rs` signals `mark_gone`)
+        // so `claim_resume` can never reuse `cid` while stale cleanup is still
+        // tearing down the old WebRTC peer, media seat, or private call.
         if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
             ext.on_disconnect(self, client).await;
+        }
+
+        if let Some((removed, key, now, raw_dep, prepared)) = removed_departure {
+            let parked_reason = self.commit_park_session(client, prepared, &raw_dep, revoked, now);
+            if !parked_reason.is_empty() {
+                departure = parked_reason.to_string();
+                kept = true;
+            } else if raw_dep == DEPARTURE_UPDATING {
+                departure.clear();
+            } else {
+                departure = raw_dep;
+            }
+            self.presence
+                .note_departure(&cid, &key, &departure, channel_id, was_invisible, now);
+            if (departure == DEPARTURE_UPDATING || departure == DEPARTURE_RECONNECTING)
+                && !client.is_resume_takeover()
+            {
+                let mut ghost = updating_ghost(&removed);
+                ghost.lost_aloud =
+                    departure == DEPARTURE_RECONNECTING && client.is_fast_heartbeat();
+                self.presence
+                    .note_updating(&key, ghost, &departure, was_invisible, now);
+                let srv_weak = Arc::downgrade(self);
+                let key_owned = key.clone();
+                let cid_owned = cid.clone();
+                let uid_owned = client.unique_id();
+                let nick_owned = client.nickname();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        tokio::time::sleep(PRESENCE_UPDATE_WINDOW).await;
+                        if let Some(srv) = srv_weak.upgrade() {
+                            srv.expire_updating_departure(
+                                &key_owned,
+                                &cid_owned,
+                                &uid_owned,
+                                &nick_owned,
+                                now,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
         }
         if !kept {
             self.resume.revoke(client);

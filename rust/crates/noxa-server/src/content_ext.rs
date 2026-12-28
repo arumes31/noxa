@@ -431,4 +431,36 @@ impl ExtensionDispatcher for CompositeExtensionDispatcher {
             ext.on_disconnect(server, client).await;
         }
     }
+
+    fn carry_media_seat(
+        &self,
+        server: &TcpServer,
+        client_id: &str,
+        channel_id: i64,
+    ) -> Option<Result<crate::media_e2ee::SeatUndo, noxa_netproto::MediaE2eeChannelFull>> {
+        for ext in &self.extensions {
+            if let Some(res) = ext.carry_media_seat(server, client_id, channel_id) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    fn park_media_seat(&self, client_id: &str) {
+        for ext in &self.extensions {
+            ext.park_media_seat(client_id);
+        }
+    }
+
+    fn park_media_seat_from(&self, client_id: &str, channel_id: i64) {
+        for ext in &self.extensions {
+            ext.park_media_seat_from(client_id, channel_id);
+        }
+    }
+
+    fn release_media_seat(&self, client_id: &str) {
+        for ext in &self.extensions {
+            ext.release_media_seat(client_id);
+        }
+    }
 }

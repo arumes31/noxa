@@ -16,7 +16,7 @@ use crate::hub::{
 };
 use crate::media_e2ee::MediaE2eeConfig;
 use crate::stream_diagnostics::stream_diagnostics;
-use crate::voice_handlers::{MediaVoiceBackend, with_role_channel_lease};
+use crate::voice_handlers::{MediaVoiceBackend, run_with_role_channel_lease};
 
 /// Directed notification emitted to a publisher when a viewer starts watching.
 pub const EVENT_STREAM_WATCH_STARTED: &str = "stream_watch_started";
@@ -380,7 +380,7 @@ pub async fn handle_video_stream_control(
         "list" | "preview" | "diagnostics" | "preview_upload" | "keyframe"
     );
 
-    with_role_channel_lease(
+    let Some(outcome) = run_with_role_channel_lease(
         server,
         client,
         origin,
@@ -437,14 +437,10 @@ pub async fn handle_video_stream_control(
                 },
                 "receiver_reset" => {
                     if !voice.supports_receiver_recovery() {
-                        return server
-                            .send_error_for(
-                                client,
-                                origin,
-                                ERR_CODE_UNAVAILABLE,
-                                "receiver recovery is unavailable",
-                            )
-                            .await;
+                        return Ok(Err((
+                            ERR_CODE_UNAVAILABLE,
+                            "receiver recovery is unavailable".to_string(),
+                        )));
                     }
                     voice
                         .reset_stream_receiver(
@@ -459,14 +455,10 @@ pub async fn handle_video_stream_control(
                 }
                 "keyframe" => {
                     if !voice.request_viewer_keyframe(&cid, &msg.publisher_id, &msg.slot) {
-                        return server
-                            .send_error_for(
-                                client,
-                                origin,
-                                ERR_CODE_NOT_FOUND,
-                                "no such received publication",
-                            )
-                            .await;
+                        return Ok(Err((
+                            ERR_CODE_NOT_FOUND,
+                            "no such received publication".to_string(),
+                        )));
                     }
                     None
                 }
@@ -521,9 +513,7 @@ pub async fn handle_video_stream_control(
             };
 
             if let Some(err_msg) = op_err {
-                return server
-                    .send_error_for(client, origin, ERR_CODE_MALFORMED, &err_msg)
-                    .await;
+                return Ok(Err((ERR_CODE_MALFORMED, err_msg)));
             }
             if started
                 && msg.publisher_id != cid
@@ -549,10 +539,20 @@ pub async fn handle_video_stream_control(
                     msg.generation,
                 );
             }
+            Ok(Ok(result))
+        },
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    match outcome {
+        Ok(result) => {
             server
                 .write_committed_reply(client, MSG_VIDEO_STREAM_RESULT, &result)
                 .await
-        },
-    )
-    .await
+        }
+        Err((code, err_msg)) => server.send_error_for(client, origin, code, &err_msg).await,
+    }
 }

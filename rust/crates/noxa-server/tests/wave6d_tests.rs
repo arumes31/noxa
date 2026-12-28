@@ -3689,3 +3689,854 @@ async fn finding4_5_12_21_toctou_revocation_lifecycle_and_live_publisher_guard()
     let _ = h_a.await;
     let _ = h_b.await;
 }
+
+// --- Local CodeRabbit CLI Review Regression Tests (Findings 1–6) ---
+
+#[tokio::test]
+async fn cr_finding1_channel_move_carries_rejects_full_64_seat_rolls_back_and_parks_on_leave() {
+    use noxa_netproto::{
+        JoinChannel, KickClient, MSG_JOIN_CHANNEL, MSG_KICK_CLIENT, MSG_MOVE_CLIENT, MoveClient,
+    };
+    use noxa_server::{ChatContentExtension, CompositeExtensionDispatcher};
+
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Alpha"));
+    state.add_channel(make_channel(2, "Beta"));
+    state.add_channel(make_channel(3, "Full64"));
+    let mut cap1 = make_channel(4, "Cap1");
+    cap1.max_clients = 1;
+    state.add_channel(cap1);
+
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let voice = MockVoice::new();
+    let e2ee = MediaE2eeConfig {
+        media_e2ee: true,
+        olm_admission_enabled: true,
+        olm_directory_available: true,
+    };
+    let media_ext = MediaExtension::builder().build_with(
+        Some(voice.clone()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        e2ee,
+    );
+    let chat_ext = Arc::new(ChatContentExtension::new());
+    let composite = Arc::new(CompositeExtensionDispatcher::new(vec![
+        chat_ext.clone(),
+        media_ext.clone(),
+    ]));
+
+    let mut policy = full_role_policy(3, 3, 1);
+    policy.channels.push(ChannelPolicy {
+        channel_id: 3,
+        ..Default::default()
+    });
+    policy.channels.push(ChannelPolicy {
+        channel_id: 4,
+        ..Default::default()
+    });
+    policy.roles[0].permissions.push(Capability::MOVE_MEMBERS);
+    policy.roles[0].permissions.push(Capability::KICK_MEMBERS);
+    let auth = MapAuthBackend::new(vec![
+        (1, "u-alice", "Alice", "pw"),
+        (2, "u-bob", "Bob", "pw"),
+        (3, "u-mod", "Mod", "pw"),
+    ]);
+    let authority = Arc::new(StaticRoleAuthority::new(policy));
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc.clone()),
+            authority: Some(authority),
+            extension_dispatcher: Some(composite),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+
+    let (alice, mut alice_cli, _, h_a) =
+        login_external_client(&server, &state, "Alice", "pw", 1).await;
+    let (bob, mut bob_cli, _, h_b) = login_external_client(&server, &state, "Bob", "pw", 4).await;
+    let (_modc, mut mod_cli, _, h_m) = login_external_client(&server, &state, "Mod", "pw", 1).await;
+    let alice_id = alice.id();
+
+    for cli in [&mut alice_cli, &mut bob_cli, &mut mod_cli] {
+        while tokio::time::timeout(
+            Duration::from_millis(30),
+            read_frame_limit_async(cli, 1024 * 1024),
+        )
+        .await
+        .is_ok()
+        {}
+    }
+
+    // Seat Alice in channel 1.
+    let _undo = media_ext
+        .seats()
+        .take_media_seat(media_ext.e2ee(), &server, Some(voice.as_ref()), &alice, 1)
+        .expect("alice takes seat in ch 1");
+    assert_eq!(media_ext.seats().seat(&alice_id), 1);
+
+    // 1. Move Alice to channel 2 -> seat carries cleanly to channel 2.
+    let join_ch2 = encode(
+        MSG_JOIN_CHANNEL,
+        &JoinChannel {
+            channel_id: 2,
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut alice_cli, &join_ch2)
+        .await
+        .unwrap();
+    let mut joined_ch2 = false;
+    for _ in 0..8 {
+        let f = read_next_frame(&mut alice_cli).await;
+        if f.msg_type == noxa_netproto::MSG_CHANNEL_JOINED.raw() {
+            joined_ch2 = true;
+            break;
+        }
+    }
+    assert!(joined_ch2, "Alice must join channel 2");
+    assert_eq!(media_ext.seats().seat(&alice_id), 2);
+    assert_eq!(state.get_client(&alice_id).unwrap().channel_id, 2);
+
+    // 2. Fill channel 3 to the 64-seat encrypted-voice cap with distinct seated sessions.
+    for i in 0..MEDIA_E2EE_MAX_VOICE {
+        let cid = format!("seat-filler-{i}");
+        assert!(
+            media_ext
+                .seats()
+                .take(
+                    3,
+                    &cid,
+                    MediaSeatId {
+                        principal: format!("u-filler-{i}"),
+                        device: format!("dev-filler-{i}"),
+                    },
+                    MEDIA_E2EE_MAX_VOICE,
+                    None,
+                )
+                .is_some(),
+            "filler {i} must seat in ch 3"
+        );
+    }
+    assert_eq!(media_ext.seats().others(3, &alice_id), MEDIA_E2EE_MAX_VOICE);
+
+    // Self-join to full channel 3 must fail with MEDIA_E2EE_REASON_CHANNEL_FULL without touching ch 2 or ch 3 seats.
+    let join_ch3 = encode(
+        MSG_JOIN_CHANNEL,
+        &JoinChannel {
+            channel_id: 3,
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut alice_cli, &join_ch3)
+        .await
+        .unwrap();
+    let err3 = loop {
+        let f = read_next_frame(&mut alice_cli).await;
+        if f.msg_type == MSG_ERROR.raw() {
+            break decode::<WireError>(Some(&f)).unwrap();
+        }
+    };
+    assert_eq!(err3.code, ERR_CODE_PERMISSION_DENIED);
+    assert!(
+        err3.message.contains(MEDIA_E2EE_REASON_CHANNEL_FULL),
+        "expected channel_full reason, got: {}",
+        err3.message
+    );
+    assert_eq!(
+        media_ext.seats().seat(&alice_id),
+        2,
+        "Alice's seat must remain in ch 2"
+    );
+    assert_eq!(media_ext.seats().others(3, &alice_id), MEDIA_E2EE_MAX_VOICE);
+    assert_eq!(state.get_client(&alice_id).unwrap().channel_id, 2);
+
+    // Moderator move of Alice into full channel 3 must also fail cleanly with MEDIA_E2EE_REASON_CHANNEL_FULL.
+    let mod_move_ch3 = encode(
+        MSG_MOVE_CLIENT,
+        &MoveClient {
+            client_id: alice_id.clone(),
+            channel_id: 3,
+            ack_requested: true,
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut mod_cli, &mod_move_ch3)
+        .await
+        .unwrap();
+    let mod_err3 = loop {
+        let f = read_next_frame(&mut mod_cli).await;
+        if f.msg_type == MSG_ERROR.raw() {
+            break decode::<WireError>(Some(&f)).unwrap();
+        }
+    };
+    assert_eq!(mod_err3.code, ERR_CODE_PERMISSION_DENIED);
+    assert!(mod_err3.message.contains(MEDIA_E2EE_REASON_CHANNEL_FULL));
+    assert_eq!(media_ext.seats().seat(&alice_id), 2);
+    assert_eq!(media_ext.seats().others(3, &alice_id), MEDIA_E2EE_MAX_VOICE);
+
+    // 3. Moving Alice into channel 4 (max_clients=1, occupied by Bob) must roll back via SeatUndo.
+    let join_ch4 = encode(
+        MSG_JOIN_CHANNEL,
+        &JoinChannel {
+            channel_id: 4,
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut alice_cli, &join_ch4)
+        .await
+        .unwrap();
+    let err4 = loop {
+        let f = read_next_frame(&mut alice_cli).await;
+        if f.msg_type == MSG_ERROR.raw() {
+            break decode::<WireError>(Some(&f)).unwrap();
+        }
+    };
+    assert_eq!(err4.code, ERR_CODE_CONFLICT);
+    assert_eq!(
+        media_ext.seats().seat(&alice_id),
+        2,
+        "failed move must roll back Alice's seat to channel 2"
+    );
+    assert_eq!(
+        media_ext.seats().others(4, ""),
+        0,
+        "channel 4 must have no leaked seat"
+    );
+
+    // 4. Leaving to lobby (channel_id = 0) parks Alice's seat (counted in neither ch 2 nor any channel).
+    let leave_lobby = encode(
+        MSG_JOIN_CHANNEL,
+        &JoinChannel {
+            channel_id: 0,
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut alice_cli, &leave_lobby)
+        .await
+        .unwrap();
+    let mut left_lobby = false;
+    for _ in 0..8 {
+        let f = read_next_frame(&mut alice_cli).await;
+        if f.msg_type == noxa_netproto::MSG_CHANNEL_JOINED.raw() {
+            left_lobby = true;
+            break;
+        }
+    }
+    assert!(left_lobby);
+    assert_eq!(
+        media_ext.seats().seat(&alice_id),
+        0,
+        "lobby leave must park seat"
+    );
+    assert_eq!(
+        media_ext.seats().others(2, ""),
+        0,
+        "channel 2 seat count must drop to 0"
+    );
+
+    // 5. Kicking Bob releases Bob's seat immediately inside remove_role_session_locked.
+    let _bob_undo = media_ext
+        .seats()
+        .take_media_seat(media_ext.e2ee(), &server, Some(voice.as_ref()), &bob, 4)
+        .expect("bob takes seat in ch 4");
+    assert_eq!(media_ext.seats().seat(&bob.id()), 4);
+    let kick_bob = encode(
+        MSG_KICK_CLIENT,
+        &KickClient {
+            client_id: bob.id(),
+            from_server: true,
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut mod_cli, &kick_bob)
+        .await
+        .unwrap();
+    let mut kicked = false;
+    for _ in 0..8 {
+        let f = read_next_frame(&mut mod_cli).await;
+        if f.msg_type == noxa_netproto::MSG_CLIENT_REMOVED.raw() {
+            kicked = true;
+            break;
+        }
+    }
+    assert!(kicked);
+    assert_eq!(
+        media_ext.seats().seat(&bob.id()),
+        0,
+        "kick must release media seat immediately"
+    );
+
+    drop(alice_cli);
+    drop(bob_cli);
+    drop(mod_cli);
+    let _ = h_a.await;
+    let _ = h_b.await;
+    let _ = h_m.await;
+}
+
+#[tokio::test]
+async fn cr_finding2_on_disconnect_ext_completes_before_resume_reuses_client_id() {
+    use tokio::sync::Notify;
+
+    struct BarrierExt {
+        inner: Arc<MediaExtension>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ExtensionDispatcher for BarrierExt {
+        async fn dispatch(
+            &self,
+            server: &TcpServer,
+            client: &Arc<Client>,
+            msg_type: noxa_netproto::MessageType,
+            frame: &Frame,
+        ) -> Result<bool, DispatchError> {
+            self.inner.dispatch(server, client, msg_type, frame).await
+        }
+
+        async fn on_disconnect(&self, server: &Arc<TcpServer>, client: &Arc<Client>) {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner.on_disconnect(server, client).await;
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Main"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let voice = MockVoice::new();
+    let media_ext = MediaExtension::builder().build_with(
+        Some(voice.clone()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        MediaE2eeConfig::default(),
+    );
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier_ext = Arc::new(BarrierExt {
+        inner: media_ext.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+        finished: finished.clone(),
+    });
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc),
+            extension_dispatcher: Some(barrier_ext),
+            ..Default::default()
+        },
+    );
+
+    let (old_srv, _old_cli) = duplex(1024);
+    let old_client = Client::new(
+        "c-resume-1".to_string(),
+        "127.0.0.1:42001".to_string(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(old_srv)),
+    );
+    old_client.set_identity("u-alice", "Alice", 1, false);
+    old_client.mark_goodbye(true); // updating departure -> eligible for parking
+    state.add_client(StateClient {
+        client_id: "c-resume-1".to_string(),
+        user_id: 1,
+        unique_id: "u-alice".to_string(),
+        nickname: "Alice".to_string(),
+        channel_id: 1,
+        ..Default::default()
+    });
+    let binding = noxa_server::resume_binding("u-alice", &old_client.session_key());
+    let token = server
+        .resume_store()
+        .issue(&old_client, "u-alice", &binding);
+
+    // Start disconnect cleanup in background; it pauses inside `ext.on_disconnect`.
+    let srv_disc = Arc::clone(&server);
+    let old_disc = Arc::clone(&old_client);
+    let disc_task = tokio::spawn(async move {
+        srv_disc.on_disconnect(&old_disc).await;
+        old_disc.mark_gone();
+    });
+
+    entered.notified().await;
+
+    // While `ext.on_disconnect` is still paused, the parked entry MUST NOT be
+    // published yet (even if probed directly), and `claim_resume` must wait
+    // until `ext.on_disconnect` completes!
+    assert!(
+        server.resume_store().take_parked("c-resume-1").is_none(),
+        "parked session must not become claimable before ext.on_disconnect finishes"
+    );
+
+    let (new_srv, _new_cli) = duplex(1024);
+    let new_client = Client::new(
+        "c-temp".to_string(),
+        "127.0.0.1:42002".to_string(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(new_srv)),
+    );
+    new_client.set_resume_offer(token, true);
+
+    let srv_resume = Arc::clone(&server);
+    let new_c = Arc::clone(&new_client);
+    let resume_task = tokio::spawn(async move { srv_resume.claim_resume(&new_c, "u-alice").await });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !resume_task.is_finished(),
+        "claim_resume must wait for ext.on_disconnect to finish"
+    );
+    assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Unblock ext.on_disconnect; now both disconnect and resume complete in order.
+    release.notify_one();
+    disc_task.await.unwrap();
+    let resumed = resume_task
+        .await
+        .unwrap()
+        .expect("claim_resume should succeed after ext.on_disconnect completes");
+    assert!(
+        finished.load(std::sync::atomic::Ordering::SeqCst),
+        "ext.on_disconnect must have finished strictly before claim_resume returned"
+    );
+    assert_eq!(resumed.client_id, "c-resume-1");
+    assert_eq!(voice.st.lock().unwrap().closed_peers.len(), 1);
+
+    // Repeat on_disconnect on stale old_client MUST NOT run ext.on_disconnect again
+    // or close the newly resumed session's WebRTC peer.
+    server.on_disconnect(&old_client).await;
+    assert_eq!(
+        voice.st.lock().unwrap().closed_peers.len(),
+        1,
+        "stale repeat on_disconnect must not close resumed client's WebRTC peer"
+    );
+}
+
+#[tokio::test]
+async fn cr_finding3_role_channel_lease_and_voice_signal_do_not_hold_metadata_lock_on_socket_write()
+{
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Main"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let authority = Arc::new(StaticRoleAuthority::new(full_role_policy(1, 2, 3)));
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc),
+            authority: Some(authority),
+            ..Default::default()
+        },
+    );
+
+    // Tiny 8-byte duplex buffer with nobody reading the client end -> writes block immediately.
+    let (stalled_srv, _stalled_cli_unread) = duplex(8);
+    let client = Client::new(
+        "c-stalled".to_string(),
+        "127.0.0.1:43001".to_string(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(stalled_srv)),
+    );
+    client.set_identity("u-alice", "Alice", 1, false);
+    state.add_client(StateClient {
+        client_id: "c-stalled".to_string(),
+        user_id: 1,
+        unique_id: "u-alice".to_string(),
+        nickname: "Alice".to_string(),
+        channel_id: 1,
+        ..Default::default()
+    });
+
+    // Second healthy client whose `handle_audio_state_set` acquires `role_metadata_mu`.
+    let (probe_srv, mut probe_cli) = duplex(4096);
+    let probe = Client::new(
+        "c-probe".to_string(),
+        "127.0.0.1:43002".to_string(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(probe_srv)),
+    );
+    probe.set_identity("u-bob", "Bob", 2, false);
+    state.add_client(StateClient {
+        client_id: "c-probe".to_string(),
+        user_id: 2,
+        unique_id: "u-bob".to_string(),
+        nickname: "Bob".to_string(),
+        channel_id: 1,
+        ..Default::default()
+    });
+    let probe_frame = encode(
+        MSG_AUDIO_STATE_SET,
+        &AudioStateSet {
+            muted: true,
+            deafened: false,
+        },
+    )
+    .unwrap();
+
+    // 1. handle_priority_speaker with ack_requested=true blocks on socket write,
+    //    NOT while holding role_metadata_mu.
+    let ps_frame = encode(
+        MSG_PRIORITY_SPEAKER,
+        &PrioritySpeaker {
+            active: true,
+            ack_requested: true,
+        },
+    )
+    .unwrap();
+    let srv_ps = Arc::clone(&server);
+    let cli_ps = Arc::clone(&client);
+    let ps_task = tokio::spawn(async move {
+        let _ =
+            noxa_server::handle_priority_speaker(&srv_ps, &cli_ps, MSG_PRIORITY_SPEAKER, &ps_frame)
+                .await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            noxa_server::handle_audio_state_set(&server, &probe, MSG_AUDIO_STATE_SET, &probe_frame),
+        )
+        .await
+        .is_ok(),
+        "role_metadata_mu must NOT be held while priority_speaker ack write is stalled"
+    );
+    let _ = read_next_frame(&mut probe_cli).await;
+    ps_task.abort();
+
+    // 2. write_voice_signal on a stalled socket also must NOT hold role_metadata_mu.
+    let srv_sig = Arc::clone(&server);
+    let cli_sig = Arc::clone(&client);
+    let sig_task = tokio::spawn(async move {
+        let _ = noxa_server::write_voice_signal(
+            &srv_sig,
+            &cli_sig,
+            MSG_ICE_CANDIDATE,
+            &IceCandidate {
+                candidate: "a".repeat(256),
+                sdp_mid: "0".to_string(),
+                sdp_mline_index: 0,
+                peer: String::new(),
+            },
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            noxa_server::handle_audio_state_set(&server, &probe, MSG_AUDIO_STATE_SET, &probe_frame),
+        )
+        .await
+        .is_ok(),
+        "role_metadata_mu must NOT be held while write_voice_signal is stalled"
+    );
+    let _ = read_next_frame(&mut probe_cli).await;
+    sig_task.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cr_finding4_group_call_async_resolution_runs_on_current_thread_runtime() {
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Lobby"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let call_store = MemCallStore::new();
+    call_store.groups.lock().unwrap().insert(
+        "grp-single-thread".to_string(),
+        Conversation {
+            id: "grp-single-thread".to_string(),
+            members: vec![
+                ConversationMember {
+                    unique_id: "u-alice".to_string(),
+                    pending: false,
+                    ..Default::default()
+                },
+                ConversationMember {
+                    unique_id: "u-offline".to_string(),
+                    pending: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    let push = MockPushHook::new();
+    push.reachable
+        .lock()
+        .unwrap()
+        .insert("u-offline".to_string(), true);
+
+    let ext = MediaExtension::builder().build_with(
+        None,
+        None,
+        None,
+        None,
+        Some(call_store.clone()),
+        Some(push.clone()),
+        MediaE2eeConfig::default(),
+    );
+    let auth = MapAuthBackend::new(vec![
+        (1, "u-alice", "Alice", "pw"),
+        (2, "u-offline", "Offline", "pw"),
+    ]);
+    let authority = Arc::new(StaticRoleAuthority::new(full_role_policy(1, 2, 3)));
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc),
+            authority: Some(authority),
+            extension_dispatcher: Some(ext.clone()),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+
+    let (_alice, mut alice_cli, _, h_a) =
+        login_external_client(&server, &state, "Alice", "pw", 1).await;
+
+    let grp_req = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "start".to_string(),
+            conversation_id: "grp-single-thread".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut alice_cli, &grp_req)
+        .await
+        .unwrap();
+    let call = loop {
+        let f = read_next_frame(&mut alice_cli).await;
+        if f.msg_type == noxa_netproto::MSG_CALL_RESULT.raw() {
+            let res: CallResult = decode(Some(&f)).unwrap();
+            break res.call.unwrap();
+        }
+    };
+    assert_eq!(call.conversation_id, "grp-single-thread");
+    assert_eq!(call.participants.len(), 2);
+
+    drop(alice_cli);
+    let _ = h_a.await;
+}
+
+#[tokio::test]
+async fn cr_finding5_private_call_error_writes_release_state_and_metadata_locks() {
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Lobby"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let call_store = MemCallStore::new();
+    let ext = MediaExtension::builder().build_with(
+        None,
+        None,
+        None,
+        None,
+        Some(call_store.clone()),
+        None,
+        MediaE2eeConfig::default(),
+    );
+    let authority = Arc::new(StaticRoleAuthority::new(full_role_policy(1, 2, 3)));
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc),
+            authority: Some(authority),
+            extension_dispatcher: Some(ext.clone()),
+            ..Default::default()
+        },
+    );
+
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[0x51u8; 32]);
+    let mut priv64 = [0u8; 64];
+    priv64[..32].copy_from_slice(&signing.to_bytes());
+    priv64[32..].copy_from_slice(signing.verifying_key().as_bytes());
+    let enc_kp = noxa_e2ee::generate_x25519().unwrap();
+    let enc32: [u8; 32] = enc_kp.public.as_slice().try_into().unwrap();
+    let alice_dm_key = noxa_e2ee::sign_key_record("u-alice", &enc32, &priv64).unwrap();
+
+    // Tiny unread duplex buffer so error write blocks in send_metadata_error_for.
+    let (stalled_srv, _stalled_cli_unread) = duplex(8);
+    let alice = Client::new(
+        "c-call-stalled".to_string(),
+        "127.0.0.1:44001".to_string(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(stalled_srv)),
+    );
+    alice.set_identity("u-alice", "Alice", 1, false);
+    state.add_client(StateClient {
+        client_id: "c-call-stalled".to_string(),
+        user_id: 1,
+        unique_id: "u-alice".to_string(),
+        nickname: "Alice".to_string(),
+        channel_id: 1,
+        e2e_public_key: alice_dm_key,
+        ..Default::default()
+    });
+
+    // Second healthy client whose `handle_audio_state_set` acquires `role_metadata_mu`.
+    let (probe_srv, mut probe_cli) = duplex(4096);
+    let probe = Client::new(
+        "c-call-probe".to_string(),
+        "127.0.0.1:44002".to_string(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(probe_srv)),
+    );
+    probe.set_identity("u-bob", "Bob", 2, false);
+    state.add_client(StateClient {
+        client_id: "c-call-probe".to_string(),
+        user_id: 2,
+        unique_id: "u-bob".to_string(),
+        nickname: "Bob".to_string(),
+        channel_id: 1,
+        ..Default::default()
+    });
+    let probe_frame = encode(
+        MSG_AUDIO_STATE_SET,
+        &AudioStateSet {
+            muted: true,
+            deafened: false,
+        },
+    )
+    .unwrap();
+
+    // Target is offline with no push -> triggers the `call_result = Err(...)` error write path.
+    let start_req = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "start".to_string(),
+            target: "u-missing".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let srv_c = Arc::clone(&server);
+    let ext_c = Arc::clone(&ext);
+    let cli_c = Arc::clone(&alice);
+    let start_task = tokio::spawn(async move {
+        let _ = ext_c
+            .dispatch_arc(&srv_c, &cli_c, MSG_CALL_REQUEST, &start_req)
+            .await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            ext.private_calls().live_call("nonexistent")
+        )
+        .await
+        .is_ok(),
+        "PrivateCallsManager.state lock must be dropped BEFORE error write"
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            noxa_server::handle_audio_state_set(&server, &probe, MSG_AUDIO_STATE_SET, &probe_frame),
+        )
+        .await
+        .is_ok(),
+        "role_metadata_mu must be dropped BEFORE private call error write"
+    );
+    let _ = read_next_frame(&mut probe_cli).await;
+    start_task.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cr_finding6_webrtc_media_limits_committer_bounds_persist_by_deadline_on_current_thread() {
+    use noxa_server::WebRtcMediaLimitsCommitter;
+
+    let engine = noxa_webrtc::Engine::new_with_network(
+        &[],
+        false,
+        noxa_webrtc::NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("engine");
+    let router = noxa_webrtc::Router::new();
+    let voice = noxa_webrtc::Voice::new(Arc::clone(&engine), Arc::clone(&router));
+    let committer =
+        WebRtcMediaLimitsCommitter::with_timeout(Arc::clone(&voice), Duration::from_millis(120));
+    let target_bounds = VideoBounds {
+        width: 1920,
+        height: 1080,
+    };
+
+    let started = std::time::Instant::now();
+    let err = committer
+        .commit_video_limits(
+            2_500_000,
+            target_bounds,
+            Box::new(|| Box::pin(std::future::pending::<Result<(), BackendError>>())),
+        )
+        .await
+        .expect_err("hung persist() must time out strictly at deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        err.to_string().contains("deadline"),
+        "expected deadline error, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "commit_video_limits must not hang past deadline (took {elapsed:?})"
+    );
+    assert_eq!(
+        engine.video_bounds(),
+        VideoBounds::default(),
+        "engine video bounds must stay unchanged on timed-out persist"
+    );
+
+    // Locks must be released immediately after timeout so a subsequent valid commit succeeds.
+    committer
+        .commit_video_limits(
+            2_500_000,
+            target_bounds,
+            Box::new(|| Box::pin(async { Ok(()) })),
+        )
+        .await
+        .expect("subsequent commit after timeout must succeed");
+    assert_eq!(engine.video_bounds(), target_bounds);
+}

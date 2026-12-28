@@ -14,7 +14,7 @@ use noxa_netproto::{
     AuthResponse, Frame, MSG_AUTH_RESPONSE, MSG_MEDIA_LIMITS_CHANGED, MSG_MEDIA_LIMITS_SAVED,
     MediaLimits, MediaLimitsChanged, MediaLimitsSaved, MediaLimitsSet, MessageType, decode, encode,
 };
-use noxa_webrtc::{VideoBounds, Voice as WebRtcVoice};
+use noxa_webrtc::{CancelFlag, VideoBounds, Voice as WebRtcVoice};
 use tokio::task::AbortHandle;
 
 use crate::deps::BackendError;
@@ -47,12 +47,31 @@ pub trait MediaLimitsCommitter: Send + Sync {
 /// Production [`MediaLimitsCommitter`] backed by `Arc<noxa_webrtc::Voice>`.
 pub struct WebRtcMediaLimitsCommitter {
     voice: Arc<WebRtcVoice>,
+    timeout: Duration,
 }
 
 impl WebRtcMediaLimitsCommitter {
     #[must_use]
     pub fn new(voice: Arc<WebRtcVoice>) -> Self {
-        Self { voice }
+        Self {
+            voice,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[must_use]
+    pub fn with_timeout(voice: Arc<WebRtcVoice>, timeout: Duration) -> Self {
+        Self { voice, timeout }
+    }
+}
+
+struct CancelOnDrop {
+    flag: Arc<CancelFlag>,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.flag.cancel();
     }
 }
 
@@ -65,25 +84,73 @@ impl MediaLimitsCommitter for WebRtcMediaLimitsCommitter {
         persist: PersistMediaLimitsFn,
     ) -> Result<(), BackendError> {
         let voice = Arc::clone(&self.voice);
-        let handle = tokio::runtime::Handle::current();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + self.timeout;
+        let cancel = Arc::new(CancelFlag::new());
+        let _cancel_guard = CancelOnDrop {
+            flag: Arc::clone(&cancel),
+        };
+        let cancel_blocking = Arc::clone(&cancel);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+        let blocking = tokio::task::spawn_blocking(move || {
             voice
                 .commit_video_limits(
                     bitrate,
                     bounds,
-                    None,
+                    Some(&cancel_blocking),
                     Some(deadline),
                     Some(move || {
-                        handle
-                            .block_on(persist())
-                            .map_err(|e| noxa_webrtc::PeerError::Other(e.to_string()))
+                        if ready_tx.send(()).is_err() {
+                            return Err(noxa_webrtc::PeerError::Other(
+                                "context canceled".to_owned(),
+                            ));
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(noxa_webrtc::PeerError::Other(
+                                "context deadline exceeded".to_owned(),
+                            ));
+                        }
+                        match done_rx.recv_timeout(remaining) {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(msg)) => Err(noxa_webrtc::PeerError::Other(msg)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                Err(noxa_webrtc::PeerError::Other(
+                                    "context deadline exceeded".to_owned(),
+                                ))
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                Err(noxa_webrtc::PeerError::Other("context canceled".to_owned()))
+                            }
+                        }
                     }),
                 )
                 .map_err(|e| BackendError::Internal(e.to_string()))
-        })
-        .await
-        .map_err(|e| BackendError::Internal(format!("media limits commit task failed: {e}")))?
+        });
+
+        // Wait natively on the async task until `voice.commit_video_limits`
+        // holds its locks and invokes the commit hook, then await `persist()`
+        // bounded strictly by `deadline` without blocking any Tokio worker.
+        if ready_rx.await.is_ok() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let persist_res = if remaining.is_zero() {
+                Err("context deadline exceeded".to_owned())
+            } else {
+                match tokio::time::timeout(remaining, persist()).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("context deadline exceeded".to_owned()),
+                }
+            };
+            let _ = done_tx.send(persist_res);
+        } else {
+            drop(done_tx);
+        }
+
+        blocking
+            .await
+            .map_err(|e| BackendError::Internal(format!("media limits commit task failed: {e}")))?
     }
 }
 

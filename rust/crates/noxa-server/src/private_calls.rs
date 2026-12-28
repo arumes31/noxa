@@ -132,21 +132,10 @@ impl PrivateCallStore for PgPrivateCallStore {
         group_id: &str,
         build: GroupCallBuilderFn,
     ) -> Result<CallSession, BackendError> {
-        let handle = tokio::runtime::Handle::current();
-        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-            return Err(BackendError::Internal(
-                "PgPrivateCallStore::start_private_group_call requires multi-thread Tokio runtime"
-                    .to_string(),
-            ));
-        }
         self.store
-            .start_private_group_call(uid, group_id, move |group| {
-                let group_owned = group.clone();
-                std::thread::spawn(move || handle.block_on(build(group_owned)))
-                    .join()
-                    .map_err(|_| {
-                        noxa_store::Error::Message("group call builder thread panicked".to_string())
-                    })?
+            .start_private_group_call_async(uid, group_id, move |group| async move {
+                build(group)
+                    .await
                     .map_err(|e| noxa_store::Error::Message(e.to_string()))
             })
             .await
@@ -778,6 +767,8 @@ impl PrivateCallsManager {
         }
         let cid = client.id();
         if st.by_client.contains_key(&cid) || st.calls.len() >= MAX_LIVE_PRIVATE_CALLS {
+            drop(st);
+            drop(_meta);
             return server
                 .send_metadata_error_for(
                     client,
@@ -1005,6 +996,8 @@ impl PrivateCallsManager {
         let call = match call_result {
             Ok(c) => c,
             Err(err) => {
+                drop(st);
+                drop(_meta);
                 let msg = err.to_string();
                 let wire_msg = if msg == ERR_CALL_KEY_UNAVAILABLE {
                     ERR_CALL_KEY_UNAVAILABLE
@@ -1023,6 +1016,7 @@ impl PrivateCallsManager {
         self.publish_call_locked(&mut st, server, push, call.clone());
         let call_id = call.id.clone();
         drop(st);
+        drop(_meta);
 
         // Schedule ring expiry timer.
         let state_arc = Arc::clone(&self.state);
