@@ -359,7 +359,10 @@ impl RatchetConsumer {
             return Err(rfail("account_changed"));
         }
         if let Some(p) = saved.pin {
-            if p.epoch != b.account_epoch || p.identity != b.identity {
+            if p.epoch != b.account_epoch
+                || p.identity != b.identity
+                || (!p.signing.is_empty() && p.signing != b.signing)
+            {
                 return Err(rfail("account_changed"));
             }
             t.pin = Some(p);

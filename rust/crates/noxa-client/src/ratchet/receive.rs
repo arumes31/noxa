@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::consumer::{
     ConsumerState, MAX_QUARANTINE_ENTRIES, MAX_RECEIVE_LOGGED, RATCHET_PROTOCOL,
@@ -224,7 +225,7 @@ impl RatchetConsumer {
                 } else {
                     format!("malformed:{after}:{i}")
                 };
-                if st.quarantined.contains_key(&qid) {
+                if st.quarantined.contains_key(&qid) || st.quarantined_controls.contains_key(&qid) {
                     continue;
                 }
                 match self.receive(&mut st, &d, &a) {
@@ -291,14 +292,26 @@ impl RatchetConsumer {
                                 _ => {}
                             }
                         }
-                        if st.quarantined.len() >= MAX_QUARANTINE_ENTRIES
-                            && let Some(oldest) = st.qorder.first().cloned()
-                        {
-                            Self::unquarantine(&mut st, &oldest);
-                        }
-                        st.quarantined.insert(qid.clone(), q);
-                        if !d.manifest.as_ref().is_some_and(|m| m.purpose == "control") {
-                            st.qorder.push(qid);
+                        if d.manifest.as_ref().is_some_and(|m| m.purpose == "control") {
+                            if !st.quarantined_controls.contains_key(&qid) {
+                                while st.quarantined_controls.len() >= MAX_QUARANTINE_ENTRIES {
+                                    let Some(oldest) = st.qcontrol_order.pop_front() else {
+                                        break;
+                                    };
+                                    st.quarantined_controls.remove(&oldest);
+                                }
+                                st.quarantined_controls.insert(qid.clone(), q.sender);
+                                st.qcontrol_order.push_back(qid);
+                            }
+                        } else if !st.quarantined.contains_key(&qid) {
+                            while st.quarantined.len() >= MAX_QUARANTINE_ENTRIES {
+                                let Some(oldest) = st.qorder.pop_front() else {
+                                    break;
+                                };
+                                st.quarantined.remove(&oldest);
+                            }
+                            st.quarantined.insert(qid.clone(), q);
+                            st.qorder.push_back(qid);
                         }
                     }
                 }
@@ -319,6 +332,11 @@ impl RatchetConsumer {
             && let Some(pos) = st.qorder.iter().position(|q| q == id)
         {
             st.qorder.remove(pos);
+        }
+        if st.quarantined_controls.remove(id).is_some()
+            && let Some(pos) = st.qcontrol_order.iter().position(|q| q == id)
+        {
+            st.qcontrol_order.remove(pos);
         }
     }
 
@@ -394,6 +412,12 @@ impl RatchetConsumer {
             .iter()
             .filter(|(_, q)| q.sender == principal)
             .map(|(id, _)| id.clone())
+            .chain(
+                st.quarantined_controls
+                    .iter()
+                    .filter(|(_, sender)| sender.as_str() == principal)
+                    .map(|(id, _)| id.clone()),
+            )
             .collect();
         for id in to_unquarantine {
             Self::unquarantine(st, &id);
@@ -621,10 +645,10 @@ impl RatchetConsumer {
                 }
                 res
             };
-            let body = ratchet_deterministic("invalid", || {
+            let body = Zeroizing::new(ratchet_deterministic("invalid", || {
                 open_payload(m, &mine, result.plaintext.as_bytes())
                     .map_err(|e| RatchetError::uncoded(e.to_string()))
-            })?;
+            })?);
             let is_self = m.sender == ns.principal;
             let mut rec = RatchetRecord {
                 protocol: RATCHET_PROTOCOL.to_owned(),
@@ -656,7 +680,7 @@ impl RatchetConsumer {
                 } else {
                     String::new()
                 },
-                body: body.clone(),
+                body: body.to_vec(),
                 sent_at: ratchet_body_sent_at(&body, self.now_unix_secs_f64()),
                 is_self,
                 copied: is_self,
@@ -672,7 +696,7 @@ impl RatchetConsumer {
                 rec.status = ratchet_control_disposition(&body, self.now_unix()).to_owned();
                 rec.sent_at = self.now_unix_secs_f64();
                 if rec.status != "delivered" {
-                    rec.body.clear();
+                    rec.body.zeroize();
                 }
             }
             let mut archived = rec.clone();

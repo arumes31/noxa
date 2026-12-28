@@ -192,9 +192,14 @@ impl ControlDispatcher {
             st.running = true;
             let shared = Arc::clone(&self.inner);
             drop(st);
-            let _ = thread::Builder::new()
+            if let Err(err) = thread::Builder::new()
                 .name("ratchet-control".to_owned())
-                .spawn(move || run_control_handlers(shared));
+                .spawn(move || run_control_handlers(shared))
+            {
+                let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                st.running = false;
+                warn!(error = %err, "ratchet: failed to spawn control dispatcher thread");
+            }
         }
     }
 }

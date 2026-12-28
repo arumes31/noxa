@@ -2,7 +2,7 @@
 //! rules, and archive redaction (port of `client/ratchet_consumer.go` and
 //! `ratchetConsumer.redact` from `client/dm_disappearing.go`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -773,7 +773,9 @@ pub(crate) struct ConsumerState {
     pub(crate) projectors: Vec<ProjectorFn>,
     pub(crate) controls: Vec<ControlHandlerFn>,
     pub(crate) quarantined: HashMap<String, RatchetQuarantine>,
-    pub(crate) qorder: Vec<String>,
+    pub(crate) qorder: VecDeque<String>,
+    pub(crate) quarantined_controls: HashMap<String, String>,
+    pub(crate) qcontrol_order: VecDeque<String>,
     pub(crate) sessions: Option<HashMap<SessionContextKey, String>>,
     pub(crate) retired: HashSet<String>,
     pub(crate) unretirable: HashSet<String>,
@@ -793,7 +795,9 @@ impl Default for ConsumerState {
             projectors: Vec::new(),
             controls: Vec::new(),
             quarantined: HashMap::new(),
-            qorder: Vec::new(),
+            qorder: VecDeque::new(),
+            quarantined_controls: HashMap::new(),
+            qcontrol_order: VecDeque::new(),
             sessions: None,
             retired: HashSet::new(),
             unretirable: HashSet::new(),

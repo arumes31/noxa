@@ -292,7 +292,9 @@ impl RatchetConsumer {
             }
         };
         let encoded = encode_reset(r);
-        let digest = publication_digest(b).unwrap_or_default();
+        let Ok(digest) = publication_digest(b) else {
+            return Err(recovery_pending(rfail("invalid")));
+        };
         if receipt.server != r.server
             || receipt.device != r.device
             || receipt.transition_id != r.transition_id

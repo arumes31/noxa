@@ -62,11 +62,17 @@ impl RatchetConsumer {
                 } else if let Some(ref existing) = st.ready
                     && existing.expires_at > self.now_unix().saturating_add(300)
                 {
-                    let back = self.d.refresh_every.saturating_sub(Duration::from_secs(60));
-                    st.ready_at = self
-                        .now_time()
-                        .checked_sub(back)
-                        .unwrap_or(std::time::UNIX_EPOCH);
+                    let now_t = self.now_time();
+                    let minute = Duration::from_secs(60);
+                    st.ready_at = if self.d.refresh_every >= minute {
+                        now_t
+                            .checked_sub(self.d.refresh_every - minute)
+                            .unwrap_or(std::time::UNIX_EPOCH)
+                    } else {
+                        now_t
+                            .checked_add(minute - self.d.refresh_every)
+                            .unwrap_or(now_t)
+                    };
                     Ok(())
                 } else {
                     st.ready = None;

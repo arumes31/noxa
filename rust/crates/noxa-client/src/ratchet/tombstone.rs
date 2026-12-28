@@ -2,10 +2,10 @@
 //! identity `noxa-olm-v1` ratchet stores (port of
 //! `client/ratchet_tombstone.go`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -115,6 +115,40 @@ pub fn ratchet_store_dir(base: &Path, public_key: &str) -> PathBuf {
     base.join(ratchet_store_key(public_key))
 }
 
+fn clean_path(path: &Path) -> PathBuf {
+    let mut comps: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match comps.last() {
+                Some(Component::Normal(_)) => {
+                    comps.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => comps.push(comp),
+            },
+            other => comps.push(other),
+        }
+    }
+    if comps.is_empty() {
+        PathBuf::from(".")
+    } else {
+        comps.iter().collect()
+    }
+}
+
+fn dedup_bases(bases: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(bases.len());
+    let mut out: Vec<PathBuf> = Vec::with_capacity(bases.len());
+    for base in bases {
+        let key = fs::canonicalize(base).unwrap_or_else(|_| clean_path(base));
+        if seen.insert(key) {
+            out.push(base.clone());
+        }
+    }
+    out
+}
+
 /// Erases the `.conflict-` stores of a deleted key under `base`; returns
 /// `true` when none is left (`eraseRatchetConflicts`).
 pub fn erase_ratchet_conflicts(base: &Path, key: &str) -> bool {
@@ -201,23 +235,37 @@ pub fn resolve_ratchet_tombstones(
                 continue;
             }
             if state == RatchetLiveness::No {
-                match durable::lock_for_destroy(&dir) {
-                    Ok(lock) => {
-                        let rm_res = if fs::symlink_metadata(&dir).is_ok() {
-                            fs::remove_dir_all(&dir)
-                        } else {
-                            Ok(())
-                        };
-                        lock.release();
-                        if let Err(err) = rm_res {
-                            warn!(error = %err, "ratchet: erasing a deleted store failed");
-                            continue;
-                        }
-                    }
+                match fs::symlink_metadata(&dir) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => {
-                        warn!(error = %err, "ratchet: a deleted store is still open elsewhere");
+                        warn!(error = %err, "ratchet: inspecting a deleted store failed");
                         continue;
                     }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        warn!("ratchet: refusing to follow symlink at deleted store path");
+                        continue;
+                    }
+                    Ok(_) => match durable::lock_for_destroy(&dir) {
+                        Ok(lock) => {
+                            let rm_res = match fs::symlink_metadata(&dir) {
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                                Err(err) => Err(err),
+                                Ok(meta) if meta.file_type().is_symlink() => {
+                                    Err(io::Error::other("deleted store path is a symlink"))
+                                }
+                                Ok(_) => fs::remove_dir_all(&dir),
+                            };
+                            lock.release();
+                            if let Err(err) = rm_res {
+                                warn!(error = %err, "ratchet: erasing a deleted store failed");
+                                continue;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "ratchet: a deleted store is still open elsewhere");
+                            continue;
+                        }
+                    },
                 }
             }
             if let Err(err) = fs::remove_dir_all(&tomb) {
@@ -258,9 +306,10 @@ pub fn resolve_ratchet_tombstones(
 /// Finishes interrupted deletions across all `bases`, serializing each key
 /// under its store lock (`sweepRatchetTombstones`).
 pub fn sweep_ratchet_tombstones(bases: &[PathBuf], identities_dir: &Path, locks: &OwnedStoreLocks) {
+    let bases = dedup_bases(bases);
     let (live, complete) = live_ratchet_keys(identities_dir);
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for base in bases {
+    for base in &bases {
         let Ok(entries) = fs::read_dir(base) else {
             continue;
         };
@@ -279,7 +328,7 @@ pub fn sweep_ratchet_tombstones(bases: &[PathBuf], identities_dir: &Path, locks:
             RatchetLiveness::Unknown
         };
         let _guard = locks.lock_store(&key);
-        for base in bases {
+        for base in &bases {
             if let Err(err) = resolve_ratchet_tombstones(base, &key, state) {
                 warn!(error = %err, "ratchet: restoring an interrupted deletion failed");
             }
@@ -322,6 +371,7 @@ pub fn finish_ratchet_deletion_with_eraser<F>(
 where
     F: FnMut(&Path) -> io::Result<()>,
 {
+    let bases = dedup_bases(bases);
     let (live, complete) = live_ratchet_keys(identities_dir);
     let key = ratchet_store_key(public_key);
     if live.contains(&key) {
@@ -332,11 +382,20 @@ where
     }
     let _guard = locks.lock_store(&key);
     let mut found: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
-    for base in bases {
-        let Ok(entries) = fs::read_dir(base) else {
-            continue;
+    for base in &bases {
+        let entries = match fs::read_dir(base) {
+            Ok(e) => e,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(format!(
+                    "secure message store directory could not be scanned before import: {err}"
+                ));
+            }
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                format!("secure message store directory could not be scanned before import: {err}")
+            })?;
             if let Some((k, marker)) = split_ratchet_tombstone(&entry)
                 && k == key
             {
@@ -366,12 +425,28 @@ where
         }
         if marker == RATCHET_ERASING {
             let dir = base.join(&key);
-            if fs::symlink_metadata(&dir).is_ok() {
-                let lock = durable::lock_for_destroy(&dir).map_err(|_| busy.to_owned())?;
-                let rm_res = remove_dir_all(&dir);
-                lock.release();
-                if rm_res.is_err() {
-                    return Err(busy.to_owned());
+            match fs::symlink_metadata(&dir) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(busy.to_owned()),
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(
+                        "secure message store path is a symlink; refusing deletion".to_owned()
+                    );
+                }
+                Ok(_) => {
+                    let lock = durable::lock_for_destroy(&dir).map_err(|_| busy.to_owned())?;
+                    let rm_res = match fs::symlink_metadata(&dir) {
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(err) => Err(err),
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            Err(io::Error::other("secure message store path is a symlink"))
+                        }
+                        Ok(_) => remove_dir_all(&dir),
+                    };
+                    lock.release();
+                    if rm_res.is_err() {
+                        return Err(busy.to_owned());
+                    }
                 }
             }
         }
@@ -421,11 +496,12 @@ pub fn delete_identity_with_stores(
     locks: &OwnedStoreLocks,
     host: &dyn RatchetDeletionHost,
 ) -> Result<DeletionOutcome, String> {
-    sweep_ratchet_tombstones(bases, identities_dir, locks);
+    let bases = dedup_bases(bases);
+    sweep_ratchet_tombstones(&bases, identities_dir, locks);
     if let Some(lb) = local_base {
         let _ = sweep_identity_local_tombs(lb, identities_dir);
     }
-    let _guard = locks.lock_identity(public_key);
+    let id_guard = locks.lock_identity(public_key);
     fence.mark_deleted(public_key);
     host.stop_sessions_for_identity(public_key);
 
@@ -433,9 +509,12 @@ pub fn delete_identity_with_stores(
     let mut local_tomb: Option<PathBuf> = None;
 
     let rollback = |cause: String,
+                    destroy_locks: Vec<durable::DestroyLock>,
+                    id_guard: StoreKeyGuard,
                     moved: &[(PathBuf, PathBuf)],
                     local_tomb: &Option<PathBuf>|
      -> String {
+        drop(destroy_locks);
         let mut lost = Vec::new();
         for (dir, tomb) in moved {
             if fs::rename(tomb, dir).is_err() {
@@ -448,6 +527,7 @@ pub fn delete_identity_with_stores(
             lost.push(lt.clone());
         }
         fence.restore(public_key);
+        drop(id_guard);
         host.restart_stopped_sessions(public_key);
         if !lost.is_empty() {
             format!(
@@ -458,27 +538,51 @@ pub fn delete_identity_with_stores(
         }
     };
 
-    // Acquire destroy locks across all bases before any rename.
+    // Check symlink safety and acquire destroy locks across all bases before any rename.
     let mut destroy_locks = Vec::with_capacity(bases.len());
-    for base in bases {
+    for base in &bases {
         let dir = ratchet_store_dir(base, public_key);
+        match fs::symlink_metadata(&dir) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(rollback(
+                    format!("secure message store of this identity could not be checked: {err}"),
+                    destroy_locks,
+                    id_guard,
+                    &moved,
+                    &local_tomb,
+                ));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(rollback(
+                    "secure message store path is a symlink; refusing deletion".to_owned(),
+                    destroy_locks,
+                    id_guard,
+                    &moved,
+                    &local_tomb,
+                ));
+            }
+            Ok(_) => {}
+        }
         match durable::lock_for_destroy(&dir) {
             Ok(lock) => destroy_locks.push(lock),
             Err(DurableError::InUse) => {
-                drop(destroy_locks);
                 return Err(rollback(
                     format!(
                         "secure message store of this identity is in use by another noxa window or process: {}",
                         DurableError::InUse
                     ),
+                    destroy_locks,
+                    id_guard,
                     &moved,
                     &local_tomb,
                 ));
             }
             Err(err) => {
-                drop(destroy_locks);
                 return Err(rollback(
                     format!("secure message store of this identity could not be checked: {err}"),
+                    destroy_locks,
+                    id_guard,
                     &moved,
                     &local_tomb,
                 ));
@@ -486,24 +590,26 @@ pub fn delete_identity_with_stores(
         }
     }
 
-    for base in bases {
+    for base in &bases {
         let dir = ratchet_store_dir(base, public_key);
         match fs::symlink_metadata(&dir) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
-                drop(destroy_locks);
                 return Err(rollback(
                     format!(
                         "secure message store of this identity could not be moved for deletion: {err}"
                     ),
+                    destroy_locks,
+                    id_guard,
                     &moved,
                     &local_tomb,
                 ));
             }
             Ok(meta) if meta.file_type().is_symlink() => {
-                drop(destroy_locks);
                 return Err(rollback(
                     "secure message store path is a symlink; refusing deletion".to_owned(),
+                    destroy_locks,
+                    id_guard,
                     &moved,
                     &local_tomb,
                 ));
@@ -516,11 +622,12 @@ pub fn delete_identity_with_stores(
             new_client_msg_id()
         ));
         if let Err(err) = fs::rename(&dir, &tomb) {
-            drop(destroy_locks);
             return Err(rollback(
                 format!(
                     "secure message store of this identity could not be moved for deletion: {err}"
                 ),
+                destroy_locks,
+                id_guard,
                 &moved,
                 &local_tomb,
             ));
@@ -531,9 +638,10 @@ pub fn delete_identity_with_stores(
     match host.tombstone_local_data() {
         Ok(lt) => local_tomb = lt,
         Err(err) => {
-            drop(destroy_locks);
             return Err(rollback(
                 format!("local data of this identity could not be moved for deletion: {err}"),
+                destroy_locks,
+                id_guard,
                 &moved,
                 &local_tomb,
             ));
@@ -543,10 +651,11 @@ pub fn delete_identity_with_stores(
     host.on_stage("before-commit", &moved);
     for (_, tomb) in &moved {
         if fs::symlink_metadata(tomb).is_err() {
-            drop(destroy_locks);
             return Err(rollback(
                 "secure message store of this identity was reopened by another noxa window or process; close it and try again"
                     .to_owned(),
+                destroy_locks,
+                id_guard,
                 &moved,
                 &local_tomb,
             ));
@@ -555,10 +664,11 @@ pub fn delete_identity_with_stores(
     if let Some(ref lt) = local_tomb
         && fs::symlink_metadata(lt).is_err()
     {
-        drop(destroy_locks);
         return Err(rollback(
             "local data of this identity was restored by another noxa window or process; close it and try again"
                 .to_owned(),
+            destroy_locks,
+            id_guard,
             &moved,
             &local_tomb,
         ));
@@ -568,12 +678,14 @@ pub fn delete_identity_with_stores(
     if let Some(id_path) = identity_path
         && let Err(err) = fs::remove_file(id_path)
     {
-        drop(destroy_locks);
-        return Err(rollback(err.to_string(), &moved, &local_tomb));
+        return Err(rollback(
+            err.to_string(),
+            destroy_locks,
+            id_guard,
+            &moved,
+            &local_tomb,
+        ));
     }
-
-    // Release destroy locks now that the commit succeeded and renames are done.
-    drop(destroy_locks);
 
     host.on_stage("after-commit", &moved);
 
@@ -596,11 +708,13 @@ pub fn delete_identity_with_stores(
         retry = true;
     }
     let key = ratchet_store_key(public_key);
-    for base in bases {
+    for base in &bases {
         if !erase_ratchet_conflicts(base, &key) {
             retry = true;
         }
     }
+    drop(destroy_locks);
+    drop(id_guard);
     if reopened || retry {
         Ok(DeletionOutcome::DeletedWithNotice {
             notice: if reopened {

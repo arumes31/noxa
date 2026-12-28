@@ -2643,3 +2643,519 @@ fn session_manager_lifecycle_and_dm_projection() {
     assert!(verify_reserved_claim(None, &x, "AAAAAAAAAAE", now_s + 1800, now_s).is_err());
     assert!(verify_reserved_claim(Some(&signed), &x, "AAAAAAAAAAE", now_s - 1, now_s).is_err());
 }
+
+// ============================================================================
+// 10. Consolidated Review Regression Tests (Neon High + Local CodeRabbit CLI)
+// ============================================================================
+
+#[test]
+fn control_quarantine_bounded_without_evicting_chat_placeholders() {
+    let tmp = TempDirGuard::new("qcontrol-cap");
+    let server = format!("tls-sha256:{}", "d".repeat(64));
+    let ns = Namespace::new(&server, "alice", "a1");
+    let store = Arc::new(
+        Store::open(
+            tmp.path(),
+            ns.clone(),
+            durable::identity_protection(&[7u8; 32]),
+            Duration::ZERO,
+        )
+        .unwrap(),
+    );
+    let (_, priv_key, _, _) = gen_ed25519();
+
+    // Build 1 unreadable chat delivery + 4105 unreadable control deliveries
+    // (> MAX_QUARANTINE_ENTRIES = 4096) across pages.
+    let total_controls = 4105usize;
+    let chat_id = "deliv-chat-0001";
+    let mut all_deliveries: Vec<serde_json::Value> = Vec::with_capacity(1 + total_controls);
+    all_deliveries.push(serde_json::json!({
+        "id": chat_id,
+        "digest": "0".repeat(64),
+        "manifest": {
+            "version": "1",
+            "server": server,
+            "sender": "bob",
+            "device": "b1",
+            "account_epoch": 1,
+            "logical_id": "msg-chat-1",
+            "scope": "direct",
+            "peer": "alice",
+            "purpose": "chat",
+            "targets": []
+        }
+    }));
+    for i in 0..total_controls {
+        all_deliveries.push(serde_json::json!({
+            "id": format!("deliv-ctl-{i:05}"),
+            "digest": "0".repeat(64),
+            "manifest": {
+                "version": "1",
+                "server": server,
+                "sender": "bob",
+                "device": "b1",
+                "account_epoch": 1,
+                "logical_id": format!("ctl-{i:05}"),
+                "scope": "direct",
+                "peer": "alice",
+                "purpose": "control",
+                "targets": []
+            }
+        }));
+    }
+
+    let pages = Arc::new(all_deliveries);
+    let page_size = 500usize;
+    let delivery_calls = Arc::new(AtomicUsize::new(0));
+    let pages_t = Arc::clone(&pages);
+    let calls_t = Arc::clone(&delivery_calls);
+
+    let transport = Arc::new(FnTransport {
+        adm: move |req: OlmAdmissionRequest| {
+            if req.action == "deliveries" {
+                calls_t.fetch_add(1, Ordering::SeqCst);
+                let start: usize = if req.after.is_empty() {
+                    0
+                } else {
+                    req.after.parse().unwrap_or(pages_t.len())
+                };
+                let end = (start + page_size).min(pages_t.len());
+                let slice = &pages_t[start..end];
+                let has_more = end < pages_t.len();
+                let resp = serde_json::json!({
+                    "deliveries": slice,
+                    "after": end.to_string(),
+                    "has_more": has_more,
+                });
+                return Ok(serde_json::to_vec(&resp).unwrap());
+            }
+            Ok(b"{}".to_vec())
+        },
+        dir: move |_req: OlmDirectoryRequest| Ok(OlmDirectoryResult::default()),
+    });
+
+    let consumer = RatchetConsumer::new(RatchetDeps {
+        store: RatchetStore::Direct(store),
+        core: shared_ratchet_engine(),
+        namespace: ns,
+        transport,
+        device_keys: Arc::new(MapDeviceKeys::new()),
+        signer: Arc::new(StaticSigner::new(priv_key)),
+        assert_current: Arc::new(|| Ok(())),
+        trust_reset: None,
+        store_full: None,
+        attempt_ttl: 300,
+        refresh_every: Duration::from_secs(3600),
+        now: None,
+        before_commit: None,
+    })
+    .unwrap();
+
+    let placeholders = consumer.drain().expect("drain succeeds");
+    // Unreadable controls must NEVER evict genuine unreadable chat placeholders
+    // and must NEVER appear in the placeholder list.
+    assert_eq!(placeholders.len(), 1);
+    assert_eq!(placeholders[0].id, chat_id);
+    assert_eq!(placeholders[0].peer, "bob");
+
+    // A second drain still preserves the chat placeholder.
+    let placeholders2 = consumer.drain().expect("second drain succeeds");
+    assert_eq!(placeholders2.len(), 1);
+    assert_eq!(placeholders2[0].id, chat_id);
+    assert!(delivery_calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn session_manager_drop_breaks_arc_cycle_without_close() {
+    let tmp = TempDirGuard::new("weak-drop");
+    let fp = "b".repeat(64);
+    let binding = ratchet_binding_for(&fp, "").unwrap();
+    let srv = OlmTestServer::new(&binding);
+    let id_alice = Identity::generate("alice-drop").unwrap();
+    let alice_pub = noxa_auth::load_public_key(&id_alice.public_key).unwrap();
+    srv.register_device("alice", "a1", alice_pub);
+
+    let host = Arc::new(TestSessionHost {
+        srv: Arc::clone(&srv),
+        principal: "alice".into(),
+        device: "a1".into(),
+        events: Mutex::new(Vec::new()),
+        projected: Mutex::new(Vec::new()),
+    });
+    let mgr = RatchetSessionManager::new(
+        Arc::clone(&host) as Arc<dyn RatchetSessionHost>,
+        Arc::new(DeletionFence::new()),
+        Arc::new(OwnedStoreLocks::new()),
+        true,
+        Some(RatchetConfig {
+            dir: tmp.path().to_path_buf(),
+            binding,
+            poll: Duration::from_secs(60),
+            protection: Some(durable::identity_protection(&[9u8; 32])),
+            attempt_ttl: 300,
+        }),
+    );
+
+    let pub_key = id_alice.public_key.clone();
+    mgr.attach_connection(RatchetConnectionContext {
+        conn_id: 1,
+        epoch: 1,
+        identity: Some(id_alice),
+        unique_id: "alice".into(),
+        device_id: "a1".into(),
+        fingerprint: fp,
+        keyless: false,
+        supports_olm: true,
+    });
+    mgr.start_ratchet_recorded(1).expect("start ratchet");
+
+    let consumer_weak = {
+        let c = mgr.ratchet_consumer_on(Some(1)).expect("consumer active");
+        Arc::downgrade(&c)
+    };
+    assert!(consumer_weak.upgrade().is_some());
+
+    // Drop the manager WITHOUT calling close() or detach().
+    // Because assert_current holds a Weak<Mutex<SessionManagerState>>, the
+    // RatchetSession drops, joins ratchet-drain, and closes the durable handle.
+    drop(mgr);
+    assert!(
+        consumer_weak.upgrade().is_none(),
+        "RatchetConsumer leaked via strong Arc cycle after RatchetSessionManager drop"
+    );
+
+    // Durable store lock must also be released.
+    let store_dir = ratchet_store_dir(tmp.path(), &pub_key);
+    let lock = durable::lock_for_destroy(&store_dir).expect("store unlocked after manager drop");
+    lock.release();
+}
+
+#[test]
+fn sync_own_revocations_runs_before_session_publish_and_drain() {
+    struct SyncOrderHost {
+        srv: Arc<OlmTestServer>,
+        principal: String,
+        device: String,
+        mgr_slot: Mutex<Option<Arc<RatchetSessionManager>>>,
+        sync_called: AtomicBool,
+        session_unpublished_during_sync: AtomicBool,
+        drain_before_sync: AtomicBool,
+        detach_during_sync: bool,
+    }
+
+    impl RatchetSessionHost for SyncOrderHost {
+        fn admission_request(
+            &self,
+            _conn_id: u64,
+            req: OlmAdmissionRequest,
+        ) -> Result<Vec<u8>, RatchetError> {
+            if req.action == "deliveries" && !self.sync_called.load(Ordering::SeqCst) {
+                self.drain_before_sync.store(true, Ordering::SeqCst);
+            }
+            self.srv
+                .handle_admission(&self.principal, &self.device, req)
+        }
+        fn directory_request(
+            &self,
+            _conn_id: u64,
+            req: OlmDirectoryRequest,
+        ) -> Result<OlmDirectoryResult, RatchetError> {
+            self.srv
+                .handle_directory(&self.principal, &self.device, req)
+        }
+        fn device_key(
+            &self,
+            principal: &str,
+            device: &str,
+            _fresh: bool,
+        ) -> Result<[u8; 32], RatchetError> {
+            self.srv.device_key(principal, device, false)
+        }
+        fn on_sync_own_revocations(&self, consumer: &RatchetConsumer) {
+            if let Some(ref mgr) = *self.mgr_slot.lock().unwrap() {
+                if mgr.ratchet_consumer_on(Some(1)).is_err() {
+                    self.session_unpublished_during_sync
+                        .store(true, Ordering::SeqCst);
+                }
+                if self.detach_during_sync {
+                    mgr.detach();
+                }
+            }
+            // Also verify revoking a device works directly on the consumer before publish.
+            let _ = consumer.revoke_device(&self.principal, "revoked-dev");
+            self.sync_called.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let tmp = TempDirGuard::new("sync-order");
+    let fp = "c".repeat(64);
+    let binding = ratchet_binding_for(&fp, "").unwrap();
+    let srv = OlmTestServer::new(&binding);
+    let id_alice = Identity::generate("alice-sync").unwrap();
+    let alice_pub = noxa_auth::load_public_key(&id_alice.public_key).unwrap();
+    srv.register_device("alice", "a1", alice_pub);
+
+    // 1. Normal start: on_sync_own_revocations runs BEFORE publish and BEFORE drain.
+    let host = Arc::new(SyncOrderHost {
+        srv: Arc::clone(&srv),
+        principal: "alice".into(),
+        device: "a1".into(),
+        mgr_slot: Mutex::new(None),
+        sync_called: AtomicBool::new(false),
+        session_unpublished_during_sync: AtomicBool::new(false),
+        drain_before_sync: AtomicBool::new(false),
+        detach_during_sync: false,
+    });
+    let mgr = Arc::new(RatchetSessionManager::new(
+        Arc::clone(&host) as Arc<dyn RatchetSessionHost>,
+        Arc::new(DeletionFence::new()),
+        Arc::new(OwnedStoreLocks::new()),
+        true,
+        Some(RatchetConfig {
+            dir: tmp.path().join("ok"),
+            binding: binding.clone(),
+            poll: Duration::from_secs(60),
+            protection: Some(durable::identity_protection(&[11u8; 32])),
+            attempt_ttl: 300,
+        }),
+    ));
+    *host.mgr_slot.lock().unwrap() = Some(Arc::clone(&mgr));
+    mgr.attach_connection(RatchetConnectionContext {
+        conn_id: 1,
+        epoch: 1,
+        identity: Some(id_alice.clone()),
+        unique_id: "alice".into(),
+        device_id: "a1".into(),
+        fingerprint: fp.clone(),
+        keyless: false,
+        supports_olm: true,
+    });
+    mgr.start_ratchet_recorded(1).expect("start succeeds");
+    assert!(host.sync_called.load(Ordering::SeqCst));
+    assert!(
+        host.session_unpublished_during_sync.load(Ordering::SeqCst),
+        "ratchet_sess must NOT be published before on_sync_own_revocations finishes"
+    );
+    assert!(
+        !host.drain_before_sync.load(Ordering::SeqCst),
+        "drain loop must NOT run before on_sync_own_revocations finishes"
+    );
+    assert!(mgr.ratchet_consumer_on(Some(1)).is_ok());
+
+    // Verify attach_connection stops the previous session cleanly.
+    let prev_weak = Arc::downgrade(&mgr.ratchet_consumer_on(Some(1)).unwrap());
+    mgr.attach_connection(RatchetConnectionContext {
+        conn_id: 2,
+        epoch: 2,
+        identity: Some(id_alice.clone()),
+        unique_id: "alice".into(),
+        device_id: "a1".into(),
+        fingerprint: fp.clone(),
+        keyless: false,
+        supports_olm: true,
+    });
+    assert!(mgr.ratchet_consumer_on(Some(1)).is_err());
+    assert!(prev_weak.upgrade().is_none());
+    *host.mgr_slot.lock().unwrap() = None;
+    mgr.close();
+
+    // 2. Detach during on_sync_own_revocations: re-check still_valid aborts publish.
+    let host2 = Arc::new(SyncOrderHost {
+        srv: Arc::clone(&srv),
+        principal: "alice".into(),
+        device: "a1".into(),
+        mgr_slot: Mutex::new(None),
+        sync_called: AtomicBool::new(false),
+        session_unpublished_during_sync: AtomicBool::new(false),
+        drain_before_sync: AtomicBool::new(false),
+        detach_during_sync: true,
+    });
+    let mgr2 = Arc::new(RatchetSessionManager::new(
+        Arc::clone(&host2) as Arc<dyn RatchetSessionHost>,
+        Arc::new(DeletionFence::new()),
+        Arc::new(OwnedStoreLocks::new()),
+        true,
+        Some(RatchetConfig {
+            dir: tmp.path().join("detached"),
+            binding,
+            poll: Duration::from_secs(60),
+            protection: Some(durable::identity_protection(&[12u8; 32])),
+            attempt_ttl: 300,
+        }),
+    ));
+    *host2.mgr_slot.lock().unwrap() = Some(Arc::clone(&mgr2));
+    mgr2.attach_connection(RatchetConnectionContext {
+        conn_id: 1,
+        epoch: 1,
+        identity: Some(id_alice),
+        unique_id: "alice".into(),
+        device_id: "a1".into(),
+        fingerprint: fp,
+        keyless: false,
+        supports_olm: true,
+    });
+    let err = mgr2.start_ratchet_recorded(1).unwrap_err();
+    assert!(err.contains("not ready"));
+    assert!(mgr2.ratchet_consumer_on(Some(1)).is_err());
+    *host2.mgr_slot.lock().unwrap() = None;
+    mgr2.close();
+}
+
+#[test]
+fn tombstone_dedup_bases_preimport_scan_errors_rollback_lock_and_symlink_before_lock() {
+    let tmp = TempDirGuard::new("tomb-fixes");
+    let base = tmp.path().join("ratchet");
+    let ids_dir = tmp.path().join("identities");
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir_all(&ids_dir).unwrap();
+
+    let id1 = Identity::generate("dup-base").unwrap();
+    let id1_path = ids_dir.join("dup-base.json");
+    write_identity_at(&id1_path, &serde_json::to_vec(&id1).unwrap()).unwrap();
+    let store_dir = ratchet_store_dir(&base, &id1.public_key);
+    write_test_file(&store_dir, "ns.db", "store-data");
+
+    let fence = DeletionFence::new();
+    let locks = Arc::new(OwnedStoreLocks::new());
+
+    // 1. Duplicate bases (including non-canonical `.` form) must NOT self-contend.
+    let dup_bases = vec![base.clone(), base.join("."), base.clone()];
+    let host = TestDeletionHost {
+        stopped: AtomicUsize::new(0),
+        restarted: AtomicUsize::new(0),
+        stage_hook: None,
+    };
+    let out = delete_identity_with_stores(
+        &id1.public_key,
+        Some(&id1_path),
+        &dup_bases,
+        None,
+        &ids_dir,
+        &fence,
+        &locks,
+        &host,
+    )
+    .expect("duplicate bases should be deduplicated without lock self-contention");
+    assert_eq!(out, DeletionOutcome::Deleted);
+    assert!(!id1_path.exists());
+    assert!(!store_dir.exists());
+
+    // 2. Pre-import tombstone scan propagates non-NotFound errors (e.g. ENOTDIR when base is a file),
+    // while still ignoring genuine NotFound bases.
+    let not_a_dir = tmp.path().join("regular-file");
+    fs::write(&not_a_dir, b"not a directory").unwrap();
+    let scan_err = finish_ratchet_deletion(
+        std::slice::from_ref(&not_a_dir),
+        None,
+        &ids_dir,
+        &id1.public_key,
+        &locks,
+    )
+    .unwrap_err();
+    assert!(scan_err.contains("could not be scanned"));
+
+    let missing_base = tmp.path().join("does-not-exist");
+    finish_ratchet_deletion(
+        std::slice::from_ref(&missing_base),
+        None,
+        &ids_dir,
+        &id1.public_key,
+        &locks,
+    )
+    .expect("NotFound base is treated as absent");
+
+    // 3. Rollback drops the identity lock BEFORE invoking restart_stopped_sessions,
+    // so a synchronous lock_identity inside restart_stopped_sessions does NOT deadlock.
+    struct ReentrantRestartHost {
+        locks: Arc<OwnedStoreLocks>,
+        restarted: AtomicBool,
+    }
+    impl RatchetDeletionHost for ReentrantRestartHost {
+        fn stop_sessions_for_identity(&self, _public_key: &str) {}
+        fn restart_stopped_sessions(&self, public_key: &str) {
+            let _g = self.locks.lock_identity(public_key);
+            self.restarted.store(true, Ordering::SeqCst);
+        }
+        fn tombstone_local_data(&self) -> Result<Option<PathBuf>, String> {
+            Err("simulated local tombstone failure".to_owned())
+        }
+    }
+    let id2 = Identity::generate("rollback-lock").unwrap();
+    let id2_path = ids_dir.join("rollback-lock.json");
+    write_identity_at(&id2_path, &serde_json::to_vec(&id2).unwrap()).unwrap();
+    let store2 = ratchet_store_dir(&base, &id2.public_key);
+    write_test_file(&store2, "ns.db", "store2");
+    let reentrant_host = ReentrantRestartHost {
+        locks: Arc::clone(&locks),
+        restarted: AtomicBool::new(false),
+    };
+    let rb_err = delete_identity_with_stores(
+        &id2.public_key,
+        Some(&id2_path),
+        std::slice::from_ref(&base),
+        None,
+        &ids_dir,
+        &fence,
+        &locks,
+        &reentrant_host,
+    )
+    .unwrap_err();
+    assert!(rb_err.contains("simulated local tombstone failure"));
+    assert!(reentrant_host.restarted.load(Ordering::SeqCst));
+    assert!(store2.join("ns.db").exists());
+
+    // 4. Symlink check runs BEFORE lock_for_destroy (no `.lock` created in target)
+    // and `.erasing-` cleanup refuses symlinks without following them.
+    #[cfg(unix)]
+    {
+        let sym_id = Identity::generate("sym-prelock").unwrap();
+        let sym_path = ids_dir.join("sym-prelock.json");
+        write_identity_at(&sym_path, &serde_json::to_vec(&sym_id).unwrap()).unwrap();
+        let outside = tmp.path().join("outside-prelock");
+        write_test_file(&outside, "secret.txt", "untouched");
+        let sym_store = ratchet_store_dir(&base, &sym_id.public_key);
+        std::os::unix::fs::symlink(&outside, &sym_store).unwrap();
+
+        let err = delete_identity_with_stores(
+            &sym_id.public_key,
+            Some(&sym_path),
+            std::slice::from_ref(&base),
+            None,
+            &ids_dir,
+            &fence,
+            &locks,
+            &host,
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"));
+        assert!(
+            !outside.join(".lock").exists(),
+            "lock_for_destroy must NOT create .lock inside symlink target"
+        );
+        assert!(outside.join("secret.txt").exists());
+
+        // Remove identity file to simulate committed deletion + `.erasing-` marker next to symlink.
+        fs::remove_file(&sym_path).unwrap();
+        let key = ratchet_store_key(&sym_id.public_key);
+        let erasing_marker = base.join(format!("{key}{RATCHET_ERASING}leftover"));
+        fs::create_dir_all(&erasing_marker).unwrap();
+
+        locks.with_store_lock(&key, || {
+            resolve_ratchet_tombstones(&base, &key, RatchetLiveness::No).unwrap();
+        });
+        assert!(outside.join("secret.txt").exists());
+        assert!(!outside.join(".lock").exists());
+
+        let fin_err = finish_ratchet_deletion(
+            std::slice::from_ref(&base),
+            None,
+            &ids_dir,
+            &sym_id.public_key,
+            &locks,
+        )
+        .unwrap_err();
+        assert!(fin_err.contains("symlink"));
+        assert!(outside.join("secret.txt").exists());
+        assert!(!outside.join(".lock").exists());
+    }
+}

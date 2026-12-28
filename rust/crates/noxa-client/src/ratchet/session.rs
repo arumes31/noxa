@@ -502,10 +502,16 @@ impl RatchetSessionManager {
 
     /// Attaches a new authenticated connection context.
     pub fn attach_connection(&self, ctx: RatchetConnectionContext) {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.conn = Some(ctx);
-        st.ratchet_start_err = None;
-        drop(st);
+        let old = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.conn = Some(ctx);
+            st.ratchet_start_err = None;
+            st.ratchet_edits.clear();
+            st.ratchet_sess.take()
+        };
+        if let Some(sess) = old {
+            sess.stop();
+        }
         self.controls.attach();
     }
 
@@ -677,11 +683,32 @@ impl RatchetSessionManager {
             st.ratchet_starting_conn = Some(conn_id);
             st.ratchet_start_at = Some(Instant::now());
         }
+        struct StartingGuard<'a> {
+            state: &'a Mutex<SessionManagerState>,
+            conn_id: u64,
+            cleared: bool,
+        }
+        impl Drop for StartingGuard<'_> {
+            fn drop(&mut self) {
+                if !self.cleared {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if st.ratchet_starting_conn == Some(self.conn_id) {
+                        st.ratchet_starting_conn = None;
+                    }
+                }
+            }
+        }
+        let mut guard = StartingGuard {
+            state: &self.state,
+            conn_id,
+            cleared: false,
+        };
         let res = self.start_ratchet(conn_id);
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.ratchet_starting_conn == Some(conn_id) {
             st.ratchet_starting_conn = None;
         }
+        guard.cleared = true;
         if st.conn.as_ref().is_some_and(|c| c.conn_id == conn_id) {
             st.ratchet_start_err = res.as_ref().err().cloned();
         }
@@ -755,6 +782,7 @@ impl RatchetSessionManager {
             durable::open_shared(&store_dir, ns.clone(), prot)
         } else {
             let (_, secret) = identity.x25519()?;
+            let secret = Zeroizing::new(secret);
             open_durable_ratchets(
                 &store_dir,
                 ns.clone(),
@@ -765,12 +793,15 @@ impl RatchetSessionManager {
         .map_err(|e| format!("secure message store: {e}"))?;
         let handle = Arc::new(handle);
 
-        let state_ref = Arc::clone(&self.state);
+        let state_ref = Arc::downgrade(&self.state);
         let pub_key = identity.public_key.clone();
         let epoch = conn.epoch;
         let assert_current: Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
             Arc::new(move || {
-                let st = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(state_arc) = state_ref.upgrade() else {
+                    return Err("session replaced".to_owned());
+                };
+                let st = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
                 let ok = !st.closed
                     && st.conn.as_ref().is_some_and(|c| {
                         c.conn_id == conn_id
@@ -868,6 +899,11 @@ impl RatchetSessionManager {
             cfg.poll
         };
 
+        // Sync own revocations before publishing the session or starting the
+        // drain loop so revoked devices are recorded before any delivery is
+        // processed or outbound send uses this consumer.
+        self.host.on_sync_own_revocations(&consumer);
+
         let old = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let still_valid = !st.closed
@@ -885,19 +921,26 @@ impl RatchetSessionManager {
             let drain_consumer = Arc::clone(&consumer);
             let drain_signal = Arc::clone(&signal);
             let drain_host = Arc::clone(&self.host);
-            let join = thread::Builder::new()
+            let join = match thread::Builder::new()
                 .name("ratchet-drain".to_owned())
                 .spawn(move || {
                     run_drain_loop(drain_consumer, drain_signal, drain_host, poll);
-                })
-                .ok();
+                }) {
+                Ok(j) => j,
+                Err(err) => {
+                    drop(st);
+                    consumer.close();
+                    let _ = handle.close();
+                    return Err(format!("ratchet drain thread: {err}"));
+                }
+            };
             let sess = Arc::new(RatchetSession {
                 conn_id,
                 epoch,
                 handle,
                 consumer: Arc::clone(&consumer),
                 signal,
-                drain_thread: Mutex::new(join),
+                drain_thread: Mutex::new(Some(join)),
                 stopped: AtomicBool::new(false),
             });
             st.ratchet_start_err = None;
@@ -909,7 +952,6 @@ impl RatchetSessionManager {
                 .name("ratchet-stop-old".to_owned())
                 .spawn(move || old_sess.stop());
         }
-        self.host.on_sync_own_revocations(&consumer);
         Ok(())
     }
 
