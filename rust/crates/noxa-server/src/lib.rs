@@ -209,9 +209,9 @@ pub use rules_moderation::{
 
 // Phase 6 Wave 6D re-exports
 pub use media_e2ee::{
-    EVENT_MEDIA_DEVICE_CHANGED, MEDIA_E2EE_MAX_VOICE, MediaDeviceEvent, MediaE2eeConfig,
-    MediaSeatId, MediaSeats, RecordingNotice, RecordingNoticeManager, SeatUndo,
-    acknowledge_media_control, broadcast_channel_updated, media_e2ee_error,
+    EVENT_MEDIA_DEVICE_CHANGED, MediaDeviceEvent, MediaE2eeConfig, MediaSeatId, MediaSeats,
+    RecordingNotice, RecordingNoticeManager, SeatUndo, acknowledge_media_control,
+    broadcast_channel_updated, media_e2ee_error,
 };
 pub use media_ext::{MediaExtension, MediaExtensionBuilder};
 pub use media_limits::{
@@ -243,11 +243,10 @@ pub use video_streams::{
 };
 pub use voice_handlers::{
     ChannelLifecycleBackend, ChannelLifecycleStartFn, EVENT_AUDIO_STATE_CHANGED, EVENT_POSITION,
-    EVENT_PRIORITY_SPEAKER_CHANGED, EVENT_SCREENSHARE_CHANGED, EVENT_SPEAKING_CHANGED,
-    EVENT_VOICE_QUEUE_CHANGED, EVENT_WHISPER, MAX_VOICE_DIAGNOSTICS_CLIENTS,
-    MAX_VOICE_HISTORY_POINTS, MediaRecorderBackend, MediaVoiceBackend,
-    POSITION_UPDATE_MIN_INTERVAL, PositionEvent, PrioritySpeakerEvent, SpeakingEvent,
-    StartedRecording, TalkDecision, VOICE_CONNECT_GRACE, VOICE_HISTORY_WINDOW_MS,
+    EVENT_PRIORITY_SPEAKER_CHANGED, EVENT_SPEAKING_CHANGED, EVENT_VOICE_QUEUE_CHANGED,
+    EVENT_WHISPER, MAX_VOICE_DIAGNOSTICS_CLIENTS, MAX_VOICE_HISTORY_POINTS, MediaRecorderBackend,
+    MediaVoiceBackend, POSITION_UPDATE_MIN_INTERVAL, PositionEvent, PrioritySpeakerEvent,
+    SpeakingEvent, StartedRecording, TalkDecision, VOICE_CONNECT_GRACE, VOICE_HISTORY_WINDOW_MS,
     VOICE_REPORT_STALE_MS, VOICE_TELEMETRY_MIN_INTERVAL, VoiceBackendError, VoiceConnecting,
     VoiceState, WebRtcMediaVoiceBackend, WhisperEvent, correlate_voice_path,
     handle_audio_state_set, handle_ice_candidate, handle_position_update, handle_priority_speaker,
