@@ -594,67 +594,6 @@ impl ServerSettingsStore for PgStoreBackend {
 }
 
 #[async_trait]
-impl ScopeKeyStore for PgStoreBackend {
-    async fn count_scope_keys(&self) -> Result<i64, BackendError> {
-        self.inner
-            .count_scope_keys()
-            .await
-            .map_err(BackendError::from)
-    }
-
-    async fn alloc_scope_key_id(&self, scope: i64) -> Result<u32, BackendError> {
-        self.inner
-            .alloc_scope_key_id(scope)
-            .await
-            .map_err(BackendError::from)
-    }
-
-    async fn current_scope_key(&self, scope: i64) -> Result<Option<ScopeKey>, BackendError> {
-        self.inner
-            .current_scope_key(scope)
-            .await
-            .map_err(BackendError::from)
-    }
-
-    async fn get_scope_key(
-        &self,
-        scope: i64,
-        key_id: u32,
-    ) -> Result<Option<ScopeKey>, BackendError> {
-        self.inner
-            .get_scope_key(scope, key_id)
-            .await
-            .map_err(BackendError::from)
-    }
-
-    async fn insert_scope_key(
-        &self,
-        scope: i64,
-        key_id: u32,
-        wrapped: &[u8],
-        kek_id: u16,
-    ) -> Result<(), BackendError> {
-        self.inner
-            .insert_scope_key(scope, key_id, wrapped, kek_id)
-            .await
-            .map_err(BackendError::from)
-    }
-
-    async fn rotate_scope_key(
-        &self,
-        scope: i64,
-        new_key_id: u32,
-        wrapped: &[u8],
-        kek_id: u16,
-    ) -> Result<(), BackendError> {
-        self.inner
-            .rotate_scope_key(scope, new_key_id, wrapped, kek_id)
-            .await
-            .map_err(BackendError::from)
-    }
-}
-
-#[async_trait]
 impl DeviceStore for PgStoreBackend {
     async fn add_device(&self, d: NewDevice, limit: i64) -> Result<Device, BackendError> {
         self.inner

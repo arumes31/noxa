@@ -75,19 +75,19 @@ use noxa_olmdir::{
     Bundle as OlmBundle, Key as OlmKey, PROTOCOL as OLM_PROTOCOL, Reset as OlmReset,
     VERSION as OLM_VERSION, server_binding,
 };
+use noxa_server::e2e_handlers::ChatKeyManager;
 use noxa_server::{
-    AuditStore, AuthBackend, BackendError, ChannelBackend, ChatKeyManager, ChatKeySealer, Client,
-    ComplaintStore, ConversationMembersBackend, DEVICE_IDLE_REVOKE, Deps, DeviceMessageStore,
-    DeviceStore, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
-    ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, EVENT_OLM_PENDING,
-    EVENTBUS_DEVICE_CHANGED_TYPE, EventBusHook, ExtensionDispatcher, ExternalConnInfo,
-    OLM_CONTROLS_PER_TARGET, OlmAdmissionStore, OlmDirectoryStore, PUSH_KIND_CLEAR,
-    PUSH_KIND_CONVERSATION, PUSH_KIND_DM, PUSH_KIND_MENTION, PasskeyStore, PgStoreBackend,
-    PreKeyStore, PushNotice, PushSender, PushStore, ResumeParked, RoleAuthorityBackend,
-    ScopeKeyStore, SpoolBackend, StaticRoleAuthority, StoredCredential, TcpServer,
-    canonical_dm_key, decode_image, format_link_code, in_quiet_hours, normalize_link_code,
-    push_filtered, push_topic, read_frame_limit_async, resume_binding, silent_push_revokes,
-    system_time_to_go, valid_device_x25519, verify_passkey_certificate_issuer,
+    AuditStore, AuthBackend, BackendError, ChannelBackend, ChatKeySealer, Client, ComplaintStore,
+    ConversationMembersBackend, DEVICE_IDLE_REVOKE, Deps, DeviceMessageStore, DeviceStore,
+    ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
+    ERR_CODE_UNAVAILABLE, EVENT_OLM_PENDING, EVENTBUS_DEVICE_CHANGED_TYPE, EventBusHook,
+    ExtensionDispatcher, ExternalConnInfo, OLM_CONTROLS_PER_TARGET, OlmAdmissionStore,
+    OlmDirectoryStore, PUSH_KIND_CLEAR, PUSH_KIND_CONVERSATION, PUSH_KIND_DM, PUSH_KIND_MENTION,
+    PasskeyStore, PgStoreBackend, PreKeyStore, PushNotice, PushSender, PushStore, ResumeParked,
+    RoleAuthorityBackend, ScopeKeyStore, SpoolBackend, StaticRoleAuthority, StoredCredential,
+    TcpServer, canonical_dm_key, decode_image, format_link_code, in_quiet_hours,
+    normalize_link_code, push_filtered, push_topic, read_frame_limit_async, resume_binding,
+    silent_push_revokes, system_time_to_go, valid_device_x25519, verify_passkey_certificate_issuer,
     verify_revocation_signature, write_frame_async,
 };
 use noxa_state::{Channel, Client as StateClient, Manager as StateManager};

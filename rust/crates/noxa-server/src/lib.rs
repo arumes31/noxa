@@ -86,9 +86,7 @@ pub use devices::{
 };
 pub use dispatch::allowed_while_rules_pending;
 pub use dm_devices::{HISTORY_PAGE, HISTORY_TTL};
-pub use e2e_handlers::{
-    KEY_LOOKUP_WINDOW, KEY_LOOKUPS_PER_WINDOW, MAX_PUBLISHED_ONE_TIME_PREKEYS,
-};
+pub use e2e_handlers::{KEY_LOOKUP_WINDOW, KEY_LOOKUPS_PER_WINDOW, MAX_PUBLISHED_ONE_TIME_PREKEYS};
 pub use hub::{
     COMMITTED_REPLY_TIMEOUT, Client, ClientStats, DispatchError, ERR_CODE_CONFLICT,
     ERR_CODE_MALFORMED, ERR_CODE_NOT_AUTHENTICATED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,

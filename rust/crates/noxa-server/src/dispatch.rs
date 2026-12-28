@@ -131,7 +131,15 @@ impl TcpServer {
             }
             MSG_KEY_PUBLISH => self.handle_key_publish(client, mt, frame).await,
             MSG_KEY_REQUEST => self.handle_key_request(client, mt, frame).await,
-            MSG_CHAT_KEY_REQUEST => self.handle_chat_key_request(client, mt, frame).await,
+            MSG_CHAT_KEY_REQUEST => {
+                if self.chat_keys.is_none()
+                    && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+                    && ext.dispatch(self, client, mt, frame).await?
+                {
+                    return Ok(());
+                }
+                self.handle_chat_key_request(client, mt, frame).await
+            }
             MSG_PRE_KEY_PUBLISH => self.handle_prekey_publish(client, mt, frame).await,
             MSG_PRE_KEY_QUERY => self.handle_prekey_query(client, mt, frame).await,
             MSG_OLM_DIRECTORY_REQUEST => self.handle_olm_directory(client, frame).await,
