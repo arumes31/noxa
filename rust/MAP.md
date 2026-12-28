@@ -942,8 +942,25 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `noxa-deviceproof` with zero `unsafe` and zero `ring`; Wave 7C-2 hardens
   `DmTrustStore` with typed `PinTarget` deletion-fenced writes, epoch-guarded
   `ScopeKeyStore`/`CallMediaStateCache`, fail-closed `disappearing_ttl`, and
-  bounded DM-change worker saturation buffering. Wave 7D+ runtime networking,
-  voice/video, and desktop UI bindings wait.
+  bounded DM-change worker saturation buffering. Wave 7D-1 adds the client
+  control-connection, transport/probe/benchmark, session control, media
+  control, stream diagnostics, managed relay, and private calls runtime layer
+  (`runtime/` porting 26 Go files: `conn.go`, `conn_probe.go`, `conn_quic.go`,
+  `connection_benchmark.go`, `ingress_shield.go`, `lobby_privacy.go`,
+  `serverconfig.go`, `session_info.go`, `member_ack.go`, `audio_state.go`,
+  `voice_diagnostics.go`, `voice_queue.go`, `video_stream.go`, `relay.go`,
+  `positional.go`, `spoken_names.go`, `media_control_ack.go`,
+  `media_limits_management.go`, `media_limits_update.go`, `media_roster.go`,
+  `media_tabs.go`, `stream_diagnostic_export.go`, `stream_diagnostics.go`,
+  `stream_source_quality.go`, `stream_video_quality.go`, and
+  `private_calls.go`) on `tokio` + `tokio-rustls` (`noxa-tlscert::provider()`,
+  `aws-lc-rs`, zero `ring`, zero `unsafe`) with fail-closed TOFU pinning,
+  QUIC/TCP racing (`NoopQuicDialer` while `internal/quicconn` is parked per
+  ADR-012), v2 bound login challenges, PoW solving, update handover,
+  `(server, account)`-scoped in-memory resume tokens, cancellation-safe
+  request correlation with bounded read-only drain abandonment, rules-accepted
+  E2EE key republication, and dynamic relay-lease renewal. Wave 7D-2+ app
+  bindings, voice/video media pipelines, and desktop UI wait.
 - `noxa-client-updater`: ports the portable desktop auto-updater engine from
   `client/updater*.go`, `client/update_reconnect.go`,
   `client/update_transition_guard.go`, and `client/update_window.go` with zero
@@ -1051,7 +1068,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
-| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), and Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files) ported; Wave 7D+ runtime networking, voice/video, and desktop UI wait |
+| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files), and Wave 7D-1 control connection/transport/probe/benchmark/session/media/relay/stream-diag/private-calls runtime (`runtime/`, 26 Go files) ported; Wave 7D-2+ app bindings, voice/video pipelines, and desktop UI wait |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | part (41 lines): Waves 6A–6B core hub, transport, auth, sessions, presence, devices, passkeys, E2EE, prekeys, Olm, push & extras + Wave 6C-1 channels, chat, keys/migrate, chatx, conversations, discussions, polls, webhooks & moderation ported; Waves 6D–6E voice/roles wait |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
