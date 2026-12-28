@@ -864,9 +864,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   5-byte gRPC wire frame parity is verified by Go's `proto.Unmarshal` in
   `rust/golden/grpcserver/gen.go -verify`. Logging goes through `tracing`
   rather than `*zap.Logger`.
-- `noxa-server` (Waves 6A + 6B + 6C-1 + 6C-2 + 6D — core hub, devices/E2EE/Olm/
-  push/extras, channels/chat/conversations/polls/webhooks/moderation,
-  files/assets/avatars/link previews, and media/voice/video/relay/private calls):
+- `noxa-server` (Waves 6A + 6B + 6C-1 + 6C-2 + 6D + 6E-1 — complete port of
+  `internal/server/`: core hub, devices/E2EE/Olm/push/extras,
+  channels/chat/conversations/polls/webhooks/moderation,
+  files/assets/avatars/link previews, media/voice/video/relay/private calls,
+  and roles/admin/reconciliation/integrations):
   Wave 6A ports the core hub, lifecycle, TCP + TLS 1.3 (`noxa-tlscert::provider()`,
   `aws-lc-rs`, zero `ring`) and external stream transport, UDP ping/pong probe
   listener and per-IP rate limiter, anti-raid ingress shield and PoW pre-auth
@@ -928,14 +930,31 @@ feature `deterministic-for-parity` outside a dev-dependency.
   stamping, internal broadcast interception, role-mode event filtering, and
   disconnect cleanup) with zero `unsafe` and zero `ring`. Local operator HTTP
   diagnostic handlers return decoupled `DiagnosticHttpResponse` values with
-  `Cache-Control: no-store` and direct-loopback enforcement. Async locks
-  (`ContextMutex` on `tokio::sync::Semaphore`, `tokio::sync::Mutex`/`RwLock`)
-  replace Go's blocking mutexes so no sync lock crosses `.await`, and
-  `RoleAuthorityBackend` clones immutable `RoleEvaluator` snapshots without
-  holding `noxa-authorization::Authority`'s sync lock across I/O. Clean trait
-  hooks (`EventBusHook`, `DeviceProofHook`, `FileTransferBackend`,
-  `ExtensionDispatcher`, `ContentServerHooks`) let Wave 6E drop in
-  without modifying Waves 6A–6D.
+  `Cache-Control: no-store` and direct-loopback enforcement.
+  Wave 6E-1 adds 5 decoupled `noxa-server` modules (`role_management`,
+  `role_channel_api`, `role_reconcile`, `role_integrations`, `role_admin_ext`)
+  exposing `RolesAdminExtension` (`ExtensionDispatcher`), `PgRoleStore`,
+  `FullAuthorityHandle` / `InMemoryRoleAuthority`, and `RoleIntegrationBridge`
+  (implementing all 22 `noxa-query::Role*Backend` traits on `QueryBackend` and
+  `noxa-eventbus::RoleBackend`), porting the remaining roles, admin,
+  reconciliation, file/media/relay authorization guards, and all 16
+  `role_integration*.go` files (`roles.go`, `admin.go`, `authorization_model.go`,
+  `queryadmin.go`, `custom_role_mentions.go`, `role_access.go`, `role_audit.go`,
+  `role_ban.go`, `role_ban_remove.go`, `role_guest.go`, `role_presence.go`,
+  `role_metadata.go`, `role_snapshot.go`, `role_channel_api.go`,
+  `role_channels.go`, `role_own_channel_move.go`, `role_member_move.go`,
+  `role_member_disconnect.go`, `role_voice_moderation.go`,
+  `role_session_removal.go`, `role_assets.go`, `role_files.go`, `role_media.go`,
+  `role_reconcile.go`, `role_chat_reconcile.go`, `role_media_reconcile.go`,
+  `role_delivery.go`, and `role_integrations.go` + 15 `role_integration_*.go`).
+  Async locks (`ContextMutex` on `tokio::sync::Semaphore`,
+  `tokio::sync::Mutex`/`RwLock`) replace Go's blocking mutexes so no sync lock
+  crosses `.await`, and `RoleAuthorityBackend`/`RolePolicyAuthority` keep
+  `noxa-authorization::Authority`'s sync lock off async I/O. Clean trait hooks
+  (`EventBusHook`, `DeviceProofHook`, `FileTransferBackend`,
+  `ExtensionDispatcher`, `ContentServerHooks`, `ReconcileMediaHooks`,
+  `RoleFileTransferOps`, `MediaLimitsBackend`, `RulesInspectBackend`,
+  `AvatarReadHook`, `VoiceDiagnosticsHook`) integrate all Waves 6A–6E-1 cleanly.
 - `noxa-client` (Wave 7A, `part` of `client/`): ports core client data,
   identity (`identity`, `identity_settings`, `identity_local_data`,
   `keyprotect`), TOFU certificate pinning (`tofu`), settings schema,
@@ -1120,6 +1139,6 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
 | 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files), Wave 7D-1 control connection/transport/probe/benchmark/session/media/relay/stream-diag/private-calls runtime (`runtime/`, 26 Go files), and Wave 7E native `egui` design-system & desktop UI shell (`noxa-ui`) ported; Wave 7D-2+ app bindings, voice/video pipelines, and desktop window host wrapper wait |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
-| 7 | `internal/server/` | 23231 | C | part (41 lines): Waves 6A–6B core hub, transport, auth, sessions, presence, devices, passkeys, E2EE, prekeys, Olm, push & extras + Wave 6C-1 channels, chat, keys/migrate, chatx, conversations, discussions, polls, webhooks & moderation + Wave 6C-2 files, confined assets, avatars, animation/cache & link previews + Wave 6D voice, video, media E2EE/seats/limits, streams, diagnostics, managed relay & private calls ported; Wave 6E roles/admin/cmd wait |
+| 7 | `internal/server/` | 23231 | C | done: all Waves 6A–6E-1 ported (6A–6B core hub, transport, auth, sessions, presence, devices, passkeys, E2EE, prekeys, Olm, push & extras; 6C-1 channels, chat, keys/migrate, chatx, conversations, discussions, polls, webhooks & moderation; 6C-2 files, confined assets, avatars, animation/cache & link previews; 6D voice, video, media E2EE/seats/limits, streams, diagnostics, managed relay & private calls; 6E-1 roles, admin, reconciliation & all 16 role integration APIs) |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
 | 9 | `cmd/server/` | 1241 | - | todo |

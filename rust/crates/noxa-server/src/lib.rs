@@ -1,5 +1,5 @@
-//! Control-channel server (`noxa-server`, Phase 6 Waves 6A + 6B + 6C-1 + 6C-2 —
-//! port of `internal/server/`):
+//! Control-channel server (`noxa-server`, Phase 6 Waves 6A + 6B + 6C-1 + 6C-2 +
+//! 6D + 6E-1 — complete port of `internal/server/`):
 //! - Hub, dependencies, cancellable concurrency primitives & verified secrets cache
 //! - Control TCP + TLS 1.3 (`aws-lc-rs`, zero `ring`) & external stream transport
 //! - UDP ping/pong probe listener & per-IP token-bucket rate limiter
@@ -20,7 +20,10 @@
 //!   polls, webhooks, rules & moderation (Wave 6C-1)
 //! - File transfers, confined assets/avatars/icons/banners, animation & chunk
 //!   cache, and link previews (Wave 6C-2)
-//! - Modular frame dispatcher with [`ExtensionDispatcher`] hooks for Waves 6C–6E.
+//! - Voice, video, media E2EE/seats/limits, streams, diagnostics, managed relay
+//!   & private calls (Wave 6D)
+//! - Roles, admin, reconciliation & integration bridge (Wave 6E-1)
+//! - Modular frame dispatcher with [`ExtensionDispatcher`] hooks.
 
 pub mod auth_handlers;
 pub mod budget;
@@ -64,6 +67,14 @@ pub mod relay_handlers;
 pub mod stream_diagnostics;
 pub mod video_streams;
 pub mod voice_handlers;
+
+// Phase 6 Wave 6E-1 — Role Management, Role Channel API, Reconciliation &
+// Integration Bridge (`RolesAdminExtension` + `RoleIntegrationBridge`).
+pub mod role_admin_ext;
+pub mod role_channel_api;
+pub mod role_integrations;
+pub mod role_management;
+pub mod role_reconcile;
 
 pub use auth_handlers::{
     AUTH_CHALLENGE_TTL, AuthIdentity, INTEGRATION_ONLY_REASON, dedupe_nickname_against,
@@ -292,4 +303,31 @@ pub use file_handlers::{
 pub use files_assets_ext::FilesAssetsExtension;
 pub use link_preview_handlers::{
     MAX_INFLIGHT_PREVIEW_USERS, PreviewInFlightGuard, PreviewInFlightTracker,
+};
+
+// Wave 6E-1 exports
+pub use role_admin_ext::RolesAdminExtension;
+pub use role_channel_api::{
+    ChannelManagerRoleWriter, FileTransferTicket, RoleBanOutcome, RoleChannelWriter,
+    RoleFileTransferOps, build_role_channel_state, role_channel_settings,
+};
+pub use role_integrations::{
+    AuthServiceIntegrationAuth, ChatContentFiltersAdapter, IntegrationAuthenticator,
+    IntegrationFiltersBackend, IntegrationScopeStore, MAX_INTEGRATION_EVENT_BYTES,
+    MAX_INTEGRATION_SNAPSHOT_ITEMS, MediaLimitsBackend, RoleIntegrationBridge, RulesInspectBackend,
+    device_info_from_store, integration_snapshot, project_integration_event,
+};
+pub use role_management::{
+    AvatarReadHook, BanInsertStore, BanPageStore, BulkChatDeleteStore, ComplaintStore,
+    CustomMetadataStore, ExclusivePolicyGuard, FullAuthorityHandle, InMemoryReconcileFn,
+    InMemoryRoleAuthority, IntegrationDeviceStore, PgRoleStore, PolicyCommitFn, PolicyEffectFn,
+    PolicyValidateFn, ROLE_MUTATION_TIMEOUT, ROLE_POLICY_LEASE_TIMEOUT, RoleFuture, RoleGuestStore,
+    RoleMemberStore, RolePolicyAuthority, VoiceDiagnosticsHook, build_access_check,
+    build_role_client_info, build_role_state, can_remove_issued_ban, check_message_role_access,
+    project_audit_entry, role_change_result, role_guest, role_inspection_allowed,
+    send_role_mgmt_error,
+};
+pub use role_reconcile::{
+    ChannelManagerReconciler, MediaFenceRegistry, OwnChannelMoveTracker, RECONCILE_FANOUT_WORKERS,
+    ReconcileMediaHooks, RecordingOwnershipTracker, RoleChannelReconciler, compute_snapshot_digest,
 };

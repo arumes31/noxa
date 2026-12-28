@@ -759,6 +759,15 @@ impl Client {
             .verified_guest_key = key;
     }
 
+    #[must_use]
+    pub fn verified_guest_key(&self) -> String {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .verified_guest_key
+            .clone()
+    }
+
     pub fn set_dm_key_record(&self, record: String) {
         self.state
             .write()
