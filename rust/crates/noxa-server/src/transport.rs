@@ -772,6 +772,22 @@ impl TcpServer {
                     p.release();
                 }
                 auth_deadline = None;
+                // Guests have user_id == 0 and no offline spool. Run post-auth
+                // extension hooks (offline spool replay) strictly AFTER clearing
+                // `auth_deadline` so replay's own timeout governs without tripping
+                // `CONTROL_CLOSE_AUTH_TIMEOUT`.
+                let uid = client.user_id();
+                if uid > 0
+                    && !client.is_closed()
+                    && !client.session_revoked()
+                    && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+                {
+                    ext.on_authenticated(self, &client, uid).await;
+                }
+                if client.is_closed() || client.session_revoked() {
+                    close_reason = Some(CONTROL_CLOSE_LOCAL);
+                    break;
+                }
             }
         }
 

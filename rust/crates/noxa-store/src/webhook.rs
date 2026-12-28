@@ -136,19 +136,51 @@ impl Store {
     /// Constant-time checks a webhook's 32-byte token hash without taking a
     /// row lock.
     pub async fn authenticate_webhook(&self, id: i64, hash: &[u8]) -> Result<bool, Error> {
+        Ok(self.lookup_webhook(id, hash).await?.is_some())
+    }
+
+    /// Constant-time checks a webhook's 32-byte token hash without taking a
+    /// row lock and returns its current identity/rate metadata when valid.
+    pub async fn lookup_webhook(
+        &self,
+        id: i64,
+        hash: &[u8],
+    ) -> Result<Option<WebhookIdentity>, Error> {
         let client = self.get_client("authenticating webhook").await?;
         let row = client
             .query_opt(
-                "SELECT token_hash FROM incoming_webhooks WHERE id = $1",
+                "SELECT h.id, h.channel_id, h.creator_id, u.unique_id, h.name, \
+                        h.token_hash, h.rate_reset, h.rate_count \
+                 FROM incoming_webhooks h JOIN users u ON u.id = h.creator_id \
+                 WHERE h.id = $1",
                 &[&id],
             )
             .await
             .map_err(|e| Error::database("authenticating webhook", e))?;
         let Some(row) = row else {
-            return Ok(false);
+            return Ok(None);
         };
-        let stored: Vec<u8> = row.get(0);
-        Ok(stored.len() == hash.len() && bool::from(stored.ct_eq(hash)))
+        let stored: Vec<u8> = row.get(5);
+        if stored.len() != hash.len() || !bool::from(stored.ct_eq(hash)) {
+            return Ok(None);
+        }
+        let mut reset: OffsetDateTime = row.get(6);
+        let mut count: i32 = row.get(7);
+        let now = OffsetDateTime::now_utc();
+        let window = time::Duration::seconds(WEBHOOK_RATE_WINDOW.as_secs() as i64);
+        if now > reset || reset > now + window {
+            count = 0;
+            reset = now + window;
+        }
+        Ok(Some(WebhookIdentity {
+            id: row.get(0),
+            channel_id: row.get(1),
+            creator_id: row.get(2),
+            creator_uid: row.get(3),
+            name: row.get(4),
+            rate_remaining: (WEBHOOK_RATE_LIMIT - count).max(0),
+            rate_reset: reset,
+        }))
     }
 
     /// Serializes post/revoke and rate consumption on the webhook row, runs
@@ -164,11 +196,31 @@ impl Store {
     where
         F: FnOnce(&WebhookIdentity) -> Result<(String, u32), Error>,
     {
-        let mut client = self.get_client("delivering webhook").await?;
+        self.deliver_webhook_with_rate(id, hash, authorize)
+            .await
+            .map_err(|b| b.0)
+    }
+
+    /// Like [`Self::deliver_webhook`], but also returns the loaded
+    /// [`WebhookIdentity`] alongside rate-limit / authorization errors so HTTP
+    /// callers can always emit `X-RateLimit-*` and `Retry-After` headers.
+    pub async fn deliver_webhook_with_rate<F>(
+        &self,
+        id: i64,
+        hash: &[u8],
+        authorize: F,
+    ) -> Result<(WebhookIdentity, i64, String, u32), Box<(Error, Option<WebhookIdentity>)>>
+    where
+        F: FnOnce(&WebhookIdentity) -> Result<(String, u32), Error>,
+    {
+        let mut client = self
+            .get_client("delivering webhook")
+            .await
+            .map_err(|e| Box::new((e, None)))?;
         let tx = client
             .transaction()
             .await
-            .map_err(|e| Error::database("delivering webhook", e))?;
+            .map_err(|e| Box::new((Error::database("delivering webhook", e), None)))?;
 
         let row_res = tx
             .query_opt(
@@ -185,18 +237,18 @@ impl Store {
             Ok(Some(row)) => row,
             Ok(None) => {
                 let _ = tx.rollback().await;
-                return Err(Error::WebhookDenied);
+                return Err(Box::new((Error::WebhookDenied, None)));
             }
             Err(err) => {
                 let _ = tx.rollback().await;
-                return Err(err);
+                return Err(Box::new((err, None)));
             }
         };
 
         let stored_hash: Vec<u8> = row.get(5);
         if stored_hash.len() != hash.len() || !bool::from(stored_hash.ct_eq(hash)) {
             let _ = tx.rollback().await;
-            return Err(Error::WebhookDenied);
+            return Err(Box::new((Error::WebhookDenied, None)));
         }
 
         let mut reset: OffsetDateTime = row.get(6);
@@ -220,7 +272,7 @@ impl Store {
 
         if count >= WEBHOOK_RATE_LIMIT {
             let _ = tx.rollback().await;
-            return Err(Error::WebhookRate);
+            return Err(Box::new((Error::WebhookRate, Some(hook))));
         }
         hook.rate_remaining = WEBHOOK_RATE_LIMIT - count - 1;
 
@@ -234,7 +286,7 @@ impl Store {
             .map_err(|e| Error::database("updating webhook rate counter", e))
         {
             let _ = tx.rollback().await;
-            return Err(err);
+            return Err(Box::new((err, Some(hook))));
         }
 
         let auth_res = match authorize(&hook) {
@@ -251,9 +303,12 @@ impl Store {
                     .await
                     .map_err(|e| Error::database("committing webhook rate consumption", e))
                 {
-                    return Err(Error::join(Some(err), Some(commit_err)).expect("non-empty join"));
+                    return Err(Box::new((
+                        Error::join(Some(err), Some(commit_err)).expect("non-empty join"),
+                        Some(hook),
+                    )));
                 }
-                return Err(err);
+                return Err(Box::new((err, Some(hook))));
             }
         };
 
@@ -273,13 +328,16 @@ impl Store {
             Ok(r) => r.get(0),
             Err(err) => {
                 let _ = tx.rollback().await;
-                return Err(err);
+                return Err(Box::new((err, Some(hook))));
             }
         };
 
-        tx.commit()
-            .await
-            .map_err(|e| Error::database("committing webhook delivery", e))?;
+        tx.commit().await.map_err(|e| {
+            Box::new((
+                Error::database("committing webhook delivery", e),
+                Some(hook.clone()),
+            ))
+        })?;
         Ok((hook, message_id, body, key_id))
     }
 }

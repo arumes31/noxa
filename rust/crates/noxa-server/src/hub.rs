@@ -273,6 +273,7 @@ struct ClientMutable {
     challenge_nick: String,
     challenge_exp: Option<SystemTime>,
     x25519_key: String,
+    dm_key_record: String,
     verified_guest_key: String,
     auth_signing_key: String,
     auth_key_proven: bool,
@@ -375,6 +376,7 @@ impl Client {
                 challenge_nick: String::new(),
                 challenge_exp: None,
                 x25519_key: String::new(),
+                dm_key_record: String::new(),
                 verified_guest_key: String::new(),
                 auth_signing_key: String::new(),
                 auth_key_proven: false,
@@ -704,11 +706,36 @@ impl Client {
             .verified_guest_key = key;
     }
 
+    pub fn set_dm_key_record(&self, record: String) {
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .dm_key_record = record;
+    }
+
+    #[must_use]
+    pub fn dm_key_record(&self) -> String {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .dm_key_record
+            .clone()
+    }
+
     pub fn set_device_id(&self, id: &str) {
         self.state
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .device_id = id.to_string();
+    }
+
+    #[must_use]
+    pub fn device_id(&self) -> String {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_id
+            .clone()
     }
 
     /// Identifies one device of an account across sessions (`presenceSessionKey`).
@@ -1542,6 +1569,10 @@ impl TcpServer {
             .values()
             .filter(|c| c.is_authed())
             .count()
+    }
+
+    pub(crate) fn upgrade_self(&self) -> Option<Arc<Self>> {
+        self.self_weak.get().and_then(Weak::upgrade)
     }
 
     pub(crate) fn no_live_member_session(&self, user_id: i64) -> bool {
@@ -2628,6 +2659,19 @@ impl TcpServer {
                     return None;
                 }
             }
+            "conversation_typing" | "conversation_read" => {
+                let deliverable = self
+                    .deps
+                    .extension_dispatcher
+                    .as_ref()
+                    .and_then(|ext| ext.allow_event(client, env.kind, env.data_bytes()))
+                    .unwrap_or(false);
+                if !deliverable
+                    || !self.presence_signal_visible(client, evaluator, env.data_bytes())
+                {
+                    return None;
+                }
+            }
             "typing" | "dm_delivered" | "dm_read" => {
                 if !self.presence_signal_visible(client, evaluator, env.data_bytes()) {
                     return None;
@@ -2683,6 +2727,9 @@ impl TcpServer {
 
     /// Performs idempotent post-disconnect cleanup for `client`.
     pub async fn on_disconnect(self: &Arc<Self>, client: &Arc<Client>) {
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.on_disconnect(self, client).await;
+        }
         self.release_handover_slot(client);
         if let Some(handover_cid) = client.drop_handover() {
             self.resume.end_handover(&handover_cid, client);

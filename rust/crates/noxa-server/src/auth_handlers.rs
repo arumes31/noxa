@@ -1439,6 +1439,9 @@ impl TcpServer {
             return Err(DispatchError::Protocol("session revoked".into()));
         }
         // Arm the rules gate after identity and the tree reach the client.
+        // Post-auth extension hooks (such as offline spool replay) run in
+        // `transport.rs` immediately after `auth_deadline` is cleared so slow
+        // spool lookups cannot trip `CONTROL_CLOSE_AUTH_TIMEOUT`.
         self.send_pending_rules(client, id.guest).await;
         if client.is_closed() || client.session_revoked() {
             return Err(DispatchError::Protocol("session revoked".into()));

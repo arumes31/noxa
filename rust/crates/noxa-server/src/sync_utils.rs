@@ -184,8 +184,15 @@ impl SlidingRateLimiter {
 
     /// Returns `true` if `key` may perform one event at `now`.
     pub fn allow(&self, key: &str, now: Instant) -> bool {
+        self.allow_with_retry(key, now).is_ok()
+    }
+
+    /// Returns `Ok(())` if `key` may perform one event at `now`, or
+    /// `Err(retry_after)` indicating the remaining wait until the oldest
+    /// timestamp in the sliding window expires.
+    pub fn allow_with_retry(&self, key: &str, now: Instant) -> Result<(), Duration> {
         if self.max_events == 0 || self.window.is_zero() {
-            return true;
+            return Ok(());
         }
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(key) && map.len() >= SLIDING_LIMITER_MAX_KEYS {
@@ -199,7 +206,7 @@ impl SlidingRateLimiter {
                 !q.is_empty()
             });
             if map.len() >= SLIDING_LIMITER_MAX_KEYS {
-                return false;
+                return Err(self.window);
             }
         }
         let queue = map.entry(key.to_owned()).or_default();
@@ -210,9 +217,16 @@ impl SlidingRateLimiter {
             queue.pop_front();
         }
         if queue.len() >= self.max_events {
-            return false;
+            let retry = queue
+                .front()
+                .map(|&oldest| {
+                    self.window
+                        .saturating_sub(now.saturating_duration_since(oldest))
+                })
+                .unwrap_or(self.window);
+            return Err(retry.max(Duration::from_millis(1)));
         }
         queue.push_back(now);
-        true
+        Ok(())
     }
 }
