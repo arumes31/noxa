@@ -264,58 +264,58 @@ async fn revoke_relay(
             .await;
     };
 
-    let (target_id, target_unique_id, changed) = {
-        let evaluator = match server.require_role_session(actor) {
-            Ok(e) => e,
-            Err(err) => return server.send_role_error(actor, origin, err).await,
-        };
+    let outcome: Result<(String, String, bool), AuthzError> = {
         let _meta = server.role_metadata_mu.lock().await;
-        if actor.session_revoked() {
-            return server
-                .send_role_error(actor, origin, AuthzError::RoleForbidden)
-                .await;
-        }
-        let target_id = if request.session_id.is_empty() {
-            actor.id()
-        } else {
-            request.session_id.clone()
-        };
-        let Some(target) = server.client_by_id(&target_id) else {
-            return server
-                .send_role_error(actor, origin, AuthzError::RoleForbidden)
-                .await;
-        };
-        if !target.is_authed() {
-            return server
-                .send_role_error(actor, origin, AuthzError::RoleForbidden)
-                .await;
-        }
-        if target.unique_id() != actor.unique_id() {
-            let can_kick = evaluator
-                .evaluate(actor.user_id(), 0, &Capability::KICK_MEMBERS)
-                .allowed;
-            let can_manage = evaluator.can_manage_member(actor.user_id(), target.user_id());
-            let can_view_conn = evaluator
-                .evaluate(actor.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
-                .allowed;
-            if !can_kick || !can_manage || !can_view_conn {
-                return server
-                    .send_role_error(actor, origin, AuthzError::RoleForbidden)
-                    .await;
-            }
-        }
-        let target_unique_id = target.unique_id();
-        let mut changed = false;
-        if let Some(state) = server.deps.state.as_ref() {
-            for member in state.list_clients() {
-                if member.client_id == target_id
-                    || (request.all_sessions && member.unique_id == target_unique_id)
-                {
-                    changed = relay.revoke(&member.client_id) || changed;
+        match server.require_role_session(actor) {
+            Err(err) => Err(err),
+            Ok(evaluator) => {
+                let target_id = if request.session_id.is_empty() {
+                    actor.id()
+                } else {
+                    request.session_id.clone()
+                };
+                match server.client_by_id(&target_id) {
+                    None => Err(AuthzError::RoleForbidden),
+                    Some(target) if !target.is_authed() => Err(AuthzError::RoleForbidden),
+                    Some(target) => {
+                        let permitted = if target.unique_id() != actor.unique_id() {
+                            let can_kick = evaluator
+                                .evaluate(actor.user_id(), 0, &Capability::KICK_MEMBERS)
+                                .allowed;
+                            let can_manage =
+                                evaluator.can_manage_member(actor.user_id(), target.user_id());
+                            let can_view_conn = evaluator
+                                .evaluate(actor.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
+                                .allowed;
+                            can_kick && can_manage && can_view_conn
+                        } else {
+                            true
+                        };
+                        if !permitted {
+                            Err(AuthzError::RoleForbidden)
+                        } else {
+                            let target_unique_id = target.unique_id();
+                            let mut changed = false;
+                            if let Some(state) = server.deps.state.as_ref() {
+                                for member in state.list_clients() {
+                                    if member.client_id == target_id
+                                        || (request.all_sessions
+                                            && member.unique_id == target_unique_id)
+                                    {
+                                        changed = relay.revoke(&member.client_id) || changed;
+                                    }
+                                }
+                            }
+                            Ok((target_id, target_unique_id, changed))
+                        }
+                    }
                 }
             }
         }
-        (target_id, target_unique_id, changed)
+    };
+    let (target_id, target_unique_id, changed) = match outcome {
+        Ok(res) => res,
+        Err(err) => return server.send_role_error(actor, origin, err).await,
     };
 
     if changed {

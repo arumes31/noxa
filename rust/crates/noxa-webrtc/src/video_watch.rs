@@ -89,6 +89,7 @@ pub struct PublisherAccess {
     pub subscriber_id: String,
     pub publisher_id: String,
     pub channel_id: i64,
+    pub subscriber_channel_id: i64,
 }
 
 /// Pair `(client_id, slot)` returned by [`VideoWatchManager::video_watch_pairs`].
@@ -307,10 +308,12 @@ impl VideoWatchManager {
             return true;
         };
         let channel_id = self.client_chan.get(publisher).copied().unwrap_or(0);
+        let subscriber_channel_id = self.client_chan.get(subscriber).copied().unwrap_or(0);
         guard(PublisherAccess {
             subscriber_id: subscriber.to_owned(),
             publisher_id: publisher.to_owned(),
             channel_id,
+            subscriber_channel_id,
         })
     }
 

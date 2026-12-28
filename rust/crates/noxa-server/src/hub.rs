@@ -243,6 +243,7 @@ pub(crate) struct OverviewSample {
     pub rtt_observed_at: Option<SystemTime>,
     pub voice_telemetry: Option<VoiceTelemetry>,
     pub voice_telemetry_at: Option<SystemTime>,
+    pub voice_telemetry_mono: Option<Instant>,
     pub voice_telemetry_epoch: u64,
 }
 
@@ -272,6 +273,7 @@ struct ClientMutable {
     rtt_known: bool,
     voice_telemetry: Option<VoiceTelemetry>,
     voice_telemetry_at: Option<SystemTime>,
+    voice_telemetry_mono: Option<Instant>,
     voice_telemetry_epoch: u64,
     challenge: Option<Vec<u8>>,
     challenge_uid: String,
@@ -379,6 +381,7 @@ impl Client {
                 rtt_known: false,
                 voice_telemetry: None,
                 voice_telemetry_at: None,
+                voice_telemetry_mono: None,
                 voice_telemetry_epoch: 0,
                 challenge: None,
                 challenge_uid: String::new(),
@@ -584,6 +587,7 @@ impl Client {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.voice_telemetry = Some(report);
         st.voice_telemetry_at = Some(at);
+        st.voice_telemetry_mono = Some(Instant::now());
         st.voice_telemetry_epoch = channel_epoch;
     }
 
@@ -606,6 +610,7 @@ impl Client {
             rtt_observed_at: st.rtt_observed_at,
             voice_telemetry: st.voice_telemetry.clone(),
             voice_telemetry_at: st.voice_telemetry_at,
+            voice_telemetry_mono: st.voice_telemetry_mono,
             voice_telemetry_epoch: st.voice_telemetry_epoch,
         }
     }
@@ -2397,6 +2402,18 @@ impl TcpServer {
                 if *close_rx.borrow() {
                     return;
                 }
+                if let Some(srv) = weak.upgrade()
+                    && let Some(ext) = srv.deps.extension_dispatcher.as_ref()
+                {
+                    match ext.intercept_broadcast(&srv, &client, &payload).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(_) => {
+                            client.close_connection();
+                            return;
+                        }
+                    }
+                }
                 if !role_mode {
                     // Legacy / no-authority mode: deliver every queued event in order without
                     // coalescing or discarding consecutive structural events.
@@ -2504,7 +2521,10 @@ impl TcpServer {
                 return true;
             }
         };
-        let Some(frame) = self.role_broadcast_frame(client, payload, &evaluator) else {
+        let Some(frame) = self
+            .role_broadcast_frame_async(client, payload, &evaluator)
+            .await
+        else {
             return true;
         };
         let ceiling = if metadata {
@@ -2831,6 +2851,61 @@ impl TcpServer {
                     return None;
                 }
             }
+            "whisper" => {
+                #[derive(Deserialize)]
+                struct WhisperData<'a> {
+                    #[serde(default)]
+                    channel_id: i64,
+                    #[serde(default)]
+                    from_client_id: &'a str,
+                    #[serde(default)]
+                    speaking: bool,
+                }
+                let ev = serde_json::from_str::<WhisperData>(env.data_str()).ok()?;
+                let sender = self.client_by_id(ev.from_client_id)?;
+                if ev.channel_id <= 0 {
+                    return None;
+                }
+                let sm = self.deps.state.as_ref()?;
+                let source = sm.get_client(ev.from_client_id)?;
+                if source.channel_id != ev.channel_id {
+                    return None;
+                }
+                let target = sm.get_client(&cid)?;
+                if target.channel_id <= 0
+                    || !evaluator
+                        .evaluate(client.user_id(), target.channel_id, &Capability::CONNECT)
+                        .allowed
+                    || !evaluator
+                        .evaluate(
+                            client.user_id(),
+                            source.channel_id,
+                            &Capability::VIEW_CHANNEL,
+                        )
+                        .allowed
+                    || !evaluator
+                        .evaluate(sender.user_id(), source.channel_id, &Capability::WHISPER)
+                        .allowed
+                    || !evaluator
+                        .evaluate(sender.user_id(), target.channel_id, &Capability::WHISPER)
+                        .allowed
+                {
+                    return None;
+                }
+                if ev.speaking
+                    && (source.server_muted || target.server_deafened || !source.is_speaking)
+                {
+                    return None;
+                }
+                if sm.presence_hidden(&source)
+                    && source.unique_id != client.unique_id()
+                    && !evaluator
+                        .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
+                        .allowed
+                {
+                    return None;
+                }
+            }
             "channel_icon_changed" => {
                 #[derive(Deserialize)]
                 struct ChannelEv {
@@ -2883,6 +2958,31 @@ impl TcpServer {
         ))
     }
 
+    /// Async wrapper around [`Self::role_broadcast_frame`] that also delegates
+    /// extension-owned role events (such as `private_call_signal`,
+    /// `stream_watch_started`, and `stream_upload_changed`) to
+    /// `deps.extension_dispatcher`.
+    async fn role_broadcast_frame_async(
+        &self,
+        client: &Client,
+        payload: &[u8],
+        evaluator: &RoleEvaluator,
+    ) -> Option<Frame> {
+        if let Some(frame) = self.role_broadcast_frame(client, payload, evaluator) {
+            return Some(frame);
+        }
+        let ext = self.deps.extension_dispatcher.as_ref()?;
+        let env = serde_json::from_slice::<EnvelopeHeader>(payload).ok()?;
+        if ext
+            .filter_role_event(self, client, env.kind, env.data_bytes(), evaluator)
+            .await
+            == Some(true)
+        {
+            return Some(Frame::new(MSG_EVENT.raw(), payload.to_vec()));
+        }
+        None
+    }
+
     /// Writes a role-filtered broadcast payload directly to `client` (used for
     /// pending shutdown/announcement events right after login).
     pub async fn write_role_broadcast(
@@ -2894,7 +2994,10 @@ impl TcpServer {
             let evaluator = self
                 .require_role_session(client)
                 .map_err(|e| DispatchError::Protocol(e.to_string()))?;
-            let Some(frame) = self.role_broadcast_frame(client, payload, &evaluator) else {
+            let Some(frame) = self
+                .role_broadcast_frame_async(client, payload, &evaluator)
+                .await
+            else {
                 return Ok(());
             };
             frame
@@ -2913,9 +3016,6 @@ impl TcpServer {
 
     /// Performs idempotent post-disconnect cleanup for `client`.
     pub async fn on_disconnect(self: &Arc<Self>, client: &Arc<Client>) {
-        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
-            ext.on_disconnect(self, client).await;
-        }
         self.release_handover_slot(client);
         if let Some(handover_cid) = client.drop_handover() {
             self.resume.end_handover(&handover_cid, client);
@@ -3052,6 +3152,9 @@ impl TcpServer {
 
         if already_cleaned {
             return;
+        }
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.on_disconnect(self, client).await;
         }
         if !kept {
             self.resume.revoke(client);

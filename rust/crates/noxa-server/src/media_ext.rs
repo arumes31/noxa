@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use noxa_authorization::RoleEvaluator;
 use noxa_netproto::{
-    CAPABILITY_AUDIO_STATE, CAPABILITY_MANAGED_RELAY, CAPABILITY_MEDIA_E2EE,
+    AuthResponse, CAPABILITY_AUDIO_STATE, CAPABILITY_MANAGED_RELAY, CAPABILITY_MEDIA_E2EE,
     CAPABILITY_NATIVE_MEDIA_PEER, CAPABILITY_STREAM_CODEC, CAPABILITY_STREAM_CODEC_REFRESH,
     CAPABILITY_STREAM_DIAGNOSTICS, CAPABILITY_STREAM_HEVC, CAPABILITY_STREAM_RECEIVER_RECOVERY,
     CAPABILITY_STREAM_SOURCE_QUALITY, CAPABILITY_STREAM_VIDEO_QUALITY, CAPABILITY_VOICE_TELEMETRY,
@@ -19,10 +20,14 @@ use noxa_netproto::{
 use crate::deps::ExtensionDispatcher;
 use crate::hub::{Client, DispatchError, TcpServer};
 use crate::media_e2ee::{MediaE2eeConfig, MediaSeats, RecordingNoticeManager};
-use crate::media_limits::{MediaLimitsCommitter, MediaLimitsManager};
-use crate::private_calls::{PrivateCallStore, PrivateCallsManager, PushNotifyHook};
+use crate::media_limits::{MEDIA_LIMITS_NOTIFICATION, MediaLimitsCommitter, MediaLimitsManager};
+use crate::private_calls::{
+    EVENT_PRIVATE_CALL_SIGNAL, PrivateCallStore, PrivateCallsManager, PushNotifyHook,
+};
 use crate::relay_handlers::{RelayState, handle_relay};
-use crate::video_streams::handle_video_stream_control;
+use crate::video_streams::{
+    EVENT_STREAM_UPLOAD_CHANGED, EVENT_STREAM_WATCH_STARTED, handle_video_stream_control,
+};
 use crate::voice_handlers::{
     ChannelLifecycleBackend, MediaRecorderBackend, MediaVoiceBackend, VoiceState,
     handle_audio_state_set, handle_ice_candidate, handle_position_update, handle_priority_speaker,
@@ -410,7 +415,9 @@ impl ExtensionDispatcher for MediaExtension {
                 caps.push(CAPABILITY_STREAM_CODEC);
             }
             if voice.supports_hevc() {
-                caps.push(CAPABILITY_STREAM_HEVC);
+                if !self.e2ee.required() {
+                    caps.push(CAPABILITY_STREAM_HEVC);
+                }
                 caps.push(CAPABILITY_STREAM_CODEC_REFRESH);
             }
             if voice.supports_receiver_recovery() {
@@ -419,8 +426,6 @@ impl ExtensionDispatcher for MediaExtension {
             if voice.supports_native_peer() {
                 caps.push(CAPABILITY_NATIVE_MEDIA_PEER);
             }
-        } else if server.deps.voice.is_some() {
-            caps.push(CAPABILITY_STREAM_VIDEO_QUALITY);
         }
         if self.e2ee.available(server) {
             caps.push(CAPABILITY_MEDIA_E2EE);
@@ -429,6 +434,91 @@ impl ExtensionDispatcher for MediaExtension {
             caps.push(CAPABILITY_MANAGED_RELAY);
         }
         caps
+    }
+
+    async fn intercept_broadcast(
+        &self,
+        server: &TcpServer,
+        client: &Arc<Client>,
+        payload: &[u8],
+    ) -> Result<bool, DispatchError> {
+        if payload == MEDIA_LIMITS_NOTIFICATION.as_bytes() {
+            self.media_limits
+                .write_current_media_limits(server, client)
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn write_auth_response(
+        &self,
+        server: &TcpServer,
+        client: &Arc<Client>,
+        resp: &mut AuthResponse,
+    ) -> Result<bool, DispatchError> {
+        self.media_limits
+            .write_authentication_response_mut(server, client, resp)
+            .await?;
+        Ok(true)
+    }
+
+    async fn filter_role_event(
+        &self,
+        server: &TcpServer,
+        client: &Client,
+        kind: &str,
+        data: &[u8],
+        _evaluator: &RoleEvaluator,
+    ) -> Option<bool> {
+        match kind {
+            EVENT_PRIVATE_CALL_SIGNAL => Some(
+                self.private_calls
+                    .allow_call_signal(server, client, data)
+                    .await,
+            ),
+            EVENT_STREAM_WATCH_STARTED | EVENT_STREAM_UPLOAD_CHANGED => {
+                #[derive(serde::Deserialize)]
+                struct StreamHint {
+                    #[serde(default)]
+                    publisher_id: String,
+                    #[serde(default)]
+                    slot: String,
+                    #[serde(default)]
+                    generation: serde_json::Value,
+                }
+                let Ok(ev) = serde_json::from_slice::<StreamHint>(data) else {
+                    return Some(false);
+                };
+                let generation = match &ev.generation {
+                    serde_json::Value::String(s) => s.parse::<u64>().ok(),
+                    serde_json::Value::Number(n) => n.as_u64(),
+                    _ => None,
+                };
+                let Some(generation) = generation else {
+                    return Some(false);
+                };
+                let cid = client.id();
+                if ev.publisher_id != cid {
+                    return Some(false);
+                }
+                let Some(voice) = self.voice.as_ref() else {
+                    return Some(false);
+                };
+                let current = voice.video_publications(&cid).into_iter().any(|stream| {
+                    stream.publisher_id == cid
+                        && stream.slot == ev.slot
+                        && stream.generation == generation
+                        && (kind != EVENT_STREAM_UPLOAD_CHANGED || stream.quality_mode == "source")
+                });
+                Some(current)
+            }
+            _ => None,
+        }
+    }
+
+    async fn on_disconnect(&self, server: &Arc<TcpServer>, client: &Arc<Client>) {
+        self.on_client_disconnect(server, &client.id()).await;
     }
 }
 
@@ -750,6 +840,7 @@ mod tests {
             subscriber_id: "c-admin".to_string(),
             publisher_id: "c-pub".to_string(),
             channel_id: 1,
+            subscriber_channel_id: 1,
         }));
         // Invisible publisher hidden from non-admin member, visible to admin.
         state.set_status("c-pub", "invisible", "");
@@ -764,17 +855,22 @@ mod tests {
             subscriber_id: "c-admin".to_string(),
             publisher_id: "c-pub".to_string(),
             channel_id: 1,
+            subscriber_channel_id: 1,
         }));
         state.set_status("c-pub", "online", "");
 
         // Operator streams endpoint returns enriched publisher & viewer metadata.
+        let empty_hdrs = HashMap::new();
         let op = handle_stream_operator_diagnostics_http(
             &server,
             Some(diag_voice.as_ref()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
             "GET",
             "publisher_id=c-pub",
+            &empty_hdrs,
         );
         assert_eq!(op.status, 200);
+        assert_eq!(op.cache_control, "no-store");
         let op_text = String::from_utf8(op.body).unwrap();
         assert!(op_text.contains("Publisher"));
         assert!(op_text.contains("Admin"));
@@ -783,9 +879,16 @@ mod tests {
         let rq = format!(
             "publisher_id=c-pub&slot=screen&generation=1&ssrc=3003&route_token={token_hex}"
         );
-        let r_ok =
-            handle_stream_route_diagnostics_http(&server, Some(diag_voice.as_ref()), "GET", &rq);
+        let r_ok = handle_stream_route_diagnostics_http(
+            &server,
+            Some(diag_voice.as_ref()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "GET",
+            &rq,
+            &empty_hdrs,
+        );
         assert_eq!(r_ok.status, 200);
+        assert_eq!(r_ok.cache_control, "no-store");
 
         // Timing diagnostics POST with explicit diagnostic header returns 200 on loopback.
         let tq = format!("{rq}&peer_id=peer-1&ingress_started_at=100");
@@ -825,11 +928,14 @@ mod tests {
             &server,
             ext.voice_state(),
             Some(diag_voice.as_ref()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
             "GET",
             "c-pub",
             "",
+            &empty_hdrs,
         );
         assert_eq!(v_ok.status, 200);
+        assert_eq!(v_ok.cache_control, "no-store");
         assert!(String::from_utf8(v_ok.body).unwrap().contains("Publisher"));
 
         // Relay revoke: member cannot revoke admin, admin can revoke member, rate limit applies.

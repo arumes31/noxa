@@ -472,10 +472,17 @@ impl MediaSeats {
     }
 
     /// Ends the channel voice of dead sessions whose seat was replaced.
-    pub fn end_replaced_voice(server: &TcpServer, ids: &[String]) {
+    pub fn end_replaced_voice(
+        server: &TcpServer,
+        voice: Option<&dyn crate::voice_handlers::MediaVoiceBackend>,
+        ids: &[String],
+    ) {
         for id in ids {
-            if let Some(voice) = server.deps.voice.as_ref() {
-                let _ = voice.close_peer(id);
+            if let Some(v) = voice {
+                v.close_peer(id);
+            }
+            if let Some(v) = server.deps.voice.as_ref() {
+                let _ = v.close_peer(id);
             }
             if let Some(state) = server.deps.state.as_ref()
                 && state.set_media_device(id, "")
@@ -496,6 +503,7 @@ impl MediaSeats {
         &self,
         e2ee: &MediaE2eeConfig,
         server: &TcpServer,
+        voice: Option<&dyn crate::voice_handlers::MediaVoiceBackend>,
         client: &Client,
         channel: i64,
     ) -> Option<SeatUndo> {
@@ -513,7 +521,7 @@ impl MediaSeats {
             MEDIA_E2EE_MAX_VOICE,
             Some(&live),
         )?;
-        Self::end_replaced_voice(server, &replaced);
+        Self::end_replaced_voice(server, voice, &replaced);
         Some(undo)
     }
 
@@ -522,10 +530,15 @@ impl MediaSeats {
         &self,
         e2ee: &MediaE2eeConfig,
         server: &TcpServer,
+        voice: Option<&dyn crate::voice_handlers::MediaVoiceBackend>,
         client_id: &str,
         channel: i64,
     ) -> Result<SeatUndo, MediaE2eeChannelFull> {
         if !e2ee.required() {
+            return Ok(SeatUndo::noop());
+        }
+        if channel <= 0 {
+            self.park(client_id);
             return Ok(SeatUndo::noop());
         }
         let fallback = server.deps.state.as_ref().and_then(|st| {
@@ -555,7 +568,7 @@ impl MediaSeats {
         ) else {
             return Err(MediaE2eeChannelFull);
         };
-        Self::end_replaced_voice(server, &replaced);
+        Self::end_replaced_voice(server, voice, &replaced);
         Ok(undo)
     }
 }

@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use noxa_auth::{LoginFailureLimiter, LoginFailureLimiterConfig};
+use noxa_authorization::RoleEvaluator;
 use noxa_netproto::{
-    CAPABILITY_CONVERSATION_ACTIVITY, Frame, MSG_CHANNEL_ACCESS_PREVIEW,
+    AuthResponse, CAPABILITY_CONVERSATION_ACTIVITY, Frame, MSG_CHANNEL_ACCESS_PREVIEW,
     MSG_CHANNEL_INVITE_REQUEST, MSG_CHAT_DELETE, MSG_CHAT_DELIVERED, MSG_CHAT_EDIT,
     MSG_CHAT_FILTER_GET, MSG_CHAT_FILTER_SET, MSG_CHAT_HISTORY, MSG_CHAT_KEY_REQUEST, MSG_CHAT_PIN,
     MSG_CHAT_PINS, MSG_CHAT_REACT, MSG_CHAT_READ, MSG_CHAT_SEND, MSG_CONVERSATION_REQUEST,
@@ -311,7 +312,7 @@ impl ExtensionDispatcher for ChatContentExtension {
         self.deliver_spooled(server, client, user_id).await;
     }
 
-    async fn on_disconnect(&self, _server: &TcpServer, client: &Arc<Client>) {
+    async fn on_disconnect(&self, _server: &Arc<TcpServer>, client: &Arc<Client>) {
         self.forget_spool_waits(client);
     }
 }
@@ -372,13 +373,60 @@ impl ExtensionDispatcher for CompositeExtensionDispatcher {
         None
     }
 
+    async fn intercept_broadcast(
+        &self,
+        server: &TcpServer,
+        client: &Arc<Client>,
+        payload: &[u8],
+    ) -> Result<bool, DispatchError> {
+        for ext in &self.extensions {
+            if ext.intercept_broadcast(server, client, payload).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn write_auth_response(
+        &self,
+        server: &TcpServer,
+        client: &Arc<Client>,
+        resp: &mut AuthResponse,
+    ) -> Result<bool, DispatchError> {
+        for ext in &self.extensions {
+            if ext.write_auth_response(server, client, resp).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn filter_role_event(
+        &self,
+        server: &TcpServer,
+        client: &Client,
+        kind: &str,
+        data: &[u8],
+        evaluator: &RoleEvaluator,
+    ) -> Option<bool> {
+        for ext in &self.extensions {
+            if let Some(decision) = ext
+                .filter_role_event(server, client, kind, data, evaluator)
+                .await
+            {
+                return Some(decision);
+            }
+        }
+        None
+    }
+
     async fn on_authenticated(&self, server: &TcpServer, client: &Arc<Client>, user_id: i64) {
         for ext in &self.extensions {
             ext.on_authenticated(server, client, user_id).await;
         }
     }
 
-    async fn on_disconnect(&self, server: &TcpServer, client: &Arc<Client>) {
+    async fn on_disconnect(&self, server: &Arc<TcpServer>, client: &Arc<Client>) {
         for ext in &self.extensions {
             ext.on_disconnect(server, client).await;
         }

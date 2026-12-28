@@ -21,7 +21,7 @@ use noxa_broadcast::Broadcaster;
 use noxa_channels::ChannelManager;
 use noxa_chatcrypto::KekRing;
 use noxa_metrics::Sink as MetricsSink;
-use noxa_netproto::{ChannelKey, ConversationMember, Frame, IceServer, MessageType};
+use noxa_netproto::{AuthResponse, ChannelKey, ConversationMember, Frame, IceServer, MessageType};
 use noxa_olmdir::{Bundle as OlmBundle, Reset as OlmReset};
 use noxa_recorder::Recorder as ChannelMediaRecorder;
 use noxa_rules::Pending as RulesPending;
@@ -2082,14 +2082,54 @@ pub trait ExtensionDispatcher: Send + Sync {
         None
     }
 
+    /// Intercepts an internal queued broadcast marker before legacy or
+    /// role-mode framing (e.g. `MEDIA_LIMITS_NOTIFICATION`). Returns `Ok(true)`
+    /// if handled, `Ok(false)` to continue normal delivery, or `Err(...)` to
+    /// close the client connection.
+    async fn intercept_broadcast(
+        &self,
+        _server: &TcpServer,
+        _client: &Arc<Client>,
+        _payload: &[u8],
+    ) -> Result<bool, crate::hub::DispatchError> {
+        Ok(false)
+    }
+
+    /// Writes `AuthResponse` when the extension needs to stamp extension-owned
+    /// fields (e.g. `media_limits` / `media_limits_revision`) and arm post-auth
+    /// delivery tracking. Returns `Ok(true)` if written, or `Ok(false)` to fall
+    /// back to `TcpServer::write_message`.
+    async fn write_auth_response(
+        &self,
+        _server: &TcpServer,
+        _client: &Arc<Client>,
+        _resp: &mut AuthResponse,
+    ) -> Result<bool, crate::hub::DispatchError> {
+        Ok(false)
+    }
+
+    /// Evaluates whether an extension-owned role-mode broadcast event may be
+    /// delivered to `client` under `evaluator`. Returns `Some(true)` to allow,
+    /// `Some(false)` to drop, or `None` if this extension does not own `kind`.
+    async fn filter_role_event(
+        &self,
+        _server: &TcpServer,
+        _client: &Client,
+        _kind: &str,
+        _data: &[u8],
+        _evaluator: &RoleEvaluator,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Invoked after a non-guest session finishes authentication (or session
     /// resume) outside any policy lease, allowing extensions to replay offline
     /// spooled messages.
     async fn on_authenticated(&self, _server: &TcpServer, _client: &Arc<Client>, _user_id: i64) {}
 
-    /// Invoked during disconnect cleanup so extensions can detach session-bound
-    /// state such as awaited offline spool receipts.
-    async fn on_disconnect(&self, _server: &TcpServer, _client: &Arc<Client>) {}
+    /// Cleans up extension-owned per-client state on disconnect (e.g. awaited
+    /// offline spool receipts, media seats, voice/relay/private-call state).
+    async fn on_disconnect(&self, _server: &Arc<TcpServer>, _client: &Arc<Client>) {}
 }
 
 /// Server password verifier callback type.

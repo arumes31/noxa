@@ -220,7 +220,7 @@ pub use media_limits::{
 };
 pub use private_calls::{
     CallPushNotice, ERR_CALL_KEY_UNAVAILABLE, EVENT_PRIVATE_CALL, EVENT_PRIVATE_CALL_SIGNAL,
-    MAX_CALL_SIGNAL_BYTES, MAX_LIVE_PRIVATE_CALLS, MIN_CALL_SIGNAL_RAW_BYTES,
+    GroupCallBuilderFn, MAX_CALL_SIGNAL_BYTES, MAX_LIVE_PRIVATE_CALLS, MIN_CALL_SIGNAL_RAW_BYTES,
     PRIVATE_CALL_RETIRE_DELAY, PRIVATE_CALL_RING_TIMEOUT, PgPrivateCallStore, PrivateCallStore,
     PrivateCallsManager, PushNotifyHook, is_valid_uuid, new_uuid_v4, project_call,
 };
@@ -242,7 +242,7 @@ pub use video_streams::{
     publish_video_with_mode, visible_stream_viewers, watch_video_with_codecs,
 };
 pub use voice_handlers::{
-    ChannelLifecycleBackend, EVENT_AUDIO_STATE_CHANGED, EVENT_POSITION,
+    ChannelLifecycleBackend, ChannelLifecycleStartFn, EVENT_AUDIO_STATE_CHANGED, EVENT_POSITION,
     EVENT_PRIORITY_SPEAKER_CHANGED, EVENT_SCREENSHARE_CHANGED, EVENT_SPEAKING_CHANGED,
     EVENT_VOICE_QUEUE_CHANGED, EVENT_WHISPER, MAX_VOICE_DIAGNOSTICS_CLIENTS,
     MAX_VOICE_HISTORY_POINTS, MediaRecorderBackend, MediaVoiceBackend,

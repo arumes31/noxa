@@ -1643,10 +1643,12 @@ impl Router {
         }
         if let Some(ref guard) = st.publisher_guard {
             let channel_id = st.client_chan.get(publisher_id).copied().unwrap_or(0);
+            let subscriber_channel_id = st.client_chan.get(subscriber_id).copied().unwrap_or(0);
             if !guard(PublisherAccess {
                 subscriber_id: subscriber_id.to_owned(),
                 publisher_id: publisher_id.to_owned(),
                 channel_id,
+                subscriber_channel_id,
             }) {
                 return false;
             }
@@ -2766,6 +2768,48 @@ impl Router {
                 &target.publisher,
                 &target.slot,
                 rid,
+                KeyframeRequestReason::QualityChange,
+                false,
+            );
+        }
+        Ok(())
+    }
+
+    /// Sets a subscriber's quality preference for one watched video stream
+    /// (`video_quality.go:SetStreamVideoQuality`).
+    pub fn set_stream_video_quality(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
+        quality: &str,
+    ) -> Result<(), String> {
+        if quality_to_rid(quality).is_none() && quality != "default" {
+            return Err(VideoWatchError::InvalidQuality(quality.to_owned()).to_string());
+        }
+        if (slot != SLOT_CAM && slot != SLOT_SCREEN) || generation == 0 || session == 0 {
+            return Err(VideoWatchError::WatchStaleOrUnavailable.to_string());
+        }
+        let keyframe_rid = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let channel = st.client_chan.get(subscriber).copied().unwrap_or(0);
+            if channel <= 0
+                || channel != st.client_chan.get(publisher).copied().unwrap_or(0)
+                || !self.publisher_allowed_locked(&st, subscriber, publisher)
+            {
+                return Err(VideoWatchError::WatchStaleOrUnavailable.to_string());
+            }
+            let mut wm = self.watch_mgr.write().unwrap_or_else(|e| e.into_inner());
+            wm.set_stream_video_quality(subscriber, publisher, slot, generation, session, quality)
+                .map_err(|e| e.to_string())?
+        };
+        if let Some(rid) = keyframe_rid {
+            self.request_keyframe_with_reason(
+                publisher,
+                slot,
+                &rid,
                 KeyframeRequestReason::QualityChange,
                 false,
             );

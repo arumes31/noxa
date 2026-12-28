@@ -280,10 +280,10 @@ impl MediaLimitsManager {
             "video_max_height".to_string(),
             limits.video_max_height.to_string(),
         );
-        let bounds = VideoBounds {
-            width: limits.video_max_width as i32,
-            height: limits.video_max_height as i32,
-        };
+        let width = i32::try_from(limits.video_max_width).map_err(|_| MediaLimitsError::Invalid)?;
+        let height =
+            i32::try_from(limits.video_max_height).map_err(|_| MediaLimitsError::Invalid)?;
+        let bounds = VideoBounds { width, height };
         let persist: PersistMediaLimitsFn = Box::new(move || {
             Box::pin(async move { settings.set_server_settings(&values, 0).await })
         });
@@ -393,6 +393,18 @@ impl MediaLimitsManager {
         client: &Client,
         mut response: AuthResponse,
     ) -> Result<(), DispatchError> {
+        self.write_authentication_response_mut(server, client, &mut response)
+            .await
+    }
+
+    /// Mutable variant of [`Self::write_authentication_response`] used by
+    /// `ExtensionDispatcher::write_auth_response`.
+    pub async fn write_authentication_response_mut(
+        &self,
+        server: &TcpServer,
+        client: &Client,
+        response: &mut AuthResponse,
+    ) -> Result<(), DispatchError> {
         let deadline = Instant::now() + METADATA_WRITE_CEILING;
         let Some(_guard) = client.wmu.lock_timeout(METADATA_WRITE_CEILING).await else {
             client.close_connection();
@@ -402,7 +414,7 @@ impl MediaLimitsManager {
         let limits = self.snapshot(server);
         response.media_limits = Some(limits.limits);
         response.media_limits_revision = limits.revision;
-        let frame = encode(MSG_AUTH_RESPONSE, &response)
+        let frame = encode(MSG_AUTH_RESPONSE, response)
             .map_err(|e| DispatchError::Protocol(e.to_string()))?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -448,8 +460,16 @@ impl MediaLimitsManager {
 
     pub fn mark_ready(&self, client_id: &str, ready: bool) {
         let mut map = self.deliveries.lock().unwrap_or_else(|e| e.into_inner());
+        if !ready {
+            if let Some(mut entry) = map.remove(client_id)
+                && let Some(abort) = entry.timer_abort.take()
+            {
+                abort.abort();
+            }
+            return;
+        }
         let entry = map.entry(client_id.to_string()).or_default();
-        entry.ready = ready;
+        entry.ready = true;
     }
 
     /// Marks `client` as awaiting delivery of `revision` and arms an expiry

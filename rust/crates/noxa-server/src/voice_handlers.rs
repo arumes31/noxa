@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +45,7 @@ use crate::media_e2ee::{
     MediaE2eeConfig, MediaSeats, RecordingNoticeManager, acknowledge_media_control,
     media_e2ee_error,
 };
-use crate::stream_diagnostics::DiagnosticHttpResponse;
+use crate::stream_diagnostics::{DiagnosticHttpResponse, is_direct_loopback};
 
 // --- Broadcast Event Constants ---
 
@@ -493,14 +495,14 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
     fn set_stream_video_quality(
         &self,
         subscriber: &str,
-        _publisher: &str,
-        _slot: &str,
-        _generation: u64,
-        _session: u64,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
         quality: &str,
     ) -> Result<(), String> {
-        // Fallback to global quality when per-stream router method is not exposed.
-        self.voice.set_video_quality(subscriber, quality)
+        self.voice
+            .set_stream_video_quality(subscriber, publisher, slot, generation, session, quality)
     }
 
     fn set_publisher_guard(&self, guard: Option<PublisherGuardFn>) {
@@ -573,6 +575,18 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
         true
     }
 
+    fn publish_video_with_codecs(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        active: bool,
+        mode: &str,
+        codecs: &[&str],
+    ) -> Result<u64, String> {
+        self.publish_video_with_formats(publisher, slot, generation, active, mode, codecs, 0, 0)
+    }
+
     fn supports_hevc(&self) -> bool {
         true
     }
@@ -617,6 +631,22 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
                 subscriber, publisher, slot, generation, revision, session, active,
             )
             .map_err(|e| e.to_string())
+    }
+
+    fn watch_video_with_codecs(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        revision: u64,
+        session: u64,
+        active: bool,
+        codecs: &[&str],
+    ) -> Result<bool, String> {
+        self.watch_video_with_formats(
+            subscriber, publisher, slot, generation, revision, session, active, codecs, 0,
+        )
     }
 
     fn watch_video_with_formats(
@@ -710,19 +740,42 @@ pub trait MediaRecorderBackend: Send + Sync {
     fn stop(&self, channel_id: i64) -> Result<(), BackendError>;
 }
 
+/// Async recording start operation executed under [`ChannelLifecycleBackend::with_channel_lifecycle`].
+pub type ChannelLifecycleStartFn = Box<
+    dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<StartedRecording, BackendError>> + Send>>
+        + Send,
+>;
+
 /// Channel existence / lifecycle lock hook (`WithChannelLifecycle` in `voice.go`).
 #[async_trait]
 pub trait ChannelLifecycleBackend: Send + Sync {
-    /// Checks whether `channel_id` currently exists and executes `f` serialized
-    /// against channel deletion. Returns `Err(ChannelNotFound)` if absent.
+    /// Checks whether `channel_id` currently exists.
     async fn channel_exists(&self, channel_id: i64) -> bool;
+
+    /// Executes `op` serialized against channel deletion. Returns
+    /// `Err(BackendError::NotFound)` if the channel does not exist.
+    async fn with_channel_lifecycle(
+        &self,
+        channel_id: i64,
+        op: ChannelLifecycleStartFn,
+    ) -> Result<StartedRecording, BackendError> {
+        if !self.channel_exists(channel_id).await {
+            return Err(BackendError::NotFound);
+        }
+        let started = op().await?;
+        if !self.channel_exists(channel_id).await {
+            return Err(BackendError::NotFound);
+        }
+        Ok(started)
+    }
 }
 
 // --- Role Channel Lease Helpers (role_media_controls.go + role_publishers.go) ---
 
 /// Acquires `role_metadata_mu` and either shared (`read_only`) or exclusive
-/// `client.role_action_mu`, validates channel membership & `capability` (when
-/// `active` is true), and executes `effect`.
+/// `client.role_action_mu`, refreshes the `RoleEvaluator` under the locks,
+/// validates channel membership & `capability` (when `active` is true), and
+/// executes `effect`. Drops both locks before writing slow role errors.
 pub async fn with_role_channel_lease<F, Fut>(
     server: &TcpServer,
     client: &Client,
@@ -736,50 +789,56 @@ where
     F: FnOnce(Option<RoleEvaluator>, i64) -> Fut,
     Fut: Future<Output = Result<(), DispatchError>>,
 {
-    let evaluator = if server.deps.authority.is_some() {
-        match server.require_role_session(client) {
-            Ok(e) => Some(e),
-            Err(err) => return server.send_role_error(client, origin, err).await,
-        }
+    let _meta = server.role_metadata_mu.lock().await;
+    let _action_read = if read_only {
+        Some(client.read_role_action().await)
     } else {
         None
     };
-
-    let _meta = server.role_metadata_mu.lock().await;
-    let _read_guard;
-    let _write_guard;
-    if read_only {
-        _read_guard = client.read_role_action().await;
+    let _action_write = if read_only {
+        None
     } else {
-        _write_guard = client.lock_role_action().await;
-    }
+        Some(client.lock_role_action().await)
+    };
 
-    let Some(state) = server.deps.state.as_ref() else {
-        return server
-            .send_role_error(client, origin, AuthzError::Unavailable(None))
-            .await;
-    };
-    let Some((channel_id, _)) = state.client_channel_state(&client.id()) else {
-        return server
-            .send_role_error(client, origin, AuthzError::RoleForbidden)
-            .await;
-    };
-    if active {
-        if channel_id <= 0 || client.rules_blocked() {
-            return server
-                .send_role_error(client, origin, AuthzError::RoleForbidden)
-                .await;
+    let check: Result<(Option<RoleEvaluator>, i64), AuthzError> = (|| {
+        let evaluator = if server.deps.authority.is_some() {
+            Some(server.require_role_session(client)?)
+        } else {
+            None
+        };
+        let state = server
+            .deps
+            .state
+            .as_ref()
+            .ok_or(AuthzError::Unavailable(None))?;
+        let (channel_id, _) = state
+            .client_channel_state(&client.id())
+            .ok_or(AuthzError::RoleForbidden)?;
+        if active {
+            if channel_id <= 0 || client.rules_blocked() {
+                return Err(AuthzError::RoleForbidden);
+            }
+            if let Some(ref eval) = evaluator
+                && !eval
+                    .evaluate(client.user_id(), channel_id, capability)
+                    .allowed
+            {
+                return Err(AuthzError::RoleForbidden);
+            }
         }
-        if let Some(ref eval) = evaluator
-            && !eval
-                .evaluate(client.user_id(), channel_id, capability)
-                .allowed
-        {
-            return server
-                .send_role_error(client, origin, AuthzError::RoleForbidden)
-                .await;
+        Ok((evaluator, channel_id))
+    })();
+
+    let (evaluator, channel_id) = match check {
+        Ok(ok) => ok,
+        Err(err) => {
+            drop(_action_write);
+            drop(_action_read);
+            drop(_meta);
+            return server.send_role_error(client, origin, err).await;
         }
-    }
+    };
     effect(evaluator, channel_id).await
 }
 
@@ -824,7 +883,6 @@ pub async fn write_voice_signal<T: WireEncode>(
 struct RoleMediaIdentity {
     user_id: i64,
     unique_id: String,
-    channel_id: i64,
     invisible: bool,
     blocked: bool,
 }
@@ -854,7 +912,6 @@ pub fn refresh_role_publishers(
             RoleMediaIdentity {
                 user_id: client.user_id(),
                 unique_id: client.unique_id(),
-                channel_id: member.channel_id,
                 invisible: state.presence_hidden(&member),
                 blocked: client.rules_blocked(),
             },
@@ -871,7 +928,11 @@ pub fn refresh_role_publishers(
         let Some(receiver) = identities.get(&pair.subscriber_id) else {
             return false;
         };
-        if sender.blocked || receiver.blocked || pair.channel_id <= 0 || receiver.channel_id <= 0 {
+        if sender.blocked
+            || receiver.blocked
+            || pair.channel_id <= 0
+            || pair.subscriber_channel_id <= 0
+        {
             return false;
         }
         let allowed = |uid: i64, ch: i64, cap: &Capability| -> bool {
@@ -887,7 +948,11 @@ pub fn refresh_role_publishers(
             res
         };
         if !allowed(sender.user_id, pair.channel_id, &Capability::CONNECT)
-            || !allowed(receiver.user_id, receiver.channel_id, &Capability::CONNECT)
+            || !allowed(
+                receiver.user_id,
+                pair.subscriber_channel_id,
+                &Capability::CONNECT,
+            )
             || !allowed(receiver.user_id, pair.channel_id, &Capability::VIEW_CHANNEL)
         {
             return false;
@@ -898,9 +963,13 @@ pub fn refresh_role_publishers(
         {
             return false;
         }
-        pair.channel_id == receiver.channel_id
+        pair.channel_id == pair.subscriber_channel_id
             || (allowed(sender.user_id, pair.channel_id, &Capability::WHISPER)
-                && allowed(sender.user_id, receiver.channel_id, &Capability::WHISPER))
+                && allowed(
+                    sender.user_id,
+                    pair.subscriber_channel_id,
+                    &Capability::WHISPER,
+                ))
     });
     voice.set_publisher_guard(Some(guard_fn));
 }
@@ -1527,32 +1596,31 @@ fn correlate_voice_diagnostics(server: &TcpServer, result: &mut VoiceDiagnostics
 /// Evaluates an HTTP GET request for `/debug/voice`
 /// (`VoiceDiagnosticsHandler` in `voice_diagnostics.go`).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn handle_voice_diagnostics_http(
     server: &TcpServer,
     voice_state: &VoiceState,
     voice: Option<&dyn MediaVoiceBackend>,
+    remote_ip: IpAddr,
     method: &str,
     client_id_filter: &str,
     nickname_filter: &str,
+    headers: &HashMap<String, String>,
 ) -> DiagnosticHttpResponse {
-    if method != "GET" {
-        return DiagnosticHttpResponse {
-            status: 405,
-            content_type: "text/plain; charset=utf-8",
-            allow: Some("GET"),
-            body: Vec::new(),
-        };
+    if !is_direct_loopback(remote_ip, headers) {
+        return DiagnosticHttpResponse::error(403, "local operator only");
     }
+    if method != "GET" {
+        return DiagnosticHttpResponse::method_not_allowed("GET");
+    }
+    let has_ctrl = |s: &str| s.chars().any(|c| matches!(c, '\0' | '\r' | '\n' | '\t'));
     if client_id_filter.len() > 80
         || nickname_filter.len() > 128
+        || has_ctrl(client_id_filter)
+        || has_ctrl(nickname_filter)
         || (!client_id_filter.is_empty() && !nickname_filter.is_empty())
     {
-        return DiagnosticHttpResponse {
-            status: 400,
-            content_type: "text/plain; charset=utf-8",
-            allow: None,
-            body: b"invalid diagnostic filter".to_vec(),
-        };
+        return DiagnosticHttpResponse::error(400, "invalid diagnostic filter");
     }
     let clients: Vec<Arc<Client>> = if !client_id_filter.is_empty() {
         server.client_by_id(client_id_filter).into_iter().collect()
@@ -1582,12 +1650,7 @@ pub fn handle_voice_diagnostics_http(
         results.push(diag);
     }
     if (!client_id_filter.is_empty() || !nickname_filter.is_empty()) && results.is_empty() {
-        return DiagnosticHttpResponse {
-            status: 404,
-            content_type: "text/plain; charset=utf-8",
-            allow: None,
-            body: b"client not found".to_vec(),
-        };
+        return DiagnosticHttpResponse::error(404, "client not found");
     }
 
     // Encode each `VoiceDiagnostics` using its canonical wire JSON encoder.
@@ -1600,16 +1663,12 @@ pub fn handle_voice_diagnostics_http(
             items.push(val);
         }
     }
-    let body = serde_json::to_vec(&serde_json::json!({
+    match serde_json::to_vec(&serde_json::json!({
         "clients": items,
         "truncated": truncated,
-    }))
-    .unwrap_or_default();
-    DiagnosticHttpResponse {
-        status: 200,
-        content_type: "application/json",
-        allow: None,
-        body,
+    })) {
+        Ok(body) => DiagnosticHttpResponse::json_bytes(body),
+        Err(_) => DiagnosticHttpResponse::error(503, "voice diagnostics unavailable"),
     }
 }
 
@@ -1668,9 +1727,16 @@ pub async fn handle_webrtc_offer(
         true,
         false,
         |evaluator, channel_id| async move {
-            let Some(undo) = seats.take_media_seat(e2ee, server, client, channel_id) else {
+            if let Some(reason) = e2ee.offer_rejection(server, client, &msg) {
                 return server
-                    .send_error_for(
+                    .send_metadata_error_for(client, origin, ERR_CODE_PERMISSION_DENIED, &reason)
+                    .await;
+            }
+            let Some(undo) =
+                seats.take_media_seat(e2ee, server, Some(voice.as_ref()), client, channel_id)
+            else {
+                return server
+                    .send_metadata_error_for(
                         client,
                         origin,
                         ERR_CODE_PERMISSION_DENIED,
@@ -1813,6 +1879,11 @@ async fn handle_native_offer(
         true,
         false,
         |_eval, _channel_id| async move {
+            if let Some(reason) = e2ee.offer_rejection(server, client, &msg) {
+                return server
+                    .send_metadata_error_for(client, origin, ERR_CODE_PERMISSION_DENIED, &reason)
+                    .await;
+            }
             let mut slots = HashMap::with_capacity(msg.tracks.len());
             for t in &msg.tracks {
                 if !t.track_id.is_empty() {
@@ -2116,10 +2187,11 @@ pub async fn handle_whisper_set(
                     .send_role_error(client, origin, AuthzError::Unavailable(None))
                     .await;
             };
+            let all_clients = server.all_clients();
             let mut client_ids = Vec::with_capacity(msg.unique_ids.len());
             for uid in &msg.unique_ids {
                 let mut picked: Option<Arc<Client>> = None;
-                for target in server.all_clients() {
+                for target in &all_clients {
                     if !target.is_authed() || target.unique_id() != *uid || target.rules_blocked() {
                         continue;
                     }
@@ -2148,7 +2220,7 @@ pub async fn handle_whisper_set(
                             continue;
                         }
                     }
-                    picked = Some(target);
+                    picked = Some(Arc::clone(target));
                     break;
                 }
                 let Some(target) = picked else {
@@ -2531,20 +2603,25 @@ pub async fn handle_recording_control(
             .await;
     }
 
+    let rec_guard = recordings.lock_handle().lock().await;
     let evaluator =
         match server.require_role_access(client, msg.channel_id, &Capability::RECORD_CHANNEL) {
             Ok(e) => e,
-            Err(err) => return server.send_role_error(client, origin, err).await,
+            Err(err) => {
+                drop(rec_guard);
+                return server.send_role_error(client, origin, err).await;
+            }
         };
     if msg.channel_id <= 0 || client.user_id() <= 0 || client.rules_blocked() {
+        drop(rec_guard);
         return server
             .send_role_error(client, origin, AuthzError::RoleForbidden)
             .await;
     }
-    let _rec_guard = recordings.lock_handle().lock().await;
     match msg.action.as_str() {
         "start" => {
             if e2ee.required() {
+                drop(rec_guard);
                 return server
                     .send_error_for(
                         client,
@@ -2557,13 +2634,38 @@ pub async fn handle_recording_control(
                     )
                     .await;
             }
-            if let Some(lc) = channel_lifecycle {
-                if !lc.channel_exists(msg.channel_id).await {
-                    return server
-                        .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
-                        .await;
+            let started = if let Some(lc) = channel_lifecycle {
+                let rec = Arc::clone(recorder);
+                let ch = msg.channel_id;
+                match lc
+                    .with_channel_lifecycle(
+                        ch,
+                        Box::new(move || Box::pin(async move { rec.start(ch).await })),
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(BackendError::NotFound) => {
+                        let _ = recorder.stop(msg.channel_id);
+                        drop(rec_guard);
+                        return server
+                            .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
+                            .await;
+                    }
+                    Err(_) => {
+                        drop(rec_guard);
+                        return server
+                            .send_error_for(
+                                client,
+                                origin,
+                                ERR_CODE_UNAVAILABLE,
+                                "recording start failed",
+                            )
+                            .await;
+                    }
                 }
             } else if server.deps.channels.is_none() {
+                drop(rec_guard);
                 return server
                     .send_error_for(
                         client,
@@ -2579,21 +2681,44 @@ pub async fn handle_recording_control(
                 .and_then(|s| s.get_channel(msg.channel_id))
                 .is_none()
             {
+                drop(rec_guard);
                 return server
                     .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
                     .await;
-            }
-            let started = match recorder.start(msg.channel_id).await {
-                Ok(s) => s,
-                Err(_) => {
-                    return server
-                        .send_error_for(
-                            client,
-                            origin,
-                            ERR_CODE_UNAVAILABLE,
-                            "recording start failed",
-                        )
-                        .await;
+            } else {
+                match recorder.start(msg.channel_id).await {
+                    Ok(s) => {
+                        if server
+                            .deps
+                            .state
+                            .as_ref()
+                            .and_then(|s| s.get_channel(msg.channel_id))
+                            .is_none()
+                        {
+                            let _ = recorder.stop(msg.channel_id);
+                            drop(rec_guard);
+                            return server
+                                .send_error_for(
+                                    client,
+                                    origin,
+                                    ERR_CODE_NOT_FOUND,
+                                    "channel not found",
+                                )
+                                .await;
+                        }
+                        s
+                    }
+                    Err(_) => {
+                        drop(rec_guard);
+                        return server
+                            .send_error_for(
+                                client,
+                                origin,
+                                ERR_CODE_UNAVAILABLE,
+                                "recording start failed",
+                            )
+                            .await;
+                    }
                 }
             };
             recordings
@@ -2613,11 +2738,13 @@ pub async fn handle_recording_control(
                 && owner != client.user_id()
                 && !evaluator.can_manage_member(client.user_id(), owner)
             {
+                drop(rec_guard);
                 return server
                     .send_role_error(client, origin, AuthzError::RoleForbidden)
                     .await;
             }
             if recorder.stop(msg.channel_id).is_err() {
+                drop(rec_guard);
                 return server
                     .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "recording stop failed")
                     .await;
@@ -2633,6 +2760,7 @@ pub async fn handle_recording_control(
             Ok(())
         }
         other => {
+            drop(rec_guard);
             server
                 .send_error_for(
                     client,
@@ -2670,13 +2798,15 @@ pub async fn handle_audio_state_set(
             )
             .await;
     };
+    let _meta = server.role_metadata_mu.lock().await;
+    let _action = client.lock_role_action().await;
     if server.deps.authority.is_some()
         && let Err(err) = server.require_role_session(client)
     {
+        drop(_action);
+        drop(_meta);
         return server.send_role_error(client, origin, err).await;
     }
-    let _meta = server.role_metadata_mu.lock().await;
-    let _action = client.lock_role_action().await;
     let muted = msg.muted || msg.deafened;
     let (changed, ok) = state.set_audio_state(&client.id(), muted, msg.deafened);
     if !ok {
@@ -2764,9 +2894,8 @@ pub async fn handle_voice_telemetry(
             let sample = client.overview_sample();
             if sample.voice_telemetry_epoch == member.channel_epoch
                 && sample
-                    .voice_telemetry_at
-                    .and_then(|at| at.elapsed().ok())
-                    .is_some_and(|e| e < VOICE_TELEMETRY_MIN_INTERVAL)
+                    .voice_telemetry_mono
+                    .is_some_and(|at| at.elapsed() < VOICE_TELEMETRY_MIN_INTERVAL)
             {
                 return Ok(());
             }
@@ -2809,12 +2938,14 @@ pub async fn handle_voice_queue(
             .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "state unavailable")
             .await;
     };
+    let _meta = server.role_metadata_mu.lock().await;
     let evaluator = match server.require_role_session(client) {
         Ok(e) => e,
-        Err(err) => return server.send_role_error(client, origin, err).await,
+        Err(err) => {
+            drop(_meta);
+            return server.send_role_error(client, origin, err).await;
+        }
     };
-
-    let _meta = server.role_metadata_mu.lock().await;
     let cid = client.id();
     let uid = client.unique_id();
     let Some(self_member) = state.get_client(&cid) else {
@@ -2952,34 +3083,40 @@ pub async fn handle_voice_queue(
         }
     }
 
-    if moderating && let Some(audit) = server.deps.audit.as_ref() {
-        let detail = format!("action={}", request.action);
-        audit
-            .audit_scoped(
-                &uid,
-                "voice_queue_moderated",
-                &target,
-                &detail,
-                &[request.channel_id],
-            )
-            .await;
-    }
-
     // A moderation acknowledgement must not disclose an invisible next speaker.
     if request.action == "next" || request.action == "clear" {
         chosen.clear();
     }
-    server
+    let reply_action = request.action.clone();
+    let reply_res = server
         .write_metadata_reply(
             client,
             MSG_VOICE_QUEUE_RESULT,
             &VoiceQueueResult {
                 channel_id: request.channel_id,
-                action: request.action,
+                action: reply_action,
                 client_id: chosen,
             },
         )
-        .await
+        .await;
+    drop(_meta);
+
+    if moderating && let Some(audit) = server.deps.audit.as_ref() {
+        let detail = format!("action={}", request.action);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            audit.audit_scoped(
+                &uid,
+                "voice_queue_moderated",
+                &target,
+                &detail,
+                &[request.channel_id],
+            ),
+        )
+        .await;
+    }
+
+    reply_res
 }
 
 /// Reports whether the voice queue state of `channel_id`'s members is identical

@@ -41,33 +41,37 @@ pub const MAX_STREAM_TIMING_QUERY_BYTES: usize = 768;
 pub struct DiagnosticHttpResponse {
     pub status: u16,
     pub content_type: &'static str,
+    pub cache_control: &'static str,
     pub allow: Option<&'static str>,
     pub body: Vec<u8>,
 }
 
 impl DiagnosticHttpResponse {
-    fn error(status: u16, msg: &str) -> Self {
+    pub(crate) fn error(status: u16, msg: &str) -> Self {
         Self {
             status,
             content_type: "text/plain; charset=utf-8",
+            cache_control: "no-store",
             allow: None,
             body: msg.as_bytes().to_vec(),
         }
     }
 
-    fn method_not_allowed(allow: &'static str) -> Self {
+    pub(crate) fn method_not_allowed(allow: &'static str) -> Self {
         Self {
             status: 405,
             content_type: "text/plain; charset=utf-8",
+            cache_control: "no-store",
             allow: Some(allow),
             body: Vec::new(),
         }
     }
 
-    fn json_bytes(body: Vec<u8>) -> Self {
+    pub(crate) fn json_bytes(body: Vec<u8>) -> Self {
         Self {
             status: 200,
             content_type: "application/json",
+            cache_control: "no-store",
             allow: None,
             body,
         }
@@ -367,9 +371,14 @@ pub fn enrich_stream_operator_snapshot(
 pub fn handle_stream_operator_diagnostics_http(
     server: &TcpServer,
     voice: Option<&dyn MediaVoiceBackend>,
+    remote_ip: IpAddr,
     method: &str,
     raw_query: &str,
+    headers: &HashMap<String, String>,
 ) -> DiagnosticHttpResponse {
+    if !is_direct_loopback(remote_ip, headers) {
+        return DiagnosticHttpResponse::error(403, "local operator only");
+    }
     if method != "GET" {
         return DiagnosticHttpResponse::method_not_allowed("GET");
     }
@@ -401,7 +410,7 @@ pub async fn log_stream_status(
     interval: Duration,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    if server.deps.state.is_none() {
+    if interval.is_zero() || server.deps.state.is_none() {
         return;
     }
     let mut ticker = tokio::time::interval(interval);
@@ -455,7 +464,11 @@ pub fn stream_route_query(raw: &str) -> Option<StreamRouteRequest> {
         return None;
     }
     let values = parse_query_strict(raw)?;
-    for (key, items) in &values {
+    stream_route_from_values(&values)
+}
+
+fn stream_route_from_values(values: &HashMap<String, Vec<String>>) -> Option<StreamRouteRequest> {
+    for (key, items) in values {
         if items.len() != 1
             || !matches!(
                 key.as_str(),
@@ -514,9 +527,14 @@ pub fn stream_route_query(raw: &str) -> Option<StreamRouteRequest> {
 pub fn handle_stream_route_diagnostics_http(
     server: &TcpServer,
     voice: Option<&dyn MediaVoiceBackend>,
+    remote_ip: IpAddr,
     method: &str,
     raw_query: &str,
+    headers: &HashMap<String, String>,
 ) -> DiagnosticHttpResponse {
+    if !is_direct_loopback(remote_ip, headers) {
+        return DiagnosticHttpResponse::error(403, "local operator only");
+    }
     if method != "GET" {
         return DiagnosticHttpResponse::method_not_allowed("GET");
     }
@@ -590,15 +608,7 @@ pub fn stream_timing_query(raw: &str) -> Option<StreamTimingRequest> {
     if ingress_started_at <= 0 || ingress_started_at.to_string() != *stamp_str {
         return None;
     }
-    // Re-serialize remaining keys and delegate to `stream_route_query`.
-    let mut remaining_parts = Vec::with_capacity(values.len());
-    for (k, vs) in &values {
-        if vs.len() != 1 {
-            return None;
-        }
-        remaining_parts.push(format!("{k}={}", vs[0]));
-    }
-    let route = stream_route_query(&remaining_parts.join("&"))?;
+    let route = stream_route_from_values(&values)?;
     if route.route_token.is_empty() {
         return None;
     }
