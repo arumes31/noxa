@@ -1718,12 +1718,15 @@ name = "noxa-client"
 version = "0.7.1"
 dependencies = [
  "base64 0.23.1",
+ "blake2",
  "cap-std",
+ "crypto_secretbox",
  "getrandom 0.4.4",
  "hex",
  "image",
  "noxa-admission",
  "noxa-auth",
+ "noxa-deviceproof",
  "noxa-devicetrust",
  "noxa-e2ee",
  "noxa-e2ee-durable",
@@ -1732,12 +1735,15 @@ dependencies = [
  "noxa-netproto",
  "noxa-olmdir",
  "noxa-tlscert",
+ "salsa20",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "time",
  "tracing",
+ "url",
+ "x25519-dalek",
  "zeroize",
 ]
 

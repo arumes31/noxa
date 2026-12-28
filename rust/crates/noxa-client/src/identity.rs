@@ -138,14 +138,23 @@ impl Identity {
         Ok(())
     }
 
-    /// Decodes the identity's 32-byte X25519 `(public, private)` pair.
-    pub fn x25519(&self) -> Result<([u8; 32], [u8; 32]), String> {
+    /// Decodes only the identity's 32-byte X25519 public key without decoding
+    /// the private key.
+    pub fn x25519_public(&self) -> Result<[u8; 32], String> {
         let pub_raw = BASE64_STD
             .decode(self.x25519_public.as_bytes())
             .map_err(|_| "invalid x25519 public key in identity".to_string())?;
         if pub_raw.len() != 32 {
             return Err("invalid x25519 public key in identity".to_string());
         }
+        let mut pub_arr = [0u8; 32];
+        pub_arr.copy_from_slice(&pub_raw);
+        Ok(pub_arr)
+    }
+
+    /// Decodes the identity's 32-byte X25519 `(public, private)` pair.
+    pub fn x25519(&self) -> Result<([u8; 32], [u8; 32]), String> {
+        let pub_arr = self.x25519_public()?;
         let priv_raw = Zeroizing::new(
             BASE64_STD
                 .decode(self.x25519_private.as_bytes())
@@ -154,9 +163,7 @@ impl Identity {
         if priv_raw.len() != 32 {
             return Err("invalid x25519 private key in identity".to_string());
         }
-        let mut pub_arr = [0u8; 32];
         let mut priv_arr = [0u8; 32];
-        pub_arr.copy_from_slice(&pub_raw);
         priv_arr.copy_from_slice(&priv_raw);
         Ok((pub_arr, priv_arr))
     }
