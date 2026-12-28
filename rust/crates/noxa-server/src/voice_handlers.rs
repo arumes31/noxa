@@ -29,8 +29,8 @@ use noxa_netproto::{
 };
 use noxa_state::Client as StateClient;
 use noxa_webrtc::{
-    CanTalkFn, CanVideoFn, LocalCandidateCallback, OnSpeakingFn, PeerError, PublisherAccess,
-    PublisherGuardFn, SLOT_SCREEN, StreamRouteDiagnostics, StreamRouteRequest,
+    CanTalkFn, CanVideoFn, LocalCandidateCallback, OfferSenderFn, OnSpeakingFn, PeerError,
+    PublisherAccess, PublisherGuardFn, SLOT_SCREEN, StreamRouteDiagnostics, StreamRouteRequest,
     StreamTimingDiagnostics, StreamTimingRequest, VideoPublication, Voice as WebRtcVoice,
     native_peer_id, now_time, unix_milli,
 };
@@ -220,6 +220,8 @@ pub trait MediaVoiceBackend: Send + Sync {
     fn set_handlers(&self, _can_talk: Option<CanTalkFn>, _on_speaking: Option<OnSpeakingFn>) {}
 
     fn set_video_handlers(&self, _can_video: Option<CanVideoFn>) {}
+
+    fn set_offer_sender(&self, _sender: Option<OfferSenderFn>) {}
 
     fn close_peer(&self, client_id: &str);
 
@@ -520,6 +522,10 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
 
     fn set_video_handlers(&self, can_video: Option<CanVideoFn>) {
         self.voice.set_video_handlers(can_video);
+    }
+
+    fn set_offer_sender(&self, sender: Option<OfferSenderFn>) {
+        self.voice.set_offer_sender(sender);
     }
 
     fn close_peer(&self, client_id: &str) {
@@ -970,20 +976,83 @@ pub fn refresh_role_publishers(
     }
 
     type EvalCache = RwLock<HashMap<(i64, i64, String), bool>>;
+    let srv_weak = server.self_arc().as_ref().map(Arc::downgrade);
     let eval = evaluator.clone();
     let cache: Arc<EvalCache> = Arc::new(RwLock::new(HashMap::new()));
     let guard_fn: PublisherGuardFn = Arc::new(move |pair: PublisherAccess| {
+        if pair.channel_id <= 0 || pair.subscriber_channel_id <= 0 {
+            return false;
+        }
+        // When backed by a live `Arc<TcpServer>`, consult current presence
+        // (invisible/status changes), rules_blocked/revocation, and live policy
+        // evaluator so visibility or policy changes take effect immediately
+        // without waiting for another signaling offer.
+        if let Some(srv) = srv_weak.as_ref().and_then(|w| w.upgrade()) {
+            let Some(sm) = srv.deps.state.as_ref() else {
+                return false;
+            };
+            let (Some(s_cli), Some(s_mem)) = (
+                srv.client_by_id(&pair.publisher_id),
+                sm.get_client(&pair.publisher_id),
+            ) else {
+                return false;
+            };
+            let (Some(r_cli), Some(_r_mem)) = (
+                srv.client_by_id(&pair.subscriber_id),
+                sm.get_client(&pair.subscriber_id),
+            ) else {
+                return false;
+            };
+            if !s_cli.is_authed()
+                || !r_cli.is_authed()
+                || s_cli.rules_blocked()
+                || r_cli.rules_blocked()
+            {
+                return false;
+            }
+            let live_eval = match srv.try_role_evaluator() {
+                Ok(e) => e,
+                Err(AuthzError::Busy) => eval.clone(),
+                Err(_) => return false,
+            };
+            let s_uid = s_cli.user_id();
+            let r_uid = r_cli.user_id();
+            if !live_eval
+                .evaluate(s_uid, pair.channel_id, &Capability::CONNECT)
+                .allowed
+                || !live_eval
+                    .evaluate(r_uid, pair.subscriber_channel_id, &Capability::CONNECT)
+                    .allowed
+                || !live_eval
+                    .evaluate(r_uid, pair.channel_id, &Capability::VIEW_CHANNEL)
+                    .allowed
+            {
+                return false;
+            }
+            if sm.presence_hidden(&s_mem)
+                && s_cli.unique_id() != r_cli.unique_id()
+                && !live_eval
+                    .evaluate(r_uid, 0, &Capability::VIEW_CONNECTION_INFO)
+                    .allowed
+            {
+                return false;
+            }
+            return pair.channel_id == pair.subscriber_channel_id
+                || (live_eval
+                    .evaluate(s_uid, pair.channel_id, &Capability::WHISPER)
+                    .allowed
+                    && live_eval
+                        .evaluate(s_uid, pair.subscriber_channel_id, &Capability::WHISPER)
+                        .allowed);
+        }
+
         let Some(sender) = identities.get(&pair.publisher_id) else {
             return false;
         };
         let Some(receiver) = identities.get(&pair.subscriber_id) else {
             return false;
         };
-        if sender.blocked
-            || receiver.blocked
-            || pair.channel_id <= 0
-            || pair.subscriber_channel_id <= 0
-        {
+        if sender.blocked || receiver.blocked {
             return false;
         }
         let allowed = |uid: i64, ch: i64, cap: &Capability| -> bool {

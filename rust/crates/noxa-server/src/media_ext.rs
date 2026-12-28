@@ -34,6 +34,7 @@ use crate::voice_handlers::{
     handle_audio_state_set, handle_ice_candidate, handle_position_update, handle_priority_speaker,
     handle_recording_control, handle_screen_share, handle_video_quality, handle_voice_queue,
     handle_voice_telemetry, handle_webrtc_answer, handle_webrtc_offer, handle_whisper_set,
+    refresh_role_publishers, write_voice_signal,
 };
 
 /// Builder / configuration for [`MediaExtension`].
@@ -168,8 +169,52 @@ impl MediaExtension {
                 .is_some_and(|srv| vs_video.can_publish_video(&srv, cid))
         });
 
+        let srv_offer = Arc::downgrade(server);
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        let offer_sender: noxa_webrtc::OfferSenderFn =
+            Arc::new(move |cid: &str, sdp: &str| -> Result<(), String> {
+                let Some(srv) = srv_offer.upgrade() else {
+                    return Err("server shut down".to_string());
+                };
+                let Some(client) = srv.client_by_id(cid) else {
+                    return Err("client disconnected".to_string());
+                };
+                if !client.is_authed() || client.is_closed() {
+                    return Err("client unavailable".to_string());
+                }
+                let handle = tokio::runtime::Handle::try_current()
+                    .ok()
+                    .or_else(|| rt_handle.clone())
+                    .ok_or_else(|| "async runtime unavailable".to_string())?;
+                let offer = noxa_netproto::WebRTCOffer {
+                    sdp: sdp.to_string(),
+                    ..Default::default()
+                };
+                handle.spawn(async move {
+                    if let Err(err) =
+                        write_voice_signal(&srv, &client, MSG_WEBRTC_OFFER, &offer).await
+                    {
+                        tracing::debug!(
+                            client_id = %client.id(),
+                            error = %err,
+                            "renegotiation offer write failed"
+                        );
+                    }
+                });
+                Ok(())
+            });
+
         voice.set_handlers(Some(can_talk), Some(on_speaking));
         voice.set_video_handlers(Some(can_video));
+        voice.set_offer_sender(Some(offer_sender));
+        if let Ok(eval) = server.role_evaluator() {
+            refresh_role_publishers(
+                server,
+                voice.as_ref(),
+                &self.voice_state.publisher_guard_mu,
+                &eval,
+            );
+        }
     }
 
     #[must_use]

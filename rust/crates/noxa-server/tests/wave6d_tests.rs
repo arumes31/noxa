@@ -229,6 +229,7 @@ struct MockVoiceState {
     timing_diag: Option<StreamTimingDiagnostics>,
     timing_actions: Vec<String>,
     publisher_guard: Option<PublisherGuardFn>,
+    offer_sender: Option<noxa_webrtc::OfferSenderFn>,
     supports_native: bool,
     supports_source: bool,
     supports_codec: bool,
@@ -430,6 +431,10 @@ impl MediaVoiceBackend for MockVoice {
 
     fn supports_hevc(&self) -> bool {
         self.st.lock().unwrap().supports_hevc
+    }
+
+    fn set_offer_sender(&self, sender: Option<noxa_webrtc::OfferSenderFn>) {
+        self.st.lock().unwrap().offer_sender = sender;
     }
 
     fn publish_video_with_formats(
@@ -5100,4 +5105,166 @@ async fn cr_gh_minors_seat_undo_token_unicode_filter_delivered_rev_and_shutdown_
         "TcpServer::shutdown must signal RecordingNoticeManager shutdown and emit recording_cleanup_incomplete audit"
     );
     h.abort();
+}
+
+#[tokio::test]
+async fn codex_p1_offer_sender_live_visibility_guard_and_signed_dm_key_private_call() {
+    use noxa_server::WebRtcMediaVoiceBackend;
+
+    let engine = noxa_webrtc::Engine::new_with_network(
+        &[],
+        false,
+        noxa_webrtc::NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("engine");
+    let router = noxa_webrtc::Router::new();
+    let webrtc_voice = noxa_webrtc::Voice::new(Arc::clone(&engine), Arc::clone(&router));
+    let voice_backend = Arc::new(WebRtcMediaVoiceBackend::new(Arc::clone(&webrtc_voice)));
+
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Lobby"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let call_store = MemCallStore::new();
+    let auth = MapAuthBackend::new(vec![
+        (1, "uid-alice", "Alice", "pw"),
+        (3, "uid-bob", "Bob", "pw"),
+    ]);
+    let authority = Arc::new(StaticRoleAuthority::new(full_role_policy(1, 2, 3)));
+    let mut builder = MediaExtension::builder();
+    builder.voice = Some(Arc::clone(&voice_backend) as Arc<dyn MediaVoiceBackend>);
+    builder.private_call_store = Some(Arc::clone(&call_store) as Arc<dyn PrivateCallStore>);
+    let ext = builder.build();
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc.clone()),
+            authority: Some(authority),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+    ext.install_voice_handlers(&server);
+
+    let (alice, mut alice_cli, _, h_a) =
+        login_external_client(&server, &state, "Alice", "pw", 1).await;
+    let (bob, mut bob_cli, _, h_b) = login_external_client(&server, &state, "Bob", "pw", 1).await;
+    let alice_id = alice.id();
+    let bob_id = bob.id();
+
+    // 1. Codex P1 #2: Live publisher guard immediately reflects visibility changes
+    // on the real noxa-webrtc Router (Alice toggling invisible hides her publication
+    // and denies watch_video for non-admin Bob without waiting for another offer).
+    router.join_channel(1, &alice_id);
+    router.join_channel(1, &bob_id);
+    let pub_gen = router
+        .publish_video(&alice_id, SLOT_SCREEN, 0, true)
+        .expect("publish video");
+    let watch_sess = router.video_watch_session(&bob_id);
+    assert_eq!(
+        router.video_publications(&bob_id).len(),
+        1,
+        "visible publisher must be visible to same-channel subscriber"
+    );
+    assert!(
+        router
+            .watch_video(
+                &bob_id,
+                &alice_id,
+                SLOT_SCREEN,
+                pub_gen,
+                1,
+                watch_sess,
+                true
+            )
+            .is_ok()
+    );
+    state.set_status(&alice_id, "invisible", "");
+    assert!(
+        router.video_publications(&bob_id).is_empty(),
+        "live publisher guard must immediately hide invisible publisher from non-admin viewer"
+    );
+    assert!(
+        router
+            .watch_video(
+                &bob_id,
+                &alice_id,
+                SLOT_SCREEN,
+                pub_gen,
+                2,
+                watch_sess,
+                true
+            )
+            .is_err(),
+        "live publisher guard must immediately block watch_video when publisher turns invisible"
+    );
+    state.set_status(&alice_id, "online", "");
+
+    // 2. Codex P1 #3: Private calls use Client::dm_key_record() (populated by e2e_handlers.rs).
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
+    let mut priv64 = [0u8; 64];
+    priv64[..32].copy_from_slice(&signing.to_bytes());
+    priv64[32..].copy_from_slice(signing.verifying_key().as_bytes());
+    let enc_kp = noxa_e2ee::generate_x25519().unwrap();
+    let enc32: [u8; 32] = enc_kp.public.as_slice().try_into().unwrap();
+    let signed_alice = noxa_e2ee::sign_key_record("uid-alice", &enc32, &priv64).unwrap();
+    alice.set_dm_key_record(signed_alice.clone());
+
+    let start_frame = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "start".to_string(),
+            target: "uid-bob".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut alice_cli, &start_frame)
+        .await
+        .unwrap();
+    let start_res: CallResult = loop {
+        let f = read_next_frame(&mut alice_cli).await;
+        if f.msg_type == noxa_netproto::MSG_CALL_RESULT.raw() {
+            break decode(Some(&f)).unwrap();
+        }
+    };
+    let call = start_res.call.unwrap();
+    assert_eq!(
+        call.participant("uid-alice").unwrap().public_key,
+        signed_alice,
+        "private call must bind authenticated session's signed DM key record from Client"
+    );
+
+    // 3. Codex P1 #1: MediaExtension::install_voice_handlers installs OfferSenderFn
+    // and invoking it delivers MSG_WEBRTC_OFFER with the renegotiation SDP to the peer.
+    let mock_voice = MockVoice::new();
+    let mut mock_builder = MediaExtension::builder();
+    mock_builder.voice = Some(Arc::clone(&mock_voice) as Arc<dyn MediaVoiceBackend>);
+    let mock_ext = mock_builder.build();
+    mock_ext.install_voice_handlers(&server);
+    let sender = mock_voice
+        .st
+        .lock()
+        .unwrap()
+        .offer_sender
+        .clone()
+        .expect("install_voice_handlers must install offer_sender");
+    assert!(sender("nonexistent-client", "v=0\r\n").is_err());
+    sender(&bob_id, "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n").expect("offer sender succeeds");
+    let offer_frame = loop {
+        let f = read_next_frame(&mut bob_cli).await;
+        if f.msg_type == MSG_WEBRTC_OFFER.raw() {
+            break f;
+        }
+    };
+    let wire_offer: WebRTCOffer = decode(Some(&offer_frame)).unwrap();
+    assert_eq!(wire_offer.sdp, "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n");
+
+    h_a.abort();
+    h_b.abort();
 }

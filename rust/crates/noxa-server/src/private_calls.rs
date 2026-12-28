@@ -327,12 +327,19 @@ impl PrivateCallsManager {
     }
 
     /// Returns the sender's published DM encryption key (`senderDMKey`).
+    /// Prefers the authenticated session's signed key record on `Client` (set
+    /// by `e2e_handlers.rs`), falling back to `dm_key_records` and canonical
+    /// raw state key.
     #[must_use]
     pub fn sender_dm_key(&self, server: &TcpServer, client: &Client) -> Option<String> {
         let state = server.deps.state.as_ref()?;
         let current = state.get_client(&client.id())?;
         if current.unique_id != client.unique_id() {
             return None;
+        }
+        let client_rec = client.dm_key_record();
+        if !client_rec.is_empty() {
+            return Some(client_rec);
         }
         if let Some(rec) = self
             .dm_key_records
@@ -936,17 +943,22 @@ impl PrivateCallsManager {
                             };
                             if sessions.len() == 1 && !phones {
                                 let target = &sessions[0];
-                                let target_key = dm_records
-                                    .get(&target.id())
-                                    .filter(|r| !r.is_empty())
-                                    .cloned()
-                                    .or_else(|| {
-                                        srv.deps
-                                            .state
-                                            .as_ref()
-                                            .and_then(|s| s.get_client(&target.id()))
-                                            .and_then(|sc| canonical_dm_key(&sc.e2e_public_key))
-                                    });
+                                let client_rec = target.dm_key_record();
+                                let target_key = if !client_rec.is_empty() {
+                                    Some(client_rec)
+                                } else {
+                                    dm_records
+                                        .get(&target.id())
+                                        .filter(|r| !r.is_empty())
+                                        .cloned()
+                                        .or_else(|| {
+                                            srv.deps
+                                                .state
+                                                .as_ref()
+                                                .and_then(|s| s.get_client(&target.id()))
+                                                .and_then(|sc| canonical_dm_key(&sc.e2e_public_key))
+                                        })
+                                };
                                 let Some(key) = target_key else {
                                     continue;
                                 };
