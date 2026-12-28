@@ -15,11 +15,11 @@ pub use conn::{
     DEFAULT_REQUEST_DRAIN_TIMEOUT, DEFAULT_WRITE_TIMEOUT, ERR_SERVER_LOGIN_OUTDATED, EventSink,
     FAST_READ_TIMEOUT, FrameReadErr, FrameSummary, GOODBYE_WRITE_TIMEOUT, HandoverBeginFn,
     LobbyPrivacyPrefFn, MAX_PENDING_REQUESTS, MAX_REQUEST_GATES, MIN_UPLOAD_BYTES_PER_SECOND,
-    POW_SOLVE_TIMEOUT, QuicDisabledFn, SEND_QUEUE_CAPACITY, SecuritySnapshot, SessionSnapshot,
-    answer_challenge, can_drain_request, connection_security, is_conversation_read, is_poll_read,
-    is_quit_for_update, is_sensitive_frame, login_reason_retryable, login_reason_terminal,
-    login_signer, read_frame_async, read_of_type, set_quit_for_update, solve_pow_challenge,
-    write_frame_async,
+    OutboxServerBinding, POW_SOLVE_TIMEOUT, QuicDisabledFn, SEND_QUEUE_CAPACITY, SecuritySnapshot,
+    SessionSnapshot, TransferTargetSnapshot, answer_challenge, can_drain_request,
+    connection_security, is_conversation_read, is_poll_read, is_quit_for_update,
+    is_sensitive_frame, login_reason_retryable, login_reason_terminal, login_signer,
+    read_frame_async, read_of_type, set_quit_for_update, solve_pow_challenge, write_frame_async,
 };
 pub use media_control::{
     MAX_MEDIA_ROSTER_ENTRIES, MAX_SPOKEN_NAME_BYTES, MEDIA_ROSTER_LAST_CHANNEL_MAX, MediaRoster,

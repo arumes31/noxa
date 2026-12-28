@@ -990,8 +990,32 @@ feature `deterministic-for-parity` outside a dev-dependency.
   ADR-012), v2 bound login challenges, PoW solving, update handover,
   `(server, account)`-scoped in-memory resume tokens, cancellation-safe
   request correlation with bounded read-only drain abandonment, rules-accepted
-  E2EE key republication, and dynamic relay-lease renewal. Wave 7D-2+ app
-  bindings, voice/video media pipelines, and desktop UI wait.
+  E2EE key republication, and dynamic relay-lease renewal. Wave 7D-2a adds the
+  headless application coordinator, multi-server tabs, chat/conversations/
+  discussions/tools, file transfers/grants/resume, chunked assets, admin/roles/
+  moderation/invites/shield, social/polls/webhooks, and link/media previews
+  layer (`app/` porting all 50 headless Go files: `app.go`, `app_close.go`,
+  `tabs.go`, `tabs_reconnect.go`, `tab_requests.go`, `tab_transfers.go`,
+  `tab_transfer_reconnect.go`, `meta.go`, `misc.go`, `chat.go`, `chat_ack.go`,
+  `chat_activity.go`, `chat_attachment_meta.go`, `chat_attachments.go`,
+  `chat_attachments_link_other.go`, `chat_attachments_link_windows.go`,
+  `chat_dm_history.go`, `chat_emoji.go`, `chat_export.go`, `chat_filters.go`,
+  `chat_outbox.go`, `chat_search.go`, `chat_subscriptions.go`,
+  `chat_tab_layout.go`, `chat_upload_progress.go`, `chat_upload_stage.go`,
+  `conversation.go`, `conversation_history_devices.go`, `discussion.go`,
+  `message_tools.go`, `files.go`, `file_ack.go`, `file_grants.go`,
+  `file_transfer_control.go`, `file_transfer_resume.go`,
+  `file_transfer_transport.go`, `asset_ack.go`, `asset_chunks.go`, `admin.go`,
+  `roles.go`, `moderation.go`, `channel_invite.go`, `ingress_shield.go`,
+  `social.go`, `poll.go`, `webhook.go`, `link_preview.go`,
+  `video_portal_preview.go`, `x_preview.go`, and `youtube_preview.go`) with
+  zero `unsafe`, zero `ring`, and zero new external crates (pure-Rust PKZIP
+  STORE log export, Argon2id + NaCl secretbox `VOICXCHAT1` encrypted exports,
+  TLS 1.3 pinned data-port transfers via `noxa-tlscert::provider()`, confined
+  `cap-std::fs::Dir` picker grants and atomic no-overwrite attachment/download
+  publishing, and pluggable `DesktopHooks`/`FtDialer`/`RatchetAppHook`/
+  `E2eeAppHook` traits without Wails/WebView2). Wave 7D-2b+ voice/video
+  capture/media pipelines and desktop UI wait.
 - `noxa-client-updater`: ports the portable desktop auto-updater engine from
   `client/updater*.go`, `client/update_reconnect.go`,
   `client/update_transition_guard.go`, and `client/update_window.go` with zero
@@ -1118,7 +1142,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
-| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files), Wave 7D-1 control connection/transport/probe/benchmark/session/media/relay/stream-diag/private-calls runtime (`runtime/`, 26 Go files), and Wave 7E native `egui` design-system & desktop UI shell (`noxa-ui`) ported; Wave 7D-2+ app bindings, voice/video pipelines, and desktop window host wrapper wait |
+| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files), Wave 7D-1 control connection/transport/probe/benchmark/session/media/relay/stream-diag/private-calls runtime (`runtime/`, 26 Go files), Wave 7D-2a headless app/tabs/chat/conversations/files/assets/admin/roles/moderation/social/polls/webhooks/previews (`app/`, 50 Go files), and Wave 7E native `egui` design-system & desktop UI shell (`noxa-ui`) ported; Wave 7D-2b desktop integration/tray/overlay/hotkeys/native-share/capture waits |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | part (41 lines): Waves 6A–6B core hub, transport, auth, sessions, presence, devices, passkeys, E2EE, prekeys, Olm, push & extras + Wave 6C-1 channels, chat, keys/migrate, chatx, conversations, discussions, polls, webhooks & moderation + Wave 6C-2 files, confined assets, avatars, animation/cache & link previews + Wave 6D voice, video, media E2EE/seats/limits, streams, diagnostics, managed relay & private calls ported; Wave 6E roles/admin/cmd wait |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |

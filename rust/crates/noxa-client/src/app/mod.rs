@@ -1,0 +1,1671 @@
+//! Headless client application coordinator, lifecycle/close handshake,
+//! multi-server tabs, chat/conversations/discussions/tools, file transfers,
+//! chunked assets, admin/roles/moderation/invites/shield, social/polls/webhooks,
+//! link previews, log export, crash logs, and misc bindings
+//! (Phase 7 Wave 7D-2a — port of all 50 remaining headless `client/*.go` files).
+
+pub mod admin_roles;
+pub mod assets;
+pub mod chat;
+pub mod chat_attachments;
+pub mod chat_tools;
+pub mod conversations;
+pub mod files;
+pub mod previews;
+pub mod social_polls;
+pub mod tabs;
+
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
+use noxa_netproto::{
+    AvatarData, ChatSend, ClientInfoQuery, ClientInfoResponse, IceCandidate, IceServer,
+    JoinChannel, MSG_AVATAR_SET, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE,
+    MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER, MSG_SCREEN_SHARE, MSG_SERVER_RULES_ACCEPT,
+    MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER, MSG_WHISPER_SET, MediaControlSaved,
+    MediaLimits, MoveClient, ServerRulesAccept, WebRTCAnswer, WebRTCOffer, decode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+use time::macros::format_description;
+use tokio::sync::oneshot;
+
+use crate::e2ee::{DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice};
+use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
+use crate::identity::{
+    Identity, IdentityManager, decode_identity, load_identity_at_strict, stamp_identity_exported,
+};
+use crate::identity_local_data::DeletionFence;
+use crate::ratchet::ConversationSendResult;
+use crate::runtime::media_control::media_control;
+use crate::runtime::session_control::{join_channel_acknowledged, move_client_acknowledged};
+use crate::runtime::{BoxFuture, ConnManager, EventSink, connection_security};
+use crate::security::logrotate::DailyLogCache;
+use crate::security::srv::server_address;
+use crate::settings::{Settings, default_settings, format_auto_away_message};
+use crate::tofu::{KnownServers, normalize_fingerprint};
+
+use self::tabs::TabsState;
+
+// --- Constants (`app.go`, `app_close.go`, `meta.go`, `misc.go`) --------------
+
+/// Fallback deadline for the close goodbye handshake (`closeNotificationTimeout`).
+pub const CLOSE_NOTIFICATION_TIMEOUT: Duration = Duration::from_millis(6500);
+
+/// Audio setup headroom above the goodbye clip (`closeAudioSetupAllowance`).
+pub const CLOSE_AUDIO_SETUP_ALLOWANCE: Duration = Duration::from_millis(1500);
+
+/// Clock skew tolerance for advisory certificate validity warnings
+/// (`certificateClockSkewTolerance`).
+pub const CERTIFICATE_CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(10 * 60);
+
+/// Maximum byte length of a single remote-controlled chat log line (`maxChatLogLine`, 8 KiB).
+pub const MAX_CHAT_LOG_LINE: usize = 8 << 10;
+
+/// Crash log filename inside the log directory (`crashLogName`).
+pub const CRASH_LOG_NAME: &str = "crash.log";
+
+/// Maximum tail bytes returned by [`App::last_crash`].
+pub const MAX_CRASH_TAIL_BYTES: usize = 4000;
+
+/// Bundled offline what's-new notes (`whatsNewNotes`).
+pub const WHATS_NEW_NOTES_0_4: &str = "Wave 6-8 highlights:\n\
+• Permission Manager, group management, audit log viewer\n\
+• File browser with folders, versions, dedup, download links\n\
+• Multi-server tabs, tray icon, themes, hotkey profiles\n\
+• Presence status, pokes, contacts, debug console";
+
+// --- Headless Platform Hooks -------------------------------------------------
+
+/// Platform callbacks for tray/window/hotkeys/update state so the headless
+/// `App` stays 100% free of Wails/WebView2 dependencies.
+pub trait DesktopHooks: Send + Sync {
+    fn set_tray_connected(&self, _connected: bool) {}
+    fn add_tray_mention(&self) {}
+    fn clear_tray_mentions(&self) {}
+    fn flash_window(&self) {}
+    fn apply_hotkey_profile(&self, _profile: &str) {}
+    fn hide_window_to_tray(&self) {}
+    fn quit_application(&self) {}
+    fn set_window_opacity(&self, _pct: i32) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_always_on_top(&self, _on: bool) {}
+    fn open_local_folder(&self, _dir: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn update_startup_pending(&self) -> bool {
+        false
+    }
+    fn handover_settled(&self) -> bool {
+        true
+    }
+}
+
+/// Default no-op [`DesktopHooks`] implementation for headless/test execution.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopDesktopHooks;
+
+impl DesktopHooks for NoopDesktopHooks {}
+
+/// Optional hook delegating Double Ratchet operations (Wave 7C-1) from `App`.
+pub trait RatchetAppHook: Send + Sync {
+    fn is_configured(&self, _cm: &ConnManager) -> bool {
+        false
+    }
+    fn is_ready<'a>(&'a self, _cm: &'a ConnManager) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn blocked_reason<'a>(&'a self, _cm: &'a ConnManager) -> BoxFuture<'a, String> {
+        Box::pin(async { String::new() })
+    }
+    fn send_direct<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _pinned_epoch: Option<u64>,
+        _operation_id: &'a str,
+        _target: &'a str,
+        _text: &'a str,
+        _ttl: i64,
+    ) -> BoxFuture<'a, Result<(), (String, bool)>> {
+        Box::pin(async { Err(("ratchet not configured".to_owned(), false)) })
+    }
+    fn send_group<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _group_id: &'a str,
+        _reference: &'a str,
+        _text: &'a str,
+    ) -> BoxFuture<'a, Result<ConversationSendResult, String>> {
+        Box::pin(async { Err("ratchet not configured".to_owned()) })
+    }
+    fn check_outbox_cancelable<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _entry: &'a ChatOutboxEntry,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Optional hook delegating legacy DM E2EE peer key/device lookups (Wave 7C-2)
+/// from `App`.
+pub trait E2eeAppHook: Send + Sync {
+    fn encrypt_legacy_dm<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _target: &'a str,
+        _text: &'a str,
+    ) -> BoxFuture<'a, Result<ChatSend, String>> {
+        Box::pin(async { Err("E2EE DM encryption hook not configured".to_owned()) })
+    }
+    fn lookup_peer_pub_key<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _uid: &'a str,
+    ) -> BoxFuture<'a, Option<[u8; 32]>> {
+        Box::pin(async { None })
+    }
+    fn is_trusted_sender_device<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _uid: &'a str,
+        _device_id: &'a str,
+        _key: [u8; 32],
+        _own_pub: [u8; 32],
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn dm_device_list<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _uid: &'a str,
+        _force: bool,
+    ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
+        Box::pin(async { Err(crate::e2ee::ERR_DM_DEVICES_UNVERIFIED.to_owned()) })
+    }
+    fn dm_disappearing_ttl(&self, _cm: &ConnManager, _peer: &str) -> i64 {
+        0
+    }
+}
+
+/// Test/runtime seam overriding attachment ciphertext fetching
+/// (`chatAttachmentFetch` in `client/app.go`).
+pub type ChatAttachmentFetchFn = Arc<
+    dyn Fn(&Arc<ConnManager>, i64, &str, &str) -> BoxFuture<'static, Result<Vec<u8>, String>>
+        + Send
+        + Sync,
+>;
+
+/// Configuration for building a headless [`App`].
+pub struct AppConfig {
+    pub settings: Settings,
+    pub settings_path: Option<PathBuf>,
+    pub config_dir: Option<PathBuf>,
+    pub known_servers: Option<Arc<KnownServers>>,
+    pub identity_manager: Option<IdentityManager>,
+    pub event_sink: Option<Arc<dyn EventSink>>,
+    pub desktop_hooks: Arc<dyn DesktopHooks>,
+    pub ft_dialer: Arc<dyn FtDialer>,
+    pub upload_retry_delay: fn(usize) -> Duration,
+    pub chat_attachment_fetch: Option<ChatAttachmentFetchFn>,
+    pub ratchet_hook: Option<Arc<dyn RatchetAppHook>>,
+    pub e2ee_hook: Option<Arc<dyn E2eeAppHook>>,
+    pub close_timeout: Duration,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            settings: default_settings(),
+            settings_path: None,
+            config_dir: None,
+            known_servers: None,
+            identity_manager: None,
+            event_sink: None,
+            desktop_hooks: Arc::new(NoopDesktopHooks),
+            ft_dialer: Arc::new(DefaultFtDialer),
+            upload_retry_delay: default_upload_retry_delay,
+            chat_attachment_fetch: None,
+            ratchet_hook: None,
+            e2ee_hook: None,
+            close_timeout: CLOSE_NOTIFICATION_TIMEOUT,
+        }
+    }
+}
+
+/// Security settings identity summary (`identityInfo` in `client/misc.go`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityInfo {
+    pub unique_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
+    pub path: String,
+}
+
+#[derive(Default)]
+pub(crate) struct OutboxRuntimeState {
+    pub(crate) sending: HashSet<String>,
+}
+
+#[derive(Default)]
+struct CloseState {
+    notifications_ready: bool,
+    pending: bool,
+    timer_cancel: Option<oneshot::Sender<()>>,
+}
+
+/// Headless client application coordinator (`App` in `client/app.go`).
+pub struct App {
+    pub(crate) file_grants: FileGrantStore,
+    pub(crate) known_servers: Option<Arc<KnownServers>>,
+    pub(crate) desktop_hooks: Arc<dyn DesktopHooks>,
+    event_sink: Option<Arc<dyn EventSink>>,
+    ft_dialer: Arc<dyn FtDialer>,
+    upload_retry_delay: fn(usize) -> Duration,
+    chat_attachment_fetch: Option<ChatAttachmentFetchFn>,
+    ratchet_hook: Option<Arc<dyn RatchetAppHook>>,
+    e2ee_hook: Option<Arc<dyn E2eeAppHook>>,
+    close_timeout: Duration,
+
+    active_cm: Mutex<Option<Arc<ConnManager>>>,
+    pub(crate) tabs_mu: Mutex<TabsState>,
+    pub(crate) activation_publish_mu: Mutex<()>,
+    tab_seq: AtomicU64,
+
+    settings_mu: Mutex<Settings>,
+    settings_path: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+
+    identity_mu: Mutex<()>,
+    identity_manager: Option<IdentityManager>,
+    identity_generation: AtomicU64,
+    pub(crate) deletion_fence: Arc<DeletionFence>,
+
+    pub(crate) dm_guard: DmHistoryContextGuard,
+    pub(crate) dm_pending: Mutex<DmPendingChanges>,
+    pub(crate) outbox_mu: Mutex<OutboxRuntimeState>,
+    pub(crate) chat_tab_layout_mu: Mutex<()>,
+    pub(crate) saved_messages_mu: Mutex<()>,
+
+    quitting: AtomicBool,
+    close_mu: Mutex<CloseState>,
+    daily_logs: DailyLogCache,
+}
+
+impl App {
+    /// Creates an [`App`] with default configuration (`NewApp`).
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Self::with_config(AppConfig::default())
+    }
+
+    /// Creates an [`App`] with explicit headless configuration.
+    #[must_use]
+    pub fn with_config(cfg: AppConfig) -> Arc<Self> {
+        let fence = cfg.identity_manager.as_ref().map_or_else(
+            || Arc::new(DeletionFence::new()),
+            IdentityManager::deletion_fence,
+        );
+        let dm_guard = DmHistoryContextGuard::new(Arc::clone(&fence));
+        Arc::new(Self {
+            file_grants: FileGrantStore::new(),
+            known_servers: cfg.known_servers,
+            desktop_hooks: cfg.desktop_hooks,
+            event_sink: cfg.event_sink,
+            ft_dialer: cfg.ft_dialer,
+            upload_retry_delay: cfg.upload_retry_delay,
+            chat_attachment_fetch: cfg.chat_attachment_fetch,
+            ratchet_hook: cfg.ratchet_hook,
+            e2ee_hook: cfg.e2ee_hook,
+            close_timeout: cfg.close_timeout,
+            active_cm: Mutex::new(None),
+            tabs_mu: Mutex::new(TabsState::default()),
+            activation_publish_mu: Mutex::new(()),
+            tab_seq: AtomicU64::new(0),
+            settings_mu: Mutex::new(cfg.settings),
+            settings_path: cfg.settings_path,
+            config_dir: cfg.config_dir,
+            identity_mu: Mutex::new(()),
+            identity_manager: cfg.identity_manager,
+            identity_generation: AtomicU64::new(0),
+            deletion_fence: fence,
+            dm_guard,
+            dm_pending: Mutex::new(DmPendingChanges::default()),
+            outbox_mu: Mutex::new(OutboxRuntimeState::default()),
+            chat_tab_layout_mu: Mutex::new(()),
+            saved_messages_mu: Mutex::new(()),
+            quitting: AtomicBool::new(false),
+            close_mu: Mutex::new(CloseState::default()),
+            daily_logs: DailyLogCache::new(),
+        })
+    }
+
+    /// Returns the native file-picker grant store.
+    #[must_use]
+    pub fn file_grants(&self) -> &FileGrantStore {
+        &self.file_grants
+    }
+
+    /// Returns the in-process identity deletion fence.
+    #[must_use]
+    pub fn deletion_fence(&self) -> &Arc<DeletionFence> {
+        &self.deletion_fence
+    }
+
+    /// Bumps the identity generation counter (invalidating previously captured
+    /// [`crate::e2ee::DmHistoryContext`] tokens).
+    pub fn bump_identity_generation(&self) -> u64 {
+        self.identity_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Returns the current identity generation counter.
+    #[must_use]
+    pub fn identity_generation(&self) -> u64 {
+        self.identity_generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn next_tab_seq(&self) -> u64 {
+        self.tab_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn ft_dialer(&self) -> &dyn FtDialer {
+        self.ft_dialer.as_ref()
+    }
+
+    pub(crate) fn upload_retry_delay_fn(&self) -> fn(usize) -> Duration {
+        self.upload_retry_delay
+    }
+
+    pub(crate) fn chat_attachment_fetch(&self) -> Option<&ChatAttachmentFetchFn> {
+        self.chat_attachment_fetch.as_ref()
+    }
+
+    /// Returns a cloned snapshot of current settings (`GetSettings`).
+    #[must_use]
+    pub fn get_settings(&self) -> Settings {
+        self.settings_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Mutates in-memory settings (and persists if `settings_path` is set).
+    pub fn update_settings<F>(&self, f: F) -> Result<Settings, String>
+    where
+        F: FnOnce(&mut Settings),
+    {
+        let next = {
+            let mut s = self
+                .settings_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            f(&mut s);
+            s.clone()
+        };
+        if let Some(ref path) = self.settings_path {
+            crate::settings::save_settings_at(path, &next).map_err(|e| e.to_string())?;
+        }
+        Ok(next)
+    }
+
+    /// Returns the configured settings file path, or an error when headless
+    /// local storage is disabled.
+    pub fn settings_file_path(&self) -> Result<PathBuf, String> {
+        if let Some(ref path) = self.settings_path {
+            return Ok(path.clone());
+        }
+        if let Some(ref dir) = self.config_dir {
+            return Ok(dir.join("settings.json"));
+        }
+        Err("no local storage path configured".to_owned())
+    }
+
+    /// Returns the client config/log directory, creating it if needed (`configDir` / `logDir`).
+    pub fn config_dir(&self) -> Result<PathBuf, String> {
+        let dir = if let Some(ref d) = self.config_dir {
+            d.clone()
+        } else if let Some(ref p) = self.settings_path {
+            p.parent()
+                .ok_or_else(|| "invalid settings path".to_owned())?
+                .to_path_buf()
+        } else {
+            return Err("no config directory configured".to_owned());
+        };
+        create_dir_all_mode(&dir, 0o750).map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+
+    /// Returns the configured auto-away message (`autoAwayMessage`).
+    #[must_use]
+    pub fn auto_away_message(&self) -> String {
+        format_auto_away_message(&self.get_settings().auto_away_message)
+    }
+
+    /// Emits a plain App-level event to the configured [`EventSink`] (`emitPlain`).
+    pub fn emit_plain(&self, name: &str, payload: Value) {
+        if let Some(ref sink) = self.event_sink {
+            sink.emit(name, payload);
+        }
+    }
+
+    /// Loads the currently active tab's [`ConnManager`] (`cmLoad`).
+    #[must_use]
+    pub fn cm_load(&self) -> Option<Arc<ConnManager>> {
+        self.active_cm
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Captures the active [`ConnManager`] or returns `"not connected"` (`requireCM`).
+    pub fn require_cm(&self) -> Result<Arc<ConnManager>, String> {
+        self.cm_load().ok_or_else(|| "not connected".to_owned())
+    }
+
+    /// Stores the active [`ConnManager`] (`cmStore`).
+    pub fn cm_store(&self, cm: Option<Arc<ConnManager>>) {
+        *self
+            .active_cm
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = cm;
+    }
+
+    // --- Hook delegation helpers ---
+
+    pub(crate) fn is_ratchet_configured(&self, cm: &ConnManager) -> bool {
+        self.ratchet_hook
+            .as_ref()
+            .is_some_and(|h| h.is_configured(cm))
+    }
+
+    pub(crate) async fn is_ratchet_ready(&self, cm: &ConnManager) -> bool {
+        match &self.ratchet_hook {
+            Some(h) => h.is_ready(cm).await,
+            None => false,
+        }
+    }
+
+    pub(crate) async fn ratchet_blocked_reason(&self, cm: &ConnManager) -> String {
+        match &self.ratchet_hook {
+            Some(h) => h.blocked_reason(cm).await,
+            None => String::new(),
+        }
+    }
+
+    pub(crate) async fn send_ratchet_direct(
+        &self,
+        cm: &ConnManager,
+        pinned_epoch: Option<u64>,
+        operation_id: &str,
+        target: &str,
+        text: &str,
+        ttl: i64,
+    ) -> Result<(), (String, bool)> {
+        match &self.ratchet_hook {
+            Some(h) => {
+                h.send_direct(cm, pinned_epoch, operation_id, target, text, ttl)
+                    .await
+            }
+            None => Err(("ratchet not configured".to_owned(), false)),
+        }
+    }
+
+    pub(crate) async fn send_ratchet_group(
+        &self,
+        cm: &ConnManager,
+        group_id: &str,
+        reference: &str,
+        text: &str,
+    ) -> Result<ConversationSendResult, String> {
+        match &self.ratchet_hook {
+            Some(h) => h.send_group(cm, group_id, reference, text).await,
+            None => Err("ratchet not configured".to_owned()),
+        }
+    }
+
+    pub(crate) async fn check_ratchet_outbox_cancelable(
+        &self,
+        cm: &ConnManager,
+        entry: &ChatOutboxEntry,
+    ) -> Result<(), String> {
+        match &self.ratchet_hook {
+            Some(h) => h.check_outbox_cancelable(cm, entry).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn encrypt_legacy_dm(
+        &self,
+        cm: &ConnManager,
+        target: &str,
+        text: &str,
+    ) -> Result<ChatSend, String> {
+        match &self.e2ee_hook {
+            Some(h) => h.encrypt_legacy_dm(cm, target, text).await,
+            None => Err("E2EE DM encryption hook not configured".to_owned()),
+        }
+    }
+
+    pub(crate) async fn lookup_peer_pub_key(
+        &self,
+        cm: &ConnManager,
+        uid: &str,
+    ) -> Option<[u8; 32]> {
+        match &self.e2ee_hook {
+            Some(h) => h.lookup_peer_pub_key(cm, uid).await,
+            None => None,
+        }
+    }
+
+    pub(crate) async fn is_trusted_sender_device(
+        &self,
+        cm: &ConnManager,
+        uid: &str,
+        device_id: &str,
+        key: [u8; 32],
+        own_pub: [u8; 32],
+    ) -> bool {
+        match &self.e2ee_hook {
+            Some(h) => {
+                h.is_trusted_sender_device(cm, uid, device_id, key, own_pub)
+                    .await
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) async fn lookup_dm_device_list(
+        &self,
+        cm: &ConnManager,
+        uid: &str,
+        force: bool,
+    ) -> Result<Vec<DmTrustedDevice>, String> {
+        match &self.e2ee_hook {
+            Some(h) => h.dm_device_list(cm, uid, force).await,
+            None => Err(crate::e2ee::ERR_DM_DEVICES_UNVERIFIED.to_owned()),
+        }
+    }
+
+    pub(crate) fn dm_disappearing_ttl(&self, cm: &ConnManager, peer: &str) -> i64 {
+        self.e2ee_hook
+            .as_ref()
+            .map_or(0, |h| h.dm_disappearing_ttl(cm, peer))
+    }
+
+    // --- Close Handshake (`client/app_close.go`) ---
+
+    /// Enables the graceful goodbye close handshake (`ReadyForCloseNotifications`).
+    pub fn ready_for_close_notifications(&self) {
+        let mut st = self.close_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        st.notifications_ready = true;
+    }
+
+    /// Evaluates a close request; returns `true` when the window must stay open
+    /// (hidden to tray or awaiting goodbye acknowledgement) (`requestClose`).
+    pub fn request_close(self: &Arc<Self>, explicit: bool) -> bool {
+        let mut st = self.close_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.quitting.load(Ordering::SeqCst) {
+            return false;
+        }
+        if st.pending {
+            return true;
+        }
+        if !explicit && self.get_settings().close_to_tray {
+            drop(st);
+            self.desktop_hooks.hide_window_to_tray();
+            return true;
+        }
+        if !st.notifications_ready {
+            return false;
+        }
+        st.pending = true;
+        let (tx, rx) = oneshot::channel();
+        st.timer_cancel = Some(tx);
+        let timeout = self.close_timeout;
+        drop(st);
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let app = Arc::clone(self);
+            handle.spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(timeout) => {
+                        app.complete_close();
+                    }
+                    _ = rx => {}
+                }
+            });
+        }
+        self.emit_plain("app_closing", Value::Null);
+        true
+    }
+
+    /// Completes a pending close handshake once (`CompleteClose`).
+    pub fn complete_close(&self) {
+        let already_quitting = {
+            let mut st = self.close_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if !st.pending {
+                return;
+            }
+            st.pending = false;
+            if let Some(tx) = st.timer_cancel.take() {
+                let _ = tx.send(());
+            }
+            self.quitting.swap(true, Ordering::SeqCst)
+        };
+        if !already_quitting {
+            self.desktop_hooks.quit_application();
+        }
+    }
+
+    /// Cancels any pending close timer during shutdown (`cancelCloseNotification`).
+    pub fn cancel_close_notification(&self) {
+        let mut st = self.close_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        self.quitting.store(true, Ordering::SeqCst);
+        st.pending = false;
+        if let Some(tx) = st.timer_cancel.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Explicit quit bypassing close-to-tray (`Quit`).
+    pub fn quit(self: &Arc<Self>) {
+        if !self.request_close(true) && !self.quitting.swap(true, Ordering::SeqCst) {
+            self.desktop_hooks.quit_application();
+        }
+    }
+
+    /// Tears down all tabs, cancels close timers, and flushes daily logs (`shutdown`).
+    pub async fn shutdown(&self) {
+        self.cancel_close_notification();
+        let managers = self.all_tab_managers();
+        for cm in managers {
+            cm.disconnect().await;
+        }
+        self.daily_logs.close_all();
+    }
+
+    // --- Core Connection / Session Bindings (`client/app.go`) ---
+
+    /// Disconnects the active tab (`Disconnect`).
+    pub async fn disconnect(&self) {
+        let active_id = {
+            let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            st.active_id.clone()
+        };
+        if !active_id.is_empty() {
+            self.disconnect_tab(&active_id).await;
+        }
+    }
+
+    /// Reports whether the active tab is connected (`Connected`).
+    #[must_use]
+    pub fn connected(&self) -> bool {
+        self.cm_load().is_some_and(|cm| cm.connected())
+    }
+
+    /// Reports whether the active tab is an anonymous guest session (`IsGuest`).
+    #[must_use]
+    pub fn is_guest(&self) -> bool {
+        self.cm_load().is_some_and(|cm| cm.is_guest_snapshot())
+    }
+
+    /// Returns the server-assigned client ID of the active tab (`ClientID`).
+    #[must_use]
+    pub fn client_id(&self) -> String {
+        self.cm_load()
+            .map(|cm| cm.client_id_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Joins a channel on the active tab (`JoinChannel`).
+    pub async fn join_channel(&self, channel_id: i64) -> Result<(), String> {
+        let cm = self.require_cm()?;
+        join_channel_acknowledged(
+            &cm,
+            JoinChannel {
+                channel_id,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Joins a channel on `tab_id` (`JoinChannelForTab`).
+    pub async fn join_channel_for_tab(&self, tab_id: &str, channel_id: i64) -> Result<(), String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        join_channel_acknowledged(
+            &cm,
+            JoinChannel {
+                channel_id,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Moves a client into a channel on the active tab (`MoveClient`).
+    pub async fn move_client(&self, client_id: &str, channel_id: i64) -> Result<(), String> {
+        let cm = self.require_cm()?;
+        move_client_acknowledged(
+            &cm,
+            MoveClient {
+                client_id: client_id.to_owned(),
+                channel_id,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Moves a client into a channel on `tab_id` (`MoveClientForTab`).
+    pub async fn move_client_for_tab(
+        &self,
+        tab_id: &str,
+        client_id: &str,
+        channel_id: i64,
+    ) -> Result<(), String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        move_client_acknowledged(
+            &cm,
+            MoveClient {
+                client_id: client_id.to_owned(),
+                channel_id,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Returns ICE servers advertised by the active tab (`GetICEServers`).
+    #[must_use]
+    pub fn get_ice_servers(&self) -> Vec<IceServer> {
+        self.cm_load()
+            .map(|cm| cm.ice_servers_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Returns publishing media limits advertised by the active tab (`GetMediaLimits`).
+    #[must_use]
+    pub fn get_media_limits(&self) -> MediaLimits {
+        self.cm_load()
+            .map(|cm| cm.media_limits_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Returns the SHA-256 TLS fingerprint of the active tab (`ServerFingerprint`).
+    #[must_use]
+    pub fn server_fingerprint(&self) -> String {
+        self.cm_load()
+            .map(|cm| cm.security_snapshot().fingerprint)
+            .unwrap_or_default()
+    }
+
+    /// Returns an advisory warning if the local clock is outside the peer
+    /// certificate's validity window (`CertificateClockWarning`).
+    #[must_use]
+    pub fn certificate_clock_warning(&self) -> String {
+        let Some(cm) = self.cm_load() else {
+            return String::new();
+        };
+        if !cm.connected() {
+            return String::new();
+        }
+        let cert = cm.certificate_validity_snapshot();
+        if !cert.trusted {
+            return String::new();
+        }
+        match (cert.not_before, cert.not_after) {
+            (Some(nb), Some(na)) => certificate_clock_warning(SystemTime::now(), nb, na),
+            _ => String::new(),
+        }
+    }
+
+    /// Explicitly pins `fp` for `addr` in the shared TOFU store
+    /// (`TrustServerFingerprint`).
+    pub fn trust_server_fingerprint(&self, addr: &str, fp: &str) -> Result<(), String> {
+        let ks = self
+            .known_servers
+            .clone()
+            .or_else(|| self.cm_load().and_then(|cm| cm.known_servers().cloned()))
+            .ok_or_else(|| "trust store unavailable".to_owned())?;
+        if addr.is_empty() || fp.is_empty() {
+            return Err("address and fingerprint are required".to_owned());
+        }
+        let normalized =
+            normalize_fingerprint(fp).map_err(|e| format!("invalid fingerprint: {e}"))?;
+        let (trust_addr, _) = server_address(addr)?;
+        ks.trust(&trust_addr, &normalized)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Describes the active tab's transport security (`ConnectionSecurity`).
+    #[must_use]
+    pub fn connection_security(&self) -> String {
+        let Some(cm) = self.cm_load() else {
+            return "offline".to_owned();
+        };
+        if !cm.connected() {
+            return "offline".to_owned();
+        }
+        let sec = cm.security_snapshot();
+        connection_security(sec.tls_used, &sec.fingerprint, sec.new_server)
+    }
+
+    /// Returns the active tab's MOTD (`MOTD`).
+    #[must_use]
+    pub fn motd(&self) -> String {
+        self.cm_load()
+            .map(|cm| cm.motd_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Returns `tab_id`'s MOTD (`MOTDForTab`).
+    pub fn motd_for_tab(&self, tab_id: &str) -> Result<String, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        Ok(cm.motd_snapshot())
+    }
+
+    /// Accepts server rules on the active tab (`AcceptServerRules`).
+    pub async fn accept_server_rules(&self, hash: &str) -> Result<(), String> {
+        if hash.is_empty() {
+            return Err("rules hash is required".to_owned());
+        }
+        let cm = self.require_cm()?;
+        cm.write(
+            MSG_SERVER_RULES_ACCEPT,
+            &ServerRulesAccept {
+                hash: hash.to_owned(),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    /// Accepts server rules on `tab_id` (`AcceptServerRulesForTab`).
+    pub async fn accept_server_rules_for_tab(
+        &self,
+        tab_id: &str,
+        hash: &str,
+    ) -> Result<(), String> {
+        if hash.is_empty() {
+            return Err("rules hash is required".to_owned());
+        }
+        let cm = self.require_tab_cm(tab_id)?;
+        cm.write(
+            MSG_SERVER_RULES_ACCEPT,
+            &ServerRulesAccept {
+                hash: hash.to_owned(),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    /// Toggles priority speaker on the active tab (`SetPrioritySpeaker`).
+    pub async fn set_priority_speaker(&self, active: bool) -> Result<(), String> {
+        let cm = self.require_cm()?;
+        media_control(
+            &cm,
+            MediaControlSaved {
+                operation: MSG_PRIORITY_SPEAKER,
+                active,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Configures whisper targets on the active tab (`WhisperSet`).
+    pub async fn whisper_set(
+        &self,
+        unique_ids: Vec<String>,
+        channel_ids: Vec<i64>,
+        active: bool,
+    ) -> Result<(), String> {
+        let cm = self.require_cm()?;
+        media_control(
+            &cm,
+            MediaControlSaved {
+                operation: MSG_WHISPER_SET,
+                unique_ids,
+                channel_ids,
+                active,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Sends a WebRTC offer on `cm` and returns the answer SDP (`webRTCOfferWith`).
+    pub async fn webrtc_offer_with(
+        cm: &ConnManager,
+        offer: &WebRTCOffer,
+    ) -> Result<String, String> {
+        let frame = cm
+            .request(
+                MSG_WEBRTC_OFFER,
+                MSG_WEBRTC_ANSWER,
+                offer,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let answer = decode::<WebRTCAnswer>(Some(&frame)).map_err(|e| e.to_string())?;
+        Ok(answer.sdp)
+    }
+
+    /// Forwards a WebRTC renegotiation answer on the active tab (`WebRTCAnswer`).
+    pub async fn webrtc_answer(&self, sdp: &str) {
+        if let Ok(cm) = self.require_cm() {
+            let _ = cm
+                .write(
+                    MSG_WEBRTC_ANSWER,
+                    &WebRTCAnswer {
+                        sdp: sdp.to_owned(),
+                        peer: String::new(),
+                    },
+                )
+                .await;
+        }
+    }
+
+    /// Forwards an ICE candidate on the active tab (`SendICECandidate`).
+    pub async fn send_ice_candidate(&self, candidate: &str, sdp_mid: &str, sdp_mline_index: u16) {
+        if let Ok(cm) = self.require_cm() {
+            let _ = cm
+                .write(
+                    MSG_ICE_CANDIDATE,
+                    &IceCandidate {
+                        candidate: candidate.to_owned(),
+                        sdp_mid: sdp_mid.to_owned(),
+                        sdp_mline_index,
+                        peer: String::new(),
+                    },
+                )
+                .await;
+        }
+    }
+
+    /// Declares screen-share state on the active tab (`SetScreenShare`).
+    pub async fn set_screen_share(&self, active: bool) -> Result<(), String> {
+        self.set_screen_share_quality(active, 0).await
+    }
+
+    /// Declares screen-share state + requested max height (`SetScreenShareQuality`).
+    pub async fn set_screen_share_quality(
+        &self,
+        active: bool,
+        max_height: i64,
+    ) -> Result<(), String> {
+        let cm = self.require_cm()?;
+        media_control(
+            &cm,
+            MediaControlSaved {
+                operation: MSG_SCREEN_SHARE,
+                active,
+                max_height,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Requests a simulcast layer on the active tab (`SetVideoQuality`).
+    pub async fn set_video_quality(&self, quality: &str) -> Result<(), String> {
+        let cm = self.require_cm()?;
+        media_control(
+            &cm,
+            MediaControlSaved {
+                operation: MSG_VIDEO_QUALITY,
+                quality: quality.to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Emits local mute state on the active tab (`SetMuted`).
+    pub fn set_muted(&self, muted: bool) {
+        if let Some(cm) = self.cm_load() {
+            cm.emit("muted", Value::Bool(muted));
+        }
+    }
+
+    /// Emits local push-to-talk state on the active tab (`SetPTT`).
+    pub fn set_ptt(&self, active: bool) {
+        if let Some(cm) = self.cm_load() {
+            cm.emit("ptt", Value::Bool(active));
+        }
+    }
+
+    /// Uploads an avatar image on the active tab (`SetAvatar`).
+    pub async fn set_avatar(&self, data_base64: &str) -> Result<(), String> {
+        let cm = self.require_cm()?;
+        mutate_asset_on(&cm, MSG_AVATAR_SET, "", "", data_base64).await
+    }
+
+    /// Uploads an avatar image on `tab_id` (`SetAvatarForTab`).
+    pub async fn set_avatar_for_tab(&self, tab_id: &str, data_base64: &str) -> Result<(), String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        mutate_asset_on(&cm, MSG_AVATAR_SET, "", "", data_base64).await
+    }
+
+    /// Fetches a user's avatar on the active tab (`GetAvatar`).
+    pub async fn get_avatar(&self, unique_id: &str) -> Result<AvatarData, String> {
+        let cm = self.require_cm()?;
+        get_avatar_on(&cm, unique_id).await
+    }
+
+    /// Fetches a user's avatar on `tab_id` (`GetAvatarForTab`).
+    pub async fn get_avatar_for_tab(
+        &self,
+        tab_id: &str,
+        unique_id: &str,
+    ) -> Result<AvatarData, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        get_avatar_on(&cm, unique_id).await
+    }
+
+    /// Fetches connection info of an online client on the active tab (`GetClientInfo`).
+    pub async fn get_client_info(&self, client_id: &str) -> Result<ClientInfoResponse, String> {
+        let cm = self.require_cm()?;
+        get_client_info_on(&cm, client_id).await
+    }
+
+    /// Fetches connection info of an online client on `tab_id` (`GetClientInfoForTab`).
+    pub async fn get_client_info_for_tab(
+        &self,
+        tab_id: &str,
+        client_id: &str,
+    ) -> Result<ClientInfoResponse, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        get_client_info_on(&cm, client_id).await
+    }
+
+    /// Clamps window opacity to `20..=100`, persists it, and invokes the
+    /// desktop opacity hook (`SetWindowOpacity`).
+    pub fn set_window_opacity(&self, pct: i32) -> Result<(), String> {
+        let clamped = pct.clamp(20, 100);
+        self.update_settings(|s| {
+            s.window_opacity = clamped;
+        })?;
+        self.desktop_hooks.set_window_opacity(clamped)
+    }
+
+    /// Toggles always-on-top, persists it, and notifies desktop hooks (`SetAlwaysOnTop`).
+    pub fn set_always_on_top(&self, on: bool) -> Result<(), String> {
+        self.update_settings(|s| {
+            s.always_on_top = on;
+        })?;
+        self.desktop_hooks.set_always_on_top(on);
+        Ok(())
+    }
+
+    /// Scaffold smoke greeting (`Greet`).
+    #[must_use]
+    pub fn greet(&self, name: &str) -> String {
+        format!("Hello {name}, welcome to noXa!")
+    }
+
+    /// Returns the full embedded version string (`ClientVersion`).
+    #[must_use]
+    pub fn client_version(&self) -> String {
+        noxa_version::string()
+    }
+
+    /// Returns the short canonical build identity (`ClientVersionShort`).
+    #[must_use]
+    pub fn client_version_short(&self) -> String {
+        noxa_version::short()
+    }
+
+    // --- Identity helpers (`client/app.go` & `client/misc.go`) ---
+
+    /// Resolves the active local identity.
+    pub fn active_identity(&self) -> Result<Identity, String> {
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mgr = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| "identity manager not configured".to_owned())?;
+        let (id, _) = mgr.active_identity()?;
+        Ok(id)
+    }
+
+    /// Returns the unique ID of the active local identity (`IdentityUID`).
+    #[must_use]
+    pub fn identity_uid(&self) -> String {
+        self.active_identity()
+            .and_then(|id| id.unique_id())
+            .unwrap_or_default()
+    }
+
+    /// Returns the active identity's metadata for the Security settings page
+    /// (`IdentityInfo`).
+    #[must_use]
+    pub fn identity_info(&self) -> IdentityInfo {
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(ref mgr) = self.identity_manager else {
+            return IdentityInfo::default();
+        };
+        let Ok((id, path)) = mgr.active_identity() else {
+            return IdentityInfo::default();
+        };
+        let created_at = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(format_system_time_local_like)
+            .unwrap_or_default();
+        let unique_id = id.unique_id().unwrap_or_default();
+        IdentityInfo {
+            unique_id,
+            created_at,
+            path: path.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// Exports a portable (unprotected) backup of `id` (or the active identity
+    /// when empty) to `dest` and stamps the source file's `exported_at`
+    /// (`BackupIdentity` / `ExportIdentity`).
+    pub fn backup_identity_to(&self, id: &str, dest: &Path) -> Result<(), String> {
+        let (src, loaded) = {
+            let _guard = self
+                .identity_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mgr = self
+                .identity_manager
+                .as_ref()
+                .ok_or_else(|| "identity manager not configured".to_owned())?;
+            let id_name = if id.is_empty() {
+                mgr.resolve_active().0
+            } else {
+                id.to_owned()
+            };
+            let src = mgr.identity_path_for(&id_name)?;
+            let loaded = load_identity_at_strict(&src, mgr.protector())?;
+            (src, loaded)
+        };
+        let mut portable = loaded.clone();
+        portable.protection.clear();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        portable.exported_at = now;
+        let raw = serde_json::to_vec_pretty(&portable).map_err(|e| e.to_string())?;
+        write_private_file_atomic(dest, &raw).map_err(|e| e.to_string())?;
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mgr = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| "identity manager not configured".to_owned())?;
+        stamp_identity_exported(&src, &loaded, now, mgr.protector(), mgr.protection_wanted())
+    }
+
+    /// Imports an identity JSON file from `src` as a new active identity without
+    /// overwriting existing keys (`RestoreIdentity` / `ImportIdentity`).
+    pub fn restore_identity_from(&self, src: &Path) -> Result<String, String> {
+        let data = fs::read(src).map_err(|e| e.to_string())?;
+        let mgr = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| "identity manager not configured".to_owned())?;
+        let loaded = decode_identity(&data, mgr.protector())?;
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("imported.json");
+        let adopted_id = mgr.adopt_imported_identity(loaded, base_name)?;
+        self.bump_identity_generation();
+        Ok(adopted_id)
+    }
+
+    // --- Meta & Misc (`client/meta.go`, `client/misc.go`) ---
+
+    /// Exports all `.log` files in the config/log directory into a standard
+    /// PKZIP archive at `dest` (`ExportLogs` / `exportLogsTo`).
+    pub fn export_logs_to(&self, dest: &Path) -> Result<(), String> {
+        let dir = self.config_dir()?;
+        export_logs_from_dir(&dir, dest)
+    }
+
+    /// Toggles the debug-console frame tee on the active tab (`SetDebugFrames`).
+    pub fn set_debug_frames(&self, on: bool) {
+        if let Some(cm) = self.cm_load() {
+            cm.set_debug_frames(on);
+        }
+    }
+
+    /// Appends a timestamped crash record to `crash.log` (`guardCrash` disk half).
+    pub fn record_crash_log(&self, context: &str, message: &str) -> Result<(), String> {
+        let dir = self.config_dir()?;
+        let ts = OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
+        let line = format!("\n=== {ts}: panic in {context}: {message}\n");
+        let path = dir.join(CRASH_LOG_NAME);
+        let mut opts = OpenOptions::new();
+        opts.append(true).create(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path).map_err(|e| e.to_string())?;
+        f.write_all(line.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    /// Reads the tail (up to 4000 bytes) of `crash.log` and removes it so it is
+    /// reported once (`LastCrash`).
+    #[must_use]
+    pub fn last_crash(&self) -> String {
+        let Ok(dir) = self.config_dir() else {
+            return String::new();
+        };
+        let Ok(root) = Dir::open_ambient_dir(&dir, ambient_authority()) else {
+            return String::new();
+        };
+        let Ok(raw) = root.read(CRASH_LOG_NAME) else {
+            return String::new();
+        };
+        if raw.is_empty() {
+            return String::new();
+        }
+        let _ = root.remove_file(CRASH_LOG_NAME);
+        let tail = if raw.len() > MAX_CRASH_TAIL_BYTES {
+            &raw[raw.len() - MAX_CRASH_TAIL_BYTES..]
+        } else {
+            &raw[..]
+        };
+        String::from_utf8_lossy(tail).into_owned()
+    }
+
+    /// Returns bundled release notes if the client version changed since
+    /// `last_seen_version` (and updates the marker) (`WhatsNew`).
+    #[must_use]
+    pub fn whats_new(&self) -> String {
+        self.whats_new_for_version(&noxa_version::short())
+    }
+
+    /// Version-injectable [`Self::whats_new`] for deterministic testing.
+    #[must_use]
+    pub fn whats_new_for_version(&self, current: &str) -> String {
+        if self.get_settings().last_seen_version == current {
+            return String::new();
+        }
+        let _ = self.update_settings(|s| {
+            s.last_seen_version = current.to_owned();
+        });
+        WHATS_NEW_NOTES_0_4.to_owned()
+    }
+
+    /// Appends one escaped, bounded line to `chat.log` (`LogChat`).
+    pub fn log_chat(&self, line: &str) {
+        let Ok(dir) = self.config_dir() else {
+            return;
+        };
+        let fmt = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+        let ts = OffsetDateTime::now_utc()
+            .format(&fmt)
+            .unwrap_or_else(|_| "1970-01-01 00:00:00".to_owned());
+        let record = format!("[{ts}] {}\n", escape_log_record(&clamp_log_line(line)));
+        self.daily_logs.append(&dir, "chat.log", &record);
+    }
+
+    /// Opens the config/log directory via desktop hooks (`OpenLogFolder`).
+    pub fn open_log_folder(&self) -> Result<(), String> {
+        let dir = self.config_dir()?;
+        self.desktop_hooks.open_local_folder(&dir)
+    }
+}
+
+async fn get_client_info_on(
+    cm: &ConnManager,
+    client_id: &str,
+) -> Result<ClientInfoResponse, String> {
+    let frame = cm
+        .request(
+            MSG_CLIENT_INFO_QUERY,
+            MSG_CLIENT_INFO_RESPONSE,
+            &ClientInfoQuery {
+                client_id: client_id.to_owned(),
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    decode::<ClientInfoResponse>(Some(&frame)).map_err(|e| e.to_string())
+}
+
+// --- Pure Helpers (`app.go`, `meta.go`, `misc.go`) ---------------------------
+
+/// Computes the advisory clock-skew warning when `now` is more than
+/// [`CERTIFICATE_CLOCK_SKEW_TOLERANCE`] outside `[not_before, not_after]`
+/// (`certificateClockWarning` in `client/app.go`).
+#[must_use]
+pub fn certificate_clock_warning(
+    now: SystemTime,
+    not_before: SystemTime,
+    not_after: SystemTime,
+) -> String {
+    const TRUST_CONTEXT: &str =
+        "noXa connected using fingerprint pinning; certificate dates did not decide trust. ";
+    if not_after <= not_before {
+        return format!(
+            "{TRUST_CONTEXT}The server certificate has an invalid validity window; \
+             certificate-validity checks are unreliable"
+        );
+    }
+    if let Some(early_bound) = not_before.checked_sub(CERTIFICATE_CLOCK_SKEW_TOLERANCE)
+        && now < early_bound
+    {
+        return format!(
+            "{TRUST_CONTEXT}The local system clock may be inaccurate, or the server certificate dates may be unusual: \
+             certificate validity starts at {}; check date, time, and time zone before relying on certificate validity",
+            format_rfc3339_utc(not_before)
+        );
+    }
+    if let Some(late_bound) = not_after.checked_add(CERTIFICATE_CLOCK_SKEW_TOLERANCE)
+        && now > late_bound
+    {
+        return format!(
+            "{TRUST_CONTEXT}The local system clock may be inaccurate, or the server certificate may be expired: \
+             certificate validity ended at {}; check date, time, and time zone before relying on certificate validity",
+            format_rfc3339_utc(not_after)
+        );
+    }
+    String::new()
+}
+
+fn format_rfc3339_utc(st: SystemTime) -> String {
+    let dt = system_time_to_utc(st);
+    let fmt = format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
+    dt.format(&fmt)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+fn format_system_time_local_like(st: SystemTime) -> Option<String> {
+    let dt = system_time_to_utc(st);
+    let fmt = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+    dt.format(&fmt).ok()
+}
+
+fn system_time_to_utc(st: SystemTime) -> OffsetDateTime {
+    match st.duration_since(UNIX_EPOCH) {
+        Ok(d) => OffsetDateTime::from_unix_timestamp(d.as_secs() as i64)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+        Err(err) => OffsetDateTime::from_unix_timestamp(-(err.duration().as_secs() as i64))
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+    }
+}
+
+/// Cuts an oversized chat log line on a UTF-8 char boundary at
+/// [`MAX_CHAT_LOG_LINE`] and appends `" [truncated]"` (`clampLogLine`).
+#[must_use]
+pub fn clamp_log_line(line: &str) -> String {
+    if line.len() <= MAX_CHAT_LOG_LINE {
+        return line.to_owned();
+    }
+    let mut cut = MAX_CHAT_LOG_LINE;
+    while cut > 0 && !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{} [truncated]", &line[..cut])
+}
+
+/// Escapes backslashes, newlines, tabs, control characters, and Unicode line
+/// separators (`U+2028`, `U+2029`) so one remote message always stays on one
+/// physical log line (`escapeLogRecord` in `client/misc.go`).
+#[must_use]
+pub fn escape_log_record(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+// --- Pure-Rust PKZIP (STORE mode) Log Exporter (`client/meta.go`) ------------
+
+/// Packs all `.log` files from `log_dir` (confined with `cap-std::fs::Dir`)
+/// into a standard PKZIP archive at `dest` (`exportLogsTo`).
+pub fn export_logs_from_dir(log_dir: &Path, dest: &Path) -> Result<(), String> {
+    let root = Dir::open_ambient_dir(log_dir, ambient_authority()).map_err(|e| e.to_string())?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry_res in root
+        .entries()
+        .map_err(|e| format!("list log directory: {e}"))?
+    {
+        let entry = entry_res.map_err(|e| format!("list log directory: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("read log {name:?}: {err}")),
+        };
+        if meta.is_dir() || !name.ends_with(".log") {
+            continue;
+        }
+        let raw = match root.read(&name) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("read log {name:?}: {err}")),
+        };
+        entries.push((name, raw));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut archive = Vec::new();
+    write_zip_store(&mut archive, &entries).map_err(|e| e.to_string())?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = opts.open(dest).map_err(|e| e.to_string())?;
+    out.write_all(&archive)
+        .and_then(|()| out.sync_all())
+        .map_err(|e| e.to_string())
+}
+
+/// Writes a valid PKZIP STORE-mode archive with standard IEEE CRC-32 checksums.
+pub fn write_zip_store<W: io::Write>(out: &mut W, entries: &[(String, Vec<u8>)]) -> io::Result<()> {
+    struct CentralDirEntry {
+        name: Vec<u8>,
+        crc32: u32,
+        size: u32,
+        local_offset: u32,
+    }
+    let mut central = Vec::with_capacity(entries.len());
+    let mut offset: u32 = 0;
+
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zip entry name too long"))?;
+        let size = u32::try_from(data.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zip entry exceeds 4 GiB"))?;
+        let crc = crc32_ieee(data);
+        let local_offset = offset;
+
+        // Local file header (30 bytes + name)
+        out.write_all(&0x0403_4b50_u32.to_le_bytes())?; // signature
+        out.write_all(&20_u16.to_le_bytes())?; // version needed (2.0)
+        out.write_all(&0x0800_u16.to_le_bytes())?; // UTF-8 flag
+        out.write_all(&0_u16.to_le_bytes())?; // method: STORE
+        out.write_all(&0_u16.to_le_bytes())?; // mod time
+        out.write_all(&0_u16.to_le_bytes())?; // mod date
+        out.write_all(&crc.to_le_bytes())?;
+        out.write_all(&size.to_le_bytes())?; // compressed size
+        out.write_all(&size.to_le_bytes())?; // uncompressed size
+        out.write_all(&name_len.to_le_bytes())?;
+        out.write_all(&0_u16.to_le_bytes())?; // extra len
+        out.write_all(name_bytes)?;
+        out.write_all(data)?;
+
+        offset = offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(u32::from(name_len)))
+            .and_then(|v| v.checked_add(size))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "zip archive overflow"))?;
+
+        central.push(CentralDirEntry {
+            name: name_bytes.to_vec(),
+            crc32: crc,
+            size,
+            local_offset,
+        });
+    }
+
+    let cd_offset = offset;
+    let mut cd_size: u32 = 0;
+    for entry in &central {
+        let name_len = entry.name.len() as u16;
+        // Central directory header (46 bytes + name)
+        out.write_all(&0x0201_4b50_u32.to_le_bytes())?; // signature
+        out.write_all(&20_u16.to_le_bytes())?; // version made by
+        out.write_all(&20_u16.to_le_bytes())?; // version needed
+        out.write_all(&0x0800_u16.to_le_bytes())?; // UTF-8 flag
+        out.write_all(&0_u16.to_le_bytes())?; // method: STORE
+        out.write_all(&0_u16.to_le_bytes())?; // mod time
+        out.write_all(&0_u16.to_le_bytes())?; // mod date
+        out.write_all(&entry.crc32.to_le_bytes())?;
+        out.write_all(&entry.size.to_le_bytes())?;
+        out.write_all(&entry.size.to_le_bytes())?;
+        out.write_all(&name_len.to_le_bytes())?;
+        out.write_all(&0_u16.to_le_bytes())?; // extra len
+        out.write_all(&0_u16.to_le_bytes())?; // comment len
+        out.write_all(&0_u16.to_le_bytes())?; // disk start
+        out.write_all(&0_u16.to_le_bytes())?; // internal attrs
+        out.write_all(&0_u32.to_le_bytes())?; // external attrs
+        out.write_all(&entry.local_offset.to_le_bytes())?;
+        out.write_all(&entry.name)?;
+        cd_size = cd_size
+            .checked_add(46)
+            .and_then(|v| v.checked_add(u32::from(name_len)))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "zip cd overflow"))?;
+    }
+
+    let count = u16::try_from(central.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many zip entries"))?;
+    // End of central directory record (22 bytes)
+    out.write_all(&0x0605_4b50_u32.to_le_bytes())?;
+    out.write_all(&0_u16.to_le_bytes())?; // disk number
+    out.write_all(&0_u16.to_le_bytes())?; // cd start disk
+    out.write_all(&count.to_le_bytes())?;
+    out.write_all(&count.to_le_bytes())?;
+    out.write_all(&cd_size.to_le_bytes())?;
+    out.write_all(&cd_offset.to_le_bytes())?;
+    out.write_all(&0_u16.to_le_bytes())?; // comment len
+    Ok(())
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+// --- Public Re-exports -------------------------------------------------------
+
+pub use admin_roles::{set_role_channel_icon_on, validate_channel_invite_result};
+pub use assets::{
+    MAX_CHUNKED_ASSET, apply_avatar_override_on, asset_acknowledged_on, avatar_set_acknowledged_on,
+    channel_icon_get_on, channel_icon_set_on, fetch_chunked, get_avatar_on, mutate_asset_on,
+    server_banner_get_on, server_icon_get_on,
+};
+pub use chat::{
+    CHAT_EXPORT_DEFAULT_MAX, CHAT_SEARCH_DEFAULT_MAX, CHAT_SEARCH_PAGE, ChatScanProgress,
+    ChatSearchResult, EXPORT_ARGON_MEMORY_KIB, EXPORT_ARGON_THREADS, EXPORT_ARGON_TIME,
+    EXPORT_MAGIC, EXPORT_SALT_LEN, chat_history_request, chat_history_with, chat_scan_with,
+    install_page_keys, open_chat_entry, open_export, seal_export, send_chat_acknowledged_on,
+    text_export_path, valid_operation_id, write_chat_mutation, write_text_export,
+};
+pub use chat_attachments::{
+    ATTACHMENT_META_VERSION, AttachmentLocation, AttachmentMeta, ERR_ATTACHMENT_CONTENT_MISMATCH,
+    ERR_CHAT_ATTACHMENT_DESTINATION_EXISTS, ERR_CHAT_ATTACHMENT_PREVIEW_TOO_LARGE,
+    MAX_ATTACHMENT_META_DURATION, MAX_ATTACHMENT_META_SEGMENT, MAX_ATTACHMENT_META_SIZE,
+    MAX_CHAT_ATTACHMENT_BYTES, MAX_INLINE_ATTACHMENT_BASE64_BYTES, UPLOAD_STAGE_PREFIX,
+    UploadStage, attachment_storage_name, chat_attachment_destination,
+    chat_attachment_link_unsupported, format_file_ref, inline_chat_attachment,
+    is_content_derived_storage_name, max_sealed_chat_attachment_bytes, parse_attachment_meta,
+    parse_file_ref, parse_file_ref_parts, safe_attachment_filename, safe_display_name,
+    split_file_ref, stage_upload_error, upload_chat_attachment_using, upload_error_stage,
+    verify_attachment_storage_name, write_chat_attachment_atomically,
+    write_chat_attachment_exclusive,
+};
+pub use chat_tools::{
+    CHAT_TAB_LAYOUT_MAX_BYTES, ChatOutboxEntry, ChatOutboxRequest, ChatOutboxResult,
+    ChatOutboxStore, ChatTabLayout, HistorySearchFilter, HistorySearchPage,
+    MAX_SAVED_MESSAGE_REFERENCES, MAX_SAVED_MESSAGES_BYTES, OUTBOX_MAX_BYTES, OUTBOX_REGULAR_CAP,
+    OUTBOX_STAY_QUEUED, OUTBOX_UNCERTAIN_CAP, SavedMessageReference, SavedMessageRequest,
+    SavedMessageResult, valid_chat_tab_key, valid_outbox_message,
+};
+pub use conversations::{
+    CONVERSATION_ATTACHMENT_ROOT, ConversationPlaintext, MAX_CONVERSATION_TEXT_BYTES,
+    conversation_attachment_location, conversation_request_on, open_conversation,
+    trusted_historical_conversation_sender,
+};
+pub use files::{
+    DefaultFtDialer, DownloadDestination, ERR_FILE_DIGEST_MISMATCH, ERR_FILE_TRANSFER_REJECTED,
+    ERR_NATIVE_FILE_SELECTION, ERR_TRANSFER_CANCELED, FILE_GRANT_LIFETIME,
+    FILE_TRANSFER_DIAL_TIMEOUT, FILE_TRANSFER_IDLE_TIMEOUT, FT_CHUNK, FT_DIGEST, FT_INIT,
+    FT_STATUS, FileGrant, FileGrantStore, FileTransferError, FileUploadSource, FtDialer,
+    FtEndpoint, FtProgress, MAX_FILE_GRANTS, MAX_LEGACY_TRANSFER_BYTES, UPLOAD_RESUME_RETRIES,
+    UploadRequest, UploadSource, canonical_file_path, default_upload_retry_delay,
+    ft_download_approved, ft_download_stream, ft_emit, ft_get_bytes_in_folder_with_limit,
+    ft_put_bytes_in_folder, init_upload_on, mutate_file_on, pinned_ft_tls_config,
+    resolve_ft_target, sha256_of_source, upload_with_resume,
+};
+pub use previews::{
+    LINK_PREVIEW_TIMEOUT, MAX_PREVIEW_THUMBNAIL_BYTES, PREVIEW_THUMBNAIL_PREFIX,
+    VideoPortalPreview, XPostPreview, YouTubePreview, sanitize_preview_thumbnail,
+};
+pub use social_polls::{
+    poke_on, server_info_on, set_status_on, validate_poll_state, validate_webhook_result,
+};
+pub use tabs::{
+    ConnectTabResult, ERR_SERVER_TAB_CHANGED, ERR_TAB_CLOSED_WHILE_CONNECTING, JOURNAL_BYTE_CAP,
+    JOURNAL_CAP, JournalEntry, RECENT_TRANSFER_COUNT, TabInfo, TabShutdownHint, contains_mention,
+    remember_reconnect_channel, shutdown_hint, tab_reconnect_suppressed, trim_journal,
+};

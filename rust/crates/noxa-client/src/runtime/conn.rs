@@ -58,6 +58,7 @@ use crate::e2ee::{
 };
 use crate::identity::Identity;
 use crate::ratchet::ratchet_binding_for;
+use crate::security::download::DownloadHistory;
 use crate::tofu::{KnownServers, TofuError, normalize_server_addr};
 
 use super::media_control::{
@@ -191,6 +192,42 @@ pub struct SessionSnapshot {
     pub supports_devices: bool,
     pub supports_web_login: bool,
     pub caps: ConnCapabilities,
+}
+
+/// Atomic snapshot of the active control connection's data-port target
+/// parameters (`ftTarget` in `client/file_transfer_control.go`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferTargetSnapshot {
+    pub remote_addr: String,
+    pub tls_used: bool,
+    pub fingerprint: String,
+    pub peer_certificate_der: Vec<u8>,
+    pub transfer_epoch: u64,
+}
+
+/// Authenticated `(addr, fingerprint, x25519_public_key)` namespace retained
+/// across disconnects so offline outbox staging remains bound to the server
+/// (`chatOutboxServer` in `client/chat_outbox.go`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxServerBinding {
+    pub addr: String,
+    pub fingerprint: String,
+    pub public_key: [u8; 32],
+}
+
+/// Tracks active data-port transfer cancellation handles for one `ConnManager`
+/// (`transferRegistry` in `client/files.go`).
+#[derive(Default)]
+struct TransferRegistryInner {
+    next: u64,
+    entries: HashMap<u64, (String, watch::Sender<bool>)>,
+}
+
+/// Per-key progress throttling state (`transferProgressReporter` in `client/files.go`).
+#[derive(Default)]
+struct TransferProgressState {
+    at: Option<Instant>,
+    transferred: i64,
 }
 
 /// Structured error returned by connection and request APIs.
@@ -436,7 +473,9 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 // --- Async wire framing ---
 
 /// Reads one length-prefixed control frame asynchronously.
-pub async fn read_frame_async<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, FrameReadErr> {
+pub async fn read_frame_async<R: AsyncRead + Unpin + ?Sized>(
+    reader: &mut R,
+) -> Result<Frame, FrameReadErr> {
     let mut header = [0u8; 4];
     read_exact_classified(reader, &mut header, true).await?;
     let length = u32::from_be_bytes(header);
@@ -455,7 +494,7 @@ pub async fn read_frame_async<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Fr
     Ok(Frame::new(msg_type, body))
 }
 
-async fn read_exact_classified<R: AsyncRead + Unpin>(
+async fn read_exact_classified<R: AsyncRead + Unpin + ?Sized>(
     reader: &mut R,
     buf: &mut [u8],
     at_frame_boundary: bool,
@@ -591,7 +630,7 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 }
 
 /// Writes one length-prefixed control frame asynchronously.
-pub async fn write_frame_async<W: AsyncWrite + Unpin>(
+pub async fn write_frame_async<W: AsyncWrite + Unpin + ?Sized>(
     writer: &mut W,
     frame: &Frame,
 ) -> Result<(), ConnError> {
@@ -856,6 +895,7 @@ struct ConnState {
     probe_until: Option<Instant>,
     transfer_epoch: u64,
     accepting_transfers: bool,
+    outbox_server: Option<OutboxServerBinding>,
 }
 
 impl Default for ConnState {
@@ -904,6 +944,7 @@ impl Default for ConnState {
             probe_until: None,
             transfer_epoch: 0,
             accepting_transfers: false,
+            outbox_server: None,
         }
     }
 }
@@ -934,6 +975,10 @@ pub struct ConnManager {
     lobby_privacy_mu: tokio::sync::Mutex<()>,
     call_signal_pace_mu: tokio::sync::Mutex<Option<Instant>>,
     scope_keys: ScopeKeyStore,
+    transfers: Mutex<TransferRegistryInner>,
+    transfer_progress: Mutex<HashMap<String, TransferProgressState>>,
+    attachment_slots: Arc<tokio::sync::Semaphore>,
+    downloads: DownloadHistory,
 }
 
 impl fmt::Debug for ConnManager {
@@ -952,18 +997,22 @@ impl fmt::Debug for ConnManager {
 
 impl Drop for ConnManager {
     fn drop(&mut self) {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(t) = st.transport.take() {
-            let _ = t.shutdown_tx.send(true);
-        }
-        for (_, mut pending) in st.pending.drain() {
-            if let Some(cancel) = pending.drain_cancel.take() {
-                let _ = cancel.send(());
+        let cancel_handles = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(t) = st.transport.take() {
+                let _ = t.shutdown_tx.send(true);
             }
-            if let Some(tx) = pending.result.take() {
-                let _ = tx.send(Err(ConnError::Closed));
+            for (_, mut pending) in st.pending.drain() {
+                if let Some(cancel) = pending.drain_cancel.take() {
+                    let _ = cancel.send(());
+                }
+                if let Some(tx) = pending.result.take() {
+                    let _ = tx.send(Err(ConnError::Closed));
+                }
             }
-        }
+            self.detach_transfers_locked()
+        };
+        signal_transfer_cancels(cancel_handles);
     }
 }
 
@@ -999,6 +1048,10 @@ impl ConnManager {
             lobby_privacy_mu: tokio::sync::Mutex::new(()),
             call_signal_pace_mu: tokio::sync::Mutex::new(None),
             scope_keys: ScopeKeyStore::new(),
+            transfers: Mutex::new(TransferRegistryInner::default()),
+            transfer_progress: Mutex::new(HashMap::new()),
+            attachment_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            downloads: DownloadHistory::new(),
         })
     }
 
@@ -1045,6 +1098,256 @@ impl ConnManager {
     pub fn resume_token_snapshot(&self) -> Zeroizing<String> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.resume_token.token.clone()
+    }
+
+    /// Returns `(server, account, token)` for transferring the scoped resume
+    /// token to a replacement `ConnManager` during `ReconnectTab`.
+    #[must_use]
+    pub fn scoped_resume_token_snapshot(&self) -> (String, String, Zeroizing<String>) {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            st.resume_token.server.clone(),
+            st.resume_token.account.clone(),
+            st.resume_token.token.clone(),
+        )
+    }
+
+    /// Returns the shared TOFU store configured for this connection, if any.
+    #[must_use]
+    pub fn known_servers(&self) -> Option<&Arc<KnownServers>> {
+        self.known_servers.as_ref()
+    }
+
+    /// Returns the per-scope chat key store for this connection.
+    #[must_use]
+    pub fn scope_keys(&self) -> &ScopeKeyStore {
+        &self.scope_keys
+    }
+
+    /// Installs archival `ChannelKey` entries (from history/pins/discussions)
+    /// without advancing the send generation (`installKeys`).
+    pub fn install_archival_keys(&self, scope_id: i64, keys: &[noxa_netproto::ChannelKey]) {
+        let Ok(id) = self.identity() else {
+            return;
+        };
+        let Ok((own_pub, own_priv)) = id.x25519() else {
+            return;
+        };
+        let own_priv = Zeroizing::new(own_priv);
+        for ck in keys {
+            if let Some(raw) = unseal_channel_key(ck, &own_pub, &own_priv) {
+                self.scope_keys.put_gen(scope_id, ck.key_id, *raw);
+            }
+        }
+    }
+
+    /// Returns the bounded 4-slot attachment concurrency semaphore for this
+    /// server connection (`attachmentSlots`).
+    #[must_use]
+    pub fn attachment_slots(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.attachment_slots
+    }
+
+    /// Returns the per-tab completed download history.
+    #[must_use]
+    pub fn downloads(&self) -> &DownloadHistory {
+        &self.downloads
+    }
+
+    /// Copies completed download history from `other` (used during in-place
+    /// tab reconnect).
+    pub fn inherit_downloads_from(&self, other: &ConnManager) {
+        self.downloads.clone_state_from(&other.downloads);
+    }
+
+    /// Returns the current transfer epoch.
+    #[must_use]
+    pub fn transfer_epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .transfer_epoch
+    }
+
+    /// Atomically snapshots the data-port target parameters when connected and
+    /// accepting transfers (`ftTarget` in `client/file_transfer_control.go`).
+    #[must_use]
+    pub fn transfer_target_snapshot(&self) -> Option<TransferTargetSnapshot> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let transport = st.transport.as_ref()?;
+        if st.closed || !st.accepting_transfers {
+            return None;
+        }
+        let remote_addr = transport
+            .remote_addr
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| st.addr.clone());
+        Some(TransferTargetSnapshot {
+            remote_addr,
+            tls_used: st.tls_used,
+            fingerprint: st.fingerprint.clone(),
+            peer_certificate_der: st.peer_certificate_der.clone(),
+            transfer_epoch: st.transfer_epoch,
+        })
+    }
+
+    /// Tracks an active transfer under `frontend_id` only while `epoch`
+    /// matches `transfer_epoch` and the manager is accepting transfers
+    /// (`trackTransferAt` in `client/files.go`). Returns `(cancel_rx, untrack_token)`
+    /// or `None` if disconnected/epoch-mismatched.
+    pub fn track_transfer_at(
+        &self,
+        frontend_id: &str,
+        epoch: u64,
+    ) -> Option<(watch::Receiver<bool>, u64)> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut reg = self
+            .transfers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !st.accepting_transfers || st.transport.is_none() || st.transfer_epoch != epoch {
+            return None;
+        }
+        reg.next = reg.next.wrapping_add(1);
+        let token = reg.next;
+        let (tx, rx) = watch::channel(false);
+        reg.entries.insert(token, (frontend_id.to_owned(), tx));
+        Some((rx, token))
+    }
+
+    /// Removes a tracked transfer by its registration token.
+    pub fn untrack_transfer(&self, token: u64) {
+        let mut reg = self
+            .transfers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reg.entries.remove(&token);
+    }
+
+    /// Cancels every tracked transfer sharing `frontend_id` on this manager
+    /// (`cancelTransfers` in `client/files.go`).
+    pub fn cancel_transfers(&self, frontend_id: &str) {
+        let cancels: Vec<watch::Sender<bool>> = {
+            let mut reg = self
+                .transfers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let matching: Vec<u64> = reg
+                .entries
+                .iter()
+                .filter_map(|(&tok, (fid, _))| (fid == frontend_id).then_some(tok))
+                .collect();
+            matching
+                .into_iter()
+                .filter_map(|tok| reg.entries.remove(&tok).map(|(_, tx)| tx))
+                .collect()
+        };
+        signal_transfer_cancels(cancels);
+    }
+
+    /// Detaches all tracked transfers while the caller holds `self.state`.
+    fn detach_transfers_locked(&self) -> Vec<watch::Sender<bool>> {
+        let mut reg = self
+            .transfers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reg.entries.drain().map(|(_, (_, tx))| tx).collect()
+    }
+
+    /// Applies synchronous 100 ms / 1 % throttling for transfer progress
+    /// updates (`ftEmit` in `client/files.go`). Returns `true` if the update
+    /// should be emitted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn should_emit_transfer_progress(
+        &self,
+        id: &str,
+        direction: &str,
+        name: &str,
+        transferred: i64,
+        total: i64,
+        terminal: bool,
+        now: Instant,
+    ) -> bool {
+        let key = format!("{id}\0{direction}\0{name}");
+        let mut map = self
+            .transfer_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let step = if total > 0 {
+            1_i64.max((total.saturating_add(99)) / 100)
+        } else {
+            0
+        };
+        let emit = match map.get(&key) {
+            None => true,
+            Some(prev) => {
+                terminal
+                    || prev.at.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= Duration::from_millis(100)
+                    })
+                    || (step > 0 && transferred.saturating_sub(prev.transferred) >= step)
+            }
+        };
+        if emit {
+            if terminal {
+                map.remove(&key);
+            } else {
+                map.insert(
+                    key,
+                    TransferProgressState {
+                        at: Some(now),
+                        transferred,
+                    },
+                );
+            }
+        }
+        emit
+    }
+
+    /// Captures the authenticated `(addr, fingerprint, x25519_pub)` binding
+    /// for offline outbox isolation (`rememberOutboxServer`).
+    pub fn remember_outbox_server(&self) {
+        let Ok(id) = self.identity() else {
+            return;
+        };
+        let Ok(pub_key) = id.x25519_public() else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.transport.is_some() && !st.client_id.is_empty() && !st.closed {
+            st.outbox_server = Some(OutboxServerBinding {
+                addr: st.addr.clone(),
+                fingerprint: st.fingerprint.clone(),
+                public_key: pub_key,
+            });
+        }
+    }
+
+    /// Returns or refreshes the authenticated outbox server binding, rejecting
+    /// an identity key change (`outboxStore` in `client/chat_outbox.go`).
+    pub fn resolve_outbox_server_binding(
+        &self,
+        pub_key: [u8; 32],
+    ) -> Result<OutboxServerBinding, String> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref existing) = st.outbox_server
+            && existing.public_key != pub_key
+        {
+            return Err("outbox identity changed; reconnect with this identity".to_owned());
+        }
+        if st.transport.is_some() && !st.client_id.is_empty() && !st.closed {
+            let binding = OutboxServerBinding {
+                addr: st.addr.clone(),
+                fingerprint: st.fingerprint.clone(),
+                public_key: pub_key,
+            };
+            st.outbox_server = Some(binding.clone());
+            return Ok(binding);
+        }
+        st.outbox_server
+            .clone()
+            .ok_or_else(|| "connect to this server before using its outbox".to_owned())
     }
 
     /// Enables or disables debug-console frame telemetry (`debugFrames`).
@@ -1366,11 +1669,53 @@ impl ConnManager {
         st.new_server = new_server;
     }
 
+    /// Sets peer certificate DER bytes on an attached test connection.
+    pub fn set_peer_certificate_der_for_test(&self, der: Vec<u8>) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.peer_certificate_der = der;
+    }
+
+    /// Sets certificate validity metadata on an attached test connection.
+    pub fn set_certificate_validity_for_test(
+        &self,
+        not_before: Option<SystemTime>,
+        not_after: Option<SystemTime>,
+        trusted: bool,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.cert_not_before = not_before;
+        st.cert_not_after = not_after;
+        st.cert_validity_trusted = trusted;
+    }
+
+    /// Sets cached subscription JSON payload on an attached test connection.
+    pub fn set_last_subscriptions_for_test(&self, raw: String) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.last_subscriptions = raw;
+    }
+
+    /// Sets MOTD on an attached test connection.
+    pub fn set_motd_for_test(&self, motd: String) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.motd = motd;
+    }
+
+    /// Sets guest flag and nickname/display_name on an attached test connection.
+    pub fn set_user_profile_for_test(&self, nickname: &str, display_name: &str, is_guest: bool) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.nickname = nickname.to_owned();
+        st.display_name = display_name.to_owned();
+        st.is_guest = is_guest;
+    }
+
     /// Attaches an already-opened duplex stream (e.g. `tokio::io::duplex` in
     /// tests) and starts its writer, read, and heartbeat tasks. Returns the
     /// newly assigned connection epoch.
     pub fn attach_stream(self: &Arc<Self>, dialed: DialedStream) -> u64 {
-        let epoch = self.install_transport_with(dialed, |_| {});
+        let epoch = self.install_transport_with(dialed, |st| {
+            st.transfer_epoch = st.transfer_epoch.wrapping_add(1);
+            st.accepting_transfers = true;
+        });
         self.spawn_connection_loops(epoch);
         epoch
     }
@@ -1905,6 +2250,7 @@ impl ConnManager {
             st.accepting_transfers = true;
         });
 
+        self.remember_outbox_server();
         self.spawn_connection_loops(epoch);
         if caps.managed_relay {
             spawn_relay_renewal_loop(Arc::downgrade(self), epoch);
@@ -2343,12 +2689,37 @@ impl ConnManager {
             .await
     }
 
+    /// Sends a pre-encoded request frame and waits for `reply`.
+    pub async fn request_raw(
+        &self,
+        send: MessageType,
+        reply: MessageType,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Frame, ConnError> {
+        self.request_frame_inner(None, send, reply, payload, timeout)
+            .await
+    }
+
     async fn request_inner<T: WireEncode>(
         &self,
         expected_epoch: Option<u64>,
         send: MessageType,
         reply: MessageType,
         msg: &T,
+        timeout: Duration,
+    ) -> Result<Frame, ConnError> {
+        let frame = encode(send, msg).map_err(|e| ConnError::Protocol(e.to_string()))?;
+        self.request_frame_inner(expected_epoch, send, reply, frame.payload, timeout)
+            .await
+    }
+
+    async fn request_frame_inner(
+        &self,
+        expected_epoch: Option<u64>,
+        send: MessageType,
+        reply: MessageType,
+        payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<Frame, ConnError> {
         // Capture entry epoch BEFORE awaiting the per-reply gate so an
@@ -2367,7 +2738,7 @@ impl ConnManager {
         let gate = self.request_gate(reply);
         let _guard = gate.lock().await;
 
-        let frame = encode(send, msg).map_err(|e| ConnError::Protocol(e.to_string()))?;
+        let frame = Frame::new(send.0, payload);
         let drainable = can_drain_request(send, &frame.payload);
         let (res_tx, res_rx) = oneshot::channel();
 
@@ -2860,23 +3231,29 @@ impl ConnManager {
     /// Deliberately closes the connection after detaching state and sending a
     /// bounded best-effort `Goodbye` frame (`disconnect` in `client/conn.go`).
     pub async fn disconnect(&self) {
-        let detached = {
+        let (detached, cancels) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let cancels = self.detach_transfers_locked();
             if let Some(transport) = st.transport.take() {
                 let waiters = detach_state_locked(&mut st);
-                Some((
-                    transport.epoch,
-                    transport.tx,
-                    transport.shutdown_tx,
-                    waiters,
-                ))
+                (
+                    Some((
+                        transport.epoch,
+                        transport.tx,
+                        transport.shutdown_tx,
+                        waiters,
+                    )),
+                    cancels,
+                )
             } else {
                 let waiters = drain_pending_locked(&mut st);
                 drop(st);
+                signal_transfer_cancels(cancels);
                 notify_waiters_closed(waiters);
-                None
+                return;
             }
         };
+        signal_transfer_cancels(cancels);
         let Some((epoch, tx, shutdown_tx, waiters)) = detached else {
             return;
         };
@@ -2914,7 +3291,7 @@ impl ConnManager {
         emit_disconnected: bool,
         reason: ControlCloseReason,
     ) -> bool {
-        let (shutdown_tx, waiters) = {
+        let (shutdown_tx, waiters, cancels) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let matches = st
                 .transport
@@ -2925,9 +3302,11 @@ impl ConnManager {
             }
             let shutdown_tx = st.transport.take().map(|t| t.shutdown_tx);
             let waiters = detach_state_locked(&mut st);
-            (shutdown_tx, waiters)
+            let cancels = self.detach_transfers_locked();
+            (shutdown_tx, waiters, cancels)
         };
         info!("control connection closed reason={reason} epoch={expected_epoch}");
+        signal_transfer_cancels(cancels);
         if let Some(tx) = shutdown_tx {
             let _ = tx.send(true);
         }
@@ -3067,6 +3446,12 @@ fn detach_state_locked(st: &mut ConnState) -> Vec<oneshot::Sender<Result<Frame, 
 fn notify_waiters_closed(waiters: Vec<oneshot::Sender<Result<Frame, ConnError>>>) {
     for tx in waiters {
         let _ = tx.send(Err(ConnError::Closed));
+    }
+}
+
+fn signal_transfer_cancels(cancels: Vec<watch::Sender<bool>>) {
+    for tx in cancels {
+        let _ = tx.send(true);
     }
 }
 

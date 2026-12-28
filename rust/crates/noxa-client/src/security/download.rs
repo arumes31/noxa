@@ -159,6 +159,19 @@ impl DownloadHistory {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Replaces this history with a detached clone of `other` without holding
+    /// both locks simultaneously (`inheritTransferHistory` in
+    /// `client/tab_transfer_reconnect.go`).
+    pub fn clone_state_from(&self, other: &DownloadHistory) {
+        let (folders, order) = {
+            let src = other.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (src.folders.clone(), src.order.clone())
+        };
+        let mut dst = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        dst.folders = folders;
+        dst.order = order;
+    }
 }
 
 fn make_absolute(path: &Path) -> std::io::Result<PathBuf> {

@@ -1918,6 +1918,7 @@ dependencies = [
 name = "noxa-client"
 version = "0.7.1"
 dependencies = [
+ "argon2",
  "base64 0.23.1",
  "blake2",
  "cap-std",
@@ -1927,6 +1928,7 @@ dependencies = [
  "image",
  "noxa-admission",
  "noxa-auth",
+ "noxa-authorization",
  "noxa-connectionbenchmark",
  "noxa-deviceproof",
  "noxa-devicetrust",

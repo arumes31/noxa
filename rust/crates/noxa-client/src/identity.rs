@@ -758,6 +758,49 @@ impl IdentityManager {
         Arc::clone(&self.fence)
     }
 
+    /// Returns the key protector configured for this manager.
+    #[must_use]
+    pub fn protector(&self) -> &dyn KeyProtector {
+        self.protector.as_ref()
+    }
+
+    /// Reports whether OS key protection is enabled (`protection_mode != "off"`).
+    #[must_use]
+    pub fn protection_wanted(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .protection_mode
+            != "off"
+    }
+
+    /// Resolves `(active_id, path)` for the currently selected identity.
+    #[must_use]
+    pub fn resolve_active(&self) -> (String, PathBuf) {
+        let active = self.active_identity_id();
+        resolve_active_in(&self.root_dir, &self.identities_dir(), &active)
+    }
+
+    /// Returns the file path for identity `id` after validating its identifier.
+    pub fn identity_path_for(&self, id: &str) -> Result<PathBuf, String> {
+        self.path_for(id)
+    }
+
+    /// Loads or creates the currently active identity and returns `(identity, path)`.
+    pub fn active_identity(&self) -> Result<(Identity, PathBuf), String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.identities_dir();
+        migrate_legacy_identity_checked(&self.root_dir, &dir)?;
+        let (active_id, active_path) =
+            resolve_active_in(&self.root_dir, &dir, &guard.active_identity);
+        let wanted = guard.protection_mode != "off";
+        let id = load_or_create_identity_at(&active_path, self.protector.as_ref(), wanted)?;
+        if guard.active_identity != active_id {
+            guard.active_identity = active_id;
+        }
+        Ok((id, active_path))
+    }
+
     /// Sweeps interrupted local-data deletions under the manager's mutation lock.
     pub fn sweep_local_tombs(&self) -> bool {
         let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());

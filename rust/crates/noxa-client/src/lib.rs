@@ -80,7 +80,20 @@ pub use runtime::{
     ConnCapabilities, ConnConfig, ConnError, ConnManager, ConnectCredentials,
     ConnectionBenchmarkManager, ConnectionBenchmarkRunner, ConnectionBenchmarkStatus,
     DefaultBenchmarkRunner, DialedStream, EventSink, FrameReadErr, FrameSummary, HandoverBeginFn,
-    LobbyPrivacyPrefFn, MediaRoster, NoopQuicDialer, PinnedDialResult, PositionalInput,
-    PrivateCallDescription, QuicDialer, QuicDisabledFn, SaveDiagnosticOutcome, SecuritySnapshot,
-    SessionInfo, SessionSnapshot, StreamDiagnosticExporter, TofuHandshakeState, TransportKind,
+    LobbyPrivacyPrefFn, MediaRoster, NoopQuicDialer, OutboxServerBinding, PinnedDialResult,
+    PositionalInput, PrivateCallDescription, QuicDialer, QuicDisabledFn, SaveDiagnosticOutcome,
+    SecuritySnapshot, SessionInfo, SessionSnapshot, StreamDiagnosticExporter, TofuHandshakeState,
+    TransferTargetSnapshot, TransportKind,
+};
+
+pub mod app;
+pub use app::{
+    App, AppConfig, AttachmentLocation, AttachmentMeta, ChatAttachmentFetchFn, ChatOutboxEntry,
+    ChatOutboxRequest, ChatOutboxResult, ChatOutboxStore, ChatScanProgress, ChatSearchResult,
+    ChatTabLayout, ConnectTabResult, ConversationPlaintext, DefaultFtDialer, DesktopHooks,
+    DownloadDestination, E2eeAppHook, FileGrant, FileGrantStore, FileTransferError,
+    FileUploadSource, FtDialer, FtEndpoint, FtProgress, HistorySearchFilter, HistorySearchPage,
+    IdentityInfo, JournalEntry, NoopDesktopHooks, RatchetAppHook, SavedMessageReference,
+    SavedMessageRequest, SavedMessageResult, TabInfo, TabShutdownHint, UploadRequest, UploadSource,
+    UploadStage, VideoPortalPreview, XPostPreview, YouTubePreview,
 };
