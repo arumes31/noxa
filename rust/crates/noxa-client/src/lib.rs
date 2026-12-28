@@ -98,3 +98,27 @@ pub use app::{
     SavedMessageRequest, SavedMessageResult, TabInfo, TabShutdownHint, UploadRequest, UploadSource,
     UploadStage, VideoPortalPreview, XPostPreview, YouTubePreview,
 };
+
+pub mod desktop;
+pub use desktop::{
+    AudioFramer, AudioMode, AudioPacket, BalloonBackend, BalloonNotifier, CaptureBoost,
+    CaptureConfig, CaptureError, CaptureStats, CapturedFrame, CpuSampler, CpuTimeBackend,
+    DeepLinkInbox, DesktopIntegrationBackend, DisplayCapturePower, DisplayCapturePowerBackend,
+    EncoderCandidate, EncoderInfo, FileSingleInstanceLock, GamingOverlayBackend,
+    GamingOverlayController, GamingOverlayMonitor, GamingOverlayPeek, GamingOverlaySnapshot,
+    GamingOverlaySpeaker, GamingOverlayWindow, HotkeyBackend, HotkeyBinding, HotkeyEvent,
+    HotkeyManager, HotkeyStatus, LaunchState, MotwBackend, MotwPathError, MultiSliceTracker,
+    NativeAudioSession, NativeCallFanoutState, NativeCallShareRequest, NativeCaptureBackend,
+    NativeCaptureSession, NativeFrameDiag, NativeKeyOp, NativeMediaKeyring, NativeQualityLevel,
+    NativeSample, NativeSenderStats, NativeShareEventData, NativeShareKeyStore, NativeShareRequest,
+    NativeShareSessionState, NativeShareSnapshot, NativeShareStatus, NativeShareUpdate,
+    NativeStallState, NativeStudioScene, NativeToastActivation, NativeToastManager,
+    NativeToastRequest, NativeToastState, OpenFolderBackend, OverlayImage, OverlayLabelRasterizer,
+    OverlayPresence, OverlayRenderer, OverlayScene, OverlaySurfaceBackend, PassiveChordState,
+    PowerTransitionTracker, PriorityBoostBackend, RgbaSurface, SecondInstanceData,
+    SenderTraceBackend, SilentBalloonData, StartupMode, StartupPlan, StartupRequest, SystemTimes,
+    TaskbarBackend, TaskbarOverlayQueue, TaskbarOverlayState, ToastBackend, TrayBackend,
+    TrayController, TrayIconCache, TrayIconKey, TrayIconState, TrayMenuState, TrayPresentation,
+    TrayStatus, WinToast, WinToastAppData, WinToastError, WinToastRegistrationPlan,
+    WinToastUserData, WindowCandidate, WindowControlBackend, WindowLaunchOptions,
+};
