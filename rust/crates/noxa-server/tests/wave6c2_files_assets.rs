@@ -1,0 +1,2643 @@
+//! Comprehensive integration & security tests for Phase 6 Wave 6C-2
+//! (Files, File Acks, Role File Guards, Confined Asset Storage, Static &
+//! Animated Avatar Validation, Avatar Caching/Pruning, Asset Chunks/Acks,
+//! Channel Icons, Server Banner/Icon, and Link Preview Dispatch).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use image::codecs::gif::GifEncoder;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::{ExtendedColorType, Frame as ImgFrame, ImageEncoder, Rgba, RgbaImage};
+use noxa_authorization::{
+    Capability, ChannelPolicy, OverrideEffect, Role, RoleOverride, RolePolicy,
+};
+use noxa_broadcast::{Broadcaster, Observers};
+use noxa_config::Config;
+use noxa_filetransfer::{
+    Config as FtConfig, Error as FtError, FileStore, Principal, RequestContext, Server as FtServer,
+};
+use noxa_linkpreview::{
+    HttpRequest, HttpResponse, Service as LinkPreviewService, Transport, TransportFuture,
+};
+use noxa_netproto::{
+    ASSET_CHUNK_SIZE, AssetChunk, AssetChunkRequest, AssetMutationSaved, AvatarData, AvatarGet,
+    AvatarSet, CAPABILITY_CONVERSATION_ACTIVITY, CAPABILITY_LINK_PREVIEW, ChannelIconData,
+    ChannelIconGet, ChannelIconSet, Conversation, ConversationMember, ConversationRequest,
+    ConversationResult, Error as WireError, FileDelete, FileLink, FileLinkResponse, FileList,
+    FileListResponse, FileMutationSaved, FileRename, FileTransferInit, FileTransferInitResponse,
+    FileVersions, FileVersionsResponse, Frame, LinkPreviewRequest, LinkPreviewResult,
+    MSG_AVATAR_GET, MSG_AVATAR_SET, MSG_CHANNEL_ICON_GET, MSG_CHANNEL_ICON_SET, MSG_ERROR,
+    MSG_FILE_DELETE, MSG_FILE_LINK, MSG_FILE_LINK_RESPONSE, MSG_FILE_LIST, MSG_FILE_LIST_RESPONSE,
+    MSG_FILE_MUTATION_SAVED, MSG_FILE_RENAME, MSG_FILE_TRANSFER_INIT,
+    MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_FILE_VERSIONS, MSG_FILE_VERSIONS_RESPONSE,
+    MSG_LINK_PREVIEW_REQUEST, MSG_LINK_PREVIEW_RESULT, MSG_PING, MSG_ROLE_CHANNEL_ICON_SAVED,
+    MSG_ROLE_CHANNEL_ICON_SET, MSG_SERVER_BANNER_GET, MSG_SERVER_BANNER_SET, MSG_SERVER_ICON_GET,
+    MSG_SERVER_ICON_SET, MessageType, RoleChannelIconSaved, ServerBannerData, ServerBannerGet,
+    ServerBannerSet, ServerIconData, ServerIconGet, ServerIconSet, WireEncode, decode, encode,
+};
+use noxa_server::{
+    AVATAR_CHUNK_CACHE_SIZE, AVATAR_CHUNK_CACHE_TTL, AVATAR_PREVIOUS_DIR, AVATAR_PREVIOUS_TTL,
+    AssetError, AssetStorage, AuditStore, AvatarChunkCache, AvatarChunkEntry, BackendError,
+    ChatContentExtension, Client, CompositeExtensionDispatcher, ContentStoreError,
+    ConversationStore, DecodeSlots, Deps, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
+    ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, ExtensionDispatcher,
+    FileTransferServerAdapter, FileTransferService, FileTransferServiceError, FilesAssetsExtension,
+    MAX_AVATAR_FRAMES, MAX_CONCURRENT_IMAGE_DECODES, RoleFileAccessGuard, SessionRequestBudget,
+    StaticRoleAuthority, TcpServer, TransferKeepPredicate, asset_modes_enforce_access, asset_reply,
+    asset_storage_security_warnings, avatar_asset_base, avatar_sum, decode_avatar_image,
+    decode_image, discover_channel_icon_ids, inspect_asset_image_with_slots, inspect_avatar_image,
+    parse_file_listen_port, preflight_avatar_gif, preflight_avatar_webp, read_frame_limit_async,
+    system_time_to_go, validate_asset_image, validate_image_for_directory,
+    validate_static_image_container, webp_chunk,
+};
+use noxa_state::{Channel, Client as StateClient, Manager as StateManager};
+use noxa_store::{AuditEntry, FileRecord};
+use time::OffsetDateTime;
+use tokio::io::{DuplexStream, duplex};
+
+// =========================================================================
+// Test Helpers & Fixtures
+// =========================================================================
+
+fn temp_dir(label: &str) -> PathBuf {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).expect("random");
+    let dir = std::env::temp_dir().join(format!("noxa-w6c2-{label}-{}", hex::encode(rnd)));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        Self(temp_dir(label))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tiny_png() -> Vec<u8> {
+    let mut buf = Vec::new();
+    let enc = PngEncoder::new(&mut buf);
+    enc.write_image(&[255, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+        .expect("encode png");
+    buf
+}
+
+fn tiny_jpeg() -> Vec<u8> {
+    let mut buf = Vec::new();
+    let enc = JpegEncoder::new(&mut buf);
+    enc.write_image(&[0x7f, 0x40, 0x20], 1, 1, ExtendedColorType::Rgb8)
+        .expect("encode jpeg");
+    buf
+}
+
+fn tiny_gif() -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut buf);
+        let img = RgbaImage::from_pixel(1, 1, Rgba([0, 255, 0, 255]));
+        enc.encode_frame(ImgFrame::new(img)).expect("encode gif");
+    }
+    buf
+}
+
+fn animated_gif() -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut buf);
+        let f1 = RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255]));
+        let f2 = RgbaImage::from_pixel(2, 2, Rgba([0, 0, 255, 255]));
+        enc.encode_frame(ImgFrame::new(f1)).expect("frame 1");
+        enc.encode_frame(ImgFrame::new(f2)).expect("frame 2");
+    }
+    buf
+}
+
+fn png_with_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let base = tiny_png();
+    let iend_pos = base.windows(4).rposition(|w| w == b"IEND").expect("IEND") - 4;
+    let mut chunk = Vec::with_capacity(12 + data.len());
+    chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    chunk.extend_from_slice(chunk_type);
+    chunk.extend_from_slice(data);
+    // Compute IEEE CRC32 for valid chunk framing.
+    let crc = crc32_ieee(&chunk[4..]);
+    chunk.extend_from_slice(&crc.to_be_bytes());
+
+    let mut out = Vec::with_capacity(base.len() + chunk.len());
+    out.extend_from_slice(&base[..iend_pos]);
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&base[iend_pos..]);
+    out
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn go_testdata_path(file: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../internal/server/testdata")
+        .join(file)
+}
+
+fn b64(data: &[u8]) -> String {
+    BASE64_STANDARD.encode(data)
+}
+
+fn make_frame<T: WireEncode>(mt: MessageType, msg: &T) -> Frame {
+    encode(mt, msg).expect("encode frame")
+}
+
+async fn read_one_frame(rx: &mut DuplexStream) -> Frame {
+    tokio::time::timeout(Duration::from_secs(5), read_frame_limit_async(rx, 4 << 20))
+        .await
+        .expect("frame timeout")
+        .expect("read frame")
+}
+
+fn make_client(
+    server: &TcpServer,
+    id: &str,
+    uid: &str,
+    user_id: i64,
+) -> (Arc<Client>, DuplexStream) {
+    let (server_w, client_r) = duplex(1024 * 1024);
+    let client = Client::new(
+        id.to_string(),
+        "127.0.0.1:45000".to_string(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(server_w)),
+    );
+    client.set_identity(uid, uid, user_id, false);
+    if let Some(state) = server.deps().state.as_ref() {
+        state.add_client(StateClient {
+            client_id: id.to_string(),
+            unique_id: uid.to_string(),
+            user_id,
+            nickname: uid.to_string(),
+            ..Default::default()
+        });
+    }
+    (client, client_r)
+}
+
+// =========================================================================
+// Fakes for Wave 6C-2 Integration Tests
+// =========================================================================
+
+type AuditLogRow = (String, String, String, String, Vec<i64>);
+
+#[derive(Default)]
+struct FakeAudit {
+    entries: Mutex<Vec<AuditLogRow>>,
+}
+
+#[async_trait]
+impl AuditStore for FakeAudit {
+    async fn audit_scoped(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        detail: &str,
+        channel_ids: &[i64],
+    ) {
+        self.entries.lock().unwrap().push((
+            actor.to_string(),
+            action.to_string(),
+            target.to_string(),
+            detail.to_string(),
+            channel_ids.to_vec(),
+        ));
+    }
+
+    async fn audit_list(
+        &self,
+        _before_id: i64,
+        _limit: i64,
+    ) -> Result<Vec<AuditEntry>, BackendError> {
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordedUpload {
+    channel_id: i64,
+    folder: String,
+    name: String,
+    size: i64,
+    uploader: String,
+    quota_mb: i64,
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedMove {
+    from_channel: i64,
+    from_folder: String,
+    from_name: String,
+    to_channel: i64,
+    to_folder: String,
+    to_name: String,
+}
+
+#[derive(Default)]
+struct FakeFileTransfer {
+    files: Mutex<Vec<FileRecord>>,
+    uploads: Mutex<Vec<RecordedUpload>>,
+    downloads: Mutex<Vec<(i64, String, String)>>,
+    deleted: Mutex<Vec<(i64, String, String)>>,
+    moved: Mutex<Vec<RecordedMove>>,
+    revoked_checks: Mutex<Vec<bool>>,
+    last_revoke_predicate: Mutex<Option<TransferKeepPredicate>>,
+    fingerprint: Mutex<String>,
+    fail_delete: Mutex<bool>,
+    fail_move: Mutex<bool>,
+}
+
+#[async_trait]
+impl FileTransferService for FakeFileTransfer {
+    async fn init_upload(
+        &self,
+        _ctx: &RequestContext,
+        channel_id: i64,
+        folder: &str,
+        name: &str,
+        size: i64,
+        uploader: &str,
+        uploader_quota_mb: i64,
+    ) -> Result<(String, String), FileTransferServiceError> {
+        self.uploads.lock().unwrap().push(RecordedUpload {
+            channel_id,
+            folder: folder.to_string(),
+            name: name.to_string(),
+            size,
+            uploader: uploader.to_string(),
+            quota_mb: uploader_quota_mb,
+            sha256: None,
+        });
+        Ok(("tid-1".to_string(), "tok-1".to_string()))
+    }
+
+    fn supports_resumable_upload(&self) -> bool {
+        true
+    }
+
+    async fn init_resumable_upload(
+        &self,
+        _ctx: &RequestContext,
+        channel_id: i64,
+        folder: &str,
+        name: &str,
+        size: i64,
+        uploader: &str,
+        uploader_quota_mb: i64,
+        sha256: &str,
+    ) -> Result<(String, String, i64, bool), FileTransferServiceError> {
+        self.uploads.lock().unwrap().push(RecordedUpload {
+            channel_id,
+            folder: folder.to_string(),
+            name: name.to_string(),
+            size,
+            uploader: uploader.to_string(),
+            quota_mb: uploader_quota_mb,
+            sha256: Some(sha256.to_string()),
+        });
+        Ok(("tid-3".to_string(), "tok-3".to_string(), 7, true))
+    }
+
+    async fn init_download(
+        &self,
+        _ctx: &RequestContext,
+        channel_id: i64,
+        folder: &str,
+        name: &str,
+    ) -> Result<(String, String), FileTransferServiceError> {
+        self.downloads
+            .lock()
+            .unwrap()
+            .push((channel_id, folder.to_string(), name.to_string()));
+        Ok(("tid-2".to_string(), "tok-2".to_string()))
+    }
+
+    async fn list_files(
+        &self,
+        channel_id: i64,
+        folder: &str,
+    ) -> Result<Vec<FileRecord>, FileTransferServiceError> {
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f.channel_id == channel_id && f.folder == folder)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_file_folders(
+        &self,
+        channel_id: i64,
+    ) -> Result<Vec<String>, FileTransferServiceError> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for f in self.files.lock().unwrap().iter() {
+            if f.channel_id == channel_id && !f.folder.is_empty() && seen.insert(f.folder.clone()) {
+                out.push(f.folder.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_file_versions(
+        &self,
+        channel_id: i64,
+        folder: &str,
+        name: &str,
+    ) -> Result<Vec<FileRecord>, FileTransferServiceError> {
+        let prefix = format!("{name}.v");
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| {
+                f.channel_id == channel_id && f.folder == folder && f.name.starts_with(&prefix)
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn get_file(
+        &self,
+        channel_id: i64,
+        folder: &str,
+        name: &str,
+    ) -> Result<Option<FileRecord>, FileTransferServiceError> {
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|f| f.channel_id == channel_id && f.folder == folder && f.name == name)
+            .cloned())
+    }
+
+    async fn delete_file(
+        &self,
+        _ctx: &RequestContext,
+        channel_id: i64,
+        folder: &str,
+        name: &str,
+    ) -> Result<(), FileTransferServiceError> {
+        if *self.fail_delete.lock().unwrap() {
+            return Err(FileTransferServiceError::Other(
+                "delete backend failed".into(),
+            ));
+        }
+        self.deleted
+            .lock()
+            .unwrap()
+            .push((channel_id, folder.to_string(), name.to_string()));
+        self.files
+            .lock()
+            .unwrap()
+            .retain(|f| !(f.channel_id == channel_id && f.folder == folder && f.name == name));
+        Ok(())
+    }
+
+    async fn delete_folder(
+        &self,
+        channel_id: i64,
+        folder: &str,
+    ) -> Result<(), FileTransferServiceError> {
+        self.files
+            .lock()
+            .unwrap()
+            .retain(|f| !(f.channel_id == channel_id && f.folder == folder));
+        Ok(())
+    }
+
+    async fn move_file(
+        &self,
+        _ctx: &RequestContext,
+        channel_id: i64,
+        folder: &str,
+        name: &str,
+        new_channel_id: i64,
+        new_folder: &str,
+        new_name: &str,
+    ) -> Result<(), FileTransferServiceError> {
+        if *self.fail_move.lock().unwrap() {
+            return Err(FileTransferServiceError::Other(
+                "move backend failed".into(),
+            ));
+        }
+        self.moved.lock().unwrap().push(RecordedMove {
+            from_channel: channel_id,
+            from_folder: folder.to_string(),
+            from_name: name.to_string(),
+            to_channel: new_channel_id,
+            to_folder: new_folder.to_string(),
+            to_name: new_name.to_string(),
+        });
+        for rec in self.files.lock().unwrap().iter_mut() {
+            if rec.channel_id == channel_id && rec.folder == folder && rec.name == name {
+                rec.channel_id = new_channel_id;
+                rec.folder = new_folder.to_string();
+                rec.name = new_name.to_string();
+            }
+        }
+        Ok(())
+    }
+
+    async fn channel_quota(&self, channel_id: i64) -> Result<(i64, i64), FileTransferServiceError> {
+        let used: i64 = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f.channel_id == channel_id)
+            .map(|f| f.size)
+            .sum();
+        Ok((used, 10 << 20))
+    }
+
+    async fn create_link(
+        &self,
+        _ctx: &RequestContext,
+        _channel_id: i64,
+        _folder: &str,
+        _name: &str,
+    ) -> Result<(String, SystemTime), FileTransferServiceError> {
+        Ok((
+            "deadbeef".to_string(),
+            SystemTime::now() + Duration::from_secs(900),
+        ))
+    }
+
+    async fn revoke_transfers(&self, allowed: TransferKeepPredicate) {
+        self.revoked_checks.lock().unwrap().push(true);
+        *self.last_revoke_predicate.lock().unwrap() = Some(allowed);
+    }
+
+    fn port(&self) -> u16 {
+        12336
+    }
+
+    fn fingerprint(&self) -> String {
+        self.fingerprint.lock().unwrap().clone()
+    }
+}
+
+#[derive(Default)]
+struct FakeConversationStore {
+    /// group_id -> list of (uid, pending)
+    members: Mutex<HashMap<String, Vec<(String, bool)>>>,
+}
+
+#[async_trait]
+impl ConversationStore for FakeConversationStore {
+    async fn create_conversation(
+        &self,
+        _uid: &str,
+        _name: &str,
+    ) -> Result<Conversation, ContentStoreError> {
+        Err(ContentStoreError::Unavailable("not implemented".into()))
+    }
+
+    async fn change_conversation(
+        &self,
+        _uid: &str,
+        _req: &ConversationRequest,
+    ) -> Result<(Vec<String>, bool), ContentStoreError> {
+        Err(ContentStoreError::Unavailable("not implemented".into()))
+    }
+
+    async fn send_conversation(
+        &self,
+        _uid: &str,
+        _req: &ConversationRequest,
+    ) -> Result<(i64, Vec<String>), ContentStoreError> {
+        Err(ContentStoreError::Unavailable("not implemented".into()))
+    }
+
+    async fn mark_conversation_read(
+        &self,
+        _uid: &str,
+        _id: &str,
+        _message_id: i64,
+    ) -> Result<(), ContentStoreError> {
+        Ok(())
+    }
+
+    async fn read_conversations(
+        &self,
+        uid: &str,
+        req: &ConversationRequest,
+    ) -> Result<ConversationResult, ContentStoreError> {
+        let map = self.members.lock().unwrap();
+        let Some(entries) = map.get(&req.id) else {
+            return Err(ContentStoreError::ConversationDenied);
+        };
+        if !entries.iter().any(|(u, _)| u == uid) {
+            return Err(ContentStoreError::ConversationDenied);
+        }
+        let conv = Conversation {
+            id: req.id.clone(),
+            members: entries
+                .iter()
+                .map(|(u, pending)| ConversationMember {
+                    unique_id: u.clone(),
+                    pending: *pending,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        Ok(ConversationResult {
+            conversations: vec![conv],
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Default)]
+struct InMemoryFtStore {
+    files: Mutex<Vec<FileRecord>>,
+}
+
+impl FileStore for InMemoryFtStore {
+    fn add_file<'a>(
+        &'a self,
+        rec: FileRecord,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut files = self.files.lock().unwrap();
+            files.retain(|f| {
+                !(f.channel_id == rec.channel_id && f.folder == rec.folder && f.name == rec.name)
+            });
+            files.push(rec);
+            Ok(())
+        })
+    }
+
+    fn channel_file_usage<'a>(
+        &'a self,
+        channel_id: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<i64, FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| f.channel_id == channel_id)
+                .map(|f| f.size)
+                .sum())
+        })
+    }
+
+    fn uploader_file_usage<'a>(
+        &'a self,
+        uploader: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<i64, FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| f.uploader == uploader)
+                .map(|f| f.size)
+                .sum())
+        })
+    }
+
+    fn get_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<FileRecord, FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.files
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|f| f.channel_id == channel_id && f.folder == folder && f.name == name)
+                .cloned()
+                .ok_or_else(|| FtError::other("file not found"))
+        })
+    }
+
+    fn list_files<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<FileRecord>, FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| f.channel_id == channel_id && f.folder == folder)
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn list_file_folders<'a>(
+        &'a self,
+        channel_id: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for f in self.files.lock().unwrap().iter() {
+                if f.channel_id == channel_id
+                    && !f.folder.is_empty()
+                    && seen.insert(f.folder.clone())
+                {
+                    out.push(f.folder.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn list_file_versions<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<FileRecord>, FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            let prefix = format!("{name}.v");
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| {
+                    f.channel_id == channel_id && f.folder == folder && f.name.starts_with(&prefix)
+                })
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn find_file_by_sha<'a>(
+        &'a self,
+        channel_id: i64,
+        sha256: &'a str,
+        excl_folder: &'a str,
+        excl_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<FileRecord>, FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|f| {
+                    f.channel_id == channel_id
+                        && f.sha256 == sha256
+                        && !(f.folder == excl_folder && f.name == excl_name)
+                })
+                .cloned())
+        })
+    }
+
+    fn rename_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+        new_folder: &'a str,
+        new_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FtError>> + Send + 'a>> {
+        self.move_file(channel_id, folder, name, channel_id, new_folder, new_name)
+    }
+
+    fn delete_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.files
+                .lock()
+                .unwrap()
+                .retain(|f| !(f.channel_id == channel_id && f.folder == folder && f.name == name));
+            Ok(())
+        })
+    }
+
+    fn move_file<'a>(
+        &'a self,
+        channel_id: i64,
+        folder: &'a str,
+        name: &'a str,
+        new_channel_id: i64,
+        new_folder: &'a str,
+        new_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            for f in self.files.lock().unwrap().iter_mut() {
+                if f.channel_id == channel_id && f.folder == folder && f.name == name {
+                    f.channel_id = new_channel_id;
+                    f.folder = new_folder.to_string();
+                    f.name = new_name.to_string();
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn file_content_usage<'a>(
+        &'a self,
+        channel_id: i64,
+        sha256: &'a str,
+        uploader: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(i64, i64), FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            let files = self.files.lock().unwrap();
+            let ch_count = files
+                .iter()
+                .filter(|f| f.channel_id == channel_id && f.sha256 == sha256)
+                .count() as i64;
+            let up_count = files
+                .iter()
+                .filter(|f| {
+                    f.channel_id == channel_id && f.sha256 == sha256 && f.uploader == uploader
+                })
+                .count() as i64;
+            Ok((ch_count, up_count))
+        })
+    }
+
+    fn uploader_content_usage_except<'a>(
+        &'a self,
+        channel_id: i64,
+        sha256: &'a str,
+        uploader: &'a str,
+        folder: &'a str,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<i64, FtError>> + Send + 'a>> {
+        Box::pin(async move {
+            let count = self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| {
+                    f.channel_id == channel_id
+                        && f.sha256 == sha256
+                        && f.uploader == uploader
+                        && !(f.folder == folder && f.name == name)
+                })
+                .count() as i64;
+            Ok(count)
+        })
+    }
+}
+
+struct MockPreviewTransport {
+    html: Vec<u8>,
+}
+
+impl Transport for MockPreviewTransport {
+    fn round_trip<'a>(&'a self, req: HttpRequest) -> TransportFuture<'a> {
+        let html = self.html.clone();
+        Box::pin(async move {
+            Ok(HttpResponse {
+                status: 200,
+                content_type: Some("text/html; charset=utf-8".to_string()),
+                location: None,
+                body: html,
+                final_url: req.url,
+            })
+        })
+    }
+}
+
+fn test_role_authority(owner_id: i64, caps: &[Capability]) -> Arc<StaticRoleAuthority> {
+    Arc::new(StaticRoleAuthority::new(RolePolicy {
+        revision: 1,
+        owner_id,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".into(),
+            permissions: caps.to_vec(),
+            ..Default::default()
+        }],
+        channels: vec![
+            ChannelPolicy {
+                channel_id: 1,
+                ..Default::default()
+            },
+            ChannelPolicy {
+                channel_id: 2,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }))
+}
+
+fn build_test_server(
+    root: &Path,
+    authority: Arc<StaticRoleAuthority>,
+    ext: Arc<FilesAssetsExtension>,
+    configure: impl FnOnce(&mut Config),
+) -> (Arc<TcpServer>, Arc<StateManager>, Arc<FakeAudit>) {
+    let state = Arc::new(StateManager::new());
+    state.add_channel(Channel {
+        channel_id: 1,
+        name: "general".to_string(),
+        ..Default::default()
+    });
+    state.add_channel(Channel {
+        channel_id: 2,
+        name: "target".to_string(),
+        ..Default::default()
+    });
+    let audit = Arc::new(FakeAudit::default());
+    let mut cfg = Config::default();
+    cfg.file_root = root.to_string_lossy().into_owned();
+    cfg.health_addr = "127.0.0.1:12337".to_string();
+    configure(&mut cfg);
+    let deps = Deps {
+        state: Some(Arc::clone(&state)),
+        broadcast: Some(Broadcaster::new(
+            Some(Arc::clone(&state)),
+            Observers::default(),
+        )),
+        authority: Some(authority),
+        audit: Some(Arc::clone(&audit) as Arc<dyn AuditStore>),
+        extension_dispatcher: Some(ext),
+        ..Default::default()
+    };
+    (TcpServer::new(cfg, deps), state, audit)
+}
+
+// =========================================================================
+// 1. File Transfer Handlers, Acks & Role Guards (files.go / file_ack.go / role_files.go)
+// =========================================================================
+
+#[tokio::test]
+async fn test_file_transfer_init_upload_resumable_guest_and_download() {
+    let dir = TempDirGuard::new("ft-init");
+    let ft = Arc::new(FakeFileTransfer::default());
+    *ft.fingerprint.lock().unwrap() = "sha256:abc".to_string();
+    let ext = Arc::new(FilesAssetsExtension::new().with_file_transfer(Arc::clone(&ft) as _));
+    let auth = test_role_authority(
+        99,
+        &[
+            Capability::VIEW_CHANNEL,
+            Capability::UPLOAD_FILES,
+            Capability::DOWNLOAD_FILES,
+        ],
+    );
+    let (server, _, _) = build_test_server(dir.path(), auth, ext, |c| {
+        c.file_user_quota_mb = 25;
+    });
+
+    // Regular member: plain upload, resumable upload with SHA-256, download.
+    let (user, mut user_rx) = make_client(&server, "c-user", "user-uid", 2);
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 1,
+                    direction: "upload".into(),
+                    name: "a.txt".into(),
+                    size: 42,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut user_rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_FILE_TRANSFER_INIT_RESPONSE);
+    let resp: FileTransferInitResponse = decode(Some(&f)).unwrap();
+    assert_eq!(resp.transfer_id, "tid-1");
+    assert_eq!(resp.token, "tok-1");
+    assert_eq!(resp.port, 12336);
+    assert!(resp.tls);
+    assert_eq!(resp.tls_fingerprint, "sha256:abc");
+    assert!(!resp.resumable);
+
+    let sum = "ab".repeat(32);
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 1,
+                    direction: "upload".into(),
+                    name: "big.bin".into(),
+                    size: 100,
+                    sha256: sum.clone(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut user_rx).await;
+    let resp: FileTransferInitResponse = decode(Some(&f)).unwrap();
+    assert!(resp.resumable);
+    assert_eq!(resp.resume_offset, 7);
+    assert_eq!(resp.token, "tok-3");
+
+    // Ephemeral guest: NEVER resumable even when SHA-256 is provided.
+    let (guest, mut guest_rx) = make_client(&server, "c-guest", "guest:abc", 0);
+    server
+        .dispatch(
+            &guest,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 1,
+                    direction: "upload".into(),
+                    name: "guest.bin".into(),
+                    size: 42,
+                    sha256: sum,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut guest_rx).await;
+    let resp: FileTransferInitResponse = decode(Some(&f)).unwrap();
+    assert!(!resp.resumable);
+    assert_eq!(resp.token, "tok-1");
+
+    // Owner also receives the configured uploader quota ceiling (25 MiB).
+    let (owner, mut owner_rx) = make_client(&server, "c-owner", "owner-uid", 99);
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 1,
+                    direction: "upload".into(),
+                    name: "owner.bin".into(),
+                    size: 1,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let _ = read_one_frame(&mut owner_rx).await;
+    {
+        let uploads = ft.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 4);
+        assert!(uploads.iter().all(|u| u.quota_mb == 25));
+        assert_eq!(uploads[0].channel_id, 1);
+        assert_eq!(uploads[0].folder, "");
+        assert_eq!(uploads[0].name, "a.txt");
+        assert_eq!(uploads[0].size, 42);
+        assert_eq!(uploads[0].uploader, "user-uid");
+        assert_eq!(uploads[0].sha256, None);
+        assert_eq!(uploads[1].sha256.as_deref(), Some("ab".repeat(32).as_str()));
+    }
+
+    // Download token.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 1,
+                    direction: "download".into(),
+                    name: "a.txt".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut user_rx).await;
+    let resp: FileTransferInitResponse = decode(Some(&f)).unwrap();
+    assert_eq!(resp.transfer_id, "tid-2");
+    assert_eq!(resp.token, "tok-2");
+
+    // Invalid direction rejected.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 1,
+                    direction: "sideways".into(),
+                    name: "a.txt".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut user_rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_ERROR);
+    let err: WireError = decode(Some(&f)).unwrap();
+    assert_eq!(err.code, ERR_CODE_MALFORMED);
+}
+
+#[tokio::test]
+async fn test_file_list_quota_conversation_folder_hiding_and_sealed_filter() {
+    let dir = TempDirGuard::new("ft-list");
+    let ft = Arc::new(FakeFileTransfer::default());
+    let now = OffsetDateTime::now_utc();
+    *ft.files.lock().unwrap() = vec![
+        FileRecord {
+            channel_id: 0,
+            folder: String::new(),
+            name: "public.txt".into(),
+            size: 10,
+            sha256: "aaa".into(),
+            uploader: "other-uid".into(),
+            encrypted: false,
+            uploaded_at: now,
+            id: 1,
+        },
+        FileRecord {
+            channel_id: 0,
+            folder: String::new(),
+            name: "foreign.vcx".into(),
+            size: 20,
+            sha256: "bbb".into(),
+            uploader: "other-uid".into(),
+            encrypted: true,
+            uploaded_at: now,
+            id: 2,
+        },
+        FileRecord {
+            channel_id: 0,
+            folder: String::new(),
+            name: "own.vcx".into(),
+            size: 30,
+            sha256: "ccc".into(),
+            uploader: "user-uid".into(),
+            encrypted: true,
+            uploaded_at: now,
+            id: 3,
+        },
+        FileRecord {
+            channel_id: 0,
+            folder: "private-groups/11111111-1111-4111-8111-111111111111".into(),
+            name: "secret.vcx".into(),
+            size: 40,
+            sha256: "ddd".into(),
+            uploader: "other-uid".into(),
+            encrypted: true,
+            uploaded_at: now,
+            id: 4,
+        },
+        FileRecord {
+            channel_id: 0,
+            folder: "docs".into(),
+            name: "readme.md".into(),
+            size: 5,
+            sha256: "eee".into(),
+            uploader: "other-uid".into(),
+            encrypted: false,
+            uploaded_at: now,
+            id: 5,
+        },
+    ];
+    let ext = Arc::new(FilesAssetsExtension::new().with_file_transfer(Arc::clone(&ft) as _));
+    let auth = Arc::new(StaticRoleAuthority::with_everyone_caps(
+        99,
+        &[Capability::VIEW_CHANNEL, Capability::DOWNLOAD_FILES],
+    ));
+    let (server, _, _) = build_test_server(dir.path(), auth, ext, |_| {});
+    let (user, mut rx) = make_client(&server, "c-1", "user-uid", 2);
+
+    // Listing scope 0 hides foreign sealed files and hides private-groups folders.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_LIST,
+                &FileList {
+                    channel_id: 0,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_FILE_LIST_RESPONSE);
+    let resp: FileListResponse = decode(Some(&f)).unwrap();
+    let names: Vec<&str> = resp.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["public.txt", "own.vcx"]);
+    assert_eq!(resp.folders, vec!["docs"]);
+    assert_eq!(resp.used_bytes, 105);
+    assert_eq!(resp.quota_bytes, 10 << 20);
+
+    // Direct listing of a reserved private-groups folder is denied.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_LIST,
+                &FileList {
+                    channel_id: 0,
+                    folder: "Private-Groups/11111111-1111-4111-8111-111111111111".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut rx).await;
+    let err: WireError = decode(Some(&f)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // Legacy non-root path rejected.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_LIST,
+                &FileList {
+                    channel_id: 0,
+                    path: "/sub".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut rx).await;
+    let err: WireError = decode(Some(&f)).unwrap();
+    assert_eq!(err.code, ERR_CODE_MALFORMED);
+}
+
+#[tokio::test]
+async fn test_file_delete_rename_cross_channel_versions_and_acks() {
+    let dir = TempDirGuard::new("ft-mut");
+    let ft = Arc::new(FakeFileTransfer::default());
+    let now = OffsetDateTime::now_utc();
+    *ft.files.lock().unwrap() = vec![
+        FileRecord {
+            id: 1,
+            channel_id: 1,
+            folder: String::new(),
+            name: "owned.txt".into(),
+            size: 10,
+            sha256: String::new(),
+            uploader: "user-uid".into(),
+            encrypted: false,
+            uploaded_at: now,
+        },
+        FileRecord {
+            id: 2,
+            channel_id: 1,
+            folder: String::new(),
+            name: "owned.txt.v1".into(),
+            size: 8,
+            sha256: String::new(),
+            uploader: "user-uid".into(),
+            encrypted: false,
+            uploaded_at: now,
+        },
+        FileRecord {
+            id: 3,
+            channel_id: 1,
+            folder: String::new(),
+            name: "foreign.txt".into(),
+            size: 12,
+            sha256: String::new(),
+            uploader: "victim-uid".into(),
+            encrypted: false,
+            uploaded_at: now,
+        },
+    ];
+    let ext = Arc::new(FilesAssetsExtension::new().with_file_transfer(Arc::clone(&ft) as _));
+    // Give @everyone ViewChannel + ManageFiles + UploadFiles (NO DownloadFiles).
+    let auth = test_role_authority(
+        99,
+        &[
+            Capability::VIEW_CHANNEL,
+            Capability::MANAGE_FILES,
+            Capability::UPLOAD_FILES,
+        ],
+    );
+    let (server, _, audit) = build_test_server(dir.path(), Arc::clone(&auth), ext, |_| {});
+    let (user, mut rx) = make_client(&server, "c-user", "user-uid", 2);
+
+    // Cross-channel move of foreign.txt WITHOUT DownloadFiles on source must be denied!
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_RENAME,
+                &FileRename {
+                    ack_requested: true,
+                    channel_id: 1,
+                    name: "foreign.txt".into(),
+                    new_channel_id: 2,
+                    new_name: "stolen.txt".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut rx).await;
+    let err: WireError = decode(Some(&f)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+    assert!(ft.moved.lock().unwrap().is_empty());
+
+    // Grant DownloadFiles -> cross-channel move succeeds with FileMutationSaved ack!
+    auth.set_policy(RolePolicy {
+        revision: 2,
+        owner_id: 99,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".into(),
+            permissions: vec![
+                Capability::VIEW_CHANNEL,
+                Capability::MANAGE_FILES,
+                Capability::UPLOAD_FILES,
+                Capability::DOWNLOAD_FILES,
+            ],
+            ..Default::default()
+        }],
+        channels: vec![
+            ChannelPolicy {
+                channel_id: 1,
+                ..Default::default()
+            },
+            ChannelPolicy {
+                channel_id: 2,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_RENAME,
+                &FileRename {
+                    ack_requested: true,
+                    channel_id: 1,
+                    name: "foreign.txt".into(),
+                    new_channel_id: 2,
+                    new_folder: "archive".into(),
+                    new_name: "moved.txt".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_FILE_MUTATION_SAVED);
+    let saved: FileMutationSaved = decode(Some(&f)).unwrap();
+    assert_eq!(saved.operation, MSG_FILE_RENAME);
+    assert_eq!(saved.client_id, "c-user");
+    assert_eq!(saved.new_channel_id, 2);
+    assert_eq!(saved.new_name, "moved.txt");
+    {
+        let moved = ft.moved.lock().unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].from_channel, 1);
+        assert_eq!(moved[0].from_folder, "");
+        assert_eq!(moved[0].from_name, "foreign.txt");
+        assert_eq!(moved[0].to_channel, 2);
+        assert_eq!(moved[0].to_folder, "archive");
+        assert_eq!(moved[0].to_name, "moved.txt");
+    }
+
+    // Versions listing returns owned.txt.v1.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_VERSIONS,
+                &FileVersions {
+                    channel_id: 1,
+                    name: "owned.txt".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_FILE_VERSIONS_RESPONSE);
+    let vers: FileVersionsResponse = decode(Some(&f)).unwrap();
+    assert_eq!(vers.entries.len(), 1);
+    assert_eq!(vers.entries[0].name, "owned.txt.v1");
+
+    // Delete with ack_requested=true emits FileMutationSaved and audits file_delete.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_DELETE,
+                &FileDelete {
+                    ack_requested: true,
+                    channel_id: 1,
+                    name: "owned.txt".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_FILE_MUTATION_SAVED);
+    let saved: FileMutationSaved = decode(Some(&f)).unwrap();
+    assert_eq!(saved.operation, MSG_FILE_DELETE);
+    assert_eq!(saved.name, "owned.txt");
+    let audits = audit.entries.lock().unwrap();
+    assert!(audits.iter().any(|(_, act, _, _, _)| act == "file_rename"));
+    assert!(audits.iter().any(|(_, act, _, _, _)| act == "file_delete"));
+}
+
+#[tokio::test]
+async fn test_file_link_https_enforcement_and_uploader_gate() {
+    let dir = TempDirGuard::new("ft-link");
+    let ft = Arc::new(FakeFileTransfer::default());
+    ft.files.lock().unwrap().push(FileRecord {
+        id: 1,
+        channel_id: 1,
+        folder: String::new(),
+        name: "a.txt".into(),
+        size: 10,
+        sha256: String::new(),
+        uploader: "user-uid".into(),
+        encrypted: false,
+        uploaded_at: OffsetDateTime::now_utc(),
+    });
+    let ext = Arc::new(FilesAssetsExtension::new().with_file_transfer(Arc::clone(&ft) as _));
+    let auth = test_role_authority(99, &[Capability::VIEW_CHANNEL, Capability::DOWNLOAD_FILES]);
+
+    // Plaintext health without download_public_origin must be refused.
+    let (srv_plain, _, _) =
+        build_test_server(dir.path(), Arc::clone(&auth), Arc::clone(&ext), |c| {
+            c.health_tls_enabled = false;
+            c.download_public_origin.clear();
+        });
+    let (user, mut rx) = make_client(&srv_plain, "c-u", "user-uid", 2);
+    srv_plain
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_LINK,
+                &FileLink {
+                    channel_id: 1,
+                    name: "a.txt".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_UNAVAILABLE);
+
+    // Configured HTTPS origin succeeds for uploader and denies other non-manager users.
+    let (srv_https, _, _) = build_test_server(dir.path(), Arc::clone(&auth), ext, |c| {
+        c.health_tls_enabled = false;
+        c.download_public_origin = "https://files.example:8443".into();
+        c.health_addr = "[::1]:12337".into();
+    });
+    let (other, mut other_rx) = make_client(&srv_https, "c-o", "other-uid", 3);
+    srv_https
+        .dispatch(
+            &other,
+            &make_frame(
+                MSG_FILE_LINK,
+                &FileLink {
+                    channel_id: 1,
+                    name: "a.txt".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut other_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    let (uploader, mut up_rx) = make_client(&srv_https, "c-u2", "user-uid", 2);
+    srv_https
+        .dispatch(
+            &uploader,
+            &make_frame(
+                MSG_FILE_LINK,
+                &FileLink {
+                    channel_id: 1,
+                    name: "a.txt".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut up_rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_FILE_LINK_RESPONSE);
+    let resp: FileLinkResponse = decode(Some(&f)).unwrap();
+    assert_eq!(resp.path, "/dl/deadbeef");
+    assert_eq!(resp.scheme, "https");
+    assert_eq!(resp.public_origin, "https://files.example:8443");
+    assert_eq!(resp.health_port, 12337);
+    assert!(resp.session_bound);
+    assert!(resp.expires_at > 0);
+
+    // Port parsing helper checks.
+    assert_eq!(parse_file_listen_port("[::1]:12337").unwrap(), 12337);
+    assert!(parse_file_listen_port("not-a-listen-address").is_err());
+    assert!(parse_file_listen_port(":0").is_err());
+}
+
+#[tokio::test]
+async fn test_role_file_guard_conversation_access_and_disconnect_revocation() {
+    let dir = TempDirGuard::new("ft-guard");
+    let group_id = "11111111-1111-4111-8111-111111111111";
+    let group_folder = format!("private-groups/{group_id}");
+    let vcx_name = format!("{}.vcx", "a".repeat(32));
+
+    let ft = Arc::new(FakeFileTransfer::default());
+    let conv_store = Arc::new(FakeConversationStore::default());
+    conv_store.members.lock().unwrap().insert(
+        group_id.to_string(),
+        vec![
+            ("member-uid".to_string(), false),
+            ("pending-uid".to_string(), true),
+        ],
+    );
+    let ext = Arc::new(
+        FilesAssetsExtension::new()
+            .with_file_transfer(Arc::clone(&ft) as _)
+            .with_conversation_store(conv_store),
+    );
+    let auth = Arc::new(StaticRoleAuthority::with_everyone_caps(
+        99,
+        &[
+            Capability::VIEW_CHANNEL,
+            Capability::UPLOAD_FILES,
+            Capability::DOWNLOAD_FILES,
+        ],
+    ));
+    let (server, _, _) = build_test_server(dir.path(), auth, Arc::clone(&ext), |_| {});
+
+    let (member, mut member_rx) = make_client(&server, "c-mem", "member-uid", 2);
+    let (pending, mut pending_rx) = make_client(&server, "c-pend", "pending-uid", 3);
+
+    // Accepted member can upload valid .vcx attachment to private-groups/<uuid>.
+    server
+        .dispatch(
+            &member,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 0,
+                    direction: "upload".into(),
+                    folder: group_folder.clone(),
+                    name: vcx_name.clone(),
+                    size: 64,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut member_rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_FILE_TRANSFER_INIT_RESPONSE);
+
+    // Non-.vcx filename rejected for private-groups upload.
+    server
+        .dispatch(
+            &member,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 0,
+                    direction: "upload".into(),
+                    folder: group_folder.clone(),
+                    name: "plain.txt".into(),
+                    size: 64,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut member_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // Pending (not yet accepted) user denied.
+    server
+        .dispatch(
+            &pending,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 0,
+                    direction: "download".into(),
+                    folder: group_folder.clone(),
+                    name: vcx_name,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut pending_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // Disconnect revokes ONLY the disconnected session's transfers.
+    ext.on_disconnect(&server, &member).await;
+    let pred = ft
+        .last_revoke_predicate
+        .lock()
+        .unwrap()
+        .take()
+        .expect("revoke predicate recorded");
+    assert!(!pred(
+        &Principal {
+            user_id: 2,
+            session_id: "c-mem".into()
+        },
+        1,
+        "upload"
+    ));
+    assert!(pred(
+        &Principal {
+            user_id: 2,
+            session_id: "c-other".into()
+        },
+        1,
+        "download"
+    ));
+
+    // RoleFileAccessGuard rejects forged/unregistered principals.
+    let guard = RoleFileAccessGuard::new(Arc::clone(&server), Arc::clone(&ext));
+    let forged = Principal {
+        user_id: 999,
+        session_id: "c-mem".into(),
+    };
+    let res = noxa_filetransfer::AccessGuard::authorize(
+        &guard,
+        RequestContext::new().with_transfer_folder(""),
+        forged,
+        1,
+        "download",
+        Box::new(|_| Box::pin(async { Ok(()) })),
+    )
+    .await;
+    assert!(matches!(res, Err(FtError::AccessRevoked)));
+}
+
+#[tokio::test]
+async fn test_real_noxa_filetransfer_server_adapter_roundtrip() {
+    let dir = TempDirGuard::new("ft-real-adapter");
+    let store = Arc::new(InMemoryFtStore::default());
+    let ft_srv = FtServer::new(
+        FtConfig {
+            addr: "127.0.0.1:12336".into(),
+            root_dir: dir.path().to_path_buf(),
+            max_size_mb: 10,
+            channel_quota_mb: 50,
+            ..Default::default()
+        },
+        store,
+    );
+    let adapter = Arc::new(FileTransferServerAdapter::new(ft_srv));
+    let ext = Arc::new(FilesAssetsExtension::new().with_file_transfer(adapter));
+    let auth = test_role_authority(
+        99,
+        &[
+            Capability::VIEW_CHANNEL,
+            Capability::UPLOAD_FILES,
+            Capability::DOWNLOAD_FILES,
+        ],
+    );
+    let (server, _, _) = build_test_server(dir.path(), auth, ext, |_| {});
+    let (user, mut rx) = make_client(&server, "c-real", "user-uid", 2);
+
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 1,
+                    direction: "upload".into(),
+                    name: "hello.txt".into(),
+                    size: 16,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_FILE_TRANSFER_INIT_RESPONSE);
+    let resp: FileTransferInitResponse = decode(Some(&f)).unwrap();
+    assert!(!resp.transfer_id.is_empty());
+    assert!(!resp.token.is_empty());
+    assert_eq!(resp.port, 12336);
+}
+
+// =========================================================================
+// 2. Confined Asset Storage, Static Validation, Symlinks & Decode Bounds (assets.go)
+// =========================================================================
+
+#[test]
+fn test_avatar_asset_base_is_deterministic_and_local() {
+    let ids = [
+        "",
+        "ordinary-user",
+        "teamspeak/id+with=base64",
+        "../unix/traversal",
+        r"..\windows\traversal",
+        r"C:\Windows\system32\image",
+        "/etc/secret",
+    ];
+    let mut seen = HashSet::new();
+    for id in ids {
+        let got = avatar_asset_base(id);
+        assert_eq!(got, avatar_asset_base(id));
+        assert_eq!(got.len(), 64);
+        assert!(got.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!got.contains('/') && !got.contains('\\'));
+        assert!(seen.insert(got));
+    }
+    if cfg!(windows) {
+        assert!(!asset_modes_enforce_access());
+        assert!(asset_storage_security_warnings().len() >= 2);
+    } else {
+        assert!(asset_modes_enforce_access());
+        assert!(asset_storage_security_warnings().is_empty());
+    }
+}
+
+#[test]
+fn test_static_image_validation_rejects_animation_and_bounds_decodes() {
+    let png = tiny_png();
+    let jpg = tiny_jpeg();
+    let gif = tiny_gif();
+    assert!(validate_asset_image(&png, ".png").is_ok());
+    assert!(validate_asset_image(&jpg, ".jpg").is_ok());
+    assert!(validate_asset_image(&gif, ".gif").is_ok());
+    assert!(validate_asset_image(&png, ".jpg").is_err());
+
+    for tag in [b"acTL", b"fcTL", b"fdAT"] {
+        let apng = png_with_chunk(tag, &[]);
+        let err = validate_asset_image(&apng, ".png").unwrap_err();
+        assert!(err.to_string().contains("animated PNG"), "err={err}");
+    }
+
+    let mut bad_png = png.clone();
+    bad_png[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+    let err = validate_static_image_container(&bad_png).unwrap_err();
+    assert!(err.to_string().contains("malformed PNG"));
+
+    let anim_gif = animated_gif();
+    let err = validate_asset_image(&anim_gif, ".gif").unwrap_err();
+    assert!(err.to_string().contains("animated GIF"));
+
+    let mut anim_webp = vec![0u8; 30];
+    anim_webp[0..4].copy_from_slice(b"RIFF");
+    anim_webp[4..8].copy_from_slice(&(22u32).to_le_bytes());
+    anim_webp[8..12].copy_from_slice(b"WEBP");
+    anim_webp[12..16].copy_from_slice(b"VP8X");
+    anim_webp[16..20].copy_from_slice(&(10u32).to_le_bytes());
+    anim_webp[20] = 0x02;
+    let err = validate_static_image_container(&anim_webp).unwrap_err();
+    assert!(err.to_string().contains("animated WebP"));
+
+    // Verify bounded decode slots enforce strict concurrency ceiling.
+    assert_eq!(MAX_CONCURRENT_IMAGE_DECODES, 4);
+    let slots = Arc::new(DecodeSlots::new(1));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let slots1 = Arc::clone(&slots);
+    let entered1 = Arc::clone(&entered);
+    let t1 = std::thread::spawn(move || {
+        slots1.run(|| {
+            entered1.fetch_add(1, Ordering::SeqCst);
+            let _ = rx.recv();
+        });
+    });
+    while entered.load(Ordering::SeqCst) == 0 {
+        std::thread::yield_now();
+    }
+    let slots2 = Arc::clone(&slots);
+    let png2 = png.clone();
+    let second_done = Arc::new(AtomicUsize::new(0));
+    let second_done_clone = Arc::clone(&second_done);
+    let t2 = std::thread::spawn(move || {
+        inspect_asset_image_with_slots(&png2, &slots2).unwrap();
+        second_done_clone.store(1, Ordering::SeqCst);
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(second_done.load(Ordering::SeqCst), 0);
+    let _ = tx.send(());
+    t1.join().unwrap();
+    t2.join().unwrap();
+    assert_eq!(second_done.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_asset_storage_atomic_replace_migration_rename_list_and_discover_icons() {
+    let dir = TempDirGuard::new("asset-storage");
+    let storage = AssetStorage::new(dir.path());
+    let png = tiny_png();
+    let gif = tiny_gif();
+
+    // Atomic write + format replacement cleans up superseded extension & leaves no .tmp files.
+    assert_eq!(
+        storage
+            .write_image("emojis", "party", ".png", &png)
+            .unwrap(),
+        "party.png"
+    );
+    assert_eq!(
+        storage
+            .write_image("emojis", "party", ".gif", &gif)
+            .unwrap(),
+        "party.gif"
+    );
+    assert!(!dir.path().join("emojis/party.png").exists());
+    let (raw, meta) = storage.read_image("emojis", "party").unwrap();
+    assert_eq!(raw, gif);
+    assert_eq!(meta.file_name, "party.gif");
+    for entry in fs::read_dir(dir.path().join("emojis")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".tmp"), "leftover tmp file: {name}");
+    }
+
+    // Rename + collision detection + list + remove.
+    assert_eq!(
+        storage
+            .rename_image("emojis", "party", "celebrate")
+            .unwrap(),
+        "celebrate.gif"
+    );
+    storage
+        .write_image("emojis", "other", ".png", &png)
+        .unwrap();
+    assert!(matches!(
+        storage.rename_image("emojis", "celebrate", "other"),
+        Err(AssetError::AlreadyExists)
+    ));
+    let listed = storage.list_images("emojis").unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].base, "celebrate");
+    assert_eq!(listed[1].base, "other");
+    storage.remove_image("emojis", "celebrate").unwrap();
+    assert!(matches!(
+        storage.read_image("emojis", "celebrate"),
+        Err(AssetError::NotFound)
+    ));
+
+    // Legacy avatar migration & unsafe legacy rejection.
+    let avatars_dir = dir.path().join("avatars");
+    fs::create_dir_all(&avatars_dir).unwrap();
+    fs::write(avatars_dir.join("user-uid.png"), &png).unwrap();
+    fs::write(avatars_dir.join("user-uid.jpg"), b"corrupt").unwrap();
+    let (migrated_raw, migrated_meta) = storage.read_avatar("user-uid").unwrap();
+    assert_eq!(migrated_raw, png);
+    assert_eq!(
+        migrated_meta.file_name,
+        format!("{}.png", avatar_asset_base("user-uid"))
+    );
+    assert!(!avatars_dir.join("user-uid.png").exists());
+    assert!(!avatars_dir.join("user-uid.jpg").exists());
+
+    fs::write(dir.path().join("escape.png"), &png).unwrap();
+    assert!(matches!(
+        storage.read_avatar("../escape"),
+        Err(AssetError::NotFound)
+    ));
+
+    // DiscoverChannelIconIDs accepts only canonical positive integers backed by valid images.
+    storage.write_image("icons", "5", ".png", &png).unwrap();
+    storage.write_image("icons", "2", ".gif", &gif).unwrap();
+    fs::write(dir.path().join("icons/01.png"), &png).unwrap();
+    fs::write(dir.path().join("icons/99.png"), b"not-an-image").unwrap();
+    fs::write(dir.path().join("icons/-3.png"), &png).unwrap();
+    let ids = discover_channel_icon_ids(dir.path()).unwrap();
+    assert_eq!(ids, vec![2, 5]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = fs::metadata(dir.path().join("icons/5.png"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = fs::metadata(dir.path().join("icons"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        // Symlink inside icons must be rejected/ignored.
+        let outside = TempDirGuard::new("outside");
+        let outside_file = outside.path().join("secret.png");
+        fs::write(&outside_file, &png).unwrap();
+        symlink(&outside_file, dir.path().join("icons/77.png")).unwrap();
+        assert!(matches!(
+            storage.read_image("icons", "77"),
+            Err(AssetError::Unsafe(_))
+        ));
+        let ids_after = discover_channel_icon_ids(dir.path()).unwrap();
+        assert_eq!(ids_after, vec![2, 5]);
+    }
+}
+
+// =========================================================================
+// 3. Avatar Animation, Previous Cache, Pruning & Chunk Cache (avatar_*.go / asset_chunks.go)
+// =========================================================================
+
+#[test]
+fn test_avatar_animation_roundtrip_malformed_and_bounds() {
+    let dir = TempDirGuard::new("avatar-anim");
+    let storage = AssetStorage::new(dir.path());
+
+    for ext in ["gif", "webp"] {
+        let raw = fs::read(go_testdata_path(&format!("avatar-animated.{ext}"))).expect("fixture");
+        let (decoded, suffix) = decode_avatar_image(&b64(&raw)).expect("decode animated avatar");
+        assert_eq!(suffix, format!(".{ext}"));
+        assert_eq!(decoded, raw);
+
+        storage.write_avatar("user/id", suffix, &decoded).unwrap();
+        let (got, meta) = storage.read_avatar("user/id").unwrap();
+        assert_eq!(got, raw);
+        assert_eq!(meta.content_type, format!("image/{ext}"));
+
+        // Static contract (icons/emoji/banners) MUST still reject animated images.
+        assert!(decode_image(&b64(&raw)).is_err());
+        assert!(validate_image_for_directory(&raw, ".png", "avatars").is_err());
+
+        // Malformed mutations must all fail.
+        let truncated = &raw[..raw.len() - 1];
+        assert!(inspect_avatar_image(truncated).is_err());
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert!(inspect_avatar_image(&trailing).is_err());
+    }
+
+    // Alpha lossy (ALPH+VP8) and lossless (VP8L) animated WebP fixtures.
+    for kind in ["lossy", "lossless"] {
+        let raw = fs::read(go_testdata_path(&format!("avatar-alpha-{kind}.webp"))).unwrap();
+        let frames = preflight_avatar_webp(&raw).expect("preflight webp alpha");
+        assert_eq!(frames.len(), 2);
+        if kind == "lossy" {
+            assert!(frames[0].alpha);
+        }
+        assert!(inspect_avatar_image(&raw).is_ok());
+    }
+
+    // Reject SVG and APNG.
+    assert!(inspect_avatar_image(br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).is_err());
+    assert!(inspect_avatar_image(&png_with_chunk(b"acTL", &[])).is_err());
+
+    // Exact GIF frame & work limits: 300 ok, 301 rejected; 256x256x256 ok, 257 rejected.
+    let gif_raw = fs::read(go_testdata_path("avatar-animated.gif")).unwrap();
+    let first = gif_raw.iter().position(|&b| b == 0x2c).unwrap();
+    let second = gif_raw[first + 1..]
+        .iter()
+        .position(|&b| b == 0x2c)
+        .unwrap()
+        + first
+        + 1;
+    let frame = &gif_raw[first..second - 8];
+    let build_gif = |count: usize, w: u16, h: u16| {
+        let mut out = gif_raw[..first].to_vec();
+        out[6..8].copy_from_slice(&w.to_le_bytes());
+        out[8..10].copy_from_slice(&h.to_le_bytes());
+        for _ in 0..count {
+            out.extend_from_slice(frame);
+        }
+        out.push(0x3b);
+        out
+    };
+    assert!(preflight_avatar_gif(&build_gif(MAX_AVATAR_FRAMES, 1, 1)).is_ok());
+    assert!(preflight_avatar_gif(&build_gif(MAX_AVATAR_FRAMES + 1, 1, 1)).is_err());
+    assert!(preflight_avatar_gif(&build_gif(256, 256, 256)).is_ok());
+    assert!(preflight_avatar_gif(&build_gif(257, 256, 256)).is_err());
+
+    // Reserved GCE disposal rejected.
+    let mut bad_gce = gif_raw.clone();
+    let gce_pos = bad_gce.windows(2).position(|w| w == [0x21, 0xf9]).unwrap();
+    bad_gce[gce_pos + 3] = 4 << 2;
+    assert!(preflight_avatar_gif(&bad_gce).is_err());
+
+    // WebP container ambiguity & work cap checks.
+    let webp_raw = fs::read(go_testdata_path("avatar-animated.webp")).unwrap();
+    let frame_at = webp_raw.windows(4).position(|w| w == b"ANMF").unwrap();
+    let (_, _, end) = webp_chunk(&webp_raw, frame_at).unwrap();
+    // Reserved ANMF byte bits.
+    let mut bad_res = webp_raw.clone();
+    bad_res[frame_at + 8 + 15] = 4;
+    assert!(inspect_avatar_image(&bad_res).is_err());
+    // Duplicate VP8X header.
+    let mut dup_vp8x = webp_raw.clone();
+    dup_vp8x.extend_from_slice(&webp_raw[12..30]);
+    let new_sz = (dup_vp8x.len() - 8) as u32;
+    dup_vp8x[4..8].copy_from_slice(&new_sz.to_le_bytes());
+    assert!(inspect_avatar_image(&dup_vp8x).is_err());
+    // Excessive WebP frame count.
+    let mut many = webp_raw[..frame_at].to_vec();
+    for _ in 0..(MAX_AVATAR_FRAMES + 1) {
+        many.extend_from_slice(&webp_raw[frame_at..end]);
+    }
+    let many_sz = (many.len() - 8) as u32;
+    many[4..8].copy_from_slice(&many_sz.to_le_bytes());
+    assert!(preflight_avatar_webp(&many).is_err());
+}
+
+#[test]
+fn test_avatar_cache_previous_retention_chunk_cache_and_asset_reply() {
+    let dir = TempDirGuard::new("avatar-cache");
+    let storage = AssetStorage::new(dir.path());
+    let chunk_cache = AvatarChunkCache::new();
+    let png = tiny_png();
+    let gif = tiny_gif();
+
+    // First store -> changed=true; identical store -> changed=false; new store -> keeps previous.
+    assert!(
+        storage
+            .store_avatar("uid", ".png", &png, Some(&chunk_cache))
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .store_avatar("uid", ".png", &png, Some(&chunk_cache))
+            .unwrap()
+    );
+    let key = format!("{}\0uid", storage.root_dir_key());
+    chunk_cache.put(
+        key.clone(),
+        AvatarChunkEntry {
+            raw: b"stale".to_vec(),
+            content_type: "image/png".into(),
+            at: Instant::now(),
+        },
+    );
+    assert!(
+        storage
+            .store_avatar("uid", ".gif", &gif, Some(&chunk_cache))
+            .unwrap()
+    );
+    // Storing a new avatar invalidates the chunk cache!
+    assert!(chunk_cache.get(&key, Instant::now()).is_none());
+
+    // Both current (gif) and previous (png) match by SHA-256; other hashes/users do not.
+    assert_eq!(
+        storage.cached_avatar("uid", &avatar_sum(&gif)).unwrap().0,
+        gif
+    );
+    assert_eq!(
+        storage.cached_avatar("uid", &avatar_sum(&png)).unwrap().0,
+        png
+    );
+    assert!(matches!(
+        storage.cached_avatar("uid", &avatar_sum(b"other")),
+        Err(AssetError::NotFound)
+    ));
+    assert!(matches!(
+        storage.cached_avatar("other-uid", &avatar_sum(&png)),
+        Err(AssetError::NotFound)
+    ));
+
+    // Pruning with future timestamp removes expired previous avatar.
+    assert_eq!(
+        storage
+            .prune_avatar_previous(
+                SystemTime::now() + AVATAR_PREVIOUS_TTL + Duration::from_secs(60)
+            )
+            .unwrap(),
+        1
+    );
+    assert!(
+        !dir.path()
+            .join(AVATAR_PREVIOUS_DIR)
+            .join(format!("{}.png", avatar_asset_base("uid")))
+            .exists()
+    );
+
+    // Chunk cache TTL & size cap.
+    let now = Instant::now();
+    chunk_cache.put(
+        "k1".into(),
+        AvatarChunkEntry {
+            raw: vec![1, 2, 3],
+            content_type: "image/png".into(),
+            at: now,
+        },
+    );
+    assert!(
+        chunk_cache
+            .get("k1", now + Duration::from_secs(5))
+            .is_some()
+    );
+    assert!(
+        chunk_cache
+            .get("k1", now + AVATAR_CHUNK_CACHE_TTL + Duration::from_secs(1))
+            .is_none()
+    );
+    for i in 0..(AVATAR_CHUNK_CACHE_SIZE * 2) {
+        chunk_cache.put(
+            format!("entry-{i}"),
+            AvatarChunkEntry {
+                raw: vec![i as u8],
+                content_type: "image/png".into(),
+                at: now + Duration::from_millis(i as u64),
+            },
+        );
+    }
+    assert!(chunk_cache.len() <= AVATAR_CHUNK_CACHE_SIZE);
+
+    // asset_reply chunked & unchunked parity.
+    let big: Vec<u8> = (0..(ASSET_CHUNK_SIZE * 2 + 5))
+        .map(|i| (i & 0xff) as u8)
+        .collect();
+    let (whole, chunk) = asset_reply(&big, AssetChunkRequest::default()).unwrap();
+    assert_eq!(chunk, AssetChunk::default());
+    assert_eq!(whole, b64(&big));
+
+    let mut reassembled = Vec::new();
+    let mut offset = 0i64;
+    while (offset as usize) < big.len() {
+        let (piece_b64, c) = asset_reply(
+            &big,
+            AssetChunkRequest {
+                chunked: true,
+                offset,
+            },
+        )
+        .unwrap();
+        let piece = BASE64_STANDARD.decode(piece_b64).unwrap();
+        assert_eq!(c.offset, offset);
+        assert_eq!(c.total, big.len() as i64);
+        assert_eq!(c.sha256, avatar_sum(&big));
+        assert!(!piece.is_empty() && piece.len() <= ASSET_CHUNK_SIZE);
+        reassembled.extend_from_slice(&piece);
+        offset += piece.len() as i64;
+    }
+    assert_eq!(reassembled, big);
+    assert!(
+        asset_reply(
+            &big,
+            AssetChunkRequest {
+                chunked: true,
+                offset: -1
+            }
+        )
+        .is_none()
+    );
+    assert!(
+        asset_reply(
+            &big,
+            AssetChunkRequest {
+                chunked: true,
+                offset: big.len() as i64
+            }
+        )
+        .is_none()
+    );
+}
+
+// =========================================================================
+// 4. Avatar, Channel Icon & Server Branding Control Handlers
+// =========================================================================
+
+#[tokio::test]
+async fn test_avatar_channel_icon_and_branding_handlers_end_to_end() {
+    let dir = TempDirGuard::new("asset-handlers");
+    let ext = Arc::new(FilesAssetsExtension::new());
+    let policy = RolePolicy {
+        revision: 1,
+        owner_id: 99,
+        everyone_id: 10,
+        roles: vec![Role {
+            id: 10,
+            name: "@everyone".into(),
+            permissions: vec![Capability::VIEW_CHANNEL],
+            ..Default::default()
+        }],
+        channels: vec![
+            ChannelPolicy {
+                channel_id: 1,
+                ..Default::default()
+            },
+            ChannelPolicy {
+                channel_id: 2,
+                overrides: vec![RoleOverride {
+                    role_id: 10,
+                    user_id: 0,
+                    capability: Capability::VIEW_CHANNEL,
+                    effect: OverrideEffect::DENY,
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let auth = Arc::new(StaticRoleAuthority::new(policy));
+    let (server, state, _) = build_test_server(dir.path(), Arc::clone(&auth), ext, |_| {});
+    let (owner, mut owner_rx) = make_client(&server, "c-owner", "owner-uid", 99);
+    let (member, mut member_rx) = make_client(&server, "c-member", "member-uid", 2);
+    let (guest, mut guest_rx) = make_client(&server, "c-guest", "guest:1", 0);
+    // Register owner and member in server client registry so live visibility sees them.
+    let _ = state.move_client("c-owner", 1);
+    let _ = state.move_client("c-member", 1);
+
+    let png = tiny_png();
+    let gif = tiny_gif();
+
+    // Member without UploadAvatar is denied; guest even if granted is denied.
+    server
+        .dispatch(
+            &member,
+            &make_frame(
+                MSG_AVATAR_SET,
+                &AvatarSet {
+                    ack_requested: true,
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut member_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // Owner uploads avatar with ack_requested=true -> AssetMutationSaved!
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_AVATAR_SET,
+                &AvatarSet {
+                    ack_requested: true,
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let saved: AssetMutationSaved = decode(Some(&read_one_frame(&mut owner_rx).await)).unwrap();
+    assert_eq!(saved.operation, MSG_AVATAR_SET);
+    assert_eq!(saved.client_id, "c-owner");
+
+    // Owner replaces avatar with gif, then reverts to png by SHA-256 cache hit!
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_AVATAR_SET,
+                &AvatarSet {
+                    ack_requested: true,
+                    data_base64: b64(&gif),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let _ = read_one_frame(&mut owner_rx).await;
+
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_AVATAR_SET,
+                &AvatarSet {
+                    ack_requested: true,
+                    sha256: avatar_sum(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let saved: AssetMutationSaved = decode(Some(&read_one_frame(&mut owner_rx).await)).unwrap();
+    assert_eq!(saved.operation, MSG_AVATAR_SET);
+
+    // Self avatar lookup returns the reverted PNG.
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_AVATAR_GET,
+                &AvatarGet {
+                    unique_id: "owner-uid".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let data: AvatarData = decode(Some(&read_one_frame(&mut owner_rx).await)).unwrap();
+    assert_eq!(data.data_base64, b64(&png));
+    assert_eq!(data.content_type, "image/png");
+
+    // Self lookup for member with no uploaded avatar returns default WebP portrait!
+    server
+        .dispatch(
+            &member,
+            &make_frame(
+                MSG_AVATAR_GET,
+                &AvatarGet {
+                    unique_id: "member-uid".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let default_av: AvatarData = decode(Some(&read_one_frame(&mut member_rx).await)).unwrap();
+    assert_eq!(default_av.content_type, "image/webp");
+    assert!(!default_av.data_base64.is_empty());
+
+    // Offline/unknown user avatar lookup returns NotFound (live visibility enforced).
+    server
+        .dispatch(
+            &member,
+            &make_frame(
+                MSG_AVATAR_GET,
+                &AvatarGet {
+                    unique_id: "offline-uid".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut member_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_NOT_FOUND);
+
+    // Channel icon set (RoleChannelIconSet -> RoleChannelIconSaved) on hidden channel 2.
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_ROLE_CHANNEL_ICON_SET,
+                &ChannelIconSet {
+                    channel_id: 2,
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut owner_rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_ROLE_CHANNEL_ICON_SAVED);
+    let saved: RoleChannelIconSaved = decode(Some(&f)).unwrap();
+    assert_eq!(saved.channel_id, 2);
+
+    // Member cannot read channel 2's icon (ViewChannel denied).
+    server
+        .dispatch(
+            &member,
+            &make_frame(MSG_CHANNEL_ICON_GET, &ChannelIconGet { channel_id: 2 }),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut member_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // Owner copies icon from channel 2 to channel 1; member can now read channel 1's icon.
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_CHANNEL_ICON_SET,
+                &ChannelIconSet {
+                    channel_id: 1,
+                    copy_from_channel_id: 2,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    server
+        .dispatch(
+            &member,
+            &make_frame(MSG_CHANNEL_ICON_GET, &ChannelIconGet { channel_id: 1 }),
+        )
+        .await
+        .unwrap();
+    let icon: ChannelIconData = decode(Some(&read_one_frame(&mut member_rx).await)).unwrap();
+    assert_eq!(icon.channel_id, 1);
+    assert_eq!(icon.data_base64, b64(&png));
+
+    // Server banner & server icon: non-manager denied, owner succeeds with ack + chunked get.
+    server
+        .dispatch(
+            &member,
+            &make_frame(
+                MSG_SERVER_BANNER_SET,
+                &ServerBannerSet {
+                    ack_requested: true,
+                    data_base64: b64(&png),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut member_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_SERVER_BANNER_SET,
+                &ServerBannerSet {
+                    ack_requested: true,
+                    data_base64: b64(&png),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let saved: AssetMutationSaved = decode(Some(&read_one_frame(&mut owner_rx).await)).unwrap();
+    assert_eq!(saved.operation, MSG_SERVER_BANNER_SET);
+
+    server
+        .dispatch(
+            &member,
+            &make_frame(MSG_SERVER_BANNER_GET, &ServerBannerGet),
+        )
+        .await
+        .unwrap();
+    let banner: ServerBannerData = decode(Some(&read_one_frame(&mut member_rx).await)).unwrap();
+    assert_eq!(banner.data_base64, b64(&png));
+    assert_eq!(banner.content_type, "image/png");
+
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_SERVER_ICON_SET,
+                &ServerIconSet {
+                    ack_requested: true,
+                    data_base64: b64(&gif),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let saved: AssetMutationSaved = decode(Some(&read_one_frame(&mut owner_rx).await)).unwrap();
+    assert_eq!(saved.operation, MSG_SERVER_ICON_SET);
+
+    server
+        .dispatch(
+            &member,
+            &make_frame(
+                MSG_SERVER_ICON_GET,
+                &ServerIconGet {
+                    chunk: AssetChunkRequest {
+                        chunked: true,
+                        offset: 0,
+                    },
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let sicon: ServerIconData = decode(Some(&read_one_frame(&mut member_rx).await)).unwrap();
+    assert_eq!(sicon.data_base64, b64(&gif));
+    assert_eq!(sicon.content_type, "image/gif");
+    assert_eq!(sicon.chunk.total, gif.len() as i64);
+
+    // Grant UploadAvatar to @everyone -> guest still blocked from avatar upload.
+    auth.set_policy(RolePolicy {
+        revision: 2,
+        owner_id: 99,
+        everyone_id: 10,
+        roles: vec![Role {
+            id: 10,
+            name: "@everyone".into(),
+            permissions: vec![Capability::VIEW_CHANNEL, Capability::UPLOAD_AVATAR],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    server
+        .dispatch(
+            &guest,
+            &make_frame(
+                MSG_AVATAR_SET,
+                &AvatarSet {
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut guest_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+}
+
+// =========================================================================
+// 5. Link Preview Handler, Per-User In-Flight Guard & Composition (link_preview.go)
+// =========================================================================
+
+#[tokio::test]
+async fn test_link_preview_handler_busy_ssrf_and_composition() {
+    let dir = TempDirGuard::new("link-preview");
+    let html = b"<html><head><title>Hello Rust</title><meta property=\"og:description\" content=\"Wave 6C-2\"></head></html>".to_vec();
+    let svc = LinkPreviewService::with_transport(Arc::new(MockPreviewTransport { html }));
+    let ext = Arc::new(FilesAssetsExtension::new().with_link_preview_service(svc));
+    let auth = Arc::new(StaticRoleAuthority::with_everyone_caps(99, &[]));
+    let (server, _, _) = build_test_server(dir.path(), auth, Arc::clone(&ext), |_| {});
+
+    assert_eq!(ext.capabilities(&server), vec![CAPABILITY_LINK_PREVIEW]);
+
+    // Compose with ChatContentExtension and verify capability union.
+    let chat_ext = Arc::new(ChatContentExtension::new());
+    let composite = CompositeExtensionDispatcher::new(vec![
+        Arc::clone(&chat_ext) as Arc<dyn ExtensionDispatcher>,
+        Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>,
+    ]);
+    assert!(
+        composite
+            .capabilities(&server)
+            .contains(&CAPABILITY_LINK_PREVIEW)
+    );
+    assert!(
+        !composite
+            .capabilities(&server)
+            .contains(&CAPABILITY_CONVERSATION_ACTIVITY)
+    );
+
+    let (user, mut user_rx) = make_client(&server, "c-lp1", "user-uid", 2);
+    let (other, mut other_rx) = make_client(&server, "c-lp2", "other-uid", 3);
+
+    // Oversized resource rejected as malformed.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_LINK_PREVIEW_REQUEST,
+                &LinkPreviewRequest {
+                    provider: "web".into(),
+                    resource: "x".repeat(2049),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut user_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_MALFORMED);
+
+    // Local/SSRF target rejected with ERR_CODE_UNAVAILABLE.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_LINK_PREVIEW_REQUEST,
+                &LinkPreviewRequest {
+                    provider: "web".into(),
+                    resource: "https://127.0.0.1/".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut user_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_UNAVAILABLE);
+    assert_eq!(err.origin_type, MSG_LINK_PREVIEW_REQUEST.raw());
+
+    // Per-user single-in-flight check: marking user-uid busy rejects user-uid
+    // while allowing other-uid to succeed via the mock transport!
+    ext.preview_in_flight().mark_busy("user-uid");
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_LINK_PREVIEW_REQUEST,
+                &LinkPreviewRequest {
+                    provider: "web".into(),
+                    resource: "https://example.com/page".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut user_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_UNAVAILABLE);
+    assert_eq!(err.message, "link preview busy");
+
+    server
+        .dispatch(
+            &other,
+            &make_frame(
+                MSG_LINK_PREVIEW_REQUEST,
+                &LinkPreviewRequest {
+                    provider: "web".into(),
+                    resource: "https://example.com/page".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut other_rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_LINK_PREVIEW_RESULT);
+    let res: LinkPreviewResult = decode(Some(&f)).unwrap();
+    assert_eq!(res.title, "Hello Rust");
+    assert_eq!(res.description, "Wave 6C-2");
+
+    // Releasing user-uid lets their next request succeed too.
+    ext.preview_in_flight().release("user-uid");
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_LINK_PREVIEW_REQUEST,
+                &LinkPreviewRequest {
+                    provider: "web".into(),
+                    resource: "https://example.com/page".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut user_rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_LINK_PREVIEW_RESULT);
+    assert_eq!(ext.preview_in_flight().active_count(), 0);
+
+    // Independent per-session link preview rate budget (12 burst, does not exhaust Ping).
+    let budget = SessionRequestBudget::new();
+    let now = system_time_to_go(SystemTime::now());
+    for _ in 0..12 {
+        assert!(budget.allow(MSG_LINK_PREVIEW_REQUEST, now));
+    }
+    assert!(!budget.allow(MSG_LINK_PREVIEW_REQUEST, now));
+    assert!(budget.allow(MSG_PING, now));
+}

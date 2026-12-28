@@ -12,6 +12,7 @@ async-trait = "0.1.95"
 aws-lc-rs = "1"
 base64 = "0.23.1"
 blake2 = "0.10.6"
+cap-std = "4"
 crypto_secretbox = "0.1.1"
 getrandom = "0.4.4"
 hex = "0.4.3"
@@ -27,9 +28,11 @@ noxa-config = { path = "../noxa-config" }
 noxa-defaultavatars = { path = "../noxa-defaultavatars" }
 noxa-devicetrust = { path = "../noxa-devicetrust" }
 noxa-e2ee = { path = "../noxa-e2ee" }
+noxa-filetransfer = { path = "../noxa-filetransfer" }
 noxa-gocompat-ed25519 = { path = "../noxa-gocompat-ed25519" }
 noxa-gocompat-json = { path = "../noxa-gocompat-json" }
 noxa-gocompat-time = { path = "../noxa-gocompat-time" }
+noxa-linkpreview = { path = "../noxa-linkpreview" }
 noxa-metrics = { path = "../noxa-metrics" }
 noxa-netguard = { path = "../noxa-netguard" }
 noxa-netproto = { path = "../noxa-netproto" }
@@ -48,6 +51,7 @@ noxa-webrtc = { path = "../noxa-webrtc" }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-pki-types = "1.16.0"
 salsa20 = "0.10.2"
+same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.3"

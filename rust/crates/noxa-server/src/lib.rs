@@ -255,3 +255,39 @@ pub use voice_handlers::{
     handle_webrtc_answer, handle_webrtc_offer, handle_whisper_set, refresh_role_publishers,
     resolve_talk, same_voice_queue, with_role_channel_lease, write_voice_signal,
 };
+
+// Phase 6 Wave 6C-2 — Files, Assets, Avatars, Animation/Cache & Link Previews.
+pub mod asset_handlers;
+pub mod avatar_cache;
+pub mod file_handlers;
+pub mod files_assets_ext;
+pub mod link_preview_handlers;
+
+pub use asset_handlers::{
+    ASSET_DIR_MODE, ASSET_FILE_MODE, ASSET_IMAGE_DECODE_SEMAPHORE, ASSET_IMAGE_FORMATS, AssetError,
+    AssetImage, AssetImageFormat, AssetOperationGuard, AssetStorage, DecodeSlots,
+    EVENT_AVATAR_CHANGED, EVENT_CHANNEL_ICON_CHANGED, EVENT_SERVER_BANNER_CHANGED,
+    MAX_ASSET_IMAGE_BYTES, MAX_ASSET_IMAGE_DIMENSION, MAX_ASSET_IMAGE_PIXELS,
+    MAX_ASSET_VALIDATION_ENTRIES, MAX_CONCURRENT_IMAGE_DECODES, NamespaceLockGuard,
+    acknowledge_asset, asset_format_for_decoder, asset_format_for_extension, asset_image_path,
+    asset_modes_enforce_access, asset_reply, asset_storage_security_warnings, avatar_asset_base,
+    decode_image, discover_channel_icon_ids, inspect_asset_image, inspect_asset_image_with_slots,
+    skip_gif_sub_blocks, validate_asset_component, validate_asset_dir, validate_asset_image,
+    validate_static_image_container, with_asset_image_decode_slot,
+};
+pub use avatar_cache::{
+    AVATAR_CHUNK_CACHE_SIZE, AVATAR_CHUNK_CACHE_TTL, AVATAR_PREVIOUS_DIR, AVATAR_PREVIOUS_TTL,
+    AvatarChunkCache, AvatarChunkEntry, AvatarWebPFrame, MAX_AVATAR_ANIMATION_PIXELS,
+    MAX_AVATAR_FRAMES, avatar_dimensions, avatar_sum, decode_avatar_image, inspect_avatar_image,
+    preflight_avatar_gif, preflight_avatar_webp, spawn_avatar_pruner, validate_image_for_directory,
+    webp_chunk,
+};
+pub use file_handlers::{
+    FileTransferServerAdapter, FileTransferService, FileTransferServiceError, RoleFileAccessGuard,
+    TransferKeepPredicate, acknowledge_file, file_capability, file_entries, parse_file_listen_port,
+    role_file_context, role_transfer_client,
+};
+pub use files_assets_ext::FilesAssetsExtension;
+pub use link_preview_handlers::{
+    MAX_INFLIGHT_PREVIEW_USERS, PreviewInFlightGuard, PreviewInFlightTracker,
+};
