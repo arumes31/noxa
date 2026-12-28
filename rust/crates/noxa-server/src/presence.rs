@@ -937,7 +937,7 @@ impl TcpServer {
             .await
     }
 
-    async fn fetch_server_info_settings(
+    pub(crate) async fn fetch_server_info_settings(
         &self,
         evaluator: &RoleEvaluator,
         actor_id: i64,
@@ -963,7 +963,7 @@ impl TcpServer {
         (server_name, motd)
     }
 
-    fn build_role_server_info_locked(
+    pub(crate) fn build_role_server_info_locked(
         &self,
         evaluator: &RoleEvaluator,
         actor_id: i64,

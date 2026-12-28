@@ -1252,10 +1252,20 @@ impl Client {
         self.role_action_mu.write().await
     }
 
+    /// Acquires a shared read fence on `role_action_mu` so concurrent kicks,
+    /// bans, moves, and disconnects wait for bounded in-flight operations
+    /// (such as one file-transfer chunk authorization step).
     pub async fn read_role_action(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
         self.role_action_mu.read().await
     }
 
+    /// Non-blocking shared read fence on `role_action_mu` for real-time media
+    /// packet delivery (`guard_role_media`), returning `None` while any move,
+    /// disconnect, mute, deafen, kick, or ban holds `lock_role_action()`.
+    #[must_use]
+    pub fn try_read_role_action(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        self.role_action_mu.try_read().ok()
+    }
     /// Writes `frame` to the underlying async writer with an optional timeout.
     pub async fn write_frame_with_timeout(
         &self,

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use noxa_auth::{
@@ -58,17 +58,18 @@ use crate::deps::BackendError;
 use crate::hub::{
     EVENT_ANNOUNCEMENT, EVENT_CHANNEL_CREATED, EVENT_CHANNEL_DELETED, EVENT_CHANNEL_UPDATED,
     EVENT_KICKED, EVENT_USER_JOINED, EVENT_USER_LEFT, EVENT_USER_MOVED, GLOBAL_CHAT_SCOPE,
-    TcpServer, event_envelope,
+    TcpServer, event_envelope, system_time_to_go,
 };
 use crate::presence::EVENT_STATUS_CHANGED;
 use crate::role_admin_ext::RolesAdminExtension;
 use crate::role_channel_api::build_role_channel_state;
 use crate::role_management::{
-    PolicyValidateFn, build_access_check, build_role_client_info, build_role_state,
-    project_audit_entry, role_change_result,
+    PolicyLease, PolicyValidateFn, ROLE_POLICY_LEASE_TIMEOUT, build_access_check,
+    build_role_client_info, build_role_state, project_audit_entry, role_change_result,
 };
 use crate::rules_moderation::{EVENT_MEMBER_VOICE_CHANGED, ban_expiration_millis};
-use crate::shield::audit_with_detail;
+use crate::shield::{SHIELD_OVERRIDE_NONE, audit_with_detail};
+use crate::sync_utils::ContextMutex;
 
 /// Bound copying/sorting before cancellation-aware role traversal
 /// (`maxIntegrationSnapshotItems` in `role_integrations.go`).
@@ -183,6 +184,12 @@ pub trait IntegrationFiltersBackend: Send + Sync {
     ) -> Result<ChatFilterResponse, AuthzError>;
 
     fn invalidate_filters(&self);
+
+    /// Optional mutex serializing direct `CHAT_FILTERS_KEY` setting writes with
+    /// `read_managed_chat_filters` / `save_chat_filters`.
+    fn write_mutex(&self) -> Option<&ContextMutex> {
+        None
+    }
 }
 
 /// Adapter connecting Wave 6C-1's [`ChatContentExtension`] to
@@ -196,11 +203,8 @@ impl ChatContentFiltersAdapter {
     pub fn new(ext: Arc<ChatContentExtension>) -> Self {
         Self { ext }
     }
-}
 
-#[async_trait]
-impl IntegrationFiltersBackend for ChatContentFiltersAdapter {
-    async fn read_managed_chat_filters(
+    async fn read_managed_chat_filters_locked(
         &self,
         server: &TcpServer,
     ) -> Result<ChatFilterResponse, AuthzError> {
@@ -214,12 +218,13 @@ impl IntegrationFiltersBackend for ChatContentFiltersAdapter {
             .await
             .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?;
         if raw.is_empty() {
-            let (f, from_config) = self.ext.effective_filters(server).await;
+            // Empty DB row means config defaults; never return stale cache.
+            let f = self.ext.config_filters(server);
             return Ok(ChatFilterResponse {
                 word_filter: f.word_filter,
                 link_blacklist: f.link_blacklist,
                 link_whitelist: f.link_whitelist,
-                from_config,
+                from_config: true,
             });
         }
         let val: serde_json::Value = serde_json::from_str(&raw)
@@ -237,6 +242,25 @@ impl IntegrationFiltersBackend for ChatContentFiltersAdapter {
             link_whitelist: filters.link_whitelist,
             from_config: false,
         })
+    }
+}
+
+#[async_trait]
+impl IntegrationFiltersBackend for ChatContentFiltersAdapter {
+    async fn read_managed_chat_filters(
+        &self,
+        server: &TcpServer,
+    ) -> Result<ChatFilterResponse, AuthzError> {
+        let Some(_guard) = self
+            .ext
+            .chat_filters
+            .write_mu
+            .lock_timeout(Duration::from_secs(5))
+            .await
+        else {
+            return Err(AuthzError::DeadlineExceeded);
+        };
+        self.read_managed_chat_filters_locked(server).await
     }
 
     async fn save_chat_filters(
@@ -266,7 +290,7 @@ impl IntegrationFiltersBackend for ChatContentFiltersAdapter {
                 "chat store unavailable".to_string(),
             )));
         };
-        let current = self.read_managed_chat_filters(server).await?;
+        let current = self.read_managed_chat_filters_locked(server).await?;
         let mut next = ChatFilters {
             word_filter: current.word_filter,
             link_blacklist: current.link_blacklist,
@@ -314,6 +338,10 @@ impl IntegrationFiltersBackend for ChatContentFiltersAdapter {
 
     fn invalidate_filters(&self) {
         self.ext.invalidate_filters();
+    }
+
+    fn write_mutex(&self) -> Option<&ContextMutex> {
+        Some(&self.ext.chat_filters.write_mu)
     }
 }
 
@@ -636,13 +664,13 @@ impl RoleIntegrationBridge {
         self.ext.authority.is_some() || self.server.deps.authority.is_some()
     }
 
-    /// Validates integration admission and pins the current policy evaluator
-    /// under `role_metadata_mu` (`withIntegrationPolicy` in
-    /// `role_integrations.go`).
-    async fn validate_and_evaluate(
+    /// Acquires the shared policy lease FIRST (strictly before
+    /// `role_metadata_mu` / `config_save_mu`) and validates integration
+    /// admission (`withIntegrationPolicy` in `role_integrations.go`).
+    async fn acquire_integration_policy(
         &self,
         principal: &IntegrationPrincipal,
-    ) -> Result<RoleEvaluator, QueryBackendError> {
+    ) -> Result<PolicyLease, QueryBackendError> {
         if !self.is_enabled() {
             return Err(QueryBackendError::Unavailable(
                 "role authorization is not configured".to_string(),
@@ -653,12 +681,24 @@ impl RoleIntegrationBridge {
                 "integration authenticator unavailable".to_string(),
             ));
         };
+        let policy = self
+            .ext
+            .acquire_shared_policy(&self.server)
+            .await
+            .map_err(map_authz_to_query)?;
         auth.validate_integration(principal)
             .await
             .map_err(map_auth_to_query)?;
-        self.ext
-            .current_evaluator(&self.server)
-            .map_err(map_authz_to_query)
+        Ok(policy)
+    }
+
+    async fn deliver_bounded<T>(
+        deliver: DeliverFn<'_, T>,
+        value: T,
+    ) -> Result<(), QueryBackendError> {
+        tokio::time::timeout(ROLE_POLICY_LEASE_TIMEOUT, deliver(value))
+            .await
+            .map_err(|_| QueryBackendError::DeadlineExceeded)?
     }
 
     /// Resolves a target principal's user ID; linked guests without an account
@@ -759,6 +799,18 @@ impl RoleIntegrationBridge {
                 "settings store unavailable".to_string(),
             ));
         };
+        let _filter_guard = if key == CHAT_FILTERS_KEY
+            && let Some(fb) = self.ext.filters_backend.as_ref()
+            && let Some(mu) = fb.write_mutex()
+        {
+            Some(
+                mu.lock_timeout(Duration::from_secs(5))
+                    .await
+                    .ok_or(QueryBackendError::DeadlineExceeded)?,
+            )
+        } else {
+            None
+        };
         let _text_guard = if sealed_setting(key) || key == "server_name" || key == "server_rules" {
             Some(
                 self.ext
@@ -837,20 +889,22 @@ impl RoleIntegrationBackend for RoleIntegrationBridge {
             .authenticate_integration(identifier, password, remote_ip)
             .await
             .map_err(map_auth_to_query)?;
-        let no_live = self.server.no_live_member_session(principal.user_id());
+        let server_for_check = Arc::clone(&self.server);
+        let no_live_cb: Arc<dyn Fn(i64) -> bool + Send + Sync> =
+            Arc::new(move |uid| server_for_check.no_live_member_session(uid));
         if let Some(authority) = self.ext.authority.as_ref() {
             authority
-                .refresh_if_changed(principal.user_id(), no_live)
+                .refresh_if_changed_checked(principal.user_id(), no_live_cb)
                 .await
                 .map_err(map_authz_to_query)?;
         } else if let Some(authority) = self.server.deps.authority.as_ref() {
             authority
-                .refresh_if_changed(principal.user_id(), no_live)
+                .refresh_if_changed_checked(principal.user_id(), no_live_cb)
                 .await
                 .map_err(map_authz_to_query)?;
         }
+        let _policy = self.acquire_integration_policy(&principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let _ = self.validate_and_evaluate(&principal).await?;
         Ok(principal)
     }
 
@@ -859,16 +913,18 @@ impl RoleIntegrationBackend for RoleIntegrationBridge {
         principal: &'a IntegrationPrincipal,
         deliver: DeliverFn<'a, TreeSnapshot>,
     ) -> Result<(), QueryBackendError> {
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        let snap = integration_snapshot(
-            &self.server,
-            &evaluator,
-            principal.user_id(),
-            principal.unique_id(),
-        )
-        .map_err(map_authz_to_query)?;
-        deliver(snap).await
+        let policy = self.acquire_integration_policy(principal).await?;
+        let snap = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            integration_snapshot(
+                &self.server,
+                &policy,
+                principal.user_id(),
+                principal.unique_id(),
+            )
+            .map_err(map_authz_to_query)?
+        };
+        Self::deliver_bounded(deliver, snap).await
     }
 }
 
@@ -880,14 +936,16 @@ impl RoleManagementBackend for RoleIntegrationBridge {
         channel_id: i64,
         deliver: DeliverFn<'a, RoleState>,
     ) -> Result<(), QueryBackendError> {
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        let policy = evaluator
-            .bounded_policy(&Background, MAX_INTEGRATION_SNAPSHOT_ITEMS as i64)
-            .map_err(map_authz_to_query)?;
-        let state = build_role_state(policy, &evaluator, principal.user_id(), channel_id)
-            .map_err(map_authz_to_query)?;
-        deliver(state).await
+        let policy_lease = self.acquire_integration_policy(principal).await?;
+        let state = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            let policy = policy_lease
+                .bounded_policy(&Background, MAX_INTEGRATION_SNAPSHOT_ITEMS as i64)
+                .map_err(map_authz_to_query)?;
+            build_role_state(policy, &policy_lease, principal.user_id(), channel_id)
+                .map_err(map_authz_to_query)?
+        };
+        Self::deliver_bounded(deliver, state).await
     }
 
     async fn change_integration_roles(
@@ -911,7 +969,8 @@ impl RoleManagementBackend for RoleIntegrationBridge {
             ));
         };
         self.ext
-            .role_change_preflight(&self.server, principal.user_id(), &change, false)
+            .role_change_preflight_async(&self.server, principal.user_id(), &change, false)
+            .await
             .map_err(map_authz_to_query)?;
         let auth = Arc::clone(auth);
         let server = Arc::clone(&self.server);
@@ -919,6 +978,10 @@ impl RoleManagementBackend for RoleIntegrationBridge {
         let integration_denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let denied_flag = Arc::clone(&integration_denied);
         let validate: PolicyValidateFn<'_> = Box::new(move || {
+            let auth = Arc::clone(&auth);
+            let server = Arc::clone(&server);
+            let principal_owned = principal_owned.clone();
+            let denied_flag = Arc::clone(&denied_flag);
             Box::pin(async move {
                 let _meta = server.role_metadata_mu.lock().await;
                 auth.validate_integration(&principal_owned)
@@ -955,32 +1018,35 @@ impl RoleInspectionBackend for RoleIntegrationBridge {
         query: MemberQuery,
         deliver: DeliverFn<'a, MemberPage>,
     ) -> Result<(), QueryBackendError> {
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        build_access_check(
-            &evaluator,
-            principal.user_id(),
-            &AccessCheck {
-                user_id: 0,
-                channel_id: query.channel_id,
-                expected_revision: query.expected_revision,
-                capability: Capability::VIEW_CHANNEL,
-            },
-        )
-        .map_err(map_authz_to_query)?;
-        let Some(roster) = self.ext.member_store.as_ref() else {
-            return Err(QueryBackendError::Unavailable(
-                "role member store unavailable".to_string(),
-            ));
-        };
-        let page = roster
-            .role_members(principal.user_id(), &query)
-            .await
+        let policy = self.acquire_integration_policy(principal).await?;
+        let page = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            build_access_check(
+                &policy,
+                principal.user_id(),
+                &AccessCheck {
+                    user_id: 0,
+                    channel_id: query.channel_id,
+                    expected_revision: query.expected_revision,
+                    capability: Capability::VIEW_CHANNEL,
+                },
+            )
             .map_err(map_authz_to_query)?;
-        if page.revision != query.expected_revision {
-            return Err(QueryBackendError::RoleConflict);
-        }
-        deliver(page).await
+            let Some(roster) = self.ext.member_store.as_ref() else {
+                return Err(QueryBackendError::Unavailable(
+                    "role member store unavailable".to_string(),
+                ));
+            };
+            let page = roster
+                .role_members(principal.user_id(), &query)
+                .await
+                .map_err(map_authz_to_query)?;
+            if page.revision != query.expected_revision {
+                return Err(QueryBackendError::RoleConflict);
+            }
+            page
+        };
+        Self::deliver_bounded(deliver, page).await
     }
 
     async fn with_integration_access_check<'a>(
@@ -989,11 +1055,12 @@ impl RoleInspectionBackend for RoleIntegrationBridge {
         check: AccessCheck,
         deliver: DeliverFn<'a, AccessCheckResult>,
     ) -> Result<(), QueryBackendError> {
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        let res = build_access_check(&evaluator, principal.user_id(), &check)
-            .map_err(map_authz_to_query)?;
-        deliver(res).await
+        let policy = self.acquire_integration_policy(principal).await?;
+        let res = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            build_access_check(&policy, principal.user_id(), &check).map_err(map_authz_to_query)?
+        };
+        Self::deliver_bounded(deliver, res).await
     }
 }
 
@@ -1005,30 +1072,32 @@ impl RoleChannelBackend for RoleIntegrationBridge {
         query: RoleChannelQuery,
         deliver: DeliverFn<'a, RoleChannelState>,
     ) -> Result<(), QueryBackendError> {
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        let Some(sm) = self.server.deps.state.as_ref() else {
-            return Err(QueryBackendError::Unavailable(
-                "state backend unavailable".to_string(),
-            ));
+        let policy_lease = self.acquire_integration_policy(principal).await?;
+        let resp = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            let Some(sm) = self.server.deps.state.as_ref() else {
+                return Err(QueryBackendError::Unavailable(
+                    "state backend unavailable".to_string(),
+                ));
+            };
+            if sm.channel_count() > MAX_INTEGRATION_SNAPSHOT_ITEMS {
+                return Err(QueryBackendError::Unavailable(
+                    "channel count exceeds integration snapshot limit".to_string(),
+                ));
+            }
+            let policy = policy_lease
+                .bounded_policy(&Background, MAX_INTEGRATION_SNAPSHOT_ITEMS as i64)
+                .map_err(map_authz_to_query)?;
+            build_role_channel_state(
+                &self.server,
+                &policy,
+                &policy_lease,
+                principal.user_id(),
+                &query,
+            )
+            .map_err(map_authz_to_query)?
         };
-        if sm.channel_count() > MAX_INTEGRATION_SNAPSHOT_ITEMS {
-            return Err(QueryBackendError::Unavailable(
-                "channel count exceeds integration snapshot limit".to_string(),
-            ));
-        }
-        let policy = evaluator
-            .bounded_policy(&Background, MAX_INTEGRATION_SNAPSHOT_ITEMS as i64)
-            .map_err(map_authz_to_query)?;
-        let resp = build_role_channel_state(
-            &self.server,
-            &policy,
-            &evaluator,
-            principal.user_id(),
-            &query,
-        )
-        .map_err(map_authz_to_query)?;
-        deliver(resp).await
+        Self::deliver_bounded(deliver, resp).await
     }
 
     async fn change_integration_channel(
@@ -1046,19 +1115,19 @@ impl RoleChannelBackend for RoleIntegrationBridge {
                 "integration authenticator unavailable".to_string(),
             ));
         };
-        // Preflight integration admission before channel password hashing.
-        {
-            let _meta = self.server.role_metadata_mu.lock().await;
-            auth.validate_integration(principal)
-                .await
-                .map_err(map_auth_to_query)?;
-        }
+        // Repeatable validator runs both during preflight (under shared policy
+        // lease BEFORE Argon2id password hashing) and again under the exclusive
+        // policy gate before commit.
         let auth = Arc::clone(auth);
         let server = Arc::clone(&self.server);
         let principal_owned = principal.clone();
         let integration_denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let denied_flag = Arc::clone(&integration_denied);
         let validate: PolicyValidateFn<'_> = Box::new(move || {
+            let auth = Arc::clone(&auth);
+            let server = Arc::clone(&server);
+            let principal_owned = principal_owned.clone();
+            let denied_flag = Arc::clone(&denied_flag);
             Box::pin(async move {
                 let _meta = server.role_metadata_mu.lock().await;
                 auth.validate_integration(&principal_owned)
@@ -1090,12 +1159,12 @@ impl RoleVoiceModerationBackend for RoleIntegrationBridge {
         principal: &IntegrationPrincipal,
         request: MemberVoiceSet,
     ) -> Result<MemberVoiceState, QueryBackendError> {
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
         self.ext
             .set_role_member_voice(
                 &self.server,
-                &evaluator,
+                &policy,
                 principal.user_id(),
                 principal.unique_id(),
                 &request,
@@ -1112,12 +1181,12 @@ impl RoleMemberMoveBackend for RoleIntegrationBridge {
         principal: &IntegrationPrincipal,
         request: MoveClient,
     ) -> Result<(), QueryBackendError> {
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
         self.ext
             .move_role_member(
                 &self.server,
-                &evaluator,
+                &policy,
                 principal.user_id(),
                 principal.unique_id(),
                 "",
@@ -1138,12 +1207,12 @@ impl RoleMemberDisconnectBackend for RoleIntegrationBridge {
         if request.channel_id <= 0 {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
         self.ext
             .disconnect_role_member(
                 &self.server,
-                &evaluator,
+                &policy,
                 principal.user_id(),
                 principal.unique_id(),
                 "",
@@ -1270,48 +1339,51 @@ impl RoleBanInspectionBackend for RoleIntegrationBridge {
         if query.limit == 0 {
             query.limit = 50;
         }
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
-            .evaluate(principal.user_id(), 0, &Capability::BAN_MEMBERS)
-            .allowed
-        {
-            return Err(QueryBackendError::RoleForbidden);
-        }
-        let show_addresses = evaluator
-            .evaluate(principal.user_id(), 0, &Capability::VIEW_REMOTE_ADDRESSES)
-            .allowed;
-        let Some(bans_store) = self.ext.ban_page_store.as_ref() else {
-            return Err(QueryBackendError::Unavailable(
-                "ban page store unavailable".to_string(),
-            ));
-        };
-        let mut rows = bans_store
-            .list_ban_page(query.before_id, query.limit)
-            .await
-            .map_err(|e| QueryBackendError::Unavailable(e.to_string()))?;
-        let mut page = BanPage {
-            bans: Vec::with_capacity(query.limit as usize),
-            next_before_id: 0,
-        };
-        if (rows.len() as i64) > query.limit {
-            rows.truncate(query.limit as usize);
-            if let Some(last) = rows.last() {
-                page.next_before_id = last.id;
+        let policy = self.acquire_integration_policy(principal).await?;
+        let page = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            if !policy
+                .evaluate(principal.user_id(), 0, &Capability::BAN_MEMBERS)
+                .allowed
+            {
+                return Err(QueryBackendError::RoleForbidden);
             }
-        }
-        for b in &rows {
-            page.bans.push(BanEntry {
-                id: b.id,
-                ban_type: i64::from(b.ban_type),
-                value: ban_value_for(b, show_addresses),
-                reason: b.reason.clone(),
-                banned_by: b.banned_by.clone(),
-                created_at: b.created_at.unix_timestamp(),
-                expires_at: b.expires_at.map_or(0, time::OffsetDateTime::unix_timestamp),
-            });
-        }
-        deliver(page).await
+            let show_addresses = policy
+                .evaluate(principal.user_id(), 0, &Capability::VIEW_REMOTE_ADDRESSES)
+                .allowed;
+            let Some(bans_store) = self.ext.ban_page_store.as_ref() else {
+                return Err(QueryBackendError::Unavailable(
+                    "ban page store unavailable".to_string(),
+                ));
+            };
+            let mut rows = bans_store
+                .list_ban_page(query.before_id, query.limit)
+                .await
+                .map_err(|e| QueryBackendError::Unavailable(e.to_string()))?;
+            let mut page = BanPage {
+                bans: Vec::with_capacity(query.limit as usize),
+                next_before_id: 0,
+            };
+            if (rows.len() as i64) > query.limit {
+                rows.truncate(query.limit as usize);
+                if let Some(last) = rows.last() {
+                    page.next_before_id = last.id;
+                }
+            }
+            for b in &rows {
+                page.bans.push(BanEntry {
+                    id: b.id,
+                    ban_type: i64::from(b.ban_type),
+                    value: ban_value_for(b, show_addresses),
+                    reason: b.reason.clone(),
+                    banned_by: b.banned_by.clone(),
+                    created_at: b.created_at.unix_timestamp(),
+                    expires_at: b.expires_at.map_or(0, time::OffsetDateTime::unix_timestamp),
+                });
+            }
+            page
+        };
+        Self::deliver_bounded(deliver, page).await
     }
 }
 
@@ -1331,82 +1403,85 @@ impl RoleDeviceBackend for RoleIntegrationBridge {
                 "device store unavailable".to_string(),
             ));
         };
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
-            .evaluate(principal.user_id(), 0, &Capability::ADMINISTRATOR)
-            .allowed
-        {
-            return Err(QueryBackendError::RoleForbidden);
-        }
-        // Administrator bypasses capabilities, not member hierarchy.
-        if request.unique_id != principal.unique_id() {
-            let target_id = self.integration_device_target(&request.unique_id).await?;
-            if !evaluator.can_manage_member(principal.user_id(), target_id) {
+        let policy = self.acquire_integration_policy(principal).await?;
+        let out = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            if !policy
+                .evaluate(principal.user_id(), 0, &Capability::ADMINISTRATOR)
+                .allowed
+            {
                 return Err(QueryBackendError::RoleForbidden);
             }
-        }
-        let actor = format!("integration:{}", principal.unique_id());
-        let mut out = IntegrationDeviceResult {
-            action: request.action.clone(),
-            unique_id: request.unique_id.clone(),
-            devices: Vec::new(),
-            revoked: Vec::new(),
-        };
-        match request.action.as_str() {
-            "revoke" => {
-                let d = device_store
-                    .revoke_device(
-                        &request.unique_id,
-                        &request.device_id,
-                        DEVICE_REVOKED_BY_INTEGRATION,
-                    )
-                    .await
-                    .map_err(map_authz_to_query)?;
-                device_store
-                    .after_devices_revoked(
-                        &self.server,
-                        &request.unique_id,
-                        std::slice::from_ref(&d),
-                        DEVICE_REVOKED_BY_INTEGRATION,
-                        &actor,
-                    )
-                    .await;
-                out.revoked.push(device_info_from_store(&d, ""));
-            }
-            "reset" => {
-                let revoked = device_store
-                    .reset_devices(
-                        &request.unique_id,
-                        &request.keep,
-                        DEVICE_REVOKED_BY_ADMIN_RESET,
-                    )
-                    .await
-                    .map_err(map_authz_to_query)?;
-                device_store
-                    .after_devices_revoked(
-                        &self.server,
-                        &request.unique_id,
-                        &revoked,
-                        DEVICE_REVOKED_BY_ADMIN_RESET,
-                        &actor,
-                    )
-                    .await;
-                for d in &revoked {
-                    out.revoked.push(device_info_from_store(d, ""));
+            // Administrator bypasses capabilities, not member hierarchy.
+            if request.unique_id != principal.unique_id() {
+                let target_id = self.integration_device_target(&request.unique_id).await?;
+                if !policy.can_manage_member(principal.user_id(), target_id) {
+                    return Err(QueryBackendError::RoleForbidden);
                 }
             }
-            _ => {}
-        }
-        let devices = device_store
-            .list_devices(&request.unique_id, false)
-            .await
-            .map_err(map_authz_to_query)?;
-        out.devices = devices
-            .iter()
-            .map(|d| device_info_from_store(d, ""))
-            .collect();
-        deliver(out).await
+            let actor = format!("integration:{}", principal.unique_id());
+            let mut out = IntegrationDeviceResult {
+                action: request.action.clone(),
+                unique_id: request.unique_id.clone(),
+                devices: Vec::new(),
+                revoked: Vec::new(),
+            };
+            match request.action.as_str() {
+                "revoke" => {
+                    let d = device_store
+                        .revoke_device(
+                            &request.unique_id,
+                            &request.device_id,
+                            DEVICE_REVOKED_BY_INTEGRATION,
+                        )
+                        .await
+                        .map_err(map_authz_to_query)?;
+                    device_store
+                        .after_devices_revoked(
+                            &self.server,
+                            &request.unique_id,
+                            std::slice::from_ref(&d),
+                            DEVICE_REVOKED_BY_INTEGRATION,
+                            &actor,
+                        )
+                        .await;
+                    out.revoked.push(device_info_from_store(&d, ""));
+                }
+                "reset" => {
+                    let revoked = device_store
+                        .reset_devices(
+                            &request.unique_id,
+                            &request.keep,
+                            DEVICE_REVOKED_BY_ADMIN_RESET,
+                        )
+                        .await
+                        .map_err(map_authz_to_query)?;
+                    device_store
+                        .after_devices_revoked(
+                            &self.server,
+                            &request.unique_id,
+                            &revoked,
+                            DEVICE_REVOKED_BY_ADMIN_RESET,
+                            &actor,
+                        )
+                        .await;
+                    for d in &revoked {
+                        out.revoked.push(device_info_from_store(d, ""));
+                    }
+                }
+                _ => {}
+            }
+            let devices = device_store
+                .list_devices(&request.unique_id, false)
+                .await
+                .map_err(map_authz_to_query)?;
+            out.devices = devices
+                .iter()
+                .map(|d| device_info_from_store(d, ""))
+                .collect();
+            out
+        };
+        Self::deliver_bounded(deliver, out).await
     }
 }
 
@@ -1424,45 +1499,45 @@ impl RoleAuditBackend for RoleIntegrationBridge {
         if query.limit == 0 {
             query.limit = 50;
         }
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
-            .evaluate(principal.user_id(), 0, &Capability::VIEW_AUDIT_LOG)
-            .allowed
-        {
-            return Err(QueryBackendError::RoleForbidden);
-        }
-        let Some(audit_store) = self.server.deps.audit.as_ref() else {
-            return Err(QueryBackendError::Unavailable(
-                "audit store unavailable".to_string(),
-            ));
-        };
-        let entries = audit_store
-            .audit_list(query.before_id, query.limit)
-            .await
-            .map_err(|e| QueryBackendError::Unavailable(e.to_string()))?;
-        let administrator = evaluator
-            .evaluate(principal.user_id(), 0, &Capability::ADMINISTRATOR)
-            .allowed;
-        let uid = principal.user_id();
-        let projected: Vec<WireAuditEntry> = entries
-            .iter()
-            .map(|entry| {
-                project_audit_entry(entry, administrator, |ch| {
-                    evaluator
-                        .evaluate(uid, ch, &Capability::VIEW_CHANNEL)
-                        .allowed
-                })
-            })
-            .collect();
-        deliver(AuditLogResponse {
-            entries: projected,
-            capabilities: authz_capabilities()
+        let policy = self.acquire_integration_policy(principal).await?;
+        let resp = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            if !policy
+                .evaluate(principal.user_id(), 0, &Capability::VIEW_AUDIT_LOG)
+                .allowed
+            {
+                return Err(QueryBackendError::RoleForbidden);
+            }
+            let Some(audit_store) = self.server.deps.audit.as_ref() else {
+                return Err(QueryBackendError::Unavailable(
+                    "audit store unavailable".to_string(),
+                ));
+            };
+            let entries = audit_store
+                .audit_list(query.before_id, query.limit)
+                .await
+                .map_err(|e| QueryBackendError::Unavailable(e.to_string()))?;
+            let administrator = policy
+                .evaluate(principal.user_id(), 0, &Capability::ADMINISTRATOR)
+                .allowed;
+            let uid = principal.user_id();
+            let projected: Vec<WireAuditEntry> = entries
                 .iter()
-                .map(noxa_netproto::CapabilityInfo::from)
-                .collect(),
-        })
-        .await
+                .map(|entry| {
+                    project_audit_entry(entry, administrator, |ch| {
+                        policy.evaluate(uid, ch, &Capability::VIEW_CHANNEL).allowed
+                    })
+                })
+                .collect();
+            AuditLogResponse {
+                entries: projected,
+                capabilities: authz_capabilities()
+                    .iter()
+                    .map(noxa_netproto::CapabilityInfo::from)
+                    .collect(),
+            }
+        };
+        Self::deliver_bounded(deliver, resp).await
     }
 }
 
@@ -1480,36 +1555,38 @@ impl RoleComplaintBackend for RoleIntegrationBridge {
         if query.limit == 0 {
             query.limit = 50;
         }
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
-            .evaluate(principal.user_id(), 0, &Capability::BAN_MEMBERS)
-            .allowed
-        {
-            return Err(QueryBackendError::RoleForbidden);
-        }
-        let Some(store) = self.ext.complaint_store.as_ref() else {
-            return Err(QueryBackendError::Unavailable(
-                "complaint store unavailable".to_string(),
-            ));
-        };
-        let mut rows = store
-            .list_complaint_page(query.after_id, query.limit)
-            .await
-            .map_err(|e| QueryBackendError::Unavailable(e.to_string()))?;
-        let mut next_after_id = 0;
-        if (rows.len() as i64) > query.limit {
-            rows.truncate(query.limit as usize);
-            if let Some(last) = rows.last() {
-                next_after_id = last.id;
+        let policy = self.acquire_integration_policy(principal).await?;
+        let page = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            if !policy
+                .evaluate(principal.user_id(), 0, &Capability::BAN_MEMBERS)
+                .allowed
+            {
+                return Err(QueryBackendError::RoleForbidden);
             }
-        }
-        let entries = self.project_complaints(&rows).await;
-        deliver(ComplaintPage {
-            entries,
-            next_after_id,
-        })
-        .await
+            let Some(store) = self.ext.complaint_store.as_ref() else {
+                return Err(QueryBackendError::Unavailable(
+                    "complaint store unavailable".to_string(),
+                ));
+            };
+            let mut rows = store
+                .list_complaint_page(query.after_id, query.limit)
+                .await
+                .map_err(|e| QueryBackendError::Unavailable(e.to_string()))?;
+            let mut next_after_id = 0;
+            if (rows.len() as i64) > query.limit {
+                rows.truncate(query.limit as usize);
+                if let Some(last) = rows.last() {
+                    next_after_id = last.id;
+                }
+            }
+            let entries = self.project_complaints(&rows).await;
+            ComplaintPage {
+                entries,
+                next_after_id,
+            }
+        };
+        Self::deliver_bounded(deliver, page).await
     }
 
     async fn clear_integration_complaints(
@@ -1520,9 +1597,9 @@ impl RoleComplaintBackend for RoleIntegrationBridge {
         if request.target_unique_id.is_empty() {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
+        if !policy
             .evaluate(principal.user_id(), 0, &Capability::BAN_MEMBERS)
             .allowed
         {
@@ -1563,30 +1640,45 @@ impl RoleMetadataBackend for RoleIntegrationBridge {
         principal: &'a IntegrationPrincipal,
         deliver: DeliverFn<'a, noxa_netproto::ServerInfoResponse>,
     ) -> Result<(), QueryBackendError> {
-        let evaluator = {
+        // Retain the shared policy lease across the whole method; fetch
+        // settings outside role_metadata_mu, then validate and build `info`
+        // under role_metadata_mu with the pinned evaluator immediately before
+        // bounded delivery.
+        let policy = self.acquire_integration_policy(principal).await?;
+        let Some(sm) = self.server.deps.state.as_ref() else {
+            return Err(QueryBackendError::Unavailable(
+                "state backend unavailable".to_string(),
+            ));
+        };
+        if sm.channel_count() + sm.client_count() > MAX_INTEGRATION_SNAPSHOT_ITEMS {
+            return Err(QueryBackendError::Unavailable(
+                "snapshot size exceeds limit".to_string(),
+            ));
+        }
+        let settings = self
+            .server
+            .fetch_server_info_settings(&policy, principal.user_id())
+            .await;
+        let info = {
             let _meta = self.server.role_metadata_mu.lock().await;
-            let eval = self.validate_and_evaluate(principal).await?;
-            let Some(sm) = self.server.deps.state.as_ref() else {
-                return Err(QueryBackendError::Unavailable(
-                    "state backend unavailable".to_string(),
-                ));
-            };
+            if let Some(auth) = self.ext.integration_auth.as_ref() {
+                auth.validate_integration(principal)
+                    .await
+                    .map_err(map_auth_to_query)?;
+            }
             if sm.channel_count() + sm.client_count() > MAX_INTEGRATION_SNAPSHOT_ITEMS {
                 return Err(QueryBackendError::Unavailable(
                     "snapshot size exceeds limit".to_string(),
                 ));
             }
-            eval
+            self.server.build_role_server_info_locked(
+                &policy,
+                principal.user_id(),
+                principal.unique_id(),
+                settings,
+            )
         };
-        // build_role_server_info fetches plain settings then locks role_metadata_mu.
-        let info = self
-            .server
-            .build_role_server_info(&evaluator, principal.user_id(), principal.unique_id())
-            .await;
-        // Re-validate under metadata barrier through delivery.
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let _ = self.validate_and_evaluate(principal).await?;
-        deliver(info).await
+        Self::deliver_bounded(deliver, info).await
     }
 
     async fn with_integration_client_info<'a>(
@@ -1598,20 +1690,22 @@ impl RoleMetadataBackend for RoleIntegrationBridge {
         if client_id.is_empty() {
             return Err(QueryBackendError::RoleInvalid);
         }
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        // Empty self_session_id: integrations never receive native self-session exemption.
-        let info = build_role_client_info(
-            &self.server,
-            &evaluator,
-            principal.user_id(),
-            principal.unique_id(),
-            "",
-            client_id,
-            self.ext.voice_diagnostics.as_ref(),
-        )
-        .map_err(map_authz_to_query)?;
-        deliver(info).await
+        let policy = self.acquire_integration_policy(principal).await?;
+        let info = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            // Empty self_session_id: integrations never receive native self-session exemption.
+            build_role_client_info(
+                &self.server,
+                &policy,
+                principal.user_id(),
+                principal.unique_id(),
+                "",
+                client_id,
+                self.ext.voice_diagnostics.as_ref(),
+            )
+            .map_err(map_authz_to_query)?
+        };
+        Self::deliver_bounded(deliver, info).await
     }
 
     async fn with_integration_server_config<'a>(
@@ -1619,15 +1713,18 @@ impl RoleMetadataBackend for RoleIntegrationBridge {
         principal: &'a IntegrationPrincipal,
         deliver: DeliverFn<'a, ServerConfig>,
     ) -> Result<(), QueryBackendError> {
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
-            .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
-            .allowed
-        {
-            return Err(QueryBackendError::RoleForbidden);
-        }
-        deliver(self.server.server_config()).await
+        let policy = self.acquire_integration_policy(principal).await?;
+        let cfg = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            if !policy
+                .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
+                .allowed
+            {
+                return Err(QueryBackendError::RoleForbidden);
+            }
+            self.server.server_config()
+        };
+        Self::deliver_bounded(deliver, cfg).await
     }
 }
 
@@ -1638,26 +1735,29 @@ impl RoleRulesBackend for RoleIntegrationBridge {
         principal: &'a IntegrationPrincipal,
         deliver: DeliverFn<'a, RulesInspection>,
     ) -> Result<(), QueryBackendError> {
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
-            .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
-            .allowed
-        {
-            return Err(QueryBackendError::RoleForbidden);
-        }
-        let Some(backend) = self.ext.rules_inspect_backend.as_ref() else {
-            return Err(QueryBackendError::Unavailable(
-                "rules inspection backend unavailable".to_string(),
-            ));
+        let policy = self.acquire_integration_policy(principal).await?;
+        let inspection = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            if !policy
+                .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
+                .allowed
+            {
+                return Err(QueryBackendError::RoleForbidden);
+            }
+            let Some(backend) = self.ext.rules_inspect_backend.as_ref() else {
+                return Err(QueryBackendError::Unavailable(
+                    "rules inspection backend unavailable".to_string(),
+                ));
+            };
+            let (text, hash, accepted_clients) =
+                backend.inspect().await.map_err(map_authz_to_query)?;
+            RulesInspection {
+                text,
+                hash,
+                accepted_clients,
+            }
         };
-        let (text, hash, accepted_clients) = backend.inspect().await.map_err(map_authz_to_query)?;
-        deliver(RulesInspection {
-            text,
-            hash,
-            accepted_clients,
-        })
-        .await
+        Self::deliver_bounded(deliver, inspection).await
     }
 }
 
@@ -1671,9 +1771,9 @@ impl RoleConfigBackend for RoleIntegrationBridge {
         if !config.valid_limits() {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
+        if !policy
             .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
             .allowed
         {
@@ -1693,24 +1793,25 @@ impl RoleFilterBackend for RoleIntegrationBridge {
         principal: &'a IntegrationPrincipal,
         deliver: DeliverFn<'a, ChatFilterResponse>,
     ) -> Result<(), QueryBackendError> {
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
-            .evaluate(principal.user_id(), 0, &Capability::MANAGE_CHAT_FILTERS)
-            .allowed
-        {
-            return Err(QueryBackendError::RoleForbidden);
-        }
-        let Some(fb) = self.ext.filters_backend.as_ref() else {
-            return Err(QueryBackendError::Unavailable(
-                "chat filter backend unavailable".to_string(),
-            ));
+        let policy = self.acquire_integration_policy(principal).await?;
+        let resp = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            if !policy
+                .evaluate(principal.user_id(), 0, &Capability::MANAGE_CHAT_FILTERS)
+                .allowed
+            {
+                return Err(QueryBackendError::RoleForbidden);
+            }
+            let Some(fb) = self.ext.filters_backend.as_ref() else {
+                return Err(QueryBackendError::Unavailable(
+                    "chat filter backend unavailable".to_string(),
+                ));
+            };
+            fb.read_managed_chat_filters(&self.server)
+                .await
+                .map_err(map_authz_to_query)?
         };
-        let resp = fb
-            .read_managed_chat_filters(&self.server)
-            .await
-            .map_err(map_authz_to_query)?;
-        deliver(resp).await
+        Self::deliver_bounded(deliver, resp).await
     }
 
     async fn set_integration_chat_filters(
@@ -1725,9 +1826,9 @@ impl RoleFilterBackend for RoleIntegrationBridge {
         {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
+        if !policy
             .evaluate(principal.user_id(), 0, &Capability::MANAGE_CHAT_FILTERS)
             .allowed
         {
@@ -1758,9 +1859,9 @@ impl RoleTextBackend for RoleIntegrationBridge {
             .value
             .as_deref()
             .ok_or(QueryBackendError::RoleInvalid)?;
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
+        if !policy
             .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
             .allowed
         {
@@ -1786,9 +1887,9 @@ impl RoleBroadcastBackend for RoleIntegrationBridge {
         if !request.valid() {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
+        if !policy
             .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
             .allowed
         {
@@ -1825,11 +1926,18 @@ impl RoleIngressShieldBackend for RoleIntegrationBridge {
         &self,
         principal: &IntegrationPrincipal,
     ) -> Result<IngressShieldStatus, QueryBackendError> {
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let _ = self.validate_and_evaluate(principal).await?;
-        self.server
-            .integration_ingress_shield(principal)
-            .map_err(map_authz_to_query)
+        if !policy
+            .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
+            .allowed
+        {
+            return Err(QueryBackendError::RoleForbidden);
+        }
+        Ok(self
+            .server
+            .ingress_shield_status(system_time_to_go(SystemTime::now()))
+            .to_wire())
     }
 
     async fn set_integration_ingress_shield(
@@ -1840,12 +1948,25 @@ impl RoleIngressShieldBackend for RoleIntegrationBridge {
         if !request.valid() {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let _ = self.validate_and_evaluate(principal).await?;
-        self.server
-            .set_integration_ingress_shield(principal, &request)
+        if !policy
+            .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
+            .allowed
+        {
+            return Err(QueryBackendError::RoleForbidden);
+        }
+        let override_mode = if request.override_mode == "auto" {
+            SHIELD_OVERRIDE_NONE
+        } else {
+            request.override_mode.as_str()
+        };
+        let state = self
+            .server
+            .set_ingress_shield_override(principal.unique_id(), override_mode)
             .await
-            .map_err(map_authz_to_query)
+            .map_err(|_| QueryBackendError::RoleInvalid)?;
+        Ok(state.to_wire())
     }
 }
 
@@ -1856,20 +1977,23 @@ impl RoleMediaLimitsBackend for RoleIntegrationBridge {
         principal: &'a IntegrationPrincipal,
         deliver: DeliverFn<'a, MediaLimitsChanged>,
     ) -> Result<(), QueryBackendError> {
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
-            .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
-            .allowed
-        {
-            return Err(QueryBackendError::RoleForbidden);
-        }
-        let Some(backend) = self.ext.media_limits_backend.as_ref() else {
-            return Err(QueryBackendError::Unavailable(
-                "media limits backend unavailable".to_string(),
-            ));
+        let policy = self.acquire_integration_policy(principal).await?;
+        let snap = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            if !policy
+                .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
+                .allowed
+            {
+                return Err(QueryBackendError::RoleForbidden);
+            }
+            let Some(backend) = self.ext.media_limits_backend.as_ref() else {
+                return Err(QueryBackendError::Unavailable(
+                    "media limits backend unavailable".to_string(),
+                ));
+            };
+            backend.snapshot()
         };
-        deliver(backend.snapshot()).await
+        Self::deliver_bounded(deliver, snap).await
     }
 
     async fn set_integration_media_limits(
@@ -1880,9 +2004,9 @@ impl RoleMediaLimitsBackend for RoleIntegrationBridge {
         if !limits.valid() {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
+        if !policy
             .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
             .allowed
         {
@@ -1918,52 +2042,55 @@ impl RoleCustomMetadataBackend for RoleIntegrationBridge {
         if query.limit == 0 {
             query.limit = 50;
         }
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
-            .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
-            .allowed
-        {
-            return Err(QueryBackendError::RoleForbidden);
-        }
-        let Some(store) = self.ext.custom_metadata_store.as_ref() else {
-            return Err(QueryBackendError::Unavailable(
-                "custom metadata store unavailable".to_string(),
-            ));
-        };
-        let mut rows = store
-            .list_custom_page(&query.unique_id, &query.after_key, query.limit)
-            .await
-            .map_err(|e| QueryBackendError::Unavailable(e.to_string()))?;
-        let mut page = CustomMetadataPage {
-            unique_id: query.unique_id.clone(),
-            entries: Vec::new(),
-            next_after_key: String::new(),
-        };
-        if (rows.len() as i64) > query.limit {
-            rows.truncate(query.limit as usize);
-            if let Some(last) = rows.last() {
-                page.next_after_key = last.key.clone();
+        let policy = self.acquire_integration_policy(principal).await?;
+        let page = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            if !policy
+                .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
+                .allowed
+            {
+                return Err(QueryBackendError::RoleForbidden);
             }
-        }
-        for row in rows {
-            let probe = CustomMetadataChange {
-                unique_id: query.unique_id.clone(),
-                key: row.key.clone(),
-                value: Some(row.value.clone()),
-                delete: false,
-            };
-            if !probe.valid() {
+            let Some(store) = self.ext.custom_metadata_store.as_ref() else {
                 return Err(QueryBackendError::Unavailable(
-                    "stored custom metadata row invalid".to_string(),
+                    "custom metadata store unavailable".to_string(),
                 ));
+            };
+            let mut rows = store
+                .list_custom_page(&query.unique_id, &query.after_key, query.limit)
+                .await
+                .map_err(|e| QueryBackendError::Unavailable(e.to_string()))?;
+            let mut page = CustomMetadataPage {
+                unique_id: query.unique_id.clone(),
+                entries: Vec::new(),
+                next_after_key: String::new(),
+            };
+            if (rows.len() as i64) > query.limit {
+                rows.truncate(query.limit as usize);
+                if let Some(last) = rows.last() {
+                    page.next_after_key = last.key.clone();
+                }
             }
-            page.entries.push(CustomMetadataEntry {
-                key: row.key,
-                value: row.value,
-            });
-        }
-        deliver(page).await
+            for row in rows {
+                let probe = CustomMetadataChange {
+                    unique_id: query.unique_id.clone(),
+                    key: row.key.clone(),
+                    value: Some(row.value.clone()),
+                    delete: false,
+                };
+                if !probe.valid() {
+                    return Err(QueryBackendError::Unavailable(
+                        "stored custom metadata row invalid".to_string(),
+                    ));
+                }
+                page.entries.push(CustomMetadataEntry {
+                    key: row.key,
+                    value: row.value,
+                });
+            }
+            page
+        };
+        Self::deliver_bounded(deliver, page).await
     }
 
     async fn change_integration_custom_metadata(
@@ -1974,9 +2101,9 @@ impl RoleCustomMetadataBackend for RoleIntegrationBridge {
         if !change.valid() {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
+        if !policy
             .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
             .allowed
         {
@@ -2031,9 +2158,9 @@ impl RoleBotBackend for RoleIntegrationBridge {
         if !request.valid() {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
+        if !policy
             .evaluate(
                 principal.user_id(),
                 request.channel_id,
@@ -2051,7 +2178,7 @@ impl RoleBotBackend for RoleIntegrationBridge {
         let others_deleted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let others_counter = Arc::clone(&others_deleted);
         let principal_uid = principal.unique_id().to_string();
-        let can_manage_msgs = evaluator
+        let can_manage_msgs = policy
             .evaluate(
                 principal.user_id(),
                 request.channel_id,
@@ -2126,9 +2253,9 @@ impl RoleBotBackend for RoleIntegrationBridge {
         if !query.valid() {
             return Err(QueryBackendError::RoleInvalid);
         }
+        let policy = self.acquire_integration_policy(principal).await?;
         let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        if !evaluator
+        if !policy
             .evaluate(principal.user_id(), 0, &Capability::MANAGE_SERVER)
             .allowed
         {
@@ -2237,23 +2364,25 @@ impl RoleEventBackend for RoleIntegrationBridge {
         if event.data.len() > MAX_INTEGRATION_EVENT_BYTES {
             return Err(QueryBackendError::RoleInvalid);
         }
-        let _meta = self.server.role_metadata_mu.lock().await;
-        let evaluator = self.validate_and_evaluate(principal).await?;
-        let projected = project_integration_event(
-            &self.server,
-            &evaluator,
-            principal.user_id(),
-            principal.unique_id(),
-            &event,
-        )
-        .map_err(map_authz_to_query)?;
+        let policy = self.acquire_integration_policy(principal).await?;
+        let projected = {
+            let _meta = self.server.role_metadata_mu.lock().await;
+            project_integration_event(
+                &self.server,
+                &policy,
+                principal.user_id(),
+                principal.unique_id(),
+                &event,
+            )
+            .map_err(map_authz_to_query)?
+        };
         if projected.snapshot.is_none()
             && projected.speaking.is_none()
             && projected.device.is_none()
         {
             return Ok(());
         }
-        deliver(projected).await
+        Self::deliver_bounded(deliver, projected).await
     }
 }
 
@@ -2361,19 +2490,23 @@ impl EventBusRoleBackend for RoleIntegrationBridge {
         deliver: noxa_eventbus::role_ws::SnapshotDeliver<'a>,
     ) -> EventBusFuture<'a, Result<(), RoleBackendError>> {
         Box::pin(async move {
-            let _meta = self.server.role_metadata_mu.lock().await;
-            let evaluator = self
-                .validate_and_evaluate(principal)
+            let policy = self
+                .acquire_integration_policy(principal)
                 .await
                 .map_err(map_query_to_eventbus_err)?;
-            let snap = integration_snapshot(
-                &self.server,
-                &evaluator,
-                principal.user_id(),
-                principal.unique_id(),
-            )
-            .map_err(|e| map_query_to_eventbus_err(map_authz_to_query(e)))?;
-            deliver(&snap).await
+            let snap = {
+                let _meta = self.server.role_metadata_mu.lock().await;
+                integration_snapshot(
+                    &self.server,
+                    &policy,
+                    principal.user_id(),
+                    principal.unique_id(),
+                )
+                .map_err(|e| map_query_to_eventbus_err(map_authz_to_query(e)))?
+            };
+            tokio::time::timeout(ROLE_POLICY_LEASE_TIMEOUT, deliver(&snap))
+                .await
+                .map_err(|_| RoleBackendError::Cancelled)?
         })
     }
 
@@ -2387,26 +2520,30 @@ impl EventBusRoleBackend for RoleIntegrationBridge {
             if event.data.len() > MAX_INTEGRATION_EVENT_BYTES {
                 return Err(RoleBackendError::Other("invalid event payload".to_string()));
             }
-            let _meta = self.server.role_metadata_mu.lock().await;
-            let evaluator = self
-                .validate_and_evaluate(principal)
+            let policy = self
+                .acquire_integration_policy(principal)
                 .await
                 .map_err(map_query_to_eventbus_err)?;
-            let projected = project_integration_event(
-                &self.server,
-                &evaluator,
-                principal.user_id(),
-                principal.unique_id(),
-                event,
-            )
-            .map_err(|e| map_query_to_eventbus_err(map_authz_to_query(e)))?;
+            let projected = {
+                let _meta = self.server.role_metadata_mu.lock().await;
+                project_integration_event(
+                    &self.server,
+                    &policy,
+                    principal.user_id(),
+                    principal.unique_id(),
+                    event,
+                )
+                .map_err(|e| map_query_to_eventbus_err(map_authz_to_query(e)))?
+            };
             if projected.snapshot.is_none()
                 && projected.speaking.is_none()
                 && projected.device.is_none()
             {
                 return Ok(());
             }
-            deliver(&projected).await
+            tokio::time::timeout(ROLE_POLICY_LEASE_TIMEOUT, deliver(&projected))
+                .await
+                .map_err(|_| RoleBackendError::Cancelled)?
         })
     }
 }

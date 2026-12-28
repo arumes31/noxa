@@ -25,12 +25,12 @@ use crate::role_integrations::{
     RulesInspectBackend,
 };
 use crate::role_management::{
-    AvatarReadHook, BanInsertStore, BanPageStore, BulkChatDeleteStore, ComplaintStore,
-    CustomMetadataStore, IntegrationDeviceStore, PgRoleStore, RoleGuestStore, RoleMemberStore,
+    AvatarReadHook, BanInsertStore, BanPageStore, BulkChatDeleteStore, CustomMetadataStore,
+    IntegrationDeviceStore, PgRoleStore, RoleComplaintStore, RoleGuestStore, RoleMemberStore,
     RolePolicyAuthority, VoiceDiagnosticsHook,
 };
 use crate::role_reconcile::{
-    ChannelManagerReconciler, MediaFenceRegistry, OwnChannelMoveTracker, ReconcileMediaHooks,
+    ChannelManagerReconciler, OwnChannelMoveTracker, ReconcileMediaHooks,
     RecordingOwnershipTracker, RoleChannelReconciler,
 };
 use crate::sync_utils::ContextMutex;
@@ -43,7 +43,7 @@ pub struct RolesAdminExtension {
     pub guest_store: Option<Arc<dyn RoleGuestStore>>,
     pub ban_page_store: Option<Arc<dyn BanPageStore>>,
     pub ban_insert_store: Option<Arc<dyn BanInsertStore>>,
-    pub complaint_store: Option<Arc<dyn ComplaintStore>>,
+    pub complaint_store: Option<Arc<dyn RoleComplaintStore>>,
     pub custom_metadata_store: Option<Arc<dyn CustomMetadataStore>>,
     pub device_store: Option<Arc<dyn IntegrationDeviceStore>>,
     pub bulk_chat_store: Option<Arc<dyn BulkChatDeleteStore>>,
@@ -61,7 +61,6 @@ pub struct RolesAdminExtension {
     pub voice_diagnostics: Option<Arc<dyn VoiceDiagnosticsHook>>,
 
     pub recordings: RecordingOwnershipTracker,
-    pub media_fences: MediaFenceRegistry,
     pub own_moves: OwnChannelMoveTracker,
     pub(crate) server_text_mu: ContextMutex,
 }
@@ -100,7 +99,6 @@ impl RolesAdminExtension {
             avatar_hook: None,
             voice_diagnostics: None,
             recordings: RecordingOwnershipTracker::new(),
-            media_fences: MediaFenceRegistry::new(),
             own_moves: OwnChannelMoveTracker::new(),
             server_text_mu: ContextMutex::new(),
         }
@@ -120,7 +118,7 @@ impl RolesAdminExtension {
         self.guest_store = Some(Arc::clone(&pg) as Arc<dyn RoleGuestStore>);
         self.ban_page_store = Some(Arc::clone(&pg) as Arc<dyn BanPageStore>);
         self.ban_insert_store = Some(Arc::clone(&pg) as Arc<dyn BanInsertStore>);
-        self.complaint_store = Some(Arc::clone(&pg) as Arc<dyn ComplaintStore>);
+        self.complaint_store = Some(Arc::clone(&pg) as Arc<dyn RoleComplaintStore>);
         self.custom_metadata_store = Some(Arc::clone(&pg) as Arc<dyn CustomMetadataStore>);
         self.device_store = Some(Arc::clone(&pg) as Arc<dyn IntegrationDeviceStore>);
         self.bulk_chat_store = Some(pg as Arc<dyn BulkChatDeleteStore>);
@@ -183,7 +181,7 @@ impl RolesAdminExtension {
     }
 
     #[must_use]
-    pub fn with_complaint_store(mut self, store: Arc<dyn ComplaintStore>) -> Self {
+    pub fn with_complaint_store(mut self, store: Arc<dyn RoleComplaintStore>) -> Self {
         self.complaint_store = Some(store);
         self
     }
@@ -334,7 +332,9 @@ impl ExtensionDispatcher for RolesAdminExtension {
                     .await?;
                 Ok(true)
             }
-            MSG_CLIENT_INFO_QUERY => {
+            MSG_CLIENT_INFO_QUERY
+                if self.authority.is_some() || server.deps.authority.is_some() =>
+            {
                 self.handle_client_info_query(server, client, msg_type, frame)
                     .await?;
                 Ok(true)
@@ -360,7 +360,6 @@ impl ExtensionDispatcher for RolesAdminExtension {
 
     async fn on_disconnect(&self, _server: &TcpServer, client: &Arc<Client>) {
         let cid = client.id();
-        self.media_fences.remove(&cid);
         self.own_moves.forget(&cid);
     }
 }

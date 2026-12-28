@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -40,10 +42,10 @@ pub type RoleFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Synchronous non-blocking policy check closure (`TryWithPolicy`).
 pub type PolicyEffectFn<'a> = Box<dyn FnOnce(&RoleEvaluator) -> Result<(), AuthzError> + Send + 'a>;
 
-/// Validation callback invoked under the exclusive policy barrier before any
-/// storage mutation is attempted.
+/// Validation callback invoked under the exclusive policy barrier (and in
+/// preflight before expensive password hashing) before any storage mutation.
 pub type PolicyValidateFn<'a> =
-    Box<dyn FnOnce() -> RoleFuture<'a, Result<(), AuthzError>> + Send + 'a>;
+    Box<dyn Fn() -> RoleFuture<'a, Result<(), AuthzError>> + Send + Sync + 'a>;
 
 /// Lifecycle commit callback invoked under the exclusive policy barrier.
 pub type PolicyCommitFn<'a> =
@@ -82,6 +84,10 @@ pub trait RolePolicyAuthority: RoleAuthorityBackend + Send + Sync {
     /// Non-blocking snapshot check for real-time media packets (`TryWithPolicy`).
     fn try_with_policy(&self, effect: PolicyEffectFn<'_>) -> Result<(), AuthzError>;
 
+    /// Acquires a shared policy lease blocking concurrent exclusive revocations,
+    /// policy mutations, and reloads until dropped.
+    async fn acquire_shared_policy(&self) -> Result<SharedPolicyGuard, AuthzError>;
+
     /// Acquires the exclusive policy gate to execute a revocation or session
     /// teardown without advancing the policy revision.
     async fn acquire_exclusive_policy(
@@ -110,16 +116,121 @@ pub trait RolePolicyAuthority: RoleAuthorityBackend + Send + Sync {
     async fn reload(&self) -> Result<(), AuthzError>;
 }
 
+/// RAII guard keeping a shared policy lease active until dropped, holding the
+/// pinned [`RoleEvaluator`] and shared read lock on the authority gate.
+pub struct SharedPolicyGuard {
+    evaluator: RoleEvaluator,
+    _permit: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl SharedPolicyGuard {
+    #[must_use]
+    pub fn evaluator(&self) -> &RoleEvaluator {
+        &self.evaluator
+    }
+}
+
+impl Deref for SharedPolicyGuard {
+    type Target = RoleEvaluator;
+
+    fn deref(&self) -> &Self::Target {
+        &self.evaluator
+    }
+}
+
+/// Policy lease held by handlers/integrations: either a full shared guard on
+/// [`RolePolicyAuthority`] or a fallback snapshot when only a reduced
+/// [`RoleAuthorityBackend`] is configured.
+pub enum PolicyLease {
+    Shared(SharedPolicyGuard),
+    Snapshot(RoleEvaluator),
+}
+
+impl PolicyLease {
+    #[must_use]
+    pub fn evaluator(&self) -> &RoleEvaluator {
+        match self {
+            Self::Shared(g) => g.evaluator(),
+            Self::Snapshot(e) => e,
+        }
+    }
+}
+
+impl Deref for PolicyLease {
+    type Target = RoleEvaluator;
+
+    fn deref(&self) -> &Self::Target {
+        self.evaluator()
+    }
+}
+
+struct ExclusiveFlagGuard(Option<Arc<AtomicBool>>);
+
+impl ExclusiveFlagGuard {
+    fn enter(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(Some(Arc::clone(flag)))
+    }
+}
+
+impl Drop for ExclusiveFlagGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Fail-closed drop guard armed before storage commit/reconciliation so any
+/// cancellation or panic leaves the authority closed until a subsequent
+/// `reload()` reconciles cleanly.
+struct CloseOnDrop {
+    closed: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CloseOnDrop {
+    fn new(closed: Arc<AtomicBool>) -> Self {
+        closed.store(true, Ordering::Release);
+        Self {
+            closed,
+            armed: true,
+        }
+    }
+
+    fn disarm_and_reopen(mut self) {
+        self.armed = false;
+        self.closed.store(false, Ordering::Release);
+    }
+
+    fn disarm_keep_closed(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.closed.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// RAII guard keeping an exclusive policy lease active until dropped.
 pub struct ExclusivePolicyGuard {
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _flag: ExclusiveFlagGuard,
+    _permit: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
 
 /// Production [`RolePolicyAuthority`] bridging `Arc<noxa_authorization::Authority<B, R>>`
-/// with async handlers without holding a sync lock across `.await`.
+/// with async handlers under ONE unified async `RwLock` policy gate so shared
+/// leases, exclusive revocations, mutations, reloads, and non-blocking packet
+/// checks obey the global lock order without blocking tokio worker threads.
 pub struct FullAuthorityHandle<B, R> {
     inner: Arc<Authority<B, R>>,
-    exclusive_gate: Arc<tokio::sync::Semaphore>,
+    policy_gate: Arc<AsyncRwLock<()>>,
+    exclusive_active: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
 }
 
 impl<B, R> FullAuthorityHandle<B, R> {
@@ -127,7 +238,9 @@ impl<B, R> FullAuthorityHandle<B, R> {
     pub fn new(inner: Arc<Authority<B, R>>) -> Self {
         Self {
             inner,
-            exclusive_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            policy_gate: Arc::new(AsyncRwLock::new(())),
+            exclusive_active: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -147,6 +260,9 @@ where
         + 'static,
 {
     fn evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         self.inner.with_policy(&Background, |e| {
             RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
         })
@@ -157,14 +273,37 @@ where
         user_id: i64,
         no_live_session: bool,
     ) -> Result<(), AuthzError> {
+        self.refresh_if_changed_checked(user_id, Arc::new(move |_| no_live_session))
+            .await
+    }
+
+    async fn refresh_if_changed_checked(
+        &self,
+        user_id: i64,
+        no_live_session: Arc<dyn Fn(i64) -> bool + Send + Sync>,
+    ) -> Result<(), AuthzError> {
+        let _permit = tokio::time::timeout(
+            ROLE_POLICY_LEASE_TIMEOUT,
+            Arc::clone(&self.policy_gate).write_owned(),
+        )
+        .await
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
+        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
         let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
-            let check = move |_: i64| no_live_session;
+            let check = move |uid: i64| no_live_session(uid);
             inner.refresh_if_changed(&ctx, user_id, Some(&check))
         })
         .await
-        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?
+        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?;
+        if res.is_ok() {
+            close_guard.disarm_and_reopen();
+        } else {
+            close_guard.disarm_keep_closed();
+        }
+        res
     }
 }
 
@@ -178,7 +317,41 @@ where
         + 'static,
 {
     fn try_with_policy(&self, effect: PolicyEffectFn<'_>) -> Result<(), AuthzError> {
+        let Ok(_permit) = self.policy_gate.try_read() else {
+            return Err(AuthzError::Busy);
+        };
+        if self.exclusive_active.load(Ordering::Acquire) {
+            return Err(AuthzError::Busy);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         self.inner.try_with_policy(effect)
+    }
+
+    async fn acquire_shared_policy(&self) -> Result<SharedPolicyGuard, AuthzError> {
+        let permit = tokio::time::timeout(
+            ROLE_POLICY_LEASE_TIMEOUT,
+            Arc::clone(&self.policy_gate).read_owned(),
+        )
+        .await
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
+        let inner = Arc::clone(&self.inner);
+        let evaluator = tokio::task::spawn_blocking(move || {
+            let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
+            inner.with_policy(&ctx, |e| {
+                RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
+            })
+        })
+        .await
+        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))??;
+        Ok(SharedPolicyGuard {
+            evaluator,
+            _permit: permit,
+        })
     }
 
     async fn acquire_exclusive_policy(
@@ -186,11 +359,14 @@ where
     ) -> Result<(RoleEvaluator, ExclusivePolicyGuard), AuthzError> {
         let permit = tokio::time::timeout(
             ROLE_POLICY_LEASE_TIMEOUT,
-            Arc::clone(&self.exclusive_gate).acquire_owned(),
+            Arc::clone(&self.policy_gate).write_owned(),
         )
         .await
-        .map_err(|_| AuthzError::DeadlineExceeded)?
-        .map_err(|_| AuthzError::Unavailable(None))?;
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         let inner = Arc::clone(&self.inner);
         let evaluator = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
@@ -200,7 +376,13 @@ where
         })
         .await
         .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))??;
-        Ok((evaluator, ExclusivePolicyGuard { _permit: permit }))
+        Ok((
+            evaluator,
+            ExclusivePolicyGuard {
+                _flag: flag,
+                _permit: permit,
+            },
+        ))
     }
 
     async fn change_role_policy_validated<'a>(
@@ -211,21 +393,33 @@ where
     ) -> Result<RolePolicy, AuthzError> {
         let _permit = tokio::time::timeout(
             ROLE_MUTATION_TIMEOUT,
-            Arc::clone(&self.exclusive_gate).acquire_owned(),
+            Arc::clone(&self.policy_gate).write_owned(),
         )
         .await
-        .map_err(|_| AuthzError::DeadlineExceeded)?
-        .map_err(|_| AuthzError::Unavailable(None))?;
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         if let Some(validate_fn) = validate {
             validate_fn().await?;
         }
+        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
         let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_MUTATION_TIMEOUT);
             inner.change_role_policy_validated(&ctx, actor_id, &change, None)
         })
         .await
-        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?
+        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?;
+        match &res {
+            Ok(_)
+            | Err(
+                AuthzError::RoleForbidden | AuthzError::RoleInvalid(_) | AuthzError::RoleConflict,
+            ) => close_guard.disarm_and_reopen(),
+            Err(_) => close_guard.disarm_keep_closed(),
+        }
+        res
     }
 
     async fn change_lifecycle_policy_validated<'a>(
@@ -236,39 +430,74 @@ where
     ) -> Result<RolePolicy, AuthzError> {
         let _permit = tokio::time::timeout(
             ROLE_MUTATION_TIMEOUT,
-            Arc::clone(&self.exclusive_gate).acquire_owned(),
+            Arc::clone(&self.policy_gate).write_owned(),
         )
         .await
-        .map_err(|_| AuthzError::DeadlineExceeded)?
-        .map_err(|_| AuthzError::Unavailable(None))?;
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         if let Some(validate_fn) = validate {
             validate_fn().await?;
         }
-        // Check revision before invoking the async commit closure, then hand
-        // the committed policy to `Authority` so reconciliation & publication
-        // run atomically under `Authority`'s gate.
-        let current_rev = self.evaluator()?.policy().revision;
+        // Check revision on blocking pool before invoking commit().
+        let inner_rev = Arc::clone(&self.inner);
+        let current_rev = tokio::task::spawn_blocking(move || {
+            let ctx = DeadlineAuthContext::new(ROLE_MUTATION_TIMEOUT);
+            inner_rev.role_policy(&ctx).map(|p| p.revision)
+        })
+        .await
+        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))??;
         if current_rev != expected_revision {
             return Err(AuthzError::RoleConflict);
         }
+        // Mark authority closed BEFORE commit() runs so cancellation or panic
+        // after persistence leaves the authority fail-closed until reload().
+        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
         let commit_res = commit().await;
         let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_MUTATION_TIMEOUT);
             inner.change_lifecycle_policy_validated(&ctx, expected_revision, None, |_| commit_res)
         })
         .await
-        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?
+        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?;
+        match &res {
+            Ok(_)
+            | Err(
+                AuthzError::RoleForbidden
+                | AuthzError::RoleInvalid(_)
+                | AuthzError::LifecycleUnchanged
+                | AuthzError::RoleConflict,
+            ) => close_guard.disarm_and_reopen(),
+            Err(_) => close_guard.disarm_keep_closed(),
+        }
+        res
     }
 
     async fn reload(&self) -> Result<(), AuthzError> {
+        let _permit = tokio::time::timeout(
+            ROLE_POLICY_LEASE_TIMEOUT,
+            Arc::clone(&self.policy_gate).write_owned(),
+        )
+        .await
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
+        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
         let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
             inner.reload(&ctx)
         })
         .await
-        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?
+        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?;
+        if res.is_ok() {
+            close_guard.disarm_and_reopen();
+        } else {
+            close_guard.disarm_keep_closed();
+        }
+        res
     }
 }
 
@@ -277,7 +506,12 @@ pub type InMemoryReconcileFn =
     Arc<dyn Fn(&RoleEvaluator, &RoleEvaluator) -> Result<(), AuthzError> + Send + Sync>;
 
 struct InMemoryAuthorityState {
+    /// Last published policy (retained for conservative revocation on reload retry).
     policy: RolePolicy,
+    /// Committed policy awaiting successful reconciliation before publication.
+    pending_policy: Option<RolePolicy>,
+    /// Revision including any known committed policy pending reconciliation.
+    revision: i64,
     closed: bool,
 }
 
@@ -285,19 +519,26 @@ struct InMemoryAuthorityState {
 /// [`RoleAuthorityBackend`]) for unit/integration tests and embedded setups.
 pub struct InMemoryRoleAuthority {
     state: StdRwLock<InMemoryAuthorityState>,
-    write_gate: Arc<tokio::sync::Semaphore>,
+    policy_gate: Arc<AsyncRwLock<()>>,
+    exclusive_active: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     reconcile: AsyncRwLock<Option<InMemoryReconcileFn>>,
 }
 
 impl InMemoryRoleAuthority {
     #[must_use]
     pub fn new(policy: RolePolicy) -> Self {
+        let revision = policy.revision;
         Self {
             state: StdRwLock::new(InMemoryAuthorityState {
                 policy,
+                pending_policy: None,
+                revision,
                 closed: false,
             }),
-            write_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            policy_gate: Arc::new(AsyncRwLock::new(())),
+            exclusive_active: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
             reconcile: AsyncRwLock::new(None),
         }
     }
@@ -310,29 +551,33 @@ impl InMemoryRoleAuthority {
     /// Replaces the stored policy and re-opens the authority.
     pub fn set_policy(&self, policy: RolePolicy) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.revision = policy.revision;
         st.policy = policy;
+        st.pending_policy = None;
         st.closed = false;
+        self.closed.store(false, Ordering::Release);
     }
 
-    /// Returns a clone of the current stored policy.
+    /// Returns a clone of the latest stored policy (including pending committed state).
     #[must_use]
     pub fn policy(&self) -> RolePolicy {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .policy
-            .clone()
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        st.pending_policy.as_ref().unwrap_or(&st.policy).clone()
     }
 
     /// Marks the authority closed/unavailable (simulating failed reconciliation).
     pub fn set_closed(&self, closed: bool) {
         self.state.write().unwrap_or_else(|e| e.into_inner()).closed = closed;
+        self.closed.store(closed, Ordering::Release);
     }
 }
 
 #[async_trait]
 impl RoleAuthorityBackend for InMemoryRoleAuthority {
     fn evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return Err(AuthzError::Unavailable(None));
@@ -342,9 +587,29 @@ impl RoleAuthorityBackend for InMemoryRoleAuthority {
 
     async fn refresh_if_changed(
         &self,
-        _user_id: i64,
-        _no_live_session: bool,
+        user_id: i64,
+        no_live_session: bool,
     ) -> Result<(), AuthzError> {
+        self.refresh_if_changed_checked(user_id, Arc::new(move |_| no_live_session))
+            .await
+    }
+
+    async fn refresh_if_changed_checked(
+        &self,
+        user_id: i64,
+        no_live_session: Arc<dyn Fn(i64) -> bool + Send + Sync>,
+    ) -> Result<(), AuthzError> {
+        let _permit = tokio::time::timeout(
+            ROLE_POLICY_LEASE_TIMEOUT,
+            Arc::clone(&self.policy_gate).write_owned(),
+        )
+        .await
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
+        let _ = no_live_session(user_id);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return Err(AuthzError::Unavailable(None));
@@ -356,6 +621,15 @@ impl RoleAuthorityBackend for InMemoryRoleAuthority {
 #[async_trait]
 impl RolePolicyAuthority for InMemoryRoleAuthority {
     fn try_with_policy(&self, effect: PolicyEffectFn<'_>) -> Result<(), AuthzError> {
+        let Ok(_permit) = self.policy_gate.try_read() else {
+            return Err(AuthzError::Busy);
+        };
+        if self.exclusive_active.load(Ordering::Acquire) {
+            return Err(AuthzError::Busy);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         let Ok(st) = self.state.try_read() else {
             return Err(AuthzError::Busy);
         };
@@ -366,15 +640,41 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
         effect(&eval)
     }
 
+    async fn acquire_shared_policy(&self) -> Result<SharedPolicyGuard, AuthzError> {
+        let permit = tokio::time::timeout(
+            ROLE_POLICY_LEASE_TIMEOUT,
+            Arc::clone(&self.policy_gate).read_owned(),
+        )
+        .await
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
+        let eval = self.evaluator()?;
+        Ok(SharedPolicyGuard {
+            evaluator: eval,
+            _permit: permit,
+        })
+    }
+
     async fn acquire_exclusive_policy(
         &self,
     ) -> Result<(RoleEvaluator, ExclusivePolicyGuard), AuthzError> {
-        let permit = Arc::clone(&self.write_gate)
-            .acquire_owned()
-            .await
-            .map_err(|_| AuthzError::Unavailable(None))?;
+        let permit = tokio::time::timeout(
+            ROLE_POLICY_LEASE_TIMEOUT,
+            Arc::clone(&self.policy_gate).write_owned(),
+        )
+        .await
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
         let eval = self.evaluator()?;
-        Ok((eval, ExclusivePolicyGuard { _permit: permit }))
+        Ok((
+            eval,
+            ExclusivePolicyGuard {
+                _flag: flag,
+                _permit: permit,
+            },
+        ))
     }
 
     async fn change_role_policy_validated<'a>(
@@ -383,10 +683,16 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
         mut change: RoleChange,
         validate: Option<PolicyValidateFn<'a>>,
     ) -> Result<RolePolicy, AuthzError> {
-        let _permit = Arc::clone(&self.write_gate)
-            .acquire_owned()
-            .await
-            .map_err(|_| AuthzError::Unavailable(None))?;
+        let _permit = tokio::time::timeout(
+            ROLE_MUTATION_TIMEOUT,
+            Arc::clone(&self.policy_gate).write_owned(),
+        )
+        .await
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         let before_policy = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             if st.closed {
@@ -401,24 +707,44 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
             return Err(AuthzError::RoleConflict);
         }
         if change.kind == RoleChangeKind::ROLE_CREATE && change.role.id == 0 {
-            change.role.id = before_policy.roles.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+            change.role.id = before_policy
+                .roles
+                .iter()
+                .map(|r| r.id)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(AuthzError::RoleInvalid(None))?;
         }
         let next = apply_role_change(&before_policy, actor_id, change)?;
         let before_eval = RoleEvaluator::new(before_policy).map_err(AuthzError::from)?;
         let after_eval = RoleEvaluator::new(next.clone()).map_err(AuthzError::from)?;
+        // Close before recording pending state and running reconciliation; never
+        // publish `next` to readers before reconciliation completes.
+        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
         {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            st.policy = next.clone();
+            st.pending_policy = Some(next.clone());
+            st.revision = next.revision;
+            st.closed = true;
         }
         if let Some(hook) = self.reconcile.read().await.as_ref()
             && let Err(cause) = hook(&before_eval, &after_eval)
         {
-            self.set_closed(true);
+            close_guard.disarm_keep_closed();
             return Err(AuthzError::EnforcementPending {
                 committed: Box::new(next),
                 cause: Some(Box::new(cause)),
             });
         }
+        {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.policy = next.clone();
+            st.pending_policy = None;
+            st.revision = next.revision;
+            st.closed = false;
+        }
+        close_guard.disarm_and_reopen();
         Ok(next)
     }
 
@@ -428,10 +754,16 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
         validate: Option<PolicyValidateFn<'a>>,
         commit: PolicyCommitFn<'a>,
     ) -> Result<RolePolicy, AuthzError> {
-        let _permit = Arc::clone(&self.write_gate)
-            .acquire_owned()
-            .await
-            .map_err(|_| AuthzError::Unavailable(None))?;
+        let _permit = tokio::time::timeout(
+            ROLE_MUTATION_TIMEOUT,
+            Arc::clone(&self.policy_gate).write_owned(),
+        )
+        .await
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AuthzError::Unavailable(None));
+        }
         let before_policy = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             if st.closed {
@@ -445,55 +777,106 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
         if expected_revision != before_policy.revision {
             return Err(AuthzError::RoleConflict);
         }
+        // Mark authority closed BEFORE commit().await so cancellation/panic
+        // leaves the authority fail-closed until reload().
+        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
+        {
+            self.state.write().unwrap_or_else(|e| e.into_inner()).closed = true;
+        }
         let next = match commit().await {
             Ok(p) => p,
             Err(CommitError { error, committed }) => {
                 if let Some(p) = committed.filter(|p| p.revision > before_policy.revision) {
                     let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-                    st.policy = (*p).clone();
+                    st.pending_policy = Some((*p).clone());
+                    st.revision = p.revision;
                     st.closed = true;
+                    close_guard.disarm_keep_closed();
                     return Err(AuthzError::EnforcementPending {
                         committed: p,
                         cause: Some(Box::new(error)),
                     });
                 }
-                if !matches!(
+                if matches!(
                     error,
                     AuthzError::RoleForbidden
                         | AuthzError::RoleInvalid(_)
                         | AuthzError::LifecycleUnchanged
                 ) {
-                    self.set_closed(true);
+                    self.state.write().unwrap_or_else(|e| e.into_inner()).closed = false;
+                    close_guard.disarm_and_reopen();
+                } else {
+                    close_guard.disarm_keep_closed();
                 }
                 return Err(error);
             }
         };
         if next.revision <= before_policy.revision {
-            self.set_closed(true);
+            close_guard.disarm_keep_closed();
             return Err(AuthzError::Unavailable(None));
         }
         let before_eval = RoleEvaluator::new(before_policy).map_err(AuthzError::from)?;
         let after_eval = RoleEvaluator::new(next.clone()).map_err(AuthzError::from)?;
         {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            st.policy = next.clone();
+            st.pending_policy = Some(next.clone());
+            st.revision = next.revision;
+            st.closed = true;
         }
         if let Some(hook) = self.reconcile.read().await.as_ref()
             && let Err(cause) = hook(&before_eval, &after_eval)
         {
-            self.set_closed(true);
+            close_guard.disarm_keep_closed();
             return Err(AuthzError::EnforcementPending {
                 committed: Box::new(next),
                 cause: Some(Box::new(cause)),
             });
         }
+        {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.policy = next.clone();
+            st.pending_policy = None;
+            st.revision = next.revision;
+            st.closed = false;
+        }
+        close_guard.disarm_and_reopen();
         Ok(next)
     }
 
     async fn reload(&self) -> Result<(), AuthzError> {
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        RoleEvaluator::new(st.policy.clone()).map_err(AuthzError::from)?;
-        st.closed = false;
+        let _permit = tokio::time::timeout(
+            ROLE_POLICY_LEASE_TIMEOUT,
+            Arc::clone(&self.policy_gate).write_owned(),
+        )
+        .await
+        .map_err(|_| AuthzError::DeadlineExceeded)?;
+        let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
+        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
+        let (before_policy, target_policy) = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            let target = st
+                .pending_policy
+                .clone()
+                .unwrap_or_else(|| st.policy.clone());
+            (st.policy.clone(), target)
+        };
+        let before_eval = RoleEvaluator::new(before_policy).map_err(AuthzError::from)?;
+        let after_eval = RoleEvaluator::new(target_policy.clone()).map_err(AuthzError::from)?;
+        if let Some(hook) = self.reconcile.read().await.as_ref()
+            && let Err(cause) = hook(&before_eval, &after_eval)
+        {
+            close_guard.disarm_keep_closed();
+            return Err(cause);
+        }
+        {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.policy = target_policy;
+            st.pending_policy = None;
+            st.revision = st.policy.revision;
+            st.closed = false;
+        }
+        close_guard.disarm_and_reopen();
         Ok(())
     }
 }
@@ -548,7 +931,7 @@ pub trait BanInsertStore: Send + Sync {
 
 /// Complaints persistence store (`role_integration_complaints.go`).
 #[async_trait]
-pub trait ComplaintStore: Send + Sync {
+pub trait RoleComplaintStore: Send + Sync {
     async fn list_complaint_page(
         &self,
         after_id: i64,
@@ -612,16 +995,21 @@ pub trait IntegrationDeviceStore: Send + Sync {
         include_revoked: bool,
     ) -> Result<Vec<Device>, AuthzError>;
 
-    /// Optional callback invoked after devices are revoked (notifications,
-    /// eventbus publication, and audit trail — plugged by Wave 6B).
+    /// Post-revocation fanout (notifications, eventbus publication, session
+    /// teardown, parked resume eviction, and audit trail). Delegates to
+    /// [`TcpServer::after_devices_revoked`] by default so production
+    /// revocations/resets enforce immediate teardown.
     async fn after_devices_revoked(
         &self,
-        _server: &TcpServer,
-        _principal: &str,
-        _revoked: &[Device],
-        _reason: &str,
-        _actor: &str,
+        server: &TcpServer,
+        principal: &str,
+        revoked: &[Device],
+        reason: &str,
+        actor: &str,
     ) {
+        server
+            .after_devices_revoked(principal, revoked, reason, actor)
+            .await;
     }
 }
 
@@ -728,20 +1116,21 @@ impl BanInsertStore for PgRoleStore {
             .get()
             .await
             .map_err(|e| BackendError::Internal(e.to_string()))?;
-        client
-            .execute(
-                "INSERT INTO bans (ban_type, ban_value, reason, banned_by, expires_at) \
-                 VALUES (1, $1, $2, $3, $4)",
-                &[&unique_id, &reason, &banned_by, &expires_at],
-            )
-            .await
-            .map_err(|e| BackendError::Internal(e.to_string()))?;
-        if !ip.is_empty() {
+        if ip.is_empty() {
             client
                 .execute(
-                    "INSERT INTO bans (ban_type, ban_value, reason, banned_by, expires_at) \
-                     VALUES (0, $1, $2, $3, $4)",
-                    &[&ip, &reason, &banned_by, &expires_at],
+                    "INSERT INTO bans (ban_type, value, reason, banned_by, expires_at) \
+                     VALUES (1, $1, $2, $3, $4)",
+                    &[&unique_id, &reason, &banned_by, &expires_at],
+                )
+                .await
+                .map_err(|e| BackendError::Internal(e.to_string()))?;
+        } else {
+            client
+                .execute(
+                    "INSERT INTO bans (ban_type, value, reason, banned_by, expires_at) \
+                     VALUES (1, $1, $2, $3, $4), (0, $5, $2, $3, $4)",
+                    &[&unique_id, &reason, &banned_by, &expires_at, &ip],
                 )
                 .await
                 .map_err(|e| BackendError::Internal(e.to_string()))?;
@@ -751,7 +1140,7 @@ impl BanInsertStore for PgRoleStore {
 }
 
 #[async_trait]
-impl ComplaintStore for PgRoleStore {
+impl RoleComplaintStore for PgRoleStore {
     async fn list_complaint_page(
         &self,
         after_id: i64,
@@ -943,15 +1332,24 @@ pub fn build_role_state(
     } else {
         &Capability::MANAGE_ROLES
     };
-    if actor_id < 1 || !evaluator.evaluate(actor_id, channel_id, capability).allowed {
+    if actor_id < 1
+        || !evaluator.evaluate(actor_id, channel_id, capability).allowed
+        || (channel_id > 0
+            && !evaluator
+                .evaluate(actor_id, channel_id, &Capability::VIEW_CHANNEL)
+                .allowed)
+    {
         return Err(AuthzError::RoleForbidden);
     }
     // A scoped editor sees only that channel; the roles editor receives only
-    // policies the actor can manage. Neither path exposes hidden resource IDs.
+    // policies the actor can see and manage. Neither path exposes hidden IDs.
     let mut visible = Vec::new();
     let mut parent_id = 0i64;
     for mut ch in policy.channels {
         if (channel_id > 0 && ch.channel_id != channel_id)
+            || !evaluator
+                .evaluate(actor_id, ch.channel_id, &Capability::VIEW_CHANNEL)
+                .allowed
             || !evaluator
                 .evaluate(actor_id, ch.channel_id, &Capability::MANAGE_CHANNEL_ACCESS)
                 .allowed
@@ -1275,6 +1673,32 @@ impl RolesAdminExtension {
         server.role_evaluator()
     }
 
+    /// Acquires a shared policy lease from `self.authority` (or falls back to
+    /// `server.role_evaluator()` when only a reduced backend is wired). Always
+    /// acquire this BEFORE `role_metadata_mu` and `config_save_mu`.
+    pub async fn acquire_shared_policy(
+        &self,
+        server: &TcpServer,
+    ) -> Result<PolicyLease, AuthzError> {
+        if let Some(auth) = self.authority.as_ref() {
+            return Ok(PolicyLease::Shared(auth.acquire_shared_policy().await?));
+        }
+        Ok(PolicyLease::Snapshot(server.role_evaluator()?))
+    }
+
+    /// Requires an active, non-revoked role session under a shared policy lease.
+    pub async fn require_session_policy(
+        &self,
+        server: &TcpServer,
+        client: &Client,
+    ) -> Result<PolicyLease, AuthzError> {
+        let policy = self.acquire_shared_policy(server).await?;
+        if client.session_revoked() {
+            return Err(AuthzError::RoleForbidden);
+        }
+        Ok(policy)
+    }
+
     /// Requires an active, non-revoked role session and returns its evaluator.
     pub fn require_session(
         &self,
@@ -1298,6 +1722,28 @@ impl RolesAdminExtension {
         revoked_or_blocked: bool,
     ) -> Result<(), AuthzError> {
         let eval = self.current_evaluator(server)?;
+        Self::check_role_change_preflight(&eval, actor_id, change, revoked_or_blocked)
+    }
+
+    /// Async role capability preflight acquiring a shared policy lease without
+    /// blocking async worker threads.
+    pub async fn role_change_preflight_async(
+        &self,
+        server: &TcpServer,
+        actor_id: i64,
+        change: &RoleChange,
+        revoked_or_blocked: bool,
+    ) -> Result<(), AuthzError> {
+        let policy = self.acquire_shared_policy(server).await?;
+        Self::check_role_change_preflight(&policy, actor_id, change, revoked_or_blocked)
+    }
+
+    fn check_role_change_preflight(
+        eval: &RoleEvaluator,
+        actor_id: i64,
+        change: &RoleChange,
+        revoked_or_blocked: bool,
+    ) -> Result<(), AuthzError> {
         if revoked_or_blocked {
             return Err(AuthzError::RoleForbidden);
         }
@@ -1331,18 +1777,23 @@ impl RolesAdminExtension {
             return send_role_mgmt_error(server, client, origin, AuthzError::RoleInvalid(None))
                 .await;
         }
-        let evaluator = match self.require_session(server, client) {
+        let evaluator = match self.require_session_policy(server, client).await {
             Ok(e) => e,
             Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
         };
         if let Err(err) = role_inspection_allowed(&evaluator, client, query.channel_id) {
+            drop(evaluator);
             return send_role_mgmt_error(server, client, origin, err).await;
         }
         let policy = evaluator.policy().clone();
         let resp = match build_role_state(policy, &evaluator, client.user_id(), query.channel_id) {
             Ok(r) => r,
-            Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
+            Err(err) => {
+                drop(evaluator);
+                return send_role_mgmt_error(server, client, origin, err).await;
+            }
         };
+        drop(evaluator);
         server.write_message(client, MSG_ROLE_STATE, &resp).await
     }
 
@@ -1366,16 +1817,20 @@ impl RolesAdminExtension {
             return send_role_mgmt_error(server, client, origin, AuthzError::RolesNotConfigured)
                 .await;
         };
-        let evaluator = match self.require_session(server, client) {
+        let evaluator = match self.require_session_policy(server, client).await {
             Ok(e) => e,
             Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
         };
         if let Err(err) = role_inspection_allowed(&evaluator, client, query.channel_id) {
+            drop(evaluator);
             return send_role_mgmt_error(server, client, origin, err).await;
         }
         let mut page = match roster.role_members(client.user_id(), &query).await {
             Ok(p) => p,
-            Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
+            Err(err) => {
+                drop(evaluator);
+                return send_role_mgmt_error(server, client, origin, err).await;
+            }
         };
         // Exact identity lookups from the member menu may select an online guest.
         // Merely opening the menu never registers the guest or changes permissions.
@@ -1393,6 +1848,7 @@ impl RolesAdminExtension {
                 manageable: true,
             });
         }
+        drop(evaluator);
         let payload =
             serde_json::to_vec(&page).map_err(|e| DispatchError::Protocol(e.to_string()))?;
         let reply = Frame::new(MSG_ROLE_MEMBERS.raw(), payload);
@@ -1419,14 +1875,18 @@ impl RolesAdminExtension {
                 .await;
         };
         let blocked = client.session_revoked() || client.rules_blocked();
-        if let Err(err) = self.role_change_preflight(server, client.user_id(), &change, blocked) {
+        if let Err(err) = self
+            .role_change_preflight_async(server, client.user_id(), &change, blocked)
+            .await
+        {
             return send_role_mgmt_error(server, client, origin, err).await;
         }
 
         let client_validate = Arc::clone(client);
         let validate: PolicyValidateFn<'_> = Box::new(move || {
+            let c = Arc::clone(&client_validate);
             Box::pin(async move {
-                if client_validate.session_revoked() || client_validate.rules_blocked() {
+                if c.session_revoked() || c.rules_blocked() {
                     return Err(AuthzError::RoleForbidden);
                 }
                 Ok(())
@@ -1535,14 +1995,18 @@ impl RolesAdminExtension {
             return send_role_mgmt_error(server, client, origin, AuthzError::RoleInvalid(None))
                 .await;
         }
-        let evaluator = match self.require_session(server, client) {
+        let evaluator = match self.require_session_policy(server, client).await {
             Ok(e) => e,
             Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
         };
         let resp = match build_access_check(&evaluator, client.user_id(), &query) {
             Ok(r) => r,
-            Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
+            Err(err) => {
+                drop(evaluator);
+                return send_role_mgmt_error(server, client, origin, err).await;
+            }
         };
+        drop(evaluator);
         server
             .write_message(client, MSG_ACCESS_CHECK_RESULT, &resp)
             .await
@@ -1569,15 +2033,19 @@ impl RolesAdminExtension {
                     .await;
             }
         };
-        let evaluator = match self.require_session(server, client) {
-            Ok(e) => e,
-            Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
-        };
-        if !evaluator
-            .evaluate(client.user_id(), 0, &Capability::VIEW_AUDIT_LOG)
-            .allowed
         {
-            return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden).await;
+            let evaluator = match self.require_session_policy(server, client).await {
+                Ok(e) => e,
+                Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
+            };
+            if !evaluator
+                .evaluate(client.user_id(), 0, &Capability::VIEW_AUDIT_LOG)
+                .allowed
+            {
+                drop(evaluator);
+                return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden)
+                    .await;
+            }
         }
         let Some(audit_store) = server.deps.audit.as_ref() else {
             return server
@@ -1594,8 +2062,8 @@ impl RolesAdminExtension {
                 .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "audit query failed")
                 .await;
         };
-        // Re-check session & evaluate against current policy through delivery.
-        let evaluator = match self.require_session(server, client) {
+        // Re-check session & evaluate against current shared policy through delivery.
+        let evaluator = match self.require_session_policy(server, client).await {
             Ok(e) => e,
             Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
         };
@@ -1603,6 +2071,7 @@ impl RolesAdminExtension {
             .evaluate(client.user_id(), 0, &Capability::VIEW_AUDIT_LOG)
             .allowed
         {
+            drop(evaluator);
             return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden).await;
         }
         let admin = evaluator
@@ -1651,15 +2120,19 @@ impl RolesAdminExtension {
             return send_role_mgmt_error(server, client, origin, AuthzError::RolesNotConfigured)
                 .await;
         }
-        let evaluator = match self.require_session(server, client) {
-            Ok(e) => e,
-            Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
-        };
-        if !evaluator
-            .evaluate(client.user_id(), 0, &Capability::BAN_MEMBERS)
-            .allowed
         {
-            return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden).await;
+            let evaluator = match self.require_session_policy(server, client).await {
+                Ok(e) => e,
+                Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
+            };
+            if !evaluator
+                .evaluate(client.user_id(), 0, &Capability::BAN_MEMBERS)
+                .allowed
+            {
+                drop(evaluator);
+                return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden)
+                    .await;
+            }
         }
         let Some(ban_admin) = server.deps.ban_admin.as_ref() else {
             return send_role_mgmt_error(server, client, origin, AuthzError::Unavailable(None))
@@ -1678,8 +2151,8 @@ impl RolesAdminExtension {
             }
         };
         if let Some(issuer_id) = issuer {
-            // Re-check current policy before deleting.
-            let evaluator = match self.require_session(server, client) {
+            // Re-check current shared policy before deleting.
+            let evaluator = match self.require_session_policy(server, client).await {
                 Ok(e) => e,
                 Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
             };
@@ -1688,6 +2161,7 @@ impl RolesAdminExtension {
                 .allowed
                 || !can_remove_issued_ban(&evaluator, client.user_id(), issuer_id)
             {
+                drop(evaluator);
                 return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden)
                     .await;
             }
@@ -1695,6 +2169,7 @@ impl RolesAdminExtension {
                 .remove_role_ban(server, &client.unique_id(), request.ban_id)
                 .await
             {
+                drop(evaluator);
                 return send_role_mgmt_error(server, client, origin, err).await;
             }
         }
@@ -1736,6 +2211,8 @@ impl RolesAdminExtension {
     }
 
     /// Handles `MsgClientInfoQuery` (`roleClientInfo` in `role_metadata.go`).
+    /// Acquires the shared policy lease BEFORE `role_metadata_mu`, and drops
+    /// `role_metadata_mu` before awaiting socket writes or error responses.
     pub async fn handle_client_info_query(
         &self,
         server: &TcpServer,
@@ -1756,36 +2233,47 @@ impl RolesAdminExtension {
                     .await;
             }
         };
-        let _meta = server.role_metadata_mu.lock().await;
-        let evaluator = match self.require_session(server, client) {
-            Ok(e) => e,
+        let policy = match self.require_session_policy(server, client).await {
+            Ok(p) => p,
             Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
         };
-        let resp = match build_role_client_info(
-            server,
-            &evaluator,
-            client.user_id(),
-            &client.unique_id(),
-            &client.id(),
-            &msg.client_id,
-            self.voice_diagnostics.as_ref(),
-        ) {
+        let resp_res = {
+            let _meta = server.role_metadata_mu.lock().await;
+            if client.session_revoked() {
+                Err(AuthzError::RoleForbidden)
+            } else {
+                build_role_client_info(
+                    server,
+                    &policy,
+                    client.user_id(),
+                    &client.unique_id(),
+                    &client.id(),
+                    &msg.client_id,
+                    self.voice_diagnostics.as_ref(),
+                )
+            }
+        };
+        let resp = match resp_res {
             Ok(r) => r,
             Err(AuthzError::RoleForbidden) => {
+                drop(policy);
                 return server
                     .send_metadata_error_for(client, origin, ERR_CODE_NOT_FOUND, "client not found")
                     .await;
             }
-            Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
+            Err(err) => {
+                drop(policy);
+                return send_role_mgmt_error(server, client, origin, err).await;
+            }
         };
         server
             .write_metadata_reply(client, MSG_CLIENT_INFO_RESPONSE, &resp)
             .await
     }
 
-    /// Handles `MsgAvatarGet` (`roleAvatarGet` in `role_assets.go`): checks live
-    /// member visibility under `role_metadata_mu`, then releases the metadata
-    /// lock before disk I/O and large reply writes.
+    /// Handles `MsgAvatarGet` (`roleAvatarGet` in `role_assets.go`): acquires
+    /// the shared policy lease FIRST, checks live member visibility under
+    /// `role_metadata_mu`, then releases both locks before disk I/O and writes.
     pub async fn handle_role_avatar_get(
         &self,
         server: &TcpServer,
@@ -1816,14 +2304,16 @@ impl RolesAdminExtension {
                     .await;
             }
         };
-        let (visible, unavailable) = {
+        let policy = match self.require_session_policy(server, client).await {
+            Ok(p) => p,
+            Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
+        };
+        let check_res: Result<(bool, bool), AuthzError> = {
             let _meta = server.role_metadata_mu.lock().await;
-            let evaluator = match self.require_session(server, client) {
-                Ok(e) => e,
-                Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
-            };
-            if msg.unique_id == client.unique_id() {
-                (true, false)
+            if client.session_revoked() {
+                Err(AuthzError::RoleForbidden)
+            } else if msg.unique_id == client.unique_id() {
+                Ok((true, false))
             } else if let Some(sm) = server.deps.state.as_ref() {
                 let mut found = false;
                 for c in server.all_clients() {
@@ -1831,7 +2321,7 @@ impl RolesAdminExtension {
                         continue;
                     }
                     if let Some(member) = sm.get_client(&c.id())
-                        && evaluator
+                        && policy
                             .evaluate(
                                 client.user_id(),
                                 member.channel_id,
@@ -1839,7 +2329,7 @@ impl RolesAdminExtension {
                             )
                             .allowed
                         && (!sm.presence_hidden(&member)
-                            || evaluator
+                            || policy
                                 .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
                                 .allowed)
                     {
@@ -1847,10 +2337,15 @@ impl RolesAdminExtension {
                         break;
                     }
                 }
-                (found, false)
+                Ok((found, false))
             } else {
-                (false, true)
+                Ok((false, true))
             }
+        };
+        drop(policy);
+        let (visible, unavailable) = match check_res {
+            Ok(pair) => pair,
+            Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
         };
         if unavailable {
             return server

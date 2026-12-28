@@ -5,7 +5,7 @@
 //! `role_own_channel_move.go`, and `relay.go` authorization helpers).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -92,17 +92,23 @@ pub trait ReconcileMediaHooks: Send + Sync {
     fn remove_channel_icon(&self, _channel_id: i64) -> Result<(), String> {
         Ok(())
     }
-    fn stop_recording(&self, _channel_id: i64) -> Result<(), String> {
-        Ok(())
+    fn stop_recording(&self, _channel_id: i64) -> Option<Result<(), String>> {
+        None
     }
+}
+
+#[derive(Debug, Default)]
+struct RecordingOwnershipInner {
+    owners: HashMap<i64, i64>,
+    revoked: HashSet<i64>,
 }
 
 /// Tracks recording initiating owners and revoked recordings across
 /// `guard_role_media`, `ban_role_member`, and `reconcile_role_media`.
+/// Both maps share one mutex so owner lookup and revocation marking are atomic.
 #[derive(Debug, Default)]
 pub struct RecordingOwnershipTracker {
-    owners: RwLock<HashMap<i64, i64>>,
-    revoked: RwLock<HashSet<i64>>,
+    inner: Mutex<RecordingOwnershipInner>,
 }
 
 impl RecordingOwnershipTracker {
@@ -112,49 +118,42 @@ impl RecordingOwnershipTracker {
     }
 
     pub fn set_owner(&self, channel_id: i64, owner_user_id: i64) {
-        self.revoked
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&channel_id);
-        self.owners
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(channel_id, owner_user_id);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.revoked.remove(&channel_id);
+        inner.owners.insert(channel_id, owner_user_id);
     }
 
     #[must_use]
     pub fn owner(&self, channel_id: i64) -> Option<i64> {
-        self.owners
-            .read()
+        self.inner
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .owners
             .get(&channel_id)
             .copied()
     }
 
     #[must_use]
     pub fn is_revoked(&self, channel_id: i64) -> bool {
-        self.revoked
-            .read()
+        self.inner
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .revoked
             .contains(&channel_id)
     }
 
-    /// Marks every recording initiated by `owner_user_id` as revoked and
-    /// returns the affected channel IDs.
+    /// Atomically marks every recording initiated by `owner_user_id` as revoked
+    /// and returns the affected channel IDs.
     #[must_use]
     pub fn revoke_for_owner(&self, owner_user_id: i64) -> Vec<i64> {
-        let channels: Vec<i64> = self
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let channels: Vec<i64> = inner
             .owners
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter_map(|(&ch, &uid)| (uid == owner_user_id).then_some(ch))
             .collect();
-        if !channels.is_empty() {
-            let mut rev = self.revoked.write().unwrap_or_else(|e| e.into_inner());
-            for &ch in &channels {
-                rev.insert(ch);
-            }
+        for &ch in &channels {
+            inner.revoked.insert(ch);
         }
         channels
     }
@@ -162,62 +161,19 @@ impl RecordingOwnershipTracker {
     /// Snapshots all `(channel_id, owner_user_id)` pairs for reconciliation.
     #[must_use]
     pub fn snapshot(&self) -> Vec<(i64, i64)> {
-        self.owners
-            .read()
+        self.inner
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .owners
             .iter()
             .map(|(&ch, &uid)| (ch, uid))
             .collect()
     }
 
     pub fn clear_channel(&self, channel_id: i64) {
-        self.owners
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&channel_id);
-        self.revoked
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&channel_id);
-    }
-}
-
-/// Ordered per-client non-blocking packet fences (`Client.mediaFence` in
-/// `role_media.go`). Packet delivery takes `try_read` in ascending client-ID
-/// order so it never blocks on signaling/renegotiation leases or deadlocks.
-#[derive(Debug, Default)]
-pub struct MediaFenceRegistry {
-    fences: RwLock<HashMap<String, Arc<RwLock<()>>>>,
-}
-
-impl MediaFenceRegistry {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub fn fence_for(&self, client_id: &str) -> Arc<RwLock<()>> {
-        if let Some(f) = self
-            .fences
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(client_id)
-        {
-            return Arc::clone(f);
-        }
-        let mut map = self.fences.write().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(client_id.to_string())
-                .or_insert_with(|| Arc::new(RwLock::new(()))),
-        )
-    }
-
-    pub fn remove(&self, client_id: &str) {
-        self.fences
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(client_id);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.owners.remove(&channel_id);
+        inner.revoked.remove(&channel_id);
     }
 }
 
@@ -639,13 +595,14 @@ impl RolesAdminExtension {
             {
                 continue;
             }
-            let stop_res = if let Some(hooks) = self.media_hooks.as_ref() {
-                hooks.stop_recording(channel_id)
-            } else if let Some(rec) = server.deps.recorder.as_ref() {
-                rec.stop(channel_id).map_err(|e| e.to_string())
-            } else {
-                return Err(AuthzError::Unavailable(None));
-            };
+            let stop_res = self
+                .media_hooks
+                .as_ref()
+                .and_then(|hooks| hooks.stop_recording(channel_id))
+                .unwrap_or_else(|| match server.deps.recorder.as_ref() {
+                    Some(rec) => rec.stop(channel_id).map_err(|e| e.to_string()),
+                    None => Err("recorder unavailable".to_string()),
+                });
             match stop_res {
                 Ok(()) => self.recordings.clear_channel(channel_id),
                 Err(msg) if msg.contains("not recording") => {
@@ -919,7 +876,11 @@ impl RolesAdminExtension {
             let Some(sender) = server.client_by_id(&delivery.sender_id) else {
                 return Ok(());
             };
-            if !sender.is_authed() || sender.rules_blocked() || delivery.channel_id <= 0 {
+            if !sender.is_authed()
+                || sender.session_revoked()
+                || sender.rules_blocked()
+                || delivery.channel_id <= 0
+            {
                 return Ok(());
             }
             let recipient = if delivery.tap {
@@ -928,7 +889,7 @@ impl RolesAdminExtension {
                 let Some(r) = server.client_by_id(&delivery.recipient_id) else {
                     return Ok(());
                 };
-                if !r.is_authed() || r.rules_blocked() {
+                if !r.is_authed() || r.session_revoked() || r.rules_blocked() {
                     return Ok(());
                 }
                 Some(r)
@@ -936,29 +897,36 @@ impl RolesAdminExtension {
 
             let sender_id = sender.id();
             let recipient_id = recipient.as_ref().map(|r| r.id());
-            let (first_id, second_id) = match recipient_id.as_deref() {
-                Some(rid) if rid != sender_id => {
+            let (first_client, second_client) = match (recipient.as_ref(), recipient_id.as_deref())
+            {
+                (Some(r), Some(rid)) if rid != sender_id => {
                     if sender_id.as_str() <= rid {
-                        (sender_id.as_str(), Some(rid))
+                        (sender.as_ref(), Some(r.as_ref()))
                     } else {
-                        (rid, Some(sender_id.as_str()))
+                        (r.as_ref(), Some(sender.as_ref()))
                     }
                 }
-                _ => (sender_id.as_str(), None),
+                _ => (sender.as_ref(), None),
             };
 
-            let first_fence = self.media_fences.fence_for(first_id);
-            let Ok(_first_guard) = first_fence.try_read() else {
+            let Some(_first_guard) = first_client.try_read_role_action() else {
                 return Ok(());
             };
-            let second_fence = second_id.map(|id| self.media_fences.fence_for(id));
-            let _second_guard = match second_fence.as_ref() {
-                Some(f) => match f.try_read() {
-                    Ok(g) => Some(g),
-                    Err(_) => return Ok(()),
+            let _second_guard = match second_client {
+                Some(c) => match c.try_read_role_action() {
+                    Some(g) => Some(g),
+                    None => return Ok(()),
                 },
                 None => None,
             };
+            if !sender.is_authed() || sender.session_revoked() || sender.rules_blocked() {
+                return Ok(());
+            }
+            if let Some(ref r) = recipient
+                && (!r.is_authed() || r.session_revoked() || r.rules_blocked())
+            {
+                return Ok(());
+            }
 
             let Some(source) = sm.media_state(&sender_id) else {
                 return Ok(());

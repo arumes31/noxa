@@ -318,16 +318,16 @@ pub use role_integrations::{
     device_info_from_store, integration_snapshot, project_integration_event,
 };
 pub use role_management::{
-    AvatarReadHook, BanInsertStore, BanPageStore, BulkChatDeleteStore, ComplaintStore,
-    CustomMetadataStore, ExclusivePolicyGuard, FullAuthorityHandle, InMemoryReconcileFn,
-    InMemoryRoleAuthority, IntegrationDeviceStore, PgRoleStore, PolicyCommitFn, PolicyEffectFn,
-    PolicyValidateFn, ROLE_MUTATION_TIMEOUT, ROLE_POLICY_LEASE_TIMEOUT, RoleFuture, RoleGuestStore,
-    RoleMemberStore, RolePolicyAuthority, VoiceDiagnosticsHook, build_access_check,
-    build_role_client_info, build_role_state, can_remove_issued_ban, check_message_role_access,
-    project_audit_entry, role_change_result, role_guest, role_inspection_allowed,
-    send_role_mgmt_error,
+    AvatarReadHook, BanInsertStore, BanPageStore, BulkChatDeleteStore, CustomMetadataStore,
+    ExclusivePolicyGuard, FullAuthorityHandle, InMemoryReconcileFn, InMemoryRoleAuthority,
+    IntegrationDeviceStore, PgRoleStore, PolicyCommitFn, PolicyEffectFn, PolicyLease,
+    PolicyValidateFn, ROLE_MUTATION_TIMEOUT, ROLE_POLICY_LEASE_TIMEOUT, RoleComplaintStore,
+    RoleFuture, RoleGuestStore, RoleMemberStore, RolePolicyAuthority, SharedPolicyGuard,
+    VoiceDiagnosticsHook, build_access_check, build_role_client_info, build_role_state,
+    can_remove_issued_ban, check_message_role_access, project_audit_entry, role_change_result,
+    role_guest, role_inspection_allowed, send_role_mgmt_error,
 };
 pub use role_reconcile::{
-    ChannelManagerReconciler, MediaFenceRegistry, OwnChannelMoveTracker, RECONCILE_FANOUT_WORKERS,
-    ReconcileMediaHooks, RecordingOwnershipTracker, RoleChannelReconciler, compute_snapshot_digest,
+    ChannelManagerReconciler, OwnChannelMoveTracker, RECONCILE_FANOUT_WORKERS, ReconcileMediaHooks,
+    RecordingOwnershipTracker, RoleChannelReconciler, compute_snapshot_digest,
 };

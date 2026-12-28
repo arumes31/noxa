@@ -14,9 +14,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use noxa_auth::{Ban, IntegrationPrincipal, IntegrationScopeState, User};
 use noxa_authorization::{
-    Capability, ChannelChangeKind, ChannelPolicy, ChannelTreeChange, Error as AuthzError,
-    MemberIdentity, MemberPage, MemberQuery, OverrideEffect, Role, RoleChange, RoleChangeKind,
-    RoleEvaluator, RoleMember, RoleOverride, RolePolicy, apply_channel_tree_change,
+    Authority, Background, Capability, ChannelChangeKind, ChannelPolicy, ChannelTreeChange,
+    CommitError, Context as AuthContext, Error as AuthzError, MemberIdentity, MemberPage,
+    MemberQuery, OverrideEffect, PolicyBackend, Role, RoleChange, RoleChangeKind, RoleEvaluator,
+    RoleMember, RoleOverride, RolePolicy, apply_channel_tree_change, apply_role_change,
 };
 use noxa_broadcast::{Broadcaster, Observers};
 use noxa_chatcrypto::load_kek_ring;
@@ -32,7 +33,7 @@ use noxa_netproto::{
     IngressShieldSet, IntegrationDeviceRequest, IntegrationScopesQuery, IntegrationScopesSet,
     MSG_ACCESS_CHECK, MSG_ACCESS_CHECK_RESULT, MSG_AUDIT_LOG, MSG_AUDIT_LOG_RESPONSE,
     MSG_AUTHENTICATE, MSG_AVATAR_GET, MSG_CHANNEL_KEY, MSG_CLIENT_INFO_QUERY,
-    MSG_CLIENT_INFO_RESPONSE, MSG_ERROR, MSG_FILE_LINK, MSG_FILE_TRANSFER_INIT,
+    MSG_CLIENT_INFO_RESPONSE, MSG_ERROR, MSG_EVENT, MSG_FILE_LINK, MSG_FILE_TRANSFER_INIT,
     MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_ROLE_BAN_REMOVE, MSG_ROLE_BAN_REMOVED, MSG_ROLE_CHANGE,
     MSG_ROLE_CHANGE_RESULT, MSG_ROLE_CHANNEL_CHANGE, MSG_ROLE_CHANNEL_QUERY,
     MSG_ROLE_CHANNEL_RESULT, MSG_ROLE_CHANNEL_STATE, MSG_ROLE_MEMBER_QUERY, MSG_ROLE_MEMBERS,
@@ -51,13 +52,14 @@ use noxa_query::{
 };
 use noxa_server::{
     AuditStore, AuthBackend, AvatarReadHook, BackendError, BanAdminStore, BanInsertStore,
-    BanPageStore, BulkChatDeleteStore, CONVERSATION_FILE_ROOT, ChatContentExtension,
-    ChatKeyManager, Client, ComplaintStore, CompositeExtensionDispatcher, CustomMetadataStore,
-    Deps, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
-    EVENT_USER_JOINED, ExtensionDispatcher, ExternalConnInfo, FileTransferTicket,
-    InMemoryRoleAuthority, IntegrationAuthenticator, IntegrationDeviceStore,
-    IntegrationFiltersBackend, IntegrationScopeStore, MediaLimitsBackend, ReconcileMediaHooks,
-    RoleAuthorityBackend, RoleChannelWriter, RoleFileTransferOps, RoleGuestStore, RoleMemberStore,
+    BanPageStore, BulkChatDeleteStore, CONVERSATION_FILE_ROOT, ChannelBackend,
+    ChatContentExtension, ChatKeyManager, Client, CompositeExtensionDispatcher,
+    CustomMetadataStore, Deps, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
+    ERR_CODE_PERMISSION_DENIED, EVENT_USER_JOINED, ExtensionDispatcher, ExternalConnInfo,
+    FileTransferTicket, FullAuthorityHandle, InMemoryRoleAuthority, IntegrationAuthenticator,
+    IntegrationDeviceStore, IntegrationFiltersBackend, IntegrationScopeStore, MediaLimitsBackend,
+    ReconcileMediaHooks, RecordingBackend, RecordingOwnershipTracker, RoleAuthorityBackend,
+    RoleChannelWriter, RoleComplaintStore, RoleFileTransferOps, RoleGuestStore, RoleMemberStore,
     RolePolicyAuthority, RolesAdminExtension, RulesInspectBackend, ScopeKeyStore,
     ServerSettingsStore, TcpServer, VoiceDiagnosticsHook, build_access_check,
     build_role_channel_state, build_role_client_info, build_role_state, can_remove_issued_ban,
@@ -673,9 +675,9 @@ impl ReconcileMediaHooks for FakeMediaHooks {
             .push(client_id.to_string());
     }
 
-    fn stop_recording(&self, channel_id: i64) -> Result<(), String> {
+    fn stop_recording(&self, channel_id: i64) -> Option<Result<(), String>> {
         self.stopped_recordings.lock().unwrap().push(channel_id);
-        Ok(())
+        Some(Ok(()))
     }
 }
 
@@ -767,6 +769,25 @@ impl RoleFileTransferOps for FakeFileOps {
             .lock()
             .unwrap()
             .retain(|(p, scope, dir)| keep(p.clone(), *scope, dir));
+    }
+
+    async fn file_manage_allowed(
+        &self,
+        _client: &Client,
+        _channel_id: i64,
+        _folder: &str,
+        _name: &str,
+        _manage_others: bool,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn guard_conversation_transfer(
+        &self,
+        _client: &Client,
+        _scope: i64,
+    ) -> Result<(), FtError> {
+        Ok(())
     }
 
     async fn file_link_allowed(
@@ -880,7 +901,7 @@ struct FakeComplaintStore {
 }
 
 #[async_trait]
-impl ComplaintStore for FakeComplaintStore {
+impl RoleComplaintStore for FakeComplaintStore {
     async fn list_complaint_page(
         &self,
         after_id: i64,
@@ -2435,7 +2456,7 @@ async fn integration_bridge_covers_all_22_query_backends_and_eventbus() {
             .with_integration_scopes(Arc::clone(&int_auth) as Arc<dyn IntegrationScopeStore>)
             .with_ban_page_store(Arc::clone(&bans) as Arc<dyn BanPageStore>)
             .with_ban_insert_store(Arc::clone(&bans) as Arc<dyn BanInsertStore>)
-            .with_complaint_store(Arc::clone(&complaints) as Arc<dyn ComplaintStore>)
+            .with_complaint_store(Arc::clone(&complaints) as Arc<dyn RoleComplaintStore>)
             .with_custom_metadata_store(Arc::clone(&custom_meta) as Arc<dyn CustomMetadataStore>)
             .with_bulk_chat_store(Arc::clone(&bulk_chat) as Arc<dyn BulkChatDeleteStore>)
             .with_device_store(Arc::clone(&devices) as Arc<dyn IntegrationDeviceStore>)
@@ -3328,4 +3349,886 @@ async fn integration_bans_mask_ip_and_bulk_delete_aborts_on_unowned_messages() {
         Err(QueryBackendError::RoleForbidden)
     );
     assert!(bulk_chat.messages.lock().unwrap().contains_key(&(1, 50)));
+}
+
+// =========================================================================
+// Pre-Merge Review Regression Tests (Lock Order, Authority Atomicity,
+// Media Fencing, Dispatch Routing, Recording Fallback, Hidden Broadcasts)
+// =========================================================================
+
+struct FakePolicyBackend {
+    policy: Mutex<RolePolicy>,
+}
+
+impl FakePolicyBackend {
+    fn new(policy: RolePolicy) -> Self {
+        Self {
+            policy: Mutex::new(policy),
+        }
+    }
+}
+
+impl PolicyBackend for FakePolicyBackend {
+    fn role_policy(&self, _ctx: &dyn AuthContext) -> Result<RolePolicy, AuthzError> {
+        Ok(self.policy.lock().unwrap().clone())
+    }
+
+    fn change_role_policy(
+        &self,
+        _ctx: &dyn AuthContext,
+        actor_id: i64,
+        change: &RoleChange,
+    ) -> Result<RolePolicy, AuthzError> {
+        let mut policy = self.policy.lock().unwrap();
+        let mut ch = change.clone();
+        if ch.kind == RoleChangeKind::ROLE_CREATE && ch.role.id == 0 {
+            ch.role.id = policy.roles.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        }
+        let next = apply_role_change(&policy, actor_id, ch)?;
+        *policy = next.clone();
+        Ok(next)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_authority_handle_excludes_try_with_policy_and_avoids_metadata_deadlock() {
+    let policy = make_standard_policy();
+    let backend = Arc::new(FakePolicyBackend::new(policy));
+    let backend_clone = Arc::clone(&backend);
+
+    struct BackendProxy(Arc<FakePolicyBackend>);
+    impl PolicyBackend for BackendProxy {
+        fn role_policy(&self, ctx: &dyn AuthContext) -> Result<RolePolicy, AuthzError> {
+            self.0.role_policy(ctx)
+        }
+        fn change_role_policy(
+            &self,
+            ctx: &dyn AuthContext,
+            actor_id: i64,
+            change: &RoleChange,
+        ) -> Result<RolePolicy, AuthzError> {
+            self.0.change_role_policy(ctx, actor_id, change)
+        }
+    }
+
+    let reconcile_entered = Arc::new(tokio::sync::Notify::new());
+    let reconcile_release = Arc::new(tokio::sync::Notify::new());
+    let entered_cb = Arc::clone(&reconcile_entered);
+    let release_cb = Arc::clone(&reconcile_release);
+    type ServerExtPair = (Arc<TcpServer>, Arc<RolesAdminExtension>);
+    let server_slot: Arc<Mutex<Option<ServerExtPair>>> = Arc::new(Mutex::new(None));
+    let server_slot_cb = Arc::clone(&server_slot);
+    let rt = tokio::runtime::Handle::current();
+
+    let raw_auth = Arc::new(
+        Authority::new(
+            &Background,
+            BackendProxy(backend_clone),
+            move |_, _, after| {
+                entered_cb.notify_one();
+                rt.block_on(async {
+                    release_cb.notified().await;
+                    // Reconcile acquires role_metadata_mu while holding exclusive policy gate.
+                    let pair = server_slot_cb.lock().unwrap().clone();
+                    if let Some((srv, ext)) = pair {
+                        let _ = ext.reconcile_role_media(&srv, after).await;
+                    }
+                });
+                Ok(())
+            },
+        )
+        .unwrap(),
+    );
+    let full_auth = Arc::new(FullAuthorityHandle::new(raw_auth));
+
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 1,
+        name: "General".into(),
+        ..Default::default()
+    });
+    let int_auth = Arc::new(FakeIntegrationAuth::default());
+    let ext = Arc::new(
+        RolesAdminExtension::new()
+            .with_authority(Arc::clone(&full_auth) as Arc<dyn RolePolicyAuthority>)
+            .with_integration_auth(Arc::clone(&int_auth) as Arc<dyn IntegrationAuthenticator>),
+    );
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(default_auth_backend()),
+            state: Some(Arc::clone(&sm)),
+            authority: Some(Arc::clone(&full_auth) as Arc<dyn RoleAuthorityBackend>),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    *server_slot.lock().unwrap() = Some((Arc::clone(&server), Arc::clone(&ext)));
+    let bridge = ext.integration_bridge(Arc::clone(&server));
+
+    // 1) While acquire_exclusive_policy is held, try_with_policy returns Busy
+    //    and acquire_shared_policy waits until the exclusive guard is dropped.
+    let (_eval, excl) = full_auth.acquire_exclusive_policy().await.unwrap();
+    assert_eq!(
+        full_auth.try_with_policy(Box::new(|_| Ok(()))),
+        Err(AuthzError::Busy)
+    );
+    let auth_for_shared = Arc::clone(&full_auth);
+    let shared_task = tokio::spawn(async move {
+        let guard = auth_for_shared.acquire_shared_policy().await.unwrap();
+        guard.policy().revision
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!shared_task.is_finished());
+    drop(excl);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), shared_task)
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+
+    // 2) Concurrent exclusive mutation (reconcile locking role_metadata_mu) +
+    //    concurrent integration snapshot (PolicyGate -> role_metadata_mu) never deadlocks!
+    let auth_mut = Arc::clone(&full_auth);
+    let mut_task = tokio::spawn(async move {
+        auth_mut
+            .change_role_policy_validated(
+                1,
+                RoleChange {
+                    kind: RoleChangeKind::ROLE_CREATE,
+                    expected_revision: 1,
+                    role: Role {
+                        name: "Helper".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+    });
+    reconcile_entered.notified().await;
+    // During exclusive mutation, try_with_policy must return Busy!
+    assert_eq!(
+        full_auth.try_with_policy(Box::new(|_| Ok(()))),
+        Err(AuthzError::Busy)
+    );
+    let bridge_clone = Arc::clone(&bridge);
+    let snap_task = tokio::spawn(async move {
+        let principal = IntegrationPrincipal::default();
+        RoleIntegrationBackend::with_integration_snapshot(
+            bridge_clone.as_ref(),
+            &principal,
+            Box::new(|_| Box::pin(async { Ok(()) })),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!snap_task.is_finished());
+    reconcile_release.notify_one();
+
+    let updated = tokio::time::timeout(Duration::from_secs(5), mut_task)
+        .await
+        .expect("no deadlock on mutation")
+        .unwrap();
+    assert_eq!(updated.revision, 2);
+    tokio::time::timeout(Duration::from_secs(5), snap_task)
+        .await
+        .expect("no deadlock on integration snapshot")
+        .unwrap()
+        .unwrap();
+
+    // 3) Cancelled lifecycle commit leaves FullAuthorityHandle fail-closed until reload().
+    let commit_started = Arc::new(tokio::sync::Notify::new());
+    let commit_started_cb = Arc::clone(&commit_started);
+    let auth_cancel = Arc::clone(&full_auth);
+    let cancel_task = tokio::spawn(async move {
+        let _ = auth_cancel
+            .change_lifecycle_policy_validated(
+                2,
+                None,
+                Box::new(move || {
+                    Box::pin(async move {
+                        commit_started_cb.notify_one();
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        Err(CommitError::from(AuthzError::Canceled))
+                    })
+                }),
+            )
+            .await;
+    });
+    commit_started.notified().await;
+    cancel_task.abort();
+    let _ = cancel_task.await;
+    assert!(matches!(
+        full_auth.try_with_policy(Box::new(|_| Ok(()))),
+        Err(AuthzError::Unavailable(_))
+    ));
+    assert!(matches!(
+        full_auth.acquire_shared_policy().await,
+        Err(AuthzError::Unavailable(_))
+    ));
+    // Releasing reconcile allows reload() to reopen cleanly.
+    reconcile_release.notify_one();
+    full_auth.reload().await.unwrap();
+    assert!(full_auth.try_with_policy(Box::new(|_| Ok(()))).is_ok());
+}
+
+#[tokio::test]
+async fn in_memory_authority_reload_retries_reconcile_and_stays_closed_until_success() {
+    let authority = Arc::new(InMemoryRoleAuthority::new(make_standard_policy()));
+    let fail_reconcile = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fail_cb = Arc::clone(&fail_reconcile);
+    let calls_cb = Arc::clone(&calls);
+
+    authority
+        .set_reconcile(Some(Arc::new(move |before, after| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(before.policy().revision, 1);
+            assert_eq!(after.policy().revision, 2);
+            if fail_cb.load(Ordering::SeqCst) {
+                return Err(AuthzError::Unavailable(Some("still failing".into())));
+            }
+            Ok(())
+        })))
+        .await;
+
+    let err = authority
+        .change_role_policy_validated(
+            1,
+            RoleChange {
+                kind: RoleChangeKind::ROLE_CREATE,
+                expected_revision: 1,
+                role: Role {
+                    name: "PendingRole".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthzError::EnforcementPending { .. }));
+    assert!(matches!(
+        authority.evaluator(),
+        Err(AuthzError::Unavailable(_))
+    ));
+    assert!(matches!(
+        authority.try_with_policy(Box::new(|_| Ok(()))),
+        Err(AuthzError::Unavailable(_))
+    ));
+
+    // Reload while reconcile still fails -> must stay CLOSED and NOT reopen!
+    assert!(authority.reload().await.is_err());
+    assert!(matches!(
+        authority.evaluator(),
+        Err(AuthzError::Unavailable(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Once reconcile succeeds, reload() publishes rev 2 and reopens!
+    fail_reconcile.store(false, Ordering::SeqCst);
+    authority.reload().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(authority.evaluator().unwrap().policy().revision, 2);
+}
+
+#[tokio::test]
+async fn guard_role_media_fences_lock_role_action_and_rejects_session_revoked() {
+    let authority = Arc::new(InMemoryRoleAuthority::new(make_standard_policy()));
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 1,
+        name: "General".into(),
+        ..Default::default()
+    });
+    let ext = Arc::new(
+        RolesAdminExtension::new()
+            .with_authority(Arc::clone(&authority) as Arc<dyn RolePolicyAuthority>),
+    );
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(default_auth_backend()),
+            state: Some(Arc::clone(&sm)),
+            authority: Some(Arc::clone(&authority) as Arc<dyn RoleAuthorityBackend>),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    let sender = login_user(&server, "Owner", 1).await;
+    let receiver = login_user(&server, "Member", 1).await;
+    let sender_client = server.client_by_id(&sender.cid).unwrap();
+    let receiver_client = server.client_by_id(&receiver.cid).unwrap();
+    let delivery = MediaDelivery {
+        sender_id: sender.cid.clone(),
+        recipient_id: receiver.cid.clone(),
+        channel_id: 1,
+        recipient_channel_id: 1,
+        slot: SLOT_MIC.into(),
+        ..Default::default()
+    };
+
+    // Baseline: allowed when no role action lock is held.
+    let mut delivered = false;
+    ext.guard_role_media(&server, &delivery, || {
+        delivered = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(delivered);
+
+    // Holding Client::lock_role_action() on sender fences media delivery!
+    let action_guard = sender_client.lock_role_action().await;
+    let mut fenced_sender = false;
+    ext.guard_role_media(&server, &delivery, || {
+        fenced_sender = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!fenced_sender);
+    drop(action_guard);
+
+    // Holding Client::lock_role_action() on receiver also fences media delivery!
+    let action_guard = receiver_client.lock_role_action().await;
+    let mut fenced_receiver = false;
+    ext.guard_role_media(&server, &delivery, || {
+        fenced_receiver = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!fenced_receiver);
+    drop(action_guard);
+
+    // Revoking receiver session rejects media delivery even before state removal!
+    receiver_client.revoke_session();
+    let mut revoked_rx = false;
+    ext.guard_role_media(&server, &delivery, || {
+        revoked_rx = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!revoked_rx);
+
+    // Revoking sender session rejects tap delivery too!
+    ext.recordings.set_owner(1, 1);
+    let tap = MediaDelivery {
+        sender_id: sender.cid.clone(),
+        channel_id: 1,
+        slot: SLOT_MIC.into(),
+        tap: true,
+        ..Default::default()
+    };
+    sender_client.revoke_session();
+    let mut revoked_tx = false;
+    ext.guard_role_media(&server, &tap, || {
+        revoked_tx = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!revoked_tx);
+}
+
+#[tokio::test]
+async fn tcp_server_dispatch_routes_client_info_query_and_avatar_get_to_extension() {
+    let authority = Arc::new(InMemoryRoleAuthority::new(make_standard_policy()));
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 1,
+        name: "General".into(),
+        ..Default::default()
+    });
+    let avatar_hook = Arc::new(FakeAvatarHook::default());
+    let diag_hook = Arc::new(FakeVoiceDiagHook);
+    let ext = Arc::new(
+        RolesAdminExtension::new()
+            .with_authority(Arc::clone(&authority) as Arc<dyn RolePolicyAuthority>)
+            .with_avatar_hook(Arc::clone(&avatar_hook) as Arc<dyn AvatarReadHook>)
+            .with_voice_diagnostics(diag_hook as Arc<dyn VoiceDiagnosticsHook>),
+    );
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(default_auth_backend()),
+            state: Some(Arc::clone(&sm)),
+            authority: Some(Arc::clone(&authority) as Arc<dyn RoleAuthorityBackend>),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    let mut owner = login_user(&server, "Owner", 1).await;
+    let member = login_user(&server, "Member", 1).await;
+    let owner_client = server.client_by_id(&owner.cid).unwrap();
+    let member_client = server.client_by_id(&member.cid).unwrap();
+
+    // Dispatch MSG_CLIENT_INFO_QUERY through TcpServer::dispatch -> RolesAdminExtension
+    // populates VoiceDiagnostics (only RolesAdminExtension wires voice_diagnostics).
+    let info_frame = encode(
+        MSG_CLIENT_INFO_QUERY,
+        &ClientInfoQuery {
+            client_id: member.cid.clone(),
+        },
+    )
+    .unwrap();
+    server.dispatch(&owner_client, &info_frame).await.unwrap();
+    let reply = read_frame(&mut owner.rx).await;
+    assert_eq!(reply.msg_type, MSG_CLIENT_INFO_RESPONSE.raw());
+    let resp: ClientInfoResponse = decode(Some(&reply)).unwrap();
+    assert_eq!(resp.client_id, member.cid);
+    assert!(resp.voice_diagnostics.is_some());
+
+    // Dispatch MSG_AVATAR_GET through TcpServer::dispatch -> RolesAdminExtension avatar_hook.
+    let av_frame = encode(
+        MSG_AVATAR_GET,
+        &AvatarGet {
+            unique_id: member_client.unique_id(),
+            chunk: Default::default(),
+        },
+    )
+    .unwrap();
+    server.dispatch(&owner_client, &av_frame).await.unwrap();
+    assert_eq!(
+        avatar_hook.served.lock().unwrap().as_slice(),
+        &[member_client.unique_id()]
+    );
+}
+
+#[tokio::test]
+async fn default_media_hooks_fall_back_to_server_recorder_and_tracker_is_atomic() {
+    struct DefaultStopHooks;
+    impl ReconcileMediaHooks for DefaultStopHooks {}
+
+    #[derive(Default)]
+    struct FakeRecorder {
+        stopped: Mutex<Vec<i64>>,
+        fail: AtomicBool,
+    }
+    impl RecordingBackend for FakeRecorder {
+        fn stop(&self, channel_id: i64) -> Result<(), BackendError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(BackendError::Internal("disk full".into()));
+            }
+            self.stopped.lock().unwrap().push(channel_id);
+            Ok(())
+        }
+    }
+
+    // Atomic RecordingOwnershipTracker: revoking owner 3 does not revoke channel 2 owned by 1.
+    let tracker = RecordingOwnershipTracker::new();
+    tracker.set_owner(1, 3);
+    tracker.set_owner(2, 1);
+    let revoked = tracker.revoke_for_owner(3);
+    assert_eq!(revoked, vec![1]);
+    assert!(tracker.is_revoked(1));
+    assert!(!tracker.is_revoked(2));
+
+    let recorder = Arc::new(FakeRecorder::default());
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 1,
+        name: "General".into(),
+        ..Default::default()
+    });
+    let ext = Arc::new(
+        RolesAdminExtension::new()
+            .with_media_hooks(Arc::new(DefaultStopHooks) as Arc<dyn ReconcileMediaHooks>),
+    );
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(Arc::clone(&sm)),
+            recorder: Some(Arc::clone(&recorder) as Arc<dyn RecordingBackend>),
+            ..Default::default()
+        },
+    );
+
+    // Owner 3 loses RECORD_CHANNEL in `after` policy.
+    let after = RoleEvaluator::new(make_standard_policy()).unwrap();
+    ext.recordings.set_owner(1, 3);
+
+    // When recorder fails, ownership must NOT be cleared.
+    recorder.fail.store(true, Ordering::SeqCst);
+    assert!(ext.reconcile_role_media(&server, &after).await.is_err());
+    assert_eq!(ext.recordings.owner(1), Some(3));
+
+    // When recorder succeeds, DefaultStopHooks returns None -> falls back to server.deps.recorder!
+    recorder.fail.store(false, Ordering::SeqCst);
+    ext.reconcile_role_media(&server, &after).await.unwrap();
+    assert_eq!(recorder.stopped.lock().unwrap().as_slice(), &[1]);
+    assert_eq!(ext.recordings.owner(1), None);
+}
+
+#[tokio::test]
+async fn hidden_member_broadcast_routing_and_move_cleanup_with_scope_key_rotation() {
+    let mut policy = make_standard_policy();
+    policy.channels = vec![
+        ChannelPolicy {
+            channel_id: 1,
+            parent_id: 0,
+            system_kind: String::new(),
+            synced: true,
+            overrides: Vec::new(),
+        },
+        ChannelPolicy {
+            channel_id: 2,
+            parent_id: 0,
+            system_kind: String::new(),
+            synced: true,
+            overrides: Vec::new(),
+        },
+        ChannelPolicy {
+            channel_id: 3,
+            parent_id: 0,
+            system_kind: "home".into(),
+            synced: true,
+            overrides: Vec::new(),
+        },
+    ];
+    let authority = Arc::new(InMemoryRoleAuthority::new(policy));
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 1,
+        name: "Ch1".into(),
+        ..Default::default()
+    });
+    sm.add_channel(Channel {
+        channel_id: 2,
+        name: "Ch2".into(),
+        ..Default::default()
+    });
+    sm.add_channel(Channel {
+        channel_id: 3,
+        name: "Home".into(),
+        system_kind: "home".into(),
+        ..Default::default()
+    });
+
+    let chat_keys = build_test_chat_keys();
+    // Pre-mint key ONLY for ch1 (NOT ch2, so moving out of unused ch2 never mints a key!).
+    let (ch1_gen1, _) = chat_keys.ensure_scope(1).await.unwrap();
+    assert_eq!(ch1_gen1, 1);
+
+    let media_hooks = Arc::new(FakeMediaHooks::default());
+    let broadcaster = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let ext = Arc::new(
+        RolesAdminExtension::new()
+            .with_authority(Arc::clone(&authority) as Arc<dyn RolePolicyAuthority>)
+            .with_chat_keys(Arc::clone(&chat_keys))
+            .with_media_hooks(Arc::clone(&media_hooks) as Arc<dyn ReconcileMediaHooks>),
+    );
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(default_auth_backend()),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(broadcaster.clone()),
+            authority: Some(Arc::clone(&authority) as Arc<dyn RoleAuthorityBackend>),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+
+    let owner = login_user(&server, "Owner", 1).await;
+    let mut member = login_user(&server, "Member", 1).await;
+    let mut peer = login_user(&server, "Mod", 1).await;
+    let owner_client = server.client_by_id(&owner.cid).unwrap();
+    let member_client = server.client_by_id(&member.cid).unwrap();
+    let peer_client = server.client_by_id(&peer.cid).unwrap();
+    let (pub_m, _) = generate_x25519_keypair().unwrap();
+    let (pub_p, _) = generate_x25519_keypair().unwrap();
+    member_client.set_x25519(&BASE64_STANDARD.encode(pub_m));
+    peer_client.set_x25519(&BASE64_STANDARD.encode(pub_p));
+
+    // Rebind broadcast receivers for deterministic inspection of broadcast_event vs broadcast_to_admins.
+    broadcaster.unregister(&owner.cid);
+    broadcaster.unregister(&member.cid);
+    let mut admin_rx = broadcaster.register(&owner.cid).unwrap();
+    let mut viewer_rx = broadcaster.register(&member.cid).unwrap();
+
+    // 1) Move `member` from ch1 -> ch2: clears sharing & priority speaker,
+    //    refreshes publishers, rotates ch1 key (existing) and fans out MSG_CHANNEL_KEY
+    //    to remaining `peer`, and delivers ch2 key + MSG_SUBSCRIPTION_STATE to `member`!
+    sm.set_sharing(&member.cid, true);
+    sm.set_priority_speaker(&member.cid, true);
+    let eval = authority.evaluator().unwrap();
+    ext.move_role_member(
+        &server,
+        &eval,
+        1,
+        &owner_client.unique_id(),
+        &owner.cid,
+        &MoveClient {
+            client_id: member.cid.clone(),
+            channel_id: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after_move = sm.get_client(&member.cid).unwrap();
+    assert!(!after_move.sharing);
+    assert!(!after_move.priority_speaker);
+    assert!(media_hooks.refreshed_publishers.load(Ordering::SeqCst) >= 1);
+    let (ch1_gen2, _) = chat_keys.current(1).await.unwrap();
+    assert_eq!(ch1_gen2, 2);
+    // Remaining peer in ch1 received rotated MSG_CHANNEL_KEY for ch1
+    // (skipping any interleaved MSG_SNAPSHOT frames from the broadcast writer).
+    let mut got_peer_key = false;
+    for _ in 0..8 {
+        let f = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut peer.rx))
+            .await
+            .expect("peer frame timeout");
+        if f.msg_type == MSG_CHANNEL_KEY.raw() {
+            got_peer_key = true;
+            break;
+        }
+    }
+    assert!(
+        got_peer_key,
+        "remaining peer must receive rotated MSG_CHANNEL_KEY"
+    );
+    // Moved member received destination MSG_CHANNEL_KEY + MSG_SUBSCRIPTION_STATE.
+    let mut got_member_key = false;
+    let mut got_member_subs = false;
+    for _ in 0..8 {
+        let f = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut member.rx))
+            .await
+            .expect("member frame timeout");
+        if f.msg_type == MSG_CHANNEL_KEY.raw() {
+            got_member_key = true;
+        }
+        if f.msg_type == MSG_SUBSCRIPTION_STATE.raw() {
+            got_member_subs = true;
+        }
+        if got_member_key && got_member_subs {
+            break;
+        }
+    }
+    assert!(
+        got_member_key,
+        "moved member must receive destination MSG_CHANNEL_KEY"
+    );
+    assert!(
+        got_member_subs,
+        "moved member must receive updated MSG_SUBSCRIPTION_STATE"
+    );
+
+    // Drain broadcast queues from the visible move.
+    while admin_rx.try_recv().is_ok() {}
+    while viewer_rx.try_recv().is_ok() {}
+
+    // 2) Move to home channel updates own_moves and broadcasts EVENT_USER_MOVED.
+    ext.move_role_member(
+        &server,
+        &eval,
+        1,
+        &owner_client.unique_id(),
+        &owner.cid,
+        &MoveClient {
+            client_id: member.cid.clone(),
+            channel_id: 3,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ext.own_moves.last_move(&member.cid).unwrap().channel_id, 0);
+    let home_ev = String::from_utf8(admin_rx.try_recv().unwrap()).unwrap();
+    assert!(home_ev.contains("user_moved"));
+    while admin_rx.try_recv().is_ok() {}
+    while viewer_rx.try_recv().is_ok() {}
+
+    // 3) Hidden (invisible) member voice moderation & disconnect route ONLY to admins!
+    sm.set_status(&peer.cid, "invisible", "");
+    ext.set_role_member_voice(
+        &server,
+        &eval,
+        1,
+        &owner_client.unique_id(),
+        &MemberVoiceSet {
+            client_id: peer.cid.clone(),
+            channel_id: 1,
+            muted: Some(true),
+            deafened: None,
+        },
+    )
+    .await
+    .unwrap();
+    let voice_admin_ev = String::from_utf8(admin_rx.try_recv().unwrap()).unwrap();
+    assert!(voice_admin_ev.contains("member_voice_changed"));
+    assert!(
+        viewer_rx.try_recv().is_err(),
+        "ordinary viewer must not receive invisible member voice event"
+    );
+
+    ext.disconnect_role_member(
+        &server,
+        &eval,
+        1,
+        &owner_client.unique_id(),
+        &owner.cid,
+        &peer.cid,
+        1,
+        "hidden disconnect",
+    )
+    .await
+    .unwrap();
+    let mut admin_events = Vec::new();
+    while let Ok(raw) = admin_rx.try_recv() {
+        admin_events.push(String::from_utf8(raw).unwrap());
+    }
+    assert!(admin_events.iter().any(|e| e.contains("kicked")));
+    assert!(
+        viewer_rx.try_recv().is_err(),
+        "ordinary viewer must not receive invisible member disconnect event"
+    );
+}
+
+#[tokio::test]
+async fn file_ops_fail_closed_by_default_and_remove_session_not_found_is_benign() {
+    struct MinimalFileOps;
+    #[async_trait]
+    impl RoleFileTransferOps for MinimalFileOps {
+        async fn init_upload(
+            &self,
+            _: FtPrincipal,
+            _: MutationRights,
+            _: i64,
+            _: &str,
+            _: &str,
+            _: i64,
+            _: &str,
+            _: i64,
+        ) -> Result<FileTransferTicket, String> {
+            Err("unused".into())
+        }
+        async fn init_download(
+            &self,
+            _: FtPrincipal,
+            _: MutationRights,
+            _: i64,
+            _: &str,
+            _: &str,
+        ) -> Result<FileTransferTicket, String> {
+            Err("unused".into())
+        }
+        fn port(&self) -> u16 {
+            0
+        }
+        fn fingerprint(&self) -> String {
+            String::new()
+        }
+        fn revoke_transfers(&self, _: &(dyn Fn(FtPrincipal, i64, &str) -> bool + Send + Sync)) {}
+        async fn file_link_allowed(
+            &self,
+            _: &TcpServer,
+            _: &Client,
+            _: MessageType,
+            _: FileLink,
+            _: FtPrincipal,
+            _: MutationRights,
+        ) -> Result<(), noxa_server::DispatchError> {
+            Ok(())
+        }
+    }
+
+    struct NotFoundChannelBackend;
+    #[async_trait]
+    impl ChannelBackend for NotFoundChannelBackend {
+        async fn leave_client(&self, _: &str) -> Result<i64, BackendError> {
+            Err(BackendError::NotFound)
+        }
+        async fn remove_client(&self, _: &str) -> Result<Option<noxa_state::Client>, BackendError> {
+            Err(BackendError::NotFound)
+        }
+        async fn move_client_within_capacity(&self, _: &str, _: i64) -> Result<i64, BackendError> {
+            Err(BackendError::NotFound)
+        }
+    }
+
+    let authority = Arc::new(InMemoryRoleAuthority::new(make_standard_policy()));
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 1,
+        name: "General".into(),
+        ..Default::default()
+    });
+    let ext = Arc::new(
+        RolesAdminExtension::new()
+            .with_authority(Arc::clone(&authority) as Arc<dyn RolePolicyAuthority>)
+            .with_file_ops(Arc::new(MinimalFileOps) as Arc<dyn RoleFileTransferOps>),
+    );
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(default_auth_backend()),
+            state: Some(Arc::clone(&sm)),
+            channels: Some(Arc::new(NotFoundChannelBackend) as Arc<dyn ChannelBackend>),
+            authority: Some(Arc::clone(&authority) as Arc<dyn RoleAuthorityBackend>),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    let mut owner = login_user(&server, "Owner", 1).await;
+    let owner_client = server.client_by_id(&owner.cid).unwrap();
+
+    // Default guard_conversation_transfer fails closed with AccessRevoked!
+    let guard_res = ext
+        .guard_role_file_transfer(
+            &server,
+            FtPrincipal {
+                user_id: 1,
+                session_id: owner.cid.clone(),
+            },
+            1,
+            "download",
+            |_, _| async { Ok(()) },
+        )
+        .await;
+    assert!(matches!(guard_res, Err(FtError::AccessRevoked)));
+
+    // Default file_manage_allowed fails closed and collapses to ERR_CODE_PERMISSION_DENIED!
+    let link_frame = encode(
+        MSG_FILE_LINK,
+        &FileLink {
+            channel_id: 1,
+            folder: String::new(),
+            name: "doc.pdf".into(),
+        },
+    )
+    .unwrap();
+    server.dispatch(&owner_client, &link_frame).await.unwrap();
+    let err_frame = read_frame(&mut owner.rx).await;
+    assert_eq!(err_frame.msg_type, MSG_ERROR.raw());
+    let wire_err: WireError = decode(Some(&err_frame)).unwrap();
+    assert_eq!(wire_err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // remove_role_session treats BackendError::NotFound as benign (pending == false)!
+    let eval = authority.evaluator().unwrap();
+    let (pending, rotated) = ext
+        .remove_role_session(
+            &server,
+            &owner_client,
+            &noxa_server::KickEvent {
+                client_id: owner.cid.clone(),
+                channel_id: 1,
+                by_client_id: String::new(),
+                reason: "done".into(),
+                from_server: true,
+                ban: false,
+                expires_at: 0,
+            },
+            &eval,
+        )
+        .await;
+    assert!(!pending);
+    assert_eq!(rotated, Some(1));
+    // Verify terminal kicked event was written before closing connection.
+    let term_frame = read_frame(&mut owner.rx).await;
+    assert_eq!(term_frame.msg_type, MSG_EVENT.raw());
 }

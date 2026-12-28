@@ -1958,6 +1958,17 @@ pub trait RoleAuthorityBackend: Send + Sync {
         user_id: i64,
         no_live_session: bool,
     ) -> Result<(), AuthzError>;
+
+    /// Refreshes policy while evaluating `no_live_session` inside the
+    /// authority's exclusive gate so concurrent logins cannot race with the check.
+    async fn refresh_if_changed_checked(
+        &self,
+        user_id: i64,
+        no_live_session: Arc<dyn Fn(i64) -> bool + Send + Sync>,
+    ) -> Result<(), AuthzError> {
+        self.refresh_if_changed(user_id, no_live_session(user_id))
+            .await
+    }
 }
 
 /// Concrete [`RoleAuthorityBackend`] wrapping `Arc<Authority<B, R>>`.
@@ -1997,9 +2008,18 @@ where
         user_id: i64,
         no_live_session: bool,
     ) -> Result<(), AuthzError> {
+        self.refresh_if_changed_checked(user_id, Arc::new(move |_| no_live_session))
+            .await
+    }
+
+    async fn refresh_if_changed_checked(
+        &self,
+        user_id: i64,
+        no_live_session: Arc<dyn Fn(i64) -> bool + Send + Sync>,
+    ) -> Result<(), AuthzError> {
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
-            let check = move |_: i64| no_live_session;
+            let check = move |uid: i64| no_live_session(uid);
             inner.refresh_if_changed(&Background, user_id, Some(&check))
         })
         .await

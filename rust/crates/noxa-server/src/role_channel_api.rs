@@ -17,23 +17,28 @@ use noxa_channels::ChannelManager;
 use noxa_filetransfer::{Error as FtError, MutationRights, Principal as FtPrincipal};
 use noxa_netproto::{
     CONTROL_CLOSE_KICKED, FileLink, FileTransferInit, FileTransferInitResponse, Frame,
-    MAX_BAN_DURATION_SECONDS, MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_ROLE_CHANNEL_RESULT,
-    MSG_ROLE_CHANNEL_STATE, MemberDisconnectResult, MemberVoiceSet, MemberVoiceState, MessageType,
-    MoveClient, RoleChannelChange, RoleChannelOption, RoleChannelQuery, RoleChannelResult,
-    RoleChannelSettings, RoleChannelState, decode,
+    MAX_BAN_DURATION_SECONDS, MSG_CHANNEL_KEY, MSG_FILE_TRANSFER_INIT_RESPONSE,
+    MSG_ROLE_CHANNEL_RESULT, MSG_ROLE_CHANNEL_STATE, MSG_SUBSCRIPTION_STATE,
+    MemberDisconnectResult, MemberVoiceSet, MemberVoiceState, MessageType, MoveClient,
+    RoleChannelChange, RoleChannelOption, RoleChannelQuery, RoleChannelResult, RoleChannelSettings,
+    RoleChannelState, SubscriptionState, decode,
 };
 use noxa_state::Channel as StateChannel;
 use noxa_store::{RoleChannelCreate, RoleChannelSettings as StoreRoleChannelSettings};
+use noxa_webrtc::{SLOT_CAM, SLOT_SCREEN};
 use serde::Serialize;
 use time::OffsetDateTime;
 
+use crate::chat_keys::ChatKeyError;
 use crate::conversations::conversation_folder_reserved;
+use crate::deps::BackendError;
 use crate::hub::{
     Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_PERMISSION_DENIED, EVENT_KICKED,
-    EVENT_USER_MOVED, TcpServer, UserEvent,
+    EVENT_USER_MOVED, METADATA_WRITE_CEILING, TcpServer, UserEvent,
 };
 use crate::role_admin_ext::RolesAdminExtension;
 use crate::role_management::{PolicyCommitFn, PolicyValidateFn, send_role_mgmt_error};
+use crate::role_reconcile::RECONCILE_FANOUT_WORKERS;
 use crate::rules_moderation::{
     EVENT_MEMBER_VOICE_CHANGED, KickEvent, ban_expiration, ban_expiration_millis, guest_ban_ip,
 };
@@ -403,14 +408,18 @@ pub trait RoleFileTransferOps: Send + Sync {
     }
 
     /// Checks whether a client may create a bearer link for `(channel_id, folder, name)`.
+    /// Fails closed by default so unwired implementations cannot bypass ownership checks.
     async fn file_manage_allowed(
         &self,
         _client: &Client,
         _channel_id: i64,
         _folder: &str,
         _name: &str,
-    ) -> Result<(), AuthzError> {
-        Ok(())
+        _manage_others: bool,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unavailable(
+            "file management authorization unavailable".to_string(),
+        ))
     }
 
     /// Creates and sends the `MsgFileLinkResponse` once role checks succeed.
@@ -425,12 +434,13 @@ pub trait RoleFileTransferOps: Send + Sync {
     ) -> Result<(), DispatchError>;
 
     /// Checks conversation-folder transfer admission when `folder` is reserved.
+    /// Fails closed by default so unwired implementations cannot bypass conversation guards.
     async fn guard_conversation_transfer(
         &self,
         _client: &Client,
         _scope: i64,
     ) -> Result<(), FtError> {
-        Ok(())
+        Err(FtError::AccessRevoked)
     }
 
     /// Authorizes access to a reserved private conversation folder.
@@ -502,7 +512,7 @@ impl RolesAdminExtension {
             return send_role_mgmt_error(server, client, origin, AuthzError::RolesNotConfigured)
                 .await;
         }
-        let evaluator = match self.require_session(server, client) {
+        let evaluator = match self.require_session_policy(server, client).await {
             Ok(e) => e,
             Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
         };
@@ -510,8 +520,12 @@ impl RolesAdminExtension {
         let resp =
             match build_role_channel_state(server, &policy, &evaluator, client.user_id(), &query) {
                 Ok(r) => r,
-                Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
+                Err(err) => {
+                    drop(evaluator);
+                    return send_role_mgmt_error(server, client, origin, err).await;
+                }
             };
+        drop(evaluator);
         server
             .write_message(client, MSG_ROLE_CHANNEL_STATE, &resp)
             .await
@@ -534,8 +548,9 @@ impl RolesAdminExtension {
         }
         let client_validate = Arc::clone(client);
         let validate: PolicyValidateFn<'_> = Box::new(move || {
+            let c = Arc::clone(&client_validate);
             Box::pin(async move {
-                if client_validate.session_revoked() || client_validate.rules_blocked() {
+                if c.session_revoked() || c.rules_blocked() {
                     return Err(AuthzError::RoleForbidden);
                 }
                 Ok(())
@@ -617,19 +632,26 @@ impl RolesAdminExtension {
                 change.access.overrides = acc.overrides.clone();
             }
 
-            // Preflight before expensive Argon2id hashing.
-            let eval = authority.evaluator()?;
-            let policy = eval.policy();
-            let mut preview = change.clone();
-            preview.channel_id = policy
-                .channels
-                .iter()
-                .map(|c| c.channel_id)
-                .max()
-                .unwrap_or(0)
-                + 1;
-            preview.access.channel_id = preview.channel_id;
-            apply_channel_tree_change(policy, actor, &preview)?;
+            // Preflight under shared policy lease (including repeatable validate)
+            // before expensive Argon2id hashing.
+            {
+                let lease = authority.acquire_shared_policy().await?;
+                if let Some(validate_fn) = validate.as_ref() {
+                    validate_fn().await?;
+                }
+                let policy = lease.policy();
+                let mut preview = change.clone();
+                preview.channel_id = policy
+                    .channels
+                    .iter()
+                    .map(|c| c.channel_id)
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or(AuthzError::RoleInvalid(None))?;
+                preview.access.channel_id = preview.channel_id;
+                apply_channel_tree_change(policy, actor, &preview)?;
+            }
 
             let password_hash = if !request.password.is_empty() {
                 let pw = request.password.clone();
@@ -682,9 +704,15 @@ impl RolesAdminExtension {
             {
                 return Err(AuthzError::RoleInvalid(None));
             }
-            // Preflight under shared policy before hashing or queueing on exclusive gate.
-            let eval = authority.evaluator()?;
-            apply_channel_tree_change(eval.policy(), actor, &change)?;
+            // Preflight under shared policy lease (including repeatable validate)
+            // before hashing or queueing on the exclusive gate.
+            {
+                let lease = authority.acquire_shared_policy().await?;
+                if let Some(validate_fn) = validate.as_ref() {
+                    validate_fn().await?;
+                }
+                apply_channel_tree_change(lease.policy(), actor, &change)?;
+            }
 
             if request.set_password {
                 let hash = if !request.password.is_empty() {
@@ -751,6 +779,8 @@ impl RolesAdminExtension {
 
     /// Authorizes one chunk/finalization/token activation step on the file
     /// transfer transport (`guardRoleFileTransfer` in `role_files.go`).
+    /// Retains both the shared policy lease and a shared session read guard
+    /// (`role_action_mu`) through `guard_conversation_transfer` and `effect`.
     pub async fn guard_role_file_transfer<F, Fut>(
         &self,
         server: &TcpServer,
@@ -766,16 +796,24 @@ impl RolesAdminExtension {
         let Some(cap) = file_capability(direction) else {
             return Err(FtError::AccessRevoked);
         };
-        let Ok(evaluator) = self.current_evaluator(server) else {
+        if scope < 0 {
+            return Err(FtError::AccessRevoked);
+        }
+        let Ok(policy) = self.acquire_shared_policy(server).await else {
             return Err(FtError::AccessRevoked);
         };
         let Some(client) = role_transfer_client(server, &principal) else {
             return Err(FtError::AccessRevoked);
         };
-        if !evaluator.evaluate(client.user_id(), scope, &cap).allowed {
+        let _action = client.read_role_action().await;
+        if !client.is_authed()
+            || client.session_revoked()
+            || client.user_id() != principal.user_id
+            || client.rules_blocked()
+        {
             return Err(FtError::AccessRevoked);
         }
-        if scope < 0 {
+        if !policy.evaluate(client.user_id(), scope, &cap).allowed {
             return Err(FtError::AccessRevoked);
         }
         let Some(sm) = server.deps.state.as_ref() else {
@@ -790,7 +828,7 @@ impl RolesAdminExtension {
         let rights = MutationRights {
             scope,
             uploader: client.unique_id(),
-            manage_others: evaluator
+            manage_others: policy
                 .evaluate(client.user_id(), scope, &Capability::MANAGE_FILES)
                 .allowed,
         };
@@ -828,7 +866,7 @@ impl RolesAdminExtension {
                     .await;
             }
         };
-        let evaluator = match self.require_session(server, client) {
+        let evaluator = match self.require_session_policy(server, client).await {
             Ok(e) => e,
             Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
         };
@@ -844,13 +882,26 @@ impl RolesAdminExtension {
                 )
                 .allowed
         {
+            drop(evaluator);
             return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden).await;
         }
-        if let Err(err) = ops
-            .file_manage_allowed(client, msg.channel_id, &msg.folder, &msg.name)
+        let manage_others = evaluator
+            .evaluate(client.user_id(), msg.channel_id, &Capability::MANAGE_FILES)
+            .allowed;
+        // Collapse file_manage_allowed failures to RoleForbidden (role_files.go:63-65).
+        if ops
+            .file_manage_allowed(
+                client,
+                msg.channel_id,
+                &msg.folder,
+                &msg.name,
+                manage_others,
+            )
             .await
+            .is_err()
         {
-            return send_role_mgmt_error(server, client, origin, err).await;
+            drop(evaluator);
+            return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden).await;
         }
         let principal = FtPrincipal {
             user_id: client.user_id(),
@@ -859,9 +910,7 @@ impl RolesAdminExtension {
         let rights = MutationRights {
             scope: msg.channel_id,
             uploader: client.unique_id(),
-            manage_others: evaluator
-                .evaluate(client.user_id(), msg.channel_id, &Capability::MANAGE_FILES)
-                .allowed,
+            manage_others,
         };
         ops.file_link_allowed(server, client, origin, msg, principal, rights)
             .await
@@ -908,7 +957,7 @@ impl RolesAdminExtension {
                 )
                 .await;
         };
-        let evaluator = match self.require_session(server, client) {
+        let evaluator = match self.require_session_policy(server, client).await {
             Ok(e) => e,
             Err(err) => return send_role_mgmt_error(server, client, origin, err).await,
         };
@@ -917,12 +966,15 @@ impl RolesAdminExtension {
                 .evaluate(client.user_id(), msg.channel_id, &cap)
                 .allowed
         {
+            drop(evaluator);
             return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden).await;
         }
         let Some(sm) = server.deps.state.as_ref() else {
+            drop(evaluator);
             return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden).await;
         };
         if msg.channel_id < 0 || (msg.channel_id > 0 && sm.get_channel(msg.channel_id).is_none()) {
+            drop(evaluator);
             return send_role_mgmt_error(server, client, origin, AuthzError::RoleForbidden).await;
         }
         if conversation_folder_reserved(msg.channel_id, &msg.folder)
@@ -935,6 +987,7 @@ impl RolesAdminExtension {
                 )
                 .await
         {
+            drop(evaluator);
             return server
                 .send_error_for(client, origin, ERR_CODE_PERMISSION_DENIED, &reason)
                 .await;
@@ -1103,9 +1156,17 @@ impl RolesAdminExtension {
         }
 
         let target_id = target.id();
+        let hidden = sm.presence_hidden(&before);
         if is_home {
-            self.leave_member_channel_locked(server, &target, before.channel_id)
-                .await?;
+            self.leave_member_channel_locked(
+                server,
+                evaluator,
+                &target,
+                before.channel_id,
+                hidden,
+                actor_client_id,
+            )
+            .await?;
             if let Some(audit) = server.deps.audit.as_ref() {
                 audit_with_detail(
                     audit,
@@ -1139,19 +1200,58 @@ impl RolesAdminExtension {
             }
         };
 
-        self.own_moves.remember_own_channel_move(
-            &target_id,
-            prev_channel,
-            msg.channel_id,
-            actor_client_id != target_id,
-        );
+        if prev_channel != msg.channel_id {
+            self.own_moves.remember_own_channel_move(
+                &target_id,
+                prev_channel,
+                msg.channel_id,
+                actor_client_id != target_id,
+            );
+            // Moving invalidates active screen sharing even if the destination allows it.
+            sm.set_sharing(&target_id, false);
+        }
+        if !evaluator
+            .evaluate(
+                target.user_id(),
+                msg.channel_id,
+                &Capability::PRIORITY_SPEAKER,
+            )
+            .allowed
+        {
+            sm.set_priority_speaker(&target_id, false);
+        }
+        if !evaluator
+            .evaluate(target.user_id(), msg.channel_id, &Capability::SHARE_SCREEN)
+            .allowed
+        {
+            sm.set_sharing(&target_id, false);
+            if let Some(hooks) = self.media_hooks.as_ref() {
+                hooks.revoke_video(&target_id, SLOT_SCREEN);
+            }
+        }
+        if !evaluator
+            .evaluate(target.user_id(), msg.channel_id, &Capability::SHARE_CAMERA)
+            .allowed
+            && let Some(hooks) = self.media_hooks.as_ref()
+        {
+            hooks.revoke_video(&target_id, SLOT_CAM);
+        }
+        if let Some(hooks) = self.media_hooks.as_ref() {
+            hooks.refresh_publishers(evaluator);
+        }
         if let Some(voice) = server.deps.voice.as_ref() {
             if prev_channel > 0 && prev_channel != msg.channel_id {
                 voice.leave_channel(&target_id, prev_channel);
             }
             voice.join_channel(&target_id, msg.channel_id);
         }
-        let hidden = sm.presence_hidden(&before);
+        if prev_channel > 0 && prev_channel != msg.channel_id {
+            self.rotate_existing_scope_key_and_fanout(server, evaluator, prev_channel)
+                .await;
+        }
+        self.deliver_destination_key_and_subscriptions(server, evaluator, &target, msg.channel_id)
+            .await;
+
         let ev = UserEvent {
             client_id: target_id.clone(),
             unique_id: target.unique_id(),
@@ -1180,11 +1280,169 @@ impl RolesAdminExtension {
         Ok(())
     }
 
+    /// Rotates `scope`'s chat key ONLY if a key generation already exists
+    /// (never minting keys for unused scopes) and fans out `MSG_CHANNEL_KEY`
+    /// to authorized remaining channel members and subscribers.
+    pub(crate) async fn rotate_existing_scope_key_and_fanout(
+        &self,
+        server: &TcpServer,
+        evaluator: &RoleEvaluator,
+        scope: i64,
+    ) {
+        if scope <= 0 {
+            return;
+        }
+        let Some(chat_keys) = self.chat_keys.as_ref().filter(|k| k.configured()) else {
+            return;
+        };
+        match chat_keys.current(scope).await {
+            Err(ChatKeyError::NoScopeKey) => return,
+            Err(err) => {
+                tracing::warn!(scope, error = %err, "checking scope key before rotation failed");
+                return;
+            }
+            Ok(_) => {}
+        }
+        let new_gen = match chat_keys.rotate(scope).await {
+            Ok((generation, _)) => generation,
+            Err(err) => {
+                tracing::warn!(scope, error = %err, "rotating departed scope key failed");
+                return;
+            }
+        };
+        let Some(sm) = server.deps.state.as_ref() else {
+            return;
+        };
+        let mut recipients = Vec::new();
+        for member in sm.list_clients() {
+            if member.channel_id != scope && !sm.is_subscribed(&member.client_id, scope) {
+                continue;
+            }
+            if let Some(client) = server.client_by_id(&member.client_id)
+                && !client.session_revoked()
+                && !client.is_closed()
+                && evaluator
+                    .evaluate(client.user_id(), scope, &Capability::VIEW_CHANNEL)
+                    .allowed
+            {
+                let pub_key = if !member.e2e_public_key.is_empty() {
+                    member.e2e_public_key
+                } else {
+                    client.x25519()
+                };
+                if !pub_key.is_empty() {
+                    recipients.push((client, pub_key));
+                }
+            }
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(RECONCILE_FANOUT_WORKERS));
+        let mut handles = Vec::with_capacity(recipients.len());
+        for (client, pub_key) in recipients {
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                break;
+            };
+            let keys = Arc::clone(chat_keys);
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                let Ok(sealed) = keys.seal_for(scope, new_gen, &pub_key).await else {
+                    return;
+                };
+                let Ok(frame) = noxa_netproto::encode(MSG_CHANNEL_KEY, &sealed) else {
+                    return;
+                };
+                let Some(_wguard) = client.wmu.lock_timeout(METADATA_WRITE_CEILING).await else {
+                    return;
+                };
+                let _ = client
+                    .write_frame_with_timeout(&frame, METADATA_WRITE_CEILING)
+                    .await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+
+    async fn deliver_destination_key_and_subscriptions(
+        &self,
+        server: &TcpServer,
+        evaluator: &RoleEvaluator,
+        target: &Client,
+        dest_channel: i64,
+    ) {
+        if dest_channel > 0
+            && !target.session_revoked()
+            && evaluator
+                .evaluate(target.user_id(), dest_channel, &Capability::VIEW_CHANNEL)
+                .allowed
+            && let Some(chat_keys) = self.chat_keys.as_ref().filter(|k| k.configured())
+        {
+            let pub_key = server
+                .deps
+                .state
+                .as_ref()
+                .and_then(|sm| sm.get_client(&target.id()))
+                .map(|m| m.e2e_public_key)
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| target.x25519());
+            if !pub_key.is_empty() {
+                match chat_keys.ensure_scope(dest_channel).await {
+                    Ok((generation, _)) => {
+                        if let Ok(sealed) =
+                            chat_keys.seal_for(dest_channel, generation, &pub_key).await
+                        {
+                            let _ = server
+                                .write_metadata_reply(target, MSG_CHANNEL_KEY, &sealed)
+                                .await;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            client_id = %target.id(),
+                            channel_id = dest_channel,
+                            error = %err,
+                            "delivering destination channel key after move failed"
+                        );
+                    }
+                }
+            }
+        }
+        self.send_filtered_subscription_state(server, evaluator, target)
+            .await;
+    }
+
+    async fn send_filtered_subscription_state(
+        &self,
+        server: &TcpServer,
+        evaluator: &RoleEvaluator,
+        target: &Client,
+    ) {
+        let ids: Vec<i64> = server
+            .subscription_set(target)
+            .into_iter()
+            .filter(|&id| {
+                evaluator
+                    .evaluate(target.user_id(), id, &Capability::VIEW_CHANNEL)
+                    .allowed
+            })
+            .collect();
+        let _ = server
+            .write_metadata_reply(
+                target,
+                MSG_SUBSCRIPTION_STATE,
+                &SubscriptionState { channel_ids: ids },
+            )
+            .await;
+    }
+
     async fn leave_member_channel_locked(
         &self,
         server: &TcpServer,
+        evaluator: &RoleEvaluator,
         target: &Client,
         from_channel: i64,
+        hidden: bool,
+        actor_client_id: &str,
     ) -> Result<(), AuthzError> {
         let target_id = target.id();
         let Some(sm) = server.deps.state.as_ref() else {
@@ -1203,11 +1461,6 @@ impl RolesAdminExtension {
         {
             return Err(AuthzError::Unavailable(Some(err.to_string())));
         }
-        if let Some(voice) = server.deps.voice.as_ref()
-            && from_channel > 0
-        {
-            voice.leave_channel(&target_id, from_channel);
-        }
         if let Some(hooks) = self.media_hooks.as_ref() {
             hooks.forget_voice_connecting(&target_id);
             hooks.park_media_seat(&target_id);
@@ -1215,6 +1468,38 @@ impl RolesAdminExtension {
         sm.set_speaking(&target_id, false);
         sm.set_priority_speaker(&target_id, false);
         sm.set_sharing(&target_id, false);
+        self.own_moves.remember_own_channel_move(
+            &target_id,
+            from_channel,
+            0,
+            actor_client_id != target_id,
+        );
+        if let Some(hooks) = self.media_hooks.as_ref() {
+            hooks.refresh_publishers(evaluator);
+        }
+        if from_channel > 0 {
+            if let Some(voice) = server.deps.voice.as_ref() {
+                voice.leave_channel(&target_id, from_channel);
+            }
+            self.rotate_existing_scope_key_and_fanout(server, evaluator, from_channel)
+                .await;
+        }
+        self.send_filtered_subscription_state(server, evaluator, target)
+            .await;
+        let ev = UserEvent {
+            client_id: target_id.clone(),
+            unique_id: target.unique_id(),
+            nickname: target.nickname(),
+            channel_id: 0,
+            from_channel_id: from_channel,
+            by_client_id: actor_client_id.to_string(),
+            ..Default::default()
+        };
+        if hidden {
+            server.broadcast_to_admins(EVENT_USER_MOVED, &ev, &target.unique_id(), Some(evaluator));
+        } else {
+            server.broadcast_event(EVENT_USER_MOVED, &ev);
+        }
         Ok(())
     }
 
@@ -1261,20 +1546,35 @@ impl RolesAdminExtension {
         {
             return Err(AuthzError::RoleForbidden);
         }
-        self.leave_member_channel_locked(server, &target, before.channel_id)
-            .await?;
-        server.broadcast_event(
-            EVENT_KICKED,
-            &KickEvent {
-                client_id: target_id.to_string(),
-                channel_id: before.channel_id,
-                by_client_id: actor_client_id.to_string(),
-                reason: reason.to_string(),
-                from_server: false,
-                ban: false,
-                expires_at: 0,
-            },
-        );
+        let hidden = sm.presence_hidden(&before);
+        self.leave_member_channel_locked(
+            server,
+            evaluator,
+            &target,
+            before.channel_id,
+            hidden,
+            target_id,
+        )
+        .await?;
+        let kick_ev = KickEvent {
+            client_id: target_id.to_string(),
+            channel_id: before.channel_id,
+            by_client_id: actor_client_id.to_string(),
+            reason: reason.to_string(),
+            from_server: false,
+            ban: false,
+            expires_at: 0,
+        };
+        if hidden {
+            server.broadcast_to_admins(
+                EVENT_KICKED,
+                &kick_ev,
+                &target.unique_id(),
+                Some(evaluator),
+            );
+        } else {
+            server.broadcast_event(EVENT_KICKED, &kick_ev);
+        }
         if let Some(audit) = server.deps.audit.as_ref() {
             audit_with_detail(
                 audit,
@@ -1382,16 +1682,23 @@ impl RolesAdminExtension {
             )
             .await;
         }
-        server.broadcast_event(
-            EVENT_MEMBER_VOICE_CHANGED,
-            &MemberVoiceStateEvent {
-                revision: result.revision,
-                client_id: &result.client_id,
-                channel_id: result.channel_id,
-                muted: result.muted,
-                deafened: result.deafened,
-            },
-        );
+        let voice_ev = MemberVoiceStateEvent {
+            revision: result.revision,
+            client_id: &result.client_id,
+            channel_id: result.channel_id,
+            muted: result.muted,
+            deafened: result.deafened,
+        };
+        if sm.presence_hidden(&before) {
+            server.broadcast_to_admins(
+                EVENT_MEMBER_VOICE_CHANGED,
+                &voice_ev,
+                &target.unique_id(),
+                Some(evaluator),
+            );
+        } else {
+            server.broadcast_event(EVENT_MEMBER_VOICE_CHANGED, &voice_ev);
+        }
         Ok(result)
     }
 
@@ -1453,10 +1760,9 @@ impl RolesAdminExtension {
         let (pending, rotated) = self
             .remove_role_session(server, &target, &event, evaluator)
             .await;
-        if let Some(scope) = rotated
-            && let Some(sealer) = server.deps.chat_key_sealer.as_ref()
-        {
-            sealer.rotate_scope_key(scope).await;
+        if let Some(scope) = rotated {
+            self.rotate_existing_scope_key_and_fanout(server, evaluator, scope)
+                .await;
         }
         if let Some(audit) = server.deps.audit.as_ref() {
             audit_with_detail(
@@ -1583,13 +1889,14 @@ impl RolesAdminExtension {
         }
 
         for channel_id in recordings {
-            let stop_res = if let Some(hooks) = self.media_hooks.as_ref() {
-                hooks.stop_recording(channel_id)
-            } else if let Some(rec) = server.deps.recorder.as_ref() {
-                rec.stop(channel_id).map_err(|e| e.to_string())
-            } else {
-                Err("recorder unavailable".to_string())
-            };
+            let stop_res = self
+                .media_hooks
+                .as_ref()
+                .and_then(|hooks| hooks.stop_recording(channel_id))
+                .unwrap_or_else(|| match server.deps.recorder.as_ref() {
+                    Some(rec) => rec.stop(channel_id).map_err(|e| e.to_string()),
+                    None => Err("recorder unavailable".to_string()),
+                });
             match stop_res {
                 Ok(()) => self.recordings.clear_channel(channel_id),
                 Err(msg) if msg.contains("not recording") => {
@@ -1603,9 +1910,8 @@ impl RolesAdminExtension {
         }
 
         for &scope in &out.rotated_scopes {
-            if let Some(sealer) = server.deps.chat_key_sealer.as_ref() {
-                sealer.rotate_scope_key(scope).await;
-            }
+            self.rotate_existing_scope_key_and_fanout(server, evaluator, scope)
+                .await;
         }
 
         let action = if out.saved { "ban" } else { "ban_unconfirmed" };
@@ -1662,12 +1968,15 @@ impl RolesAdminExtension {
             .unwrap_or(false);
 
         let removal_failed = if let Some(ch_backend) = server.deps.channels.as_ref() {
-            tokio::time::timeout(
+            match tokio::time::timeout(
                 SESSION_REMOVAL_TIMEOUT,
                 ch_backend.remove_client(&target_id),
             )
             .await
-            .map_or(true, |r| r.is_err())
+            {
+                Ok(Ok(_)) | Ok(Err(BackendError::NotFound)) => false,
+                Ok(Err(_)) | Err(_) => true,
+            }
         } else if let Some(sm) = server.deps.state.as_ref() {
             let _ = sm.remove_client(&target_id);
             false
