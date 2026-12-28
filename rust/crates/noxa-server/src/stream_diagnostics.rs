@@ -314,8 +314,7 @@ pub fn enrich_stream_operator_snapshot(
             continue;
         };
         if (!id_filter.is_empty() && publication.publisher_id != id_filter)
-            || (!nickname_filter.is_empty()
-                && !member.nickname.eq_ignore_ascii_case(nickname_filter))
+            || (!nickname_filter.is_empty() && !unicode_case_eq(&member.nickname, nickname_filter))
         {
             continue;
         }
@@ -726,6 +725,18 @@ fn encode_json_ok<T: Serialize>(value: &T) -> DiagnosticHttpResponse {
         Ok(bytes) => DiagnosticHttpResponse::json_bytes(bytes),
         Err(_) => DiagnosticHttpResponse::error(503, "diagnostics encoding failed"),
     }
+}
+
+/// Unicode case-insensitive string equality compatible with Go's
+/// `strings.EqualFold` for diagnostic nickname filters.
+pub(crate) fn unicode_case_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.to_lowercase() == b.to_lowercase()
 }
 
 /// Helper alias re-exported for callers inspecting route/timing responses.

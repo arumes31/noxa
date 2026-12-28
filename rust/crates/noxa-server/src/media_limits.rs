@@ -106,21 +106,15 @@ impl MediaLimitsCommitter for WebRtcMediaLimitsCommitter {
                                 "context canceled".to_owned(),
                             ));
                         }
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(noxa_webrtc::PeerError::Other(
-                                "context deadline exceeded".to_owned(),
-                            ));
-                        }
-                        match done_rx.recv_timeout(remaining) {
+                        // Bounded async persistence below is the single
+                        // deadline authority; wait for its final outcome (or
+                        // sender disconnect on cancellation) so a confirmed
+                        // persistence success is never discarded by a second
+                        // timeout here.
+                        match done_rx.recv() {
                             Ok(Ok(())) => Ok(()),
                             Ok(Err(msg)) => Err(noxa_webrtc::PeerError::Other(msg)),
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                Err(noxa_webrtc::PeerError::Other(
-                                    "context deadline exceeded".to_owned(),
-                                ))
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            Err(_) => {
                                 Err(noxa_webrtc::PeerError::Other("context canceled".to_owned()))
                             }
                         }
@@ -161,6 +155,7 @@ pub enum MediaLimitsError {
     Unavailable(String),
     RevisionExhausted,
     SaveFailed(String),
+    Role(AuthzError),
 }
 
 impl std::fmt::Display for MediaLimitsError {
@@ -170,6 +165,7 @@ impl std::fmt::Display for MediaLimitsError {
             Self::Unavailable(msg) => f.write_str(msg),
             Self::RevisionExhausted => f.write_str("media limit revision exhausted"),
             Self::SaveFailed(msg) => f.write_str(msg),
+            Self::Role(err) => write!(f, "{err}"),
         }
     }
 }
@@ -179,6 +175,7 @@ impl std::error::Error for MediaLimitsError {}
 #[derive(Debug, Default)]
 struct ClientDeliveryState {
     ready: bool,
+    delivered: u64,
     pending: u64,
     timer_generation: u64,
     timer_abort: Option<AbortHandle>,
@@ -308,6 +305,18 @@ impl MediaLimitsManager {
         actor: &str,
         limits: MediaLimits,
     ) -> Result<MediaLimitsChanged, MediaLimitsError> {
+        self.save_media_limits_inner(server, committer, None, actor, limits)
+            .await
+    }
+
+    async fn save_media_limits_inner(
+        &self,
+        server: &TcpServer,
+        committer: Option<&Arc<dyn MediaLimitsCommitter>>,
+        client: Option<&Client>,
+        actor: &str,
+        limits: MediaLimits,
+    ) -> Result<MediaLimitsChanged, MediaLimitsError> {
         if !limits.valid() {
             return Err(MediaLimitsError::Invalid);
         }
@@ -330,6 +339,12 @@ impl MediaLimitsManager {
                 "timed out waiting for config save lock".to_string(),
             ));
         };
+        if let Some(client) = client {
+            let _action = client.lock_role_action().await;
+            server
+                .require_role_access(client, 0, &Capability::MANAGE_SERVER)
+                .map_err(MediaLimitsError::Role)?;
+        }
         let current = self.snapshot(server);
         if current.limits != limits && current.revision == u64::MAX {
             return Err(MediaLimitsError::RevisionExhausted);
@@ -422,7 +437,7 @@ impl MediaLimitsManager {
             return server.send_role_error(client, origin, err).await;
         }
         match self
-            .save_media_limits(server, committer, &client.unique_id(), limits)
+            .save_media_limits_inner(server, committer, Some(client), &client.unique_id(), limits)
             .await
         {
             Ok(result) => {
@@ -434,6 +449,7 @@ impl MediaLimitsManager {
                     .write_committed_reply(client, MSG_MEDIA_LIMITS_SAVED, &saved)
                     .await
             }
+            Err(MediaLimitsError::Role(err)) => server.send_role_error(client, origin, err).await,
             Err(MediaLimitsError::Invalid) => {
                 server
                     .send_error_for(client, origin, ERR_CODE_MALFORMED, "invalid media limits")
@@ -554,6 +570,9 @@ impl MediaLimitsManager {
         if !entry.ready {
             return false;
         }
+        if revision <= entry.delivered {
+            return false;
+        }
         entry.pending = entry.pending.max(revision);
         if entry.timer_abort.is_none() {
             entry.timer_generation = entry.timer_generation.wrapping_add(1);
@@ -593,6 +612,7 @@ impl MediaLimitsManager {
         let Some(entry) = map.get_mut(client_id) else {
             return;
         };
+        entry.delivered = entry.delivered.max(revision);
         if revision < entry.pending {
             return;
         }

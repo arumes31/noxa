@@ -258,6 +258,7 @@ struct ClientMutable {
     authed: bool,
     revoked: bool,
     disconnect_cleaned: bool,
+    extension_disconnect_cleaned: bool,
     bot: bool,
     authorization_model: String,
     rules_pending: bool,
@@ -366,6 +367,7 @@ impl Client {
                 authed: false,
                 revoked: false,
                 disconnect_cleaned: false,
+                extension_disconnect_cleaned: false,
                 bot: false,
                 authorization_model: String::new(),
                 rules_pending: false,
@@ -480,6 +482,19 @@ impl Client {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .disconnect_cleaned = true;
+    }
+
+    /// Claims one-shot extension disconnect cleanup for an authenticated
+    /// session so extension-owned peers and private calls are still torn down
+    /// when moderation removal already marked core disconnect cleanup complete.
+    #[must_use]
+    pub fn claim_extension_disconnect_cleanup(&self) -> bool {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if !st.authed || st.extension_disconnect_cleaned {
+            return false;
+        }
+        st.extension_disconnect_cleaned = true;
+        true
     }
 
     pub fn set_identity(&self, unique_id: &str, nickname: &str, user_id: i64, bot: bool) {
@@ -1890,6 +1905,15 @@ impl TcpServer {
         authority.evaluator()
     }
 
+    pub(crate) fn try_role_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        let authority: &Arc<dyn RoleAuthorityBackend> = self
+            .deps
+            .authority
+            .as_ref()
+            .ok_or(AuthzError::Unavailable(None))?;
+        authority.try_evaluator()
+    }
+
     pub(crate) fn require_role_session(
         &self,
         client: &Client,
@@ -3066,8 +3090,16 @@ impl TcpServer {
             relay.remove(&cid);
         }
         if !client.needs_disconnect_cleanup() {
-            // Preserve any resume token intentionally parked by the first
-            // cleanup pass; unauthenticated sessions never held one.
+            // Core cleanup already ran (for example during moderation kick/ban)
+            // or the session never authenticated. Still run extension teardown
+            // once for authenticated sessions so extension-owned voice peers
+            // and private-call participation do not leak, while preserving any
+            // parked resume token.
+            if client.claim_extension_disconnect_cleanup()
+                && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+            {
+                ext.on_disconnect(self, client).await;
+            }
             return;
         }
         if self.deps.authority.is_some()
@@ -3152,13 +3184,20 @@ impl TcpServer {
         }
 
         if already_cleaned {
+            if client.claim_extension_disconnect_cleanup()
+                && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+            {
+                ext.on_disconnect(self, client).await;
+            }
             return;
         }
         // Run extension disconnect cleanup strictly BEFORE publishing the
         // parked resume entry (and before `transport.rs` signals `mark_gone`)
         // so `claim_resume` can never reuse `cid` while stale cleanup is still
         // tearing down the old WebRTC peer, media seat, or private call.
-        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+        if client.claim_extension_disconnect_cleanup()
+            && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+        {
             ext.on_disconnect(self, client).await;
         }
 
@@ -3303,6 +3342,9 @@ impl TcpServer {
 
         if let Some(rec) = self.deps.recorder.as_ref() {
             let _ = rec.close();
+        }
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.on_shutdown();
         }
         let audit_budget = deadline.saturating_duration_since(Instant::now());
         self.drain_shield_audits(audit_budget).await;

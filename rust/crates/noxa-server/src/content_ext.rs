@@ -463,4 +463,22 @@ impl ExtensionDispatcher for CompositeExtensionDispatcher {
             ext.release_media_seat(client_id);
         }
     }
+
+    async fn on_conversation_member_removed(
+        &self,
+        server: &Arc<TcpServer>,
+        conversation_id: &str,
+        unique_id: &str,
+    ) {
+        for ext in &self.extensions {
+            ext.on_conversation_member_removed(server, conversation_id, unique_id)
+                .await;
+        }
+    }
+
+    fn on_shutdown(&self) {
+        for ext in &self.extensions {
+            ext.on_shutdown();
+        }
+    }
 }

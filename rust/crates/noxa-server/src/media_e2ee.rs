@@ -184,6 +184,8 @@ pub struct MediaSeatId {
 struct MediaSeatsInner {
     by_channel: HashMap<i64, HashMap<String, MediaSeatId>>,
     by_client: HashMap<String, i64>,
+    tokens: HashMap<String, u64>,
+    next_token: u64,
 }
 
 impl MediaSeatsInner {
@@ -209,6 +211,7 @@ impl MediaSeatsInner {
     }
 
     fn remove_locked(&mut self, client: &str) {
+        self.tokens.remove(client);
         let Some(ch) = self.by_client.remove(client) else {
             return;
         };
@@ -220,13 +223,17 @@ impl MediaSeatsInner {
         }
     }
 
-    fn put_locked(&mut self, ch: i64, client: String, id: MediaSeatId) {
+    fn put_locked(&mut self, ch: i64, client: String, id: MediaSeatId) -> u64 {
         self.remove_locked(&client);
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        let token = self.next_token;
         self.by_channel
             .entry(ch)
             .or_default()
             .insert(client.clone(), id);
-        self.by_client.insert(client, ch);
+        self.by_client.insert(client.clone(), ch);
+        self.tokens.insert(client, token);
+        token
     }
 
     fn take_locked(
@@ -260,11 +267,12 @@ impl MediaSeatsInner {
         for c in &replaced {
             self.remove_locked(c);
         }
-        self.put_locked(ch, client.to_string(), id.clone());
+        let token = self.put_locked(ch, client.to_string(), id.clone());
         let plan = SeatUndoPlan::Restore {
             client: client.to_string(),
             taken_channel: ch,
             previous_channel: prev,
+            token,
             id,
         };
         Some((plan, replaced))
@@ -278,6 +286,7 @@ enum SeatUndoPlan {
         client: String,
         taken_channel: i64,
         previous_channel: Option<i64>,
+        token: u64,
         id: MediaSeatId,
     },
 }
@@ -309,15 +318,18 @@ impl SeatUndo {
             client,
             taken_channel,
             previous_channel,
+            token,
             id,
         } = self.plan
         else {
             return;
         };
         let mut inner = seats.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.by_client.get(&client).copied() == Some(taken_channel) {
+        if inner.by_client.get(&client).copied() == Some(taken_channel)
+            && inner.tokens.get(&client).copied() == Some(token)
+        {
             if let Some(prev) = previous_channel {
-                inner.put_locked(prev, client, id);
+                let _ = inner.put_locked(prev, client, id);
             } else {
                 inner.remove_locked(&client);
             }

@@ -2718,6 +2718,15 @@ impl Router {
         &self.video_previews
     }
 
+    /// Publishes the capture timestamp for a committed screen-share preview so
+    /// `video_publications` advertises a nonzero `preview_at` to viewers.
+    pub fn set_video_preview_timestamp_ms(&self, publisher: &str, slot: &str, captured_ms: i64) {
+        self.watch_mgr
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_preview_timestamp_ms(publisher, slot, captured_ms);
+    }
+
     pub fn source_timing(&self) -> &SourceTimingTable {
         &self.source_timing
     }

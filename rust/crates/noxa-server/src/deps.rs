@@ -1946,6 +1946,12 @@ pub trait RoleAuthorityBackend: Send + Sync {
     /// Returns an immutable snapshot of the current [`RoleEvaluator`].
     fn evaluator(&self) -> Result<RoleEvaluator, AuthzError>;
 
+    /// Non-blocking snapshot for per-packet media gates; returns
+    /// `Err(AuthzError::Busy)` when a policy reload currently holds the lock.
+    fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        self.evaluator()
+    }
+
     /// Refreshes policy if `user_id` changed externally and has no live sessions.
     async fn refresh_if_changed(
         &self,
@@ -1979,6 +1985,11 @@ where
         self.inner.with_policy(&Background, |e| {
             RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
         })
+    }
+
+    fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        self.inner
+            .try_with_policy(|e| RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from))
     }
 
     async fn refresh_if_changed(
@@ -2043,6 +2054,15 @@ impl RoleAuthorityBackend for StaticRoleAuthority {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         RoleEvaluator::new(policy).map_err(AuthzError::from)
+    }
+
+    fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        let guard = match self.policy.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return Err(AuthzError::Busy),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        RoleEvaluator::new(guard.clone()).map_err(AuthzError::from)
     }
 
     async fn refresh_if_changed(
@@ -2155,6 +2175,20 @@ pub trait ExtensionDispatcher: Send + Sync {
     /// Releases a session's encrypted-voice seat (used on disconnect or
     /// moderation removal).
     fn release_media_seat(&self, _client_id: &str) {}
+
+    /// Removes `unique_id` from any active group call bound to `conversation_id`
+    /// after a successful conversation leave, remove, or delete.
+    async fn on_conversation_member_removed(
+        &self,
+        _server: &Arc<TcpServer>,
+        _conversation_id: &str,
+        _unique_id: &str,
+    ) {
+    }
+
+    /// Signals extensions that the server is shutting down so background
+    /// watchers (such as recording capture watchers) can exit promptly.
+    fn on_shutdown(&self) {}
 }
 
 /// Server password verifier callback type.

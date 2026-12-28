@@ -3,6 +3,7 @@
 //! Relay, and Private Calls).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use noxa_authorization::RoleEvaluator;
@@ -67,7 +68,8 @@ impl MediaExtensionBuilder {
             seats: MediaSeats::new(),
             media_limits: MediaLimitsManager::new(),
             recordings: RecordingNoticeManager::new(),
-            voice_state: VoiceState::new(),
+            voice_state: Arc::new(VoiceState::new()),
+            voice_handlers_installed: AtomicBool::new(false),
             relay_state: RelayState::new(),
             private_calls: self.private_calls.unwrap_or_default(),
         })
@@ -86,7 +88,8 @@ pub struct MediaExtension {
     seats: MediaSeats,
     media_limits: MediaLimitsManager,
     recordings: RecordingNoticeManager,
-    voice_state: VoiceState,
+    voice_state: Arc<VoiceState>,
+    voice_handlers_installed: AtomicBool,
     relay_state: RelayState,
     private_calls: PrivateCallsManager,
 }
@@ -124,7 +127,49 @@ impl MediaExtension {
 
     #[must_use]
     pub fn voice_state(&self) -> &VoiceState {
-        &self.voice_state
+        self.voice_state.as_ref()
+    }
+
+    /// Installs the router's `can_talk`, `on_speaking_changed`, and
+    /// `can_publish_video` authorization callbacks on the voice backend
+    /// (`deps.Voice.SetHandlers(s.canTalk, s.onSpeakingChanged)` in `tcp.go`).
+    /// Safe to call at startup and idempotently invoked before accepting any
+    /// WebRTC offer so microphone/video packets never bypass role checks.
+    pub fn install_voice_handlers(&self, server: &Arc<TcpServer>) {
+        let Some(voice) = self.voice.as_ref() else {
+            return;
+        };
+        if self.voice_handlers_installed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let srv_talk = Arc::downgrade(server);
+        let vs_talk = Arc::clone(&self.voice_state);
+        let can_talk: noxa_webrtc::CanTalkFn = Arc::new(move |cid: &str| {
+            srv_talk
+                .upgrade()
+                .is_some_and(|srv| vs_talk.can_talk(&srv, cid))
+        });
+
+        let srv_speak = Arc::downgrade(server);
+        let vs_speak = Arc::clone(&self.voice_state);
+        let voice_weak = Arc::downgrade(voice);
+        let on_speaking: noxa_webrtc::OnSpeakingFn = Arc::new(move |cid: &str, speaking: bool| {
+            if let Some(srv) = srv_speak.upgrade() {
+                let v = voice_weak.upgrade();
+                vs_speak.on_speaking_changed(&srv, v.as_deref(), cid, speaking);
+            }
+        });
+
+        let srv_video = Arc::downgrade(server);
+        let vs_video = Arc::clone(&self.voice_state);
+        let can_video: noxa_webrtc::CanVideoFn = Arc::new(move |cid: &str| {
+            srv_video
+                .upgrade()
+                .is_some_and(|srv| vs_video.can_publish_video(&srv, cid))
+        });
+
+        voice.set_handlers(Some(can_talk), Some(on_speaking));
+        voice.set_video_handlers(Some(can_video));
     }
 
     #[must_use]
@@ -149,6 +194,7 @@ impl MediaExtension {
     ) -> Result<bool, DispatchError> {
         match msg_type {
             MSG_WEBRTC_OFFER => {
+                self.install_voice_handlers(server);
                 handle_webrtc_offer(
                     server,
                     self.voice.as_ref(),
@@ -546,6 +592,27 @@ impl ExtensionDispatcher for MediaExtension {
 
     fn release_media_seat(&self, client_id: &str) {
         self.seats.release(client_id);
+    }
+
+    async fn on_conversation_member_removed(
+        &self,
+        server: &Arc<TcpServer>,
+        conversation_id: &str,
+        unique_id: &str,
+    ) {
+        self.private_calls
+            .remove_conversation_caller(
+                server,
+                self.private_call_store.as_ref(),
+                self.push_hook.as_ref(),
+                conversation_id,
+                unique_id,
+            )
+            .await;
+    }
+
+    fn on_shutdown(&self) {
+        self.recordings.signal_shutdown();
     }
 }
 

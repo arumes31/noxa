@@ -1291,21 +1291,29 @@ async fn audio_state_voice_queue_position_priority_and_connecting() {
     }
     assert!(saw_speaking && saw_whisper);
 
-    // resolve_talk busy-gate caching.
+    // resolve_talk busy-gate caching: reuse ONLY on Busy, clear & deny on Unavailable/closed.
     let mut last: Option<TalkDecision> = None;
     assert!(resolve_talk(&mut last, 1, true, None));
     assert!(resolve_talk(
         &mut last,
         1,
         false,
-        Some(&noxa_authorization::Error::Unavailable(None))
+        Some(&noxa_authorization::Error::Busy)
     ));
     assert!(!resolve_talk(
         &mut last,
         2,
         false,
+        Some(&noxa_authorization::Error::Busy)
+    ));
+    assert!(!resolve_talk(
+        &mut last,
+        1,
+        false,
         Some(&noxa_authorization::Error::Unavailable(None))
     ));
+    assert!(last.is_none());
+    assert!(resolve_talk(&mut last, 1, true, None));
     assert!(!resolve_talk(
         &mut last,
         1,
@@ -4539,4 +4547,557 @@ async fn cr_finding6_webrtc_media_limits_committer_bounds_persist_by_deadline_on
         .await
         .expect("subsequent commit after timeout must succeed");
     assert_eq!(engine.video_bounds(), target_bounds);
+}
+
+#[tokio::test]
+async fn cr_gh_major1_kick_ban_runs_extension_disconnect_cleanup() {
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Lobby"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let voice = MockVoice::new();
+    let call_store = MemCallStore::new();
+    let auth = MapAuthBackend::new(vec![
+        (1, "uid-alice", "Alice", "pw"),
+        (2, "uid-bob", "Bob", "pw"),
+    ]);
+    let authority = Arc::new(StaticRoleAuthority::new(full_role_policy(1, 2, 3)));
+    let mut builder = MediaExtension::builder();
+    builder.voice = Some(Arc::clone(&voice) as Arc<dyn MediaVoiceBackend>);
+    builder.private_call_store = Some(Arc::clone(&call_store) as Arc<dyn PrivateCallStore>);
+    let ext = builder.build();
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc.clone()),
+            authority: Some(authority),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+
+    let (alice, mut alice_cli, _, h_a) =
+        login_external_client(&server, &state, "Alice", "pw", 1).await;
+    let (_bob, _bob_cli, _, h_b) = login_external_client(&server, &state, "Bob", "pw", 1).await;
+    let alice_id = alice.id();
+
+    let start_frame = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "start".to_string(),
+            target: "uid-bob".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut alice_cli, &start_frame)
+        .await
+        .unwrap();
+    let start_reply: CallResult = loop {
+        let f = read_next_frame(&mut alice_cli).await;
+        assert_ne!(
+            f.msg_type,
+            MSG_ERROR.raw(),
+            "unexpected error on start: {:?}",
+            decode::<WireError>(Some(&f))
+        );
+        if f.msg_type == noxa_netproto::MSG_CALL_RESULT.raw() {
+            break decode(Some(&f)).unwrap();
+        }
+    };
+    let call_id = start_reply.call.unwrap().id;
+    assert_eq!(
+        ext.private_calls()
+            .live_call(&call_id)
+            .await
+            .unwrap()
+            .ended_at,
+        0
+    );
+
+    // Simulate moderation kick/ban marking core disconnect cleanup complete
+    // before the transport tear-down reaches `server.on_disconnect(&alice)`.
+    alice.revoke_session();
+    alice.mark_disconnect_cleaned();
+    server.on_disconnect(&alice).await;
+
+    assert!(
+        voice
+            .st
+            .lock()
+            .unwrap()
+            .closed_peers
+            .iter()
+            .any(|p| p == &alice_id),
+        "extension disconnect cleanup must close the extension-owned voice peer after kick/ban"
+    );
+    let after = ext.private_calls().live_call(&call_id).await.unwrap();
+    assert_ne!(
+        after.ended_at, 0,
+        "extension disconnect cleanup must terminate the kicked user's active private call"
+    );
+
+    let prev_closes = voice.st.lock().unwrap().closed_peers.len();
+    server.on_disconnect(&alice).await;
+    assert_eq!(voice.st.lock().unwrap().closed_peers.len(), prev_closes);
+
+    h_a.abort();
+    h_b.abort();
+}
+
+#[tokio::test]
+async fn cr_gh_major2_router_can_talk_gate_rejects_packets_without_speak() {
+    use noxa_server::WebRtcMediaVoiceBackend;
+    use noxa_webrtc::{MediaWriteError, RtpHeader, RtpPacket, SLOT_MIC, TrackReader, TrackWriter};
+
+    struct OnePacketTrack {
+        sent: std::sync::atomic::AtomicBool,
+    }
+    impl TrackReader for OnePacketTrack {
+        fn read_rtp(&self) -> Option<RtpPacket> {
+            if self.sent.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return None;
+            }
+            Some(RtpPacket {
+                header: RtpHeader {
+                    version: 2,
+                    payload_type: 111,
+                    sequence_number: 1,
+                    timestamp: 960,
+                    ssrc: 12345,
+                    ..Default::default()
+                },
+                payload: vec![0xF8, 0xFF, 0xFE],
+                padding_size: 0,
+            })
+        }
+        fn track_id(&self) -> &str {
+            "mic-1"
+        }
+    }
+    struct CountWriter {
+        packets: Mutex<usize>,
+    }
+    impl TrackWriter for CountWriter {
+        fn write_rtp(&self, _pkt: &RtpPacket) -> Result<(), MediaWriteError> {
+            *self.packets.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    let engine = noxa_webrtc::Engine::new_with_network(
+        &[],
+        false,
+        noxa_webrtc::NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("engine");
+    let router = noxa_webrtc::Router::new();
+    let voice = noxa_webrtc::Voice::new(Arc::clone(&engine), Arc::clone(&router));
+    let voice_backend = Arc::new(WebRtcMediaVoiceBackend::new(Arc::clone(&voice)));
+
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Voice"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    // Role policy: @everyone has CONNECT only (NO SPEAK); user 1 (owner) has SPEAK.
+    let auth = MapAuthBackend::new(vec![
+        (1, "uid-owner", "Owner", "pw"),
+        (42, "uid-nospeak", "NoSpeak", "pw"),
+        (43, "uid-listener", "Listener", "pw"),
+    ]);
+    // Role policy: channel 1 exists, @everyone has VIEW_CHANNEL + CONNECT (NO SPEAK), user 1 (owner) has SPEAK.
+    let mut policy = full_role_policy(1, 2, 42);
+    policy.roles[0]
+        .permissions
+        .retain(|c| c != &Capability::SPEAK);
+    let authority = Arc::new(StaticRoleAuthority::new(policy));
+    let mut builder = MediaExtension::builder();
+    builder.voice = Some(Arc::clone(&voice_backend) as Arc<dyn MediaVoiceBackend>);
+    let ext = builder.build();
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc.clone()),
+            authority: Some(authority),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+    ext.install_voice_handlers(&server);
+
+    let (muted_role, _r1, _, h1) = login_external_client(&server, &state, "NoSpeak", "pw", 1).await;
+    let (speaker, _r2, _, h2) = login_external_client(&server, &state, "Owner", "pw", 1).await;
+    let (listener, _r3, _, h3) = login_external_client(&server, &state, "Listener", "pw", 1).await;
+    let nospeak_id = muted_role.id();
+    let owner_id = speaker.id();
+    let listener_id = listener.id();
+
+    assert!(
+        !ext.voice_state().can_talk(&server, &nospeak_id),
+        "NoSpeak must fail can_talk"
+    );
+    assert!(
+        ext.voice_state().can_talk(&server, &owner_id),
+        "Owner must pass can_talk"
+    );
+
+    router.join_channel(1, &nospeak_id);
+    router.join_channel(1, &owner_id);
+    router.join_channel(1, &listener_id);
+    router.join_channel(1, "tap-1");
+    let out_writer = Arc::new(CountWriter {
+        packets: Mutex::new(0),
+    });
+    router.add_output("tap-1", Arc::clone(&out_writer) as Arc<dyn TrackWriter>);
+
+    let t1 = OnePacketTrack {
+        sent: std::sync::atomic::AtomicBool::new(false),
+    };
+    router.read_loop(&nospeak_id, SLOT_MIC, &t1, 0);
+    assert_eq!(
+        *out_writer.packets.lock().unwrap(),
+        0,
+        "client without Capability::SPEAK must have microphone packets rejected by router"
+    );
+
+    let t2 = OnePacketTrack {
+        sent: std::sync::atomic::AtomicBool::new(false),
+    };
+    router.read_loop(&owner_id, SLOT_MIC, &t2, 0);
+    assert_eq!(
+        *out_writer.packets.lock().unwrap(),
+        1,
+        "client with Capability::SPEAK must have microphone packets forwarded"
+    );
+
+    h1.abort();
+    h2.abort();
+    h3.abort();
+}
+
+#[tokio::test]
+async fn cr_gh_major6_conversation_remove_ends_group_call_and_rejects_signal() {
+    use noxa_netproto::{ConversationRequest, ConversationResult, MSG_CONVERSATION_REQUEST};
+    use noxa_server::{
+        ChatContentExtension, CompositeExtensionDispatcher, ContentStoreError, ConversationStore,
+    };
+
+    struct MemConvStore {
+        members: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl ConversationStore for MemConvStore {
+        async fn create_conversation(
+            &self,
+            _uid: &str,
+            _name: &str,
+        ) -> Result<Conversation, ContentStoreError> {
+            Err(ContentStoreError::Unavailable("unused".into()))
+        }
+        async fn change_conversation(
+            &self,
+            _uid: &str,
+            req: &ConversationRequest,
+        ) -> Result<(Vec<String>, bool), ContentStoreError> {
+            let mut mems = self.members.lock().unwrap();
+            let prev = mems.clone();
+            if req.action == "remove" {
+                mems.retain(|m| m != &req.target);
+            }
+            Ok((prev, false))
+        }
+        async fn send_conversation(
+            &self,
+            _uid: &str,
+            _req: &ConversationRequest,
+        ) -> Result<(i64, Vec<String>), ContentStoreError> {
+            Err(ContentStoreError::Unavailable("unused".into()))
+        }
+        async fn mark_conversation_read(
+            &self,
+            _uid: &str,
+            _id: &str,
+            _message_id: i64,
+        ) -> Result<(), ContentStoreError> {
+            Ok(())
+        }
+        async fn read_conversations(
+            &self,
+            _uid: &str,
+            _req: &ConversationRequest,
+        ) -> Result<ConversationResult, ContentStoreError> {
+            Ok(ConversationResult::default())
+        }
+    }
+
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Lobby"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let group_id = new_uuid_v4().unwrap();
+    let call_store = MemCallStore::new();
+    call_store.groups.lock().unwrap().insert(
+        group_id.clone(),
+        Conversation {
+            id: group_id.clone(),
+            members: vec![
+                ConversationMember {
+                    unique_id: "uid-alice".to_string(),
+                    ..Default::default()
+                },
+                ConversationMember {
+                    unique_id: "uid-bob".to_string(),
+                    ..Default::default()
+                },
+                ConversationMember {
+                    unique_id: "uid-carol".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    let auth = MapAuthBackend::new(vec![
+        (1, "uid-alice", "Alice", "pw"),
+        (2, "uid-bob", "Bob", "pw"),
+        (3, "uid-carol", "Carol", "pw"),
+    ]);
+    let authority = Arc::new(StaticRoleAuthority::new(full_role_policy(1, 2, 3)));
+    let mut media_builder = MediaExtension::builder();
+    media_builder.private_call_store = Some(Arc::clone(&call_store) as Arc<dyn PrivateCallStore>);
+    let media_ext = media_builder.build();
+
+    let mut content_ext = ChatContentExtension::new();
+    content_ext.conversation_store = Some(Arc::new(MemConvStore {
+        members: Mutex::new(vec![
+            "uid-alice".to_string(),
+            "uid-bob".to_string(),
+            "uid-carol".to_string(),
+        ]),
+    }));
+    let composite = Arc::new(CompositeExtensionDispatcher::new(vec![
+        Arc::new(content_ext) as Arc<dyn ExtensionDispatcher>,
+        Arc::clone(&media_ext) as Arc<dyn ExtensionDispatcher>,
+    ]));
+
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc.clone()),
+            authority: Some(authority),
+            extension_dispatcher: Some(Arc::clone(&composite) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+
+    let (_alice, mut alice_cli, _, h_a) =
+        login_external_client(&server, &state, "Alice", "pw", 1).await;
+    let (_bob, mut bob_cli, _, h_b) = login_external_client(&server, &state, "Bob", "pw", 1).await;
+    let (_carol, _carol_cli, _, h_c) =
+        login_external_client(&server, &state, "Carol", "pw", 1).await;
+
+    let start = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "start".to_string(),
+            conversation_id: group_id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut alice_cli, &start)
+        .await
+        .unwrap();
+    let started: CallResult = loop {
+        let f = read_next_frame(&mut alice_cli).await;
+        assert_ne!(
+            f.msg_type,
+            MSG_ERROR.raw(),
+            "unexpected error on group call start: {:?}",
+            decode::<WireError>(Some(&f))
+        );
+        if f.msg_type == noxa_netproto::MSG_CALL_RESULT.raw() {
+            break decode(Some(&f)).unwrap();
+        }
+    };
+    let call_id = started.call.unwrap().id;
+
+    let accept = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "accept".to_string(),
+            id: call_id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut bob_cli, &accept)
+        .await
+        .unwrap();
+    loop {
+        let f = read_next_frame(&mut bob_cli).await;
+        if f.msg_type == noxa_netproto::MSG_CALL_RESULT.raw() {
+            break;
+        }
+    }
+
+    let remove = encode(
+        MSG_CONVERSATION_REQUEST,
+        &ConversationRequest {
+            action: "remove".to_string(),
+            id: group_id.clone(),
+            target: "uid-bob".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut alice_cli, &remove)
+        .await
+        .unwrap();
+    loop {
+        let f = read_next_frame(&mut alice_cli).await;
+        assert_ne!(
+            f.msg_type,
+            MSG_ERROR.raw(),
+            "unexpected error on conversation remove: {:?}",
+            decode::<WireError>(Some(&f))
+        );
+        if f.msg_type == noxa_netproto::MSG_CONVERSATION_RESULT.raw() {
+            break;
+        }
+    }
+
+    let sig = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "signal".to_string(),
+            id: call_id.clone(),
+            target: "uid-alice".to_string(),
+            signal: STANDARD.encode(b"encrypted-offer"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut bob_cli, &sig)
+        .await
+        .unwrap();
+    let reply = loop {
+        let f = read_next_frame(&mut bob_cli).await;
+        if f.msg_type == MSG_ERROR.raw() || f.msg_type == noxa_netproto::MSG_CALL_RESULT.raw() {
+            break f;
+        }
+    };
+    assert_eq!(
+        reply.msg_type,
+        MSG_ERROR.raw(),
+        "removed conversation member must have subsequent group-call signals rejected"
+    );
+
+    h_a.abort();
+    h_b.abort();
+    h_c.abort();
+}
+
+#[tokio::test]
+async fn cr_gh_minors_seat_undo_token_unicode_filter_delivered_rev_and_shutdown_hook() {
+    let seats = MediaSeats::new();
+    let id = MediaSeatId {
+        principal: "u1".to_string(),
+        device: "d1".to_string(),
+    };
+    let (old_undo, _) = seats.take(1, "c1", id.clone(), 64, None).unwrap();
+    let (_move_undo, _) = seats.take(2, "c1", id.clone(), 64, None).unwrap();
+    let (_back_undo, _) = seats.take(1, "c1", id.clone(), 64, None).unwrap();
+    old_undo.undo();
+    assert_eq!(
+        seats.seat("c1"),
+        1,
+        "stale undo from an earlier reservation in channel 1 must not drop the newer reservation"
+    );
+
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Lobby"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let audit = MemAudit::new();
+    let voice = MockVoice::new();
+    let auth = MapAuthBackend::new(vec![(10, "uid-ml", "Älice", "pw")]);
+    let mut builder = MediaExtension::builder();
+    builder.voice = Some(Arc::clone(&voice) as Arc<dyn MediaVoiceBackend>);
+    let ext = builder.build();
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc.clone()),
+            audit: Some(Arc::clone(&audit) as Arc<dyn AuditStore>),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+    let (cli, _r, _, h) = login_external_client(&server, &state, "Älice", "pw", 1).await;
+    let cid = cli.id();
+    ext.media_limits().mark_ready(&cid, true);
+    ext.media_limits().complete_delivery(&cid, 3);
+    assert!(
+        !ext.media_limits()
+            .begin_delivery(&cli, 3, Duration::from_secs(5)),
+        "duplicate already-acknowledged revision must not re-arm delivery timer"
+    );
+    assert!(
+        ext.media_limits()
+            .begin_delivery(&cli, 4, Duration::from_secs(5)),
+        "newer revision must still arm delivery"
+    );
+
+    voice.st.lock().unwrap().operator_diag = Some(VideoOperatorDiagnostics {
+        sampled_at: 1,
+        publications: vec![VideoOperatorPublication {
+            publisher_id: cid.clone(),
+            channel_id: 1,
+            slot: SLOT_SCREEN.to_string(),
+            generation: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let resp = handle_stream_operator_diagnostics_http(
+        &server,
+        Some(voice.as_ref()),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "GET",
+        "nickname=%C3%A4lice",
+        &HashMap::new(),
+    );
+    assert_eq!(resp.status, 200);
+    let body_text = String::from_utf8(resp.body).unwrap();
+    assert!(
+        body_text.contains("Älice"),
+        "Unicode case-insensitive nickname filter must match Älice against %C3%A4lice: {body_text}"
+    );
+
+    let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+    ext.recordings()
+        .start_notice(&server, 1, "uid-ml".to_string(), Some(rx))
+        .await;
+    server.shutdown(Duration::from_secs(1)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        audit
+            .list()
+            .iter()
+            .any(|(_, action, ..)| action == "recording_cleanup_incomplete"),
+        "TcpServer::shutdown must signal RecordingNoticeManager shutdown and emit recording_cleanup_incomplete audit"
+    );
+    h.abort();
 }

@@ -29,9 +29,10 @@ use noxa_netproto::{
 };
 use noxa_state::Client as StateClient;
 use noxa_webrtc::{
-    LocalCandidateCallback, PeerError, PublisherAccess, PublisherGuardFn, SLOT_SCREEN,
-    StreamRouteDiagnostics, StreamRouteRequest, StreamTimingDiagnostics, StreamTimingRequest,
-    VideoPublication, Voice as WebRtcVoice, native_peer_id, now_time,
+    CanTalkFn, CanVideoFn, LocalCandidateCallback, OnSpeakingFn, PeerError, PublisherAccess,
+    PublisherGuardFn, SLOT_SCREEN, StreamRouteDiagnostics, StreamRouteRequest,
+    StreamTimingDiagnostics, StreamTimingRequest, VideoPublication, Voice as WebRtcVoice,
+    native_peer_id, now_time, unix_milli,
 };
 use serde::Serialize;
 
@@ -215,6 +216,10 @@ pub trait MediaVoiceBackend: Send + Sync {
     ) -> Result<(), String>;
 
     fn set_publisher_guard(&self, guard: Option<PublisherGuardFn>);
+
+    fn set_handlers(&self, _can_talk: Option<CanTalkFn>, _on_speaking: Option<OnSpeakingFn>) {}
+
+    fn set_video_handlers(&self, _can_video: Option<CanVideoFn>) {}
 
     fn close_peer(&self, client_id: &str);
 
@@ -509,6 +514,14 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
         self.voice.router().set_publisher_guard(guard);
     }
 
+    fn set_handlers(&self, can_talk: Option<CanTalkFn>, on_speaking: Option<OnSpeakingFn>) {
+        self.voice.set_handlers(can_talk, on_speaking);
+    }
+
+    fn set_video_handlers(&self, can_video: Option<CanVideoFn>) {
+        self.voice.set_video_handlers(can_video);
+    }
+
     fn close_peer(&self, client_id: &str) {
         self.voice.close_peer(client_id);
     }
@@ -686,15 +699,22 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
             pubs.iter()
                 .any(|item| item.publisher_id == p && item.slot == s && item.generation == g)
         };
-        let cache = self
-            .voice
+        let now = now_time();
+        {
+            let cache = self
+                .voice
+                .router()
+                .video_previews()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache
+                .set_video_preview(publisher, slot, generation, jpeg, now, active)
+                .map_err(|e| e.to_string())?;
+        }
+        self.voice
             .router()
-            .video_previews()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache
-            .set_video_preview(publisher, slot, generation, jpeg, now_time(), active)
-            .map_err(|e| e.to_string())
+            .set_video_preview_timestamp_ms(publisher, slot, unix_milli(now));
+        Ok(())
     }
 
     fn video_preview(
@@ -1031,7 +1051,7 @@ pub fn resolve_talk(
             });
             allowed
         }
-        Some(AuthzError::Unavailable(_)) => {
+        Some(AuthzError::Busy) => {
             last.is_some_and(|prev| prev.channel_id == channel_id && prev.allowed)
         }
         Some(_) => {
@@ -1265,7 +1285,7 @@ impl VoiceState {
         {
             return false;
         }
-        let eval_res = server.role_evaluator();
+        let eval_res = server.try_role_evaluator();
         let (allowed, err) = match &eval_res {
             Ok(e) => (
                 e.evaluate(client.user_id(), member.channel_id, &Capability::SPEAK)
@@ -1300,7 +1320,7 @@ impl VoiceState {
         if channel_id <= 0 || client.rules_blocked() || client.session_revoked() {
             return false;
         }
-        let eval_res = server.role_evaluator();
+        let eval_res = server.try_role_evaluator();
         let (allowed, err) = match &eval_res {
             Ok(e) => (
                 e.evaluate(client.user_id(), channel_id, &Capability::SHARE_CAMERA)
@@ -1671,7 +1691,9 @@ pub fn handle_voice_diagnostics_http(
         let Some(diag) = voice_state.voice_diagnostics(server, voice, &client) else {
             continue;
         };
-        if !nickname_filter.is_empty() && !diag.nickname.eq_ignore_ascii_case(nickname_filter) {
+        if !nickname_filter.is_empty()
+            && !crate::stream_diagnostics::unicode_case_eq(&diag.nickname, nickname_filter)
+        {
             continue;
         }
         if results.len() == MAX_VOICE_DIAGNOSTICS_CLIENTS {
@@ -2767,6 +2789,23 @@ pub async fn handle_recording_control(
                     }
                 }
             };
+            // Re-verify recording authorization and session validity after the
+            // async recorder start finishes so a revocation racing start never
+            // leaves an unauthorized recording running.
+            if let Err(err) =
+                server.require_role_access(client, msg.channel_id, &Capability::RECORD_CHANNEL)
+            {
+                let _ = recorder.stop(msg.channel_id);
+                drop(rec_guard);
+                return server.send_role_error(client, origin, err).await;
+            }
+            if client.rules_blocked() {
+                let _ = recorder.stop(msg.channel_id);
+                drop(rec_guard);
+                return server
+                    .send_role_error(client, origin, AuthzError::RoleForbidden)
+                    .await;
+            }
             recordings
                 .start_notice(server, msg.channel_id, client.unique_id(), started.done)
                 .await;
@@ -2844,37 +2883,47 @@ pub async fn handle_audio_state_set(
             )
             .await;
     };
-    let _meta = server.role_metadata_mu.lock().await;
-    let _action = client.lock_role_action().await;
-    if server.deps.authority.is_some()
-        && let Err(err) = server.require_role_session(client)
-    {
-        drop(_action);
-        drop(_meta);
-        return server.send_role_error(client, origin, err).await;
-    }
-    let muted = msg.muted || msg.deafened;
-    let (changed, ok) = state.set_audio_state(&client.id(), muted, msg.deafened);
-    if !ok {
-        return server
-            .send_metadata_error_for(client, origin, ERR_CODE_UNAVAILABLE, "session unavailable")
-            .await;
-    }
-    let saved = AudioStateSaved {
-        client_id: client.id(),
-        muted,
-        deafened: msg.deafened,
+    let saved = {
+        let _meta = server.role_metadata_mu.lock().await;
+        let _action = client.lock_role_action().await;
+        if server.deps.authority.is_some()
+            && let Err(err) = server.require_role_session(client)
+        {
+            drop(_action);
+            drop(_meta);
+            return server.send_role_error(client, origin, err).await;
+        }
+        let muted = msg.muted || msg.deafened;
+        let (changed, ok) = state.set_audio_state(&client.id(), muted, msg.deafened);
+        if !ok {
+            drop(_action);
+            drop(_meta);
+            return server
+                .send_metadata_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "session unavailable",
+                )
+                .await;
+        }
+        let saved = AudioStateSaved {
+            client_id: client.id(),
+            muted,
+            deafened: msg.deafened,
+        };
+        if changed {
+            server.broadcast_event(
+                EVENT_AUDIO_STATE_CHANGED,
+                &serde_json::json!({
+                    "client_id": saved.client_id,
+                    "muted": saved.muted,
+                    "deafened": saved.deafened,
+                }),
+            );
+        }
+        saved
     };
-    if changed {
-        server.broadcast_event(
-            EVENT_AUDIO_STATE_CHANGED,
-            &serde_json::json!({
-                "client_id": saved.client_id,
-                "muted": saved.muted,
-                "deafened": saved.deafened,
-            }),
-        );
-    }
     server
         .write_metadata_reply(client, MSG_AUDIO_STATE_SAVED, &saved)
         .await
@@ -2991,185 +3040,212 @@ pub async fn handle_voice_queue(
             .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "state unavailable")
             .await;
     };
-    let _meta = server.role_metadata_mu.lock().await;
-    let evaluator = match server.require_role_session(client) {
-        Ok(e) => e,
-        Err(err) => {
-            drop(_meta);
-            return server.send_role_error(client, origin, err).await;
-        }
-    };
-    let cid = client.id();
-    let uid = client.unique_id();
-    let Some(self_member) = state.get_client(&cid) else {
-        return server
-            .send_metadata_error_for(
-                client,
-                origin,
-                ERR_CODE_PERMISSION_DENIED,
-                "join this voice channel first",
-            )
-            .await;
-    };
-    if self_member.channel_id != request.channel_id
-        || !evaluator
-            .evaluate(client.user_id(), request.channel_id, &Capability::CONNECT)
-            .allowed
-    {
-        return server
-            .send_metadata_error_for(
-                client,
-                origin,
-                ERR_CODE_PERMISSION_DENIED,
-                "join this voice channel first",
-            )
-            .await;
+    enum QueueOutcome {
+        Ok {
+            result: VoiceQueueResult,
+            moderating: bool,
+            uid: String,
+            target: String,
+        },
+        MetaErr(u16, &'static str),
     }
 
-    let target = if request.client_id.is_empty() {
-        cid.clone()
-    } else {
-        request.client_id.clone()
-    };
-    let moderating = request.action == "next" || request.action == "clear" || target != cid;
-    let can_mute = evaluator
-        .evaluate(
-            client.user_id(),
-            request.channel_id,
-            &Capability::MUTE_MEMBERS,
-        )
-        .allowed;
-    if (request.action == "raise" && target != cid) || (moderating && !can_mute) {
-        return server
-            .send_metadata_error_for(
-                client,
-                origin,
-                ERR_CODE_PERMISSION_DENIED,
-                "queue moderation requires Mute members",
-            )
-            .await;
-    }
-
-    let can_view_conn = evaluator
-        .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
-        .allowed;
-    if target != cid && request.action == "lower" {
-        let Some(member) = state.get_client(&target) else {
-            return server
-                .send_metadata_error_for(client, origin, ERR_CODE_NOT_FOUND, "member not found")
-                .await;
+    let outcome = {
+        let _meta = server.role_metadata_mu.lock().await;
+        let evaluator = match server.require_role_session(client) {
+            Ok(e) => e,
+            Err(err) => {
+                drop(_meta);
+                return server.send_role_error(client, origin, err).await;
+            }
         };
-        if member.channel_id != request.channel_id
-            || (member.status == "invisible" && member.unique_id != uid && !can_view_conn)
+        let cid = client.id();
+        let uid = client.unique_id();
+        let Some(self_member) = state.get_client(&cid) else {
+            return {
+                drop(_meta);
+                server
+                    .send_metadata_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_PERMISSION_DENIED,
+                        "join this voice channel first",
+                    )
+                    .await
+            };
+        };
+        if self_member.channel_id != request.channel_id
+            || !evaluator
+                .evaluate(client.user_id(), request.channel_id, &Capability::CONNECT)
+                .allowed
         {
-            return server
-                .send_metadata_error_for(client, origin, ERR_CODE_NOT_FOUND, "member not found")
-                .await;
-        }
-    }
-
-    let members = state.channel_members(request.channel_id);
-    let mut first_id = String::new();
-    let mut first_order = 0u64;
-    if request.action == "next" {
-        for member in &members {
-            if member.hand_raised_order > 0
-                && (first_order == 0 || member.hand_raised_order < first_order)
-            {
-                first_id = member.client_id.clone();
-                first_order = member.hand_raised_order;
+            QueueOutcome::MetaErr(ERR_CODE_PERMISSION_DENIED, "join this voice channel first")
+        } else {
+            let target = if request.client_id.is_empty() {
+                cid.clone()
+            } else {
+                request.client_id.clone()
+            };
+            let moderating = request.action == "next" || request.action == "clear" || target != cid;
+            let can_mute = evaluator
+                .evaluate(
+                    client.user_id(),
+                    request.channel_id,
+                    &Capability::MUTE_MEMBERS,
+                )
+                .allowed;
+            if (request.action == "raise" && target != cid) || (moderating && !can_mute) {
+                QueueOutcome::MetaErr(
+                    ERR_CODE_PERMISSION_DENIED,
+                    "queue moderation requires Mute members",
+                )
+            } else {
+                let can_view_conn = evaluator
+                    .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
+                    .allowed;
+                let mut err_out: Option<QueueOutcome> = None;
+                if target != cid && request.action == "lower" {
+                    match state.get_client(&target) {
+                        None => {
+                            err_out = Some(QueueOutcome::MetaErr(
+                                ERR_CODE_NOT_FOUND,
+                                "member not found",
+                            ));
+                        }
+                        Some(member)
+                            if member.channel_id != request.channel_id
+                                || (member.status == "invisible"
+                                    && member.unique_id != uid
+                                    && !can_view_conn) =>
+                        {
+                            err_out = Some(QueueOutcome::MetaErr(
+                                ERR_CODE_NOT_FOUND,
+                                "member not found",
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if let Some(err) = err_out {
+                    err
+                } else {
+                    let members = state.channel_members(request.channel_id);
+                    let mut first_id = String::new();
+                    let mut first_order = 0u64;
+                    if request.action == "next" {
+                        for member in &members {
+                            if member.hand_raised_order > 0
+                                && (first_order == 0 || member.hand_raised_order < first_order)
+                            {
+                                first_id = member.client_id.clone();
+                                first_order = member.hand_raised_order;
+                            }
+                        }
+                    }
+                    let mut denied = false;
+                    for member in &members {
+                        if member.client_id == cid {
+                            continue;
+                        }
+                        let affected = (request.action == "lower" && member.client_id == target)
+                            || (request.action == "clear"
+                                && (member.hand_raised_order > 0 || member.hand_called))
+                            || (request.action == "next"
+                                && !first_id.is_empty()
+                                && (member.client_id == first_id || member.hand_called));
+                        if affected
+                            && (!evaluator.can_manage_member(client.user_id(), member.user_id)
+                                || (member.status == "invisible"
+                                    && member.unique_id != uid
+                                    && !can_view_conn))
+                        {
+                            denied = true;
+                            break;
+                        }
+                    }
+                    if denied {
+                        QueueOutcome::MetaErr(ERR_CODE_PERMISSION_DENIED, "queue moderation denied")
+                    } else {
+                        match state.update_voice_queue(request.channel_id, &target, &request.action)
+                        {
+                            Err(_) => QueueOutcome::MetaErr(
+                                ERR_CODE_NOT_FOUND,
+                                "voice queue member unavailable",
+                            ),
+                            Ok(mut chosen) => {
+                                let after_members = state.channel_members(request.channel_id);
+                                if !same_voice_queue(&members, &after_members, request.channel_id) {
+                                    let actor_hidden = state
+                                        .get_client(&cid)
+                                        .is_some_and(|a| state.presence_hidden(&a));
+                                    if actor_hidden && request.action != "clear" {
+                                        server.broadcast_to_admins(
+                                            EVENT_VOICE_QUEUE_CHANGED,
+                                            &serde_json::json!({}),
+                                            &uid,
+                                            Some(&evaluator),
+                                        );
+                                    } else {
+                                        server.broadcast_event(
+                                            EVENT_VOICE_QUEUE_CHANGED,
+                                            &serde_json::json!({}),
+                                        );
+                                    }
+                                }
+                                // A moderation acknowledgement must not disclose an invisible next speaker.
+                                if request.action == "next" || request.action == "clear" {
+                                    chosen.clear();
+                                }
+                                QueueOutcome::Ok {
+                                    result: VoiceQueueResult {
+                                        channel_id: request.channel_id,
+                                        action: request.action.clone(),
+                                        client_id: chosen,
+                                    },
+                                    moderating,
+                                    uid,
+                                    target,
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-    }
-    for member in &members {
-        if member.client_id == cid {
-            continue;
-        }
-        let affected = (request.action == "lower" && member.client_id == target)
-            || (request.action == "clear" && (member.hand_raised_order > 0 || member.hand_called))
-            || (request.action == "next"
-                && !first_id.is_empty()
-                && (member.client_id == first_id || member.hand_called));
-        if affected
-            && (!evaluator.can_manage_member(client.user_id(), member.user_id)
-                || (member.status == "invisible" && member.unique_id != uid && !can_view_conn))
-        {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_PERMISSION_DENIED,
-                    "queue moderation denied",
-                )
-                .await;
-        }
-    }
-
-    let mut chosen = match state.update_voice_queue(request.channel_id, &target, &request.action) {
-        Ok(c) => c,
-        Err(_) => {
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_NOT_FOUND,
-                    "voice queue member unavailable",
-                )
-                .await;
-        }
     };
 
-    let after_members = state.channel_members(request.channel_id);
-    if !same_voice_queue(&members, &after_members, request.channel_id) {
-        let actor_hidden = state
-            .get_client(&cid)
-            .is_some_and(|a| state.presence_hidden(&a));
-        if actor_hidden && request.action != "clear" {
-            server.broadcast_to_admins(
-                EVENT_VOICE_QUEUE_CHANGED,
-                &serde_json::json!({}),
-                &uid,
-                Some(&evaluator),
-            );
-        } else {
-            server.broadcast_event(EVENT_VOICE_QUEUE_CHANGED, &serde_json::json!({}));
+    match outcome {
+        QueueOutcome::MetaErr(code, msg) => {
+            server
+                .send_metadata_error_for(client, origin, code, msg)
+                .await
+        }
+        QueueOutcome::Ok {
+            result,
+            moderating,
+            uid,
+            target,
+        } => {
+            let reply_res = server
+                .write_metadata_reply(client, MSG_VOICE_QUEUE_RESULT, &result)
+                .await;
+            if moderating && let Some(audit) = server.deps.audit.as_ref() {
+                let detail = format!("action={}", request.action);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    audit.audit_scoped(
+                        &uid,
+                        "voice_queue_moderated",
+                        &target,
+                        &detail,
+                        &[request.channel_id],
+                    ),
+                )
+                .await;
+            }
+            reply_res
         }
     }
-
-    // A moderation acknowledgement must not disclose an invisible next speaker.
-    if request.action == "next" || request.action == "clear" {
-        chosen.clear();
-    }
-    let reply_action = request.action.clone();
-    let reply_res = server
-        .write_metadata_reply(
-            client,
-            MSG_VOICE_QUEUE_RESULT,
-            &VoiceQueueResult {
-                channel_id: request.channel_id,
-                action: reply_action,
-                client_id: chosen,
-            },
-        )
-        .await;
-    drop(_meta);
-
-    if moderating && let Some(audit) = server.deps.audit.as_ref() {
-        let detail = format!("action={}", request.action);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            audit.audit_scoped(
-                &uid,
-                "voice_queue_moderated",
-                &target,
-                &detail,
-                &[request.channel_id],
-            ),
-        )
-        .await;
-    }
-
-    reply_res
 }
 
 /// Reports whether the voice queue state of `channel_id`'s members is identical

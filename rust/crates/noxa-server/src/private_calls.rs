@@ -1018,16 +1018,23 @@ impl PrivateCallsManager {
         drop(st);
         drop(_meta);
 
-        // Schedule ring expiry timer.
+        // Schedule ring expiry timer from `call.ring_until`, accounting for
+        // time already spent in participant lookups and persistence.
         let state_arc = Arc::clone(&self.state);
         let srv_weak = Arc::downgrade(server);
         let store_clone = Arc::clone(backend);
         let push_clone = push.cloned();
-        let ring_timeout = self.ring_timeout;
+        let ring_until_time = UNIX_EPOCH + Duration::from_secs(call.ring_until.max(0) as u64);
+        let ring_wait = ring_until_time
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO)
+            .min(self.ring_timeout);
         let retire_delay = self.retire_delay;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                tokio::time::sleep(ring_timeout).await;
+                if !ring_wait.is_zero() {
+                    tokio::time::sleep(ring_wait).await;
+                }
                 if let Some(srv) = srv_weak.upgrade() {
                     expire_private_call_inner(
                         state_arc,
