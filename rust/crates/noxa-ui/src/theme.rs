@@ -1,0 +1,656 @@
+//! noXa native `egui` design-system tokens, themes, and local font registration.
+//!
+//! Ported from `client/frontend/src/style.css`, `workspace.css`, `midnight.css`,
+//! `connect-splash.css`, `updater.css`, and `rust/spikes/ui-egui/src/main.rs`.
+//! All fonts (`Outfit` and `JetBrains Mono`) are embedded locally — zero external
+//! CDN requests.
+
+use std::sync::Arc;
+
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
+    TextFormat, TextStyle, Visuals,
+    epaint::text::VariationCoords,
+    style::{Selection, WidgetVisuals, Widgets},
+};
+use serde::{Deserialize, Serialize};
+
+/// Embedded local variable font assets (copied from `rust/spikes/ui-egui/fonts/`).
+const FONT_OUTFIT_LATIN: &[u8] = include_bytes!("../assets/fonts/Outfit-latin-wght.ttf");
+const FONT_OUTFIT_LATIN_EXT: &[u8] = include_bytes!("../assets/fonts/Outfit-latin-ext-wght.ttf");
+const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-latin-wght.ttf");
+
+/// Construct an opaque sRGB `Color32` from a 24-bit `0xRRGGBB` hex constant.
+pub const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb(
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+    )
+}
+
+/// Parse a `#RRGGBB` or `RRGGBB` hex string into an opaque `Color32`.
+pub fn parse_hex_color(raw: &str) -> Option<Color32> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    Some(rgb(val))
+}
+
+/// Built-in noXa visual themes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeId {
+    /// OLED Midnight (`midnight.css`) — default desktop palette.
+    #[default]
+    Midnight,
+    /// Arctic / Classic Dark (`workspace.css`, `arctic-*.css`).
+    ArcticDark,
+    /// Deep Space Console Dark (`style.css` `:root`).
+    ConsoleDark,
+    /// Daylight theme (`updater.css` / `connect-splash.css` `data-theme="light"`).
+    Light,
+    /// High-Contrast theme (`data-theme="hc"`).
+    HighContrast,
+}
+
+impl ThemeId {
+    /// All built-in themes in display order.
+    pub const ALL: &'static [ThemeId] = &[
+        ThemeId::Midnight,
+        ThemeId::ArcticDark,
+        ThemeId::ConsoleDark,
+        ThemeId::Light,
+        ThemeId::HighContrast,
+    ];
+
+    /// Resolve a persisted `Settings::theme` string into a `ThemeId`.
+    pub fn from_setting(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "midnight" | "oled" | "oled-midnight" | "" => Self::Midnight,
+            "arctic" | "arctic-dark" | "arctic-night" | "dark" => Self::ArcticDark,
+            "console" | "console-dark" | "classic" => Self::ConsoleDark,
+            "light" | "daylight" => Self::Light,
+            "hc" | "high-contrast" | "high_contrast" => Self::HighContrast,
+            _ => Self::Midnight,
+        }
+    }
+
+    /// Canonical string identifier matching `noxa-client` settings.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Midnight => "midnight",
+            Self::ArcticDark => "arctic",
+            Self::ConsoleDark => "console",
+            Self::Light => "light",
+            Self::HighContrast => "hc",
+        }
+    }
+
+    /// Human-readable theme name for settings dropdowns.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Midnight => "OLED Midnight",
+            Self::ArcticDark => "Arctic Night",
+            Self::ConsoleDark => "Console Dark",
+            Self::Light => "Light",
+            Self::HighContrast => "High Contrast",
+        }
+    }
+
+    /// Returns `true` for dark-mode themes.
+    pub const fn is_dark(self) -> bool {
+        !matches!(self, Self::Light)
+    }
+}
+
+/// Semantic color palette tokens for all surfaces, text, borders, and signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorTokens {
+    pub bg: Color32,
+    pub bg_raised: Color32,
+    pub bg_panel: Color32,
+    pub bg_hover: Color32,
+    pub border: Color32,
+    pub border_accent: Color32,
+    pub text: Color32,
+    pub text_dim: Color32,
+    pub text_faint: Color32,
+    pub accent: Color32,
+    pub accent_dim: Color32,
+    pub on_accent: Color32,
+    pub warn: Color32,
+    pub danger: Color32,
+    pub online: Color32,
+    pub latency_good: Color32,
+    pub live_badge: Color32,
+    pub close_hover: Color32,
+    pub overlay_scrim: Color32,
+    pub login_bg: Color32,
+    pub login_card: Color32,
+    pub login_field: Color32,
+    pub login_border: Color32,
+    pub login_accent: Color32,
+}
+
+impl ColorTokens {
+    /// Return the palette for a built-in `ThemeId`.
+    pub const fn for_theme(id: ThemeId) -> Self {
+        match id {
+            ThemeId::Midnight => Self {
+                bg: rgb(0x03070a),
+                bg_raised: rgb(0x070d12),
+                bg_panel: rgb(0x0c141c),
+                bg_hover: rgb(0x13222c),
+                border: rgb(0x20313e),
+                border_accent: rgb(0x34d9ef),
+                text: rgb(0xedf4f8),
+                text_dim: rgb(0xb5c4d1),
+                text_faint: rgb(0x8a9dad),
+                accent: rgb(0x34d9ef),
+                accent_dim: rgb(0x0b2833),
+                on_accent: rgb(0x041319),
+                warn: rgb(0xf2c078),
+                danger: rgb(0xff8294),
+                online: rgb(0x58d68d),
+                latency_good: rgb(0x54dfac),
+                live_badge: rgb(0xff5577),
+                close_hover: rgb(0xc42b1c),
+                overlay_scrim: Color32::from_rgba_premultiplied(2, 8, 16, 170),
+                login_bg: rgb(0x06151e),
+                login_card: rgb(0x0a1e29),
+                login_field: rgb(0x071923),
+                login_border: rgb(0x294652),
+                login_accent: rgb(0x61e3ef),
+            },
+            ThemeId::ArcticDark => Self {
+                bg: rgb(0x101820),
+                bg_raised: rgb(0x121c25),
+                bg_panel: rgb(0x16212b),
+                bg_hover: rgb(0x20313e),
+                border: rgb(0x2a3b49),
+                border_accent: rgb(0x4ad8ed),
+                text: rgb(0xe7edf3),
+                text_dim: rgb(0xbbc8d4),
+                text_faint: rgb(0x97a9ba),
+                accent: rgb(0x4ad8ed),
+                accent_dim: rgb(0x173e4a),
+                on_accent: rgb(0x04121c),
+                warn: rgb(0xf2c078),
+                danger: rgb(0xff919d),
+                online: rgb(0x5ee3a1),
+                latency_good: rgb(0x5ee3a1),
+                live_badge: rgb(0xff5577),
+                close_hover: rgb(0xc42b1c),
+                overlay_scrim: Color32::from_rgba_premultiplied(2, 8, 16, 165),
+                login_bg: rgb(0x06151e),
+                login_card: rgb(0x0a1e29),
+                login_field: rgb(0x071923),
+                login_border: rgb(0x34535f),
+                login_accent: rgb(0x61e3ef),
+            },
+            ThemeId::ConsoleDark => Self {
+                bg: rgb(0x0b0e11),
+                bg_raised: rgb(0x111417),
+                bg_panel: rgb(0x1d2023),
+                bg_hover: rgb(0x272a2e),
+                border: rgb(0x3a494b),
+                border_accent: rgb(0x00f2ff),
+                text: rgb(0xe1e2e7),
+                text_dim: rgb(0xb9cacb),
+                text_faint: rgb(0x849495),
+                accent: rgb(0x00f2ff),
+                accent_dim: rgb(0x0b2a30),
+                on_accent: rgb(0x002022),
+                warn: rgb(0xfeb700),
+                danger: rgb(0xffb4ab),
+                online: rgb(0x58d68d),
+                latency_good: rgb(0x54dfac),
+                live_badge: rgb(0xff5577),
+                close_hover: rgb(0xc42b1c),
+                overlay_scrim: Color32::from_rgba_premultiplied(4, 7, 9, 195),
+                login_bg: rgb(0x0b0e11),
+                login_card: rgb(0x111417),
+                login_field: rgb(0x0b0e11),
+                login_border: rgb(0x3a494b),
+                login_accent: rgb(0x00f2ff),
+            },
+            ThemeId::Light => Self {
+                bg: rgb(0xf6fafd),
+                bg_raised: rgb(0xeaf2f8),
+                bg_panel: rgb(0xffffff),
+                bg_hover: rgb(0xddecf5),
+                border: rgb(0xcfdde8),
+                border_accent: rgb(0x0b7f95),
+                text: rgb(0x10202e),
+                text_dim: rgb(0x415668),
+                text_faint: rgb(0x607486),
+                accent: rgb(0x0b7f95),
+                accent_dim: rgb(0xd4edf3),
+                on_accent: rgb(0xffffff),
+                warn: rgb(0xa85f00),
+                danger: rgb(0xc42b3c),
+                online: rgb(0x1b8a5a),
+                latency_good: rgb(0x1b8a5a),
+                live_badge: rgb(0xd93055),
+                close_hover: rgb(0xc42b1c),
+                overlay_scrim: Color32::from_rgba_premultiplied(16, 32, 46, 110),
+                login_bg: rgb(0xeaf2f8),
+                login_card: rgb(0xffffff),
+                login_field: rgb(0xf6fafd),
+                login_border: rgb(0xcfdde8),
+                login_accent: rgb(0x0b7f95),
+            },
+            ThemeId::HighContrast => Self {
+                bg: rgb(0x000000),
+                bg_raised: rgb(0x000000),
+                bg_panel: rgb(0x151515),
+                bg_hover: rgb(0x282828),
+                border: rgb(0xffffff),
+                border_accent: rgb(0x9fe3ff),
+                text: rgb(0xffffff),
+                text_dim: rgb(0xf0f4f8),
+                text_faint: rgb(0xd4dde6),
+                accent: rgb(0x9fe3ff),
+                accent_dim: rgb(0x183440),
+                on_accent: rgb(0x000000),
+                warn: rgb(0xffd452),
+                danger: rgb(0xff7a8a),
+                online: rgb(0x6cffb0),
+                latency_good: rgb(0x6cffb0),
+                live_badge: rgb(0xff4d6d),
+                close_hover: rgb(0xd92b2b),
+                overlay_scrim: Color32::from_rgba_premultiplied(0, 0, 0, 215),
+                login_bg: rgb(0x000000),
+                login_card: rgb(0x121212),
+                login_field: rgb(0x000000),
+                login_border: rgb(0xffffff),
+                login_accent: rgb(0x9fe3ff),
+            },
+        }
+    }
+
+    /// Apply an optional custom `#RRGGBB` accent override from user settings.
+    pub fn with_accent_override(mut self, custom_hex: &str) -> Self {
+        if let Some(accent) = parse_hex_color(custom_hex) {
+            self.accent = accent;
+            self.border_accent = accent;
+            self.accent_dim = blend(self.bg_panel, accent, 0.22);
+            let luma = 0.2126 * f32::from(accent.r())
+                + 0.7152 * f32::from(accent.g())
+                + 0.0722 * f32::from(accent.b());
+            self.on_accent = if luma > 135.0 {
+                rgb(0x041319)
+            } else {
+                Color32::WHITE
+            };
+        }
+        self
+    }
+
+    /// Convenience 1px border stroke.
+    pub const fn border_stroke(&self) -> Stroke {
+        Stroke {
+            width: 1.0,
+            color: self.border,
+        }
+    }
+
+    /// Convenience 1px accent border stroke.
+    pub const fn accent_stroke(&self) -> Stroke {
+        Stroke {
+            width: 1.0,
+            color: self.border_accent,
+        }
+    }
+}
+
+/// Linearly blend two opaque sRGB colors (`t` in `0.0..=1.0`).
+pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        (f32::from(x) * (1.0 - t) + f32::from(y) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Spacing and layout dimension tokens matching `midnight.css` and `workspace.css`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpacingTokens {
+    pub xs: f32,
+    pub sm: f32,
+    pub md: f32,
+    pub lg: f32,
+    pub xl: f32,
+    pub top_bar_height: f32,
+    pub sidebar_width: f32,
+    pub details_width: f32,
+    pub row_gap: f32,
+    pub composer_min_height: f32,
+}
+
+impl Default for SpacingTokens {
+    fn default() -> Self {
+        Self {
+            xs: 4.0,
+            sm: 6.0,
+            md: 10.0,
+            lg: 14.0,
+            xl: 20.0,
+            top_bar_height: 44.0,
+            sidebar_width: 270.0,
+            details_width: 280.0,
+            row_gap: 2.0,
+            composer_min_height: 54.0,
+        }
+    }
+}
+
+/// Corner radius tokens across surfaces, buttons, pills, and cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadiusTokens {
+    pub xs: u8,
+    pub sm: u8,
+    pub md: u8,
+    pub lg: u8,
+    pub xl: u8,
+    pub pill: u8,
+}
+
+impl Default for RadiusTokens {
+    fn default() -> Self {
+        Self {
+            xs: 3,
+            sm: 4,
+            md: 7,
+            lg: 10,
+            xl: 14,
+            pill: 99,
+        }
+    }
+}
+
+/// Typography scale tokens (`ui_font_size` defaults to `14.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TypographyTokens {
+    pub base_size: f32,
+    pub xs: f32,
+    pub sm: f32,
+    pub body: f32,
+    pub md: f32,
+    pub lg: f32,
+    pub xl: f32,
+    pub display: f32,
+    pub line_height_ratio: f32,
+    pub use_mono_body: bool,
+}
+
+impl TypographyTokens {
+    /// Build a typography scale derived from the user's base font size (`10..=24` px).
+    pub fn from_base_size(px: i32, ui_font: &str) -> Self {
+        let base = (px.clamp(10, 24)) as f32;
+        let scale = base / 14.0;
+        Self {
+            base_size: base,
+            xs: (11.0 * scale).round(),
+            sm: (12.0 * scale).round(),
+            body: base,
+            md: (15.0 * scale).round(),
+            lg: (18.0 * scale).round(),
+            xl: (22.0 * scale).round(),
+            display: (30.0 * scale).round(),
+            line_height_ratio: 1.65,
+            use_mono_body: ui_font.eq_ignore_ascii_case("jetbrains"),
+        }
+    }
+
+    /// Primary body `FontFamily` respecting the user's font preference.
+    pub fn body_family(&self) -> FontFamily {
+        if self.use_mono_body {
+            FontFamily::Monospace
+        } else {
+            FontFamily::Proportional
+        }
+    }
+
+    /// Body `FontId` at the given pixel size.
+    pub fn body_font(&self, size: f32) -> FontId {
+        FontId::new(size, self.body_family())
+    }
+
+    /// Monospace `FontId` at the given pixel size.
+    pub fn mono_font(&self, size: f32) -> FontId {
+        FontId::new(size, FontFamily::Monospace)
+    }
+
+    /// Build a variable-weight `TextFormat` for `LayoutJob` text runs.
+    pub fn text_format(&self, size: f32, weight: f32, color: Color32) -> TextFormat {
+        TextFormat {
+            font_id: self.body_font(size),
+            color,
+            coords: VariationCoords::new([(b"wght", weight)]),
+            ..Default::default()
+        }
+    }
+
+    /// Build a monospace `TextFormat`.
+    pub fn mono_format(&self, size: f32, color: Color32) -> TextFormat {
+        TextFormat {
+            font_id: self.mono_font(size),
+            color,
+            ..Default::default()
+        }
+    }
+}
+
+impl Default for TypographyTokens {
+    fn default() -> Self {
+        Self::from_base_size(14, "outfit")
+    }
+}
+
+/// Complete resolved noXa design-system theme.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Theme {
+    pub id: ThemeId,
+    pub colors: ColorTokens,
+    pub spacing: SpacingTokens,
+    pub radius: RadiusTokens,
+    pub typography: TypographyTokens,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::from_id(ThemeId::Midnight)
+    }
+}
+
+impl Theme {
+    /// Construct a `Theme` from a built-in `ThemeId`.
+    pub fn from_id(id: ThemeId) -> Self {
+        Self {
+            id,
+            colors: ColorTokens::for_theme(id),
+            spacing: SpacingTokens::default(),
+            radius: RadiusTokens::default(),
+            typography: TypographyTokens::default(),
+        }
+    }
+
+    /// Construct a `Theme` from persisted `noxa-client` settings.
+    pub fn from_settings(settings: &noxa_client::Settings) -> Self {
+        let id = ThemeId::from_setting(&settings.theme);
+        let colors = ColorTokens::for_theme(id).with_accent_override(&settings.accent_color);
+        let mut spacing = SpacingTokens::default();
+        if settings.sidebar_width >= 190 && settings.sidebar_width <= 520 {
+            spacing.sidebar_width = settings.sidebar_width as f32;
+        }
+        if settings.details_width >= 220 && settings.details_width <= 520 {
+            spacing.details_width = settings.details_width as f32;
+        }
+        let typography = TypographyTokens::from_base_size(settings.ui_font_size, &settings.ui_font);
+        Self {
+            id,
+            colors,
+            spacing,
+            radius: RadiusTokens::default(),
+            typography,
+        }
+    }
+
+    /// Convert this design-system theme into `egui::Visuals`.
+    pub fn to_visuals(&self) -> Visuals {
+        let c = &self.colors;
+        let mut visuals = if self.id.is_dark() {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        };
+
+        visuals.dark_mode = self.id.is_dark();
+        visuals.override_text_color = Some(c.text);
+        visuals.hyperlink_color = c.accent;
+        visuals.faint_bg_color = c.bg_raised;
+        visuals.extreme_bg_color = c.bg;
+        visuals.warn_fg_color = c.warn;
+        visuals.error_fg_color = c.danger;
+        visuals.window_fill = c.bg_raised;
+        visuals.panel_fill = c.bg;
+        visuals.window_stroke = c.border_stroke();
+        visuals.window_corner_radius = CornerRadius::same(self.radius.lg);
+        visuals.window_shadow = Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(if self.id.is_dark() { 130 } else { 45 }),
+        };
+        visuals.popup_shadow = visuals.window_shadow;
+        visuals.selection = Selection {
+            bg_fill: c.accent.gamma_multiply(0.35),
+            stroke: Stroke::new(1.0, c.accent),
+        };
+        visuals.text_cursor.stroke = Stroke::new(1.5, c.accent);
+
+        let r_sm = CornerRadius::same(self.radius.sm);
+        visuals.widgets = Widgets {
+            noninteractive: WidgetVisuals {
+                bg_fill: c.bg_raised,
+                weak_bg_fill: c.bg_panel,
+                bg_stroke: c.border_stroke(),
+                corner_radius: r_sm,
+                fg_stroke: Stroke::new(1.0, c.text_dim),
+                expansion: 0.0,
+            },
+            inactive: WidgetVisuals {
+                bg_fill: c.bg_panel,
+                weak_bg_fill: c.bg_panel,
+                bg_stroke: c.border_stroke(),
+                corner_radius: r_sm,
+                fg_stroke: Stroke::new(1.0, c.text),
+                expansion: 0.0,
+            },
+            hovered: WidgetVisuals {
+                bg_fill: c.bg_hover,
+                weak_bg_fill: c.bg_hover,
+                bg_stroke: c.accent_stroke(),
+                corner_radius: r_sm,
+                fg_stroke: Stroke::new(1.0, c.text),
+                expansion: 0.0,
+            },
+            active: WidgetVisuals {
+                bg_fill: c.accent_dim,
+                weak_bg_fill: c.accent_dim,
+                bg_stroke: Stroke::new(1.5, c.accent),
+                corner_radius: r_sm,
+                fg_stroke: Stroke::new(1.0, c.text),
+                expansion: 0.0,
+            },
+            open: WidgetVisuals {
+                bg_fill: c.bg_hover,
+                weak_bg_fill: c.bg_panel,
+                bg_stroke: c.accent_stroke(),
+                corner_radius: r_sm,
+                fg_stroke: Stroke::new(1.0, c.text),
+                expansion: 0.0,
+            },
+        };
+        visuals
+    }
+
+    /// Apply this theme's visuals, text styles, and spacing to an `egui::Context`.
+    pub fn apply(&self, ctx: &egui::Context) {
+        let visuals = self.to_visuals();
+        let typo = self.typography;
+        let sp = self.spacing;
+        ctx.set_theme(if self.id.is_dark() {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        ctx.all_styles_mut(|style| {
+            style.visuals = visuals.clone();
+            style.spacing.item_spacing = egui::vec2(sp.sm, sp.sm);
+            style.spacing.button_padding = egui::vec2(sp.md, sp.sm);
+            style.spacing.window_margin = egui::Margin::same(sp.lg as i8);
+            style
+                .text_styles
+                .insert(TextStyle::Small, typo.body_font(typo.sm));
+            style
+                .text_styles
+                .insert(TextStyle::Body, typo.body_font(typo.body));
+            style
+                .text_styles
+                .insert(TextStyle::Button, typo.body_font(typo.body));
+            style
+                .text_styles
+                .insert(TextStyle::Heading, typo.body_font(typo.lg));
+            style
+                .text_styles
+                .insert(TextStyle::Monospace, typo.mono_font(typo.sm));
+        });
+    }
+}
+
+/// Build `egui::FontDefinitions` using the bundled local `Outfit` and `JetBrains Mono` fonts.
+pub fn build_font_definitions() -> FontDefinitions {
+    let mut defs = FontDefinitions::empty();
+    defs.font_data.insert(
+        "outfit-latin".to_owned(),
+        Arc::new(FontData::from_static(FONT_OUTFIT_LATIN)),
+    );
+    defs.font_data.insert(
+        "outfit-latin-ext".to_owned(),
+        Arc::new(FontData::from_static(FONT_OUTFIT_LATIN_EXT)),
+    );
+    defs.font_data.insert(
+        "jetbrains-mono".to_owned(),
+        Arc::new(FontData::from_static(FONT_JETBRAINS_MONO)),
+    );
+
+    defs.families.insert(
+        FontFamily::Proportional,
+        vec![
+            "outfit-latin".to_owned(),
+            "outfit-latin-ext".to_owned(),
+            "jetbrains-mono".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Monospace,
+        vec![
+            "jetbrains-mono".to_owned(),
+            "outfit-latin".to_owned(),
+            "outfit-latin-ext".to_owned(),
+        ],
+    );
+    defs
+}
+
+/// Install noXa's bundled local fonts (`Outfit` + `JetBrains Mono`) into an `egui::Context`.
+pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_font_definitions());
+}

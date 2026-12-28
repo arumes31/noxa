@@ -999,6 +999,25 @@ feature `deterministic-for-parity` outside a dev-dependency.
   (`ProcessLauncher`, `HandoverPlatform`, `SecretProtector`,
   `WindowPlacementBackend`, `ExclusiveRename`) without `unsafe` in portable
   code; logging goes through `tracing`.
+- `noxa-ui` (Phase 7 Wave 7E): native `egui` 0.38.1 design-system crate and
+  desktop UI shell (`#![forbid(unsafe_code)]`, pure-Rust `egui` with
+  `default-features = false` so `epaint_default_fonts` / `OFL-1.1` /
+  `Ubuntu-font-1.0` are excluded, zero GPU/OS dependencies in CI, zero `ring`,
+  clean `cargo-deny` pass). Embeds local `Outfit` and `JetBrains Mono` variable
+  fonts with LICENSE files, ports all 5 visual themes (`Midnight`, `ArcticDark`,
+  `ConsoleDark`, `Light`, `HighContrast`), reusable AccessKit-labeled widgets
+  (enforcing hover tooltips on icon-only buttons and omitting them on buttons
+  with visible text), deterministic 30 FPS / 1.1s speaking-ring / toast /
+  updater animations with reduced-motion support, full sound (33) and localized
+  speech (129 EN + 129 DE) catalogs referencing existing
+  `client/frontend/src/assets/{sounds,speech}` WAV files without binary
+  duplication, declarative `UiState`/`UiAction` model bridging `noxa-client`,
+  and complete screen/panel renderers (`top_bar` frameless chrome per ADR-001,
+  `login`/TOFU/rules, `sidebar` channel tree & voice dock, virtualized
+  10,000-message `chat` + DMs + rich composer, adaptive `stage`, and `modals`
+  including all 10 Settings tabs, Admin/Roles/Moderation/Audit/Webhooks/Invites,
+  Unified Search, Quick Switcher, and Updater). Live OS window hosting
+  (`eframe`/Win32 snap-layout flyout) waits for the desktop binary host wrapper.
 
 ## Verification crates
 
@@ -1085,7 +1104,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
-| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files), and Wave 7D-1 control connection/transport/probe/benchmark/session/media/relay/stream-diag/private-calls runtime (`runtime/`, 26 Go files) ported; Wave 7D-2+ app bindings, voice/video pipelines, and desktop UI wait |
+| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files), Wave 7D-1 control connection/transport/probe/benchmark/session/media/relay/stream-diag/private-calls runtime (`runtime/`, 26 Go files), and Wave 7E native `egui` design-system & desktop UI shell (`noxa-ui`) ported; Wave 7D-2+ app bindings, voice/video pipelines, and desktop window host wrapper wait |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | part (41 lines): Waves 6A–6B core hub, transport, auth, sessions, presence, devices, passkeys, E2EE, prekeys, Olm, push & extras + Wave 6C-1 channels, chat, keys/migrate, chatx, conversations, discussions, polls, webhooks & moderation + Wave 6D voice, video, media E2EE/seats/limits, streams, diagnostics, managed relay & private calls ported; Waves 6C-2/6E files/assets/roles wait |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
