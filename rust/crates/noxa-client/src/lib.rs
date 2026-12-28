@@ -73,3 +73,14 @@ pub use e2ee::{
     PeerConfirmationRegistry, PeerKeyLookup, PubKeyCache, RequestFailure, RevocationNoticeTracker,
     ScopeKeyStore, SignedRevocationPin, SignedRevocationRecord, SignedRevocationsStore,
 };
+
+pub mod runtime;
+pub use runtime::{
+    AsyncStream, BoxFuture, CallPeerKeyResolver, CertificateValiditySnapshot, ChallengeSigner,
+    ConnCapabilities, ConnConfig, ConnError, ConnManager, ConnectCredentials,
+    ConnectionBenchmarkManager, ConnectionBenchmarkRunner, ConnectionBenchmarkStatus,
+    DefaultBenchmarkRunner, DialedStream, EventSink, FrameReadErr, FrameSummary, HandoverBeginFn,
+    LobbyPrivacyPrefFn, MediaRoster, NoopQuicDialer, PinnedDialResult, PositionalInput,
+    PrivateCallDescription, QuicDialer, QuicDisabledFn, SaveDiagnosticOutcome, SecuritySnapshot,
+    SessionInfo, SessionSnapshot, StreamDiagnosticExporter, TofuHandshakeState, TransportKind,
+};
