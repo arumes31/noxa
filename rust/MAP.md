@@ -916,8 +916,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
   with `cap-std::fs::Dir`; OS error wording is Rust's. Bidirectional Go↔Rust
   disk format compatibility for `settings.json`, `known_servers.json`,
   `identity.json`, and stripped `bookmarks.json` is verified by
-  `rust/golden/client/gen.go -verify`. Wave 7B+ client runtime, networking,
-  E2EE orchestration, voice/video, and desktop UI bindings wait.
+  `rust/golden/client/gen.go -verify`. Wave 7C-1 adds the client Double
+  Ratchet orchestration layer (`ratchet/` porting all 12 `client/ratchet_*.go`
+  files: consumer, control, readiness, receive, recovery, send, session,
+  store, tombstone, trust, and wire envelopes) backed by `noxa-e2ee-ratchet`,
+  `noxa-e2ee-durable`, `noxa-admission`, and `noxa-olmdir`, with zero `unsafe`
+  and zero `ring`. Wave 7C-2+ client E2EE/DM/device orchestration, runtime
+  networking, voice/video, and desktop UI bindings wait.
 - `noxa-client-updater`: ports the portable desktop auto-updater engine from
   `client/updater*.go`, `client/update_reconnect.go`,
   `client/update_transition_guard.go`, and `client/update_window.go` with zero
