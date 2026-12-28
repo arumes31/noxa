@@ -78,9 +78,59 @@ fn put24(b: &mut [u8], n: u32) {
     b[2] = ((n >> 16) & 0xff) as u8;
 }
 
+/// Parses a WebP `VP8 ` keyframe or `VP8L` lossless bitstream header and
+/// validates its encoded pixel dimensions against [`MAX_ASSET_IMAGE_DIMENSION`]
+/// and [`MAX_ASSET_IMAGE_PIXELS`] before any full pixel decoder allocates memory.
+pub(crate) fn webp_bitstream_dimensions(
+    chunk_type: &[u8; 4],
+    data: &[u8],
+) -> Result<(u32, u32), AssetError> {
+    match chunk_type {
+        b"VP8 " => {
+            if data.len() < 10 || (data[0] & 0x01) != 0 || data[3..6] != [0x9d, 0x01, 0x2a] {
+                return Err(AssetError::Invalid(
+                    "malformed WebP VP8 bitstream header".to_string(),
+                ));
+            }
+            let w = u32::from(u16::from_le_bytes([data[6], data[7]]) & 0x3fff);
+            let h = u32::from(u16::from_le_bytes([data[8], data[9]]) & 0x3fff);
+            if !avatar_dimensions(w, h) {
+                return Err(AssetError::Invalid(
+                    "WebP VP8 bitstream dimensions exceed limit".to_string(),
+                ));
+            }
+            Ok((w, h))
+        }
+        b"VP8L" => {
+            if data.len() < 5 || data[0] != 0x2f {
+                return Err(AssetError::Invalid(
+                    "malformed WebP VP8L bitstream header".to_string(),
+                ));
+            }
+            let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+            if (bits >> 29) != 0 {
+                return Err(AssetError::Invalid(
+                    "unsupported WebP VP8L bitstream version".to_string(),
+                ));
+            }
+            let w = (bits & 0x3fff) + 1;
+            let h = ((bits >> 14) & 0x3fff) + 1;
+            if !avatar_dimensions(w, h) {
+                return Err(AssetError::Invalid(
+                    "WebP VP8L bitstream dimensions exceed limit".to_string(),
+                ));
+            }
+            Ok((w, h))
+        }
+        _ => Err(AssetError::Invalid(
+            "unexpected WebP image chunk".to_string(),
+        )),
+    }
+}
+
 /// Parses one WebP RIFF chunk at `pos`, returning `(fourcc, payload, next_pos)`.
 pub fn webp_chunk(raw: &[u8], pos: usize) -> Result<([u8; 4], &[u8], usize), AssetError> {
-    if pos > raw.len().saturating_sub(8) {
+    if pos > raw.len() || raw.len() - pos < 8 {
         return Err(AssetError::Invalid("truncated WebP chunk".to_string()));
     }
     let n = u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
@@ -274,7 +324,7 @@ pub fn preflight_avatar_webp(raw: &[u8]) -> Result<Vec<AvatarWebPFrame>, AssetEr
                 let mut alpha = false;
                 let mut image_seen = false;
                 while at < sub.len() {
-                    let (typ, _, after) = webp_chunk(sub, at)?;
+                    let (typ, sub_data, after) = webp_chunk(sub, at)?;
                     at = after;
                     match &typ {
                         b"ALPH" => {
@@ -287,11 +337,25 @@ pub fn preflight_avatar_webp(raw: &[u8]) -> Result<Vec<AvatarWebPFrame>, AssetEr
                             if image_seen {
                                 return Err(bad());
                             }
+                            let (bw, bh) =
+                                webp_bitstream_dimensions(&typ, sub_data).map_err(|_| bad())?;
+                            if bw != fw || bh != fh {
+                                return Err(AssetError::Invalid(
+                                    "WebP frame bitstream dimensions disagree".to_string(),
+                                ));
+                            }
                             image_seen = true;
                         }
                         b"VP8L" => {
                             if image_seen || alpha {
                                 return Err(bad());
+                            }
+                            let (bw, bh) =
+                                webp_bitstream_dimensions(&typ, sub_data).map_err(|_| bad())?;
+                            if bw != fw || bh != fh {
+                                return Err(AssetError::Invalid(
+                                    "WebP frame bitstream dimensions disagree".to_string(),
+                                ));
                             }
                             image_seen = true;
                         }
@@ -368,9 +432,16 @@ pub fn inspect_avatar_image(raw: &[u8]) -> Result<AssetImageFormat, AssetError> 
                 put24(&mut body[27..30], f.height - 1);
                 body[30..].copy_from_slice(&f.data);
 
-                let decoder = WebPDecoder::new(Cursor::new(&body)).map_err(|_| {
+                let mut decoder = WebPDecoder::new(Cursor::new(&body)).map_err(|_| {
                     AssetError::Invalid("WebP frame bitstream dimensions disagree".to_string())
                 })?;
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(MAX_ASSET_IMAGE_DIMENSION);
+                limits.max_image_height = Some(MAX_ASSET_IMAGE_DIMENSION);
+                limits.max_alloc = Some(64 * 1024 * 1024);
+                decoder
+                    .set_limits(limits)
+                    .map_err(|_| AssetError::Invalid("WebP frame exceeds decode limits".into()))?;
                 if decoder.dimensions() != (f.width, f.height) {
                     return Err(AssetError::Invalid(
                         "WebP frame bitstream dimensions disagree".to_string(),
@@ -436,10 +507,19 @@ pub struct AvatarChunkEntry {
     pub at: Instant,
 }
 
-/// Bounded TTL cache for chunked avatar downloads (`avatarChunkCache`).
+/// Bounded TTL cache for chunked avatar downloads (`avatarChunkCache`),
+/// tracking a monotonic invalidation generation per key so an in-flight disk
+/// read cannot repopulate stale bytes after a concurrent avatar update.
 #[derive(Default)]
 pub struct AvatarChunkCache {
-    entries: Mutex<HashMap<String, AvatarChunkEntry>>,
+    state: Mutex<AvatarChunkCacheState>,
+}
+
+#[derive(Default)]
+struct AvatarChunkCacheState {
+    entries: HashMap<String, AvatarChunkEntry>,
+    generations: HashMap<String, u64>,
+    epoch_floor: u64,
 }
 
 impl AvatarChunkCache {
@@ -448,30 +528,58 @@ impl AvatarChunkCache {
         Self::default()
     }
 
+    /// Captures the current invalidation generation for `key` before reading
+    /// avatar bytes from disk.
+    #[must_use]
+    pub fn generation(&self, key: &str) -> u64 {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generations.get(key).copied().unwrap_or(st.epoch_floor)
+    }
+
     /// Returns a fresh cached entry, evicting it if older than [`AVATAR_CHUNK_CACHE_TTL`].
     #[must_use]
     pub fn get(&self, key: &str, now: Instant) -> Option<AvatarChunkEntry> {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(key)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = st.entries.get(key)?;
         if now.saturating_duration_since(entry.at) > AVATAR_CHUNK_CACHE_TTL {
-            map.remove(key);
+            st.entries.remove(key);
             return None;
         }
         Some(entry.clone())
     }
 
-    /// Invalidates any cached entry for `key`.
+    /// Invalidates any cached entry for `key` and advances its monotonic
+    /// generation so concurrent stale readers cannot reinsert old bytes.
     pub fn delete(&self, key: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.entries.remove(key);
+        let next = st
+            .generations
+            .get(key)
+            .copied()
+            .unwrap_or(st.epoch_floor)
+            .saturating_add(1);
+        if st.generations.len() >= AVATAR_CHUNK_CACHE_SIZE * 16 && !st.generations.contains_key(key)
+        {
+            let max_gen = st
+                .generations
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(st.epoch_floor)
+                .max(next);
+            st.generations.clear();
+            st.epoch_floor = max_gen;
+        } else {
+            st.generations.insert(key.to_string(), next);
+        }
     }
 
-    /// Inserts `entry`, sweeping expired entries first and evicting the oldest
-    /// entry if still at [`AVATAR_CHUNK_CACHE_SIZE`].
-    pub fn put(&self, key: String, entry: AvatarChunkEntry) {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+    fn insert_locked(
+        map: &mut HashMap<String, AvatarChunkEntry>,
+        key: String,
+        entry: AvatarChunkEntry,
+    ) {
         let now = entry.at;
         map.retain(|_, old| now.saturating_duration_since(old.at) <= AVATAR_CHUNK_CACHE_TTL);
         while !map.contains_key(&key) && map.len() >= AVATAR_CHUNK_CACHE_SIZE {
@@ -483,9 +591,32 @@ impl AvatarChunkCache {
         map.insert(key, entry);
     }
 
+    /// Inserts `entry` only if `key`'s invalidation generation still matches
+    /// `expected_gen`. Returns `true` if inserted, `false` if rejected as stale.
+    pub fn put_if_current(&self, key: String, entry: AvatarChunkEntry, expected_gen: u64) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let current_gen = st.generations.get(&key).copied().unwrap_or(st.epoch_floor);
+        if current_gen != expected_gen {
+            return false;
+        }
+        Self::insert_locked(&mut st.entries, key, entry);
+        true
+    }
+
+    /// Inserts `entry`, sweeping expired entries first and evicting the oldest
+    /// entry if still at [`AVATAR_CHUNK_CACHE_SIZE`].
+    pub fn put(&self, key: String, entry: AvatarChunkEntry) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::insert_locked(&mut st.entries, key, entry);
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 
     #[must_use]
@@ -501,7 +632,11 @@ pub fn spawn_avatar_pruner(
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+        if *stop_rx.borrow() {
+            return;
+        }
+        let period = Duration::from_secs(24 * 60 * 60);
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             let st = storage.clone();
             match tokio::task::spawn_blocking(move || st.prune_avatar_previous(SystemTime::now()))

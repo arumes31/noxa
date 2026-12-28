@@ -19,24 +19,30 @@ use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, Frame as ImgFrame, ImageEncoder, Rgba, RgbaImage};
+use noxa_auth::{Ban, User};
 use noxa_authorization::{
     Capability, ChannelPolicy, OverrideEffect, Role, RoleOverride, RolePolicy,
 };
 use noxa_broadcast::{Broadcaster, Observers};
+use noxa_channels::ChannelManager;
 use noxa_config::Config;
 use noxa_filetransfer::{
-    Config as FtConfig, Error as FtError, FileStore, Principal, RequestContext, Server as FtServer,
+    Config as FtConfig, DigestMsg, Error as FtError, FRAME_CHUNK, FRAME_DIGEST, FRAME_INIT,
+    FRAME_STATUS, FileStore, InitMsg, Principal, RequestContext, Server as FtServer, StatusMsg,
+    decode_json as ft_decode_json, read_frame_async as ft_read_frame, sha256_hex,
+    write_frame_async as ft_write_frame, write_json_async as ft_write_json,
 };
 use noxa_linkpreview::{
     HttpRequest, HttpResponse, Service as LinkPreviewService, Transport, TransportFuture,
 };
 use noxa_netproto::{
-    ASSET_CHUNK_SIZE, AssetChunk, AssetChunkRequest, AssetMutationSaved, AvatarData, AvatarGet,
-    AvatarSet, CAPABILITY_CONVERSATION_ACTIVITY, CAPABILITY_LINK_PREVIEW, ChannelIconData,
-    ChannelIconGet, ChannelIconSet, Conversation, ConversationMember, ConversationRequest,
-    ConversationResult, Error as WireError, FileDelete, FileLink, FileLinkResponse, FileList,
-    FileListResponse, FileMutationSaved, FileRename, FileTransferInit, FileTransferInitResponse,
-    FileVersions, FileVersionsResponse, Frame, LinkPreviewRequest, LinkPreviewResult,
+    ASSET_CHUNK_SIZE, AUTHORIZATION_MODEL_ROLES_V1, AssetChunk, AssetChunkRequest,
+    AssetMutationSaved, AuthResponse, Authenticate, AvatarData, AvatarGet, AvatarSet,
+    CAPABILITY_CONVERSATION_ACTIVITY, CAPABILITY_LINK_PREVIEW, ChannelIconData, ChannelIconGet,
+    ChannelIconSet, Conversation, ConversationMember, ConversationRequest, ConversationResult,
+    Error as WireError, FileDelete, FileLink, FileLinkResponse, FileList, FileListResponse,
+    FileMutationSaved, FileRename, FileTransferInit, FileTransferInitResponse, FileVersions,
+    FileVersionsResponse, Frame, LinkPreviewRequest, LinkPreviewResult, MSG_AUTHENTICATE,
     MSG_AVATAR_GET, MSG_AVATAR_SET, MSG_CHANNEL_ICON_GET, MSG_CHANNEL_ICON_SET, MSG_ERROR,
     MSG_FILE_DELETE, MSG_FILE_LINK, MSG_FILE_LINK_RESPONSE, MSG_FILE_LIST, MSG_FILE_LIST_RESPONSE,
     MSG_FILE_MUTATION_SAVED, MSG_FILE_RENAME, MSG_FILE_TRANSFER_INIT,
@@ -48,18 +54,20 @@ use noxa_netproto::{
 };
 use noxa_server::{
     AVATAR_CHUNK_CACHE_SIZE, AVATAR_CHUNK_CACHE_TTL, AVATAR_PREVIOUS_DIR, AVATAR_PREVIOUS_TTL,
-    AssetError, AssetStorage, AuditStore, AvatarChunkCache, AvatarChunkEntry, BackendError,
-    ChatContentExtension, Client, CompositeExtensionDispatcher, ContentStoreError,
-    ConversationStore, DecodeSlots, Deps, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
-    ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, ExtensionDispatcher,
-    FileTransferServerAdapter, FileTransferService, FileTransferServiceError, FilesAssetsExtension,
-    MAX_AVATAR_FRAMES, MAX_CONCURRENT_IMAGE_DECODES, RoleFileAccessGuard, SessionRequestBudget,
-    StaticRoleAuthority, TcpServer, TransferKeepPredicate, asset_modes_enforce_access, asset_reply,
+    AssetError, AssetStorage, AuditStore, AuthBackend, AvatarChunkCache, AvatarChunkEntry,
+    BackendError, ChannelManagerBackend, ChatContentExtension, Client,
+    CompositeExtensionDispatcher, ContentStoreError, ConversationStore, DecodeSlots, Deps,
+    ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE,
+    ExtensionDispatcher, ExternalConnInfo, FileTransferServerAdapter, FileTransferService,
+    FileTransferServiceError, FilesAssetsExtension, MAX_AVATAR_FRAMES,
+    MAX_CONCURRENT_IMAGE_DECODES, RoleFileAccessGuard, SessionRequestBudget, StaticRoleAuthority,
+    TcpServer, TransferKeepPredicate, asset_modes_enforce_access, asset_reply,
     asset_storage_security_warnings, avatar_asset_base, avatar_sum, decode_avatar_image,
-    decode_image, discover_channel_icon_ids, inspect_asset_image_with_slots, inspect_avatar_image,
-    parse_file_listen_port, preflight_avatar_gif, preflight_avatar_webp, read_frame_limit_async,
-    system_time_to_go, validate_asset_image, validate_image_for_directory,
-    validate_static_image_container, webp_chunk,
+    decode_static_asset_image, discover_channel_icon_ids, inspect_asset_image,
+    inspect_asset_image_with_slots, inspect_avatar_image, parse_file_listen_port,
+    preflight_avatar_gif, preflight_avatar_webp, read_frame_limit_async, system_time_to_go,
+    validate_asset_image, validate_image_for_directory, validate_static_image_container,
+    webp_chunk, write_frame_async,
 };
 use noxa_state::{Channel, Client as StateClient, Manager as StateManager};
 use noxa_store::{AuditEntry, FileRecord};
@@ -662,7 +670,7 @@ impl FileStore for InMemoryFtStore {
                 .iter()
                 .find(|f| f.channel_id == channel_id && f.folder == folder && f.name == name)
                 .cloned()
-                .ok_or_else(|| FtError::other("file not found"))
+                .ok_or(FtError::FileNotFound)
         })
     }
 
@@ -906,8 +914,10 @@ fn build_test_server(
     cfg.file_root = root.to_string_lossy().into_owned();
     cfg.health_addr = "127.0.0.1:12337".to_string();
     configure(&mut cfg);
+    let cm = ChannelManager::new(None, Arc::clone(&state));
     let deps = Deps {
         state: Some(Arc::clone(&state)),
+        channels: Some(Arc::new(ChannelManagerBackend::new(cm))),
         broadcast: Some(Broadcaster::new(
             Some(Arc::clone(&state)),
             Observers::default(),
@@ -1932,7 +1942,8 @@ fn test_avatar_animation_roundtrip_malformed_and_bounds() {
         assert_eq!(meta.content_type, format!("image/{ext}"));
 
         // Static contract (icons/emoji/banners) MUST still reject animated images.
-        assert!(decode_image(&b64(&raw)).is_err());
+        assert!(decode_static_asset_image(&b64(&raw)).is_err());
+        assert!(noxa_server::asset_handlers::decode_image(&b64(&raw)).is_err());
         assert!(validate_image_for_directory(&raw, ".png", "avatars").is_err());
 
         // Malformed mutations must all fail.
@@ -2640,4 +2651,971 @@ async fn test_link_preview_handler_busy_ssrf_and_composition() {
     }
     assert!(!budget.allow(MSG_LINK_PREVIEW_REQUEST, now));
     assert!(budget.allow(MSG_PING, now));
+}
+
+// =========================================================================
+// 6. Targeted Pre-Merge Review Regression Tests
+// =========================================================================
+
+struct FakeAuth {
+    user: User,
+}
+
+#[async_trait]
+impl AuthBackend for FakeAuth {
+    async fn authenticate_identifier(
+        &self,
+        identifier: &str,
+        _password: &str,
+    ) -> Result<Option<User>, BackendError> {
+        if identifier == self.user.unique_id || identifier == self.user.nickname {
+            Ok(Some(self.user.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn authenticate_identity_challenge(
+        &self,
+        _unique_id: &str,
+        _server_binding: &str,
+        _challenge: &[u8],
+        _signature: &[u8],
+    ) -> Result<(String, bool), BackendError> {
+        Err(BackendError::Unavailable("not used".into()))
+    }
+
+    async fn lookup_user(&self, unique_id: &str) -> Result<User, BackendError> {
+        if unique_id == self.user.unique_id {
+            Ok(self.user.clone())
+        } else {
+            Err(BackendError::UserNotFound)
+        }
+    }
+
+    async fn lookup_user_by_public_key(&self, _public_key: &str) -> Result<User, BackendError> {
+        Err(BackendError::UserNotFound)
+    }
+
+    async fn lookup_active_ban(
+        &self,
+        _unique_id: &str,
+        _ip: &str,
+    ) -> Result<Option<Ban>, BackendError> {
+        Ok(None)
+    }
+
+    async fn bind_public_key(
+        &self,
+        _user_id: i64,
+        _public_key: &str,
+        _proven: bool,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn set_e2e_public_key(
+        &self,
+        _user_id: i64,
+        _public_key: &str,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn get_e2e_public_key(&self, _unique_id: &str) -> Result<String, BackendError> {
+        Ok(String::new())
+    }
+}
+
+fn build_riff_webp(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WEBP");
+    for (fourcc, data) in chunks {
+        body.extend_from_slice(*fourcc);
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            body.push(0);
+        }
+    }
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn vp8x_payload(flags: u8, w: u32, h: u32) -> [u8; 10] {
+    let mut p = [0u8; 10];
+    p[0] = flags;
+    let wm1 = w - 1;
+    let hm1 = h - 1;
+    p[4] = (wm1 & 0xff) as u8;
+    p[5] = ((wm1 >> 8) & 0xff) as u8;
+    p[6] = ((wm1 >> 16) & 0xff) as u8;
+    p[7] = (hm1 & 0xff) as u8;
+    p[8] = ((hm1 >> 8) & 0xff) as u8;
+    p[9] = ((hm1 >> 16) & 0xff) as u8;
+    p
+}
+
+fn vp8_keyframe_header(w: u16, h: u16) -> [u8; 10] {
+    let mut d = [0u8; 10];
+    // Bit 0 == 0 marks a VP8 keyframe; bytes 3..6 are the 0x9d 0x01 0x2a start code.
+    d[3] = 0x9d;
+    d[4] = 0x01;
+    d[5] = 0x2a;
+    d[6..8].copy_from_slice(&(w & 0x3fff).to_le_bytes());
+    d[8..10].copy_from_slice(&(h & 0x3fff).to_le_bytes());
+    d
+}
+
+fn vp8l_header(w: u32, h: u32) -> [u8; 5] {
+    let mut d = [0u8; 5];
+    d[0] = 0x2f;
+    let bits = ((w - 1) & 0x3fff) | (((h - 1) & 0x3fff) << 14);
+    d[1..5].copy_from_slice(&bits.to_le_bytes());
+    d
+}
+
+#[tokio::test]
+async fn test_dispatch_routes_all_nine_asset_messages_to_extension_and_falls_back() {
+    let cfg_dir = TempDirGuard::new("dispatch-cfg-root");
+    let ext_dir = TempDirGuard::new("dispatch-ext-root");
+    let ext = Arc::new(FilesAssetsExtension::new().with_asset_root(ext_dir.path()));
+    let auth = test_role_authority(99, &[Capability::VIEW_CHANNEL]);
+    let (server, _, _) = build_test_server(cfg_dir.path(), Arc::clone(&auth), ext, |_| {});
+    let (owner, mut rx) = make_client(&server, "c-owner", "owner-uid", 99);
+    let png = tiny_png();
+    let gif = tiny_gif();
+
+    // 1. MSG_AVATAR_SET -> writes to ext_dir (NOT cfg_dir)
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_AVATAR_SET,
+                &AvatarSet {
+                    ack_requested: true,
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let saved: AssetMutationSaved = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(saved.operation, MSG_AVATAR_SET);
+    assert!(
+        ext_dir
+            .path()
+            .join("avatars")
+            .join(format!("{}.png", avatar_asset_base("owner-uid")))
+            .exists(),
+        "MSG_AVATAR_SET must route to FilesAssetsExtension"
+    );
+    assert!(!cfg_dir.path().join("avatars").exists());
+
+    // 2. MSG_AVATAR_GET -> reads from ext_dir
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_AVATAR_GET,
+                &AvatarGet {
+                    unique_id: "owner-uid".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let av: AvatarData = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(av.data_base64, b64(&png));
+
+    // 3. MSG_ROLE_CHANNEL_ICON_SET -> writes to ext_dir/icons/2.png
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_ROLE_CHANNEL_ICON_SET,
+                &ChannelIconSet {
+                    channel_id: 2,
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let rsaved: RoleChannelIconSaved = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(rsaved.channel_id, 2);
+    assert!(ext_dir.path().join("icons/2.png").exists());
+    assert!(!cfg_dir.path().join("icons").exists());
+
+    // 4. MSG_CHANNEL_ICON_SET -> writes to ext_dir/icons/1.gif
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_CHANNEL_ICON_SET,
+                &ChannelIconSet {
+                    channel_id: 1,
+                    data_base64: b64(&gif),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(ext_dir.path().join("icons/1.gif").exists());
+
+    // 5. MSG_CHANNEL_ICON_GET -> reads from ext_dir
+    server
+        .dispatch(
+            &owner,
+            &make_frame(MSG_CHANNEL_ICON_GET, &ChannelIconGet { channel_id: 1 }),
+        )
+        .await
+        .unwrap();
+    let cicon: ChannelIconData = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(cicon.data_base64, b64(&gif));
+
+    // 6. MSG_SERVER_BANNER_SET & 7. MSG_SERVER_BANNER_GET -> ext_dir
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_SERVER_BANNER_SET,
+                &ServerBannerSet {
+                    ack_requested: true,
+                    data_base64: b64(&png),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let _: AssetMutationSaved = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert!(ext_dir.path().join("server_banner.png").exists());
+    assert!(!cfg_dir.path().join("server_banner.png").exists());
+
+    server
+        .dispatch(&owner, &make_frame(MSG_SERVER_BANNER_GET, &ServerBannerGet))
+        .await
+        .unwrap();
+    let banner: ServerBannerData = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(banner.data_base64, b64(&png));
+
+    // 8. MSG_SERVER_ICON_SET & 9. MSG_SERVER_ICON_GET -> ext_dir
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_SERVER_ICON_SET,
+                &ServerIconSet {
+                    ack_requested: true,
+                    data_base64: b64(&gif),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let _: AssetMutationSaved = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert!(ext_dir.path().join("server_icon.gif").exists());
+    assert!(!cfg_dir.path().join("server_icon.gif").exists());
+
+    server
+        .dispatch(
+            &owner,
+            &make_frame(MSG_SERVER_ICON_GET, &ServerIconGet::default()),
+        )
+        .await
+        .unwrap();
+    let sicon: ServerIconData = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(sicon.data_base64, b64(&gif));
+
+    // Fallback: without extension_dispatcher, TcpServer handles assets directly in cfg_dir.
+    let fb_dir = TempDirGuard::new("dispatch-fallback");
+    let state_fb = Arc::new(StateManager::new());
+    let mut cfg_fb = Config::default();
+    cfg_fb.file_root = fb_dir.path().to_string_lossy().into_owned();
+    let srv_fb = TcpServer::new(
+        cfg_fb,
+        Deps {
+            state: Some(state_fb),
+            authority: Some(auth),
+            ..Default::default()
+        },
+    );
+    let (owner_fb, mut rx_fb) = make_client(&srv_fb, "c-fb", "owner-uid", 99);
+    srv_fb
+        .dispatch(
+            &owner_fb,
+            &make_frame(
+                MSG_SERVER_BANNER_SET,
+                &ServerBannerSet {
+                    ack_requested: true,
+                    data_base64: b64(&png),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let saved_fb: AssetMutationSaved = decode(Some(&read_one_frame(&mut rx_fb).await)).unwrap();
+    assert_eq!(saved_fb.operation, MSG_SERVER_BANNER_SET);
+    assert!(fb_dir.path().join("server_banner.png").exists());
+}
+
+#[test]
+fn test_webp_vp8x_bitstream_dimension_mismatch_bomb_rejected() {
+    // Static WebP: VP8X claims 1x1 while VP8 keyframe claims 4097x4097 (bomb).
+    let vp8x_1x1 = vp8x_payload(0, 1, 1);
+    let vp8_bomb = vp8_keyframe_header(4097, 4097);
+    let static_vp8_bomb = build_riff_webp(&[(b"VP8X", &vp8x_1x1), (b"VP8 ", &vp8_bomb)]);
+    assert!(validate_static_image_container(&static_vp8_bomb).is_err());
+    assert!(inspect_asset_image(&static_vp8_bomb).is_err());
+
+    // Static WebP: VP8X claims 1x1 while VP8 keyframe claims 2x2 (mismatch).
+    let vp8_2x2 = vp8_keyframe_header(2, 2);
+    let static_vp8_mismatch = build_riff_webp(&[(b"VP8X", &vp8x_1x1), (b"VP8 ", &vp8_2x2)]);
+    assert!(validate_static_image_container(&static_vp8_mismatch).is_err());
+
+    // Static WebP: VP8X claims 1x1 while VP8L claims 4097x4097 (bomb) or 2x2 (mismatch).
+    let vp8l_bomb = vp8l_header(4097, 4097);
+    let static_vp8l_bomb = build_riff_webp(&[(b"VP8X", &vp8x_1x1), (b"VP8L", &vp8l_bomb)]);
+    assert!(validate_static_image_container(&static_vp8l_bomb).is_err());
+    let vp8l_2x2 = vp8l_header(2, 2);
+    let static_vp8l_mismatch = build_riff_webp(&[(b"VP8X", &vp8x_1x1), (b"VP8L", &vp8l_2x2)]);
+    assert!(validate_static_image_container(&static_vp8l_mismatch).is_err());
+
+    // Animated WebP: VP8X + ANMF claim 1x1 while inner VP8 / VP8L claims 4097x4097 or 2x2.
+    let vp8x_anim_1x1 = vp8x_payload(0x02, 1, 1);
+    let anim = [0u8; 6];
+    let make_anmf = |sub_fourcc: &[u8; 4], sub_payload: &[u8]| -> Vec<u8> {
+        let mut anmf = vec![0u8; 16]; // x=0, y=0, w-1=0 (1), h-1=0 (1), dur=0, flags=0
+        anmf.extend_from_slice(sub_fourcc);
+        anmf.extend_from_slice(&(sub_payload.len() as u32).to_le_bytes());
+        anmf.extend_from_slice(sub_payload);
+        if sub_payload.len() % 2 == 1 {
+            anmf.push(0);
+        }
+        anmf
+    };
+    let anim_vp8_bomb = build_riff_webp(&[
+        (b"VP8X", &vp8x_anim_1x1),
+        (b"ANIM", &anim),
+        (b"ANMF", &make_anmf(b"VP8 ", &vp8_bomb)),
+    ]);
+    assert!(preflight_avatar_webp(&anim_vp8_bomb).is_err());
+    assert!(inspect_avatar_image(&anim_vp8_bomb).is_err());
+
+    let anim_vp8l_mismatch = build_riff_webp(&[
+        (b"VP8X", &vp8x_anim_1x1),
+        (b"ANIM", &anim),
+        (b"ANMF", &make_anmf(b"VP8L", &vp8l_2x2)),
+    ]);
+    assert!(preflight_avatar_webp(&anim_vp8l_mismatch).is_err());
+    assert!(inspect_avatar_image(&anim_vp8l_mismatch).is_err());
+}
+
+#[test]
+fn test_truncated_anmf_subchunk_rejected_without_panic() {
+    // Directly test webp_chunk on every truncated length 0..=7 (previously panicked!).
+    for len in 0..=7usize {
+        let buf = vec![0u8; len];
+        assert!(webp_chunk(&buf, 0).is_err(), "len={len} must return Err");
+    }
+
+    // Animated WebP with a 1..=7 byte ANMF subchunk payload must return Err without panic.
+    let vp8x_anim = vp8x_payload(0x02, 1, 1);
+    let anim = [0u8; 6];
+    for sub_len in 1..=7usize {
+        let mut anmf = vec![0u8; 16 + sub_len];
+        anmf[16..].fill(b'V');
+        let raw = build_riff_webp(&[(b"VP8X", &vp8x_anim), (b"ANIM", &anim), (b"ANMF", &anmf)]);
+        assert!(
+            preflight_avatar_webp(&raw).is_err(),
+            "sub_len={sub_len} must be rejected without panic"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_shared_conversation_file_access_revocation_between_extensions() {
+    let group_id = "22222222-2222-4222-8222-222222222222";
+    let group_folder = format!("private-groups/{group_id}");
+    let vcx_name = format!("{}.vcx", "b".repeat(32));
+
+    let conv_store = Arc::new(FakeConversationStore::default());
+    conv_store
+        .members
+        .lock()
+        .unwrap()
+        .insert(group_id.to_string(), vec![("alice".to_string(), false)]);
+
+    let chat_ext = Arc::new(ChatContentExtension::new());
+    let shared_access = chat_ext.conversation_file_access();
+    let files_ext = Arc::new(
+        FilesAssetsExtension::new()
+            .with_conversation_store(Arc::clone(&conv_store) as _)
+            .with_conversation_file_access(shared_access),
+    );
+    assert!(Arc::ptr_eq(
+        &chat_ext.conversation_file_access(),
+        files_ext.conversation_file_access(),
+    ));
+
+    // Authorize populates the shared cache.
+    files_ext
+        .authorize_conversation_file("alice", &group_folder, "upload", &vcx_name)
+        .await
+        .expect("alice authorized");
+    assert!(
+        files_ext
+            .conversation_file_access()
+            .cached("alice", group_id, Instant::now())
+    );
+
+    // Removing alice from the group & revoking via ChatContentExtension immediately
+    // invalidates FilesAssetsExtension's cache!
+    conv_store.members.lock().unwrap().clear();
+    chat_ext
+        .conversation_file_access()
+        .revoke("alice", group_id);
+    assert!(
+        !files_ext
+            .conversation_file_access()
+            .cached("alice", group_id, Instant::now())
+    );
+
+    let (server_w, _rx) = duplex(1024);
+    let client = Client::new(
+        "c-alice".into(),
+        "127.0.0.1:45000".into(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(server_w)),
+    );
+    client.set_identity("alice", "alice", 2, false);
+    let ctx = RequestContext::new().with_transfer_folder(group_folder);
+    let res = files_ext
+        .guard_conversation_transfer(&ctx, &client, 0)
+        .await;
+    assert!(matches!(res, Err(FtError::AccessRevoked)));
+}
+
+#[test]
+fn test_cached_avatar_preserves_future_mtime_and_legacy_backup_and_symlink_prune_guard() {
+    let dir = TempDirGuard::new("avatar-future-legacy");
+    let storage = AssetStorage::new(dir.path());
+    let png = tiny_png();
+    let gif = tiny_gif();
+
+    // 1. Legacy current avatar preserved into avatars-previous before first replacement.
+    let avatars_dir = dir.path().join("avatars");
+    fs::create_dir_all(&avatars_dir).unwrap();
+    fs::write(avatars_dir.join("legacy-uid.png"), &png).unwrap();
+    assert!(
+        storage
+            .store_avatar("legacy-uid", ".gif", &gif, None)
+            .unwrap()
+    );
+    assert!(!avatars_dir.join("legacy-uid.png").exists());
+    let (prev_raw, prev_ext) = storage
+        .cached_avatar("legacy-uid", &avatar_sum(&png))
+        .expect("legacy avatar must be preserved in avatars-previous");
+    assert_eq!(prev_raw, png);
+    assert_eq!(prev_ext, ".png");
+
+    // 2. Future-dated mtime on avatars-previous must NOT be treated as expired or deleted.
+    let prev_path = dir
+        .path()
+        .join(AVATAR_PREVIOUS_DIR)
+        .join(format!("{}.png", avatar_asset_base("legacy-uid")));
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&prev_path)
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    let (got, ext) = storage
+        .cached_avatar("legacy-uid", &avatar_sum(&png))
+        .expect("future-mtime previous avatar must be preserved");
+    assert_eq!(got, png);
+    assert_eq!(ext, ".png");
+    assert!(prev_path.exists());
+
+    // 3. Symlink at avatars-previous must be rejected by prune_avatar_previous without touching live avatars.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_dir = TempDirGuard::new("prune-symlink");
+        let sym_storage = AssetStorage::new(sym_dir.path());
+        sym_storage.write_avatar("victim", ".png", &png).unwrap();
+        symlink(
+            sym_dir.path().join("avatars"),
+            sym_dir.path().join(AVATAR_PREVIOUS_DIR),
+        )
+        .unwrap();
+        let err = sym_storage
+            .prune_avatar_previous(
+                SystemTime::now() + AVATAR_PREVIOUS_TTL + Duration::from_secs(60),
+            )
+            .unwrap_err();
+        assert!(matches!(err, AssetError::Unsafe(_)), "err={err:?}");
+        assert!(sym_storage.read_avatar("victim").is_ok());
+    }
+}
+
+#[test]
+fn test_root_lock_namespace_equivalence_and_lexical_identity() {
+    let dir = TempDirGuard::new("lock-equiv");
+    let uncreated = dir.path().join("nested").join("new-root");
+    let storage_before = AssetStorage::new(&uncreated);
+
+    // "" and "." must map to the exact same namespace lock.
+    {
+        let _ns = storage_before.lock_namespace("");
+        assert_eq!(storage_before.namespace_ref_count(""), 1);
+        assert_eq!(storage_before.namespace_ref_count("."), 1);
+    }
+    assert_eq!(storage_before.namespace_ref_count(""), 0);
+
+    // Lexical lock key must stay identical before and after root creation.
+    let _hold_before = storage_before.lock_namespace("icons");
+    fs::create_dir_all(&uncreated).unwrap();
+    let storage_after = AssetStorage::new(uncreated.join("."));
+    assert_eq!(storage_after.namespace_ref_count("icons"), 1);
+    assert_eq!(storage_before.root_dir_key(), storage_after.root_dir_key());
+    drop(_hold_before);
+    assert_eq!(storage_after.namespace_ref_count("icons"), 0);
+
+    // Base write lock under "." blocks concurrent lock under "".
+    let storage_dot = AssetStorage::new(&uncreated);
+    let _base_guard = storage_dot.lock_assets(".", true, &["server_icon"]);
+    assert_eq!(storage_after.namespace_ref_count(""), 1);
+}
+
+#[test]
+fn test_avatar_chunk_cache_generation_rejects_stale_insert() {
+    let cache = AvatarChunkCache::new();
+    let key = "root\0alice";
+    let gen0 = cache.generation(key);
+    // Simulate concurrent store_avatar invalidating the key while a reader was reading disk.
+    cache.delete(key);
+    let inserted = cache.put_if_current(
+        key.to_string(),
+        AvatarChunkEntry {
+            raw: b"stale-avatar".to_vec(),
+            content_type: "image/png".into(),
+            at: Instant::now(),
+        },
+        gen0,
+    );
+    assert!(!inserted, "stale generation insert must be rejected");
+    assert!(cache.get(key, Instant::now()).is_none());
+
+    // Subsequent reader capturing the post-invalidation generation succeeds.
+    let gen1 = cache.generation(key);
+    assert!(gen1 > gen0);
+    assert!(cache.put_if_current(
+        key.to_string(),
+        AvatarChunkEntry {
+            raw: b"fresh-avatar".to_vec(),
+            content_type: "image/gif".into(),
+            at: Instant::now(),
+        },
+        gen1,
+    ));
+    let got = cache.get(key, Instant::now()).expect("fresh entry cached");
+    assert_eq!(got.raw, b"fresh-avatar");
+}
+
+#[tokio::test]
+async fn test_role_file_access_guard_weak_drop_and_scope0_end_to_end_transfer() {
+    let dir = TempDirGuard::new("guard-scope0-e2e");
+    let group_id = "33333333-3333-4333-8333-333333333333";
+    let group_folder = format!("private-groups/{group_id}");
+    let payload = b"scope0-hello-world-payload".to_vec();
+    let digest = sha256_hex(&payload);
+    let vcx_name = format!("{}.vcx", &digest[..32]);
+
+    // 1. Weak-ref drop: RoleFileAccessGuard does NOT extend TcpServer / FilesAssetsExtension lifetime.
+    let ft_store = Arc::new(InMemoryFtStore::default());
+    let ft_srv = FtServer::new(
+        FtConfig {
+            addr: "127.0.0.1:12336".into(),
+            root_dir: dir.path().to_path_buf(),
+            max_size_mb: 10,
+            channel_quota_mb: 50,
+            ..Default::default()
+        },
+        Arc::clone(&ft_store),
+    );
+    let conv_store = Arc::new(FakeConversationStore::default());
+    conv_store.members.lock().unwrap().insert(
+        group_id.to_string(),
+        vec![("member-uid".to_string(), false)],
+    );
+    let adapter = Arc::new(FileTransferServerAdapter::new(Arc::clone(&ft_srv)));
+    let ext = Arc::new(
+        FilesAssetsExtension::new()
+            .with_file_transfer(adapter)
+            .with_conversation_store(Arc::clone(&conv_store) as _),
+    );
+    let state = Arc::new(StateManager::new());
+    state.add_channel(Channel {
+        channel_id: 1,
+        name: "general".into(),
+        ..Default::default()
+    });
+    let auth_backend = Arc::new(FakeAuth {
+        user: User {
+            id: 2,
+            unique_id: "member-uid".into(),
+            nickname: "member".into(),
+            display_name: "member".into(),
+            is_bot: false,
+        },
+    });
+    let role_auth = Arc::new(StaticRoleAuthority::with_everyone_caps(
+        99,
+        &[
+            Capability::CONNECT,
+            Capability::VIEW_CHANNEL,
+            Capability::UPLOAD_FILES,
+            Capability::DOWNLOAD_FILES,
+        ],
+    ));
+    let mut cfg = Config::default();
+    cfg.file_root = dir.path().to_string_lossy().into_owned();
+    let server = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth_backend),
+            state: Some(Arc::clone(&state)),
+            channels: Some(Arc::new(ChannelManagerBackend::new(ChannelManager::new(
+                None,
+                Arc::clone(&state),
+            )))),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&state)),
+                Observers::default(),
+            )),
+            authority: Some(role_auth),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+
+    let strong_srv_before = Arc::strong_count(&server);
+    let guard = Arc::new(RoleFileAccessGuard::new(
+        Arc::clone(&server),
+        Arc::clone(&ext),
+    ));
+    assert_eq!(
+        Arc::strong_count(&server),
+        strong_srv_before,
+        "RoleFileAccessGuard must hold only Weak refs"
+    );
+    ft_srv.set_access_guard(Some(Arc::clone(&guard) as _));
+
+    // Attach a real authenticated control session via serve_external_conn.
+    let (mut cli, srv_conn) = duplex(128 * 1024);
+    let srv_bg = Arc::clone(&server);
+    let conn_task = tokio::spawn(async move {
+        let _ = srv_bg
+            .serve_external_conn(srv_conn, ExternalConnInfo::tcp("127.0.0.1:41234"))
+            .await;
+    });
+    let auth_frame = make_frame(
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            client_version: "0.7.1".into(),
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+            username: "member-uid".into(),
+            password: "pw".into(),
+            ..Default::default()
+        },
+    );
+    write_frame_async(&mut cli, &auth_frame).await.unwrap();
+    let auth_resp: AuthResponse = decode(Some(&read_one_frame(&mut cli).await)).unwrap();
+    assert!(auth_resp.ok, "auth failed: {}", auth_resp.reason);
+    // Wait for `MSG_FILE_TRANSFER_INIT_RESPONSE` (skipping any post-auth sync events).
+    async fn read_until(rx: &mut DuplexStream, want: MessageType) -> Frame {
+        for _ in 0..16 {
+            let f = read_one_frame(rx).await;
+            let mt = MessageType(f.msg_type);
+            if mt == want {
+                return f;
+            }
+            if mt == MSG_ERROR {
+                let err: WireError = decode(Some(&f)).unwrap();
+                panic!("unexpected wire error while waiting for {want:?}: {err:?}");
+            }
+        }
+        panic!("did not receive expected message type {want:?}");
+    }
+
+    // 2. End-to-end scope-0 non-reserved upload + download with RoleFileAccessGuard installed.
+    write_frame_async(
+        &mut cli,
+        &make_frame(
+            MSG_FILE_TRANSFER_INIT,
+            &FileTransferInit {
+                channel_id: 0,
+                direction: "upload".into(),
+                folder: String::new(),
+                name: "note.txt".into(),
+                size: payload.len() as i64,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let up_init: FileTransferInitResponse = decode(Some(
+        &read_until(&mut cli, MSG_FILE_TRANSFER_INIT_RESPONSE).await,
+    ))
+    .unwrap();
+    assert!(!up_init.token.is_empty());
+
+    let (mut ft_cli, ft_srv_stream) = duplex(64 * 1024);
+    let ft_bg = Arc::clone(&ft_srv);
+    let ft_task = tokio::spawn(async move {
+        let _ = ft_bg
+            .serve_external_conn(ft_srv_stream, "127.0.0.1:50001")
+            .await;
+    });
+    ft_write_json(
+        &mut ft_cli,
+        FRAME_INIT,
+        &InitMsg {
+            token: up_init.token,
+            transfer_id: up_init.transfer_id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    ft_write_frame(&mut ft_cli, FRAME_CHUNK, &payload)
+        .await
+        .unwrap();
+    ft_write_json(
+        &mut ft_cli,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: digest.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let status_frame = ft_read_frame(&mut ft_cli).await.unwrap();
+    assert_eq!(status_frame.msg_type, FRAME_STATUS);
+    let status: StatusMsg = ft_decode_json(&status_frame).unwrap();
+    assert!(status.ok, "scope-0 upload failed: {}", status.error);
+    drop(ft_cli);
+    ft_task.await.unwrap();
+
+    // Download back over scope-0 with RoleFileAccessGuard active.
+    write_frame_async(
+        &mut cli,
+        &make_frame(
+            MSG_FILE_TRANSFER_INIT,
+            &FileTransferInit {
+                channel_id: 0,
+                direction: "download".into(),
+                folder: String::new(),
+                name: "note.txt".into(),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let dl_init: FileTransferInitResponse = decode(Some(
+        &read_until(&mut cli, MSG_FILE_TRANSFER_INIT_RESPONSE).await,
+    ))
+    .unwrap();
+    let (mut ft_dl_cli, ft_dl_stream) = duplex(64 * 1024);
+    let ft_bg2 = Arc::clone(&ft_srv);
+    let ft_dl_task = tokio::spawn(async move {
+        let _ = ft_bg2
+            .serve_external_conn(ft_dl_stream, "127.0.0.1:50002")
+            .await;
+    });
+    ft_write_json(
+        &mut ft_dl_cli,
+        FRAME_INIT,
+        &InitMsg {
+            token: dl_init.token,
+            transfer_id: dl_init.transfer_id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let mut got_bytes = Vec::new();
+    let mut got_digest = String::new();
+    loop {
+        let f = ft_read_frame(&mut ft_dl_cli).await.unwrap();
+        match f.msg_type {
+            FRAME_CHUNK => got_bytes.extend_from_slice(&f.payload),
+            FRAME_DIGEST => {
+                let d: DigestMsg = ft_decode_json(&f).unwrap();
+                got_digest = d.sha256;
+            }
+            FRAME_STATUS => {
+                let st: StatusMsg = ft_decode_json(&f).unwrap();
+                assert!(st.ok, "scope-0 download failed: {}", st.error);
+                break;
+            }
+            other => panic!("unexpected ft frame {other}"),
+        }
+    }
+    assert_eq!(got_bytes, payload);
+    assert_eq!(got_digest, digest);
+    drop(ft_dl_cli);
+    ft_dl_task.await.unwrap();
+
+    // 3. Scope-0 reserved private-groups upload succeeds for active member.
+    write_frame_async(
+        &mut cli,
+        &make_frame(
+            MSG_FILE_TRANSFER_INIT,
+            &FileTransferInit {
+                channel_id: 0,
+                direction: "upload".into(),
+                folder: group_folder.clone(),
+                name: vcx_name.clone(),
+                size: payload.len() as i64,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let grp_init: FileTransferInitResponse = decode(Some(
+        &read_until(&mut cli, MSG_FILE_TRANSFER_INIT_RESPONSE).await,
+    ))
+    .unwrap();
+    let (mut ft_grp_cli, ft_grp_stream) = duplex(64 * 1024);
+    let ft_bg3 = Arc::clone(&ft_srv);
+    let ft_grp_task = tokio::spawn(async move {
+        let _ = ft_bg3
+            .serve_external_conn(ft_grp_stream, "127.0.0.1:50003")
+            .await;
+    });
+    ft_write_json(
+        &mut ft_grp_cli,
+        FRAME_INIT,
+        &InitMsg {
+            token: grp_init.token,
+            transfer_id: grp_init.transfer_id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    ft_write_frame(&mut ft_grp_cli, FRAME_CHUNK, &payload)
+        .await
+        .unwrap();
+    ft_write_json(
+        &mut ft_grp_cli,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: digest.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let grp_st_frame = ft_read_frame(&mut ft_grp_cli).await.unwrap();
+    let grp_st: StatusMsg = ft_decode_json(&grp_st_frame).unwrap();
+    assert!(grp_st.ok, "group scope-0 upload failed: {}", grp_st.error);
+    drop(ft_grp_cli);
+    ft_grp_task.await.unwrap();
+
+    // 4. Tear down server & extension -> guard fails closed with AccessRevoked and no cycle leaks!
+    drop(cli);
+    conn_task.await.unwrap();
+    ft_srv.set_access_guard(None);
+    ft_srv.close().await;
+    let weak_srv = Arc::downgrade(&server);
+    let weak_ext = Arc::downgrade(&ext);
+    drop(server);
+    drop(ext);
+    assert!(weak_srv.upgrade().is_none(), "TcpServer must not leak");
+    assert!(
+        weak_ext.upgrade().is_none(),
+        "FilesAssetsExtension must not leak"
+    );
+    let dropped_res = noxa_filetransfer::AccessGuard::authorize(
+        guard.as_ref(),
+        RequestContext::new().with_transfer_folder(""),
+        Principal {
+            user_id: 2,
+            session_id: auth_resp.client_id,
+        },
+        0,
+        "download",
+        Box::new(|_| Box::pin(async { Ok(()) })),
+    )
+    .await;
+    assert!(matches!(dropped_res, Err(FtError::AccessRevoked)));
+}
+
+#[tokio::test]
+async fn test_channel_icon_manager_fallback_and_unavailable() {
+    let dir = TempDirGuard::new("ch-icon-mgr");
+    let ext = Arc::new(FilesAssetsExtension::new());
+    let state = Arc::new(StateManager::new());
+    state.add_channel(Channel {
+        channel_id: 1,
+        name: "general".into(),
+        ..Default::default()
+    });
+    let auth = test_role_authority(99, &[Capability::VIEW_CHANNEL]);
+    let mut cfg = Config::default();
+    cfg.file_root = dir.path().to_string_lossy().into_owned();
+
+    // Neither ext.channel_manager nor server.deps.channels configured -> ERR_CODE_UNAVAILABLE.
+    let srv_no_cm = TcpServer::new(
+        cfg,
+        Deps {
+            state: Some(Arc::clone(&state)),
+            authority: Some(auth),
+            extension_dispatcher: Some(ext),
+            ..Default::default()
+        },
+    );
+    let (owner, mut rx) = make_client(&srv_no_cm, "c-owner", "owner-uid", 99);
+    srv_no_cm
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_CHANNEL_ICON_SET,
+                &ChannelIconSet {
+                    channel_id: 1,
+                    data_base64: b64(&tiny_png()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_UNAVAILABLE);
+
+    srv_no_cm
+        .dispatch(
+            &owner,
+            &make_frame(MSG_CHANNEL_ICON_GET, &ChannelIconGet { channel_id: 1 }),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_UNAVAILABLE);
 }

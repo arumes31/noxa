@@ -4,7 +4,7 @@
 //! `internal/server/role_files.go`).
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -522,15 +522,21 @@ pub fn role_transfer_client(server: &TcpServer, principal: &Principal) -> Option
 
 /// [`AccessGuard`] implementation bridging [`TcpServer`] + [`FilesAssetsExtension`]
 /// into `noxa_filetransfer::Server::set_access_guard`.
+///
+/// Stores [`Weak`] references to break the `TcpServer -> FilesAssetsExtension ->
+/// FileTransferServer -> RoleFileAccessGuard -> TcpServer` ownership cycle.
 pub struct RoleFileAccessGuard {
-    server: Arc<TcpServer>,
-    extension: Arc<FilesAssetsExtension>,
+    server: Weak<TcpServer>,
+    extension: Weak<FilesAssetsExtension>,
 }
 
 impl RoleFileAccessGuard {
     #[must_use]
     pub fn new(server: Arc<TcpServer>, extension: Arc<FilesAssetsExtension>) -> Self {
-        Self { server, extension }
+        Self {
+            server: Arc::downgrade(&server),
+            extension: Arc::downgrade(&extension),
+        }
     }
 }
 
@@ -544,8 +550,12 @@ impl AccessGuard for RoleFileAccessGuard {
         effect: GuardEffect<'a>,
     ) -> BoxFuture<'a, Result<(), FtError>> {
         Box::pin(async move {
-            self.extension
-                .guard_role_file_transfer(&self.server, ctx, &principal, scope, direction, effect)
+            let (Some(server), Some(extension)) = (self.server.upgrade(), self.extension.upgrade())
+            else {
+                return Err(FtError::AccessRevoked);
+            };
+            extension
+                .guard_role_file_transfer(&server, ctx, &principal, scope, direction, effect)
                 .await
         })
     }
@@ -842,7 +852,8 @@ impl FilesAssetsExtension {
                 .await;
         }
 
-        let req_ctx = role_file_context(&evaluator, client, msg.channel_id);
+        let req_ctx = role_file_context(&evaluator, client, msg.channel_id)
+            .with_transfer_folder(msg.folder.clone());
         let uploader_quota_mb = server
             .cfg
             .read()
@@ -1104,7 +1115,8 @@ impl FilesAssetsExtension {
                 .await;
         }
 
-        let req_ctx = role_file_context(&evaluator, client, msg.channel_id);
+        let req_ctx = role_file_context(&evaluator, client, msg.channel_id)
+            .with_transfer_folder(msg.folder.clone());
         if let Err(err) = ft
             .delete_file(&req_ctx, msg.channel_id, &msg.folder, &msg.name)
             .await
@@ -1268,7 +1280,8 @@ impl FilesAssetsExtension {
             }
         }
 
-        let req_ctx = role_file_context(&evaluator, client, msg.channel_id);
+        let req_ctx = role_file_context(&evaluator, client, msg.channel_id)
+            .with_transfer_folder(msg.folder.clone());
         if let Err(err) = ft
             .move_file(
                 &req_ctx,
@@ -1503,7 +1516,8 @@ impl FilesAssetsExtension {
             }
         };
 
-        let req_ctx = role_file_context(&evaluator, client, msg.channel_id);
+        let req_ctx = role_file_context(&evaluator, client, msg.channel_id)
+            .with_transfer_folder(msg.folder.clone());
         let (token, expires) = match ft
             .create_link(&req_ctx, msg.channel_id, &msg.folder, &msg.name)
             .await

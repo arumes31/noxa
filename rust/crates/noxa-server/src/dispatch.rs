@@ -144,15 +144,35 @@ impl TcpServer {
             MSG_PRE_KEY_QUERY => self.handle_prekey_query(client, mt, frame).await,
             MSG_OLM_DIRECTORY_REQUEST => self.handle_olm_directory(client, frame).await,
             MSG_OLM_ADMISSION_REQUEST => self.handle_olm_admission(client, frame).await,
-            MSG_AVATAR_SET => self.handle_avatar_set(client, mt, frame).await,
-            MSG_AVATAR_GET => self.handle_avatar_get(client, mt, frame).await,
-            MSG_CHANNEL_ICON_SET => self.handle_channel_icon_set(client, mt, frame).await,
-            MSG_ROLE_CHANNEL_ICON_SET => self.handle_role_channel_icon_set(client, mt, frame).await,
-            MSG_CHANNEL_ICON_GET => self.handle_channel_icon_get(client, mt, frame).await,
-            MSG_SERVER_BANNER_SET => self.handle_server_banner_set(client, mt, frame).await,
-            MSG_SERVER_BANNER_GET => self.handle_server_banner_get(client, mt, frame).await,
-            MSG_SERVER_ICON_SET => self.handle_server_icon_set(client, mt, frame).await,
-            MSG_SERVER_ICON_GET => self.handle_server_icon_get(client, mt, frame).await,
+            MSG_AVATAR_SET
+            | MSG_AVATAR_GET
+            | MSG_CHANNEL_ICON_SET
+            | MSG_ROLE_CHANNEL_ICON_SET
+            | MSG_CHANNEL_ICON_GET
+            | MSG_SERVER_BANNER_SET
+            | MSG_SERVER_BANNER_GET
+            | MSG_SERVER_ICON_SET
+            | MSG_SERVER_ICON_GET => {
+                if let Some(ext) = self.deps.extension_dispatcher.as_ref()
+                    && ext.dispatch(self, client, mt, frame).await?
+                {
+                    return Ok(());
+                }
+                match mt {
+                    MSG_AVATAR_SET => self.handle_avatar_set(client, mt, frame).await,
+                    MSG_AVATAR_GET => self.handle_avatar_get(client, mt, frame).await,
+                    MSG_CHANNEL_ICON_SET => self.handle_channel_icon_set(client, mt, frame).await,
+                    MSG_ROLE_CHANNEL_ICON_SET => {
+                        self.handle_role_channel_icon_set(client, mt, frame).await
+                    }
+                    MSG_CHANNEL_ICON_GET => self.handle_channel_icon_get(client, mt, frame).await,
+                    MSG_SERVER_BANNER_SET => self.handle_server_banner_set(client, mt, frame).await,
+                    MSG_SERVER_BANNER_GET => self.handle_server_banner_get(client, mt, frame).await,
+                    MSG_SERVER_ICON_SET => self.handle_server_icon_set(client, mt, frame).await,
+                    MSG_SERVER_ICON_GET => self.handle_server_icon_get(client, mt, frame).await,
+                    _ => unreachable!(),
+                }
+            }
             MSG_CLIENT_INFO_QUERY => self.handle_client_info_query(client, mt, frame).await,
             MSG_COMPLAINT => self.handle_complaint(client, mt, frame).await,
             MSG_COMPLAINT_LIST => self.handle_complaint_list(client, mt, frame).await,

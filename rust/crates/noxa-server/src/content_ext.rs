@@ -58,7 +58,7 @@ pub struct ChatContentExtension {
     pub(crate) conversation_read_rate: SlidingRateLimiter,
     pub(crate) conversation_signal_rate: SlidingRateLimiter,
     pub(crate) conversation_activity: ConversationActivityRevocations,
-    pub(crate) conversation_files: ConversationFileAccess,
+    pub(crate) conversation_files: Arc<ConversationFileAccess>,
     pub(crate) spool_await: StdMutex<HashMap<i64, SpoolWait>>,
     pub(crate) spool_delivery: [AsyncMutex<()>; 64],
     pub(crate) exclusive_mod_mu: AsyncMutex<()>,
@@ -97,7 +97,7 @@ impl ChatContentExtension {
             conversation_read_rate: SlidingRateLimiter::new(30, Duration::from_secs(3)),
             conversation_signal_rate: SlidingRateLimiter::new(30, Duration::from_secs(3)),
             conversation_activity: ConversationActivityRevocations::new(),
-            conversation_files: ConversationFileAccess::new(),
+            conversation_files: Arc::new(ConversationFileAccess::new()),
             spool_await: StdMutex::new(HashMap::new()),
             spool_delivery: std::array::from_fn(|_| AsyncMutex::new(())),
             exclusive_mod_mu: AsyncMutex::new(()),
@@ -135,6 +135,19 @@ impl ChatContentExtension {
     pub fn with_extra_hooks(mut self, hooks: Arc<dyn ContentServerHooks>) -> Self {
         self.extra_hooks = Some(hooks);
         self
+    }
+
+    #[must_use]
+    pub fn with_conversation_file_access(mut self, access: Arc<ConversationFileAccess>) -> Self {
+        self.conversation_files = access;
+        self
+    }
+
+    /// Returns the shared private-group file authorization table so sibling
+    /// extensions (such as [`crate::FilesAssetsExtension`]) observe revocations.
+    #[must_use]
+    pub fn conversation_file_access(&self) -> Arc<ConversationFileAccess> {
+        Arc::clone(&self.conversation_files)
     }
 }
 

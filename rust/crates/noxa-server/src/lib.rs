@@ -1,5 +1,5 @@
-//! Control-channel server (`noxa-server`, Phase 6 Waves 6A + 6B + 6C-1 — port
-//! of `internal/server/`):
+//! Control-channel server (`noxa-server`, Phase 6 Waves 6A + 6B + 6C-1 + 6C-2 —
+//! port of `internal/server/`):
 //! - Hub, dependencies, cancellable concurrency primitives & verified secrets cache
 //! - Control TCP + TLS 1.3 (`aws-lc-rs`, zero `ring`) & external stream transport
 //! - UDP ping/pong probe listener & per-IP token-bucket rate limiter
@@ -18,6 +18,8 @@
 //!   client-info/screenshare extras (Wave 6B)
 //! - Channels, chat, chat keys/migration/chatx, conversations, discussions,
 //!   polls, webhooks, rules & moderation (Wave 6C-1)
+//! - File transfers, confined assets/avatars/icons/banners, animation & chunk
+//!   cache, and link previews (Wave 6C-2)
 //! - Modular frame dispatcher with [`ExtensionDispatcher`] hooks for Waves 6C–6E.
 
 pub mod auth_handlers;
@@ -266,14 +268,14 @@ pub mod link_preview_handlers;
 pub use asset_handlers::{
     ASSET_DIR_MODE, ASSET_FILE_MODE, ASSET_IMAGE_DECODE_SEMAPHORE, ASSET_IMAGE_FORMATS, AssetError,
     AssetImage, AssetImageFormat, AssetOperationGuard, AssetStorage, DecodeSlots,
-    EVENT_AVATAR_CHANGED, EVENT_CHANNEL_ICON_CHANGED, EVENT_SERVER_BANNER_CHANGED,
     MAX_ASSET_IMAGE_BYTES, MAX_ASSET_IMAGE_DIMENSION, MAX_ASSET_IMAGE_PIXELS,
     MAX_ASSET_VALIDATION_ENTRIES, MAX_CONCURRENT_IMAGE_DECODES, NamespaceLockGuard,
     acknowledge_asset, asset_format_for_decoder, asset_format_for_extension, asset_image_path,
     asset_modes_enforce_access, asset_reply, asset_storage_security_warnings, avatar_asset_base,
-    decode_image, discover_channel_icon_ids, inspect_asset_image, inspect_asset_image_with_slots,
-    skip_gif_sub_blocks, validate_asset_component, validate_asset_dir, validate_asset_image,
-    validate_static_image_container, with_asset_image_decode_slot,
+    decode_image as decode_static_asset_image, discover_channel_icon_ids, inspect_asset_image,
+    inspect_asset_image_with_slots, skip_gif_sub_blocks, validate_asset_component,
+    validate_asset_dir, validate_asset_image, validate_static_image_container,
+    with_asset_image_decode_slot,
 };
 pub use avatar_cache::{
     AVATAR_CHUNK_CACHE_SIZE, AVATAR_CHUNK_CACHE_TTL, AVATAR_PREVIOUS_DIR, AVATAR_PREVIOUS_TTL,

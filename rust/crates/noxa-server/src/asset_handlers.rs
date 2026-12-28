@@ -6,18 +6,18 @@
 //! `internal/server/role_assets.go`, and asset handlers in
 //! `internal/server/extras.go`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
-use image::{ImageFormat, ImageReader};
+use image::{ImageFormat, ImageReader, Limits};
 use noxa_authorization::{Capability, Error as AuthzError};
 use noxa_netproto::{
     ASSET_CHUNK_SIZE, AssetChunk, AssetChunkRequest, AssetMutationSaved, AvatarData, AvatarGet,
@@ -27,15 +27,17 @@ use noxa_netproto::{
     MessageType, RoleChannelIconSaved, ServerBannerData, ServerBannerGet, ServerBannerSet,
     ServerIconData, ServerIconGet, ServerIconSet, decode,
 };
+#[cfg(windows)]
 use same_file::Handle;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::avatar_cache::{
     AVATAR_PREVIOUS_DIR, AVATAR_PREVIOUS_TTL, AvatarChunkCache, AvatarChunkEntry, avatar_sum,
-    decode_avatar_image, validate_image_for_directory,
+    decode_avatar_image, validate_image_for_directory, webp_bitstream_dimensions,
 };
 use crate::content_store::{ContentStoreError, EmojiAssetInfo, EmojiAssetStore};
+use crate::deps::BackendError;
 use crate::files_assets_ext::FilesAssetsExtension;
 use crate::hub::{
     Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
@@ -490,6 +492,8 @@ fn validate_static_webp(raw: &[u8]) -> Result<(), AssetError> {
             "malformed WebP RIFF length".to_string(),
         ));
     }
+    let mut vp8x_dims: Option<(u32, u32)> = None;
+    let mut saw_image = false;
     let mut position = 12usize;
     while (position as u64) < declared_size {
         if raw.len() - position < 8 {
@@ -497,7 +501,12 @@ fn validate_static_webp(raw: &[u8]) -> Result<(), AssetError> {
                 "malformed WebP chunk header".to_string(),
             ));
         }
-        let chunk_name = &raw[position..position + 4];
+        let chunk_name = [
+            raw[position],
+            raw[position + 1],
+            raw[position + 2],
+            raw[position + 3],
+        ];
         let chunk_size = u32::from_le_bytes([
             raw[position + 4],
             raw[position + 5],
@@ -513,22 +522,61 @@ fn validate_static_webp(raw: &[u8]) -> Result<(), AssetError> {
                 "malformed WebP chunk length".to_string(),
             ));
         }
-        if chunk_name == b"ANIM" || chunk_name == b"ANMF" {
-            return Err(AssetError::Invalid(
-                "animated WebP images are not supported".to_string(),
-            ));
-        }
-        if chunk_name == b"VP8X" {
-            if chunk_size < 1 {
-                return Err(AssetError::Invalid(
-                    "malformed WebP extended header".to_string(),
-                ));
-            }
-            if raw[data_start] & 0x02 != 0 {
+        let chunk_data = &raw[data_start..data_end];
+        match &chunk_name {
+            b"ANIM" | b"ANMF" => {
                 return Err(AssetError::Invalid(
                     "animated WebP images are not supported".to_string(),
                 ));
             }
+            b"VP8X" => {
+                if vp8x_dims.is_some() || chunk_size != 10 {
+                    return Err(AssetError::Invalid(
+                        "malformed WebP extended header".to_string(),
+                    ));
+                }
+                if chunk_data[0] & 0x02 != 0 {
+                    return Err(AssetError::Invalid(
+                        "animated WebP images are not supported".to_string(),
+                    ));
+                }
+                let xw = (u32::from(chunk_data[4])
+                    | (u32::from(chunk_data[5]) << 8)
+                    | (u32::from(chunk_data[6]) << 16))
+                    .saturating_add(1);
+                let xh = (u32::from(chunk_data[7])
+                    | (u32::from(chunk_data[8]) << 8)
+                    | (u32::from(chunk_data[9]) << 16))
+                    .saturating_add(1);
+                if xw == 0
+                    || xh == 0
+                    || xw > MAX_ASSET_IMAGE_DIMENSION
+                    || xh > MAX_ASSET_IMAGE_DIMENSION
+                    || u64::from(xw).saturating_mul(u64::from(xh)) > MAX_ASSET_IMAGE_PIXELS
+                {
+                    return Err(AssetError::Invalid(format!(
+                        "image dimensions {xw}x{xh} exceed the limit"
+                    )));
+                }
+                vp8x_dims = Some((xw, xh));
+            }
+            b"VP8 " | b"VP8L" => {
+                if saw_image {
+                    return Err(AssetError::Invalid(
+                        "duplicate WebP image chunk".to_string(),
+                    ));
+                }
+                let (bw, bh) = webp_bitstream_dimensions(&chunk_name, chunk_data)?;
+                if let Some((xw, xh)) = vp8x_dims
+                    && (bw, bh) != (xw, xh)
+                {
+                    return Err(AssetError::Invalid(
+                        "WebP bitstream dimensions disagree with VP8X header".to_string(),
+                    ));
+                }
+                saw_image = true;
+            }
+            _ => {}
         }
         position = data_end
             .checked_add(chunk_size % 2)
@@ -538,6 +586,11 @@ fn validate_static_webp(raw: &[u8]) -> Result<(), AssetError> {
                 "malformed WebP chunk padding".to_string(),
             ));
         }
+    }
+    if !saw_image {
+        return Err(AssetError::Invalid(
+            "malformed WebP container without image chunk".to_string(),
+        ));
     }
     Ok(())
 }
@@ -580,7 +633,14 @@ pub fn inspect_asset_image_with_slots(
         let format = asset_format_for_decoder(decoder_name).ok_or_else(|| {
             AssetError::Invalid(format!("unsupported decoded image type {decoder_name:?}"))
         })?;
-        let (w, h) = ImageReader::with_format(Cursor::new(raw), guessed)
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_ASSET_IMAGE_DIMENSION);
+        limits.max_image_height = Some(MAX_ASSET_IMAGE_DIMENSION);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+
+        let mut dim_reader = ImageReader::with_format(Cursor::new(raw), guessed);
+        dim_reader.limits(limits.clone());
+        let (w, h) = dim_reader
             .into_dimensions()
             .map_err(|e| AssetError::Invalid(format!("decoding image configuration: {e}")))?;
         if w == 0
@@ -593,7 +653,10 @@ pub fn inspect_asset_image_with_slots(
                 "image dimensions {w}x{h} exceed the limit"
             )));
         }
-        let decoded = image::load_from_memory_with_format(raw, guessed)
+        let mut decode_reader = ImageReader::with_format(Cursor::new(raw), guessed);
+        decode_reader.limits(limits);
+        let decoded = decode_reader
+            .decode()
             .map_err(|e| AssetError::Invalid(format!("decoding image: {e}")))?;
         if decoded.width() != w || decoded.height() != h {
             return Err(AssetError::Invalid(
@@ -892,6 +955,39 @@ pub struct AssetStorage {
     root_dir: PathBuf,
 }
 
+fn lexical_root_key(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(cleaned.components().next_back(), Some(Component::Normal(_))) {
+                    cleaned.pop();
+                } else if !cleaned.is_absolute() {
+                    cleaned.push(comp.as_os_str());
+                }
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    let mut key = cleaned.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        key = key.to_ascii_lowercase();
+    }
+    key
+}
+
+fn normalize_namespace(dir: &str) -> &str {
+    if dir == "." { "" } else { dir }
+}
+
 impl AssetStorage {
     #[must_use]
     pub fn new(root_dir: impl AsRef<Path>) -> Self {
@@ -907,17 +1003,11 @@ impl AssetStorage {
 
     #[must_use]
     pub fn root_dir_key(&self) -> String {
-        self.root_dir.to_string_lossy().into_owned()
+        lexical_root_key(&self.root_dir)
     }
 
     fn lock_set(&self) -> Arc<AssetLockSet> {
-        let mut key = fs::canonicalize(&self.root_dir)
-            .unwrap_or_else(|_| self.root_dir.clone())
-            .to_string_lossy()
-            .into_owned();
-        if cfg!(windows) {
-            key = key.to_ascii_lowercase();
-        }
+        let key = lexical_root_key(&self.root_dir);
         let registry = ASSET_STORAGE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(key)
@@ -927,6 +1017,7 @@ impl AssetStorage {
 
     /// Acquires the namespace lock (shared) followed by sorted per-base locks.
     pub fn lock_assets(&self, dir: &str, write: bool, bases: &[&str]) -> AssetOperationGuard {
+        let dir = normalize_namespace(dir);
         let locks = self.lock_set();
         let ns_guard = locks.namespaces.lock(dir, false);
         let ordered: BTreeSet<&str> = bases.iter().copied().collect();
@@ -943,6 +1034,7 @@ impl AssetStorage {
 
     /// Acquires an exclusive lock on an entire asset namespace directory.
     pub fn lock_namespace(&self, dir: &str) -> NamespaceLockGuard {
+        let dir = normalize_namespace(dir);
         let locks = self.lock_set();
         let ns_guard = locks.namespaces.lock(dir, true);
         NamespaceLockGuard {
@@ -953,6 +1045,7 @@ impl AssetStorage {
     /// Returns the number of active holders/waiters on `dir` (for tests).
     #[must_use]
     pub fn namespace_ref_count(&self, dir: &str) -> usize {
+        let dir = normalize_namespace(dir);
         self.lock_set().namespaces.waiters_for(dir)
     }
 
@@ -971,6 +1064,7 @@ impl AssetStorage {
                 "asset root is not a real directory".to_string(),
             ));
         }
+        #[cfg(windows)]
         let before_handle = Handle::from_path(&self.root_dir)
             .map_err(|e| AssetError::Io(format!("inspecting asset root handle: {e}")))?;
         let root = Dir::open_ambient_dir(&self.root_dir, cap_std::ambient_authority())
@@ -983,14 +1077,30 @@ impl AssetStorage {
                 "asset root changed while opening".to_string(),
             ));
         }
-        let after_handle = Handle::from_path(&self.root_dir)
-            .map_err(|e| AssetError::Io(format!("verifying asset root handle: {e}")))?;
-        if before_handle != after_handle {
-            return Err(AssetError::Unsafe(
-                "asset root changed while opening".to_string(),
-            ));
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as CapMetaExt;
+            use std::os::unix::fs::MetadataExt as StdMetaExt;
+            if before.dev() != opened_meta.dev() || before.ino() != opened_meta.ino() {
+                return Err(AssetError::Unsafe(
+                    "asset root changed while opening".to_string(),
+                ));
+            }
+            restrict_opened_dir_permissions(&root, "asset root")?;
         }
-        restrict_dir_permissions(&self.root_dir)?;
+        #[cfg(windows)]
+        {
+            let opened_file = root
+                .open(".")
+                .map_err(|e| AssetError::Io(format!("opening asset root handle: {e}")))?;
+            let opened_handle = Handle::from_file(opened_file.into_std())
+                .map_err(|e| AssetError::Io(format!("verifying asset root handle: {e}")))?;
+            if before_handle != opened_handle {
+                return Err(AssetError::Unsafe(
+                    "asset root changed while opening".to_string(),
+                ));
+            }
+        }
         Ok(root)
     }
 
@@ -1113,7 +1223,8 @@ impl AssetStorage {
     }
 
     /// Stores `data` as the user's current avatar, preserving any replaced
-    /// avatar in `avatars-previous` and invalidating `chunk_cache`.
+    /// avatar (including a legacy raw-ID file) in `avatars-previous` and
+    /// invalidating `chunk_cache`.
     /// Returns `Ok(false)` when `data` is byte-identical to the current avatar
     /// (`storeAvatar` in `avatar_cache.go`).
     pub fn store_avatar(
@@ -1132,13 +1243,26 @@ impl AssetStorage {
             self.lock_assets("avatars", true, &[&base])
         };
         let root = self.open_root()?;
-        match read_valid_image_variant(&root, "avatars", &base) {
-            Ok((raw, _)) if raw == data => return Ok(false),
-            Ok((raw, current)) => {
-                write_image_at_root(&root, AVATAR_PREVIOUS_DIR, &base, current.extension, &raw)?;
+        let current = match read_valid_image_variant(&root, "avatars", &base) {
+            Ok(v) => Some(v),
+            Err(AssetError::NotFound) if has_legacy => {
+                match read_valid_image_variant(&root, "avatars", unique_id) {
+                    Ok(v) => Some(v),
+                    Err(AssetError::NotFound) => None,
+                    Err(err) => return Err(err),
+                }
             }
-            Err(AssetError::NotFound) => {}
+            Err(AssetError::NotFound) => None,
             Err(err) => return Err(err),
+        };
+        if let Some((raw, cur)) = current {
+            if raw == data {
+                if cur.base != base {
+                    write_avatar_at_root(&root, unique_id, &base, extension, data)?;
+                }
+                return Ok(false);
+            }
+            write_image_at_root(&root, AVATAR_PREVIOUS_DIR, &base, cur.extension, &raw)?;
         }
         write_avatar_at_root(&root, unique_id, &base, extension, data)?;
         if let Some(cache) = chunk_cache {
@@ -1166,11 +1290,12 @@ impl AssetStorage {
         let (raw, img) = read_valid_image_variant(&root, AVATAR_PREVIOUS_DIR, &base)?;
         let rel = format!("{AVATAR_PREVIOUS_DIR}/{}", img.file_name);
         let expired = match regular_asset_info(&root, &rel) {
-            Ok(info) => info
-                .modified()
-                .ok()
-                .and_then(|m| SystemTime::now().duration_since(m.into_std()).ok())
-                .is_none_or(|age| age > AVATAR_PREVIOUS_TTL),
+            Ok(info) => info.modified().map_or(true, |m| {
+                SystemTime::now()
+                    .duration_since(m.into_std())
+                    .unwrap_or(Duration::ZERO)
+                    > AVATAR_PREVIOUS_TTL
+            }),
             Err(_) => true,
         };
         if expired {
@@ -1187,37 +1312,48 @@ impl AssetStorage {
     /// (`pruneAvatarPrevious` in `avatar_cache.go`).
     pub fn prune_avatar_previous(&self, now: SystemTime) -> Result<usize, AssetError> {
         let root = self.open_root()?;
+        match normalize_asset_dir(&root, AVATAR_PREVIOUS_DIR) {
+            Ok(()) => {}
+            Err(AssetError::NotFound) => return Ok(0),
+            Err(err) => return Err(err),
+        }
         let entries = match root.read_dir(AVATAR_PREVIOUS_DIR) {
             Ok(rd) => rd,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(AssetError::from(err)),
         };
+        let names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .collect();
         let mut removed = 0usize;
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.is_file() {
+        for name in names {
+            if name.starts_with('.') {
                 continue;
             }
+            let lock_base = split_supported_filename(&name)
+                .map(|(base, _)| base)
+                .unwrap_or(name.as_str());
+            let _avatar_guard = self.lock_assets("avatars", true, &[lock_base]);
+            let rel = format!("{AVATAR_PREVIOUS_DIR}/{name}");
+            let Ok(meta) = regular_asset_info(&root, &rel) else {
+                continue;
+            };
             let Ok(mtime) = meta.modified() else {
                 continue;
             };
             let age = now
                 .duration_since(mtime.into_std())
-                .unwrap_or(std::time::Duration::ZERO);
+                .unwrap_or(Duration::ZERO);
             if age <= AVATAR_PREVIOUS_TTL {
                 continue;
             }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if root
-                .remove_file(format!("{AVATAR_PREVIOUS_DIR}/{name}"))
-                .is_ok()
-            {
+            if root.remove_file(&rel).is_ok() {
                 removed += 1;
             }
+        }
+        if removed > 0 {
+            let _ = sync_asset_dir(&root, AVATAR_PREVIOUS_DIR);
         }
         Ok(removed)
     }
@@ -1467,17 +1603,16 @@ fn create_dir_all_restricted(path: &Path) -> Result<(), AssetError> {
     }
 }
 
-fn restrict_dir_permissions(path: &Path) -> Result<(), AssetError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(ASSET_DIR_MODE))
-            .map_err(|e| AssetError::Io(format!("restricting asset root permissions: {e}")))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+#[cfg(unix)]
+fn restrict_opened_dir_permissions(dir: &Dir, label: &str) -> Result<(), AssetError> {
+    use cap_std::fs::PermissionsExt;
+    let handle = dir
+        .open(".")
+        .map_err(|e| AssetError::Io(format!("opening {label} for chmod: {e}")))?;
+    let perms = cap_std::fs::Permissions::from_mode(ASSET_DIR_MODE);
+    handle
+        .set_permissions(perms)
+        .map_err(|e| AssetError::Io(format!("restricting {label} permissions: {e}")))?;
     Ok(())
 }
 
@@ -1523,12 +1658,7 @@ fn normalize_asset_dir(root: &Dir, dir: &str) -> Result<(), AssetError> {
         )));
     }
     #[cfg(unix)]
-    {
-        use cap_std::fs::PermissionsExt;
-        let perms = cap_std::fs::Permissions::from_mode(ASSET_DIR_MODE);
-        root.set_permissions(dir, perms)
-            .map_err(|e| AssetError::Io(format!("restricting asset directory permissions: {e}")))?;
-    }
+    restrict_opened_dir_permissions(&opened_dir, "asset directory")?;
     Ok(())
 }
 
@@ -1823,15 +1953,29 @@ fn restore_image_variants(
     base: &str,
     snapshots: &[AssetImageSnapshot],
 ) -> Result<(), AssetError> {
-    let _ = remove_images_at_root(root, dir, base, false)?;
     if snapshots.is_empty() {
+        let _ = remove_images_at_root(root, dir, base, false)?;
         return Ok(());
     }
     ensure_asset_dir(root, dir)?;
+    // Restore or verify every original variant BEFORE unlinking any extra
+    // variants, skipping rewrites when on-disk bytes still match the snapshot.
     for snap in snapshots {
         let rel = asset_image_path(dir, base, snap.image.extension)?;
+        if let Ok(existing) = read_regular_asset(root, &rel, MAX_ASSET_IMAGE_BYTES)
+            && existing == snap.data
+        {
+            continue;
+        }
         write_asset_atomic(root, &rel, &snap.data)?;
     }
+    let expected_exts: HashSet<&str> = snapshots.iter().map(|s| s.image.extension).collect();
+    let current = existing_image_variants(root, dir, base)?;
+    let extras: Vec<AssetImage> = current
+        .into_iter()
+        .filter(|img| !expected_exts.contains(img.extension))
+        .collect();
+    remove_known_variants(root, dir, &extras)?;
     sync_asset_dir(root, dir)
 }
 
@@ -2135,19 +2279,25 @@ impl FilesAssetsExtension {
                     .await;
             }
         };
-        let _role_guard = client.lock_role_action().await;
-        let evaluator = match server.require_role_session(client) {
-            Ok(e) => e,
-            Err(err) => return server.send_role_error(client, origin, err).await,
-        };
-
-        // Check live member visibility under the short metadata lock, then
-        // release it BEFORE any disk read, image decode, or socket write.
+        // Check session & live member visibility under the short metadata lock,
+        // then drop it BEFORE any disk read, image decode, or socket write
+        // (matching `push_extras::handle_avatar_get` and preventing AB-BA
+        // deadlock with `role_metadata_mu` -> `lock_role_action`).
         let (visible, unavailable) = {
             let _meta = server.role_metadata_mu.lock().await;
+            let evaluator = match server.require_role_session(client) {
+                Ok(e) => e,
+                Err(err) => {
+                    drop(_meta);
+                    return server.send_role_error(client, origin, err).await;
+                }
+            };
             if msg.unique_id == client.unique_id() {
                 (true, false)
             } else if let Some(state) = server.deps.state.as_ref() {
+                let can_see_hidden = evaluator
+                    .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
+                    .allowed;
                 let mut found = false;
                 for peer in server.all_clients() {
                     if peer.unique_id() != msg.unique_id {
@@ -2161,10 +2311,7 @@ impl FilesAssetsExtension {
                                 &Capability::VIEW_CHANNEL,
                             )
                             .allowed
-                        && (!state.presence_hidden(&member)
-                            || evaluator
-                                .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
-                                .allowed)
+                        && (!state.presence_hidden(&member) || can_see_hidden)
                     {
                         found = true;
                         break;
@@ -2207,6 +2354,7 @@ impl FilesAssetsExtension {
         let (raw, content_type) = if let Some(entry) = cached {
             (entry.raw, entry.content_type)
         } else {
+            let cache_gen = self.avatar_chunks.generation(&key);
             let uid = msg.unique_id.clone();
             let read_res = tokio::task::spawn_blocking(move || storage.read_avatar(&uid))
                 .await
@@ -2239,13 +2387,14 @@ impl FilesAssetsExtension {
                 }
             };
             if msg.chunk.chunked && raw.len() > ASSET_CHUNK_SIZE {
-                self.avatar_chunks.put(
+                self.avatar_chunks.put_if_current(
                     key,
                     AvatarChunkEntry {
                         raw: raw.clone(),
                         content_type: ct.clone(),
                         at: now,
                     },
+                    cache_gen,
                 );
             }
             (raw, ct)
@@ -2421,42 +2570,84 @@ impl FilesAssetsExtension {
         };
 
         let name = msg.channel_id.to_string();
-        let st_write = storage.clone();
-        let name_write = name.clone();
-        let write_res = tokio::task::spawn_blocking(move || {
-            st_write.write_image("icons", &name_write, ext, &raw)
-        })
-        .await
-        .map_err(|e| AssetError::Io(e.to_string()))
-        .and_then(|r| r);
-        if write_res.is_err() {
-            return server
-                .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "storing icon failed")
+        let outcome: Result<(), BackendError> = if let Some(cm) = self.channel_manager.as_ref() {
+            let mut inner_err: Option<BackendError> = None;
+            let res = cm
+                .with_channel_lifecycle(msg.channel_id, || {
+                    if state.get_channel(msg.channel_id).is_none() {
+                        inner_err = Some(BackendError::NotFound);
+                        return Err(noxa_channels::Error::ChannelNotFound);
+                    }
+                    if storage.write_image("icons", &name, ext, &raw).is_err() {
+                        inner_err =
+                            Some(BackendError::Unavailable("storing icon failed".to_string()));
+                        return Ok(());
+                    }
+                    if !state.set_channel_has_icon(msg.channel_id, true) {
+                        let _ = storage.remove_image("icons", &name);
+                        inner_err = Some(BackendError::NotFound);
+                        return Err(noxa_channels::Error::ChannelNotFound);
+                    }
+                    Ok(())
+                })
                 .await;
-        }
-
-        let marked = if let Some(cm) = self.channel_manager.as_ref() {
-            cm.with_channel_lifecycle(msg.channel_id, || {
-                if !state.set_channel_has_icon(msg.channel_id, true) {
-                    return Err(noxa_channels::Error::ChannelNotFound);
+            if let Some(err) = inner_err {
+                Err(err)
+            } else {
+                match res {
+                    Ok(()) => Ok(()),
+                    Err(noxa_channels::Error::ChannelNotFound) => Err(BackendError::NotFound),
+                    Err(err) => Err(BackendError::Unavailable(err.to_string())),
                 }
-                Ok(())
-            })
-            .await
-            .is_ok()
+            }
+        } else if let Some(channels) = server.deps.channels.as_ref() {
+            let st_arc = Arc::clone(state);
+            let ch_id = msg.channel_id;
+            let name_op = name.clone();
+            channels
+                .with_channel_lifecycle(
+                    ch_id,
+                    Box::new(move || {
+                        if st_arc.get_channel(ch_id).is_none() {
+                            return Err(BackendError::NotFound);
+                        }
+                        if storage.write_image("icons", &name_op, ext, &raw).is_err() {
+                            return Err(BackendError::Unavailable(
+                                "storing icon failed".to_string(),
+                            ));
+                        }
+                        if !st_arc.set_channel_has_icon(ch_id, true) {
+                            let _ = storage.remove_image("icons", &name_op);
+                            return Err(BackendError::NotFound);
+                        }
+                        Ok(())
+                    }),
+                )
+                .await
         } else {
-            state.set_channel_has_icon(msg.channel_id, true)
-        };
-        if !marked {
-            let st_cleanup = storage.clone();
-            let name_cleanup = name.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = st_cleanup.remove_image("icons", &name_cleanup);
-            })
-            .await;
             return server
-                .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
+                .send_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "channel manager unavailable",
+                )
                 .await;
+        };
+
+        if let Err(err) = outcome {
+            return match err {
+                BackendError::NotFound => {
+                    server
+                        .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
+                        .await
+                }
+                _ => {
+                    server
+                        .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "storing icon failed")
+                        .await
+                }
+            };
         }
 
         server.broadcast_event(
@@ -2528,43 +2719,56 @@ impl FilesAssetsExtension {
                 .await;
         };
 
-        let has_icon = if let Some(cm) = self.channel_manager.as_ref() {
-            let mut present = false;
-            let _ = cm
-                .with_channel_lifecycle(msg.channel_id, || {
-                    if let Some(ch) = state.get_channel(msg.channel_id) {
-                        present = ch.has_icon;
-                    }
-                    Ok(())
-                })
-                .await;
-            present
-        } else {
-            state
-                .get_channel(msg.channel_id)
-                .is_some_and(|ch| ch.has_icon)
-        };
-        if !has_icon {
-            return server
-                .write_message(
-                    client,
-                    MSG_CHANNEL_ICON_DATA,
-                    &ChannelIconData {
-                        channel_id: msg.channel_id,
-                        ..Default::default()
-                    },
-                )
-                .await;
-        }
-
         let storage = self.asset_storage(server);
         let name = msg.channel_id.to_string();
-        let read_res = tokio::task::spawn_blocking(move || storage.read_image("icons", &name))
-            .await
-            .map_err(|e| AssetError::Io(e.to_string()))
-            .and_then(|r| r);
+        let read_res: Option<(Vec<u8>, AssetImage)> =
+            if let Some(cm) = self.channel_manager.as_ref() {
+                let mut found = None;
+                let _ = cm
+                    .with_channel_lifecycle(msg.channel_id, || {
+                        if state
+                            .get_channel(msg.channel_id)
+                            .is_some_and(|ch| ch.has_icon)
+                            && let Ok(pair) = storage.read_image("icons", &name)
+                        {
+                            found = Some(pair);
+                        }
+                        Ok(())
+                    })
+                    .await;
+                found
+            } else if let Some(channels) = server.deps.channels.as_ref() {
+                let slot = Arc::new(Mutex::new(None));
+                let slot_op = Arc::clone(&slot);
+                let st_arc = Arc::clone(state);
+                let ch_id = msg.channel_id;
+                let _ = channels
+                    .with_channel_lifecycle(
+                        ch_id,
+                        Box::new(move || {
+                            if st_arc.get_channel(ch_id).is_some_and(|ch| ch.has_icon)
+                                && let Ok(pair) = storage.read_image("icons", &name)
+                            {
+                                *slot_op.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
+                            }
+                            Ok(())
+                        }),
+                    )
+                    .await;
+                slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            } else {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_UNAVAILABLE,
+                        "channel manager unavailable",
+                    )
+                    .await;
+            };
+
         match read_res {
-            Ok((raw, img)) => {
+            Some((raw, img)) => {
                 server
                     .write_message(
                         client,
@@ -2577,7 +2781,7 @@ impl FilesAssetsExtension {
                     )
                     .await
             }
-            Err(_) => {
+            None => {
                 server
                     .write_message(
                         client,

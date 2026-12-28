@@ -217,7 +217,7 @@ impl ExtensionDispatcher for FilesAssetsExtension {
         vec![CAPABILITY_LINK_PREVIEW]
     }
 
-    async fn on_disconnect(&self, _server: &TcpServer, client: &Arc<Client>) {
+    async fn on_disconnect(&self, _server: &Arc<TcpServer>, client: &Arc<Client>) {
         self.revoke_disconnected_session(client.id()).await;
     }
 }
