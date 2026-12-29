@@ -220,4 +220,13 @@ impl ExtensionDispatcher for FilesAssetsExtension {
     async fn on_disconnect(&self, _server: &Arc<TcpServer>, client: &Arc<Client>) {
         self.revoke_disconnected_session(client.id()).await;
     }
+
+    async fn on_conversation_member_removed(
+        &self,
+        _server: &Arc<TcpServer>,
+        conversation_id: &str,
+        unique_id: &str,
+    ) {
+        self.conversation_files.revoke(unique_id, conversation_id);
+    }
 }

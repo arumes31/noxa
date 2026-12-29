@@ -4,6 +4,7 @@
 //! `internal/server/role_files.go`).
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -197,16 +198,91 @@ pub trait FileTransferService: Send + Sync {
     fn fingerprint(&self) -> String;
 }
 
+/// Fail-closed default [`AccessGuard`] installed on `noxa_filetransfer::Server`
+/// by [`FileTransferServerAdapter::new`] until a real authorization guard
+/// (typically [`RoleFileAccessGuard`]) is wired via
+/// [`FileTransferServerAdapter::set_access_guard`].
+struct FailClosedAccessGuard;
+
+impl AccessGuard for FailClosedAccessGuard {
+    fn authorize<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _principal: Principal,
+        _scope: i64,
+        _direction: &'a str,
+        _effect: GuardEffect<'a>,
+    ) -> BoxFuture<'a, Result<(), FtError>> {
+        Box::pin(async { Err(FtError::AccessRevoked) })
+    }
+}
+
 /// Production adapter wiring `Arc<noxa_filetransfer::Server<S>>` to both
 /// [`FileTransferService`] and Wave 6A's [`FileTransferBackend`].
+///
+/// Fails closed on both control-plane transfer initiation/mutation and
+/// data-port/download-link execution until an [`AccessGuard`] (typically
+/// [`RoleFileAccessGuard`]) is installed via [`Self::with_access_guard`] or
+/// [`Self::set_access_guard`].
 pub struct FileTransferServerAdapter<S: FileStore> {
     inner: Arc<FileTransferServer<S>>,
+    guard_installed: AtomicBool,
 }
 
 impl<S: FileStore> FileTransferServerAdapter<S> {
+    /// Creates an adapter in fail-closed mode (installing a deny-all guard on
+    /// `inner`) until [`Self::set_access_guard`] installs the live guard.
     #[must_use]
     pub fn new(inner: Arc<FileTransferServer<S>>) -> Self {
-        Self { inner }
+        inner.set_access_guard(Some(Arc::new(FailClosedAccessGuard)));
+        Self {
+            inner,
+            guard_installed: AtomicBool::new(false),
+        }
+    }
+
+    /// Creates an adapter with `guard` immediately installed on `inner`.
+    #[must_use]
+    pub fn with_access_guard(
+        inner: Arc<FileTransferServer<S>>,
+        guard: Arc<dyn AccessGuard>,
+    ) -> Self {
+        inner.set_access_guard(Some(guard));
+        Self {
+            inner,
+            guard_installed: AtomicBool::new(true),
+        }
+    }
+
+    /// Installs the live [`AccessGuard`] on the underlying transfer server and
+    /// enables transfer issuance and mutations through this adapter.
+    pub fn set_access_guard(&self, guard: Arc<dyn AccessGuard>) {
+        self.inner.set_access_guard(Some(guard));
+        self.guard_installed.store(true, Ordering::Release);
+    }
+
+    /// Replaces the installed guard with a fail-closed deny-all guard (used
+    /// during teardown to release references while remaining fail-closed).
+    pub fn clear_access_guard(&self) {
+        self.guard_installed.store(false, Ordering::Release);
+        self.inner
+            .set_access_guard(Some(Arc::new(FailClosedAccessGuard)));
+    }
+
+    /// Reports whether a live [`AccessGuard`] is currently installed.
+    #[must_use]
+    pub fn has_access_guard(&self) -> bool {
+        self.guard_installed.load(Ordering::Acquire)
+    }
+
+    fn require_guard(&self) -> Result<(), FileTransferServiceError> {
+        if self.guard_installed.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(FileTransferServiceError::PermissionDenied(
+                "file transfer access guard not installed".to_string(),
+            ))
+        }
     }
 
     #[must_use]
@@ -249,6 +325,7 @@ impl<S: FileStore> FileTransferService for FileTransferServerAdapter<S> {
         uploader: &str,
         uploader_quota_mb: i64,
     ) -> Result<(String, String), FileTransferServiceError> {
+        self.require_guard()?;
         self.inner
             .init_upload(
                 ctx,
@@ -278,6 +355,7 @@ impl<S: FileStore> FileTransferService for FileTransferServerAdapter<S> {
         uploader_quota_mb: i64,
         sha256: &str,
     ) -> Result<(String, String, i64, bool), FileTransferServiceError> {
+        self.require_guard()?;
         self.inner
             .init_resumable_upload(
                 ctx,
@@ -300,6 +378,7 @@ impl<S: FileStore> FileTransferService for FileTransferServerAdapter<S> {
         folder: &str,
         name: &str,
     ) -> Result<(String, String), FileTransferServiceError> {
+        self.require_guard()?;
         self.inner
             .init_download(ctx, channel_id, folder, name)
             .await
@@ -359,6 +438,7 @@ impl<S: FileStore> FileTransferService for FileTransferServerAdapter<S> {
         folder: &str,
         name: &str,
     ) -> Result<(), FileTransferServiceError> {
+        self.require_guard()?;
         self.inner
             .delete_file(ctx, channel_id, folder, name)
             .await
@@ -370,6 +450,7 @@ impl<S: FileStore> FileTransferService for FileTransferServerAdapter<S> {
         channel_id: i64,
         folder: &str,
     ) -> Result<(), FileTransferServiceError> {
+        self.require_guard()?;
         self.inner
             .delete_folder(channel_id, folder)
             .await
@@ -386,6 +467,7 @@ impl<S: FileStore> FileTransferService for FileTransferServerAdapter<S> {
         new_folder: &str,
         new_name: &str,
     ) -> Result<(), FileTransferServiceError> {
+        self.require_guard()?;
         self.inner
             .move_file(
                 ctx,
@@ -414,6 +496,7 @@ impl<S: FileStore> FileTransferService for FileTransferServerAdapter<S> {
         folder: &str,
         name: &str,
     ) -> Result<(String, SystemTime), FileTransferServiceError> {
+        self.require_guard()?;
         self.inner
             .create_link(ctx, channel_id, folder, name)
             .await

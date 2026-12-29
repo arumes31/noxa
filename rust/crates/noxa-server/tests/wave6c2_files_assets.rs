@@ -43,19 +43,20 @@ use noxa_netproto::{
     Error as WireError, FileDelete, FileLink, FileLinkResponse, FileList, FileListResponse,
     FileMutationSaved, FileRename, FileTransferInit, FileTransferInitResponse, FileVersions,
     FileVersionsResponse, Frame, LinkPreviewRequest, LinkPreviewResult, MSG_AUTHENTICATE,
-    MSG_AVATAR_GET, MSG_AVATAR_SET, MSG_CHANNEL_ICON_GET, MSG_CHANNEL_ICON_SET, MSG_ERROR,
-    MSG_FILE_DELETE, MSG_FILE_LINK, MSG_FILE_LINK_RESPONSE, MSG_FILE_LIST, MSG_FILE_LIST_RESPONSE,
-    MSG_FILE_MUTATION_SAVED, MSG_FILE_RENAME, MSG_FILE_TRANSFER_INIT,
-    MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_FILE_VERSIONS, MSG_FILE_VERSIONS_RESPONSE,
-    MSG_LINK_PREVIEW_REQUEST, MSG_LINK_PREVIEW_RESULT, MSG_PING, MSG_ROLE_CHANNEL_ICON_SAVED,
-    MSG_ROLE_CHANNEL_ICON_SET, MSG_SERVER_BANNER_GET, MSG_SERVER_BANNER_SET, MSG_SERVER_ICON_GET,
-    MSG_SERVER_ICON_SET, MessageType, RoleChannelIconSaved, ServerBannerData, ServerBannerGet,
-    ServerBannerSet, ServerIconData, ServerIconGet, ServerIconSet, WireEncode, decode, encode,
+    MSG_AVATAR_GET, MSG_AVATAR_SET, MSG_CHANNEL_ICON_GET, MSG_CHANNEL_ICON_SET,
+    MSG_CONVERSATION_REQUEST, MSG_CONVERSATION_RESULT, MSG_ERROR, MSG_FILE_DELETE, MSG_FILE_LINK,
+    MSG_FILE_LINK_RESPONSE, MSG_FILE_LIST, MSG_FILE_LIST_RESPONSE, MSG_FILE_MUTATION_SAVED,
+    MSG_FILE_RENAME, MSG_FILE_TRANSFER_INIT, MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_FILE_VERSIONS,
+    MSG_FILE_VERSIONS_RESPONSE, MSG_LINK_PREVIEW_REQUEST, MSG_LINK_PREVIEW_RESULT, MSG_PING,
+    MSG_ROLE_CHANNEL_ICON_SAVED, MSG_ROLE_CHANNEL_ICON_SET, MSG_SERVER_BANNER_GET,
+    MSG_SERVER_BANNER_SET, MSG_SERVER_ICON_GET, MSG_SERVER_ICON_SET, MessageType,
+    RoleChannelIconSaved, ServerBannerData, ServerBannerGet, ServerBannerSet, ServerIconData,
+    ServerIconGet, ServerIconSet, WireEncode, decode, encode,
 };
 use noxa_server::{
     AVATAR_CHUNK_CACHE_SIZE, AVATAR_CHUNK_CACHE_TTL, AVATAR_PREVIOUS_DIR, AVATAR_PREVIOUS_TTL,
     AssetError, AssetStorage, AuditStore, AuthBackend, AvatarChunkCache, AvatarChunkEntry,
-    BackendError, ChannelManagerBackend, ChatContentExtension, Client,
+    BackendError, ChannelBackend, ChannelManagerBackend, ChatContentExtension, Client,
     CompositeExtensionDispatcher, ContentStoreError, ConversationStore, DecodeSlots, Deps,
     ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE,
     ExtensionDispatcher, ExternalConnInfo, FileTransferServerAdapter, FileTransferService,
@@ -551,10 +552,26 @@ impl ConversationStore for FakeConversationStore {
 
     async fn change_conversation(
         &self,
-        _uid: &str,
-        _req: &ConversationRequest,
+        uid: &str,
+        req: &ConversationRequest,
     ) -> Result<(Vec<String>, bool), ContentStoreError> {
-        Err(ContentStoreError::Unavailable("not implemented".into()))
+        let mut map = self.members.lock().unwrap();
+        let Some(entries) = map.get_mut(&req.id) else {
+            return Err(ContentStoreError::ConversationDenied);
+        };
+        match req.action.as_str() {
+            "remove" => {
+                entries.retain(|(u, _)| u != &req.target);
+                let recips: Vec<String> = entries.iter().map(|(u, _)| u.clone()).collect();
+                Ok((recips, false))
+            }
+            "leave" => {
+                entries.retain(|(u, _)| u != uid);
+                let recips: Vec<String> = entries.iter().map(|(u, _)| u.clone()).collect();
+                Ok((recips, false))
+            }
+            _ => Err(ContentStoreError::Unavailable("not implemented".into())),
+        }
     }
 
     async fn send_conversation(
@@ -1672,8 +1689,9 @@ async fn test_real_noxa_filetransfer_server_adapter_roundtrip() {
         },
         store,
     );
-    let adapter = Arc::new(FileTransferServerAdapter::new(ft_srv));
-    let ext = Arc::new(FilesAssetsExtension::new().with_file_transfer(adapter));
+    let adapter = Arc::new(FileTransferServerAdapter::new(Arc::clone(&ft_srv)));
+    assert!(!adapter.has_access_guard());
+    let ext = Arc::new(FilesAssetsExtension::new().with_file_transfer(Arc::clone(&adapter) as _));
     let auth = test_role_authority(
         99,
         &[
@@ -1682,8 +1700,36 @@ async fn test_real_noxa_filetransfer_server_adapter_roundtrip() {
             Capability::DOWNLOAD_FILES,
         ],
     );
-    let (server, _, _) = build_test_server(dir.path(), auth, ext, |_| {});
+    let (server, _, _) = build_test_server(dir.path(), auth, Arc::clone(&ext), |_| {});
     let (user, mut rx) = make_client(&server, "c-real", "user-uid", 2);
+
+    // Without an installed AccessGuard, FileTransferServerAdapter fails closed.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_FILE_TRANSFER_INIT,
+                &FileTransferInit {
+                    channel_id: 1,
+                    direction: "upload".into(),
+                    name: "blocked.txt".into(),
+                    size: 16,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let f = read_one_frame(&mut rx).await;
+    assert_eq!(MessageType(f.msg_type), MSG_ERROR);
+
+    // Installing RoleFileAccessGuard enables guarded transfer initiation.
+    let guard = Arc::new(RoleFileAccessGuard::new(
+        Arc::clone(&server),
+        Arc::clone(&ext),
+    ));
+    adapter.set_access_guard(guard);
+    assert!(adapter.has_access_guard());
 
     server
         .dispatch(
@@ -3262,7 +3308,7 @@ async fn test_role_file_access_guard_weak_drop_and_scope0_end_to_end_transfer() 
     let adapter = Arc::new(FileTransferServerAdapter::new(Arc::clone(&ft_srv)));
     let ext = Arc::new(
         FilesAssetsExtension::new()
-            .with_file_transfer(adapter)
+            .with_file_transfer(Arc::clone(&adapter) as _)
             .with_conversation_store(Arc::clone(&conv_store) as _),
     );
     let state = Arc::new(StateManager::new());
@@ -3321,7 +3367,7 @@ async fn test_role_file_access_guard_weak_drop_and_scope0_end_to_end_transfer() 
         strong_srv_before,
         "RoleFileAccessGuard must hold only Weak refs"
     );
-    ft_srv.set_access_guard(Some(Arc::clone(&guard) as _));
+    adapter.set_access_guard(Arc::clone(&guard) as _);
 
     // Attach a real authenticated control session via serve_external_conn.
     let (mut cli, srv_conn) = duplex(128 * 1024);
@@ -3541,7 +3587,7 @@ async fn test_role_file_access_guard_weak_drop_and_scope0_end_to_end_transfer() 
     // 4. Tear down server & extension -> guard fails closed with AccessRevoked and no cycle leaks!
     drop(cli);
     conn_task.await.unwrap();
-    ft_srv.set_access_guard(None);
+    adapter.clear_access_guard();
     ft_srv.close().await;
     let weak_srv = Arc::downgrade(&server);
     let weak_ext = Arc::downgrade(&ext);
@@ -3618,4 +3664,596 @@ async fn test_channel_icon_manager_fallback_and_unavailable() {
         .unwrap();
     let err: WireError = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
     assert_eq!(err.code, ERR_CODE_UNAVAILABLE);
+}
+
+// =========================================================================
+// 7. CodeRabbit Inline Review Regression Tests
+// =========================================================================
+
+#[tokio::test]
+async fn test_legacy_asset_handlers_work_without_role_authority() {
+    let dir = TempDirGuard::new("legacy-no-auth");
+    let state = Arc::new(StateManager::new());
+    state.add_channel(Channel {
+        channel_id: 1,
+        name: "general".into(),
+        ..Default::default()
+    });
+    state.add_channel(Channel {
+        channel_id: 2,
+        name: "copy-target".into(),
+        ..Default::default()
+    });
+    let cm = ChannelManager::new(None, Arc::clone(&state));
+    let ext = Arc::new(FilesAssetsExtension::new().with_channel_manager(Arc::clone(&cm)));
+    let mut cfg = Config::default();
+    cfg.file_root = dir.path().to_string_lossy().into_owned();
+    let server = TcpServer::new(
+        cfg,
+        Deps {
+            state: Some(Arc::clone(&state)),
+            channels: Some(Arc::new(ChannelManagerBackend::new(cm))),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&state)),
+                Observers::default(),
+            )),
+            authority: None,
+            extension_dispatcher: Some(ext),
+            ..Default::default()
+        },
+    );
+    let (user, mut user_rx) = make_client(&server, "c-legacy-u", "legacy-uid", 2);
+    let (guest, mut guest_rx) = make_client(&server, "c-legacy-g", "guest:1", 0);
+    let png = tiny_png();
+    let gif = tiny_gif();
+
+    // Regular user avatar set & get succeed without role authority.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_AVATAR_SET,
+                &AvatarSet {
+                    ack_requested: true,
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let saved: AssetMutationSaved = decode(Some(&read_one_frame(&mut user_rx).await)).unwrap();
+    assert_eq!(saved.operation, MSG_AVATAR_SET);
+
+    server
+        .dispatch(
+            &guest,
+            &make_frame(
+                MSG_AVATAR_GET,
+                &AvatarGet {
+                    unique_id: "legacy-uid".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let av: AvatarData = decode(Some(&read_one_frame(&mut guest_rx).await)).unwrap();
+    assert_eq!(av.data_base64, b64(&png));
+
+    // Guests remain forbidden from uploading avatars in legacy mode.
+    server
+        .dispatch(
+            &guest,
+            &make_frame(
+                MSG_AVATAR_SET,
+                &AvatarSet {
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut guest_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+
+    // Channel icon set, copy, and get work without role authority.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_CHANNEL_ICON_SET,
+                &ChannelIconSet {
+                    channel_id: 1,
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_CHANNEL_ICON_SET,
+                &ChannelIconSet {
+                    channel_id: 2,
+                    copy_from_channel_id: 1,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    server
+        .dispatch(
+            &guest,
+            &make_frame(MSG_CHANNEL_ICON_GET, &ChannelIconGet { channel_id: 2 }),
+        )
+        .await
+        .unwrap();
+    let icon: ChannelIconData = decode(Some(&read_one_frame(&mut guest_rx).await)).unwrap();
+    assert_eq!(icon.data_base64, b64(&png));
+
+    // Strictly role-only MSG_ROLE_CHANNEL_ICON_SET still fails with RolesNotConfigured.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_ROLE_CHANNEL_ICON_SET,
+                &ChannelIconSet {
+                    channel_id: 1,
+                    data_base64: b64(&gif),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let err: WireError = decode(Some(&read_one_frame(&mut user_rx).await)).unwrap();
+    assert_eq!(err.code, ERR_CODE_UNAVAILABLE);
+
+    // Server banner & icon set/get work without role authority.
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_SERVER_BANNER_SET,
+                &ServerBannerSet {
+                    ack_requested: true,
+                    data_base64: b64(&png),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let saved: AssetMutationSaved = decode(Some(&read_one_frame(&mut user_rx).await)).unwrap();
+    assert_eq!(saved.operation, MSG_SERVER_BANNER_SET);
+
+    server
+        .dispatch(
+            &user,
+            &make_frame(
+                MSG_SERVER_ICON_SET,
+                &ServerIconSet {
+                    ack_requested: true,
+                    data_base64: b64(&gif),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let saved: AssetMutationSaved = decode(Some(&read_one_frame(&mut user_rx).await)).unwrap();
+    assert_eq!(saved.operation, MSG_SERVER_ICON_SET);
+}
+
+struct ThreadRecordingChannelBackend {
+    inner: ChannelManagerBackend,
+    recorded_threads: Mutex<Vec<std::thread::ThreadId>>,
+}
+
+#[async_trait]
+impl ChannelBackend for ThreadRecordingChannelBackend {
+    async fn leave_client(&self, client_id: &str) -> Result<i64, BackendError> {
+        self.inner.leave_client(client_id).await
+    }
+
+    async fn remove_client(&self, client_id: &str) -> Result<Option<StateClient>, BackendError> {
+        self.inner.remove_client(client_id).await
+    }
+
+    async fn move_client_within_capacity(
+        &self,
+        client_id: &str,
+        channel_id: i64,
+    ) -> Result<i64, BackendError> {
+        self.inner
+            .move_client_within_capacity(client_id, channel_id)
+            .await
+    }
+
+    async fn with_channel_lifecycle(
+        &self,
+        channel_id: i64,
+        operation: Box<dyn FnOnce() -> Result<(), BackendError> + Send>,
+    ) -> Result<(), BackendError> {
+        self.recorded_threads
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
+        self.inner
+            .with_channel_lifecycle(channel_id, operation)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn test_channel_icon_lifecycle_offloaded_from_tokio_worker() {
+    let dir = TempDirGuard::new("ch-icon-offload");
+    let state = Arc::new(StateManager::new());
+    state.add_channel(Channel {
+        channel_id: 1,
+        name: "general".into(),
+        ..Default::default()
+    });
+    let cm = ChannelManager::new(None, Arc::clone(&state));
+    let recording_channels = Arc::new(ThreadRecordingChannelBackend {
+        inner: ChannelManagerBackend::new(Arc::clone(&cm)),
+        recorded_threads: Mutex::new(Vec::new()),
+    });
+    let ext = Arc::new(FilesAssetsExtension::new());
+    let auth = test_role_authority(99, &[Capability::VIEW_CHANNEL]);
+    let mut cfg = Config::default();
+    cfg.file_root = dir.path().to_string_lossy().into_owned();
+    let server = TcpServer::new(
+        cfg,
+        Deps {
+            state: Some(Arc::clone(&state)),
+            channels: Some(Arc::clone(&recording_channels) as Arc<dyn ChannelBackend>),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&state)),
+                Observers::default(),
+            )),
+            authority: Some(auth),
+            extension_dispatcher: Some(ext),
+            ..Default::default()
+        },
+    );
+    let (owner, mut rx) = make_client(&server, "c-owner", "owner-uid", 99);
+    let worker_thread = std::thread::current().id();
+    let png = tiny_png();
+
+    // On #[tokio::test] (current_thread runtime), the test task runs on `worker_thread`.
+    // Both set and get must execute `with_channel_lifecycle` on a spawn_blocking thread.
+    server
+        .dispatch(
+            &owner,
+            &make_frame(
+                MSG_CHANNEL_ICON_SET,
+                &ChannelIconSet {
+                    channel_id: 1,
+                    data_base64: b64(&png),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    server
+        .dispatch(
+            &owner,
+            &make_frame(MSG_CHANNEL_ICON_GET, &ChannelIconGet { channel_id: 1 }),
+        )
+        .await
+        .unwrap();
+    let icon: ChannelIconData = decode(Some(&read_one_frame(&mut rx).await)).unwrap();
+    assert_eq!(icon.data_base64, b64(&png));
+
+    let threads = recording_channels.recorded_threads.lock().unwrap();
+    assert_eq!(threads.len(), 2);
+    assert!(
+        threads.iter().all(|&tid| tid != worker_thread),
+        "with_channel_lifecycle must run on spawn_blocking thread, not Tokio worker"
+    );
+}
+
+#[tokio::test]
+async fn test_file_transfer_server_adapter_blocks_removed_member_with_prior_token() {
+    let dir = TempDirGuard::new("ft-removed-member-token");
+    let group_id = "44444444-4444-4444-8444-444444444444";
+    let group_folder = format!("private-groups/{group_id}");
+    let payload = b"secret-group-attachment".to_vec();
+    let digest = sha256_hex(&payload);
+    let vcx_name = format!("{}.vcx", &digest[..32]);
+
+    let ft_store = Arc::new(InMemoryFtStore::default());
+    let ft_srv = FtServer::new(
+        FtConfig {
+            addr: "127.0.0.1:12336".into(),
+            root_dir: dir.path().to_path_buf(),
+            max_size_mb: 10,
+            channel_quota_mb: 50,
+            ..Default::default()
+        },
+        Arc::clone(&ft_store),
+    );
+    let conv_store = Arc::new(FakeConversationStore::default());
+    conv_store.members.lock().unwrap().insert(
+        group_id.to_string(),
+        vec![("member-uid".to_string(), false)],
+    );
+    let adapter = Arc::new(FileTransferServerAdapter::new(Arc::clone(&ft_srv)));
+    let ext = Arc::new(
+        FilesAssetsExtension::new()
+            .with_file_transfer(Arc::clone(&adapter) as _)
+            .with_conversation_store(Arc::clone(&conv_store) as _),
+    );
+    let state = Arc::new(StateManager::new());
+    state.add_channel(Channel {
+        channel_id: 1,
+        name: "general".into(),
+        ..Default::default()
+    });
+    let auth_backend = Arc::new(FakeAuth {
+        user: User {
+            id: 2,
+            unique_id: "member-uid".into(),
+            nickname: "member".into(),
+            display_name: "member".into(),
+            is_bot: false,
+        },
+    });
+    let role_auth = Arc::new(StaticRoleAuthority::with_everyone_caps(
+        99,
+        &[
+            Capability::CONNECT,
+            Capability::VIEW_CHANNEL,
+            Capability::UPLOAD_FILES,
+            Capability::DOWNLOAD_FILES,
+        ],
+    ));
+    let mut cfg = Config::default();
+    cfg.file_root = dir.path().to_string_lossy().into_owned();
+    let server = TcpServer::new(
+        cfg,
+        Deps {
+            auth: Some(auth_backend),
+            state: Some(Arc::clone(&state)),
+            channels: Some(Arc::new(ChannelManagerBackend::new(ChannelManager::new(
+                None,
+                Arc::clone(&state),
+            )))),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&state)),
+                Observers::default(),
+            )),
+            authority: Some(role_auth),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+
+    let guard = Arc::new(RoleFileAccessGuard::new(
+        Arc::clone(&server),
+        Arc::clone(&ext),
+    ));
+    adapter.set_access_guard(guard);
+
+    let (mut cli, srv_conn) = duplex(128 * 1024);
+    let srv_bg = Arc::clone(&server);
+    let conn_task = tokio::spawn(async move {
+        let _ = srv_bg
+            .serve_external_conn(srv_conn, ExternalConnInfo::tcp("127.0.0.1:41235"))
+            .await;
+    });
+    write_frame_async(
+        &mut cli,
+        &make_frame(
+            MSG_AUTHENTICATE,
+            &Authenticate {
+                client_version: "0.7.1".into(),
+                authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.into()],
+                username: "member-uid".into(),
+                password: "pw".into(),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let auth_resp: AuthResponse = decode(Some(&read_one_frame(&mut cli).await)).unwrap();
+    assert!(auth_resp.ok);
+
+    // 1. Member obtains a valid upload token while still a member.
+    write_frame_async(
+        &mut cli,
+        &make_frame(
+            MSG_FILE_TRANSFER_INIT,
+            &FileTransferInit {
+                channel_id: 0,
+                direction: "upload".into(),
+                folder: group_folder.clone(),
+                name: vcx_name.clone(),
+                size: payload.len() as i64,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let mut init_resp = None;
+    for _ in 0..16 {
+        let f = read_one_frame(&mut cli).await;
+        if MessageType(f.msg_type) == MSG_FILE_TRANSFER_INIT_RESPONSE {
+            init_resp = Some(decode::<FileTransferInitResponse>(Some(&f)).unwrap());
+            break;
+        }
+    }
+    let init = init_resp.expect("file transfer init response");
+    assert!(!init.token.is_empty());
+
+    // 2. Member is removed from the conversation before using the token.
+    conv_store.members.lock().unwrap().clear();
+    ext.on_conversation_member_removed(&server, group_id, "member-uid")
+        .await;
+
+    // 3. Attempting to use the previously issued token on the data port fails closed.
+    let (mut ft_cli, ft_srv_stream) = duplex(64 * 1024);
+    let ft_bg = Arc::clone(&ft_srv);
+    let ft_task = tokio::spawn(async move {
+        let _ = ft_bg
+            .serve_external_conn(ft_srv_stream, "127.0.0.1:50010")
+            .await;
+    });
+    ft_write_json(
+        &mut ft_cli,
+        FRAME_INIT,
+        &InitMsg {
+            token: init.token,
+            transfer_id: init.transfer_id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = ft_write_frame(&mut ft_cli, FRAME_CHUNK, &payload).await;
+    let _ = ft_write_json(
+        &mut ft_cli,
+        FRAME_DIGEST,
+        &DigestMsg {
+            sha256: digest.clone(),
+        },
+    )
+    .await;
+    let status_frame = ft_read_frame(&mut ft_cli).await.unwrap();
+    assert_eq!(status_frame.msg_type, FRAME_STATUS);
+    let status: StatusMsg = ft_decode_json(&status_frame).unwrap();
+    assert!(
+        !status.ok,
+        "removed member must not complete upload with prior token"
+    );
+    assert!(
+        ft_store.files.lock().unwrap().is_empty(),
+        "no file may be stored for a removed member"
+    );
+
+    drop(ft_cli);
+    ft_task.await.unwrap();
+    drop(cli);
+    conn_task.await.unwrap();
+    adapter.clear_access_guard();
+    ft_srv.close().await;
+}
+
+#[tokio::test]
+async fn test_default_constructed_chat_and_files_extensions_revoke_immediately() {
+    let dir = TempDirGuard::new("default-ext-revoke");
+    let group_id = "55555555-5555-4555-8555-555555555555";
+    let group_folder = format!("private-groups/{group_id}");
+    let vcx_name = format!("{}.vcx", "c".repeat(32));
+
+    let conv_store = Arc::new(FakeConversationStore::default());
+    conv_store.members.lock().unwrap().insert(
+        group_id.to_string(),
+        vec![
+            ("admin-uid".to_string(), false),
+            ("victim-uid".to_string(), false),
+        ],
+    );
+
+    // Construct BOTH extensions with their default constructors (do NOT call
+    // `with_conversation_file_access`) and compose them in CompositeExtensionDispatcher.
+    let mut chat_ext_inner = ChatContentExtension::new();
+    chat_ext_inner.conversation_store = Some(Arc::clone(&conv_store) as _);
+    let chat_ext = Arc::new(chat_ext_inner);
+    let files_ext =
+        Arc::new(FilesAssetsExtension::new().with_conversation_store(Arc::clone(&conv_store) as _));
+    assert!(
+        !Arc::ptr_eq(
+            &chat_ext.conversation_file_access(),
+            files_ext.conversation_file_access(),
+        ),
+        "default constructors own distinct ConversationFileAccess instances"
+    );
+
+    let composite = Arc::new(CompositeExtensionDispatcher::new(vec![
+        Arc::clone(&chat_ext) as Arc<dyn ExtensionDispatcher>,
+        Arc::clone(&files_ext) as Arc<dyn ExtensionDispatcher>,
+    ]));
+
+    let state = Arc::new(StateManager::new());
+    let auth = test_role_authority(
+        99,
+        &[
+            Capability::VIEW_CHANNEL,
+            Capability::UPLOAD_FILES,
+            Capability::DOWNLOAD_FILES,
+        ],
+    );
+    let mut cfg = Config::default();
+    cfg.file_root = dir.path().to_string_lossy().into_owned();
+    let server = TcpServer::new(
+        cfg,
+        Deps {
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&state)),
+                Observers::default(),
+            )),
+            authority: Some(auth),
+            extension_dispatcher: Some(composite as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+
+    let (admin, mut admin_rx) = make_client(&server, "c-admin", "admin-uid", 99);
+    let (victim, _victim_rx) = make_client(&server, "c-victim", "victim-uid", 2);
+
+    // Authorize victim -> populates FilesAssetsExtension's 5-second positive cache.
+    files_ext
+        .authorize_conversation_file("victim-uid", &group_folder, "upload", &vcx_name)
+        .await
+        .expect("victim authorized while member");
+    assert!(
+        files_ext
+            .conversation_file_access()
+            .cached("victim-uid", group_id, Instant::now())
+    );
+
+    // Remove victim via ChatContentExtension -> CompositeExtensionDispatcher notifies
+    // FilesAssetsExtension::on_conversation_member_removed immediately!
+    server
+        .dispatch(
+            &admin,
+            &make_frame(
+                MSG_CONVERSATION_REQUEST,
+                &ConversationRequest {
+                    action: "remove".into(),
+                    id: group_id.into(),
+                    target: "victim-uid".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let resp_frame = read_one_frame(&mut admin_rx).await;
+    assert_eq!(MessageType(resp_frame.msg_type), MSG_CONVERSATION_RESULT);
+    let _: ConversationResult = decode(Some(&resp_frame)).unwrap();
+
+    // Immediately (0ms, no 5-second TTL wait) the cache is cleared and transfer guard denies.
+    assert!(
+        !files_ext
+            .conversation_file_access()
+            .cached("victim-uid", group_id, Instant::now()),
+        "cached positive grant must be revoked immediately on member removal"
+    );
+    let ctx = RequestContext::new().with_transfer_folder(group_folder);
+    let guard_res = files_ext
+        .guard_conversation_transfer(&ctx, &victim, 0)
+        .await;
+    assert!(matches!(guard_res, Err(FtError::AccessRevoked)));
 }

@@ -2090,7 +2090,9 @@ fn write_avatar_at_root(
 ) -> Result<String, AssetError> {
     let legacy = safe_legacy_avatar_variants(root, unique_id, base)?;
     let file_name = write_image_at_root(root, "avatars", base, extension, data)?;
-    remove_known_variants(root, "avatars", &legacy)?;
+    if let Err(err) = remove_known_variants(root, "avatars", &legacy) {
+        tracing::warn!(error = %err, "removing legacy avatar variants failed");
+    }
     Ok(file_name)
 }
 
@@ -2169,10 +2171,16 @@ impl FilesAssetsExtension {
                     .await;
             }
         };
-        let _role_guard = client.lock_role_action().await;
-        if let Err(err) = server.require_role_access(client, 0, &Capability::UPLOAD_AVATAR) {
-            return server.send_role_error(client, origin, err).await;
-        }
+        let _role_guard = if server.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
+            if let Err(err) = server.require_role_access(client, 0, &Capability::UPLOAD_AVATAR) {
+                drop(guard);
+                return server.send_role_error(client, origin, err).await;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         if client.user_id() == 0 {
             return server
                 .send_error_for(
@@ -2279,68 +2287,70 @@ impl FilesAssetsExtension {
                     .await;
             }
         };
-        // Check session & live member visibility under the short metadata lock,
-        // then drop it BEFORE any disk read, image decode, or socket write
-        // (matching `push_extras::handle_avatar_get` and preventing AB-BA
-        // deadlock with `role_metadata_mu` -> `lock_role_action`).
-        let (visible, unavailable) = {
-            let _meta = server.role_metadata_mu.lock().await;
-            let evaluator = match server.require_role_session(client) {
-                Ok(e) => e,
-                Err(err) => {
-                    drop(_meta);
-                    return server.send_role_error(client, origin, err).await;
+        if server.deps.authority.is_some() {
+            // Check session & live member visibility under the short metadata lock,
+            // then drop it BEFORE any disk read, image decode, or socket write
+            // (matching `push_extras::handle_avatar_get` and preventing AB-BA
+            // deadlock with `role_metadata_mu` -> `lock_role_action`).
+            let (visible, unavailable) = {
+                let _meta = server.role_metadata_mu.lock().await;
+                let evaluator = match server.require_role_session(client) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        drop(_meta);
+                        return server.send_role_error(client, origin, err).await;
+                    }
+                };
+                if msg.unique_id == client.unique_id() {
+                    (true, false)
+                } else if let Some(state) = server.deps.state.as_ref() {
+                    let can_see_hidden = evaluator
+                        .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
+                        .allowed;
+                    let mut found = false;
+                    for peer in server.all_clients() {
+                        if peer.unique_id() != msg.unique_id {
+                            continue;
+                        }
+                        if let Some(member) = state.get_client(&peer.id())
+                            && evaluator
+                                .evaluate(
+                                    client.user_id(),
+                                    member.channel_id,
+                                    &Capability::VIEW_CHANNEL,
+                                )
+                                .allowed
+                            && (!state.presence_hidden(&member) || can_see_hidden)
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    (found, false)
+                } else {
+                    (false, true)
                 }
             };
-            if msg.unique_id == client.unique_id() {
-                (true, false)
-            } else if let Some(state) = server.deps.state.as_ref() {
-                let can_see_hidden = evaluator
-                    .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
-                    .allowed;
-                let mut found = false;
-                for peer in server.all_clients() {
-                    if peer.unique_id() != msg.unique_id {
-                        continue;
-                    }
-                    if let Some(member) = state.get_client(&peer.id())
-                        && evaluator
-                            .evaluate(
-                                client.user_id(),
-                                member.channel_id,
-                                &Capability::VIEW_CHANNEL,
-                            )
-                            .allowed
-                        && (!state.presence_hidden(&member) || can_see_hidden)
-                    {
-                        found = true;
-                        break;
-                    }
-                }
-                (found, false)
-            } else {
-                (false, true)
+            if unavailable {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_UNAVAILABLE,
+                        "state backend unavailable",
+                    )
+                    .await;
             }
-        };
-        if unavailable {
-            return server
-                .send_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_UNAVAILABLE,
-                    "state backend unavailable",
-                )
-                .await;
-        }
-        if !visible {
-            return server
-                .send_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_NOT_FOUND,
-                    "no avatar for this user",
-                )
-                .await;
+            if !visible {
+                return server
+                    .send_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_NOT_FOUND,
+                        "no avatar for this user",
+                    )
+                    .await;
+            }
         }
 
         let storage = self.asset_storage(server);
@@ -2490,14 +2500,22 @@ impl FilesAssetsExtension {
         msg: ChannelIconSet,
         acknowledge: bool,
     ) -> Result<(), DispatchError> {
-        let _role_guard = client.lock_role_action().await;
-        let evaluator = match server.require_role_access(
-            client,
-            msg.channel_id,
-            &Capability::MANAGE_CHANNELS,
-        ) {
-            Ok(e) => e,
-            Err(err) => return server.send_role_error(client, origin, err).await,
+        let (_role_guard, evaluator) = if server.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
+            let eval = match server.require_role_access(
+                client,
+                msg.channel_id,
+                &Capability::MANAGE_CHANNELS,
+            ) {
+                Ok(e) => e,
+                Err(err) => {
+                    drop(guard);
+                    return server.send_role_error(client, origin, err).await;
+                }
+            };
+            (Some(guard), Some(eval))
+        } else {
+            (None, None)
         };
         let Some(state) = server.deps.state.as_ref() else {
             return server
@@ -2517,13 +2535,14 @@ impl FilesAssetsExtension {
 
         let storage = self.asset_storage(server);
         let (raw, ext) = if msg.copy_from_channel_id != 0 && msg.data_base64.is_empty() {
-            if !evaluator
-                .evaluate(
-                    client.user_id(),
-                    msg.copy_from_channel_id,
-                    &Capability::VIEW_CHANNEL,
-                )
-                .allowed
+            if let Some(ref evaluator) = evaluator
+                && !evaluator
+                    .evaluate(
+                        client.user_id(),
+                        msg.copy_from_channel_id,
+                        &Capability::VIEW_CHANNEL,
+                    )
+                    .allowed
             {
                 return server
                     .send_role_error(client, origin, AuthzError::RoleForbidden)
@@ -2570,42 +2589,58 @@ impl FilesAssetsExtension {
         };
 
         let name = msg.channel_id.to_string();
+        let handle = tokio::runtime::Handle::current();
         let outcome: Result<(), BackendError> = if let Some(cm) = self.channel_manager.as_ref() {
-            let mut inner_err: Option<BackendError> = None;
-            let res = cm
-                .with_channel_lifecycle(msg.channel_id, || {
-                    if state.get_channel(msg.channel_id).is_none() {
-                        inner_err = Some(BackendError::NotFound);
-                        return Err(noxa_channels::Error::ChannelNotFound);
-                    }
-                    if storage.write_image("icons", &name, ext, &raw).is_err() {
-                        inner_err =
-                            Some(BackendError::Unavailable("storing icon failed".to_string()));
-                        return Ok(());
-                    }
-                    if !state.set_channel_has_icon(msg.channel_id, true) {
-                        let _ = storage.remove_image("icons", &name);
-                        inner_err = Some(BackendError::NotFound);
-                        return Err(noxa_channels::Error::ChannelNotFound);
-                    }
-                    Ok(())
-                })
-                .await;
-            if let Some(err) = inner_err {
-                Err(err)
-            } else {
-                match res {
-                    Ok(()) => Ok(()),
-                    Err(noxa_channels::Error::ChannelNotFound) => Err(BackendError::NotFound),
-                    Err(err) => Err(BackendError::Unavailable(err.to_string())),
-                }
-            }
-        } else if let Some(channels) = server.deps.channels.as_ref() {
+            let cm = Arc::clone(cm);
             let st_arc = Arc::clone(state);
             let ch_id = msg.channel_id;
             let name_op = name.clone();
-            channels
-                .with_channel_lifecycle(
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(async move {
+                    let mut inner_err: Option<BackendError> = None;
+                    let res = cm
+                        .with_channel_lifecycle(ch_id, || {
+                            if st_arc.get_channel(ch_id).is_none() {
+                                inner_err = Some(BackendError::NotFound);
+                                return Err(noxa_channels::Error::ChannelNotFound);
+                            }
+                            if storage.write_image("icons", &name_op, ext, &raw).is_err() {
+                                inner_err = Some(BackendError::Unavailable(
+                                    "storing icon failed".to_string(),
+                                ));
+                                return Ok(());
+                            }
+                            if !st_arc.set_channel_has_icon(ch_id, true) {
+                                let _ = storage.remove_image("icons", &name_op);
+                                inner_err = Some(BackendError::NotFound);
+                                return Err(noxa_channels::Error::ChannelNotFound);
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    if let Some(err) = inner_err {
+                        Err(err)
+                    } else {
+                        match res {
+                            Ok(()) => Ok(()),
+                            Err(noxa_channels::Error::ChannelNotFound) => {
+                                Err(BackendError::NotFound)
+                            }
+                            Err(err) => Err(BackendError::Unavailable(err.to_string())),
+                        }
+                    }
+                })
+            })
+            .await
+            .map_err(|e| BackendError::Unavailable(e.to_string()))
+            .and_then(|r| r)
+        } else if let Some(channels) = server.deps.channels.as_ref() {
+            let channels = Arc::clone(channels);
+            let st_arc = Arc::clone(state);
+            let ch_id = msg.channel_id;
+            let name_op = name.clone();
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(channels.with_channel_lifecycle(
                     ch_id,
                     Box::new(move || {
                         if st_arc.get_channel(ch_id).is_none() {
@@ -2622,8 +2657,11 @@ impl FilesAssetsExtension {
                         }
                         Ok(())
                     }),
-                )
-                .await
+                ))
+            })
+            .await
+            .map_err(|e| BackendError::Unavailable(e.to_string()))
+            .and_then(|r| r)
         } else {
             return server
                 .send_error_for(
@@ -2702,12 +2740,18 @@ impl FilesAssetsExtension {
                     .await;
             }
         };
-        let _role_guard = client.lock_role_action().await;
-        if let Err(err) =
-            server.require_role_access(client, msg.channel_id, &Capability::VIEW_CHANNEL)
-        {
-            return server.send_role_error(client, origin, err).await;
-        }
+        let _role_guard = if server.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
+            if let Err(err) =
+                server.require_role_access(client, msg.channel_id, &Capability::VIEW_CHANNEL)
+            {
+                drop(guard);
+                return server.send_role_error(client, origin, err).await;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let Some(state) = server.deps.state.as_ref() else {
             return server
                 .send_error_for(
@@ -2721,41 +2765,57 @@ impl FilesAssetsExtension {
 
         let storage = self.asset_storage(server);
         let name = msg.channel_id.to_string();
-        let read_res: Option<(Vec<u8>, AssetImage)> =
+        let handle = tokio::runtime::Handle::current();
+        let read_res: Result<Option<(Vec<u8>, AssetImage)>, tokio::task::JoinError> =
             if let Some(cm) = self.channel_manager.as_ref() {
-                let mut found = None;
-                let _ = cm
-                    .with_channel_lifecycle(msg.channel_id, || {
-                        if state
-                            .get_channel(msg.channel_id)
-                            .is_some_and(|ch| ch.has_icon)
-                            && let Ok(pair) = storage.read_image("icons", &name)
-                        {
-                            found = Some(pair);
-                        }
-                        Ok(())
-                    })
-                    .await;
-                found
-            } else if let Some(channels) = server.deps.channels.as_ref() {
-                let slot = Arc::new(Mutex::new(None));
-                let slot_op = Arc::clone(&slot);
+                let cm = Arc::clone(cm);
                 let st_arc = Arc::clone(state);
                 let ch_id = msg.channel_id;
-                let _ = channels
-                    .with_channel_lifecycle(
-                        ch_id,
-                        Box::new(move || {
-                            if st_arc.get_channel(ch_id).is_some_and(|ch| ch.has_icon)
-                                && let Ok(pair) = storage.read_image("icons", &name)
-                            {
-                                *slot_op.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
-                            }
-                            Ok(())
-                        }),
-                    )
-                    .await;
-                slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                let name_op = name.clone();
+                tokio::task::spawn_blocking(move || {
+                    handle.block_on(async move {
+                        let mut found = None;
+                        let _ = cm
+                            .with_channel_lifecycle(ch_id, || {
+                                if st_arc.get_channel(ch_id).is_some_and(|ch| ch.has_icon)
+                                    && let Ok(pair) = storage.read_image("icons", &name_op)
+                                {
+                                    found = Some(pair);
+                                }
+                                Ok(())
+                            })
+                            .await;
+                        found
+                    })
+                })
+                .await
+            } else if let Some(channels) = server.deps.channels.as_ref() {
+                let channels = Arc::clone(channels);
+                let st_arc = Arc::clone(state);
+                let ch_id = msg.channel_id;
+                let name_op = name.clone();
+                tokio::task::spawn_blocking(move || {
+                    handle.block_on(async move {
+                        let slot = Arc::new(Mutex::new(None));
+                        let slot_op = Arc::clone(&slot);
+                        let _ = channels
+                            .with_channel_lifecycle(
+                                ch_id,
+                                Box::new(move || {
+                                    if st_arc.get_channel(ch_id).is_some_and(|ch| ch.has_icon)
+                                        && let Ok(pair) = storage.read_image("icons", &name_op)
+                                    {
+                                        *slot_op.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(pair);
+                                    }
+                                    Ok(())
+                                }),
+                            )
+                            .await;
+                        slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    })
+                })
+                .await
             } else {
                 return server
                     .send_error_for(
@@ -2766,6 +2826,11 @@ impl FilesAssetsExtension {
                     )
                     .await;
             };
+        let Ok(read_res) = read_res else {
+            return server
+                .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "reading icon failed")
+                .await;
+        };
 
         match read_res {
             Some((raw, img)) => {
@@ -2805,10 +2870,16 @@ impl FilesAssetsExtension {
         data_base64: String,
         acknowledge: bool,
     ) -> Result<(), DispatchError> {
-        let _role_guard = client.lock_role_action().await;
-        if let Err(err) = server.require_role_access(client, 0, &Capability::MANAGE_SERVER) {
-            return server.send_role_error(client, origin, err).await;
-        }
+        let _role_guard = if server.deps.authority.is_some() {
+            let guard = client.lock_role_action().await;
+            if let Err(err) = server.require_role_access(client, 0, &Capability::MANAGE_SERVER) {
+                drop(guard);
+                return server.send_role_error(client, origin, err).await;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let (raw, ext) = match Self::decode_static_image_bounded(data_base64).await {
             Ok(v) => v,
             Err(err) => {
