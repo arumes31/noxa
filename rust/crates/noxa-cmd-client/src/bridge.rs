@@ -139,6 +139,7 @@ impl fmt::Debug for BridgeEvent {
 #[derive(Debug)]
 pub enum BridgeAsyncOutcome {
     ConnectCompleted {
+        attempt_id: u64,
         addr: String,
         nickname: String,
         result: ConnectTabResult,
@@ -567,6 +568,7 @@ impl BridgeConfig {
 /// Credentials retained strictly in memory (zeroized on drop) while a connect
 /// or TOFU confirmation dialog is in flight.
 struct PendingConnectContext {
+    attempt_id: u64,
     addr: String,
     nickname: String,
     display_name: String,
@@ -631,6 +633,7 @@ pub struct ClientUiBridge {
     next_native_toast_seq: AtomicU64,
     next_send_seq: AtomicU64,
     next_voice_seq: AtomicU64,
+    next_connect_attempt_id: AtomicU64,
     latest_send_seq_by_tab: HashMap<String, u64>,
     voice_seq_by_tab: HashMap<String, u64>,
     committed_voice: HashMap<String, (i64, Option<ActiveCallState>)>,
@@ -916,6 +919,7 @@ impl ClientUiBridge {
             next_native_toast_seq: AtomicU64::new(1),
             next_send_seq: AtomicU64::new(1),
             next_voice_seq: AtomicU64::new(1),
+            next_connect_attempt_id: AtomicU64::new(1),
             latest_send_seq_by_tab: HashMap::new(),
             voice_seq_by_tab: HashMap::new(),
             committed_voice: HashMap::new(),
@@ -3541,13 +3545,24 @@ impl ClientUiBridge {
     fn apply_async_outcome(&mut self, outcome: BridgeAsyncOutcome) {
         match outcome {
             BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id,
                 addr,
                 nickname,
                 result,
             } => {
-                self.ui_state.login.connecting = false;
+                let matches_pending = self
+                    .pending_connect
+                    .as_ref()
+                    .is_some_and(|p| p.attempt_id == attempt_id);
+                if matches_pending || self.pending_connect.is_none() {
+                    self.ui_state.login.connecting = false;
+                }
                 if result.error.is_empty() {
-                    let completed_pending = self.pending_connect.take();
+                    let completed_pending = if matches_pending {
+                        self.pending_connect.take()
+                    } else {
+                        None
+                    };
                     if !result.tab_id.is_empty() && self.closed_tab_ids.contains(&result.tab_id) {
                         // Stale connect completion for a tab already closed by the user:
                         // drop it cleanly instead of resurrecting a ghost tab.
@@ -3667,7 +3682,9 @@ impl ClientUiBridge {
                     self.ui_state.show_login = true;
                     self.play_sound_cue("connection_failed");
                 } else {
-                    self.pending_connect = None;
+                    if matches_pending {
+                        self.pending_connect = None;
+                    }
                     self.ui_state.login.error = Some(result.error.clone());
                     self.push_toast("Connection failed", &result.error, ToastTone::Error);
                     self.play_sound_cue("connection_failed");
@@ -5485,7 +5502,9 @@ impl ClientUiBridge {
         self.ui_state.login.connecting = true;
         self.ui_state.login.error = None;
         self.ui_state.login.tofu_prompt = None;
+        let attempt_id = self.next_connect_attempt_id.fetch_add(1, Ordering::Relaxed);
         self.pending_connect = Some(PendingConnectContext {
+            attempt_id,
             addr: addr.clone(),
             nickname: nickname.clone(),
             display_name: display_name.clone(),
@@ -5514,6 +5533,7 @@ impl ClientUiBridge {
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(
                     BridgeAsyncOutcome::ConnectCompleted {
+                        attempt_id,
                         addr,
                         nickname,
                         result,
@@ -6135,8 +6155,20 @@ impl ClientUiBridge {
         body: &str,
         replyable: bool,
     ) {
+        let settings = self.app.get_settings();
+        if settings.windows_notifications == Some(false) {
+            return;
+        }
+        let show_previews = settings.native_notification_previews != Some(false);
+        let (effective_title, effective_body) = if show_previews {
+            (title, body)
+        } else {
+            ("noXa", "New message")
+        };
         if !self.toasts.available() {
-            let _ = self.balloon_notifier.notify(title, body);
+            let _ = self
+                .balloon_notifier
+                .notify(effective_title, effective_body);
             return;
         }
         let seq = self.next_native_toast_seq.fetch_add(1, Ordering::Relaxed);
@@ -6144,8 +6176,8 @@ impl ClientUiBridge {
         let req = NativeToastRequest {
             token: token.clone(),
             conversation: conversation.to_owned(),
-            title: title.to_owned(),
-            body: body.to_owned(),
+            title: effective_title.to_owned(),
+            body: effective_body.to_owned(),
             replyable,
             placeholder: if replyable {
                 "Reply...".to_owned()
@@ -6171,7 +6203,9 @@ impl ClientUiBridge {
         } else {
             // Fall back to text-only balloon notification when native toast
             // delivery fails or does not support actionable/replyable toasts.
-            let _ = self.balloon_notifier.notify(title, body);
+            let _ = self
+                .balloon_notifier
+                .notify(effective_title, effective_body);
         }
     }
 

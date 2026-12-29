@@ -2505,6 +2505,7 @@ async fn origin_tab_routing_overflow_resync_toast_origin_stale_connect_and_rules
         .event_sender()
         .try_send(BridgeEvent::AsyncOutcome(
             BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id: 0,
                 addr: "old.example:9987".to_owned(),
                 nickname: "Ghost".to_owned(),
                 result: ConnectTabResult {
@@ -2601,6 +2602,7 @@ async fn recent_servers_preserved_across_save_settings_and_role_policy_update() 
         .event_sender()
         .try_send(BridgeEvent::AsyncOutcome(
             BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id: 0,
                 addr: "guild.example:9987".to_owned(),
                 nickname: "Alice".to_owned(),
                 result: ConnectTabResult {
@@ -5700,11 +5702,35 @@ async fn login_password_store_saves_post_auth_and_respects_remember_flag() {
         "password must NOT be saved before authentication succeeds"
     );
 
-    // 2. Simulating ConnectCompleted success persists the password.
+    // 2. A stale ConnectCompleted with mismatched attempt_id must NOT consume
+    //    or persist the newer attempt's credentials.
     bridge
         .event_sender()
         .try_send(BridgeEvent::AsyncOutcome(
             BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id: 999,
+                addr: "127.0.0.1:1".to_owned(),
+                nickname: "alice".to_owned(),
+                result: ConnectTabResult {
+                    tab_id: "tab-stale".to_owned(),
+                    error: String::new(),
+                    ..Default::default()
+                },
+            },
+        ))
+        .unwrap();
+    bridge.drain_events();
+    assert!(
+        store.load("127.0.0.1:1", "alice").unwrap().is_empty(),
+        "stale attempt_id must NOT consume or persist a newer attempt's password"
+    );
+
+    // 3. Simulating ConnectCompleted with the matching attempt_id persists the password.
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id: 1,
                 addr: "127.0.0.1:1".to_owned(),
                 nickname: "alice".to_owned(),
                 result: ConnectTabResult {
@@ -5744,6 +5770,111 @@ async fn login_password_store_saves_post_auth_and_respects_remember_flag() {
         store.load("127.0.0.1:2", "bob").unwrap().is_empty(),
         "unchecking remember_password must delete stored credentials"
     );
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn native_notification_privacy_and_disable_settings_enforced() {
+    use noxa_client::desktop::{BalloonBackend, SilentBalloonData};
+
+    struct RecordingBalloon {
+        sent: Mutex<Vec<(String, String)>>,
+    }
+    impl BalloonBackend for RecordingBalloon {
+        fn show_silent_balloon(&self, data: &SilentBalloonData) -> Result<(), String> {
+            let title = String::from_utf16_lossy(
+                data.title_utf16
+                    .split(|&u| u == 0)
+                    .next()
+                    .unwrap_or_default(),
+            );
+            let body = String::from_utf16_lossy(
+                data.info_utf16
+                    .split(|&u| u == 0)
+                    .next()
+                    .unwrap_or_default(),
+            );
+            self.sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((title, body));
+            Ok(())
+        }
+    }
+
+    let dir = temp_test_dir("pr557-notify-privacy");
+    let balloon = Arc::new(RecordingBalloon {
+        sent: Mutex::new(Vec::new()),
+    });
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.balloon_notifier = Some(Arc::new(noxa_client::desktop::BalloonNotifier::new(
+        Arc::clone(&balloon) as Arc<dyn BalloonBackend>,
+    )));
+    cfg.app_config = AppConfig {
+        settings: default_settings(),
+        settings_path: Some(dir.join("settings.json")),
+        config_dir: Some(dir.clone()),
+        ..AppConfig::default()
+    };
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    let toast_event = || BridgeEvent::AppEvent {
+        origin_tab_id: Some("tab-1".to_owned()),
+        name: "toast".to_owned(),
+        payload: serde_json::json!({
+            "title": "Bob",
+            "body": "Top secret body",
+            "tone": "info"
+        }),
+    };
+
+    // 1. windows_notifications = Some(false) must suppress native balloon fallback completely.
+    bridge
+        .app()
+        .update_settings(|s| {
+            s.windows_notifications = Some(false);
+            s.native_notification_previews = Some(true);
+        })
+        .unwrap();
+    bridge.event_sender().try_send(toast_event()).unwrap();
+    bridge.drain_events();
+    assert!(
+        balloon.sent.lock().unwrap().is_empty(),
+        "windows_notifications=false must suppress native notification delivery"
+    );
+
+    // 2. native_notification_previews = Some(false) must redact sender and body.
+    bridge
+        .app()
+        .update_settings(|s| {
+            s.windows_notifications = Some(true);
+            s.native_notification_previews = Some(false);
+        })
+        .unwrap();
+    bridge.event_sender().try_send(toast_event()).unwrap();
+    bridge.drain_events();
+    let sent = balloon.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "noXa");
+    assert_eq!(sent[0].1, "New message");
+
+    // 3. native_notification_previews = Some(true) delivers full title and body.
+    bridge
+        .app()
+        .update_settings(|s| {
+            s.windows_notifications = Some(true);
+            s.native_notification_previews = Some(true);
+        })
+        .unwrap();
+    bridge.event_sender().try_send(toast_event()).unwrap();
+    bridge.drain_events();
+    let sent = balloon.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].0, "Bob");
+    assert_eq!(sent[1].1, "Top secret body");
 
     bridge.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
