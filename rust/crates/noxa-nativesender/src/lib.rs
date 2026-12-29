@@ -1,14 +1,12 @@
 //! Native publish-only screen video/audio sender with canonical Annex-B
 //! normalization, framecrypt E2EE encryption, RFC 6184 H.264 packetization,
-//! adaptive quality ladder and signaling candidate staging
+//! adaptive quality ladder, signaling candidate staging, and live `rtc` 0.21.5
+//! (`crypto-aws-lc-rs`, zero `ring`) + `noxa-mediacc-gcc` transport wiring
 //! (port of `internal/nativesender`).
-//!
-//! Live `rtc` WebRTC PeerConnection, GCC bandwidth estimator and ICE/DTLS
-//! transport wiring waits for `internal/webrtc/` and plugs into
-//! [`PeerTransport`].
 
 pub mod h264;
 pub mod ladder;
+pub mod rtc_transport;
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -23,6 +21,7 @@ pub use ladder::{
     ESTIMATE_SHARE, FPS60_MIN_BITRATE, FULL1080_MIN_BITRATE, Ladder, Level, UPGRADE_HEADROOM,
     UPGRADE_HOLD_NANOS,
 };
+pub use rtc_transport::{IceTransportPolicy, RtcPeerTransport, RtcTransportConfig};
 
 /// Declared as slot `"screen"` in every native offer.
 pub const TRACK_ID: &str = "noxa-native-screen";
@@ -167,6 +166,16 @@ pub trait PeerTransport: Send + Sync {
     /// Registers the callback invoked whenever the transport gathers a local
     /// ICE candidate (including during [`Self::create_offer_sdp`]).
     fn set_local_candidate_handler(&self, _handler: Arc<dyn Fn(IceCandidate) + Send + Sync>) {}
+    /// Registers the callback invoked on incoming RTCP feedback packets (PLI/FIR).
+    fn set_rtcp_handler(&self, _handler: Arc<dyn Fn(Vec<RtcpFeedbackPacket>) + Send + Sync>) {}
+    /// Registers the callback invoked on send-side bandwidth estimate updates (bits/s).
+    fn set_estimate_handler(&self, _handler: Arc<dyn Fn(i64) + Send + Sync>) {}
+    /// Registers the callback invoked on peer connection state transitions.
+    fn set_connection_state_handler(
+        &self,
+        _handler: Arc<dyn Fn(PeerConnectionState) + Send + Sync>,
+    ) {
+    }
     fn create_offer_sdp(&self, has_audio: bool) -> Result<String, Error>;
     fn set_remote_answer_sdp(&self, sdp: &str) -> Result<(), Error>;
     fn add_ice_candidate(&self, candidate: IceCandidate) -> Result<(), Error>;
@@ -413,6 +422,24 @@ impl Sender {
                 stage_or_send_candidate(&state_ref, &sig_ref, candidate);
             }));
 
+        if let Some(cb) = sender.on_keyframe_request.clone() {
+            sender.transport.set_rtcp_handler(Arc::new(move |packets| {
+                for pkt in packets {
+                    if matches!(
+                        pkt,
+                        RtcpFeedbackPacket::PictureLossIndication { .. }
+                            | RtcpFeedbackPacket::FullIntraRequest { .. }
+                    ) {
+                        cb();
+                    }
+                }
+            }));
+        }
+
+        if let Some(cb) = sender.on_estimate.clone() {
+            sender.transport.set_estimate_handler(cb);
+        }
+
         if let Err(err) = sender.negotiate() {
             let _ = sender.transport.close();
             return Err(err);
@@ -475,6 +502,15 @@ impl Sender {
     /// Exposes the peer connection state for fallback decisions.
     pub fn connection_state(&self) -> PeerConnectionState {
         self.transport.connection_state()
+    }
+
+    /// Registers a peer connection state observer (mirrors Go's
+    /// `Sender.OnConnectionStateChange`).
+    pub fn on_connection_state_change(
+        &self,
+        handler: Arc<dyn Fn(PeerConnectionState) + Send + Sync>,
+    ) {
+        self.transport.set_connection_state_handler(handler);
     }
 
     /// Dispatches received RTCP packets (invoking `on_keyframe_request` on PLI/FIR).

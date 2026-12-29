@@ -2223,10 +2223,13 @@ name = "noxa-connectionbenchmark"
 version = "0.7.1"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "noxa-broadcast",
  "noxa-netproto",
  "noxa-tlscert",
  "noxa-version",
+ "noxa-webrtc",
+ "rtc",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -2552,11 +2555,15 @@ dependencies = [
 name = "noxa-nativesender"
 version = "0.7.1"
 dependencies = [
+ "bytes",
  "getrandom 0.4.4",
+ "noxa-cc",
  "noxa-framecrypt",
  "noxa-gocompat-time",
+ "noxa-mediacc-gcc",
  "noxa-nativesender-sendertest",
  "noxa-netproto",
+ "rtc",
 ]
 
 [[package]]
@@ -2564,9 +2571,13 @@ name = "noxa-nativesender-sendertest"
 version = "0.7.1"
 dependencies = [
  "aes-gcm",
+ "bytes",
+ "getrandom 0.4.4",
  "hkdf",
  "noxa-framecrypt",
+ "noxa-gocompat-time",
  "noxa-nativesender",
+ "rtc",
  "sha2",
 ]
 

@@ -552,21 +552,25 @@ feature `deterministic-for-parity` outside a dev-dependency.
   sample epoch offset instead of subtracting from `Instant::now()` so uptime
   cannot underflow.
 - `noxa-nativesender`: ports the quality `Ladder` (using `noxa_gocompat_time::Time`),
-  `next_audio_timestamp`, RFC 6184 `H264Payloader`, and the `Sender` state
+  `next_audio_timestamp`, RFC 6184 `H264Payloader`, the `Sender` state
   machine (offer metadata, ICE candidate staging, SPS/PPS caching,
   `CanonicalH264`, key-gap withholding with throttled PLI/FIR callbacks,
   monotonic RTP timestamps, `framecrypt` encryption, fail-closed `ErrDropped`,
-  `Stats`, `Close`) over a `PeerTransport` trait. `on_keyframe_request` runs
-  synchronously after releasing `Sender`'s internal lock (rather than spawning
-  a goroutine), and `OnConnectionStateChange` registration waits for the live
-  `rtc` WebRTC `PeerConnection`, GCC bandwidth estimator, and ICE/DTLS
-  transport wiring (`internal/webrtc/`). Signaling wire structs (`TrackSlot`,
-  `WebRtcOffer`, `WebRtcAnswer`, `IceCandidate`, `PEER_NATIVE`) live in this
-  crate until added to `noxa-netproto`.
+  `Stats`, `OnConnectionStateChange`, `Close`), and the live `rtc` 0.21.5
+  (`crypto-aws-lc-rs`, zero `ring`) `RtcPeerTransport` wired to
+  `noxa-mediacc-gcc`'s `SendSideBwe` (TWCC / REMB / RTCP feedback -> bitrate
+  estimate updates feeding `Ladder`) and live SRTCP PLI/FIR delivery over a
+  pluggable `PeerTransport` trait. `on_keyframe_request` runs synchronously
+  after releasing `Sender`'s internal lock (rather than spawning a goroutine).
+  Signaling wire structs (`TrackSlot`, `WebRtcOffer`, `WebRtcAnswer`,
+  `IceCandidate`, `PEER_NATIVE`) live in this crate until unified with
+  `noxa-netproto`.
 - `noxa-nativesender-sendertest`: ports `decrypt` (H.264 LiveKit AES-128-GCM
-  with RBSP unescaping), `decrypt_opus`, RFC 6184 `H264Depacketizer`, and the
-  in-process `Receiver` (`Signaling` + `PeerTransport`). The live `rtc`
-  loopback `PeerConnection` (`LoopbackSettings`) waits for `internal/webrtc/`.
+  with RBSP unescaping), `decrypt_opus`, RFC 6184 `H264Depacketizer`, the
+  in-process `Receiver` (`Signaling` + `PeerTransport`), and the live `rtc`
+  0.21.5 (`crypto-aws-lc-rs`, zero `ring`) `RtcLoopbackReceiver` completing
+  real loopback UDP ICE/DTLS/SRTP/SRTCP handshakes (including live PLI, FIR,
+  and REMB transmission) against `noxa-nativesender::RtcPeerTransport`.
 - `noxa-linkpreview`: `Service::preview` runs on tokio (cancelling/dropping a
   caller's future stops waiting without aborting a shared in-flight fetch or
   leaking site holds or global slots, matching Go's `context.WithoutCancel`).
@@ -604,12 +608,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   deduplication/bounding, remote candidate budgeting, pinned TLS 1.3
   (`noxa-tlscert::provider()`, `aws-lc-rs`, constant-time SHA-256),
   control-channel handshake, Echo membership guarding (`own_echo`,
-  `validate_echo_frame`), signal reader, and paced 20 ms RTP sender loop
-  are ported and tested over real loopback TLS 1.3 TCP sockets behind a
-  `MediaPeer` / `MediaPeerFactory` trait. Live WebRTC `PeerConnection`
-  media transport waits for `internal/webrtc/` (`run()` completes the
-  pinned-TLS + auth + Echo join safety checks and then returns
-  `Error::WebRtcUnavailable` until wired).
+  `validate_echo_frame`), signal reader, paced 20 ms RTP sender loop, and the
+  live `rtc` 0.21.5 (`crypto-aws-lc-rs`, zero `ring`) `RtcMediaPeer` and
+  `RtcMediaPeerFactory` backend (defaulting `run()` onto real ICE/DTLS/SRTP
+  Opus exchange, trickle ICE, SDP renegotiation, and selected candidate pair
+  inspection) are ported and tested end-to-end over loopback TLS 1.3 + UDP.
 - `noxa-web`: serves HTTP/1.1+HTTP/2 on tokio, hyper 1, and `tokio-rustls`
   with `noxa-tlscert::provider()` (`aws-lc-rs`, ADR-012) and logs through
   `tracing` rather than `*zap.Logger`. `/ws` and `/ft` implement RFC 6455
@@ -1186,12 +1189,12 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `cmd/e2e/` | 2538 | C | golden (47 lines) |
 | 3 | `cmd/loadtest/` | 1064 | C | golden (49 lines) |
 | 3 | `internal/botvoice/` | 214 | C | golden (159 lines) |
-| 3 | `internal/connectionbenchmark/` | 627 | C | part (9 lines): live WebRTC PeerConnection media transport waits for internal/webrtc |
+| 3 | `internal/connectionbenchmark/` | 627 | C | golden (9 lines) |
 | 3 | `internal/devicetrust/` | 179 | C | golden (36 lines) |
 | 3 | `internal/linkpreview/` | 879 | C | golden (82 lines) |
 | 3 | `internal/metrics/` | 479 | C | golden (272 lines) |
-| 3 | `internal/nativesender/` | 495 | C | part (34 lines): live rtc WebRTC PeerConnection, GCC bandwidth estimator and ICE/DTLS transport wait for internal/webrtc/ |
-| 3 | `internal/nativesender/sendertest/` | 194 | C | part (11 lines): live rtc loopback PeerConnection waits for internal/webrtc/ |
+| 3 | `internal/nativesender/` | 495 | C | golden (34 lines) |
+| 3 | `internal/nativesender/sendertest/` | 194 | C | golden (11 lines) |
 | 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
 | 3 | `internal/webrtc/` | 13709 | C | golden (204 lines) |
 | 4 | `internal/recorder/` | 2672 | C | golden (36 lines) |
