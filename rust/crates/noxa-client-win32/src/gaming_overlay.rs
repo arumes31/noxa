@@ -97,8 +97,9 @@ mod win32_impl {
         // SAFETY: All-zero initialization of C ABI `MONITORINFOEXW` with `cbSize` set.
         let mut info: MONITORINFOEXW = unsafe { mem::zeroed() };
         info.monitorInfo.cbSize = mem::size_of::<MONITORINFOEXW>() as u32;
-        // SAFETY: `GetMonitorInfoW` fills `info` synchronously.
-        let ok = unsafe { GetMonitorInfoW(hmonitor, (&mut info.monitorInfo) as *mut _) };
+        // SAFETY: `GetMonitorInfoW` fills the full `MONITORINFOEXW` synchronously;
+        // derive the pointer from `info` so provenance covers `szDevice`.
+        let ok = unsafe { GetMonitorInfoW(hmonitor, (&mut info as *mut MONITORINFOEXW).cast()) };
         if ok != 0 {
             let end = info
                 .szDevice
@@ -477,9 +478,21 @@ mod win32_impl {
 
     struct OverlaySharedState {
         latest: GamingOverlaySnapshot,
-        updated: Instant,
         preview: GamingOverlaySnapshot,
         preview_until: Option<Instant>,
+    }
+
+    struct OverlayHwndGuard(HWND);
+
+    impl Drop for OverlayHwndGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            unregister_overlay_hwnd(self.0 as usize);
+            // SAFETY: Destroys the overlay HWND owned by this thread.
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
     }
 
     pub(super) struct Win32OverlayWindow {
@@ -494,7 +507,6 @@ mod win32_impl {
             register_overlay_class()?;
             let shared = Arc::new(Mutex::new(OverlaySharedState {
                 latest: GamingOverlaySnapshot::default(),
-                updated: Instant::now(),
                 preview: GamingOverlaySnapshot::default(),
                 preview_until: None,
             }));
@@ -536,20 +548,16 @@ mod win32_impl {
                         return;
                     }
                     register_overlay_hwnd(hwnd as usize);
+                    let hwnd_guard = OverlayHwndGuard(hwnd);
                     // Exclude the overlay from screen shares/recordings on Win10 2004+.
                     // SAFETY: Best-effort affinity setting on our own overlay HWND.
                     unsafe {
-                        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDE_FROM_CAPTURE);
+                        SetWindowDisplayAffinity(hwnd_guard.0, WDA_EXCLUDE_FROM_CAPTURE);
                     }
                     let _ = ready_tx.send(Ok(()));
 
-                    run_overlay_loop(hwnd, &shared_worker, &stop_worker);
-
-                    unregister_overlay_hwnd(hwnd as usize);
-                    // SAFETY: Destroys the overlay HWND owned by this thread.
-                    unsafe {
-                        DestroyWindow(hwnd);
-                    }
+                    run_overlay_loop(hwnd_guard.0, &shared_worker, &stop_worker);
+                    drop(hwnd_guard);
                 })
                 .map_err(|e| format!("spawn Win32 gaming overlay thread: {e}"))?;
 
@@ -758,7 +766,6 @@ mod win32_impl {
         fn update(&self, snapshot: GamingOverlaySnapshot) {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.latest = snapshot;
-            guard.updated = Instant::now();
         }
 
         fn preview(&self, snapshot: GamingOverlaySnapshot) {

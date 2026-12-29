@@ -5245,16 +5245,23 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
         ..Default::default()
     }));
 
-    // 1. Bind a TCP sentinel listener on an ephemeral loopback port and run the
-    //    live QUIC listener on the exact same port so we can prove the stale-pin
-    //    QUIC TOFU mismatch phase NEVER triggers a TCP fallback before TofuAccept.
-    let tcp_sentinel = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind tcp sentinel listener");
-    let addr = tcp_sentinel
-        .local_addr()
-        .expect("sentinel local addr")
-        .to_string();
+    // 1. Find an ephemeral loopback port that is free for BOTH TCP and UDP so we
+    //    can run a TCP sentinel and live QUIC listener on the exact same port
+    //    (proving stale-pin QUIC TOFU mismatch never triggers TCP fallback).
+    let (tcp_sentinel, addr) = {
+        let mut chosen = None;
+        for _ in 0..16 {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind tcp sentinel listener");
+            let local = tcp.local_addr().expect("sentinel local addr");
+            if std::net::UdpSocket::bind(local).is_ok() {
+                chosen = Some((tcp, local.to_string()));
+                break;
+            }
+        }
+        chosen.expect("find shared free TCP+UDP loopback port")
+    };
     let tcp_accepts = Arc::new(AtomicUsize::new(0));
     let tcp_accepts_worker = Arc::clone(&tcp_accepts);
     let tcp_sentinel_task = tokio::spawn(async move {

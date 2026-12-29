@@ -3573,7 +3573,14 @@ impl ClientUiBridge {
                             password: (*pending.password).clone(),
                             server_password: String::new(),
                         };
-                        let _ = store.save(&addr, &nickname, &creds);
+                        let save_err = store.save(&addr, &nickname, &creds).err();
+                        if let Some(err) = save_err {
+                            self.push_toast(
+                                "Saved password",
+                                &format!("Could not save password: {err}"),
+                                ToastTone::Warn,
+                            );
+                        }
                     }
                     self.ui_state.login.error = None;
                     self.ui_state.login.error_category = None;

@@ -6,7 +6,7 @@
 //! - [`Win32BalloonBackend`] (`Shell_NotifyIconW` `NIF_INFO` silent balloon)
 //! - [`Win32WindowControlBackend`] (`EnumWindows` + `WS_EX_LAYERED` opacity + `FlashWindow`)
 //! - [`Win32TaskbarBackend`] (`WM_SETICON` small/big window icons)
-//! - [`Win32ToastBackend`] (HKCU `AppUserModelId` / `CLSID\LocalServer32` + balloon fallback)
+//! - [`Win32ToastBackend`] (honest `Unsupported` until WinRT/COM; bridge falls back to balloon)
 
 #[cfg(target_os = "windows")]
 use std::collections::HashSet;
@@ -18,7 +18,7 @@ use noxa_client::desktop::{
     BalloonBackend, CpuTimeBackend, DesktopIntegrationBackend, DisplayCapturePowerBackend,
     PriorityBoostBackend, SecondInstanceData, SilentBalloonData, SystemTimes, TaskbarBackend,
     ToastActivationCallback, ToastBackend, TrayIconKey, WinToast, WinToastAppData, WinToastError,
-    WindowControlBackend, build_silent_balloon_data, plan_wintoast_registration,
+    WindowControlBackend, plan_wintoast_registration,
 };
 
 // ---------------------------------------------------------------------------
@@ -61,9 +61,23 @@ pub fn extract_toast_xml_texts(xml: &str) -> (String, String) {
     let mut rest = xml;
     while let Some(start) = rest.find("<text") {
         let after_tag = &rest[start + 5..];
+        let next_byte = after_tag.as_bytes().first().copied();
+        if !matches!(next_byte, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            rest = after_tag;
+            continue;
+        }
         let Some(open_end) = after_tag.find('>') else {
             break;
         };
+        let open_inner = &after_tag[..open_end];
+        if open_inner.trim_end().ends_with('/') {
+            texts.push(String::new());
+            rest = &after_tag[open_end + 1..];
+            if texts.len() >= 2 {
+                break;
+            }
+            continue;
+        }
         let content_start = &after_tag[open_end + 1..];
         let Some(close) = content_start.find("</text>") else {
             break;
@@ -593,17 +607,19 @@ impl TaskbarBackend for Win32TaskbarBackend {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Windows Toast registration (HKCU AppUserModelId + CLSID + balloon fallback)
+// 8. Windows Toast backend (honest WinToastError::Unsupported until WinRT/COM)
 // ---------------------------------------------------------------------------
 
-/// Native Windows [`ToastBackend`] registering HKCU `AppUserModelId` and
-/// `CLSID\LocalServer32` from [`plan_wintoast_registration`] and delivering
-/// notifications via [`Win32BalloonBackend`] silent balloon fallback.
+/// Native Windows [`ToastBackend`].
+///
+/// shortcut: WinRT `ToastNotificationManager` XML delivery and the COM
+/// `INotificationActivationCallback` server are not yet wired, so `register`
+/// validates registration metadata and returns [`WinToastError::Unsupported`].
+/// `bridge.rs` falls back cleanly to [`Win32BalloonBackend`] without writing
+/// dead `CLSID\LocalServer32` registry entries; upgrade when WinRT/COM toast
+/// activation is added.
 pub struct Win32ToastBackend {
     callback: Mutex<Option<ToastActivationCallback>>,
-    registered: Mutex<bool>,
-    #[cfg(target_os = "windows")]
-    active_balloons: Mutex<std::collections::HashMap<(String, String), (usize, u32)>>,
 }
 
 impl Default for Win32ToastBackend {
@@ -617,9 +633,6 @@ impl Win32ToastBackend {
     pub fn new() -> Self {
         Self {
             callback: Mutex::new(None),
-            registered: Mutex::new(false),
-            #[cfg(target_os = "windows")]
-            active_balloons: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -630,94 +643,19 @@ impl ToastBackend for Win32ToastBackend {
     }
 
     fn register(&self, data: &WinToastAppData) -> Result<(), WinToastError> {
-        let plan = plan_wintoast_registration(data)?;
-        #[cfg(target_os = "windows")]
-        {
-            for (name, value) in &plan.app_values {
-                win32_impl::reg_set_string(&plan.app_key, name, value)
-                    .map_err(WinToastError::Platform)?;
-            }
-            win32_impl::reg_set_string(&plan.server_key, "", &plan.server_value)
-                .map_err(WinToastError::Platform)?;
-            *self.registered.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            Ok(())
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = plan;
-            Err(WinToastError::Unsupported)
-        }
+        let _plan = plan_wintoast_registration(data)?;
+        Err(WinToastError::Unsupported)
     }
 
-    fn show(&self, _app_id: &str, toast: &WinToast) -> Result<(), WinToastError> {
-        if !*self.registered.lock().unwrap_or_else(|e| e.into_inner()) {
-            return Err(WinToastError::NotRegistered);
-        }
-        // Reject actionable/inline-reply toasts honestly so `NativeToastManager`
-        // does not retain dead reply tokens; the bridge falls back to text-only
-        // `BalloonNotifier` delivery when native toast delivery fails.
-        if toast.xml.contains("<actions") || toast.xml.contains("<input") {
-            return Err(WinToastError::Unsupported);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let (title, body) = extract_toast_xml_texts(&toast.xml);
-            let balloon_data = build_silent_balloon_data(&title, &body);
-            let (hwnd, uid) = win32_impl::show_silent_balloon_tracked(&balloon_data)
-                .map_err(WinToastError::Platform)?;
-            if !toast.tag.is_empty() {
-                let mut map = self
-                    .active_balloons
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some((old_hwnd, old_uid)) =
-                    map.insert((toast.group.clone(), toast.tag.clone()), (hwnd, uid))
-                {
-                    win32_impl::delete_balloon_uid(old_hwnd, old_uid);
-                }
-            }
-            Ok(())
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = toast;
-            Err(WinToastError::Unsupported)
-        }
+    fn show(&self, _app_id: &str, _toast: &WinToast) -> Result<(), WinToastError> {
+        Err(WinToastError::Unsupported)
     }
 
-    fn remove(&self, _app_id: &str, group: &str, tag: &str) -> Result<(), WinToastError> {
-        #[cfg(target_os = "windows")]
-        {
-            let removed = self
-                .active_balloons
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(group.to_owned(), tag.to_owned()));
-            if let Some((hwnd, uid)) = removed {
-                win32_impl::delete_balloon_uid(hwnd, uid);
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (group, tag);
-        }
+    fn remove(&self, _app_id: &str, _group: &str, _tag: &str) -> Result<(), WinToastError> {
         Ok(())
     }
 
     fn clear(&self, _app_id: &str) -> Result<(), WinToastError> {
-        #[cfg(target_os = "windows")]
-        {
-            let entries: Vec<(usize, u32)> = self
-                .active_balloons
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-                .map(|(_, v)| v)
-                .collect();
-            for (hwnd, uid) in entries {
-                win32_impl::delete_balloon_uid(hwnd, uid);
-            }
-        }
         Ok(())
     }
 }
@@ -1289,7 +1227,11 @@ mod win32_impl {
 
     // --- Silent balloon notifications ---
 
+    type BalloonCleanupItem = (std::time::Instant, usize, u32);
     static NEXT_BALLOON_UID: AtomicU32 = AtomicU32::new(1);
+    static BALLOON_CLEANUP_TX: std::sync::OnceLock<
+        std::sync::Mutex<Option<std::sync::mpsc::Sender<BalloonCleanupItem>>>,
+    > = std::sync::OnceLock::new();
 
     #[allow(unsafe_code)]
     pub(super) fn delete_balloon_uid(target_hwnd: usize, uid: u32) {
@@ -1312,10 +1254,36 @@ mod win32_impl {
         }
     }
 
+    fn schedule_balloon_cleanup(target_hwnd: usize, uid: u32) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let slot = BALLOON_CLEANUP_TX.get_or_init(|| std::sync::Mutex::new(None));
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = *guard
+            && tx.send((deadline, target_hwnd, uid)).is_ok()
+        {
+            return Ok(());
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<(std::time::Instant, usize, u32)>();
+        std::thread::Builder::new()
+            .name("noxa-win32-balloon-cleanup".to_owned())
+            .spawn(move || {
+                // Every balloon uses a fixed 3s TTL, so FIFO queue order is monotonic.
+                while let Ok((due, h, id)) = rx.recv() {
+                    if let Some(remaining) = due.checked_duration_since(std::time::Instant::now()) {
+                        std::thread::sleep(remaining);
+                    }
+                    delete_balloon_uid(h, id);
+                }
+            })
+            .map_err(|e| format!("spawn balloon cleanup thread: {e}"))?;
+        tx.send((deadline, target_hwnd, uid))
+            .map_err(|e| format!("enqueue balloon cleanup: {e}"))?;
+        *guard = Some(tx);
+        Ok(())
+    }
+
     #[allow(unsafe_code)]
-    pub(super) fn show_silent_balloon_tracked(
-        data: &SilentBalloonData,
-    ) -> Result<(usize, u32), String> {
+    pub(super) fn show_silent_balloon(data: &SilentBalloonData) -> Result<(), String> {
         let hwnd = find_main_window(true);
         if hwnd.is_null() {
             return Err("no window available for native notification".to_owned());
@@ -1342,18 +1310,11 @@ mod win32_impl {
             return Err("native notification failed".to_owned());
         }
         let cleanup_hwnd = hwnd as usize;
-        let cleanup_id = uid;
-        let _ = std::thread::Builder::new()
-            .name("noxa-win32-balloon-cleanup".to_owned())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_secs(3));
-                delete_balloon_uid(cleanup_hwnd, cleanup_id);
-            });
-        Ok((cleanup_hwnd, uid))
-    }
-
-    pub(super) fn show_silent_balloon(data: &SilentBalloonData) -> Result<(), String> {
-        show_silent_balloon_tracked(data).map(|_| ())
+        if let Err(err) = schedule_balloon_cleanup(cleanup_hwnd, uid) {
+            delete_balloon_uid(cleanup_hwnd, uid);
+            return Err(err);
+        }
+        Ok(())
     }
 
     // --- Taskbar WM_SETICON cache ---
@@ -1484,10 +1445,16 @@ mod tests {
 
     #[test]
     fn extract_toast_xml_texts_parses_and_unescapes() {
-        let xml = r#"<toast><visual><binding template="ToastGeneric"><text hint-maxLines="1">Alice &amp; Bob</text><text>Hello &lt;world&gt; &#34;hi&#34;</text></binding></visual></toast>"#;
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><textarea>ignored</textarea><text hint-maxLines="1">Alice &amp; Bob</text><text>Hello &lt;world&gt; &#34;hi&#34;</text></binding></visual></toast>"#;
         let (title, body) = extract_toast_xml_texts(xml);
         assert_eq!(title, "Alice & Bob");
         assert_eq!(body, "Hello <world> \"hi\"");
+
+        let self_closing =
+            r#"<toast><visual><binding><text/><text>Body</text></binding></visual></toast>"#;
+        let (sc_title, sc_body) = extract_toast_xml_texts(self_closing);
+        assert_eq!(sc_title, "noXa");
+        assert_eq!(sc_body, "Body");
     }
 
     #[cfg(target_os = "windows")]
