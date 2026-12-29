@@ -472,6 +472,15 @@ mod win32_impl {
     /// `WAVERR_STILLPLAYING` (`WAVERR_BASE + 1`, value `33`).
     const WAVERR_STILLPLAYING: u32 = 33;
 
+    /// 8-byte-aligned wrapper around `windows_sys`'s `#[repr(C, packed(1))]`
+    /// `WAVEHDR` so `AtomicU32::from_ptr(&raw mut (*hdr).0.dwFlags)` satisfies
+    /// Rust's `GlobalAlloc` alignment contract (4-byte alignment for `dwFlags`).
+    #[repr(C, align(8))]
+    struct AlignedWaveHdr(WAVEHDR);
+
+    const _: () =
+        assert!(mem::offset_of!(WAVEHDR, dwFlags).is_multiple_of(mem::align_of::<AtomicU32>()));
+
     /// Owned handle to a live `HWAVEOUT` voice whose `WAVEHDR` and PCM buffer
     /// are managed via raw pointers (`Box::into_raw`) so moving `ActiveVoice`
     /// inside `Vec<ActiveVoice>` never triggers `Box` noalias retagging UB
@@ -479,7 +488,7 @@ mod win32_impl {
     struct ActiveVoice {
         hwo: HWAVEOUT,
         done_event: HANDLE,
-        hdr: *mut WAVEHDR,
+        hdr: *mut AlignedWaveHdr,
         pcm_ptr: *mut u8,
         pcm_len: usize,
         prepared: bool,
@@ -545,7 +554,7 @@ mod win32_impl {
             let pcm_box: Box<[u8]> = pcm.pcm_i16_le.into_boxed_slice();
             let pcm_len = pcm_box.len();
             let pcm_ptr = Box::into_raw(pcm_box).cast::<u8>();
-            let hdr = Box::into_raw(Box::new(WAVEHDR {
+            let hdr = Box::into_raw(Box::new(AlignedWaveHdr(WAVEHDR {
                 lpData: pcm_ptr,
                 dwBufferLength: byte_len,
                 dwBytesRecorded: 0,
@@ -554,7 +563,7 @@ mod win32_impl {
                 dwLoops: 0,
                 lpNext: ptr::null_mut(),
                 reserved: 0,
-            }));
+            })));
 
             let mut voice = Self {
                 hwo,
@@ -568,7 +577,11 @@ mod win32_impl {
             // SAFETY: `voice.hdr` and `voice.pcm_ptr` are raw-owned heap
             // allocations kept alive until `waveOutUnprepareHeader` succeeds in `Drop`.
             let prep_res = unsafe {
-                waveOutPrepareHeader(voice.hwo, voice.hdr, mem::size_of::<WAVEHDR>() as u32)
+                waveOutPrepareHeader(
+                    voice.hwo,
+                    &raw mut (*voice.hdr).0,
+                    mem::size_of::<WAVEHDR>() as u32,
+                )
             };
             if prep_res != MMSYSERR_NOERROR {
                 // Dropping `voice` cleanly frees `hdr`/`pcm` (never prepared),
@@ -578,8 +591,13 @@ mod win32_impl {
             voice.prepared = true;
 
             // SAFETY: `voice.hdr` is prepared and owned via raw pointer until `Drop`.
-            let write_res =
-                unsafe { waveOutWrite(voice.hwo, voice.hdr, mem::size_of::<WAVEHDR>() as u32) };
+            let write_res = unsafe {
+                waveOutWrite(
+                    voice.hwo,
+                    &raw mut (*voice.hdr).0,
+                    mem::size_of::<WAVEHDR>() as u32,
+                )
+            };
             if write_res != MMSYSERR_NOERROR {
                 // Dropping `voice` cleanly resets, unprepares, closes `hwo`, and closes `done_event`.
                 return Err(format!("waveOutWrite failed (mmresult={write_res})"));
@@ -593,12 +611,13 @@ mod win32_impl {
             if self.hdr.is_null() {
                 return true;
             }
-            // SAFETY: `self.hdr` points to a live, properly aligned `WAVEHDR`
-            // allocation owned by `self` until `Drop`. `winmm` mutates `dwFlags`
-            // from its audio thread, so we load it atomically with `Acquire`
-            // ordering without creating any Rust reference to `*self.hdr`.
+            // SAFETY: `self.hdr` points to a live, 8-byte-aligned `AlignedWaveHdr`
+            // allocation (and `offset_of!(WAVEHDR, dwFlags)` is statically asserted
+            // to be 4-byte aligned) owned by `self` until `Drop`. `winmm` mutates
+            // `dwFlags` from its audio thread, so we load it atomically with
+            // `Acquire` ordering without creating any Rust reference to `*self.hdr`.
             let flags = unsafe {
-                AtomicU32::from_ptr(&raw mut (*self.hdr).dwFlags).load(Ordering::Acquire)
+                AtomicU32::from_ptr(&raw mut (*self.hdr).0.dwFlags).load(Ordering::Acquire)
             };
             (flags & WHDR_DONE) != 0
         }
@@ -620,11 +639,12 @@ mod win32_impl {
                     if self.prepared {
                         waveOutReset(self.hwo);
                         let hdr_size = mem::size_of::<WAVEHDR>() as u32;
-                        let mut res = waveOutUnprepareHeader(self.hwo, self.hdr, hdr_size);
+                        let hdr_ptr = &raw mut (*self.hdr).0;
+                        let mut res = waveOutUnprepareHeader(self.hwo, hdr_ptr, hdr_size);
                         let mut attempts = 0u32;
                         while res == WAVERR_STILLPLAYING && attempts < 10 {
                             WaitForSingleObject(self.done_event, 10);
-                            res = waveOutUnprepareHeader(self.hwo, self.hdr, hdr_size);
+                            res = waveOutUnprepareHeader(self.hwo, hdr_ptr, hdr_size);
                             attempts += 1;
                         }
                         if res == MMSYSERR_NOERROR {
