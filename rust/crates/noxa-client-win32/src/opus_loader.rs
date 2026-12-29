@@ -3,13 +3,20 @@
 //!
 //! The expected SHA-256 digest is embedded at compile time from
 //! `client/internal/nativecapture/libopus/opus.dll.sha256`. On Windows, the
-//! DLL is opened read-only denying writers (`FILE_SHARE_READ`) while its
-//! SHA-256 digest is verified and kept locked across `LoadLibraryExW` with
-//! `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32` to prevent
-//! TOCTOU substitution and DLL search-order hijacking.
+//! DLL is opened directly without following reparse points
+//! (`FILE_FLAG_OPEN_REPARSE_POINT`) while denying writers (`FILE_SHARE_READ`),
+//! verified as a regular disk file via `GetFileType` +
+//! `GetFileInformationByHandle`, hashed from the exact open handle, and kept
+//! locked across `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` using its
+//! handle-resolved path to prevent TOCTOU substitution and DLL search-order
+//! hijacking.
 
+use std::cell::Cell;
+#[cfg(not(target_os = "windows"))]
 use std::fs::File;
+#[cfg(not(target_os = "windows"))]
 use std::io::Read as _;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -64,55 +71,139 @@ pub fn verify_sha256_bytes(bytes: &[u8], expected: &[u8; 32]) -> Result<(), Stri
     Ok(())
 }
 
-/// Verifies that `path` is a regular non-symlink file within
+/// Normalizes a UTF-16 Win32 path (such as the output of
+/// `GetFinalPathNameByHandleW(..., VOLUME_NAME_DOS)`) into a NUL-terminated
+/// UTF-16 buffer for `LoadLibraryExW`:
+/// - Strips `\\?\` from standard drive paths (`\\?\C:\...`) when shorter than
+///   `MAX_PATH` (260 UTF-16 code units).
+/// - Converts short verbatim UNC paths (`\\?\UNC\server\share\...`) to
+///   `\\server\share\...` when shorter than 260 UTF-16 code units.
+/// - Preserves long paths (`>= 260` UTF-16 code units) and non-drive verbatim
+///   paths (such as `\\?\Volume{...}\...`) verbatim.
+#[cfg(any(target_os = "windows", test))]
+fn normalize_load_library_path_wide(wide: &[u16]) -> Vec<u16> {
+    const MAX_WIN32_PATH: usize = 260;
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+
+    #[inline]
+    fn ascii_eq_ignore_case(unit: u16, expected: u8) -> bool {
+        unit <= 0x7F && (unit as u8).eq_ignore_ascii_case(&expected)
+    }
+
+    let trimmed = match wide.iter().position(|&u| u == 0) {
+        Some(nul_idx) => &wide[..nul_idx],
+        None => wide,
+    };
+
+    if let Some(rest) = trimmed.strip_prefix(&VERBATIM_PREFIX) {
+        // Standard drive path: `\\?\C:\...` -> `C:\...` when `< MAX_PATH`.
+        if rest.len() >= 3
+            && rest[0] <= 0x7F
+            && (rest[0] as u8).is_ascii_alphabetic()
+            && rest[1] == u16::from(b':')
+            && rest[2] == u16::from(b'\\')
+            && rest.len() < MAX_WIN32_PATH
+        {
+            let mut out = Vec::with_capacity(rest.len() + 1);
+            out.extend_from_slice(rest);
+            out.push(0);
+            return out;
+        }
+
+        // Verbatim UNC path: `\\?\UNC\server\share\...` -> `\\server\share\...`
+        // when `< MAX_PATH`.
+        if rest.len() >= 4
+            && ascii_eq_ignore_case(rest[0], b'u')
+            && ascii_eq_ignore_case(rest[1], b'n')
+            && ascii_eq_ignore_case(rest[2], b'c')
+            && rest[3] == u16::from(b'\\')
+        {
+            let unc_tail = &rest[4..];
+            if !unc_tail.is_empty() && unc_tail.len().saturating_add(2) < MAX_WIN32_PATH {
+                let mut out = Vec::with_capacity(unc_tail.len() + 3);
+                out.push(u16::from(b'\\'));
+                out.push(u16::from(b'\\'));
+                out.extend_from_slice(unc_tail);
+                out.push(0);
+                return out;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(trimmed.len() + 1);
+    out.extend_from_slice(trimmed);
+    out.push(0);
+    out
+}
+
+/// Verifies that `path` is a regular non-symlink/non-reparse disk file within
 /// [`MAX_OPUS_DLL_BYTES`] whose SHA-256 digest equals `expected`.
 pub fn verify_opus_file_sha256(path: &Path, expected: &[u8; 32]) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("stat opus.dll at {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!(
-            "opus.dll at {} must be a regular non-symlink file",
-            path.display()
-        ));
+    #[cfg(target_os = "windows")]
+    {
+        win32_impl::open_and_verify_handle(path, expected).map(|_| ())
     }
-    if meta.len() == 0 || meta.len() > MAX_OPUS_DLL_BYTES {
-        return Err(format!(
-            "opus.dll at {} has invalid size {} bytes",
-            path.display(),
-            meta.len()
-        ));
-    }
-    let mut file =
-        File::open(path).map_err(|e| format!("open opus.dll at {}: {e}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("read opus.dll at {}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > MAX_OPUS_DLL_BYTES {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("stat opus.dll at {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(format!(
-                "opus.dll at {} exceeds maximum size {MAX_OPUS_DLL_BYTES} bytes",
+                "opus.dll at {} must be a regular non-symlink file",
                 path.display()
             ));
         }
-        hasher.update(&buf[..n]);
+        if meta.len() == 0 || meta.len() > MAX_OPUS_DLL_BYTES {
+            return Err(format!(
+                "opus.dll at {} has invalid size {} bytes",
+                path.display(),
+                meta.len()
+            ));
+        }
+        let mut file =
+            File::open(path).map_err(|e| format!("open opus.dll at {}: {e}", path.display()))?;
+        let opened_meta = file
+            .metadata()
+            .map_err(|e| format!("fstat opus.dll at {}: {e}", path.display()))?;
+        if !opened_meta.is_file()
+            || opened_meta.len() == 0
+            || opened_meta.len() > MAX_OPUS_DLL_BYTES
+        {
+            return Err(format!(
+                "opus.dll at {} is not a valid regular file",
+                path.display()
+            ));
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("read opus.dll at {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_OPUS_DLL_BYTES {
+                return Err(format!(
+                    "opus.dll at {} exceeds maximum size {MAX_OPUS_DLL_BYTES} bytes",
+                    path.display()
+                ));
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != *expected {
+            return Err(format!(
+                "opus.dll SHA-256 mismatch at {}: expected {}, got {}",
+                path.display(),
+                hex::encode(expected),
+                hex::encode(actual)
+            ));
+        }
+        Ok(())
     }
-    let actual: [u8; 32] = hasher.finalize().into();
-    if actual != *expected {
-        return Err(format!(
-            "opus.dll SHA-256 mismatch at {}: expected {}, got {}",
-            path.display(),
-            hex::encode(expected),
-            hex::encode(actual)
-        ));
-    }
-    Ok(())
 }
 
 /// Resolves the default `opus.dll` path adjacent to `std::env::current_exe()`.
@@ -141,7 +232,8 @@ impl OpusLibrary {
     }
 
     /// Verifies `path` against `expected_sha256` and loads `opus.dll` using
-    /// `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+    /// `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` while holding a
+    /// `FILE_SHARE_READ` lock on the verified file handle.
     pub fn load_verified(path: &Path, expected_sha256: &[u8; 32]) -> Result<Arc<Self>, String> {
         #[cfg(target_os = "windows")]
         {
@@ -160,9 +252,11 @@ impl OpusLibrary {
 ///
 /// Calls `opus_encoder_destroy` on drop and holds an `Arc<OpusLibrary>` so the
 /// DLL stays mapped until every encoder using it has been destroyed.
+/// Intentionally `Send + !Sync` consistently across all target platforms.
 pub struct OpusEncoder {
     #[cfg(target_os = "windows")]
     inner: win32_impl::Win32OpusEncoder,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl OpusEncoder {
@@ -173,7 +267,10 @@ impl OpusEncoder {
         #[cfg(target_os = "windows")]
         {
             let inner = win32_impl::Win32OpusEncoder::new(lib, bitrate)?;
-            Ok(Self { inner })
+            Ok(Self {
+                inner,
+                _not_sync: PhantomData,
+            })
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -208,6 +305,7 @@ mod win32_impl {
     use std::ffi::{CStr, c_void};
     use std::io;
     use std::mem;
+    use std::os::windows::ffi::OsStrExt as _;
     use std::path::Path;
     use std::ptr;
     use std::sync::Arc;
@@ -215,18 +313,21 @@ mod win32_impl {
     use noxa_client::desktop::{AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_RATE};
     use sha2::{Digest as _, Sha256};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, FARPROC, FreeLibrary, GENERIC_READ, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
+        CloseHandle, FreeLibrary, GENERIC_READ, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING, ReadFile,
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+        OPEN_EXISTING, ReadFile, VOLUME_NAME_DOS,
     };
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-        LoadLibraryExW,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
 
-    use super::{MAX_OPUS_DLL_BYTES, MAX_OPUS_PACKET_BYTES, OpusLibrary};
-    use crate::system::to_wide_nul;
+    use super::{
+        MAX_OPUS_DLL_BYTES, MAX_OPUS_PACKET_BYTES, OpusLibrary, normalize_load_library_path_wide,
+    };
 
     // libopus constants (matching `opus_defines.h` and `opus_windows.go`).
     const OPUS_APPLICATION_AUDIO: i32 = 2049;
@@ -239,6 +340,7 @@ mod win32_impl {
     const OPUS_SET_SIGNAL: i32 = 4024;
     const OPUS_SIGNAL_MUSIC: i32 = 3002;
 
+    type RawProc = unsafe extern "system" fn() -> isize;
     type OpusEncoderCreateFn = unsafe extern "C" fn(
         fs: i32,
         channels: i32,
@@ -255,7 +357,7 @@ mod win32_impl {
     ) -> i32;
     type OpusEncoderDestroyFn = unsafe extern "C" fn(st: *mut c_void);
 
-    struct FileHandleGuard(HANDLE);
+    pub(super) struct FileHandleGuard(HANDLE);
 
     impl Drop for FileHandleGuard {
         #[allow(unsafe_code)]
@@ -268,6 +370,187 @@ mod win32_impl {
                 self.0 = INVALID_HANDLE_VALUE;
             }
         }
+    }
+
+    fn path_to_wide_nul(path: &Path) -> Result<Vec<u16>, String> {
+        let mut out = Vec::new();
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err("opus.dll path contains interior NUL".to_owned());
+            }
+            out.push(unit);
+        }
+        if out.is_empty() {
+            return Err("opus.dll path is empty".to_owned());
+        }
+        out.push(0);
+        Ok(out)
+    }
+
+    #[allow(unsafe_code)]
+    fn final_path_wide_from_handle(
+        handle: HANDLE,
+        display_path: &Path,
+    ) -> Result<Vec<u16>, String> {
+        const MAX_FINAL_PATH_UNITS: usize = 32_768;
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: `buf` has capacity `buf.len()` UTF-16 code units.
+            let len = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    VOLUME_NAME_DOS,
+                )
+            };
+            if len == 0 {
+                return Err(format!(
+                    "GetFinalPathNameByHandleW({}): {}",
+                    display_path.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+            let len_usize = len as usize;
+            if len_usize > MAX_FINAL_PATH_UNITS {
+                return Err(format!(
+                    "GetFinalPathNameByHandleW({}) exceeded maximum path length",
+                    display_path.display()
+                ));
+            }
+            if len_usize < buf.len() {
+                buf.truncate(len_usize);
+                return Ok(buf);
+            }
+            // Buffer was too small; `len` includes the terminating NUL.
+            buf.resize(len_usize.saturating_add(1), 0);
+        }
+    }
+
+    /// Opens `path` directly without following reparse points, denies writers
+    /// (`FILE_SHARE_READ`), verifies it is a regular disk file within
+    /// [`MAX_OPUS_DLL_BYTES`], checks its SHA-256 against `expected` from the
+    /// open handle, and resolves the final Win32 path from that same handle.
+    #[allow(unsafe_code)]
+    pub(super) fn open_and_verify_handle(
+        path: &Path,
+        expected: &[u8; 32],
+    ) -> Result<(FileHandleGuard, Vec<u16>), String> {
+        let path_w = path_to_wide_nul(path)?;
+
+        // Open directly without following symlinks/reparse points and deny
+        // writers (`FILE_SHARE_READ`) so the verified file cannot be swapped
+        // before `LoadLibraryExW` maps it.
+        // SAFETY: `path_w` is NUL-terminated UTF-16.
+        let handle = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "CreateFileW({}): {}",
+                path.display(),
+                io::Error::last_os_error()
+            ));
+        }
+        let lock_guard = FileHandleGuard(handle);
+
+        // Reject named pipes, character devices, and unknown handle types that
+        // could block or hang `ReadFile`.
+        // SAFETY: `handle` is an open file handle owned by `lock_guard`.
+        let file_type = unsafe { GetFileType(handle) };
+        if file_type != FILE_TYPE_DISK {
+            return Err(format!(
+                "opus.dll at {} must be a regular disk file (file_type={file_type})",
+                path.display()
+            ));
+        }
+
+        // Inspect attributes and size directly on the opened handle so symlinks,
+        // junctions, reparse points, and directories are rejected atomically.
+        // SAFETY: Zero-initialized POD `BY_HANDLE_FILE_INFORMATION` populated by Win32.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        if ok == 0 {
+            return Err(format!(
+                "GetFileInformationByHandle({}): {}",
+                path.display(),
+                io::Error::last_os_error()
+            ));
+        }
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+        {
+            return Err(format!(
+                "opus.dll at {} must be a regular non-reparse file",
+                path.display()
+            ));
+        }
+        let file_size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        if file_size == 0 || file_size > MAX_OPUS_DLL_BYTES {
+            return Err(format!(
+                "opus.dll at {} has invalid size {file_size} bytes",
+                path.display()
+            ));
+        }
+
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let mut read = 0u32;
+            // SAFETY: `handle` is an open read handle and `buf` is valid for `buf.len()` bytes.
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut read,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "ReadFile({}): {}",
+                    path.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(u64::from(read));
+            if total > MAX_OPUS_DLL_BYTES {
+                return Err(format!(
+                    "opus.dll at {} exceeds maximum size {MAX_OPUS_DLL_BYTES} bytes",
+                    path.display()
+                ));
+            }
+            hasher.update(&buf[..read as usize]);
+        }
+        if total == 0 {
+            return Err(format!("opus.dll at {} is empty", path.display()));
+        }
+
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != *expected {
+            return Err(format!(
+                "opus.dll SHA-256 mismatch at {}: expected {}, got {}",
+                path.display(),
+                hex::encode(expected),
+                hex::encode(actual)
+            ));
+        }
+
+        let final_wide = final_path_wide_from_handle(handle, path)?;
+        let load_path_w = normalize_load_library_path_wide(&final_wide);
+        Ok((lock_guard, load_path_w))
     }
 
     pub(super) struct LoadedOpusModule {
@@ -303,127 +586,39 @@ mod win32_impl {
     }
 
     #[allow(unsafe_code)]
-    fn resolve_proc(module: HMODULE, symbol: &CStr) -> Result<FARPROC, String> {
+    fn resolve_proc(module: HMODULE, symbol: &CStr) -> Result<RawProc, String> {
         // SAFETY: `module` is a live `HMODULE` and `symbol` is NUL-terminated ASCII.
         let proc = unsafe { GetProcAddress(module, symbol.as_ptr().cast::<u8>()) };
-        if proc.is_none() {
-            return Err(format!(
+        proc.ok_or_else(|| {
+            format!(
                 "opus.dll missing required symbol {:?}: {}",
                 symbol,
                 io::Error::last_os_error()
-            ));
-        }
-        Ok(proc)
+            )
+        })
     }
 
     impl LoadedOpusModule {
         #[allow(unsafe_code)]
         pub(super) fn load_verified(path: &Path, expected: &[u8; 32]) -> Result<Self, String> {
-            let meta = std::fs::symlink_metadata(path)
-                .map_err(|e| format!("stat opus.dll at {}: {e}", path.display()))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(format!(
-                    "opus.dll at {} must be a regular non-symlink file",
-                    path.display()
-                ));
-            }
-            if meta.len() == 0 || meta.len() > MAX_OPUS_DLL_BYTES {
-                return Err(format!(
-                    "opus.dll at {} has invalid size {} bytes",
-                    path.display(),
-                    meta.len()
-                ));
-            }
+            let (_lock_guard, load_path_w) = open_and_verify_handle(path, expected)?;
 
-            let abs_path = std::fs::canonicalize(path)
-                .map_err(|e| format!("canonicalize opus.dll at {}: {e}", path.display()))?;
-            let path_str = abs_path
-                .to_str()
-                .ok_or_else(|| "opus.dll path is not valid UTF-8".to_owned())?;
-            let path_w = to_wide_nul(path_str);
-
-            // Open with `FILE_SHARE_READ` (denying writers) and keep the handle
-            // open across SHA-256 hashing and `LoadLibraryExW` to close TOCTOU.
-            // SAFETY: `path_w` is NUL-terminated UTF-16.
-            let handle = unsafe {
-                CreateFileW(
-                    path_w.as_ptr(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
-                    ptr::null_mut(),
-                )
-            };
-            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-                return Err(format!(
-                    "CreateFileW({}): {}",
-                    abs_path.display(),
-                    io::Error::last_os_error()
-                ));
-            }
-            let _lock_guard = FileHandleGuard(handle);
-
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 64 * 1024];
-            let mut total = 0u64;
-            loop {
-                let mut read = 0u32;
-                // SAFETY: `handle` is an open read handle and `buf` is valid for `buf.len()` bytes.
-                let ok = unsafe {
-                    ReadFile(
-                        handle,
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                        &mut read,
-                        ptr::null_mut(),
-                    )
-                };
-                if ok == 0 {
-                    return Err(format!(
-                        "ReadFile({}): {}",
-                        abs_path.display(),
-                        io::Error::last_os_error()
-                    ));
-                }
-                if read == 0 {
-                    break;
-                }
-                total = total.saturating_add(u64::from(read));
-                if total > MAX_OPUS_DLL_BYTES {
-                    return Err(format!(
-                        "opus.dll at {} exceeds maximum size {MAX_OPUS_DLL_BYTES} bytes",
-                        abs_path.display()
-                    ));
-                }
-                hasher.update(&buf[..read as usize]);
-            }
-
-            let actual: [u8; 32] = hasher.finalize().into();
-            if actual != *expected {
-                return Err(format!(
-                    "opus.dll SHA-256 mismatch at {}: expected {}, got {}",
-                    abs_path.display(),
-                    hex::encode(expected),
-                    hex::encode(actual)
-                ));
-            }
-
-            // SAFETY: File is pinned by `_lock_guard` (read-only share) and its
-            // SHA-256 digest matches the expected pin; absolute path loaded with
-            // restricted search flags.
+            // SAFETY: File is pinned by `_lock_guard` (`FILE_SHARE_READ` denying
+            // writers), verified via `GetFileType` + `GetFileInformationByHandle`
+            // + SHA-256 on the exact open handle, and loaded by its handle-resolved
+            // normalized Win32 path with `LOAD_LIBRARY_SEARCH_SYSTEM32` only
+            // (matching `opus_windows.go`).
             let module = unsafe {
                 LoadLibraryExW(
-                    path_w.as_ptr(),
+                    load_path_w.as_ptr(),
                     ptr::null_mut(),
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
                 )
             };
             if module.is_null() {
                 return Err(format!(
                     "LoadLibraryExW({}): {}",
-                    abs_path.display(),
+                    path.display(),
                     io::Error::last_os_error()
                 ));
             }
@@ -433,15 +628,15 @@ mod win32_impl {
                 let ctl_p = resolve_proc(module, c"opus_encoder_ctl")?;
                 let encode_p = resolve_proc(module, c"opus_encode")?;
                 let destroy_p = resolve_proc(module, c"opus_encoder_destroy")?;
-                // SAFETY: Each symbol was resolved by exact C export name from
-                // the SHA-256-verified `opus.dll` matching `opus.h` ABI.
+                // SAFETY: Each non-null symbol was resolved by exact C export
+                // name from the SHA-256-verified `opus.dll` matching `opus.h` ABI.
                 unsafe {
                     Ok(Self {
                         module,
-                        create: mem::transmute::<FARPROC, OpusEncoderCreateFn>(create_p),
-                        ctl: mem::transmute::<FARPROC, OpusEncoderCtlFn>(ctl_p),
-                        encode: mem::transmute::<FARPROC, OpusEncodeFn>(encode_p),
-                        destroy: mem::transmute::<FARPROC, OpusEncoderDestroyFn>(destroy_p),
+                        create: mem::transmute::<RawProc, OpusEncoderCreateFn>(create_p),
+                        ctl: mem::transmute::<RawProc, OpusEncoderCtlFn>(ctl_p),
+                        encode: mem::transmute::<RawProc, OpusEncodeFn>(encode_p),
+                        destroy: mem::transmute::<RawProc, OpusEncoderDestroyFn>(destroy_p),
                     })
                 }
             };
@@ -619,5 +814,114 @@ mod tests {
     fn default_opus_dll_path_points_next_to_exe() {
         let path = default_opus_dll_path().expect("resolve default opus.dll path");
         assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("opus.dll"));
+    }
+
+    #[test]
+    fn normalize_load_library_path_wide_handles_drive_unc_and_long_paths() {
+        let to_utf16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        let from_nul_utf16 = |w: &[u16]| -> String {
+            assert_eq!(w.last(), Some(&0), "must be NUL-terminated");
+            String::from_utf16_lossy(&w[..w.len() - 1])
+        };
+
+        // Standard short drive path strips `\\?\`.
+        let short_drive = normalize_load_library_path_wide(&to_utf16(r"\\?\C:\Users\me\opus.dll"));
+        assert_eq!(from_nul_utf16(&short_drive), r"C:\Users\me\opus.dll");
+
+        // Long drive path (>= 260 UTF-16 code units) retains `\\?\`.
+        let long_tail = "a".repeat(260);
+        let long_drive_in = format!(r"\\?\C:\{long_tail}\opus.dll");
+        let long_drive = normalize_load_library_path_wide(&to_utf16(&long_drive_in));
+        assert_eq!(from_nul_utf16(&long_drive), long_drive_in);
+
+        // Short verbatim UNC path converts `\\?\UNC\server\share\...` -> `\\server\share\...`.
+        let short_unc =
+            normalize_load_library_path_wide(&to_utf16(r"\\?\UNC\filesrv\share\opus.dll"));
+        assert_eq!(from_nul_utf16(&short_unc), r"\\filesrv\share\opus.dll");
+
+        let lower_unc =
+            normalize_load_library_path_wide(&to_utf16(r"\\?\unc\filesrv\share\opus.dll"));
+        assert_eq!(from_nul_utf16(&lower_unc), r"\\filesrv\share\opus.dll");
+
+        // Long verbatim UNC path (>= 260 UTF-16 code units) remains verbatim.
+        let long_unc_in = format!(r"\\?\UNC\filesrv\share\{long_tail}\opus.dll");
+        let long_unc = normalize_load_library_path_wide(&to_utf16(&long_unc_in));
+        assert_eq!(from_nul_utf16(&long_unc), long_unc_in);
+
+        // Volume GUID verbatim path remains verbatim.
+        let vol_in = r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\opus.dll";
+        let vol_out = normalize_load_library_path_wide(&to_utf16(vol_in));
+        assert_eq!(from_nul_utf16(&vol_out), vol_in);
+
+        // Already normalized path stays unchanged.
+        let plain_in = r"D:\apps\noxa\opus.dll";
+        let plain_out = normalize_load_library_path_wide(&to_utf16(plain_in));
+        assert_eq!(from_nul_utf16(&plain_out), plain_in);
+    }
+
+    #[test]
+    fn rejects_symlinks_reparse_points_and_non_regular_files() {
+        let payload = b"fake-opus-dll-bytes";
+        let expected: [u8; 32] = Sha256::digest(payload).into();
+        let unique = format!(
+            "noxa-opus-reparse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let target = dir.join("real_opus.dll");
+        std::fs::write(&target, payload).expect("write target file");
+
+        // Directories must always be rejected.
+        assert!(verify_opus_file_sha256(&dir, &expected).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link_opus.dll");
+            std::os::unix::fs::symlink(&target, &link).expect("create unix symlink");
+            let err =
+                verify_opus_file_sha256(&link, &expected).expect_err("symlink must be rejected");
+            assert!(
+                err.contains("regular") || err.contains("symlink"),
+                "unexpected error: {err}"
+            );
+            assert!(OpusLibrary::load_verified(&link, &expected).is_err());
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            // Non-disk device handles (`\\.\NUL`) must be rejected by `GetFileType`.
+            let dev_err = verify_opus_file_sha256(Path::new(r"\\.\NUL"), &expected)
+                .expect_err("character device must be rejected");
+            assert!(
+                dev_err.contains("regular disk file") || dev_err.contains("CreateFileW"),
+                "unexpected device error: {dev_err}"
+            );
+
+            // Symlink rejection (when Developer Mode / SeCreateSymbolicLinkPrivilege permits creation).
+            let link = dir.join("link_opus.dll");
+            if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+                let err = verify_opus_file_sha256(&link, &expected)
+                    .expect_err("Windows symlink must be rejected");
+                assert!(
+                    err.contains("non-reparse") || err.contains("CreateFileW"),
+                    "unexpected symlink error: {err}"
+                );
+                assert!(OpusLibrary::load_verified(&link, &expected).is_err());
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus_encoder_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<OpusEncoder>();
+        assert_send::<OpusLibrary>();
     }
 }

@@ -117,6 +117,20 @@ fn parse_fmt_chunk(chunk: &[u8]) -> Result<WavFormat, String> {
             if chunk.len() < 40 {
                 return Err("WAV WAVE_FORMAT_EXTENSIBLE fmt chunk is truncated".to_owned());
             }
+            let cb_size =
+                read_u16_le(chunk, 16).ok_or_else(|| "WAV extensible cbSize missing".to_owned())?;
+            if cb_size < 22 {
+                return Err(format!(
+                    "invalid WAV WAVE_FORMAT_EXTENSIBLE cbSize: {cb_size} (expected >= 22)"
+                ));
+            }
+            let valid_bits = read_u16_le(chunk, 18)
+                .ok_or_else(|| "WAV extensible wValidBitsPerSample missing".to_owned())?;
+            if valid_bits != 0 && valid_bits > bits_per_sample {
+                return Err(format!(
+                    "invalid WAV WAVE_FORMAT_EXTENSIBLE wValidBitsPerSample: {valid_bits} > {bits_per_sample}"
+                ));
+            }
             let subformat = &chunk[24..40];
             if subformat == KSDATAFORMAT_SUBTYPE_PCM {
                 WAVE_FORMAT_PCM_TAG
@@ -233,7 +247,12 @@ pub fn parse_and_scale_wav_pcm(wav_bytes: &[u8], gain: f32) -> Result<ScaledPcm,
         }
 
         let pad = (chunk_size as usize) & 1;
-        offset = chunk_end.saturating_add(pad).min(riff_end);
+        offset = chunk_end
+            .checked_add(pad)
+            .filter(|&end| end <= riff_end)
+            .ok_or_else(|| {
+                "WAV odd-sized chunk is missing required RIFF padding byte".to_owned()
+            })?;
     }
 
     let fmt = fmt.ok_or_else(|| "WAV is missing required fmt chunk".to_owned())?;
@@ -361,12 +380,76 @@ impl Win32WaveOutPlayer {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+mod queue_state {
+    use std::collections::VecDeque;
+
+    use super::ScaledPcm;
+
+    /// Maximum queued playback commands waiting for the worker thread.
+    pub(super) const MAX_QUEUED_COMMANDS: usize = 16;
+
+    pub(super) enum AudioCommand {
+        Play(ScaledPcm),
+        StopAll,
+        Shutdown,
+    }
+
+    pub(super) struct SharedQueue {
+        pub(super) commands: VecDeque<AudioCommand>,
+        pub(super) closed: bool,
+    }
+
+    impl SharedQueue {
+        pub(super) fn new() -> Self {
+            Self {
+                commands: VecDeque::new(),
+                closed: false,
+            }
+        }
+
+        pub(super) fn enqueue_play(&mut self, pcm: ScaledPcm) -> bool {
+            if self.closed {
+                return false;
+            }
+            while self.commands.len() >= MAX_QUEUED_COMMANDS {
+                if let Some(idx) = self
+                    .commands
+                    .iter()
+                    .position(|c| matches!(c, AudioCommand::Play(_)))
+                {
+                    self.commands.remove(idx);
+                } else {
+                    break;
+                }
+            }
+            self.commands.push_back(AudioCommand::Play(pcm));
+            true
+        }
+
+        pub(super) fn enqueue_stop_all(&mut self) -> bool {
+            if self.closed {
+                return false;
+            }
+            self.commands.clear();
+            self.commands.push_back(AudioCommand::StopAll);
+            true
+        }
+
+        pub(super) fn enqueue_shutdown(&mut self) {
+            self.closed = true;
+            self.commands.clear();
+            self.commands.push_back(AudioCommand::Shutdown);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win32_impl {
-    use std::collections::VecDeque;
     use std::io;
     use std::mem;
     use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
@@ -378,37 +461,27 @@ mod win32_impl {
     };
     use windows_sys::Win32::Media::MMSYSERR_NOERROR;
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     };
 
     use super::ScaledPcm;
+    use super::queue_state::{AudioCommand, SharedQueue};
 
-    /// Maximum queued playback commands waiting for the worker thread.
-    const MAX_QUEUED_COMMANDS: usize = 16;
     /// Maximum overlapping active `waveOut` voices held simultaneously.
     const MAX_ACTIVE_VOICES: usize = 8;
-    /// `WAVERR_STILLPLAYING` (`MMSYSERR_BASE + 33`).
+    /// `WAVERR_STILLPLAYING` (`WAVERR_BASE + 1`, value `33`).
     const WAVERR_STILLPLAYING: u32 = 33;
 
-    enum AudioCommand {
-        Play(ScaledPcm),
-        StopAll,
-        Shutdown,
-    }
-
-    struct SharedQueue {
-        commands: VecDeque<AudioCommand>,
-        closed: bool,
-    }
-
     /// Owned handle to a live `HWAVEOUT` voice whose `WAVEHDR` and PCM buffer
-    /// remain heap-pinned until `waveOutReset` + `waveOutUnprepareHeader` +
-    /// `waveOutClose` complete in `Drop`.
+    /// are managed via raw pointers (`Box::into_raw`) so moving `ActiveVoice`
+    /// inside `Vec<ActiveVoice>` never triggers `Box` noalias retagging UB
+    /// while `winmm` holds pointers to them.
     struct ActiveVoice {
         hwo: HWAVEOUT,
         done_event: HANDLE,
-        hdr: Box<WAVEHDR>,
-        _pcm: Box<[u8]>,
+        hdr: *mut WAVEHDR,
+        pcm_ptr: *mut u8,
+        pcm_len: usize,
         prepared: bool,
     }
 
@@ -443,7 +516,7 @@ mod win32_impl {
 
             let mut hwo: HWAVEOUT = ptr::null_mut();
             // SAFETY: `wfx` is valid for the duration of `waveOutOpen`, and
-            // `done_event` remains alive until `waveOutClose` completes.
+            // `done_event` remains alive until `waveOutClose` succeeds.
             let open_res = unsafe {
                 waveOutOpen(
                     &mut hwo,
@@ -462,9 +535,18 @@ mod win32_impl {
                 return Err(format!("waveOutOpen failed (mmresult={open_res})"));
             }
 
-            let mut pcm_box: Box<[u8]> = pcm.pcm_i16_le.into_boxed_slice();
-            let mut hdr = Box::new(WAVEHDR {
-                lpData: pcm_box.as_mut_ptr(),
+            // Clear the `WOM_OPEN` signal set by `waveOutOpen` before writing
+            // so the first wait never fires spuriously before playback finishes.
+            // SAFETY: `done_event` is a live event handle created above.
+            unsafe {
+                ResetEvent(done_event);
+            }
+
+            let pcm_box: Box<[u8]> = pcm.pcm_i16_le.into_boxed_slice();
+            let pcm_len = pcm_box.len();
+            let pcm_ptr = Box::into_raw(pcm_box).cast::<u8>();
+            let hdr = Box::into_raw(Box::new(WAVEHDR {
+                lpData: pcm_ptr,
                 dwBufferLength: byte_len,
                 dwBytesRecorded: 0,
                 dwUser: 0,
@@ -472,38 +554,32 @@ mod win32_impl {
                 dwLoops: 0,
                 lpNext: ptr::null_mut(),
                 reserved: 0,
-            });
-
-            // SAFETY: `hdr` and `pcm_box` are heap-allocated at stable addresses
-            // and outlive `hwo` via `ActiveVoice::drop`.
-            let prep_res = unsafe {
-                waveOutPrepareHeader(hwo, hdr.as_mut(), mem::size_of::<WAVEHDR>() as u32)
-            };
-            if prep_res != MMSYSERR_NOERROR {
-                // SAFETY: Close `hwo` and `done_event` cleanly on prepare failure.
-                unsafe {
-                    waveOutClose(hwo);
-                    CloseHandle(done_event);
-                }
-                return Err(format!("waveOutPrepareHeader failed (mmresult={prep_res})"));
-            }
+            }));
 
             let mut voice = Self {
                 hwo,
                 done_event,
                 hdr,
-                _pcm: pcm_box,
-                prepared: true,
+                pcm_ptr,
+                pcm_len,
+                prepared: false,
             };
 
-            // SAFETY: `voice.hdr` is prepared and remains pinned until `Drop`.
-            let write_res = unsafe {
-                waveOutWrite(
-                    voice.hwo,
-                    voice.hdr.as_mut(),
-                    mem::size_of::<WAVEHDR>() as u32,
-                )
+            // SAFETY: `voice.hdr` and `voice.pcm_ptr` are raw-owned heap
+            // allocations kept alive until `waveOutUnprepareHeader` succeeds in `Drop`.
+            let prep_res = unsafe {
+                waveOutPrepareHeader(voice.hwo, voice.hdr, mem::size_of::<WAVEHDR>() as u32)
             };
+            if prep_res != MMSYSERR_NOERROR {
+                // Dropping `voice` cleanly frees `hdr`/`pcm` (never prepared),
+                // closes `hwo`, and closes `done_event`.
+                return Err(format!("waveOutPrepareHeader failed (mmresult={prep_res})"));
+            }
+            voice.prepared = true;
+
+            // SAFETY: `voice.hdr` is prepared and owned via raw pointer until `Drop`.
+            let write_res =
+                unsafe { waveOutWrite(voice.hwo, voice.hdr, mem::size_of::<WAVEHDR>() as u32) };
             if write_res != MMSYSERR_NOERROR {
                 // Dropping `voice` cleanly resets, unprepares, closes `hwo`, and closes `done_event`.
                 return Err(format!("waveOutWrite failed (mmresult={write_res})"));
@@ -512,42 +588,107 @@ mod win32_impl {
             Ok(voice)
         }
 
+        #[allow(unsafe_code)]
         fn is_done(&self) -> bool {
-            (self.hdr.dwFlags & WHDR_DONE) != 0
+            if self.hdr.is_null() {
+                return true;
+            }
+            // SAFETY: `self.hdr` points to a live, properly aligned `WAVEHDR`
+            // allocation owned by `self` until `Drop`. `winmm` mutates `dwFlags`
+            // from its audio thread, so we load it atomically with `Acquire`
+            // ordering without creating any Rust reference to `*self.hdr`.
+            let flags = unsafe {
+                AtomicU32::from_ptr(&raw mut (*self.hdr).dwFlags).load(Ordering::Acquire)
+            };
+            (flags & WHDR_DONE) != 0
         }
     }
 
     impl Drop for ActiveVoice {
         #[allow(unsafe_code)]
         fn drop(&mut self) {
+            let mut buffer_released = !self.prepared;
+            let mut device_closed = self.hwo.is_null();
+
             if !self.hwo.is_null() {
-                // SAFETY: Always reset before unpreparing if playback has not
-                // already finished so `winmm` releases `self.hdr` and `self._pcm`
-                // before Rust frees either heap allocation.
+                // SAFETY: Always call `waveOutReset` before unpreparing so
+                // `winmm` stops playback and releases `self.hdr` and the PCM
+                // buffer. Only free heap allocations if unprepare succeeded (or
+                // the header was never prepared), and only close `done_event`
+                // if `waveOutClose` succeeded; otherwise leak rather than UAF.
                 unsafe {
                     if self.prepared {
-                        if !self.is_done() {
-                            waveOutReset(self.hwo);
-                        }
+                        waveOutReset(self.hwo);
                         let hdr_size = mem::size_of::<WAVEHDR>() as u32;
-                        let mut res = waveOutUnprepareHeader(self.hwo, self.hdr.as_mut(), hdr_size);
+                        let mut res = waveOutUnprepareHeader(self.hwo, self.hdr, hdr_size);
                         let mut attempts = 0u32;
                         while res == WAVERR_STILLPLAYING && attempts < 10 {
                             WaitForSingleObject(self.done_event, 10);
-                            res = waveOutUnprepareHeader(self.hwo, self.hdr.as_mut(), hdr_size);
+                            res = waveOutUnprepareHeader(self.hwo, self.hdr, hdr_size);
                             attempts += 1;
                         }
-                        self.prepared = false;
+                        if res == MMSYSERR_NOERROR {
+                            self.prepared = false;
+                            buffer_released = true;
+                        }
                     }
-                    waveOutClose(self.hwo);
+
+                    let mut close_res = waveOutClose(self.hwo);
+                    let mut close_attempts = 0u32;
+                    while close_res == WAVERR_STILLPLAYING && close_attempts < 5 {
+                        WaitForSingleObject(self.done_event, 10);
+                        close_res = waveOutClose(self.hwo);
+                        close_attempts += 1;
+                    }
+                    if close_res == MMSYSERR_NOERROR {
+                        device_closed = true;
+                    }
                 }
                 self.hwo = ptr::null_mut();
             }
-            if !self.done_event.is_null() {
-                // SAFETY: `done_event` is no longer referenced after `waveOutClose`.
-                unsafe {
-                    CloseHandle(self.done_event);
+
+            if buffer_released {
+                if !self.hdr.is_null() {
+                    // SAFETY: `self.hdr` came from `Box::into_raw` and is no
+                    // longer referenced by `winmm`.
+                    unsafe {
+                        drop(Box::from_raw(self.hdr));
+                    }
+                    self.hdr = ptr::null_mut();
                 }
+                if !self.pcm_ptr.is_null() {
+                    // SAFETY: `(self.pcm_ptr, self.pcm_len)` came from
+                    // `Box::into_raw(Box<[u8]>)` and is no longer referenced by `winmm`.
+                    unsafe {
+                        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                            self.pcm_ptr,
+                            self.pcm_len,
+                        )));
+                    }
+                    self.pcm_ptr = ptr::null_mut();
+                    self.pcm_len = 0;
+                }
+            } else {
+                tracing::warn!(
+                    "Win32 waveOutUnprepareHeader stalled; leaking WAVEHDR/PCM buffer to prevent UAF"
+                );
+                self.hdr = ptr::null_mut();
+                self.pcm_ptr = ptr::null_mut();
+                self.pcm_len = 0;
+            }
+
+            if device_closed {
+                if !self.done_event.is_null() {
+                    // SAFETY: `done_event` is no longer referenced after `waveOutClose` succeeded.
+                    unsafe {
+                        CloseHandle(self.done_event);
+                    }
+                    self.done_event = ptr::null_mut();
+                }
+            } else {
+                tracing::warn!(
+                    "Win32 waveOutClose stalled; leaking done_event handle to prevent UAF"
+                );
                 self.done_event = ptr::null_mut();
             }
         }
@@ -574,10 +715,7 @@ mod win32_impl {
                 ));
             }
             let wake_raw = wake_event as usize;
-            let queue = Arc::new(Mutex::new(SharedQueue {
-                commands: VecDeque::new(),
-                closed: false,
-            }));
+            let queue = Arc::new(Mutex::new(SharedQueue::new()));
             let queue_worker = Arc::clone(&queue);
 
             let thread = match std::thread::Builder::new()
@@ -604,43 +742,29 @@ mod win32_impl {
 
         #[allow(unsafe_code)]
         pub(super) fn enqueue_play(&self, pcm: ScaledPcm) {
-            {
+            let should_wake = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                if q.closed {
-                    return;
+                q.enqueue_play(pcm)
+            };
+            if should_wake {
+                // SAFETY: `self.wake_event` remains open until after thread join in `Drop`.
+                unsafe {
+                    SetEvent(self.wake_event as HANDLE);
                 }
-                while q.commands.len() >= MAX_QUEUED_COMMANDS {
-                    if let Some(idx) = q
-                        .commands
-                        .iter()
-                        .position(|c| matches!(c, AudioCommand::Play(_)))
-                    {
-                        q.commands.remove(idx);
-                    } else {
-                        break;
-                    }
-                }
-                q.commands.push_back(AudioCommand::Play(pcm));
-            }
-            // SAFETY: `self.wake_event` remains open until after thread join in `Drop`.
-            unsafe {
-                SetEvent(self.wake_event as HANDLE);
             }
         }
 
         #[allow(unsafe_code)]
         pub(super) fn stop_all(&self) {
-            {
+            let should_wake = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                if q.closed {
-                    return;
+                q.enqueue_stop_all()
+            };
+            if should_wake {
+                // SAFETY: `self.wake_event` remains open until after thread join in `Drop`.
+                unsafe {
+                    SetEvent(self.wake_event as HANDLE);
                 }
-                q.commands.retain(|c| !matches!(c, AudioCommand::Play(_)));
-                q.commands.push_back(AudioCommand::StopAll);
-            }
-            // SAFETY: `self.wake_event` remains open until after thread join in `Drop`.
-            unsafe {
-                SetEvent(self.wake_event as HANDLE);
             }
         }
     }
@@ -650,9 +774,7 @@ mod win32_impl {
         fn drop(&mut self) {
             {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.closed = true;
-                q.commands.clear();
-                q.commands.push_back(AudioCommand::Shutdown);
+                q.enqueue_shutdown();
             }
             // SAFETY: Wake the worker thread so it observes `Shutdown` immediately.
             unsafe {
@@ -888,6 +1010,157 @@ mod tests {
             assert!(!scaled.pcm_i16_le.is_empty());
             assert!(scaled.duration_ms() > 0);
         }
+    }
+
+    #[test]
+    fn rejects_missing_odd_chunk_padding_byte() {
+        // 3 bytes of 8-bit mono PCM (odd length) without trailing RIFF padding byte.
+        let data = [128u8, 200, 50];
+        let riff_size = 4 + (8 + 16) + (8 + data.len()); // intentionally omits the 1-byte pad
+        let mut wav = Vec::with_capacity(8 + riff_size);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(riff_size as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&22_050u32.to_le_bytes());
+        wav.extend_from_slice(&22_050u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+
+        let err = parse_and_scale_wav_pcm(&wav, 1.0)
+            .expect_err("odd-sized chunk missing RIFF pad byte must be rejected");
+        assert!(err.contains("padding"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validates_wave_format_extensible_cb_size_and_valid_bits() {
+        fn build_extensible_wav(
+            bits: u16,
+            cb_size: u16,
+            valid_bits: u16,
+            subformat: [u8; 16],
+            data: &[u8],
+        ) -> Vec<u8> {
+            let channels = 1u16;
+            let sample_rate = 48_000u32;
+            let block_align = channels * (bits / 8);
+            let byte_rate = sample_rate * u32::from(block_align);
+            let data_pad = data.len() & 1;
+            let riff_size = 4 + (8 + 40) + (8 + data.len() + data_pad);
+
+            let mut out = Vec::with_capacity(8 + riff_size);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+            out.extend_from_slice(b"WAVE");
+            out.extend_from_slice(b"fmt ");
+            out.extend_from_slice(&40u32.to_le_bytes());
+            out.extend_from_slice(&WAVE_FORMAT_EXTENSIBLE_TAG.to_le_bytes());
+            out.extend_from_slice(&channels.to_le_bytes());
+            out.extend_from_slice(&sample_rate.to_le_bytes());
+            out.extend_from_slice(&byte_rate.to_le_bytes());
+            out.extend_from_slice(&block_align.to_le_bytes());
+            out.extend_from_slice(&bits.to_le_bytes());
+            out.extend_from_slice(&cb_size.to_le_bytes());
+            out.extend_from_slice(&valid_bits.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // dwChannelMask
+            out.extend_from_slice(&subformat);
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            if data_pad == 1 {
+                out.push(0);
+            }
+            out
+        }
+
+        let sample = 1234i16.to_le_bytes();
+        // Valid extensible PCM (cbSize == 22, wValidBitsPerSample == 16).
+        let ok = build_extensible_wav(16, 22, 16, KSDATAFORMAT_SUBTYPE_PCM, &sample);
+        let scaled = parse_and_scale_wav_pcm(&ok, 1.0).expect("valid extensible WAV");
+        assert_eq!(decode_i16_samples(&scaled.pcm_i16_le), vec![1234]);
+
+        // Valid extensible PCM with wValidBitsPerSample == 0 (unspecified).
+        let ok_zero = build_extensible_wav(16, 22, 0, KSDATAFORMAT_SUBTYPE_PCM, &sample);
+        assert!(parse_and_scale_wav_pcm(&ok_zero, 1.0).is_ok());
+
+        // Reject cbSize < 22.
+        let bad_cb = build_extensible_wav(16, 20, 16, KSDATAFORMAT_SUBTYPE_PCM, &sample);
+        let err = parse_and_scale_wav_pcm(&bad_cb, 1.0).expect_err("cbSize < 22 must fail");
+        assert!(err.contains("cbSize"), "unexpected error: {err}");
+
+        // Reject wValidBitsPerSample > bits_per_sample.
+        let bad_valid_bits = build_extensible_wav(16, 22, 24, KSDATAFORMAT_SUBTYPE_PCM, &sample);
+        let err = parse_and_scale_wav_pcm(&bad_valid_bits, 1.0)
+            .expect_err("wValidBitsPerSample > bits_per_sample must fail");
+        assert!(
+            err.contains("wValidBitsPerSample"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn stop_all_coalesces_queue_and_preserves_bound() {
+        use super::queue_state::{AudioCommand, MAX_QUEUED_COMMANDS, SharedQueue};
+
+        let sample_pcm = |tag: u32| ScaledPcm {
+            sample_rate: 8_000 + tag,
+            channels: 1,
+            pcm_i16_le: vec![0, 0],
+        };
+
+        let mut q = SharedQueue::new();
+        for i in 0..4 {
+            assert!(q.enqueue_play(sample_pcm(i)));
+        }
+        assert_eq!(q.commands.len(), 4);
+
+        // Repeated stop_all calls must coalesce into a single StopAll command.
+        for _ in 0..(MAX_QUEUED_COMMANDS * 3) {
+            assert!(q.enqueue_stop_all());
+        }
+        assert_eq!(q.commands.len(), 1);
+        assert!(matches!(q.commands.front(), Some(AudioCommand::StopAll)));
+
+        // Subsequent Play commands stay strictly bounded by MAX_QUEUED_COMMANDS
+        // and evict the oldest Play entries while preserving the leading StopAll.
+        let total_plays = (MAX_QUEUED_COMMANDS + 10) as u32;
+        for i in 0..total_plays {
+            assert!(q.enqueue_play(sample_pcm(i)));
+        }
+        assert_eq!(q.commands.len(), MAX_QUEUED_COMMANDS);
+        assert!(matches!(q.commands.front(), Some(AudioCommand::StopAll)));
+        let retained_rates: Vec<u32> = q
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                AudioCommand::Play(pcm) => Some(pcm.sample_rate),
+                AudioCommand::StopAll | AudioCommand::Shutdown => None,
+            })
+            .collect();
+        let expected_first_tag = total_plays - (MAX_QUEUED_COMMANDS as u32 - 1);
+        assert_eq!(retained_rates.len(), MAX_QUEUED_COMMANDS - 1);
+        assert_eq!(
+            retained_rates.first().copied(),
+            Some(8_000 + expected_first_tag)
+        );
+        assert_eq!(
+            retained_rates.last().copied(),
+            Some(8_000 + total_plays - 1)
+        );
+
+        // Shutdown closes the queue so subsequent calls are ignored.
+        q.enqueue_shutdown();
+        assert_eq!(q.commands.len(), 1);
+        assert!(matches!(q.commands.front(), Some(AudioCommand::Shutdown)));
+        assert!(!q.enqueue_stop_all());
+        assert!(!q.enqueue_play(sample_pcm(999)));
+        assert_eq!(q.commands.len(), 1);
     }
 
     #[cfg(target_os = "windows")]

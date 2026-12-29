@@ -5,8 +5,8 @@
 //! Uses deadlock-free `InternalGetWindowText` (never `GetWindowTextW`) during
 //! window enumeration, skips cloaked/zero-area/tool/excluded/self-helper
 //! windows, and renders bounded JPEG picker thumbnails via `PrintWindow`
-//! (`PW_RENDERFULLCONTENT`, falling back to `BitBlt`) and screen `StretchBlt`
-//! with RAII GDI cleanup.
+//! (`PW_RENDERFULLCONTENT`, failing closed without screen `BitBlt` fallback)
+//! and screen `StretchBlt` with RAII GDI cleanup.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -278,8 +278,10 @@ mod win32_impl {
         // SAFETY: All-zero initialization of C ABI `MONITORINFOEXW` with `cbSize` set.
         let mut info: MONITORINFOEXW = unsafe { mem::zeroed() };
         info.monitorInfo.cbSize = mem::size_of::<MONITORINFOEXW>() as u32;
-        // SAFETY: `GetMonitorInfoW` fills `info` synchronously.
-        if unsafe { GetMonitorInfoW(hmonitor, (&mut info.monitorInfo) as *mut MONITORINFO) } != 0 {
+        // SAFETY: Derive the pointer from the full `MONITORINFOEXW` allocation
+        // (not `&mut info.monitorInfo`) so `GetMonitorInfoW` has provenance over
+        // both `monitorInfo` and `szDevice`.
+        if unsafe { GetMonitorInfoW(hmonitor, (&raw mut info).cast::<MONITORINFO>()) } != 0 {
             let end = info
                 .szDevice
                 .iter()
@@ -539,6 +541,13 @@ mod win32_impl {
         }
     }
 
+    const HGDI_ERROR_OBJ: HGDIOBJ = usize::MAX as HGDIOBJ;
+
+    #[inline]
+    fn is_invalid_gdi_obj(obj: HGDIOBJ) -> bool {
+        obj.is_null() || obj == HGDI_ERROR_OBJ
+    }
+
     struct SelectedObjectGuard {
         dc: HDC,
         previous: HGDIOBJ,
@@ -546,7 +555,7 @@ mod win32_impl {
     impl Drop for SelectedObjectGuard {
         #[allow(unsafe_code)]
         fn drop(&mut self) {
-            if !self.dc.is_null() && !self.previous.is_null() {
+            if !self.dc.is_null() && !is_invalid_gdi_obj(self.previous) {
                 // SAFETY: Restores previous GDI object before bitmap/DC deletion.
                 unsafe {
                     SelectObject(self.dc, self.previous);
@@ -611,7 +620,7 @@ mod win32_impl {
 
         // SAFETY: Selects `dib` into `mem_dc`; `_sel` restores before `_mem_dc`/`_dib` drop.
         let prev = unsafe { SelectObject(mem_dc, dib.cast()) };
-        if prev.is_null() {
+        if is_invalid_gdi_obj(prev) {
             return Err("SelectObject(DIB) failed".to_owned());
         }
         let _sel = SelectedObjectGuard {
@@ -724,7 +733,7 @@ mod win32_impl {
 
             // SAFETY: Selects `bmp` into `mem_dc`; `_sel` restores before drop.
             let prev = unsafe { SelectObject(mem_dc, bmp.cast()) };
-            if prev.is_null() {
+            if is_invalid_gdi_obj(prev) {
                 return Err("SelectObject(window bitmap) failed".to_owned());
             }
             let _sel = SelectedObjectGuard {
@@ -732,15 +741,13 @@ mod win32_impl {
                 previous: prev,
             };
 
-            // Try `PrintWindow(PW_RENDERFULLCONTENT)` first; fall back to screen `BitBlt`.
+            // Fail closed on `PrintWindow` failure: never fall back to screen
+            // `BitBlt`, which could capture occluding or
+            // `WDA_EXCLUDEFROMCAPTURE`-protected windows and mislabel them.
             // SAFETY: `mem_dc` has a valid `w x h` bitmap selected.
             let printed = unsafe { PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) };
             if printed == 0 {
-                // SAFETY: Fallback copy of window rect from virtual screen DC.
-                let blitted = unsafe { BitBlt(mem_dc, 0, 0, w, h, screen, r.left, r.top, SRCCOPY) };
-                if blitted == 0 {
-                    return Err("PrintWindow and BitBlt fallback failed".to_owned());
-                }
+                return Err("PrintWindow failed".to_owned());
             }
             let local_rect = RECT {
                 left: 0,
@@ -833,13 +840,31 @@ mod win32_impl {
         if sources.is_empty() || budget.is_zero() {
             return HashMap::new();
         }
-        let deadline = Instant::now() + budget;
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(budget)
+            .or_else(|| now.checked_add(Duration::from_secs(3600)))
+            .unwrap_or(now);
         let (tx, rx) = mpsc::channel::<(Source, Option<Vec<u8>>)>();
         let mut launched = 0usize;
         let mut received = 0usize;
         let mut out = HashMap::with_capacity(sources.len());
 
+        let drain_ready = |rx: &mpsc::Receiver<(Source, Option<Vec<u8>>)>,
+                           out: &mut HashMap<Source, Vec<u8>>,
+                           received: &mut usize| {
+            while let Ok((src, maybe_jpg)) = rx.try_recv() {
+                *received += 1;
+                if let Some(jpg) = maybe_jpg
+                    && !jpg.is_empty()
+                {
+                    out.insert(src, jpg);
+                }
+            }
+        };
+
         for src in sources {
+            drain_ready(&rx, &mut out, &mut received);
             let Some(slot) = ThumbSemaphore::global().try_acquire_until(deadline) else {
                 break;
             };
@@ -874,6 +899,7 @@ mod win32_impl {
                 Err(_) => break,
             }
         }
+        drain_ready(&rx, &mut out, &mut received);
         out
     }
 }
