@@ -1139,6 +1139,6 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
 | 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files), Wave 7D-1 control connection/transport/probe/benchmark/session/media/relay/stream-diag/private-calls runtime (`runtime/`, 26 Go files), and Wave 7E native `egui` design-system & desktop UI shell (`noxa-ui`) ported; Wave 7D-2+ app bindings, voice/video pipelines, and desktop window host wrapper wait |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
-| 7 | `internal/server/` | 23231 | C | done: all Waves 6A–6E-1 ported (6A–6B core hub, transport, auth, sessions, presence, devices, passkeys, E2EE, prekeys, Olm, push & extras; 6C-1 channels, chat, keys/migrate, chatx, conversations, discussions, polls, webhooks & moderation; 6C-2 files, confined assets, avatars, animation/cache & link previews; 6D voice, video, media E2EE/seats/limits, streams, diagnostics, managed relay & private calls; 6E-1 roles, admin, reconciliation & all 16 role integration APIs) |
+| 7 | `internal/server/` | 23231 | C | golden (41 lines) |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
 | 9 | `cmd/server/` | 1241 | - | todo |
