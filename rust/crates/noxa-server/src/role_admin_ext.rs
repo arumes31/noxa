@@ -358,7 +358,7 @@ impl ExtensionDispatcher for RolesAdminExtension {
         }
     }
 
-    async fn on_disconnect(&self, _server: &TcpServer, client: &Arc<Client>) {
+    async fn on_disconnect(&self, _server: &Arc<TcpServer>, client: &Arc<Client>) {
         let cid = client.id();
         self.own_moves.forget(&cid);
     }

@@ -4232,3 +4232,69 @@ async fn file_ops_fail_closed_by_default_and_remove_session_not_found_is_benign(
     let term_frame = read_frame(&mut owner.rx).await;
     assert_eq!(term_frame.msg_type, MSG_EVENT.raw());
 }
+
+#[tokio::test]
+async fn reconcile_role_policy_notifies_extension_on_policy_reconcile() {
+    struct ReconcileSpy {
+        calls: AtomicUsize,
+        last_can_record: AtomicBool,
+    }
+
+    #[async_trait]
+    impl ExtensionDispatcher for ReconcileSpy {
+        async fn dispatch(
+            &self,
+            _server: &TcpServer,
+            _client: &Arc<noxa_server::Client>,
+            _msg_type: MessageType,
+            _frame: &Frame,
+        ) -> Result<bool, noxa_server::DispatchError> {
+            Ok(false)
+        }
+
+        async fn on_policy_reconcile(&self, _server: &TcpServer, evaluator: &RoleEvaluator) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let allowed = evaluator
+                .evaluate(2, 1, &Capability::RECORD_CHANNEL)
+                .allowed;
+            self.last_can_record.store(allowed, Ordering::SeqCst);
+        }
+    }
+
+    let spy = Arc::new(ReconcileSpy {
+        calls: AtomicUsize::new(0),
+        last_can_record: AtomicBool::new(true),
+    });
+    let before = RoleEvaluator::new(make_standard_policy()).unwrap();
+    let mut after_policy = make_standard_policy();
+    // Revoke RECORD_CHANNEL from regular member (user 2) by removing Member role assignment.
+    after_policy.members.retain(|m| m.user_id != 2);
+    let after = RoleEvaluator::new(after_policy.clone()).unwrap();
+
+    let authority = Arc::new(InMemoryRoleAuthority::new(after_policy));
+    let roles_ext = Arc::new(
+        RolesAdminExtension::new()
+            .with_authority(Arc::clone(&authority) as Arc<dyn RolePolicyAuthority>)
+            .with_chat_keys(build_test_chat_keys()),
+    );
+    let composite = Arc::new(CompositeExtensionDispatcher::new(vec![
+        Arc::clone(&roles_ext) as Arc<dyn ExtensionDispatcher>,
+        Arc::clone(&spy) as Arc<dyn ExtensionDispatcher>,
+    ]));
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(Arc::new(StateManager::new())),
+            authority: Some(Arc::clone(&authority) as Arc<dyn RoleAuthorityBackend>),
+            extension_dispatcher: Some(composite),
+            ..Default::default()
+        },
+    );
+
+    roles_ext
+        .reconcile_role_policy(&server, &before, &after)
+        .await
+        .unwrap();
+    assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
+    assert!(!spy.last_can_record.load(Ordering::SeqCst));
+}

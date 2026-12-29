@@ -827,6 +827,9 @@ impl RolesAdminExtension {
         self.reconcile_role_files(server, after);
         let channel_err = self.reconcile_role_channels(server, before, after).await;
         let media_err = self.reconcile_role_media(server, after).await;
+        if let Some(ext) = server.deps.extension_dispatcher.as_ref() {
+            ext.on_policy_reconcile(server, after).await;
+        }
         let chat_err = self.reconcile_role_chat(server, before, after).await;
 
         let mut errs = Vec::new();
