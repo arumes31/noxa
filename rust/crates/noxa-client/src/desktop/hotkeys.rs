@@ -1,0 +1,770 @@
+//! Global hotkeys, hotkey profile merging, passive Push-to-Talk (PTT) chord
+//! polling, and Windows virtual-key resolution.
+//!
+//! Port of:
+//! - `client/hotkeys.go`
+//! - `client/hotkeyspec.go`, `hotkeyspec_other.go`, `hotkeyspec_windows.go`
+//! - `client/ptt_other.go`, `ptt_windows.go`
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+pub use crate::security::hotkeyspec::{
+    HotkeySpec, Key, Modifier, parse_hotkey_spec, parse_hotkey_spec_posix,
+    parse_hotkey_spec_windows, scanned_character_key, validate_hotkey_spec,
+};
+use crate::settings::Settings;
+
+/// Full bindable hotkey action set (matching `hotkeyActions` in `hotkeys.go`).
+pub const HOTKEY_ACTIONS: &[&str] = &[
+    "ptt",
+    "mute_toggle",
+    "deafen_toggle",
+    "whisper_reply",
+    "compact_toggle",
+    "zen_toggle",
+];
+
+/// Windows virtual-key constants used by passive chord polling (`ptt_windows.go`).
+pub const VK_SHIFT: u16 = 0x10;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_MENU: u16 = 0x12;
+pub const VK_LWIN: u16 = 0x5B;
+pub const VK_RWIN: u16 = 0x5C;
+
+/// Bit flag identifying physical scan-code punctuation keys (`hotkeyspec_windows.go`).
+pub const PHYSICAL_SCAN_KEY: u32 = 1 << 16;
+
+/// Polling cadence of the passive PTT monitor (`10ms` in `ptt_windows.go`).
+pub const PASSIVE_HOTKEY_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Legacy hand-authored DE/EN single-character bindings accepted via `VkKeyScanExW`.
+pub const LEGACY_CHAR_BINDINGS: &str = "öäüß+-.,#;:!?\"'[]{}()=<>/\\`~^&*%$@€|";
+
+/// Status payload emitted as `"hotkey_status"`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyStatus {
+    pub action: String,
+    pub registered: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// Binding notification emitted as `"hotkey_binding"`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    pub action: String,
+    pub spec: String,
+}
+
+/// Events emitted by [`HotkeyManager`] to the UI layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyEvent {
+    Triggered(String),
+    Binding(HotkeyBinding),
+    Status(HotkeyStatus),
+}
+
+/// Returns whether `action` is one of [`HOTKEY_ACTIONS`].
+pub fn is_valid_hotkey_action(action: &str) -> bool {
+    HOTKEY_ACTIONS.contains(&action)
+}
+
+/// Returns the default binding spec for `action` in `settings`.
+pub fn hotkey_spec_for<'a>(settings: &'a Settings, action: &str) -> &'a str {
+    match action {
+        "ptt" => &settings.hotkey_ptt,
+        "mute_toggle" => &settings.hotkey_mute,
+        "deafen_toggle" => &settings.hotkey_deafen,
+        "whisper_reply" => &settings.whisper_reply_hotkey,
+        "compact_toggle" => &settings.hotkey_compact,
+        "zen_toggle" => &settings.hotkey_zen,
+        _ => "",
+    }
+}
+
+/// Merges a named hotkey profile over the default bindings in `settings`
+/// (`hotkeyProfileSpecs` in `hotkeys.go`).
+pub fn hotkey_profile_specs(settings: &Settings, profile_name: &str) -> BTreeMap<String, String> {
+    let mut specs = BTreeMap::new();
+    for &action in HOTKEY_ACTIONS {
+        specs.insert(
+            action.to_string(),
+            hotkey_spec_for(settings, action).to_string(),
+        );
+    }
+    if profile_name.is_empty() || profile_name == "default" {
+        return specs;
+    }
+    let Some(profile) = settings.hotkey_profiles.get(profile_name) else {
+        return specs;
+    };
+    let overrides = [
+        ("ptt", &profile.ptt),
+        ("mute_toggle", &profile.mute_toggle),
+        ("deafen_toggle", &profile.deafen_toggle),
+        ("whisper_reply", &profile.whisper_reply),
+        ("compact_toggle", &profile.compact_toggle),
+        ("zen_toggle", &profile.zen_toggle),
+    ];
+    for (action, spec) in overrides {
+        if !spec.is_empty() {
+            specs.insert(action.to_string(), spec.clone());
+        }
+    }
+    specs
+}
+
+/// Parses a hotkey spec with an optional Windows character-layout scanner
+/// (emulating `VkKeyScanExW` for legacy single-rune DE/EN bindings such as `"!"`
+/// or `"ö"`, appending required Shift/Ctrl/Alt modifiers without duplicates).
+pub fn parse_hotkey_spec_with_char_scanner<F>(
+    spec: &str,
+    windows_keys: bool,
+    scan_char: F,
+) -> Result<HotkeySpec, String>
+where
+    F: Fn(char) -> Option<u16>,
+{
+    let direct = if windows_keys {
+        parse_hotkey_spec_windows(spec)
+    } else {
+        parse_hotkey_spec_posix(spec)
+    };
+    if direct.is_ok() || !windows_keys {
+        return direct;
+    }
+
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty hotkey spec".to_string());
+    }
+    let parts: Vec<&str> = trimmed.split('+').collect();
+    let mut mods = Vec::with_capacity(parts.len().saturating_sub(1));
+    for part in &parts[..parts.len() - 1] {
+        let m = match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" => Modifier::Ctrl,
+            "alt" => Modifier::Alt,
+            "shift" => Modifier::Shift,
+            "win" => Modifier::Win,
+            _ => return Err(format!("unknown modifier {part:?}")),
+        };
+        mods.push(m);
+    }
+    let raw_key = parts[parts.len() - 1];
+    let lower = raw_key.trim().to_lowercase();
+    let mut chars = lower.chars();
+    let Some(ch) = chars.next() else {
+        return Err(format!("missing key in spec {trimmed:?}"));
+    };
+    if chars.next().is_none()
+        && LEGACY_CHAR_BINDINGS.contains(ch)
+        && let Some(vk) = scan_char(ch)
+        && let Some((extra, key)) = scanned_character_key(vk)
+    {
+        for m in extra {
+            if !mods.contains(&m) {
+                mods.push(m);
+            }
+        }
+        return Ok(HotkeySpec {
+            modifiers: mods,
+            key,
+        });
+    }
+    Err(format!("unsupported key {raw_key:?}"))
+}
+
+/// Resolves a [`Key`] to a Windows virtual-key code (`windowsVirtualKey` in
+/// `ptt_windows.go`), delegating physical scan codes to `map_scan`.
+pub fn windows_virtual_key<F>(key: Key, map_scan: F) -> Option<u16>
+where
+    F: Fn(u16) -> u16,
+{
+    match key {
+        Key::PhysicalScan(sc) => {
+            let vk = map_scan(sc);
+            (vk != 0).then_some(vk)
+        }
+        Key::VirtualKey(vk) => (vk != 0).then_some(u16::from(vk)),
+        Key::Letter(c) if c.is_ascii_uppercase() => Some(0x41 + (c as u16 - b'A' as u16)),
+        Key::Digit(c) if c.is_ascii_digit() => Some(0x30 + (c as u16 - b'0' as u16)),
+        Key::F(n) if (1..=24).contains(&n) => Some(0x70 + u16::from(n - 1)),
+        Key::Space => Some(0x20),
+        Key::Tab => Some(0x09),
+        Key::Return => Some(0x0D),
+        Key::Escape => Some(0x1B),
+        Key::Delete => Some(0x2E),
+        Key::Up => Some(0x26),
+        Key::Down => Some(0x28),
+        Key::Left => Some(0x25),
+        Key::Right => Some(0x27),
+        Key::Backspace => Some(0x08),
+        Key::PageUp => Some(0x21),
+        Key::PageDown => Some(0x22),
+        Key::End => Some(0x23),
+        Key::Home => Some(0x24),
+        Key::Insert => Some(0x2D),
+        Key::CapsLock => Some(0x14),
+        Key::NumLock => Some(0x90),
+        Key::ScrollLock => Some(0x91),
+        Key::Pause => Some(0x13),
+        Key::PrintScreen => Some(0x2C),
+        Key::ContextMenu => Some(0x5D),
+        Key::Numpad(n) if n <= 9 => Some(0x60 + u16::from(n)),
+        Key::NumpadMultiply => Some(0x6A),
+        Key::NumpadAdd => Some(0x6B),
+        Key::NumpadSubtract => Some(0x6D),
+        Key::NumpadDecimal => Some(0x6E),
+        Key::NumpadDivide => Some(0x6F),
+        Key::VolumeMute => Some(0xAD),
+        Key::VolumeDown => Some(0xAE),
+        Key::VolumeUp => Some(0xAF),
+        Key::MediaNext => Some(0xB0),
+        Key::MediaPrev => Some(0xB1),
+        Key::MediaStop => Some(0xB2),
+        Key::MediaPlayPause => Some(0xB3),
+        _ => None,
+    }
+}
+
+/// Evaluates whether a chord `(modifiers, vk)` is currently depressed using a
+/// key-state query predicate (port of `windowsChordPressedVK`).
+pub fn windows_chord_pressed_vk<F>(modifiers: &[Modifier], vk: u16, key_pressed: F) -> bool
+where
+    F: Fn(u16) -> bool,
+{
+    if !key_pressed(vk) {
+        return false;
+    }
+    for &modifier in modifiers {
+        let down = match modifier {
+            Modifier::Shift => key_pressed(VK_SHIFT),
+            Modifier::Ctrl => key_pressed(VK_CONTROL),
+            Modifier::Alt => key_pressed(VK_MENU),
+            Modifier::Win => key_pressed(VK_LWIN) || key_pressed(VK_RWIN),
+        };
+        if !down {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pure edge-detecting state machine for passive hotkey polling (`ptt_windows.go`).
+#[derive(Debug, Clone)]
+pub struct PassiveChordState {
+    spec: HotkeySpec,
+    down: bool,
+}
+
+impl PassiveChordState {
+    pub fn new(spec: HotkeySpec) -> Self {
+        Self { spec, down: false }
+    }
+
+    /// Evaluates one poll tick and returns `Some(true)` on key-down transition,
+    /// `Some(false)` on key-up transition, or `None` when unchanged.
+    pub fn poll<M, K>(&mut self, map_scan: M, key_pressed: K) -> Option<bool>
+    where
+        M: Fn(u16) -> u16,
+        K: Fn(u16) -> bool,
+    {
+        let pressed = windows_virtual_key(self.spec.key, map_scan)
+            .is_some_and(|vk| windows_chord_pressed_vk(&self.spec.modifiers, vk, key_pressed));
+        if pressed == self.down {
+            return None;
+        }
+        self.down = pressed;
+        Some(pressed)
+    }
+
+    /// Releases a held chord on cancellation, returning `true` if a key-up
+    /// notification must be emitted.
+    pub fn cancel(&mut self) -> bool {
+        if self.down {
+            self.down = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down
+    }
+}
+
+/// Handle representing one active OS hotkey registration or passive monitor.
+pub trait HotkeyRegistrationHandle: Send + Sync {
+    fn stop(&self);
+}
+
+/// Callback invoked by a hotkey backend when a chord transitions down (`true`)
+/// or up (`false`).
+pub type HotkeyPressCallback = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Platform backend for global hotkey registration (passive or exclusive).
+pub trait HotkeyBackend: Send + Sync {
+    fn passive_available(&self) -> bool;
+    fn register(
+        &self,
+        action: &str,
+        spec: &HotkeySpec,
+        on_press: HotkeyPressCallback,
+    ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String>;
+
+    /// Optional layout-aware single-character key scan (`VkKeyScanExW` on
+    /// Windows). Returns the packed `(shift_state << 8) | vk` word, or `None`
+    /// when unavailable or unmapped.
+    fn scan_character(&self, _ch: char) -> Option<u16> {
+        None
+    }
+}
+
+/// Default portable backend reporting passive hotkeys unavailable and returning
+/// a clean registration error off desktop OS integration (`ptt_other.go`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnsupportedHotkeyBackend;
+
+impl HotkeyBackend for UnsupportedHotkeyBackend {
+    fn passive_available(&self) -> bool {
+        false
+    }
+
+    fn register(
+        &self,
+        action: &str,
+        _spec: &HotkeySpec,
+        _on_press: HotkeyPressCallback,
+    ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
+        Err(format!(
+            "{action}: passive hotkeys are unavailable on this platform"
+        ))
+    }
+}
+
+struct ActiveRegistration {
+    handle: Option<Arc<dyn HotkeyRegistrationHandle>>,
+    pressed: bool,
+}
+
+struct HotkeyManagerInner {
+    closed: bool,
+    allow_registration: bool,
+    windows_keys: bool,
+    profile: String,
+    generations: HashMap<String, u64>,
+    registrations: HashMap<String, ActiveRegistration>,
+}
+
+/// Generation-fenced global hotkey & PTT manager (`client/hotkeys.go`).
+pub struct HotkeyManager {
+    backend: Arc<dyn HotkeyBackend>,
+    emit: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
+    /// Serializes event emission with registration replacement and closure.
+    /// Lock order: always `emit_mu` before `inner`.
+    emit_mu: Mutex<()>,
+    inner: Mutex<HotkeyManagerInner>,
+}
+
+impl HotkeyManager {
+    pub fn new(
+        backend: Arc<dyn HotkeyBackend>,
+        emit: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            emit,
+            emit_mu: Mutex::new(()),
+            inner: Mutex::new(HotkeyManagerInner {
+                closed: false,
+                allow_registration: true,
+                windows_keys: cfg!(target_os = "windows"),
+                profile: String::new(),
+                generations: HashMap::new(),
+                registrations: HashMap::new(),
+            }),
+        })
+    }
+
+    /// Controls whether OS-level registration runs (disabled in tests that only
+    /// check validation/binding events, matching `allowHotkeyRegistration`).
+    pub fn set_allow_registration(&self, allow: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_registration = allow;
+    }
+
+    /// Overrides whether Windows physical punctuation scan keys are parsed.
+    pub fn set_windows_keys(&self, enabled: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows_keys = enabled;
+    }
+
+    /// Returns the currently selected hotkey profile (`""` for default).
+    pub fn active_profile(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .profile
+            .clone()
+    }
+
+    /// Switches the active profile and re-applies bindings only when the
+    /// profile actually changed (preventing a held PTT key from being dropped).
+    pub fn apply_hotkey_profile(self: &Arc<Self>, name: &str, settings: &Settings) -> bool {
+        let normalized = if name == "default" { "" } else { name };
+        let changed = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let same = guard.profile == normalized;
+            guard.profile = normalized.to_string();
+            !same
+        };
+        if changed {
+            self.apply_settings_hotkeys(settings);
+        }
+        changed
+    }
+
+    /// Applies every bindable action from `settings` merged with the active profile.
+    pub fn apply_settings_hotkeys(self: &Arc<Self>, settings: &Settings) {
+        let profile = self.active_profile();
+        let specs = hotkey_profile_specs(settings, &profile);
+        for &action in HOTKEY_ACTIONS {
+            let spec = specs.get(action).map(String::as_str).unwrap_or("");
+            self.apply_hotkey(action, spec);
+        }
+    }
+
+    fn parse_spec(&self, spec: &str, windows_keys: bool) -> Result<HotkeySpec, String> {
+        parse_hotkey_spec_with_char_scanner(spec, windows_keys, |ch| {
+            self.backend.scan_character(ch)
+        })
+    }
+
+    /// Validates and updates one action in `settings`, then rebinds it.
+    pub fn set_hotkey(
+        self: &Arc<Self>,
+        settings: &mut Settings,
+        action: &str,
+        spec: &str,
+    ) -> Result<(), String> {
+        if !is_valid_hotkey_action(action) {
+            return Err(format!("unknown action {action}"));
+        }
+        let spec = spec.trim();
+        let windows_keys = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows_keys;
+        if !spec.is_empty() {
+            self.parse_spec(spec, windows_keys).map(|_| ())?;
+        }
+        match action {
+            "ptt" => settings.hotkey_ptt = spec.to_string(),
+            "mute_toggle" => settings.hotkey_mute = spec.to_string(),
+            "deafen_toggle" => settings.hotkey_deafen = spec.to_string(),
+            "whisper_reply" => settings.whisper_reply_hotkey = spec.to_string(),
+            "compact_toggle" => settings.hotkey_compact = spec.to_string(),
+            "zen_toggle" => settings.hotkey_zen = spec.to_string(),
+            _ => unreachable!(),
+        }
+        self.apply_settings_hotkeys(settings);
+        Ok(())
+    }
+
+    /// Validates and updates the legacy 3-action hotkey triplet (`SetHotkeys`).
+    pub fn set_hotkeys(
+        self: &Arc<Self>,
+        settings: &mut Settings,
+        ptt_spec: &str,
+        mute_spec: &str,
+        whisper_reply_spec: &str,
+    ) -> Result<(), String> {
+        let ptt_spec = ptt_spec.trim();
+        let mute_spec = mute_spec.trim();
+        let whisper_reply_spec = whisper_reply_spec.trim();
+        let windows_keys = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows_keys;
+        let check = |label: &str, s: &str| -> Result<(), String> {
+            if s.is_empty() {
+                return Ok(());
+            }
+            self.parse_spec(s, windows_keys)
+                .map(|_| ())
+                .map_err(|e| format!("{label}: {e}"))
+        };
+        check("ptt", ptt_spec)?;
+        check("mute", mute_spec)?;
+        check("whisper reply", whisper_reply_spec)?;
+        settings.hotkey_ptt = ptt_spec.to_string();
+        settings.hotkey_mute = mute_spec.to_string();
+        settings.whisper_reply_hotkey = whisper_reply_spec.to_string();
+        self.apply_settings_hotkeys(settings);
+        Ok(())
+    }
+
+    /// Tears down any prior registration for `action` and binds `spec`
+    /// (or unbinds when `spec` is empty).
+    pub fn apply_hotkey(self: &Arc<Self>, action: &str, spec: &str) {
+        let spec = spec.trim();
+        let (generation, prev_handle, allow_reg, windows_keys) = {
+            let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let (generation, prev_handle, release_ptt, allow_reg, windows_keys) = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.closed {
+                    return;
+                }
+                let gen_entry = guard.generations.entry(action.to_string()).or_insert(0);
+                *gen_entry += 1;
+                let generation = *gen_entry;
+                let mut prev_handle = None;
+                let mut release_ptt = false;
+                if let Some(reg) = guard.registrations.remove(action) {
+                    if action == "ptt" && reg.pressed {
+                        release_ptt = true;
+                    }
+                    prev_handle = reg.handle;
+                }
+                (
+                    generation,
+                    prev_handle,
+                    release_ptt,
+                    guard.allow_registration,
+                    guard.windows_keys,
+                )
+            };
+
+            if release_ptt {
+                (self.emit)(HotkeyEvent::Triggered("ptt_up".to_string()));
+            }
+            (self.emit)(HotkeyEvent::Binding(HotkeyBinding {
+                action: action.to_string(),
+                spec: spec.to_string(),
+            }));
+            (generation, prev_handle, allow_reg, windows_keys)
+        };
+
+        if let Some(handle) = prev_handle {
+            handle.stop();
+        }
+
+        if spec.is_empty() {
+            return;
+        }
+
+        let parsed = match self.parse_spec(spec, windows_keys) {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(action, spec, error = %err, "invalid hotkey spec");
+                self.publish_status(
+                    HotkeyStatus {
+                        action: action.to_string(),
+                        registered: false,
+                        error: err,
+                    },
+                    generation,
+                );
+                return;
+            }
+        };
+
+        if !allow_reg {
+            return;
+        }
+
+        // Pre-insert the registration slot before calling `backend.register` so
+        // an immediate key-down callback fired during registration is never dropped.
+        let pre_inserted = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed
+                || guard.generations.get(action).copied() != Some(generation)
+                || guard.registrations.contains_key(action)
+            {
+                false
+            } else {
+                guard.registrations.insert(
+                    action.to_string(),
+                    ActiveRegistration {
+                        handle: None,
+                        pressed: false,
+                    },
+                );
+                true
+            }
+        };
+        if !pre_inserted {
+            return;
+        }
+
+        let weak = Arc::downgrade(self);
+        let action_owned = action.to_string();
+        let on_press: HotkeyPressCallback = Arc::new(move |pressed| {
+            if let Some(mgr) = weak.upgrade() {
+                mgr.publish_press(&action_owned, generation, pressed);
+            }
+        });
+
+        match self.backend.register(action, &parsed, on_press) {
+            Ok(handle) => {
+                let stale = {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.closed || guard.generations.get(action).copied() != Some(generation) {
+                        true
+                    } else if let Some(reg) = guard.registrations.get_mut(action) {
+                        reg.handle = Some(Arc::clone(&handle));
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if stale {
+                    handle.stop();
+                    return;
+                }
+                self.publish_status(
+                    HotkeyStatus {
+                        action: action.to_string(),
+                        registered: true,
+                        error: String::new(),
+                    },
+                    generation,
+                );
+            }
+            Err(err) => {
+                warn!(action, error = %err, "hotkey registration disabled");
+                let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
+                let (release_ptt, still_current) = {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generations.get(action).copied() == Some(generation) {
+                        let release_ptt = guard
+                            .registrations
+                            .remove(action)
+                            .is_some_and(|reg| action == "ptt" && reg.pressed);
+                        (release_ptt, !guard.closed)
+                    } else {
+                        (false, false)
+                    }
+                };
+                if release_ptt {
+                    (self.emit)(HotkeyEvent::Triggered("ptt_up".to_string()));
+                }
+                if still_current {
+                    (self.emit)(HotkeyEvent::Status(HotkeyStatus {
+                        action: action.to_string(),
+                        registered: false,
+                        error: err,
+                    }));
+                }
+            }
+        }
+    }
+
+    /// Publishes a press/release transition if `generation` is still current.
+    pub fn publish_press(&self, action: &str, generation: u64, pressed: bool) {
+        let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let to_emit = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed || guard.generations.get(action).copied() != Some(generation) {
+                return;
+            }
+            let Some(reg) = guard.registrations.get_mut(action) else {
+                return;
+            };
+            if action == "ptt" {
+                if reg.pressed == pressed {
+                    return;
+                }
+                reg.pressed = pressed;
+                if pressed {
+                    Some("ptt_down".to_string())
+                } else {
+                    Some("ptt_up".to_string())
+                }
+            } else if pressed {
+                Some(action.to_string())
+            } else {
+                None
+            }
+        };
+        if let Some(ev) = to_emit {
+            (self.emit)(HotkeyEvent::Triggered(ev));
+        }
+    }
+
+    fn publish_status(&self, status: HotkeyStatus, generation: u64) {
+        let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let should_emit = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            !guard.closed && guard.generations.get(&status.action).copied() == Some(generation)
+        };
+        if should_emit {
+            (self.emit)(HotkeyEvent::Status(status));
+        }
+    }
+
+    /// Stops all live registrations, releases any held PTT key, and prevents
+    /// any subsequent event emission.
+    pub fn close(&self) {
+        let handles: Vec<Arc<dyn HotkeyRegistrationHandle>> = {
+            let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let (release_ptt, handles) = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.closed = true;
+                let mut release_ptt = false;
+                let mut handles = Vec::new();
+                for (action, reg) in guard.registrations.drain() {
+                    if action == "ptt" && reg.pressed {
+                        release_ptt = true;
+                    }
+                    if let Some(handle) = reg.handle {
+                        handles.push(handle);
+                    }
+                }
+                (release_ptt, handles)
+            };
+            if release_ptt {
+                (self.emit)(HotkeyEvent::Triggered("ptt_up".to_string()));
+            }
+            handles
+        };
+        for handle in handles {
+            handle.stop();
+        }
+    }
+}
+
+/// Simple stoppable handle helper for backend implementations and tests.
+#[derive(Debug, Default)]
+pub struct FlagRegistrationHandle {
+    stopped: AtomicBool,
+}
+
+impl FlagRegistrationHandle {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
+impl HotkeyRegistrationHandle for FlagRegistrationHandle {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}

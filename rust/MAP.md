@@ -955,7 +955,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `ExtensionDispatcher`, `ContentServerHooks`, `ReconcileMediaHooks`,
   `RoleFileTransferOps`, `MediaLimitsBackend`, `RulesInspectBackend`,
   `AvatarReadHook`, `VoiceDiagnosticsHook`) integrate all Waves 6A–6E-1 cleanly.
-- `noxa-client` (Wave 7A, `part` of `client/`): ports core client data,
+- `noxa-client` (Phase 7 Waves 7A, 7C-1, 7C-2, 7D-1, 7D-2a, 7D-2b): ports core client data,
   identity (`identity`, `identity_settings`, `identity_local_data`,
   `keyprotect`), TOFU certificate pinning (`tofu`), settings schema,
   migrations, normalization, validation, atomic persistence and 3-way
@@ -1033,8 +1033,30 @@ feature `deterministic-for-parity` outside a dev-dependency.
   TLS 1.3 pinned data-port transfers via `noxa-tlscert::provider()`, confined
   `cap-std::fs::Dir` picker grants and atomic no-overwrite attachment/download
   publishing, and pluggable `DesktopHooks`/`FtDialer`/`RatchetAppHook`/
-  `E2eeAppHook` traits without Wails/WebView2). Wave 7D-2b+ voice/video
-  capture/media pipelines and desktop UI wait.
+  `E2eeAppHook` traits without Wails/WebView2). Wave 7D-2b adds the client
+  OS/desktop integration, startup bootstrap, global hotkeys & passive PTT,
+  system tray & taskbar overlay, native notifications & WinToast, gaming
+  overlay, native screen/call share, sender trace, and native capture pipeline
+  core (`desktop/` porting 64 tracked Go files across `client/`,
+  `client/internal/wintoast/`, and `client/internal/nativecapture/`:
+  `desktop_integration`, `desktop_{other,windows}`, `cpu_{other,windows}`,
+  `display_capture_power*`, `flash*`, `motw*`, `opacity*`, `open_folder*`,
+  `priority_boost*`, `single_instance_windows`, `main`, `hotkeys`,
+  `hotkeyspec*`, `ptt*`, `tray*`, `taskbar*`, `notify*`, `native_toast`,
+  `wintoast*`, `activator_windows`, `gaming_overlay*` (tracked),
+  `native_share*`, `native_call_share`, `sender_trace*`, and
+  `nativecapture/*`) with zero `unsafe`, zero `ring`, and zero new external
+  crates behind clean safe platform backend traits (`DesktopIntegrationBackend`,
+  `CpuTimeBackend`, `DisplayCapturePowerBackend`, `PriorityBoostBackend`,
+  `WindowControlBackend`, `MotwBackend`, `OpenFolderBackend`, `HotkeyBackend`,
+  `TrayBackend`, `TaskbarBackend`, `BalloonBackend`, `ToastBackend`,
+  `OverlaySurfaceBackend`, `GamingOverlayBackend`, `SenderTraceBackend`,
+  `NativeCaptureBackend`), full pure-Rust SDF tray icon rasterization &
+  multi-size ICO packing, Action Center toast XML escaping/activation routing,
+  gaming overlay presence/fade/animation RGBA rendering, and native capture
+  audio/encoder/Studio/pipeline state machines. Real Windows Win32/COM/WGC
+  hardware backend adapters and the thin desktop window-host binary entrypoint
+  wait for live Windows desktop integration.
 - `noxa-client-updater`: ports the portable desktop auto-updater engine from
   `client/updater*.go`, `client/update_reconnect.go`,
   `client/update_transition_guard.go`, and `client/update_window.go` with zero
@@ -1161,7 +1183,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
-| 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files), Wave 7D-1 control connection/transport/probe/benchmark/session/media/relay/stream-diag/private-calls runtime (`runtime/`, 26 Go files), Wave 7D-2a headless app/tabs/chat/conversations/files/assets/admin/roles/moderation/social/polls/webhooks/previews (`app/`, 50 Go files), and Wave 7E native `egui` design-system & desktop UI shell (`noxa-ui`) ported; Wave 7D-2b desktop integration/tray/overlay/hotkeys/native-share/capture waits |
+| 7 | `client/` | 30658 | C | part (93 lines): Windows Win32/COM/WGC OS-backend adapters and the desktop window-host binary entrypoint wait for live Windows desktop integration |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | golden (41 lines) |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
