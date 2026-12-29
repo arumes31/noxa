@@ -654,6 +654,7 @@ impl NativeToastManager {
     /// Registers the app with the toast backend, installs the activation
     /// callback, and clears stale toasts from prior runs.
     pub fn init(self: &Arc<Self>, executable: &str, icon_path: &str) -> bool {
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let data = WinToastAppData {
             app_id: NATIVE_TOAST_APP_ID.to_string(),
             display_name: "noXa".to_string(),
@@ -671,6 +672,10 @@ impl NativeToastManager {
             })));
         if let Err(err) = self.backend.register(&data) {
             self.backend.set_callback(None);
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_available(false);
             if err != WinToastError::Unsupported {
                 warn!(error = %err, "native notifications unavailable");
             }

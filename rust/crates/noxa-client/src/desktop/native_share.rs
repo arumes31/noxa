@@ -1151,16 +1151,23 @@ pub fn validate_call_uuid(call_id: &str) -> bool {
 }
 
 fn is_valid_turn_url(raw: &str) -> bool {
-    if raw
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    if !raw.is_ascii()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return false;
     }
-    let rest = if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("turns:") {
-        &raw[6..]
-    } else if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("turn:") {
-        &raw[5..]
+    let rest = if raw
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("turns:"))
+    {
+        raw.get(6..).unwrap_or("")
+    } else if raw
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("turn:"))
+    {
+        raw.get(5..).unwrap_or("")
     } else {
         return false;
     };

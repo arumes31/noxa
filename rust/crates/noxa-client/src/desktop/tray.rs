@@ -1098,16 +1098,16 @@ impl TrayController {
     }
 
     pub fn toggle_window(&self) {
-        let (visible, menu) = {
+        let visible = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.window_ready {
                 return;
             }
             guard.visible = !guard.visible;
             let menu = Self::menu_state(&guard);
-            (guard.visible, menu)
+            self.backend.update_menu(&menu);
+            guard.visible
         };
-        self.backend.update_menu(&menu);
         if visible {
             self.backend.show_window();
         } else {
@@ -1140,14 +1140,12 @@ impl TrayController {
     }
 
     pub fn refresh_window_icon(&self) {
-        let key = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .last
-                .as_ref()
-                .map(|p| p.icon)
-                .unwrap_or_else(|| tray_present(guard.status).icon)
-        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = guard
+            .last
+            .as_ref()
+            .map(|p| p.icon)
+            .unwrap_or_else(|| tray_present(guard.status).icon);
         if let Err(err) = self.taskbar.set_taskbar_icon(key) {
             warn!(error = %err, "taskbar icon refresh failed");
         }
@@ -1240,7 +1238,8 @@ pub struct TaskbarOverlayQueue {
 #[derive(Debug, Default)]
 struct TaskbarOverlayQueueInner {
     desired: Option<TaskbarOverlayState>,
-    attempted: Option<TaskbarOverlayState>,
+    publish_seq: u64,
+    attempted_seq: u64,
     pending_wake: bool,
 }
 
@@ -1273,6 +1272,7 @@ impl TaskbarOverlayQueue {
             mode,
             generation,
         });
+        guard.publish_seq = guard.publish_seq.wrapping_add(1);
         guard.pending_wake = true;
         true
     }
@@ -1296,6 +1296,7 @@ impl TaskbarOverlayQueue {
             next.hwnd = 0;
         }
         guard.desired = Some(next);
+        guard.publish_seq = guard.publish_seq.wrapping_add(1);
         guard.pending_wake = true;
         true
     }
@@ -1309,10 +1310,10 @@ impl TaskbarOverlayQueue {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.pending_wake = false;
         let next = guard.desired?;
-        if guard.attempted == Some(next) {
+        if guard.attempted_seq == guard.publish_seq {
             return None;
         }
-        guard.attempted = Some(next);
+        guard.attempted_seq = guard.publish_seq;
         Some(next)
     }
 

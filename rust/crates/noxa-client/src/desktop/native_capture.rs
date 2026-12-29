@@ -600,6 +600,14 @@ pub struct Layer {
     pub crop: Crop,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     #[serde(
@@ -608,7 +616,7 @@ pub struct Scene {
         deserialize_with = "deserialize_u64_string"
     )]
     pub take: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub layers: Vec<Layer>,
     #[serde(default)]
     pub transition: Transition,

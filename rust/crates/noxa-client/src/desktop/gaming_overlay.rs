@@ -996,7 +996,7 @@ impl OverlayRenderer {
         label: &dyn OverlayLabelRasterizer,
     ) -> Result<Self, String> {
         validate_overlay_surface_size(width, height)?;
-        if s.scale < 1 {
+        if !(1..=200).contains(&s.scale) {
             return Err(format!(
                 "invalid overlay dimensions {width}x{height} at scale {}",
                 s.scale

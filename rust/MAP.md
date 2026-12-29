@@ -1183,7 +1183,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
-| 7 | `client/` | 30658 | C | golden (93 lines) |
+| 7 | `client/` | 30658 | C | part (93 lines): Windows Win32/COM/WGC OS-backend adapters and the desktop window-host binary entrypoint wait for live Windows desktop integration |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | golden (41 lines) |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |

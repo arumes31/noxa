@@ -2366,3 +2366,439 @@ fn review_regression_tray_overlay_capture_notifications_and_system() {
     }
     assert_eq!(power.active_lease_count(), 0);
 }
+
+#[test]
+fn coderabbit_pr545_review_regressions() {
+    // 1. Gaming overlay: OverlayRenderer::new bounds scale BEFORE first rasterize call.
+    struct PanicOnRasterize;
+    impl OverlayLabelRasterizer for PanicOnRasterize {
+        fn rasterize(
+            &self,
+            _text: &str,
+            _w: usize,
+            _h: usize,
+            _font_size: usize,
+            _centered: bool,
+        ) -> Result<AlphaMask, String> {
+            panic!("rasterizer must not be called for out-of-range scale");
+        }
+    }
+    let bad_scale_snap = GamingOverlaySnapshot {
+        active: true,
+        scale: i32::MAX,
+        speakers: vec![GamingOverlaySpeaker {
+            id: "s1".to_string(),
+            name: "Alice".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(OverlayRenderer::new(&bad_scale_snap, 1, 1, &PanicOnRasterize).is_err());
+    let mut over_max = bad_scale_snap.clone();
+    over_max.scale = 201;
+    assert!(OverlayRenderer::new(&over_max, 100, 100, &PanicOnRasterize).is_err());
+    let mut valid_max = bad_scale_snap;
+    valid_max.scale = 200;
+    assert!(OverlayRenderer::new(&valid_max, 256, 256, &FallbackLabelRasterizer).is_ok());
+
+    // 2. Hotkeys: HotkeyManager uses backend.scan_character in set_hotkey, set_hotkeys,
+    //    and apply_hotkey on Windows, preserving required Shift modifier for "Ctrl+!".
+    struct ScannerHotkeyBackend {
+        registered: Mutex<Vec<(String, HotkeySpec)>>,
+    }
+    struct DummyHandle;
+    impl HotkeyRegistrationHandle for DummyHandle {
+        fn stop(&self) {}
+    }
+    impl HotkeyBackend for ScannerHotkeyBackend {
+        fn passive_available(&self) -> bool {
+            true
+        }
+        fn register(
+            &self,
+            action: &str,
+            spec: &HotkeySpec,
+            _on_press: HotkeyPressCallback,
+        ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
+            self.registered
+                .lock()
+                .unwrap()
+                .push((action.to_string(), spec.clone()));
+            Ok(Arc::new(DummyHandle))
+        }
+        fn scan_character(&self, ch: char) -> Option<u16> {
+            match ch {
+                '!' => Some(0x0131), // Shift + '1' (0x31)
+                _ => None,
+            }
+        }
+    }
+    let hk_backend = Arc::new(ScannerHotkeyBackend {
+        registered: Mutex::new(Vec::new()),
+    });
+    let hk_events = Arc::new(Mutex::new(Vec::new()));
+    let hke = Arc::clone(&hk_events);
+    let hk_mgr = HotkeyManager::new(
+        Arc::clone(&hk_backend) as Arc<dyn HotkeyBackend>,
+        Arc::new(move |ev| hke.lock().unwrap().push(ev)),
+    );
+    hk_mgr.set_windows_keys(true);
+    let mut hk_settings = Settings::default();
+    hk_mgr
+        .set_hotkey(&mut hk_settings, "ptt", "Ctrl+!")
+        .expect("Ctrl+! must validate and bind via character scanner");
+    assert_eq!(hk_settings.hotkey_ptt, "Ctrl+!");
+    hk_mgr
+        .set_hotkeys(&mut hk_settings, "Ctrl+!", "Ctrl+Shift+!", "")
+        .expect("set_hotkeys must accept scanned characters");
+    hk_backend.registered.lock().unwrap().clear();
+    hk_mgr.apply_hotkey("ptt", "Ctrl+!");
+    let reg = hk_backend.registered.lock().unwrap().clone();
+    assert_eq!(
+        reg,
+        vec![(
+            "ptt".to_string(),
+            HotkeySpec {
+                modifiers: vec![Modifier::Ctrl, Modifier::Shift],
+                key: Key::VirtualKey(0x31),
+            }
+        )]
+    );
+    hk_mgr.close();
+
+    // 3. Native capture: Scene deserializes explicit `"layers": null` as empty Vec.
+    let null_scene: Scene =
+        serde_json::from_str(r#"{"take":"7","layers":null,"transition":{"kind":"fade","ms":250}}"#)
+            .expect("Scene must accept layers: null");
+    assert_eq!(null_scene.take, 7);
+    assert!(null_scene.layers.is_empty());
+    assert_eq!(null_scene.transition.ms, 250);
+
+    // 4. Native share: call_relay_servers rejects non-ASCII TURN URLs without UTF-8 slice panic.
+    let bad_utf8_servers = vec![IceServer {
+        urls: vec![
+            "turn:é".to_string(),
+            "turns:é".to_string(),
+            "éééééé".to_string(),
+        ],
+        username: "u".to_string(),
+        credential: "p".to_string(),
+    }];
+    assert!(call_relay_servers(&bad_utf8_servers).is_err());
+    let mixed_utf8_servers = vec![IceServer {
+        urls: vec![
+            "turn:é".to_string(),
+            "turn:relay.example.com:3478".to_string(),
+        ],
+        username: "u".to_string(),
+        credential: "p".to_string(),
+    }];
+    let filtered = call_relay_servers(&mixed_utf8_servers).expect("keep valid turn url");
+    assert_eq!(filtered[0].urls, vec!["turn:relay.example.com:3478"]);
+
+    // 5. Notifications: failed reinitialization resets availability along with clearing callback.
+    struct ToggleRegToastBackend {
+        fail_register: AtomicBool,
+        has_callback: AtomicBool,
+    }
+    impl ToastBackend for ToggleRegToastBackend {
+        fn set_callback(&self, cb: Option<ToastActivationCallback>) {
+            self.has_callback.store(cb.is_some(), Ordering::SeqCst);
+        }
+        fn register(&self, _data: &WinToastAppData) -> Result<(), WinToastError> {
+            if self.fail_register.load(Ordering::SeqCst) {
+                Err(WinToastError::Platform("re-reg failed".to_string()))
+            } else {
+                Ok(())
+            }
+        }
+        fn show(&self, _app_id: &str, _toast: &WinToast) -> Result<(), WinToastError> {
+            Ok(())
+        }
+        fn remove(&self, _app_id: &str, _group: &str, _tag: &str) -> Result<(), WinToastError> {
+            Ok(())
+        }
+        fn clear(&self, _app_id: &str) -> Result<(), WinToastError> {
+            Ok(())
+        }
+    }
+    let toast_be = Arc::new(ToggleRegToastBackend {
+        fail_register: AtomicBool::new(false),
+        has_callback: AtomicBool::new(false),
+    });
+    let toast_mgr = NativeToastManager::new(
+        Arc::clone(&toast_be) as Arc<dyn ToastBackend>,
+        Arc::new(|_| {}),
+        Arc::new(|| {}),
+    );
+    assert!(toast_mgr.init(r"C:\Apps\noXa.exe", ""));
+    assert!(toast_mgr.available());
+    assert!(toast_be.has_callback.load(Ordering::SeqCst));
+    toast_be.fail_register.store(true, Ordering::SeqCst);
+    assert!(!toast_mgr.init(r"C:\Apps\noXa.exe", ""));
+    assert!(!toast_mgr.available());
+    assert!(!toast_be.has_callback.load(Ordering::SeqCst));
+    assert!(
+        toast_mgr
+            .show(
+                &NativeToastRequest {
+                    token: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                    conversation: "dm:a".to_string(),
+                    title: "Hi".to_string(),
+                    ..Default::default()
+                },
+                Instant::now(),
+            )
+            .is_err()
+    );
+
+    // 6. System: run_windows_desktop unblocks shutdown on tray panic even when
+    //    run_window retains a clone of start_tray past return.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let retained: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+        run_windows_desktop(
+            |start_tray| {
+                *retained.lock().unwrap() = Some(Arc::clone(&start_tray));
+                start_tray();
+            },
+            |_ready| panic!("tray worker panic with retained start_tray"),
+            || {},
+        );
+        // `retained` is still alive until after `run_windows_desktop` returns!
+        assert!(retained.lock().unwrap().is_some());
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("run_windows_desktop must not deadlock when start_tray is retained");
+
+    // 7. System: DisplayCapturePower Drop releases power requests, handle, backend, and boost.
+    struct DropCheckPowerBackend {
+        clears: Mutex<Vec<u32>>,
+        closed: AtomicUsize,
+        shutdowns: AtomicUsize,
+    }
+    impl DisplayCapturePowerBackend for DropCheckPowerBackend {
+        fn create(&self) -> Result<usize, String> {
+            Ok(42)
+        }
+        fn set(&self, _h: usize, _k: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear(&self, _h: usize, kind: u32) -> Result<(), String> {
+            self.clears.lock().unwrap().push(kind);
+            Ok(())
+        }
+        fn close(&self, _h: usize) -> Result<(), String> {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn state(&self) -> Result<(u64, bool), String> {
+            Ok((0, false))
+        }
+        fn shutdown(&self) -> Result<(), String> {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let drop_be = Arc::new(DropCheckPowerBackend {
+        clears: Mutex::new(Vec::new()),
+        closed: AtomicUsize::new(0),
+        shutdowns: AtomicUsize::new(0),
+    });
+    let drop_boosts = Arc::new(Mutex::new(Vec::new()));
+    let db_c = Arc::clone(&drop_boosts);
+    {
+        let mgr = DisplayCapturePower::with_hooks(
+            Arc::clone(&drop_be) as Arc<dyn DisplayCapturePowerBackend>,
+            Arc::new(Instant::now),
+            Some(Arc::new(move |on| db_c.lock().unwrap().push(on))),
+        );
+        let _lease = mgr.acquire().expect("acquire before drop");
+    }
+    assert_eq!(
+        *drop_be.clears.lock().unwrap(),
+        vec![
+            DISPLAY_CAPTURE_DISPLAY_REQUIRED,
+            DISPLAY_CAPTURE_SYSTEM_REQUIRED
+        ]
+    );
+    assert_eq!(drop_be.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(drop_be.shutdowns.load(Ordering::SeqCst), 1);
+    assert_eq!(drop_boosts.lock().unwrap().last().copied(), Some(false));
+
+    // 8. System: DisplayCapturePower::with_hooks installs a default expiry scheduler
+    //    that automatically expires an abandoned lease and clears boost.
+    let sched_be = Arc::new(DropCheckPowerBackend {
+        clears: Mutex::new(Vec::new()),
+        closed: AtomicUsize::new(0),
+        shutdowns: AtomicUsize::new(0),
+    });
+    let sched_boosts = Arc::new(Mutex::new(Vec::new()));
+    let sb_c = Arc::clone(&sched_boosts);
+    let base_t = Instant::now();
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&clock_calls);
+    let sched_mgr = DisplayCapturePower::with_hooks(
+        Arc::clone(&sched_be) as Arc<dyn DisplayCapturePowerBackend>,
+        Arc::new(move || match cc.fetch_add(1, Ordering::SeqCst) {
+            0 => base_t, // acquire_locked sets deadline = base_t + 120s
+            1 => base_t + DISPLAY_CAPTURE_LEASE_TTL - Duration::from_millis(25), // arm_locked computes ~25ms delay
+            _ => base_t + DISPLAY_CAPTURE_LEASE_TTL + Duration::from_secs(1), // on_timer sees expired
+        }),
+        Some(Arc::new(move |on| sb_c.lock().unwrap().push(on))),
+    );
+    let _abandoned = sched_mgr.acquire().expect("acquire abandoned lease");
+    let wait_start = Instant::now();
+    while sched_mgr.active_lease_count() > 0 && wait_start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        sched_mgr.active_lease_count(),
+        0,
+        "default scheduler must expire abandoned lease"
+    );
+    assert_eq!(sched_be.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(sched_boosts.lock().unwrap().last().copied(), Some(false));
+
+    // 9 & 10. Tray: toggle_window menu publication and refresh_window_icon taskbar updates
+    //         are serialized with controller state transitions.
+    struct DelayedTrayBackend {
+        delay_first_menu: AtomicBool,
+        menu_entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        menus: Mutex<Vec<String>>,
+    }
+    impl TrayBackend for DelayedTrayBackend {
+        fn set_icon(&self, _key: TrayIconKey, _ico: &[u8]) {}
+        fn set_title(&self, _title: &str) {}
+        fn set_tooltip(&self, _tooltip: &str) {}
+        fn update_menu(&self, menu: &TrayMenuState) {
+            if self.delay_first_menu.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.menu_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            self.menus
+                .lock()
+                .unwrap()
+                .push(menu.show_hide_title.clone());
+        }
+        fn show_window(&self) {}
+        fn hide_window(&self) {}
+        fn emit_event(&self, _name: &str, _payload: Option<&str>) {}
+    }
+    struct DelayedTaskbarBackend {
+        delay_first_icon: AtomicBool,
+        icon_entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        icons: Mutex<Vec<TrayIconState>>,
+    }
+    impl TaskbarBackend for DelayedTaskbarBackend {
+        fn set_taskbar_icon(&self, key: TrayIconKey) -> Result<(), String> {
+            if self.delay_first_icon.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.icon_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            self.icons.lock().unwrap().push(key.state);
+            Ok(())
+        }
+        fn shutdown_taskbar_overlay(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let (menu_tx, menu_rx) = std::sync::mpsc::channel();
+    let (icon_tx, icon_rx) = std::sync::mpsc::channel();
+    let delayed_tray = Arc::new(DelayedTrayBackend {
+        delay_first_menu: AtomicBool::new(true),
+        menu_entered: Mutex::new(Some(menu_tx)),
+        menus: Mutex::new(Vec::new()),
+    });
+    let delayed_taskbar = Arc::new(DelayedTaskbarBackend {
+        delay_first_icon: AtomicBool::new(false),
+        icon_entered: Mutex::new(Some(icon_tx)),
+        icons: Mutex::new(Vec::new()),
+    });
+    let tray_ctrl = Arc::new(TrayController::new(
+        Arc::clone(&delayed_tray) as Arc<dyn TrayBackend>,
+        Arc::clone(&delayed_taskbar) as Arc<dyn TaskbarBackend>,
+        false,
+        false,
+    ));
+    tray_ctrl.set_window_ready(true);
+    let c1 = Arc::clone(&tray_ctrl);
+    let t1 = std::thread::spawn(move || c1.toggle_window());
+    menu_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("t1 in update_menu");
+    let c2 = Arc::clone(&tray_ctrl);
+    let t2 = std::thread::spawn(move || c2.toggle_window());
+    t1.join().unwrap();
+    t2.join().unwrap();
+    let expected_title = if tray_ctrl.visible() {
+        "Hide noXa"
+    } else {
+        "Show noXa"
+    };
+    assert_eq!(
+        delayed_tray
+            .menus
+            .lock()
+            .unwrap()
+            .last()
+            .map(String::as_str),
+        Some(expected_title),
+        "menu title must match final visibility after concurrent toggles"
+    );
+
+    // Refresh window icon serialized against concurrent set_voice_state(MicMuted).
+    tray_ctrl.set_connected(true);
+    delayed_taskbar.icons.lock().unwrap().clear();
+    delayed_taskbar
+        .delay_first_icon
+        .store(true, Ordering::SeqCst);
+    let c3 = Arc::clone(&tray_ctrl);
+    let t3 = std::thread::spawn(move || c3.refresh_window_icon());
+    icon_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("t3 in set_taskbar_icon");
+    let c4 = Arc::clone(&tray_ctrl);
+    let t4 = std::thread::spawn(move || c4.set_voice_state(false, true, false, true));
+    t3.join().unwrap();
+    t4.join().unwrap();
+    assert_eq!(
+        delayed_taskbar.icons.lock().unwrap().last().copied(),
+        Some(TrayIconState::MicMuted),
+        "delayed refresh must not overwrite newer MicMuted taskbar icon"
+    );
+
+    // 11. TaskbarOverlayQueue: fresh publication after intervening state change is delivered
+    //     even when its value matches the previously attempted state.
+    let ov_q = TaskbarOverlayQueue::new();
+    assert!(ov_q.publish(100, TrayIconState::Idle));
+    assert_eq!(
+        ov_q.take_next(),
+        Some(TaskbarOverlayState {
+            hwnd: 100,
+            mode: TrayIconState::Idle,
+            generation: 0,
+        })
+    );
+    // Immediate duplicate still coalesces and does not retry.
+    assert!(!ov_q.publish(100, TrayIconState::Idle));
+    assert_eq!(ov_q.take_next(), None);
+    // Intervening state change back to Idle schedules one fresh attempt.
+    assert!(ov_q.publish(100, TrayIconState::Talking));
+    assert!(ov_q.publish(100, TrayIconState::Idle));
+    assert_eq!(
+        ov_q.take_next(),
+        Some(TaskbarOverlayState {
+            hwnd: 100,
+            mode: TrayIconState::Idle,
+            generation: 0,
+        })
+    );
+    assert_eq!(ov_q.take_next(), None);
+}

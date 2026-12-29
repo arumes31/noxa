@@ -318,6 +318,13 @@ pub trait HotkeyBackend: Send + Sync {
         spec: &HotkeySpec,
         on_press: HotkeyPressCallback,
     ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String>;
+
+    /// Optional layout-aware single-character key scan (`VkKeyScanExW` on
+    /// Windows). Returns the packed `(shift_state << 8) | vk` word, or `None`
+    /// when unavailable or unmapped.
+    fn scan_character(&self, _ch: char) -> Option<u16> {
+        None
+    }
 }
 
 /// Default portable backend reporting passive hotkeys unavailable and returning
@@ -438,6 +445,12 @@ impl HotkeyManager {
         }
     }
 
+    fn parse_spec(&self, spec: &str, windows_keys: bool) -> Result<HotkeySpec, String> {
+        parse_hotkey_spec_with_char_scanner(spec, windows_keys, |ch| {
+            self.backend.scan_character(ch)
+        })
+    }
+
     /// Validates and updates one action in `settings`, then rebinds it.
     pub fn set_hotkey(
         self: &Arc<Self>,
@@ -455,12 +468,7 @@ impl HotkeyManager {
             .unwrap_or_else(|e| e.into_inner())
             .windows_keys;
         if !spec.is_empty() {
-            let parsed = if windows_keys {
-                parse_hotkey_spec_windows(spec)
-            } else {
-                parse_hotkey_spec_posix(spec)
-            };
-            parsed.map(|_| ())?;
+            self.parse_spec(spec, windows_keys).map(|_| ())?;
         }
         match action {
             "ptt" => settings.hotkey_ptt = spec.to_string(),
@@ -495,12 +503,9 @@ impl HotkeyManager {
             if s.is_empty() {
                 return Ok(());
             }
-            let res = if windows_keys {
-                parse_hotkey_spec_windows(s)
-            } else {
-                parse_hotkey_spec_posix(s)
-            };
-            res.map(|_| ()).map_err(|e| format!("{label}: {e}"))
+            self.parse_spec(s, windows_keys)
+                .map(|_| ())
+                .map_err(|e| format!("{label}: {e}"))
         };
         check("ptt", ptt_spec)?;
         check("mute", mute_spec)?;
@@ -561,12 +566,7 @@ impl HotkeyManager {
             return;
         }
 
-        let parsed = if windows_keys {
-            parse_hotkey_spec_windows(spec)
-        } else {
-            parse_hotkey_spec_posix(spec)
-        };
-        let parsed = match parsed {
+        let parsed = match self.parse_spec(spec, windows_keys) {
             Ok(s) => s,
             Err(err) => {
                 warn!(action, spec, error = %err, "invalid hotkey spec");

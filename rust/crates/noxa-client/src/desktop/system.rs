@@ -23,7 +23,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -394,17 +394,23 @@ where
             // Drop local sender holder before spawning/waiting so a panicking
             // tray worker disconnects `ready_rx` instead of deadlocking startup.
             drop(ready_tx_shared);
-            struct UnwindSignalGuard(Arc<dyn Fn() + Send + Sync>);
+            struct UnwindSignalGuard {
+                signal_ready: Arc<dyn Fn() + Send + Sync>,
+                done_tx: std::sync::mpsc::Sender<()>,
+            }
             impl Drop for UnwindSignalGuard {
                 fn drop(&mut self) {
-                    (self.0)();
+                    (self.signal_ready)();
+                    let _ = self.done_tx.send(());
                 }
             }
             let done_tx = done_tx.clone();
             std::thread::spawn(move || {
-                let _guard = UnwindSignalGuard(Arc::clone(&signal_ready));
+                let _guard = UnwindSignalGuard {
+                    signal_ready: Arc::clone(&signal_ready),
+                    done_tx,
+                };
                 tray_fn(signal_ready);
-                let _ = done_tx.send(());
             });
             let _ = ready_rx.recv();
         });
@@ -628,6 +634,45 @@ struct DisplayCapturePowerCore {
     inner: Mutex<DisplayCapturePowerInner>,
 }
 
+fn default_power_scheduler() -> PowerScheduleFn {
+    Arc::new(|delay: Duration, callback: Box<dyn FnOnce() + Send>| {
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("noxa-power-lease".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = Instant::now() + delay;
+                while !*cancelled {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (guard, timeout) = cvar
+                        .wait_timeout(cancelled, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    cancelled = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                if *cancelled {
+                    return;
+                }
+                drop(cancelled);
+                callback();
+            });
+        Box::new(move || {
+            let (lock, cvar) = &*state;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        })
+    })
+}
+
 /// Lease-counted display/system keep-awake manager with power-transition
 /// invalidation, bounded lease count (16), deadline scheduling, and
 /// priority-boost linkage.
@@ -637,11 +682,7 @@ pub struct DisplayCapturePower {
 
 impl Drop for DisplayCapturePower {
     fn drop(&mut self) {
-        let mut guard = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.timer_epoch = guard.timer_epoch.wrapping_add(1);
-        if let Some(cancel) = guard.cancel_timer.take() {
-            cancel();
-        }
+        let _ = self.shutdown();
     }
 }
 
@@ -655,7 +696,7 @@ impl DisplayCapturePower {
         now: ClockFn,
         boost: Option<BoostHookFn>,
     ) -> Self {
-        Self::with_scheduler(backend, now, boost, None)
+        Self::with_scheduler(backend, now, boost, Some(default_power_scheduler()))
     }
 
     pub fn with_scheduler(
