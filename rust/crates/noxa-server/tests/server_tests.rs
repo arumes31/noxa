@@ -2515,7 +2515,7 @@ async fn coderabbit_wave6a_regressions_udp_resume_disconnect_cancel_and_authz() 
 #[tokio::test]
 async fn tls13_cipher_suite_curve_and_alpn_parity() {
     use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_rustls::TlsAcceptor;
 
     // 1. Verify noxa_tlscert::provider() exposes Go's exact KX groups in order
@@ -2590,20 +2590,51 @@ async fn tls13_cipher_suite_curve_and_alpn_parity() {
         .write_all(&client_hello)
         .await
         .expect("write tls12 ClientHello");
-    let _ = raw_cli.shutdown().await;
-    let (listener, tls12_res) = accept_tls12.await.expect("join tls12 accept");
+    let mut alert = [0u8; 7];
+    tokio::time::timeout(Duration::from_secs(5), raw_cli.read_exact(&mut alert))
+        .await
+        .expect("timed out reading TLS alert")
+        .expect("read TLS alert record");
+    assert_eq!(
+        alert[0], 0x15,
+        "server must reply with TLS Alert record, not ServerHello"
+    );
+    assert_eq!(alert[5], 0x02, "TLS alert level must be fatal (0x02)");
     assert!(
-        tls12_res.is_err(),
-        "TLS 1.3-only server must refuse TLS 1.2 ClientHello"
+        matches!(alert[6], 0x46 | 0x28),
+        "TLS alert description must be protocol_version (0x46) or handshake_failure (0x28), got 0x{:02x}",
+        alert[6]
+    );
+    drop(raw_cli);
+    let (listener, tls12_res) = accept_tls12.await.expect("join tls12 accept");
+    let tls12_err = tls12_res.expect_err("TLS 1.3-only server must refuse TLS 1.2 ClientHello");
+    assert_ne!(
+        tls12_err.kind(),
+        std::io::ErrorKind::UnexpectedEof,
+        "refusal must be a protocol rejection, not EOF"
+    );
+    assert!(
+        matches!(
+            tls12_err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::PeerIncompatible(_))
+        ),
+        "expected rustls::Error::PeerIncompatible, got: {tls12_err:?}"
     );
 
-    // 4. Verify live loopback TLS 1.3 handshake negotiates TLSv1_3 + empty ALPN.
+    // 4. Verify live loopback TLS 1.3 handshake negotiates TLSv1_3 + X25519MLKEM768 + empty ALPN.
     let accept_tls13 = tokio::spawn(async move {
         let (sock, _) = listener.accept().await.expect("accept tls13");
         let stream = acceptor.accept(sock).await.expect("server tls13 accept");
         let (_, conn) = stream.get_ref();
         assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
         assert!(conn.alpn_protocol().is_none());
+        assert_eq!(
+            conn.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(NamedGroup::X25519MLKEM768),
+            "must negotiate hybrid PQ X25519MLKEM768 when both peers support it"
+        );
         let suite = conn
             .negotiated_cipher_suite()
             .expect("negotiated cipher suite")

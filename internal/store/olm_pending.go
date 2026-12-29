@@ -64,7 +64,8 @@ const closeEndedDeviceDeliveries = `UPDATE olm_deliveries d SET state='received'
 // epoch was replaced by a reset more than OlmAbandonedEpochGrace ago, or they
 // are group copies WithOlmDeliveries never hands out again (the account is no
 // accepted member of the conversation, or joined after the copy's epoch). It
-// returns the number of copies closed.
+// also releases any admitted olm_directory_keys whose session's initial
+// delivery is in the closed batch, and returns the number of copies closed.
 func (s *Store) ExpireAbandonedOlmDeliveries(ctx context.Context) (int64, error) {
 	// A conversation ID not in the form uuid::text prints is left alone: it
 	// could still match a member row once cast, as delivery does.

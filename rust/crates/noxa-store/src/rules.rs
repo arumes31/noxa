@@ -10,20 +10,20 @@ impl Store {
     /// Returns the rules hash accepted by `user_id`, or `None` if the user has
     /// never accepted any wording.
     pub async fn rules_accepted(&self, user_id: i64) -> Result<Option<String>, Error> {
-        let client = self.get_client("reading rules acceptance").await?;
+        let client = self.get_client("querying server_rules_acceptance").await?;
         let row = client
             .query_opt(
                 "SELECT rules_hash FROM server_rules_acceptance WHERE user_id = $1",
                 &[&user_id],
             )
             .await
-            .map_err(|e| Error::database("reading rules acceptance", e))?;
+            .map_err(|e| Error::database("querying server_rules_acceptance", e))?;
         Ok(row.map(|r| r.get::<_, String>(0)))
     }
 
     /// Records that `user_id` accepted `hash`, replacing any older wording.
     pub async fn accept_rules(&self, user_id: i64, hash: &str) -> Result<(), Error> {
-        let client = self.get_client("recording rules acceptance").await?;
+        let client = self.get_client("upserting server_rules_acceptance").await?;
         client
             .execute(
                 "INSERT INTO server_rules_acceptance (user_id, rules_hash, accepted_at) \
@@ -33,22 +33,22 @@ impl Store {
                 &[&user_id, &hash],
             )
             .await
-            .map_err(|e| Error::database("recording rules acceptance", e))?;
+            .map_err(|e| Error::database("upserting server_rules_acceptance", e))?;
         Ok(())
     }
 
     /// Returns how many users accepted `hash`.
     pub async fn count_rules_acceptance(&self, hash: &str) -> Result<usize, Error> {
-        let client = self.get_client("counting rules acceptance").await?;
+        let client = self.get_client("counting server_rules_acceptance").await?;
         let count: i64 = client
             .query_one(
                 "SELECT COUNT(*) FROM server_rules_acceptance WHERE rules_hash = $1",
                 &[&hash],
             )
             .await
-            .map_err(|e| Error::database("counting rules acceptance", e))?
+            .map_err(|e| Error::database("counting server_rules_acceptance", e))?
             .get(0);
-        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+        Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
     }
 }
 

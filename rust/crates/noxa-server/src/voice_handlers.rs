@@ -2687,7 +2687,7 @@ pub async fn handle_priority_speaker(
                 .await;
         }
     };
-    if server.deps.state.is_none() {
+    if server.deps.state.is_none() || server.deps.broadcast.is_none() {
         return server
             .send_error_for(
                 client,
@@ -2756,7 +2756,7 @@ pub async fn handle_screen_share(
                 .await;
         }
     };
-    if server.deps.state.is_none() {
+    if server.deps.state.is_none() || server.deps.broadcast.is_none() {
         return server
             .send_error_for(
                 client,
