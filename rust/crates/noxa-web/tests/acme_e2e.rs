@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ use time::OffsetDateTime;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use x509_parser::certification_request::X509CertificationRequest;
 use x509_parser::prelude::{FromDer as _, GeneralName, X509Certificate};
 
 struct StubControl;
@@ -163,6 +164,7 @@ struct MockCaState {
     order_seq: AtomicUsize,
     orders: Mutex<HashMap<usize, MockOrder>>,
     tls_alpn_validations: AtomicUsize,
+    fail_orders: AtomicBool,
     leaf_validity_days: i64,
 }
 
@@ -439,6 +441,13 @@ async fn handle_mock_ca(req: Request<Incoming>, state: Arc<MockCaState>) -> Resp
                 return state.problem(StatusCode::BAD_REQUEST, "unsupportedIdentifier", "need dns");
             }
             let id = state.order_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            if state.fail_orders.load(Ordering::Relaxed) {
+                return state.problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "serverInternal",
+                    "simulated CA failure for backoff test",
+                );
+            }
             let token = format!("tok-alpn-{id:04}-ABCDEF_012345");
             state.orders.lock().unwrap().insert(
                 id,
@@ -615,6 +624,31 @@ async fn handle_mock_ca(req: Request<Incoming>, state: Arc<MockCaState>) -> Resp
                 }
                 o.host.clone()
             };
+
+            let (_, parsed_csr) = match X509CertificationRequest::from_der(&csr_der) {
+                Ok(v) => v,
+                Err(e) => return state.problem(StatusCode::BAD_REQUEST, "badCSR", &e.to_string()),
+            };
+            for cn in parsed_csr
+                .certification_request_info
+                .subject
+                .iter_common_name()
+            {
+                let Ok(cn_str) = cn.as_str() else {
+                    return state.problem(
+                        StatusCode::BAD_REQUEST,
+                        "badCSR",
+                        "CSR CommonName is not valid UTF-8",
+                    );
+                };
+                if !cn_str.eq_ignore_ascii_case(&expected_host) {
+                    return state.problem(
+                        StatusCode::BAD_REQUEST,
+                        "badCSR",
+                        &format!("CSR CommonName {cn_str:?} does not match {expected_host:?}"),
+                    );
+                }
+            }
 
             let csr_der_ref = CertificateSigningRequestDer::from(csr_der.as_slice());
             let mut csr_params = match CertificateSigningRequestParams::from_der(&csr_der_ref) {
@@ -839,6 +873,7 @@ impl MockAcmeCa {
             order_seq: AtomicUsize::new(0),
             orders: Mutex::new(HashMap::new()),
             tls_alpn_validations: AtomicUsize::new(0),
+            fail_orders: AtomicBool::new(false),
             leaf_validity_days,
         });
 
@@ -1092,11 +1127,30 @@ async fn acme_full_lifecycle_issue_singleflight_cache_reload_and_sni_enforcement
     );
     assert_eq!(ca.state.order_seq.load(Ordering::Relaxed), 1);
 
-    // Stale acme-tls/1 probe after challenge completion must be rejected (challenge cert removed).
+    // Stale acme-tls/1 probe after challenge completion must fail at the TLS handshake itself
+    // (proving both that the challenge cert was removed and that production leaf certs are never
+    // served on acme-tls/1).
+    let completed_token = ca
+        .state
+        .orders
+        .lock()
+        .unwrap()
+        .get(&1)
+        .unwrap()
+        .token
+        .clone();
+    let completed_thumbprint = ca.state.account_thumbprint.lock().unwrap().clone().unwrap();
+    let stale_err = validate_tls_alpn_01(
+        web_addr,
+        "chat.example.test",
+        &completed_token,
+        &completed_thumbprint,
+    )
+    .await
+    .unwrap_err();
     assert!(
-        validate_tls_alpn_01(web_addr, "chat.example.test", "bogus", "bogus")
-            .await
-            .is_err()
+        stale_err.contains("acme-tls/1 handshake failed"),
+        "expected TLS handshake failure after challenge removal, got: {stale_err}"
     );
 
     srv.shutdown(Duration::from_secs(3)).await.unwrap();
@@ -1187,6 +1241,151 @@ async fn acme_auto_renews_near_expiry_cached_certificate() {
     // Confirm renewed certificate was persisted to DirCache.
     let persisted = cache.get("chat.example.test").unwrap().unwrap();
     assert_ne!(persisted.as_slice(), near_expiry_bundle.as_slice());
+
+    srv.shutdown(Duration::from_secs(3)).await.unwrap();
+    srv_task.await.unwrap().unwrap();
+    ca.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn acme_mock_ca_rejects_rcgen_default_common_name_in_csr() {
+    let ca = MockAcmeCa::start(false, 90).await;
+
+    // Seed an account and ready order directly in the mock CA state.
+    let acct_rng = aws_lc_rs::rand::SystemRandom::new();
+    let acct_doc = aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &acct_rng,
+    )
+    .unwrap();
+    let acct_kp = aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        acct_doc.as_ref(),
+    )
+    .unwrap();
+    use aws_lc_rs::signature::KeyPair as _;
+    *ca.state.account_pubkey.lock().unwrap() = Some(acct_kp.public_key().as_ref().to_vec());
+    ca.state.orders.lock().unwrap().insert(
+        1,
+        MockOrder {
+            host: "chat.example.test".to_owned(),
+            token: "tok-1".to_owned(),
+            authz_status: "valid".to_owned(),
+            chall_status: "valid".to_owned(),
+            order_status: "ready".to_owned(),
+            cert_pem: None,
+        },
+    );
+
+    // Build a CSR WITHOUT clearing rcgen's default CN ("rcgen self signed cert").
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let bad_csr_params = CertificateParams::new(vec!["chat.example.test".to_owned()]).unwrap();
+    let bad_csr = bad_csr_params.serialize_request(&leaf_key).unwrap();
+    let finalize_url = format!("{}/finalize/1", ca.state.base_url);
+    let nonce = ca.state.issue_nonce();
+    let protected_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "alg": "ES256",
+            "kid": format!("{}/acct/1", ca.state.base_url),
+            "nonce": nonce,
+            "url": finalize_url,
+        })
+        .to_string(),
+    );
+    let payload_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "csr": URL_SAFE_NO_PAD.encode(bad_csr.der().as_ref()),
+        })
+        .to_string(),
+    );
+    let signing_input = format!("{protected_b64}.{payload_b64}");
+    let sig = acct_kp.sign(&acct_rng, signing_input.as_bytes()).unwrap();
+    let jws_body = serde_json::json!({
+        "protected": protected_b64,
+        "payload": payload_b64,
+        "signature": URL_SAFE_NO_PAD.encode(sig.as_ref()),
+    })
+    .to_string();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.state.ca_cert_der.clone()).unwrap();
+    let tls_cfg = ClientConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let parsed_base = url::Url::parse(&ca.state.base_url).unwrap();
+    let port = parsed_base.port().unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let tls_stream = connector
+        .connect(ServerName::try_from("127.0.0.1".to_owned()).unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls_stream))
+        .await
+        .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/finalize/1")
+        .header(HOST, format!("127.0.0.1:{port}"))
+        .header(CONTENT_TYPE, "application/jose+json")
+        .body(Full::new(Bytes::from(jws_body)))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
+    conn_task.abort();
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body_text = String::from_utf8_lossy(&resp_body);
+    assert!(
+        body_text.contains("badCSR") && body_text.contains("rcgen self signed cert"),
+        "expected badCSR rejecting rcgen default CN, got: {body_text}"
+    );
+
+    ca.shutdown();
+}
+
+#[tokio::test]
+async fn acme_per_host_failure_backoff_prevents_order_storm() {
+    let (root, app_dir, cache_dir) = temp_test_dirs("backoff");
+    let ca = MockAcmeCa::start(false, 90).await;
+    ca.state.fail_orders.store(true, Ordering::Relaxed);
+
+    let cfg = acme_web_config(&app_dir, &cache_dir);
+    let mut opts = ca.acme_options(Duration::from_secs(3600));
+    opts.renewal_retry_backoff = Duration::from_secs(10);
+
+    let srv = Arc::new(
+        Server::new_with_acme_options(cfg, "noXa ACME Backoff", Some(Arc::new(StubControl)), opts)
+            .unwrap(),
+    );
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let bg = Arc::clone(&srv);
+    let srv_task = tokio::spawn(async move { bg.start_notifying(Some(addr_tx)).await });
+    let web_addr = addr_rx.await.unwrap();
+    ca.set_target_web_addr(web_addr);
+
+    let ca_der = ca.state.ca_cert_der.clone();
+    // Fire 5 sequential HTTPS handshakes against a failing CA: only the first
+    // should create an ACME order; subsequent handshakes must hit failure backoff.
+    for _ in 0..5 {
+        assert!(
+            https_get_info(web_addr, "chat.example.test", ca_der.clone())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        ca.state.order_seq.load(Ordering::Relaxed),
+        1,
+        "failure backoff must prevent repeated CA orders during cooldown"
+    );
 
     srv.shutdown(Duration::from_secs(3)).await.unwrap();
     srv_task.await.unwrap().unwrap();

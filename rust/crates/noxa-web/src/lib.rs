@@ -44,7 +44,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 
 pub use acme::{
@@ -66,6 +66,7 @@ pub const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_HEADER_BYTES: usize = 1 << 16;
 pub const MAX_REQUEST_BODY_BYTES: usize = 256 << 10;
 pub const MAX_STATIC_ASSET_BYTES: usize = 64 << 20;
+const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 256;
 
 /// Mirrors `netproto`'s type + length prefix.
 pub const FRAME_HEADER_SIZE: usize = 8;
@@ -150,7 +151,8 @@ struct CustomRoute {
 enum ServerTls {
     Static(Arc<ServerConfig>),
     Acme {
-        config: Arc<ServerConfig>,
+        http_config: Arc<ServerConfig>,
+        challenge_config: Arc<ServerConfig>,
         manager: Arc<AcmeManager>,
     },
 }
@@ -373,6 +375,7 @@ impl Server {
             Some(ServerTls::Static(cfg)) => Some(TlsAcceptor::from(Arc::clone(cfg))),
             _ => None,
         };
+        let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
         let graceful = GracefulShutdown::new();
         let mut shutdown_rx = self.shutdown_rx.clone();
 
@@ -387,6 +390,21 @@ impl Server {
                     tracing::warn!(error = %err, "web accept error");
                     continue;
                 }
+            };
+            let handshake_permit = if tls_mode.is_some() {
+                match Arc::clone(&handshake_sem).try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        tracing::debug!(
+                            peer = %peer_addr,
+                            "web TLS handshake concurrency limit reached; closing connection"
+                        );
+                        drop(stream);
+                        continue;
+                    }
+                }
+            } else {
+                None
             };
             let inner = Arc::clone(&self.inner);
             let tls_mode = tls_mode.clone();
@@ -403,6 +421,7 @@ impl Server {
                             .await
                         {
                             Ok(Ok(tls_stream)) => {
+                                drop(handshake_permit);
                                 serve_connection(
                                     tls_stream,
                                     peer_addr,
@@ -421,7 +440,14 @@ impl Server {
                             }
                         }
                     }
-                    Some(ServerTls::Acme { config, manager }) => {
+                    Some(ServerTls::Acme {
+                        http_config,
+                        challenge_config,
+                        manager,
+                    }) => {
+                        if *conn_shutdown.borrow() {
+                            return;
+                        }
                         let start = match tokio::time::timeout(
                             READ_HEADER_TIMEOUT,
                             LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream),
@@ -439,51 +465,79 @@ impl Server {
                             }
                         };
 
-                        let is_acme_challenge = acme::is_acme_tls_alpn(&start.client_hello());
-                        if !is_acme_challenge {
-                            let Some(sni) = start.client_hello().server_name().map(str::to_owned)
-                            else {
-                                tracing::debug!("web ACME TLS rejected connection without SNI");
-                                let _ = tokio::time::timeout(
-                                    READ_HEADER_TIMEOUT,
-                                    start.into_stream(config),
-                                )
-                                .await;
-                                return;
-                            };
-                            if let Err(err) = manager
-                                .ensure_cert_for_host(&sni, conn_shutdown.clone())
-                                .await
-                            {
-                                tracing::debug!(
-                                    sni = %sni,
-                                    error = %err,
-                                    "web ACME certificate acquisition failed"
-                                );
-                                let _ = tokio::time::timeout(
-                                    READ_HEADER_TIMEOUT,
-                                    start.into_stream(config),
-                                )
-                                .await;
-                                return;
-                            }
+                        if *conn_shutdown.borrow() {
+                            return;
                         }
 
-                        match tokio::time::timeout(READ_HEADER_TIMEOUT, start.into_stream(config))
+                        if acme::is_acme_tls_alpn(&start.client_hello()) {
+                            match tokio::time::timeout(
+                                READ_HEADER_TIMEOUT,
+                                start.into_stream(challenge_config),
+                            )
                             .await
-                        {
-                            Ok(Ok(mut tls_stream)) => {
-                                if is_acme_challenge
-                                    || tls_stream.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN)
-                                {
+                            {
+                                Ok(Ok(mut tls_stream)) => {
                                     // RFC 8737 §3: close immediately after acme-tls/1 handshake.
                                     let _ = tokio::time::timeout(
                                         READ_HEADER_TIMEOUT,
                                         tls_stream.shutdown(),
                                     )
                                     .await;
-                                    return;
                                 }
+                                Ok(Err(err)) => {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "web ACME tls-alpn-01 handshake failed"
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::debug!("web ACME tls-alpn-01 handshake timed out");
+                                }
+                            }
+                            return;
+                        }
+
+                        let Some(sni) = start.client_hello().server_name().map(str::to_owned)
+                        else {
+                            tracing::debug!("web ACME TLS rejected connection without SNI");
+                            let _ = tokio::time::timeout(
+                                READ_HEADER_TIMEOUT,
+                                start.into_stream(http_config),
+                            )
+                            .await;
+                            return;
+                        };
+                        if let Err(err) = manager
+                            .ensure_cert_for_host(&sni, conn_shutdown.clone())
+                            .await
+                        {
+                            if matches!(err, AcmeError::Cancelled) || *conn_shutdown.borrow() {
+                                return;
+                            }
+                            tracing::debug!(
+                                sni = %sni,
+                                error = %err,
+                                "web ACME certificate acquisition failed"
+                            );
+                            let _ = tokio::time::timeout(
+                                READ_HEADER_TIMEOUT,
+                                start.into_stream(http_config),
+                            )
+                            .await;
+                            return;
+                        }
+                        if *conn_shutdown.borrow() {
+                            return;
+                        }
+
+                        match tokio::time::timeout(
+                            READ_HEADER_TIMEOUT,
+                            start.into_stream(http_config),
+                        )
+                        .await
+                        {
+                            Ok(Ok(tls_stream)) => {
+                                drop(handshake_permit);
                                 serve_connection(
                                     tls_stream,
                                     peer_addr,
@@ -512,6 +566,9 @@ impl Server {
 
         if let Some(task) = renewal_task {
             let _ = task.await;
+        }
+        if let Some(ServerTls::Acme { manager, .. }) = &tls_mode {
+            manager.shutdown().await;
         }
         graceful.shutdown().await;
         let _ = self.drained_tx.send(true);
@@ -1719,10 +1776,17 @@ fn build_tls_config(
             )
             .map_err(|e| Error::Acme(e.to_string()))?,
         );
-        let config = manager
-            .tls_config()
+        let http_config = manager
+            .http_tls_config()
             .map_err(|e| Error::Acme(e.to_string()))?;
-        return Ok(Some(ServerTls::Acme { config, manager }));
+        let challenge_config = manager
+            .challenge_tls_config()
+            .map_err(|e| Error::Acme(e.to_string()))?;
+        return Ok(Some(ServerTls::Acme {
+            http_config,
+            challenge_config,
+            manager,
+        }));
     }
     Ok(None)
 }
