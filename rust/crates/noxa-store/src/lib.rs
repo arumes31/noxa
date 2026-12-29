@@ -52,6 +52,7 @@ mod role_members;
 mod role_process_lease;
 mod role_setup;
 mod roles;
+mod rules;
 mod runtime_schema;
 mod store;
 mod traffic;

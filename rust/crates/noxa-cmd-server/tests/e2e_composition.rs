@@ -10,6 +10,7 @@
 //! TLS 1.3 client handshake verifying auth and capability negotiation across
 //! all extensions, and asserts clean graceful shutdown.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,15 +32,15 @@ use noxa_health::Server as HealthServer;
 use noxa_metrics::{Metrics, Sink as MetricsSink};
 use noxa_netproto::{
     AUTHORIZATION_MODEL_ROLES_V1, AuthResponse, Authenticate, CAPABILITY_AUDIO_STATE,
-    CAPABILITY_LINK_PREVIEW, CAPABILITY_MEDIA_E2EE, MSG_AUTH_RESPONSE, MSG_AUTHENTICATE, decode,
-    encode,
+    CAPABILITY_LINK_PREVIEW, CAPABILITY_MEDIA_E2EE, MSG_AUTH_RESPONSE, MSG_AUTHENTICATE,
+    MediaLimits, decode, encode,
 };
 use noxa_server::{
     AuthBackend, BackendError, ChatContentExtension, CompositeExtensionDispatcher, Deps,
     FilesAssetsExtension, IncomingWebhookProcessor, MediaE2eeConfig, MediaExtension,
-    RoleAuthorityBackend, RolesAdminExtension, StaticRoleAuthority, TcpServer,
-    WebRtcMediaVoiceBackend, WebRtcVoiceBackend, read_frame_limit_async, refresh_role_publishers,
-    write_frame_async,
+    RoleAuthorityBackend, RolesAdminExtension, ServerSettingsStore, StaticRoleAuthority, TcpServer,
+    WebRtcMediaVoiceBackend, WebRtcVoiceBackend, load_persisted_server_config,
+    read_frame_limit_async, refresh_role_publishers, write_frame_async,
 };
 use noxa_state::{Channel as StateChannel, Manager as StateManager};
 use noxa_webrtc::{
@@ -58,6 +59,45 @@ use noxa_cmd_server::adapters::{
     register_diagnostic_endpoints,
 };
 use noxa_cmd_server::{register_event_bus_metrics, register_pprof_endpoints};
+
+struct PersistedLimitsSettings(HashMap<String, String>);
+
+#[async_trait]
+impl ServerSettingsStore for PersistedLimitsSettings {
+    async fn get_plain_server_settings(
+        &self,
+        keys: &[&str],
+    ) -> Result<HashMap<String, String>, BackendError> {
+        let mut out = HashMap::new();
+        for &k in keys {
+            if let Some(v) = self.0.get(k) {
+                out.insert(k.to_owned(), v.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn set_server_settings(
+        &self,
+        _values: &HashMap<String, String>,
+        _key_id: u32,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn get_server_setting(&self, key: &str) -> Result<(String, u32), BackendError> {
+        Ok((self.0.get(key).cloned().unwrap_or_default(), 0))
+    }
+
+    async fn set_server_setting(
+        &self,
+        _key: &str,
+        _value: &str,
+        _key_id: u32,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
 
 struct GuestAuthBackend;
 
@@ -254,15 +294,56 @@ async fn test_end_to_end_composed_server_tls13_extensions_and_health() {
         })));
     }
 
+    let mut cfg = Config::default();
+    cfg.allow_anonymous = true;
+    cfg.dev_mode = true;
+    cfg.tls_enabled = true;
+    cfg.max_clients = 128;
+    cfg.client_timeout_seconds = 60;
+    cfg.tcp_addr = "127.0.0.1:0".to_owned();
+    cfg.file_root = file_root.to_string_lossy().into_owned();
+
+    // Load persisted non-zero media limits before constructing WebRTC/TcpServer,
+    // matching run.rs boot sequence so AuthResponse.media_limits reports real limits.
+    let expected_limits = MediaLimits {
+        video_max_bitrate: 2_500_000,
+        video_max_width: 1920,
+        video_max_height: 1080,
+    };
+    let persisted_settings = PersistedLimitsSettings(HashMap::from([
+        (
+            "video_max_bitrate".to_owned(),
+            expected_limits.video_max_bitrate.to_string(),
+        ),
+        (
+            "video_max_width".to_owned(),
+            expected_limits.video_max_width.to_string(),
+        ),
+        (
+            "video_max_height".to_owned(),
+            expected_limits.video_max_height.to_string(),
+        ),
+    ]));
+    load_persisted_server_config(&mut cfg, &persisted_settings)
+        .await
+        .expect("load persisted media limits");
+
+    let video_bounds = VideoBounds {
+        width: i32::try_from(cfg.video_max_width).unwrap(),
+        height: i32::try_from(cfg.video_max_height).unwrap(),
+    };
     let engine = WebRtcEngine::new_with_media_policy(
         &[],
         false,
         NetworkConfig::default(),
-        VideoBounds::default(),
+        video_bounds,
         MediaPolicy { e2ee: true },
     )
     .expect("webrtc engine");
     let router = WebRtcRouter::new();
+    router
+        .set_video_limits(cfg.video_max_bitrate, video_bounds)
+        .expect("set video limits");
     let voice = WebRtcVoice::new(Arc::clone(&engine), Arc::clone(&router));
 
     // 3. Compose ALL 4 `noxa-server` extensions sharing `Arc<ConversationFileAccess>`.
@@ -306,15 +387,6 @@ async fn test_end_to_end_composed_server_tls13_extensions_and_health() {
             Capability::SEND_MESSAGES,
         ],
     ));
-
-    let mut cfg = Config::default();
-    cfg.allow_anonymous = true;
-    cfg.dev_mode = true;
-    cfg.tls_enabled = true;
-    cfg.max_clients = 128;
-    cfg.client_timeout_seconds = 60;
-    cfg.tcp_addr = "127.0.0.1:0".to_owned();
-    cfg.file_root = file_root.to_string_lossy().into_owned();
 
     let tcp_server = TcpServer::new(
         cfg,
@@ -509,6 +581,12 @@ async fn test_end_to_end_composed_server_tls13_extensions_and_health() {
     let auth_resp: AuthResponse = decode(Some(&resp_frame)).expect("decode AuthResponse");
     assert!(auth_resp.ok, "guest auth failed: {}", auth_resp.reason);
     assert_eq!(auth_resp.authorization_model, AUTHORIZATION_MODEL_ROLES_V1);
+    assert_eq!(
+        auth_resp.media_limits,
+        Some(expected_limits),
+        "AuthResponse.media_limits must carry configured non-zero limits from boot"
+    );
+    assert_eq!(auth_resp.media_limits_revision, 0);
     assert!(
         auth_resp
             .capabilities

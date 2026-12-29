@@ -201,28 +201,7 @@ impl PgRulesStore {
 
 impl Settings for PgRulesStore {
     async fn get_server_setting(&self, key: &str) -> Result<(String, u32), noxa_rules::StoreError> {
-        let client = self
-            .store
-            .pool()
-            .get()
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?;
-        let row = client
-            .query_opt(
-                "SELECT value, key_id FROM server_settings WHERE key = $1",
-                &[&key],
-            )
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?;
-        match row {
-            None => Ok((String::new(), 0)),
-            Some(r) => {
-                let value: String = r.get(0);
-                let key_id_i64: i64 = r.get(1);
-                let key_id = u32::try_from(key_id_i64.max(0)).unwrap_or(0);
-                Ok((value, key_id))
-            }
-        }
+        Settings::get_server_setting(self.store.as_ref(), key).await
     }
 
     async fn set_server_setting(
@@ -231,78 +210,21 @@ impl Settings for PgRulesStore {
         value: &str,
         key_id: u32,
     ) -> Result<(), noxa_rules::StoreError> {
-        let client = self
-            .store
-            .pool()
-            .get()
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?;
-        let key_id_i64 = i64::from(key_id);
-        client
-            .execute(
-                "INSERT INTO server_settings (key, value, key_id) VALUES ($1, $2, $3) \
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, key_id = EXCLUDED.key_id",
-                &[&key, &value, &key_id_i64],
-            )
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?;
-        Ok(())
+        Settings::set_server_setting(self.store.as_ref(), key, value, key_id).await
     }
 }
 
 impl Acceptance for PgRulesStore {
     async fn accepted(&self, user_id: i64) -> Result<Option<String>, noxa_rules::StoreError> {
-        let client = self
-            .store
-            .pool()
-            .get()
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?;
-        let row = client
-            .query_opt(
-                "SELECT rules_hash FROM server_rules_acceptance WHERE user_id = $1",
-                &[&user_id],
-            )
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?;
-        Ok(row.map(|r| r.get::<_, String>(0)))
+        Acceptance::accepted(self.store.as_ref(), user_id).await
     }
 
     async fn accept(&self, user_id: i64, hash: &str) -> Result<(), noxa_rules::StoreError> {
-        let client = self
-            .store
-            .pool()
-            .get()
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?;
-        client
-            .execute(
-                "INSERT INTO server_rules_acceptance (user_id, rules_hash, accepted_at) \
-                 VALUES ($1, $2, NOW()) \
-                 ON CONFLICT (user_id) DO UPDATE SET rules_hash = EXCLUDED.rules_hash, accepted_at = NOW()",
-                &[&user_id, &hash],
-            )
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?;
-        Ok(())
+        Acceptance::accept(self.store.as_ref(), user_id, hash).await
     }
 
     async fn count(&self, hash: &str) -> Result<usize, noxa_rules::StoreError> {
-        let client = self
-            .store
-            .pool()
-            .get()
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?;
-        let n: i64 = client
-            .query_one(
-                "SELECT COUNT(*) FROM server_rules_acceptance WHERE rules_hash = $1",
-                &[&hash],
-            )
-            .await
-            .map_err(|e| -> noxa_rules::StoreError { Box::new(e) })?
-            .get(0);
-        Ok(usize::try_from(n.max(0)).unwrap_or(0))
+        Acceptance::count(self.store.as_ref(), hash).await
     }
 }
 

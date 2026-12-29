@@ -2511,3 +2511,271 @@ async fn coderabbit_wave6a_regressions_udp_resume_disconnect_cancel_and_authz() 
         "repeat on_disconnect must not revoke a parked resume token"
     );
 }
+
+#[tokio::test]
+async fn tls13_cipher_suite_curve_and_alpn_parity() {
+    use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
+    use tokio::io::AsyncWriteExt as _;
+    use tokio_rustls::TlsAcceptor;
+
+    // 1. Verify noxa_tlscert::provider() exposes Go's exact KX groups in order
+    //    and the 3 standard RFC 8446 TLS 1.3 cipher suites.
+    let provider = tls_provider();
+    let kx_names: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+    assert_eq!(
+        kx_names,
+        vec![
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+        ],
+        "KX groups must match Go tlscert.CurvePreferences() order"
+    );
+    let tls13_suites: Vec<CipherSuite> = provider
+        .cipher_suites
+        .iter()
+        .filter(|s| s.version() == &rustls::version::TLS13)
+        .map(|s| s.suite())
+        .collect();
+    assert_eq!(
+        tls13_suites,
+        vec![
+            CipherSuite::TLS13_AES_256_GCM_SHA384,
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ],
+        "TLS 1.3 cipher suites must match RFC 8446 standard suites"
+    );
+
+    // 2. Verify build_tls13_server_config has empty ALPN on TCP (QUIC-only ALPN).
+    let tmp = std::env::temp_dir().join(format!("noxa-server-tls13-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (cert, _fp) = ensure_tls_cert(&tmp, None, None, &["localhost"]).expect("tls cert");
+    let cert_chain = cert.chain.clone();
+    let server_cfg =
+        noxa_server::build_tls13_server_config(&cert).expect("build_tls13_server_config");
+    assert!(
+        server_cfg.alpn_protocols.is_empty(),
+        "TCP TLS config must advertise empty ALPN (noxa-control-v1 is QUIC-only)"
+    );
+
+    let acceptor = TlsAcceptor::from(Arc::clone(&server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    // 3. Verify TLS 1.2-only ClientHello (no supported_versions extension) is refused.
+    let accept_tls12 = {
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept tls12");
+            let res = acceptor.accept(sock).await;
+            (listener, res)
+        })
+    };
+    let mut raw_cli = TcpStream::connect(addr).await.expect("connect tls12");
+    let mut client_hello = Vec::with_capacity(54);
+    // TLS record header: Handshake (0x16), record version TLS 1.0 (0x03, 0x01), length 49 (0x0031)
+    client_hello.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x31]);
+    // Handshake header: ClientHello (0x01), length 45 (0x00002d)
+    client_hello.extend_from_slice(&[0x01, 0x00, 0x00, 0x2d]);
+    // ClientHello body: legacy_version TLS 1.2 (0x03, 0x03), 32-byte random, empty session_id,
+    // 2 TLS 1.2 ECDHE suites, null compression, empty extensions (no supported_versions).
+    client_hello.extend_from_slice(&[0x03, 0x03]);
+    client_hello.extend_from_slice(&[0x42; 32]);
+    client_hello.push(0x00);
+    client_hello.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2b, 0xc0, 0x2f]);
+    client_hello.extend_from_slice(&[0x01, 0x00]);
+    client_hello.extend_from_slice(&[0x00, 0x00]);
+    raw_cli
+        .write_all(&client_hello)
+        .await
+        .expect("write tls12 ClientHello");
+    let _ = raw_cli.shutdown().await;
+    let (listener, tls12_res) = accept_tls12.await.expect("join tls12 accept");
+    assert!(
+        tls12_res.is_err(),
+        "TLS 1.3-only server must refuse TLS 1.2 ClientHello"
+    );
+
+    // 4. Verify live loopback TLS 1.3 handshake negotiates TLSv1_3 + empty ALPN.
+    let accept_tls13 = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.expect("accept tls13");
+        let stream = acceptor.accept(sock).await.expect("server tls13 accept");
+        let (_, conn) = stream.get_ref();
+        assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        assert!(conn.alpn_protocol().is_none());
+        let suite = conn
+            .negotiated_cipher_suite()
+            .expect("negotiated cipher suite")
+            .suite();
+        assert!(
+            matches!(
+                suite,
+                CipherSuite::TLS13_AES_256_GCM_SHA384
+                    | CipherSuite::TLS13_AES_128_GCM_SHA256
+                    | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+            ),
+            "unexpected negotiated TLS 1.3 suite: {suite:?}"
+        );
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_chain[0].clone()).expect("add leaf root");
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+    let tcp = TcpStream::connect(addr).await.expect("connect tls13");
+    let tls_stream = connector
+        .connect(
+            rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+            tcp,
+        )
+        .await
+        .expect("client tls13 handshake");
+    let (_, cli_conn) = tls_stream.get_ref();
+    assert_eq!(cli_conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+    assert!(cli_conn.alpn_protocol().is_none());
+    accept_tls13.await.expect("join tls13 accept");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn screen_share_routes_through_extension_dispatcher_before_builtin_fallback() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use noxa_netproto::{
+        MSG_MEDIA_CONTROL_SAVED, MSG_SCREEN_SHARE, MediaControlSaved, ScreenShare,
+    };
+    use noxa_server::{DispatchError, ExtensionDispatcher, MediaExtension};
+
+    struct SpyMediaDispatcher {
+        inner: Arc<MediaExtension>,
+        screen_share_calls: AtomicUsize,
+        delegate: bool,
+    }
+
+    #[async_trait]
+    impl ExtensionDispatcher for SpyMediaDispatcher {
+        async fn dispatch(
+            &self,
+            server: &TcpServer,
+            client: &Arc<Client>,
+            msg_type: MessageType,
+            frame: &Frame,
+        ) -> Result<bool, DispatchError> {
+            if msg_type == MSG_SCREEN_SHARE {
+                self.screen_share_calls.fetch_add(1, Ordering::SeqCst);
+                if !self.delegate {
+                    return Ok(false);
+                }
+            }
+            self.inner.dispatch(server, client, msg_type, frame).await
+        }
+    }
+
+    let make_case = |delegate: bool| {
+        let sm = Arc::new(StateManager::new());
+        sm.add_channel(Channel {
+            channel_id: 1,
+            name: "Lobby".to_owned(),
+            ..Default::default()
+        });
+        let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+        let media_ext = MediaExtension::builder().build();
+        let spy = Arc::new(SpyMediaDispatcher {
+            inner: media_ext,
+            screen_share_calls: AtomicUsize::new(0),
+            delegate,
+        });
+        let authority = Arc::new(StaticRoleAuthority::new(RolePolicy {
+            revision: 1,
+            owner_id: 1,
+            everyone_id: 1,
+            roles: vec![Role {
+                id: 1,
+                name: "@everyone".to_owned(),
+                permissions: vec![
+                    Capability::VIEW_CHANNEL,
+                    Capability::CONNECT,
+                    Capability::SHARE_SCREEN,
+                ],
+                ..Default::default()
+            }],
+            channels: vec![ChannelPolicy {
+                channel_id: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let srv = TcpServer::new(
+            Config::default(),
+            Deps {
+                state: Some(Arc::clone(&sm)),
+                broadcast: Some(bc),
+                authority: Some(authority),
+                extension_dispatcher: Some(Arc::clone(&spy) as Arc<dyn ExtensionDispatcher>),
+                ..Deps::default()
+            },
+        );
+        let (cli_rd, srv_wr) = duplex(65536);
+        let client = Client::new(
+            "c-ss".to_owned(),
+            "127.0.0.1:4100".to_owned(),
+            false,
+            String::new(),
+            "tcp",
+            Some(Box::new(srv_wr)),
+        );
+        client.set_identity("uid-ss", "Sharer", 2, false);
+        sm.add_client(noxa_state::Client {
+            client_id: "c-ss".to_owned(),
+            user_id: 2,
+            unique_id: "uid-ss".to_owned(),
+            nickname: "Sharer".to_owned(),
+            channel_id: 1,
+            ..Default::default()
+        });
+        (srv, sm, spy, client, cli_rd)
+    };
+
+    // 1. With MediaExtension handling MSG_SCREEN_SHARE, extension dispatcher runs first.
+    let (srv, sm, spy, client, mut cli_rd) = make_case(true);
+    let ss_frame = encode(
+        MSG_SCREEN_SHARE,
+        &ScreenShare {
+            active: true,
+            max_height: 1080,
+            ack_requested: true,
+        },
+    )
+    .unwrap();
+    srv.dispatch(&client, &ss_frame)
+        .await
+        .expect("dispatch via MediaExtension");
+    assert_eq!(
+        spy.screen_share_calls.load(Ordering::SeqCst),
+        1,
+        "MSG_SCREEN_SHARE must be routed to extension_dispatcher first"
+    );
+    assert!(sm.get_client("c-ss").unwrap().sharing);
+    let ack_frame = recv_frame(&mut cli_rd).await;
+    assert_eq!(ack_frame.msg_type, MSG_MEDIA_CONTROL_SAVED.raw());
+    let ack: MediaControlSaved = decode(Some(&ack_frame)).unwrap();
+    assert_eq!(ack.operation, MSG_SCREEN_SHARE);
+    assert!(ack.active);
+    assert_eq!(ack.max_height, 1080);
+
+    // 2. When extension_dispatcher returns Ok(false), dispatch falls back to built-in handler.
+    let (srv2, sm2, spy2, client2, mut cli_rd2) = make_case(false);
+    srv2.dispatch(&client2, &ss_frame)
+        .await
+        .expect("fallback dispatch to built-in handle_screen_share");
+    assert_eq!(spy2.screen_share_calls.load(Ordering::SeqCst), 1);
+    assert!(sm2.get_client("c-ss").unwrap().sharing);
+    let ack_frame2 = recv_frame(&mut cli_rd2).await;
+    assert_eq!(ack_frame2.msg_type, MSG_MEDIA_CONTROL_SAVED.raw());
+}

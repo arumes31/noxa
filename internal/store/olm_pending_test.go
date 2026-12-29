@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"noxa/internal/e2ee/admission"
+	"noxa/internal/e2ee/olmdir"
 	"noxa/internal/e2ee/ratchet"
 )
 
@@ -412,5 +413,81 @@ func TestOlmControlBudgetsFitMaxChannelRekeys(t *testing.T) {
 	fullRekey := int64(recipients * admission.MaxControlEnvelopeBytes)
 	if OlmPendingSenderControlBytes < 4*fullRekey/3 || OlmPendingAccountControlBytes < 4*fullRekey/3 {
 		t.Fatalf("control budgets %d/%d below a worst-case rekey of %d", OlmPendingSenderControlBytes, OlmPendingAccountControlBytes, fullRekey)
+	}
+}
+
+// Expiring an abandoned initial delivery also releases its admitted directory
+// one-time key lifecycle from 'admitted' to 'received' so key closure proofs
+// stay consistent with delivery teardown (parity with Rust store).
+func TestOlmAbandonedDeliveriesReleasesAdmittedKey(t *testing.T) {
+	s := pollTestStore(t)
+	ctx := t.Context()
+	a, _, ba := olmFixture(t, s, "alice")
+	b, _, bb := olmFixture(t, s, "bob")
+	for _, v := range []olmdir.Bundle{ba, bb} {
+		if err := s.PublishOlmBundle(ctx, v.Principal, v.DeviceID, v.Server, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sa := OlmSource{ba.Server, a.Principal, a.DeviceID, a.Ed25519Public, 1, false}
+	sb := OlmSource{bb.Server, b.Principal, b.DeviceID, b.Ed25519Public, 1, false}
+	snap, err := s.OlmSnapshot(ctx, sa, "direct", "bob", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Unix() + 300
+	claim, err := s.ClaimOlmKey(ctx, sa.Principal, sa.Device, sb.Principal, sb.Device, "initial", until, sa.Server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := admission.Manifest{
+		Version: admission.Version, Server: sa.Server, Sender: sa.Principal, Device: sa.Device,
+		AccountEpoch: 1, AttemptID: "1", LogicalID: "message", Purpose: "chat",
+		Scope: "direct", Peer: "bob", Deadline: until, Rosters: snap.Rosters, Targets: snap.Targets,
+	}
+	parts, err := admission.Freeze(&m, []admission.Copy{{
+		Principal: sb.Principal, Device: sb.Device, AccountEpoch: 1,
+		SessionID: "session", ClaimID: "initial", Envelope: fixtureEnvelope(m, sb),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sendFixture(t, s, sa, m, parts); err != nil {
+		t.Fatal(err)
+	}
+
+	var before string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT lifecycle FROM olm_directory_keys WHERE device_id=$1 AND account_epoch=1 AND key_id=$2`,
+		sb.Device, claim.KeyID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if before != "admitted" {
+		t.Fatalf("directory key lifecycle before expiry = %q, want admitted", before)
+	}
+
+	// Retire bob's epoch 1 beyond OlmAbandonedEpochGrace so ExpireAbandonedOlmDeliveries sweeps it.
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO olm_account_history(device_id,account_epoch,identity,signing,key_highwater,retired_at) VALUES($1,1,'i','s',0,now()-$2::interval)`,
+		sb.Device, fmt.Sprintf("%d seconds", int(OlmAbandonedEpochGrace.Seconds())+60)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.ExpireAbandonedOlmDeliveries(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("ExpireAbandonedOlmDeliveries = (%d, %v), want (1, nil)", n, err)
+	}
+
+	var after string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT lifecycle FROM olm_directory_keys WHERE device_id=$1 AND account_epoch=1 AND key_id=$2`,
+		sb.Device, claim.KeyID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != "received" {
+		t.Fatalf("directory key lifecycle after expiry = %q, want received", after)
+	}
+	lifecycle, err := s.CloseOlmKeys(ctx, sb, []string{claim.KeyID})
+	if err != nil || len(lifecycle) != 1 || lifecycle[0].State != "received" {
+		t.Fatalf("CloseOlmKeys after abandoned expiry = (%+v, %v), want state=received", lifecycle, err)
 	}
 }

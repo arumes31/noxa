@@ -3408,3 +3408,107 @@ async fn olm_full_lifecycle_directory_admission_delivery_reset_retirement_retent
     store.close();
     drop_scratch_db(&admin, &dbname).await;
 }
+
+#[tokio::test]
+async fn rules_acceptance_sql_and_service_lifecycle() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_rules").await;
+    let store = Arc::new(
+        Store::new(&dsn, 4, 2, Duration::from_secs(60))
+            .await
+            .expect("open scratch store"),
+    );
+    store.ensure_fresh_install().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let alice_id = store
+        .register_user_with_default_role("uid-rules-alice", "rules_alice", "pw", "")
+        .await
+        .unwrap();
+    let bob_id = store
+        .register_user_with_default_role("uid-rules-bob", "rules_bob", "pw", "")
+        .await
+        .unwrap();
+
+    assert_eq!(store.rules_accepted(alice_id).await.unwrap(), None);
+    assert_eq!(store.count_rules_acceptance("unused").await.unwrap(), 0);
+
+    #[derive(Clone)]
+    struct ArcStore(Arc<Store>);
+    impl noxa_rules::Settings for ArcStore {
+        async fn get_server_setting(
+            &self,
+            key: &str,
+        ) -> Result<(String, u32), noxa_rules::StoreError> {
+            noxa_rules::Settings::get_server_setting(self.0.as_ref(), key).await
+        }
+        async fn set_server_setting(
+            &self,
+            key: &str,
+            value: &str,
+            key_id: u32,
+        ) -> Result<(), noxa_rules::StoreError> {
+            noxa_rules::Settings::set_server_setting(self.0.as_ref(), key, value, key_id).await
+        }
+    }
+    impl noxa_rules::Acceptance for ArcStore {
+        async fn accepted(&self, user_id: i64) -> Result<Option<String>, noxa_rules::StoreError> {
+            noxa_rules::Acceptance::accepted(self.0.as_ref(), user_id).await
+        }
+        async fn accept(&self, user_id: i64, hash: &str) -> Result<(), noxa_rules::StoreError> {
+            noxa_rules::Acceptance::accept(self.0.as_ref(), user_id, hash).await
+        }
+        async fn count(&self, hash: &str) -> Result<usize, noxa_rules::StoreError> {
+            noxa_rules::Acceptance::count(self.0.as_ref(), hash).await
+        }
+    }
+
+    let svc = noxa_rules::Service::new(ArcStore(Arc::clone(&store)), ArcStore(Arc::clone(&store)));
+    assert!(!svc.pending(alice_id).await.unwrap().pending);
+    assert_eq!(svc.accepted_count().await.unwrap(), 0);
+
+    let v1 = "Be respectful.";
+    let h1 = noxa_rules::hash(v1);
+    svc.set(v1).await.unwrap();
+
+    let p_alice = svc.pending(alice_id).await.unwrap();
+    assert!(p_alice.pending);
+    assert_eq!(p_alice.text, v1);
+    assert_eq!(p_alice.hash, h1);
+
+    assert!(matches!(
+        svc.accept(alice_id, "stale").await,
+        Err(noxa_rules::Error::Changed)
+    ));
+
+    svc.accept(alice_id, &h1).await.unwrap();
+    assert!(!svc.pending(alice_id).await.unwrap().pending);
+    assert!(svc.pending(bob_id).await.unwrap().pending);
+    assert_eq!(
+        store.rules_accepted(alice_id).await.unwrap(),
+        Some(h1.clone())
+    );
+    assert_eq!(store.count_rules_acceptance(&h1).await.unwrap(), 1);
+    assert_eq!(svc.inspect().await.unwrap(), (v1.to_owned(), h1.clone(), 1));
+
+    svc.accept(bob_id, &h1).await.unwrap();
+    assert_eq!(svc.accepted_count().await.unwrap(), 2);
+
+    let v2 = "Be respectful and kind.";
+    let h2 = noxa_rules::hash(v2);
+    svc.set(v2).await.unwrap();
+    assert!(svc.pending(alice_id).await.unwrap().pending);
+    assert_eq!(svc.accepted_count().await.unwrap(), 0);
+
+    svc.accept(alice_id, &h2).await.unwrap();
+    assert_eq!(
+        store.rules_accepted(alice_id).await.unwrap(),
+        Some(h2.clone())
+    );
+    assert_eq!(svc.accepted_count().await.unwrap(), 1);
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
