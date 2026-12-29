@@ -385,8 +385,8 @@ feature `deterministic-for-parity` outside a dev-dependency.
 - `noxa-rules`: `Settings` and `Acceptance` are async traits (`Send + Sync`,
   `&self`), and `Service` methods are async (`&self`); dropping a returned
   future cancels an in-flight operation on tokio where Go cancels a
-  `context.Context`. The SQL of the acceptance table waits for
-  `internal/store`.
+  `context.Context`. `noxa_store::Store` implements both traits natively
+  against `server_settings` and `server_rules_acceptance`.
 - `noxa-state`: `Client` has no `net.Conn` field (connection handles live
   in the transport layer), and timestamps (`last_spoke_at`, `connected_at`,
   `created_at`) are `Option<SystemTime>`. `list_clients`, `list_channels`,
@@ -1166,7 +1166,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
 | 0 | `internal/quicconn/` | 60 | C | todo |
 | 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only |
-| 0 | `internal/rules/` | 96 | C | part (102 lines): the SQL of the acceptance table waits for the store |
+| 0 | `internal/rules/` | 96 | C | golden (102 lines) |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |
 | 0 | `internal/speechnames/` | 505 | C | part (2556 lines): `NewEngine` with the voice of the server image (only there is the blended style checked) and `Open` wait for that image |
 | 0 | `internal/state/` | 855 | C | golden (69 lines) |

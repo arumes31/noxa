@@ -2794,6 +2794,7 @@ dependencies = [
  "noxa-gocompat-strconv",
  "noxa-netproto",
  "noxa-olmdir",
+ "noxa-rules",
  "noxa-safecast",
  "noxa-tlscert",
  "noxa-traffic",

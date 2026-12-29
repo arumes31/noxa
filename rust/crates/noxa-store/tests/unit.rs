@@ -323,3 +323,9 @@ fn checked_add_months_rejects_out_of_range_years_without_panicking() {
         .assume_utc();
     assert_eq!(checked_add_months(nov_9999, 1).unwrap(), max_month);
 }
+
+#[test]
+fn store_implements_noxa_rules_traits() {
+    fn assert_rules_store<T: noxa_rules::Settings + noxa_rules::Acceptance>() {}
+    assert_rules_store::<noxa_store::Store>();
+}

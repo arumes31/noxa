@@ -20,6 +20,7 @@ noxa-gocompat-json = { path = "../noxa-gocompat-json" }
 noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
 noxa-netproto = { path = "../noxa-netproto" }
 noxa-olmdir = { path = "../noxa-olmdir" }
+noxa-rules = { path = "../noxa-rules" }
 noxa-safecast = { path = "../noxa-safecast" }
 noxa-tlscert = { path = "../noxa-tlscert" }
 noxa-traffic = { path = "../noxa-traffic" }

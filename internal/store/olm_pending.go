@@ -64,7 +64,8 @@ const closeEndedDeviceDeliveries = `UPDATE olm_deliveries d SET state='received'
 // epoch was replaced by a reset more than OlmAbandonedEpochGrace ago, or they
 // are group copies WithOlmDeliveries never hands out again (the account is no
 // accepted member of the conversation, or joined after the copy's epoch). It
-// returns the number of copies closed.
+// also releases any admitted olm_directory_keys whose session's initial
+// delivery is in the closed batch, and returns the number of copies closed.
 func (s *Store) ExpireAbandonedOlmDeliveries(ctx context.Context) (int64, error) {
 	// A conversation ID not in the form uuid::text prints is left alone: it
 	// could still match a member row once cast, as delivery does.
@@ -80,6 +81,12 @@ func (s *Store) ExpireAbandonedOlmDeliveries(ctx context.Context) (int64, error)
 				WHERE p.conversation_id::text=x.j->>'conversation' AND p.unique_id=d.principal
 				AND NOT p.pending AND p.joined_epoch <= (x.j->>'epoch')::bigint)))
 		ORDER BY d.id LIMIT 1000 FOR UPDATE OF d SKIP LOCKED
+	), released AS (
+		UPDATE olm_directory_keys k SET lifecycle='received'
+		FROM olm_sessions s JOIN abandoned a ON s.initial_delivery=a.id
+		WHERE k.device_id=s.target_device AND k.account_epoch=s.target_epoch
+			AND k.request_id=s.claim_id AND k.claimed_device=s.source_device
+			AND k.claimed_epoch=s.source_epoch AND k.lifecycle='admitted'
 	) UPDATE olm_deliveries d SET state='received', received_at=now(), copy=''::bytea FROM abandoned a WHERE d.id=a.id`, OlmAbandonedEpochGrace.Seconds())
 	if e != nil {
 		return 0, e
