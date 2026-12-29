@@ -5245,17 +5245,18 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
         ..Default::default()
     }));
 
-    // 1. Find an ephemeral loopback port that is free for BOTH TCP and UDP so we
+    // 1. Find an ephemeral loopback port that is free for BOTH UDP and TCP so we
     //    can run a TCP sentinel and live QUIC listener on the exact same port
     //    (proving stale-pin QUIC TOFU mismatch never triggers TCP fallback).
+    //    Probe UDP first because Windows Hyper-V/WSL reserves contiguous UDP
+    //    excluded ranges that TCP ephemeral allocation can land inside.
     let (tcp_sentinel, addr) = {
         let mut chosen = None;
-        for _ in 0..16 {
-            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind tcp sentinel listener");
-            let local = tcp.local_addr().expect("sentinel local addr");
-            if std::net::UdpSocket::bind(local).is_ok() {
+        for _ in 0..64 {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp probe socket");
+            let local = udp.local_addr().expect("udp probe local addr");
+            if let Ok(tcp) = tokio::net::TcpListener::bind(local).await {
+                drop(udp);
                 chosen = Some((tcp, local.to_string()));
                 break;
             }
@@ -5525,6 +5526,7 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
             .ui_state()
             .active_server()
             .is_some_and(|srv| srv.connected)
+            && fb_bridge.app().cm_load().is_some()
         {
             break;
         }
