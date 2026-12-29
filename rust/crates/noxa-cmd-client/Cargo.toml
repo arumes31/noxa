@@ -1,0 +1,43 @@
+[package]
+name = "noxa-cmd-client"
+description = "Runnable Rust desktop client host binary for noXa (bridges noxa-client, noxa-ui, and noxa-client-updater)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "noxa-client"
+path = "src/main.rs"
+
+[dependencies]
+cap-std = "4"
+egui = { version = "0.38.1", default-features = false }
+noxa-authorization = { path = "../noxa-authorization" }
+noxa-client = { path = "../noxa-client" }
+noxa-client-updater = { path = "../noxa-client-updater" }
+noxa-netproto = { path = "../noxa-netproto" }
+noxa-ui = { path = "../noxa-ui" }
+noxa-version = { path = "../noxa-version" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+url = "2"
+zeroize = "1"
+
+[dev-dependencies]
+async-trait = "0.1.95"
+noxa-auth = { path = "../noxa-auth" }
+noxa-broadcast = { path = "../noxa-broadcast" }
+noxa-chatcrypto = { path = "../noxa-chatcrypto" }
+noxa-config = { path = "../noxa-config" }
+noxa-server = { path = "../noxa-server" }
+noxa-state = { path = "../noxa-state" }
+noxa-store = { path = "../noxa-store" }
+noxa-tlscert = { path = "../noxa-tlscert" }
+time = "0.3"
+
+[lints]
+workspace = true

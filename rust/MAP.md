@@ -1106,6 +1106,26 @@ feature `deterministic-for-parity` outside a dev-dependency.
   Unified Search, Quick Switcher, and Updater). Live OS window hosting
   (`eframe`/Win32 snap-layout flyout) waits for the desktop binary host wrapper.
 
+- `noxa-cmd-client` (Phase 7 desktop host binary, `noxa-client`): final
+  runnable native Rust desktop client host binary composing `noxa-client`
+  (`App`, `EventSink`, `DesktopHooks`, `settings`, `identity`, `tofu`,
+  `runtime`, `app/`, and `desktop/` controllers: `TrayController`,
+  `HotkeyManager`, `NativeToastManager`, `GamingOverlayController`,
+  `DisplayCapturePower`, `FileSingleInstanceLock`, startup bootstrap),
+  `noxa-ui` (`NoxaUiShell`, `UiState`, `UiAction`, 5 themes, 33 sound + 129
+  EN / 129 DE speech catalogs), and `noxa-client-updater` (`UpdaterEngine`,
+  `--noxa-update-supervisor` readiness handoff). Ships CLI parsing
+  (`--version`/`-version`, `--noxa-update-supervisor`, `--data-dir`,
+  `--assets-dir`, `--headless`, `--max-frames`, `--minimized`, `--connect`,
+  `noxa://` protocol URLs, and secret-free `--print-diagnostics`), confined
+  `cap-std::fs::Dir` local WAV cue resolution (`AudioCueResolver` +
+  `AudioPlaybackBackend`), complete bidirectional `ClientUiBridge`, and
+  `DesktopWindowHost` + deterministic software `egui::Context`
+  `HeadlessWindowHost` with live loopback TLS 1.3 E2E coverage against
+  `noxa-server::TcpServer` (`#![forbid(unsafe_code)]`, zero `ring`, zero new
+  external crates). Native OS GPU window hosting (`eframe`/Win32 snap-layout)
+  and Windows Win32/COM/WGC hardware adapters plug behind `DesktopWindowHost`
+  and `noxa-client::desktop` traits for live Windows PC hardware testing.
 - `noxa-cmd-server` (Phase 6 Wave 6E-2, `cmd/server/`): final runnable server
   binary (`noxa-server`) composing `noxa-server` (Waves 6A–6E-1 via
   `CompositeExtensionDispatcher`: `RolesAdminExtension`, `ChatContentExtension`,
@@ -1213,7 +1233,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
-| 7 | `client/` | 30658 | C | part (93 lines): Windows Win32/COM/WGC OS-backend adapters and the desktop window-host binary entrypoint wait for live Windows desktop integration |
+| 7 | `client/` | 30658 | C | part (93 lines): Windows Win32/COM/WGC hardware backend adapters and native GPU window surface (`eframe`/Win32 snap-layout) wait for real Windows PC hardware testing |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | golden (41 lines) |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
