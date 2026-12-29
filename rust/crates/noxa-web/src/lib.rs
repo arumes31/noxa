@@ -1,6 +1,7 @@
 //! Mobile web app listener: PWA bundle, WebSocket control and file-transfer
 //! transport, and `/api/v1/web/info` metadata (port of `internal/web`).
 
+pub mod acme;
 pub mod admission;
 pub mod ws;
 
@@ -41,11 +42,15 @@ use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 
+pub use acme::{
+    ACME_TLS_ALPN, AcmeCertResolver, AcmeError, AcmeManager, AcmeOptions, DirCache, HostWhitelist,
+    LETS_ENCRYPT_PRODUCTION_DIRECTORY,
+};
 pub use admission::{
     Admission, AdmissionGuard, LIMITER_IDLE_TTL, MAX_ADMISSION_ENTRIES, admission_key,
 };
@@ -108,7 +113,7 @@ pub struct Info {
 pub enum Error {
     ControlRequired,
     TlsLoad(String),
-    AcmeUnsupported,
+    Acme(String),
     Io(io::Error),
     ShutdownTimeout,
 }
@@ -118,9 +123,7 @@ impl fmt::Display for Error {
         match self {
             Self::ControlRequired => f.write_str("web: control server is required"),
             Self::TlsLoad(msg) => write!(f, "web: loading TLS certificate: {msg}"),
-            Self::AcmeUnsupported => {
-                f.write_str("web: ACME automatic TLS is not yet wired in Rust")
-            }
+            Self::Acme(msg) => write!(f, "web: acme: {msg}"),
             Self::Io(err) => err.fmt(f),
             Self::ShutdownTimeout => f.write_str("web server shutdown timed out"),
         }
@@ -143,6 +146,15 @@ struct CustomRoute {
     handler: Handler,
 }
 
+#[derive(Clone)]
+enum ServerTls {
+    Static(Arc<ServerConfig>),
+    Acme {
+        config: Arc<ServerConfig>,
+        manager: Arc<AcmeManager>,
+    },
+}
+
 struct Inner {
     cfg: WebConfig,
     server_name: String,
@@ -158,7 +170,7 @@ struct Inner {
     write_timeout: Mutex<Duration>,
     max_static_asset_bytes: Mutex<usize>,
     custom_routes: Mutex<Vec<CustomRoute>>,
-    tls: Option<Arc<ServerConfig>>,
+    tls: Option<ServerTls>,
 }
 
 /// Mobile web listener serving the PWA bundle, `/api/v1/web/info`, `/ws`, and
@@ -178,11 +190,22 @@ impl Server {
         server_name: impl Into<String>,
         control: Option<Arc<dyn ControlServer>>,
     ) -> Result<Self, Error> {
+        Self::new_with_acme_options(cfg, server_name, control, AcmeOptions::default())
+    }
+
+    /// Like [`Self::new`], allowing callers or tests to customize ACME
+    /// directory URL, root certificates, polling, and renewal intervals.
+    pub fn new_with_acme_options(
+        cfg: WebConfig,
+        server_name: impl Into<String>,
+        control: Option<Arc<dyn ControlServer>>,
+        acme_options: AcmeOptions,
+    ) -> Result<Self, Error> {
         let control = control.ok_or(Error::ControlRequired)?;
         let origins: HashSet<String> = cfg.origins().into_iter().collect();
         let proxies = cfg.proxy_networks();
         let admission = Admission::new(cfg.ws_connections_per_ip, cfg.ws_attempts_per_minute);
-        let tls = build_tls_config(&cfg)?;
+        let tls = build_tls_config(&cfg, acme_options)?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (drained_tx, drained_rx) = watch::channel(false);
@@ -339,7 +362,17 @@ impl Server {
             let _ = tx.send(local_addr);
         }
 
-        let acceptor = self.inner.tls.clone().map(TlsAcceptor::from);
+        let tls_mode = self.inner.tls.clone();
+        let renewal_task = match &tls_mode {
+            Some(ServerTls::Acme { manager, .. }) => {
+                Some(manager.spawn_renewal_loop(self.shutdown_rx.clone()))
+            }
+            _ => None,
+        };
+        let static_acceptor = match &tls_mode {
+            Some(ServerTls::Static(cfg)) => Some(TlsAcceptor::from(Arc::clone(cfg))),
+            _ => None,
+        };
         let graceful = GracefulShutdown::new();
         let mut shutdown_rx = self.shutdown_rx.clone();
 
@@ -356,36 +389,130 @@ impl Server {
                 }
             };
             let inner = Arc::clone(&self.inner);
-            let acceptor = acceptor.clone();
+            let tls_mode = tls_mode.clone();
+            let static_acceptor = static_acceptor.clone();
             let watcher = graceful.watcher();
             let conn_shutdown = self.shutdown_rx.clone();
             tokio::spawn(async move {
-                if let Some(acceptor) = acceptor {
-                    match tokio::time::timeout(READ_HEADER_TIMEOUT, acceptor.accept(stream)).await {
-                        Ok(Ok(tls_stream)) => {
-                            serve_connection(
-                                tls_stream,
-                                peer_addr,
-                                true,
-                                inner,
-                                watcher,
-                                conn_shutdown,
-                            )
-                            .await;
-                        }
-                        Ok(Err(err)) => {
-                            tracing::debug!(error = %err, "web TLS handshake failed");
-                        }
-                        Err(_) => {
-                            tracing::debug!("web TLS handshake timed out");
+                match tls_mode {
+                    Some(ServerTls::Static(_)) => {
+                        let Some(acceptor) = static_acceptor else {
+                            return;
+                        };
+                        match tokio::time::timeout(READ_HEADER_TIMEOUT, acceptor.accept(stream))
+                            .await
+                        {
+                            Ok(Ok(tls_stream)) => {
+                                serve_connection(
+                                    tls_stream,
+                                    peer_addr,
+                                    true,
+                                    inner,
+                                    watcher,
+                                    conn_shutdown,
+                                )
+                                .await;
+                            }
+                            Ok(Err(err)) => {
+                                tracing::debug!(error = %err, "web TLS handshake failed");
+                            }
+                            Err(_) => {
+                                tracing::debug!("web TLS handshake timed out");
+                            }
                         }
                     }
-                } else {
-                    serve_connection(stream, peer_addr, false, inner, watcher, conn_shutdown).await;
+                    Some(ServerTls::Acme { config, manager }) => {
+                        let start = match tokio::time::timeout(
+                            READ_HEADER_TIMEOUT,
+                            LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(start)) => start,
+                            Ok(Err(err)) => {
+                                tracing::debug!(error = %err, "web ACME TLS ClientHello failed");
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::debug!("web ACME TLS ClientHello timed out");
+                                return;
+                            }
+                        };
+
+                        let is_acme_challenge = acme::is_acme_tls_alpn(&start.client_hello());
+                        if !is_acme_challenge {
+                            let Some(sni) = start.client_hello().server_name().map(str::to_owned)
+                            else {
+                                tracing::debug!("web ACME TLS rejected connection without SNI");
+                                let _ = tokio::time::timeout(
+                                    READ_HEADER_TIMEOUT,
+                                    start.into_stream(config),
+                                )
+                                .await;
+                                return;
+                            };
+                            if let Err(err) = manager
+                                .ensure_cert_for_host(&sni, conn_shutdown.clone())
+                                .await
+                            {
+                                tracing::debug!(
+                                    sni = %sni,
+                                    error = %err,
+                                    "web ACME certificate acquisition failed"
+                                );
+                                let _ = tokio::time::timeout(
+                                    READ_HEADER_TIMEOUT,
+                                    start.into_stream(config),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+
+                        match tokio::time::timeout(READ_HEADER_TIMEOUT, start.into_stream(config))
+                            .await
+                        {
+                            Ok(Ok(mut tls_stream)) => {
+                                if is_acme_challenge
+                                    || tls_stream.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN)
+                                {
+                                    // RFC 8737 §3: close immediately after acme-tls/1 handshake.
+                                    let _ = tokio::time::timeout(
+                                        READ_HEADER_TIMEOUT,
+                                        tls_stream.shutdown(),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                serve_connection(
+                                    tls_stream,
+                                    peer_addr,
+                                    true,
+                                    inner,
+                                    watcher,
+                                    conn_shutdown,
+                                )
+                                .await;
+                            }
+                            Ok(Err(err)) => {
+                                tracing::debug!(error = %err, "web ACME TLS handshake failed");
+                            }
+                            Err(_) => {
+                                tracing::debug!("web ACME TLS handshake timed out");
+                            }
+                        }
+                    }
+                    None => {
+                        serve_connection(stream, peer_addr, false, inner, watcher, conn_shutdown)
+                            .await;
+                    }
                 }
             });
         }
 
+        if let Some(task) = renewal_task {
+            let _ = task.await;
+        }
         graceful.shutdown().await;
         let _ = self.drained_tx.send(true);
         Ok(())
@@ -1561,7 +1688,10 @@ fn content_type_for_ext(ext: &str) -> Option<&'static str> {
     }
 }
 
-fn build_tls_config(cfg: &WebConfig) -> Result<Option<Arc<ServerConfig>>, Error> {
+fn build_tls_config(
+    cfg: &WebConfig,
+    acme_options: AcmeOptions,
+) -> Result<Option<ServerTls>, Error> {
     if !cfg.cert_file.is_empty() {
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cfg.cert_file)
             .map_err(|e| Error::TlsLoad(e.to_string()))?
@@ -1577,10 +1707,22 @@ fn build_tls_config(cfg: &WebConfig) -> Result<Option<Arc<ServerConfig>>, Error>
                 .with_single_cert(certs, key)
                 .map_err(|e| Error::TlsLoad(e.to_string()))?;
         server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        return Ok(Some(Arc::new(server_cfg)));
+        return Ok(Some(ServerTls::Static(Arc::new(server_cfg))));
     }
     if cfg.acme {
-        return Err(Error::AcmeUnsupported);
+        let manager = Arc::new(
+            AcmeManager::new(
+                vec![cfg.rpid()],
+                Path::new(&cfg.acme_cache_dir),
+                cfg.acme_email.clone(),
+                acme_options,
+            )
+            .map_err(|e| Error::Acme(e.to_string()))?,
+        );
+        let config = manager
+            .tls_config()
+            .map_err(|e| Error::Acme(e.to_string()))?;
+        return Ok(Some(ServerTls::Acme { config, manager }));
     }
     Ok(None)
 }
@@ -2381,7 +2523,10 @@ mod tests {
         let mut cfg = test_config(&dir);
         cfg.cert_file = cert_dir.join("cert.pem").to_string_lossy().into_owned();
         cfg.key_file = cert_dir.join("key.pem").to_string_lossy().into_owned();
-        let tls = build_tls_config(&cfg).unwrap().expect("tls config");
+        let Some(ServerTls::Static(tls)) = build_tls_config(&cfg, AcmeOptions::default()).unwrap()
+        else {
+            panic!("expected static tls config");
+        };
         assert_eq!(
             tls.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]

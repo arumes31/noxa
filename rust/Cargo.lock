@@ -2928,6 +2928,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
+ "cap-std",
  "http",
  "http-body-util",
  "hyper",
@@ -2938,13 +2939,20 @@ dependencies = [
  "noxa-netproto",
  "noxa-tlscert",
  "noxa-version",
+ "pem",
+ "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
+ "url",
+ "webpki-roots",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

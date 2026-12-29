@@ -625,8 +625,12 @@ feature `deterministic-for-parity` outside a dev-dependency.
   frames and `MaxFrameSize + 8` payload cap) directly over `hyper::upgrade::on`
   without adding external WebSocket crates. `SetWriteDeadline` on static
   file responses is not individually observable on buffered in-memory
-  handlers, and ACME automatic TLS (`cfg.acme = true`, Go's `autocert`)
-  returns `Error::AcmeUnsupported` until a Rust ACME client is wired.
+  handlers. ACME automatic TLS (`cfg.acme = true`, matching Go's `autocert`)
+  is implemented natively via RFC 8555 ACME v2 + RFC 8737 `tls-alpn-01`
+  (`acme-tls/1`) using `aws-lc-rs` ES256 JWS, `rcgen`, `cap-std` confined
+  atomic `DirCache` (`0600` on Unix), strict `HostWhitelist` on `cfg.rpid()`,
+  singleflight order deduplication, and background renewal (< 30 days or
+  < 1/3 lifetime).
 - `noxa-store`: runs on `tokio` + `tokio-postgres` + `deadpool-postgres` +
   `tokio-postgres-rustls` backed by `noxa-tlscert::provider()` (`aws-lc-rs`,
   zero `ring`, ADR-012) rather than `database/sql` + `github.com/lib/pq`,
@@ -1225,7 +1229,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `internal/metrics/` | 479 | C | golden (272 lines) |
 | 3 | `internal/nativesender/` | 495 | C | part (34 lines): sans-IO rtc-ice 0.21.5 does not yet gather external STUN/TURN reflexive or relay candidates (relay-only policy fails closed) |
 | 3 | `internal/nativesender/sendertest/` | 194 | C | golden (11 lines) |
-| 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
+| 3 | `internal/web/` | 427 | C | golden (28 lines) |
 | 3 | `internal/webrtc/` | 13709 | C | golden (204 lines) |
 | 4 | `internal/recorder/` | 2672 | C | golden (36 lines) |
 | 4 | `internal/store/` | 9287 | C | golden (268 lines) |
