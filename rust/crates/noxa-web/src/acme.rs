@@ -1382,7 +1382,10 @@ impl AcmeClient {
         let trimmed_email = self.email.trim();
         let contact = if trimmed_email.is_empty() {
             Vec::new()
-        } else if trimmed_email.len() >= 7 && trimmed_email[..7].eq_ignore_ascii_case("mailto:") {
+        } else if trimmed_email
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
+        {
             vec![format!("mailto:{}", &trimmed_email[7..])]
         } else {
             vec![format!("mailto:{trimmed_email}")]
@@ -1973,12 +1976,11 @@ fn parse_retry_after_header(headers: &HeaderMap) -> Option<Duration> {
 }
 
 fn retry_delay(headers: &HeaderMap, base_floor: Duration) -> Duration {
-    let floor = base_floor.max(Duration::from_millis(10));
-    let cap = MAX_POLL_WAIT.max(floor);
+    let local_floor = base_floor.max(Duration::from_millis(10));
     if let Some(requested) = parse_retry_after_header(headers) {
-        return requested.clamp(floor, cap);
+        return requested.max(local_floor);
     }
-    floor
+    local_floor.min(MAX_POLL_WAIT.max(local_floor))
 }
 
 fn format_problem_error(op: &str, resp: &AcmeHttpResponse) -> AcmeError {
@@ -2220,13 +2222,14 @@ impl AcmeManager {
             }
             return Ok(());
         }
-        self.acquire_singleflight(&host, shutdown).await
+        self.acquire_singleflight(&host, shutdown, true).await
     }
 
     async fn acquire_singleflight(
         self: &Arc<Self>,
         host: &str,
         mut shutdown: watch::Receiver<bool>,
+        skip_if_valid: bool,
     ) -> Result<(), AcmeError> {
         if *shutdown.borrow() {
             return Err(AcmeError::Cancelled);
@@ -2236,6 +2239,12 @@ impl AcmeManager {
             if let Some(existing) = map.get(host) {
                 existing.rx.clone()
             } else {
+                if skip_if_valid
+                    && let Some(cert) = self.resolver.get_cert(host)
+                    && is_cert_valid_at(cert.not_before, cert.not_after, OffsetDateTime::now_utc())
+                {
+                    return Ok(());
+                }
                 {
                     let bo = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(&(until, _)) = bo.get(host) {
@@ -2317,14 +2326,30 @@ impl AcmeManager {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&host_owned);
-                            if let Err(err) = mgr.cache.put(&host_owned, &bundle) {
-                                tracing::warn!(
-                                    host = %host_owned,
-                                    error = %err,
-                                    "ACME TLS certificate issued and activated, but failed to persist to cache"
-                                );
-                            } else {
-                                tracing::info!(host = %host_owned, "ACME TLS certificate issued and cached");
+                            let mgr_for_cache = Arc::clone(&mgr);
+                            let host_for_cache = host_owned.clone();
+                            let persist_res = tokio::task::spawn_blocking(move || {
+                                mgr_for_cache.cache.put(&host_for_cache, &bundle)
+                            })
+                            .await;
+                            match persist_res {
+                                Ok(Ok(())) => {
+                                    tracing::info!(host = %host_owned, "ACME TLS certificate issued and cached");
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!(
+                                        host = %host_owned,
+                                        error = %err,
+                                        "ACME TLS certificate issued and activated, but failed to persist to cache"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        host = %host_owned,
+                                        error = %err,
+                                        "ACME TLS certificate issued and activated, but cache persistence task failed"
+                                    );
+                                }
                             }
                             Ok(())
                         }
@@ -2389,7 +2414,9 @@ impl AcmeManager {
                         needs_renewal(cert.not_before, cert.not_after, OffsetDateTime::now_utc())
                     });
                     if should_renew
-                        && let Err(err) = mgr.acquire_singleflight(&host, shutdown.clone()).await
+                        && let Err(err) = mgr
+                            .acquire_singleflight(&host, shutdown.clone(), false)
+                            .await
                     {
                         if matches!(err, AcmeError::Cancelled) || *shutdown.borrow() {
                             return;
@@ -2585,9 +2612,12 @@ mod tests {
         headers.insert(RETRY_AFTER, HeaderValue::from_static("60"));
         assert_eq!(
             retry_delay(&headers, Duration::from_secs(20)),
-            Duration::from_secs(20)
+            Duration::from_secs(60)
         );
-        assert_eq!(retry_delay(&headers, Duration::from_secs(1)), MAX_POLL_WAIT);
+        assert_eq!(
+            retry_delay(&headers, Duration::from_secs(1)),
+            Duration::from_secs(60)
+        );
 
         // RFC 7231 IMF-fixdate parsing: past date => 0s, future date => delta seconds.
         let now = PrimitiveDateTime::new(

@@ -376,6 +376,7 @@ impl Server {
             _ => None,
         };
         let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
+        let acme_wait_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
         let graceful = GracefulShutdown::new();
         let mut shutdown_rx = self.shutdown_rx.clone();
 
@@ -409,6 +410,7 @@ impl Server {
             let inner = Arc::clone(&self.inner);
             let tls_mode = tls_mode.clone();
             let static_acceptor = static_acceptor.clone();
+            let acme_wait_sem = Arc::clone(&acme_wait_sem);
             let watcher = graceful.watcher();
             let conn_shutdown = self.shutdown_rx.clone();
             tokio::spawn(async move {
@@ -507,6 +509,18 @@ impl Server {
                             .await;
                             return;
                         };
+                        // Move non-challenge clients onto a separate bounded semaphore before
+                        // awaiting certificate issuance so cold-cache traffic cannot exhaust
+                        // handshake_sem and starve incoming acme-tls/1 CA validation callbacks.
+                        let Ok(acme_wait_permit) = acme_wait_sem.try_acquire_owned() else {
+                            tracing::debug!(
+                                peer = %peer_addr,
+                                "web ACME issuance wait concurrency limit reached; closing connection"
+                            );
+                            return;
+                        };
+                        drop(handshake_permit);
+
                         if let Err(err) = manager
                             .ensure_cert_for_host(&sni, conn_shutdown.clone())
                             .await
@@ -537,7 +551,7 @@ impl Server {
                         .await
                         {
                             Ok(Ok(tls_stream)) => {
-                                drop(handshake_permit);
+                                drop(acme_wait_permit);
                                 serve_connection(
                                     tls_stream,
                                     peer_addr,

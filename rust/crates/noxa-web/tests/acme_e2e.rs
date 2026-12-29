@@ -1238,12 +1238,14 @@ async fn acme_auto_renews_near_expiry_cached_certificate() {
     assert!(ca.state.order_seq.load(Ordering::Relaxed) >= 1);
     assert!(ca.state.tls_alpn_validations.load(Ordering::Relaxed) >= 1);
 
+    // Shutdown drains the in-flight ACME task (including spawn_blocking cache persistence).
+    srv.shutdown(Duration::from_secs(3)).await.unwrap();
+    srv_task.await.unwrap().unwrap();
+
     // Confirm renewed certificate was persisted to DirCache.
     let persisted = cache.get("chat.example.test").unwrap().unwrap();
     assert_ne!(persisted.as_slice(), near_expiry_bundle.as_slice());
 
-    srv.shutdown(Duration::from_secs(3)).await.unwrap();
-    srv_task.await.unwrap().unwrap();
     ca.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
