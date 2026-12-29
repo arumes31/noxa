@@ -741,10 +741,22 @@ struct OutboundWrite {
     done: oneshot::Sender<Result<(), ConnError>>,
 }
 
+#[derive(Default, Clone)]
+struct DialTlsMeta {
+    tls_used: bool,
+    fingerprint: String,
+    peer_certificate_der: Vec<u8>,
+    new_server: bool,
+    cert_not_before: Option<SystemTime>,
+    cert_not_after: Option<SystemTime>,
+    cert_validity_trusted: bool,
+}
+
 struct ActiveTransport {
     epoch: u64,
     transport: TransportKind,
     remote_addr: Option<String>,
+    tls: DialTlsMeta,
     tx: mpsc::Sender<OutboundWrite>,
     shutdown_tx: watch::Sender<bool>,
     probe_tx: watch::Sender<Option<Instant>>,
@@ -1186,9 +1198,9 @@ impl ConnManager {
             .unwrap_or_else(|| st.addr.clone());
         Some(TransferTargetSnapshot {
             remote_addr,
-            tls_used: st.tls_used,
-            fingerprint: st.fingerprint.clone(),
-            peer_certificate_der: st.peer_certificate_der.clone(),
+            tls_used: transport.tls.tls_used,
+            fingerprint: transport.tls.fingerprint.clone(),
+            peer_certificate_der: transport.tls.peer_certificate_der.clone(),
             transfer_epoch: st.transfer_epoch,
             control_epoch: st.epoch,
         })
@@ -1683,12 +1695,20 @@ impl ConnManager {
         st.tls_used = tls_used;
         st.fingerprint = fingerprint.to_owned();
         st.new_server = new_server;
+        if let Some(ref mut transport) = st.transport {
+            transport.tls.tls_used = tls_used;
+            transport.tls.fingerprint = fingerprint.to_owned();
+            transport.tls.new_server = new_server;
+        }
     }
 
     /// Sets peer certificate DER bytes on an attached test connection.
     pub fn set_peer_certificate_der_for_test(&self, der: Vec<u8>) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.peer_certificate_der = der;
+        st.peer_certificate_der = der.clone();
+        if let Some(ref mut transport) = st.transport {
+            transport.tls.peer_certificate_der = der;
+        }
     }
 
     /// Sets certificate validity metadata on an attached test connection.
@@ -1702,6 +1722,11 @@ impl ConnManager {
         st.cert_not_before = not_before;
         st.cert_not_after = not_after;
         st.cert_validity_trusted = trusted;
+        if let Some(ref mut transport) = st.transport {
+            transport.tls.cert_not_before = not_before;
+            transport.tls.cert_not_after = not_after;
+            transport.tls.cert_validity_trusted = trusted;
+        }
     }
 
     /// Sets cached subscription JSON payload on an attached test connection.
@@ -1728,7 +1753,19 @@ impl ConnManager {
     /// tests) and starts its writer, read, and heartbeat tasks. Returns the
     /// newly assigned connection epoch.
     pub fn attach_stream(self: &Arc<Self>, dialed: DialedStream) -> u64 {
-        let epoch = self.install_transport_with(dialed, |st| {
+        let existing_tls = {
+            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            DialTlsMeta {
+                tls_used: st.tls_used,
+                fingerprint: st.fingerprint.clone(),
+                peer_certificate_der: st.peer_certificate_der.clone(),
+                new_server: st.new_server,
+                cert_not_before: st.cert_not_before,
+                cert_not_after: st.cert_not_after,
+                cert_validity_trusted: st.cert_validity_trusted,
+            }
+        };
+        let epoch = self.install_transport_with(dialed, existing_tls, |st| {
             st.transfer_epoch = st.transfer_epoch.wrapping_add(1);
             st.accepting_transfers = true;
         });
@@ -1746,17 +1783,19 @@ impl ConnManager {
         addr: &str,
         trust_addr: &str,
     ) -> Result<DialedStream, ConnError> {
-        {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.tls_used = false;
-            st.fingerprint.clear();
-            st.peer_certificate_der.clear();
-            st.new_server = false;
-            st.cert_not_before = None;
-            st.cert_not_after = None;
-            st.cert_validity_trusted = false;
+        let (stream, meta) = self.dial_endpoint_with_meta(addr, trust_addr).await?;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.transport.is_none() {
+            apply_tls_meta_to_state(&mut st, &meta);
         }
+        Ok(stream)
+    }
 
+    async fn dial_endpoint_with_meta(
+        &self,
+        addr: &str,
+        trust_addr: &str,
+    ) -> Result<(DialedStream, DialTlsMeta), ConnError> {
         let canonical_addr = if self.known_servers.is_some() {
             normalize_server_addr(trust_addr).map_err(|e| {
                 ConnError::Tofu(TofuError::Unavailable(format!(
@@ -1793,15 +1832,16 @@ impl ConnManager {
                         )))
                     })?;
             }
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.tls_used = true;
-            st.fingerprint = dialed.fingerprint;
-            st.peer_certificate_der = dialed.cert_der;
-            st.new_server = dialed.first_seen;
-            st.cert_not_before = dialed.not_before;
-            st.cert_not_after = dialed.not_after;
-            st.cert_validity_trusted = self.known_servers.is_some();
-            return Ok(stream);
+            let meta = DialTlsMeta {
+                tls_used: true,
+                fingerprint: dialed.fingerprint,
+                peer_certificate_der: dialed.cert_der,
+                new_server: dialed.first_seen,
+                cert_not_before: dialed.not_before,
+                cert_not_after: dialed.not_after,
+                cert_validity_trusted: self.known_servers.is_some(),
+            };
+            return Ok((stream, meta));
         }
 
         let tls_err = dialed
@@ -1809,12 +1849,15 @@ impl ConnManager {
             .unwrap_or_else(|| ConnError::Tls("TLS connection failed".to_owned()));
         if tls_err.is_fingerprint_mismatch() {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.tls_used = true;
-            st.fingerprint = dialed.fingerprint;
-            st.new_server = false;
-            st.cert_not_before = dialed.not_before;
-            st.cert_not_after = dialed.not_after;
-            st.cert_validity_trusted = false;
+            if st.transport.is_none() {
+                st.tls_used = true;
+                st.fingerprint = dialed.fingerprint;
+                st.peer_certificate_der.clear();
+                st.new_server = false;
+                st.cert_not_before = dialed.not_before;
+                st.cert_not_after = dialed.not_after;
+                st.cert_validity_trusted = false;
+            }
             return Err(tls_err);
         }
         if tls_err.is_trust_store_unavailable() {
@@ -1837,26 +1880,19 @@ impl ConnManager {
             }
         }
 
-        {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.tls_used = false;
-            st.fingerprint.clear();
-            st.peer_certificate_der.clear();
-            st.new_server = false;
-            st.cert_not_before = None;
-            st.cert_not_after = None;
-            st.cert_validity_trusted = false;
-        }
         let tcp = tokio::time::timeout(self.dial_timeout, TcpStream::connect(addr))
             .await
             .map_err(|_| ConnError::Timeout("dial plaintext timeout".to_owned()))?
             .map_err(|e| ConnError::Io(e.to_string()))?;
         let remote_addr = tcp.peer_addr().ok().map(|a| a.to_string());
-        Ok(DialedStream {
-            stream: Box::new(tcp),
-            transport: TransportKind::Plaintext,
-            remote_addr,
-        })
+        Ok((
+            DialedStream {
+                stream: Box::new(tcp),
+                transport: TransportKind::Plaintext,
+                remote_addr,
+            },
+            DialTlsMeta::default(),
+        ))
     }
 
     // --- Full connect + authentication handshake ---
@@ -1968,8 +2004,8 @@ impl ConnManager {
             auth_msg.hide_lobby_presence = pref();
         }
 
-        let mut dialed = match self.dial_endpoint(addr, trust_addr).await {
-            Ok(d) => d,
+        let (mut dialed, dial_tls) = match self.dial_endpoint_with_meta(addr, trust_addr).await {
+            Ok(pair) => pair,
             Err(err) => {
                 if err.is_trust_terminal() {
                     self.mark_reconnect_terminal();
@@ -1978,8 +2014,7 @@ impl ConnManager {
             }
         };
 
-        let sec = self.security_snapshot();
-        let server_binding = ratchet_binding_for(&sec.fingerprint, "").unwrap_or_default();
+        let server_binding = ratchet_binding_for(&dial_tls.fingerprint, "").unwrap_or_default();
 
         let mut proving = !auth_msg.password.is_empty()
             && !auth_msg.public_key.is_empty()
@@ -2232,7 +2267,7 @@ impl ConnManager {
         let display_name = auth_msg.nickname;
         let hide_lobby_presence = auth_msg.hide_lobby_presence;
 
-        let epoch = self.install_transport_with(dialed, move |st| {
+        let epoch = self.install_transport_with(dialed, dial_tls, move |st| {
             st.addr = addr_owned;
             st.client_id = resp.client_id;
             st.resume_token = if resp.resume_token.is_empty() {
@@ -2326,6 +2361,7 @@ impl ConnManager {
     fn install_transport_with(
         self: &Arc<Self>,
         dialed: DialedStream,
+        tls: DialTlsMeta,
         init: impl FnOnce(&mut ConnState),
     ) -> u64 {
         let (read_half, mut write_half) = tokio::io::split(dialed.stream);
@@ -2342,10 +2378,12 @@ impl ConnManager {
             let epoch = st.epoch;
             st.closed = false;
             st.probe_until = None;
+            apply_tls_meta_to_state(&mut st, &tls);
             st.transport = Some(ActiveTransport {
                 epoch,
                 transport: dialed.transport,
                 remote_addr: dialed.remote_addr,
+                tls,
                 tx,
                 shutdown_tx,
                 probe_tx,
@@ -3453,6 +3491,16 @@ fn drain_pending_locked(st: &mut ConnState) -> Vec<oneshot::Sender<Result<Frame,
         }
     }
     waiters
+}
+
+fn apply_tls_meta_to_state(st: &mut ConnState, meta: &DialTlsMeta) {
+    st.tls_used = meta.tls_used;
+    st.fingerprint = meta.fingerprint.clone();
+    st.peer_certificate_der = meta.peer_certificate_der.clone();
+    st.new_server = meta.new_server;
+    st.cert_not_before = meta.cert_not_before;
+    st.cert_not_after = meta.cert_not_after;
+    st.cert_validity_trusted = meta.cert_validity_trusted;
 }
 
 fn detach_state_locked(st: &mut ConnState) -> Vec<oneshot::Sender<Result<Frame, ConnError>>> {

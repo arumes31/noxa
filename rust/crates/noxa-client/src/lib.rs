@@ -25,9 +25,10 @@ pub use identity::{
     DEFAULT_IDENTITY_ID, DPAPI_PREFIX, Identity, IdentityEntry, IdentityLevelResult,
     IdentityManager, PROTECTION_DPAPI, decode_identity, entry_for, export_identity_to,
     identity_file_location, identity_id_from_name, identity_ids, improve_security_level,
-    load_identity_at_strict, load_or_create_identity_at, migrate_legacy_identity, read_identity_at,
-    resolve_active_in, save_identity_with_protection, security_level, security_level_of,
-    stamp_identity_exported, validate_identity_id, write_identity_at,
+    load_identity_at_strict, load_or_create_identity_at, migrate_legacy_identity,
+    migrate_legacy_identity_checked, read_identity_at, resolve_active_in,
+    save_identity_with_protection, security_level, security_level_of, stamp_identity_exported,
+    validate_identity_id, write_identity_at,
 };
 pub use identity_local_data::{
     CHAT_TAB_LAYOUT_LABEL, DeletionFence, DiscoveredTomb, ERR_IDENTITY_DELETED,

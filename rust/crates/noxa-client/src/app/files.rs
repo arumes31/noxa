@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions as CapOpenOptions};
 use noxa_netproto::{
     FileDelete, FileLink, FileLinkResponse, FileList, FileListResponse, FileMutationSaved,
     FileRename, FileTransferInit, FileTransferInitResponse, FileVersions, FileVersionsResponse,
@@ -39,7 +39,9 @@ use crate::runtime::{
     AsyncStream, BoxFuture, ConnManager, FrameReadErr, TransferTargetSnapshot, read_frame_async,
     write_frame_async,
 };
-use crate::security::download::{PART_SUFFIX, reserve_download_destination};
+use crate::security::download::{
+    partial_download_dir_name, partial_download_filename, reserve_download_destination,
+};
 use crate::tofu::{join_host_port, secure_equal_fold, split_host_port};
 
 use super::App;
@@ -646,10 +648,74 @@ impl DownloadDestination {
         self.parent_dir.join(&self.leaf)
     }
 
-    /// Returns the partial filename (`<leaf>.vcxpart`).
+    /// Returns the bounded-length partial filename stored inside the dedicated
+    /// partial-file subdirectory.
     #[must_use]
     pub fn part_name(&self) -> String {
-        format!("{}{PART_SUFFIX}", self.leaf)
+        partial_download_filename(&self.leaf)
+    }
+
+    /// Returns the subdirectory name inside `parent_dir` holding partial state.
+    #[must_use]
+    pub fn part_dir_name(&self) -> &'static str {
+        partial_download_dir_name(&self.leaf)
+    }
+
+    /// Returns the full path of the resumable partial file.
+    #[must_use]
+    pub fn part_path(&self) -> PathBuf {
+        self.parent_dir
+            .join(self.part_dir_name())
+            .join(self.part_name())
+    }
+
+    fn open_or_create_part_dir(&self) -> Result<Dir, String> {
+        let dir_name = self.part_dir_name();
+        match self.root.symlink_metadata(dir_name) {
+            Ok(meta) => {
+                if meta.is_symlink() || !meta.is_dir() {
+                    return Err("invalid partial download directory".to_owned());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut builder = DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                if let Err(err) = self.root.create_dir_with(dir_name, &builder)
+                    && err.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(err.to_string());
+                }
+                let meta = self
+                    .root
+                    .symlink_metadata(dir_name)
+                    .map_err(|_| "invalid partial download directory".to_owned())?;
+                if meta.is_symlink() || !meta.is_dir() {
+                    return Err("invalid partial download directory".to_owned());
+                }
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+        self.root.open_dir(dir_name).map_err(|e| e.to_string())
+    }
+
+    fn open_existing_part_dir(&self) -> Result<Dir, String> {
+        let dir_name = self.part_dir_name();
+        let meta = self
+            .root
+            .symlink_metadata(dir_name)
+            .map_err(|e| e.to_string())?;
+        if meta.is_symlink() || !meta.is_dir() {
+            return Err("invalid partial download directory".to_owned());
+        }
+        self.root.open_dir(dir_name).map_err(|e| e.to_string())
+    }
+
+    fn cleanup_empty_part_dir(&self) {
+        let _ = self.root.remove_dir(self.part_dir_name());
     }
 
     /// Re-verifies that the destination has not changed since the picker grant
@@ -681,17 +747,18 @@ impl DownloadDestination {
         }
     }
 
-    /// Opens or creates `<leaf>.vcxpart` inside the confined parent directory,
-    /// verifies it is a regular non-symlink file, and returns `(file, have, sha256)`
-    /// (`resumeInRoot` in `client/files.go`).
+    /// Opens or creates the bounded partial file inside the confined
+    /// partial-file subdirectory, verifies it is a regular non-symlink file,
+    /// and returns `(file, have, sha256)` (`resumeInRoot` in `client/files.go`).
     pub fn open_partial_for_resume(&self) -> Result<(File, i64, Sha256), String> {
+        let part_dir = self.open_or_create_part_dir()?;
         let part = self.part_name();
-        let before = match self.root.symlink_metadata(&part) {
+        let before = match part_dir.symlink_metadata(&part) {
             Ok(meta) => {
                 if meta.is_symlink() || !meta.is_file() {
                     return Err("invalid partial download".to_owned());
                 }
-                let id = FileIdentity::from_cap_regular_file(&self.root, &part)
+                let id = FileIdentity::from_cap_regular_file(&part_dir, &part)
                     .map_err(|_| "invalid partial download".to_owned())?;
                 Some(id)
             }
@@ -708,8 +775,7 @@ impl DownloadDestination {
             use cap_std::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let cap_file = self
-            .root
+        let cap_file = part_dir
             .open_with(&part, &opts)
             .map_err(|e| e.to_string())?;
         let opened = cap_file
@@ -736,12 +802,15 @@ impl DownloadDestination {
         Ok((std_file, have, hasher))
     }
 
-    /// Removes the `.vcxpart` partial file (best effort).
+    /// Removes the partial file (and its subdirectory if empty; best effort).
     pub fn remove_partial(&self) {
-        let _ = self.root.remove_file(self.part_name());
+        if let Ok(part_dir) = self.open_existing_part_dir() {
+            let _ = part_dir.remove_file(self.part_name());
+        }
+        self.cleanup_empty_part_dir();
     }
 
-    /// Atomically publishes `<leaf>.vcxpart` to `<leaf>`, tags it with
+    /// Atomically publishes the partial file to `<leaf>`, tags it with
     /// Mark-of-the-Web on Windows, and removes the partial file (`finalize` /
     /// `publish` in `client/file_grants.go`).
     pub fn finalize(&self) -> Result<(), String> {
@@ -750,26 +819,30 @@ impl DownloadDestination {
         // unmarked download.
         mark_downloaded(&self.full_path());
         if self.existing.is_some() {
+            self.cleanup_empty_part_dir();
             return Ok(());
         }
-        self.root
+        let part_dir = self.open_existing_part_dir()?;
+        part_dir
             .remove_file(self.part_name())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.cleanup_empty_part_dir();
+        Ok(())
     }
 
     fn publish(&self) -> Result<(), String> {
         self.check_destination()?;
+        let part_dir = self.open_existing_part_dir()?;
         let part = self.part_name();
         if self.existing.is_some() {
-            return self
-                .root
+            return part_dir
                 .rename(&part, &self.root, &self.leaf)
                 .map_err(|e| e.to_string());
         }
-        if self.root.hard_link(&part, &self.root, &self.leaf).is_err() {
+        if part_dir.hard_link(&part, &self.root, &self.leaf).is_err() {
             // Fallback for filesystems without hardlink support (FAT/exFAT):
             // exclusive create prevents overwriting a racing destination.
-            let mut src = self.root.open(&part).map_err(|e| e.to_string())?;
+            let mut src = part_dir.open(&part).map_err(|e| e.to_string())?;
             let mut opts = CapOpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -1346,13 +1419,12 @@ pub const fn default_upload_retry_delay(attempt: usize) -> Duration {
 }
 
 /// Requests an epoch-pinned upload transfer token on the control channel
-/// (`initUpload`).
+/// and returns both the init response and its epoch-bound endpoint (`initUpload`).
 pub async fn init_upload_on(
     cm: &ConnManager,
     req: &UploadRequest,
-) -> Result<FileTransferInitResponse, String> {
-    let (init, _) = init_upload_with_target_on(cm, req).await?;
-    Ok(init)
+) -> Result<(FileTransferInitResponse, FtEndpoint), String> {
+    init_upload_with_target_on(cm, req).await
 }
 
 async fn init_upload_with_target_on(
@@ -1382,7 +1454,7 @@ pub async fn upload_with_resume<P>(
     track_id: &str,
     req: &UploadRequest,
     src: &dyn UploadSource,
-    mut first: Option<FileTransferInitResponse>,
+    mut first: Option<(FileTransferInitResponse, FtEndpoint)>,
     mut progress: P,
     mut external_cancel: Option<watch::Receiver<bool>>,
     retry_delay: fn(usize) -> Duration,
@@ -1392,11 +1464,24 @@ where
 {
     let is_ext_canceled =
         |rx: &Option<watch::Receiver<bool>>| rx.as_ref().is_some_and(|r| *r.borrow());
+    // When a pre-initialized response is supplied, verify its issuance epoch
+    // still matches the currently installed transport before registering or
+    // dialing so reconnecting ConnManager cannot rebind an abandoned init.
+    if let Some((_, ref ep)) = first
+        && cm
+            .transfer_target_snapshot()
+            .is_none_or(|snap| snap.transfer_epoch != ep.epoch)
+    {
+        return Err(FileTransferError::Other("not connected".to_owned()));
+    }
     // When the caller supplies a stable transfer ID, register cancellation once
     // up front and keep it registered across init, dial, streaming, and retries
     // so cancel_transfer_for_tab never misses a window between attempts.
     let mut persistent_track = if !track_id.is_empty() {
-        let Some((rx, tok)) = cm.track_transfer_at(track_id, cm.transfer_epoch()) else {
+        let track_epoch = first
+            .as_ref()
+            .map_or_else(|| cm.transfer_epoch(), |(_, ep)| ep.epoch);
+        let Some((rx, tok)) = cm.track_transfer_at(track_id, track_epoch) else {
             return Err(FileTransferError::Canceled);
         };
         Some((rx, UntrackGuard::new(cm, tok)))
@@ -1414,8 +1499,13 @@ where
             return Err(FileTransferError::Canceled);
         }
         let (init, ep) = match first.take() {
-            Some(i) => {
-                let ep = resolve_ft_target(cm, &i).map_err(FileTransferError::Other)?;
+            Some((i, ep)) => {
+                if cm
+                    .transfer_target_snapshot()
+                    .is_none_or(|snap| snap.transfer_epoch != ep.epoch)
+                {
+                    return Err(FileTransferError::Other("not connected".to_owned()));
+                }
                 (i, ep)
             }
             None => {
@@ -2204,7 +2294,6 @@ impl App {
             size: data.len() as i64,
             sum,
         };
-        let (init, _) = init_upload_with_target_on(cm, &req).await?;
         let mut p = FtProgress {
             id: id.to_owned(),
             direction: "upload".to_owned(),
@@ -2220,7 +2309,7 @@ impl App {
             id,
             &req,
             &data,
-            Some(init),
+            None,
             |sent| {
                 p.transferred = sent;
                 let elapsed = start.elapsed().as_secs_f64();
@@ -2314,7 +2403,6 @@ impl App {
             size,
             sum,
         };
-        let (init, _) = init_upload_with_target_on(cm, &req).await?;
         let mut p = FtProgress {
             id: id.to_owned(),
             direction: "upload".to_owned(),
@@ -2330,7 +2418,7 @@ impl App {
             id,
             &req,
             &src,
-            Some(init),
+            None,
             |sent| {
                 p.transferred = sent;
                 let elapsed = start.elapsed().as_secs_f64();

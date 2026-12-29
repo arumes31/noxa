@@ -387,14 +387,14 @@ pub fn write_chat_attachment_atomically(dest: &Path, data: &[u8]) -> Result<(), 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let base = dest
+    let _base = dest
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "invalid attachment destination".to_owned())?;
 
-    let mut nonce = [0u8; 8];
+    let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-    let temp = parent.join(format!(".{base}.tmp-{}", hex::encode(nonce)));
+    let temp = parent.join(format!(".noxa-att-tmp-{}", hex::encode(nonce)));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);

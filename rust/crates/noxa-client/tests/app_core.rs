@@ -41,7 +41,7 @@ use noxa_client::app::chat_tools::{
 use noxa_client::app::conversations::{conversation_attachment_location, open_conversation};
 use noxa_client::app::files::{
     ERR_NATIVE_FILE_SELECTION, FT_CHUNK, FT_DIGEST, FT_STATUS, FileTransferError, FtDialer,
-    FtEndpoint, FtProgress, UploadRequest, ft_download_approved, mutate_file_on,
+    FtEndpoint, FtProgress, UploadRequest, ft_download_approved, init_upload_on, mutate_file_on,
     pinned_ft_tls_config, resolve_ft_target, upload_with_resume,
 };
 use noxa_client::app::previews::{
@@ -54,9 +54,9 @@ use noxa_client::app::tabs::{
 };
 use noxa_client::app::{
     App, AppConfig, AttachmentMeta, ChatOutboxRequest, ChatTabLayout, ConversationPlaintext,
-    DesktopHooks, E2eeAppHook, FileGrantStore, HistorySearchFilter, SavedMessageReference,
-    SavedMessageRequest, UploadStage, certificate_clock_warning, clamp_log_line, escape_log_record,
-    export_logs_from_dir,
+    DesktopHooks, E2eeAppHook, FileGrantStore, HistorySearchFilter, RatchetAppHook,
+    SavedMessageReference, SavedMessageRequest, UploadStage, certificate_clock_warning,
+    clamp_log_line, escape_log_record, export_logs_from_dir,
 };
 use noxa_client::e2ee::{
     DECRYPT_FAILED_TEXT, DmEntry, MISSING_KEY_TEXT, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT,
@@ -1707,8 +1707,10 @@ async fn file_grants_ft_pinning_resume_acks_and_chunked_assets() {
     let dl_file = dir.path().join("download.bin");
     grants.grant_native_path("download", &dl_file).unwrap();
     let dest = grants.open_download_selection(&dl_file, "").unwrap();
-    // Seed a partial prefix in .vcxpart and resume via ft_download_approved.
-    fs::write(dir.path().join("download.bin.vcxpart"), b"hello ").unwrap();
+    // Seed a partial prefix in the dedicated partial-file namespace and resume via ft_download_approved.
+    let dl_part = dest.part_path();
+    fs::create_dir_all(dl_part.parent().unwrap()).unwrap();
+    fs::write(&dl_part, b"hello ").unwrap();
 
     let (cm, srv) = make_connected_cm(
         "tab-ft",
@@ -1832,7 +1834,7 @@ async fn file_grants_ft_pinning_resume_acks_and_chunked_assets() {
     .await
     .unwrap();
     assert_eq!(fs::read(&dl_file).unwrap(), b"hello world!");
-    assert!(!dir.path().join("download.bin.vcxpart").exists());
+    assert!(!dl_part.exists());
 
     // Resumable upload: first attempt drops transiently, second resumes from offset 6.
     dialer.push_err(FileTransferError::RetryableIo(
@@ -3519,5 +3521,711 @@ async fn terminate_epoch_if_abandoned_cancels_active_transfers() {
     assert!(
         canceled,
         "abandoned request drain timeout must cancel active transfers"
+    );
+}
+
+// --- Regression tests for PR #542 CodeRabbit review findings -----------------
+
+#[tokio::test]
+async fn dm_history_clear_erases_ratchet_archive_on_both_paths() {
+    struct ArchiveEraseHook {
+        erased: Mutex<Vec<(String, String)>>,
+    }
+    impl RatchetAppHook for ArchiveEraseHook {
+        fn erase_cleared_archive(&self, cm: &ConnManager, peer: &str) {
+            self.erased
+                .lock()
+                .unwrap()
+                .push((cm.tab_id().to_owned(), peer.to_owned()));
+        }
+    }
+
+    let dir = TempDir::new("dm-clear-archive");
+    let id = Identity::generate("alice").unwrap();
+    let mgr = IdentityManager::new(
+        dir.path(),
+        "default",
+        "off",
+        Some(Arc::new(NoopKeyProtector)),
+    );
+    let ids_dir = dir.path().join("identities");
+    fs::create_dir_all(&ids_dir).unwrap();
+    fs::write(
+        ids_dir.join("default.json"),
+        serde_json::to_vec_pretty(&id).unwrap(),
+    )
+    .unwrap();
+
+    let hook = Arc::new(ArchiveEraseHook {
+        erased: Mutex::new(Vec::new()),
+    });
+    let app = App::with_config(AppConfig {
+        settings_path: Some(dir.path().join("settings.json")),
+        identity_manager: Some(mgr),
+        ratchet_hook: Some(hook.clone()),
+        ..Default::default()
+    });
+    let (cm1, _srv1) = make_connected_cm(
+        "tab-a",
+        "a.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let (cm2, _srv2) = make_connected_cm(
+        "tab-b",
+        "b.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let t1 = app.register_tab_with_cm(cm1, "a.example:12333", "alice", "", true);
+    let _t2 = app.register_tab_with_cm(cm2, "b.example:12333", "alice", "", false);
+
+    // Failed clear (empty peer) must NOT erase archive.
+    assert!(app.dm_history_clear("").is_err());
+    assert!(hook.erased.lock().unwrap().is_empty());
+
+    // Direct dm_history_clear erases archive across all registered tabs.
+    app.dm_history_append(
+        "peer-1",
+        "bob",
+        DmEntry {
+            from_unique_id: "peer-1".to_owned(),
+            body: "secret".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    app.dm_history_clear("peer-1").unwrap();
+    let erased = hook.erased.lock().unwrap().clone();
+    assert_eq!(erased.len(), 2);
+    assert!(erased.iter().all(|(_, peer)| peer == "peer-1"));
+
+    // Context-bound dm_history_clear_for_context also erases archive after clear succeeds.
+    hook.erased.lock().unwrap().clear();
+    let ctx = app.dm_history_context_for_tab(&t1).unwrap();
+    app.dm_history_clear_for_context(&ctx, "peer-2").unwrap();
+    let erased2 = hook.erased.lock().unwrap().clone();
+    assert_eq!(erased2.len(), 2);
+    assert!(erased2.iter().all(|(_, peer)| peer == "peer-2"));
+
+    // Stale context must fail and NOT erase archive.
+    hook.erased.lock().unwrap().clear();
+    app.bump_identity_generation();
+    assert!(app.dm_history_clear_for_context(&ctx, "peer-3").is_err());
+    assert!(hook.erased.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tracked_direct_send_records_outbox_entry_before_await_for_drop_recovery() {
+    struct BlockingRatchetHook {
+        started: Arc<tokio::sync::Notify>,
+        fail_definite: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl RatchetAppHook for BlockingRatchetHook {
+        fn is_configured(&self, _cm: &ConnManager) -> bool {
+            true
+        }
+        fn send_direct<'a>(
+            &'a self,
+            _cm: &'a ConnManager,
+            _pinned_epoch: Option<u64>,
+            _operation_id: &'a str,
+            _target: &'a str,
+            _text: &'a str,
+            _ttl: i64,
+        ) -> BoxFuture<'a, Result<(), (String, bool)>> {
+            let started = Arc::clone(&self.started);
+            let definite = self.fail_definite.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if definite {
+                    return Err(("peer rejected before commit".to_owned(), false));
+                }
+                started.notify_one();
+                std::future::pending::<Result<(), (String, bool)>>().await
+            })
+        }
+    }
+
+    let dir = TempDir::new("outbox-presend-drop");
+    let (cm, _srv) = make_connected_cm(
+        "tab-outbox",
+        "outbox.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let started = Arc::new(tokio::sync::Notify::new());
+    let fail_definite = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = Arc::new(BlockingRatchetHook {
+        started: Arc::clone(&started),
+        fail_definite: Arc::clone(&fail_definite),
+    });
+    let app = App::with_config(AppConfig {
+        settings_path: Some(dir.path().join("settings.json")),
+        ratchet_hook: Some(hook),
+        ..Default::default()
+    });
+    let tab = app.register_tab_with_cm(cm, "outbox.example:12333", "alice", "", true);
+    let op_id = "11111111-1111-4111-8111-111111111111";
+
+    // Start tracked send, wait until ratchet hook has been entered, then drop the future.
+    {
+        let mut fut = Box::pin(app.send_chat_operation_for_tab(
+            &tab,
+            "direct",
+            "peer-uid",
+            "dropped mid-flight",
+            0,
+            op_id,
+        ));
+        tokio::select! {
+            _ = &mut fut => panic!("blocking ratchet send unexpectedly completed"),
+            () = started.notified() => {}
+        }
+    }
+
+    // Listing outbox must surface the interrupted send as uncertain for recovery.
+    let listed = app
+        .chat_outbox_for_tab(
+            &tab,
+            ChatOutboxRequest {
+                action: "list".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].id, op_id);
+    assert_eq!(listed.entries[0].state, "uncertain");
+    assert!(listed.entries[0].attempted);
+
+    // Retrying with the same operation_id and failing definitively (uncertain == false)
+    // must preserve the existing uncertain entry rather than deleting it.
+    fail_definite.store(true, Ordering::SeqCst);
+    assert!(
+        app.send_chat_operation_for_tab(&tab, "direct", "peer-uid", "dropped mid-flight", 0, op_id)
+            .await
+            .is_err()
+    );
+    let after_retry = app
+        .chat_outbox_for_tab(
+            &tab,
+            ChatOutboxRequest {
+                action: "list".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_retry.entries.len(), 1);
+    assert_eq!(after_retry.entries[0].state, "uncertain");
+
+    // A brand-new operation_id that fails definitively (uncertain == false) is cleaned up.
+    let op_id2 = "22222222-2222-4222-8222-222222222222";
+    assert!(
+        app.send_chat_operation_for_tab(&tab, "direct", "peer-uid", "never sent", 0, op_id2)
+            .await
+            .is_err()
+    );
+    let after_fresh = app
+        .chat_outbox_for_tab(
+            &tab,
+            ChatOutboxRequest {
+                action: "list".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_fresh.entries.len(), 1);
+    assert_eq!(after_fresh.entries[0].id, op_id);
+}
+
+#[tokio::test]
+async fn completed_vcxpart_file_is_preserved_and_long_filenames_succeed() {
+    let dir = TempDir::new("ft-partial-ns");
+    let grants = FileGrantStore::new();
+
+    // 1. Complete a download literally named `report.vcxpart`.
+    let report_vcxpart = dir.path().join("report.vcxpart");
+    let original_bytes = b"important completed report.vcxpart content that is longer".to_vec();
+    fs::write(&report_vcxpart, &original_bytes).unwrap();
+
+    // 2. Start a download named `report` whose remote server rejects with an error.
+    let report = dir.path().join("report");
+    grants.grant_native_path("download", &report).unwrap();
+    let dest = grants.open_download_selection(&report, "").unwrap();
+    let (cm, _srv) = make_connected_cm(
+        "tab-vcxpart",
+        "127.0.0.1:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let ep = resolve_ft_target(
+        &cm,
+        &FileTransferInitResponse {
+            port: 12334,
+            tls: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let dialer = QueueFtDialer::new();
+    let (cli, mut srv) = tokio::io::duplex(16 * 1024);
+    dialer.push_stream(cli);
+    tokio::spawn(async move {
+        let init = read_frame_async(&mut srv).await.unwrap();
+        let v: Value = serde_json::from_slice(&init.payload).unwrap();
+        // Must NOT reuse `report.vcxpart`'s length as resume offset!
+        assert_eq!(v["offset"].as_i64(), Some(0));
+        write_frame_async(
+            &mut srv,
+            &Frame::new(FT_STATUS, br#"{"ok":false,"error":"rejected"}"#.to_vec()),
+        )
+        .await
+        .unwrap();
+    });
+    let mut prog = FtProgress {
+        id: "dl-report".to_owned(),
+        direction: "download".to_owned(),
+        name: "report".to_owned(),
+        status: "active".to_owned(),
+        ..Default::default()
+    };
+    let err = ft_download_approved(
+        &cm,
+        dialer.as_ref(),
+        "dl-report",
+        &ep,
+        "tok",
+        "tx-1",
+        &dest,
+        &mut prog,
+    )
+    .await
+    .expect_err("server rejected");
+    assert!(err.is_rejected());
+    assert_eq!(
+        fs::read(&report_vcxpart).unwrap(),
+        original_bytes,
+        "completed report.vcxpart must remain completely intact"
+    );
+
+    // 3. Near-NAME_MAX (250-byte) destination names work for both downloads and attachment saves.
+    let long_name = format!("{}.bin", "a".repeat(246));
+    assert_eq!(long_name.len(), 250);
+    let long_dl = dir.path().join(&long_name);
+    grants.grant_native_path("download", &long_dl).unwrap();
+    let long_dest = grants.open_download_selection(&long_dl, "").unwrap();
+    assert!(long_dest.part_name().len() <= 64);
+    {
+        let (mut f, have, _) = long_dest.open_partial_for_resume().unwrap();
+        assert_eq!(have, 0);
+        use std::io::Write as _;
+        f.write_all(b"long-ok").unwrap();
+    }
+    long_dest.finalize().unwrap();
+    assert_eq!(fs::read(&long_dl).unwrap(), b"long-ok");
+
+    let long_att = dir.path().join(format!("{}.dat", "b".repeat(246)));
+    write_chat_attachment_atomically(&long_att, b"att-long-ok").unwrap();
+    assert_eq!(fs::read(&long_att).unwrap(), b"att-long-ok");
+}
+
+#[tokio::test]
+async fn supplied_upload_init_rejects_reconnected_epoch_and_cancels_during_init() {
+    // 1. init_upload_on carries its issuance epoch; reconnecting cm invalidates it.
+    let (cm, mut srv1) = make_connected_cm(
+        "tab-up-epoch",
+        "127.0.0.1:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let req = UploadRequest {
+        channel_id: 1,
+        folder: String::new(),
+        name: "a.bin".to_owned(),
+        size: 4,
+        sum: hex::encode(Sha256::digest(b"test")),
+    };
+    let srv_task = tokio::spawn(async move {
+        let f = read_frame_async(&mut srv1).await.unwrap();
+        assert_eq!(f.msg_type, MSG_FILE_TRANSFER_INIT.0);
+        let resp = encode(
+            MSG_FILE_TRANSFER_INIT_RESPONSE,
+            &FileTransferInitResponse {
+                transfer_id: "tx-old".to_owned(),
+                token: "tok-old".to_owned(),
+                port: 12334,
+                tls: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_frame_async(&mut srv1, &resp).await.unwrap();
+        // Keep server side open until caller disconnects so epoch stays active.
+        srv1
+    });
+    let first = init_upload_on(&cm, &req).await.unwrap();
+    let _srv1_keep = srv_task.await.unwrap();
+
+    // Disconnect and re-attach a new stream on the same ConnManager (bumping transfer_epoch).
+    cm.disconnect().await;
+    let (cli2, _srv2) = tokio::io::duplex(16 * 1024);
+    cm.attach_stream(DialedStream {
+        stream: Box::new(cli2),
+        transport: TransportKind::Plaintext,
+        remote_addr: Some("127.0.0.1:12333".to_owned()),
+    });
+    let dialer = QueueFtDialer::new();
+    let data = b"test".to_vec();
+    let err = upload_with_resume(
+        &cm,
+        dialer.as_ref(),
+        "up-stale",
+        &req,
+        &data,
+        Some(first),
+        |_| {},
+        None,
+        |_| Duration::from_millis(1),
+    )
+    .await
+    .expect_err("stale init from prior epoch must be rejected");
+    assert!(
+        err.to_string().contains("not connected"),
+        "unexpected err: {err}"
+    );
+
+    // 2. cancel_transfer_for_tab during initial upload MSG_FILE_TRANSFER_INIT wait cancels cleanly.
+    let (cm3, mut srv3) = make_connected_cm(
+        "tab-up-cancel",
+        "127.0.0.1:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let app = App::with_config(AppConfig {
+        ft_dialer: dialer.clone(),
+        ..Default::default()
+    });
+    let tab = app.register_tab_with_cm(cm3, "127.0.0.1:12333", "alice", "", true);
+    let app_clone = Arc::clone(&app);
+    let tab_clone = tab.clone();
+    let upload_task = tokio::spawn(async move {
+        app_clone
+            .upload_file_progress_for_tab(
+                &tab_clone,
+                "up-cancel-init",
+                1,
+                "",
+                "wait.bin",
+                &BASE64_STD.encode(b"payload"),
+            )
+            .await
+    });
+    // Wait until the server receives MSG_FILE_TRANSFER_INIT, then cancel BEFORE replying.
+    let init_f = read_frame_async(&mut srv3).await.unwrap();
+    assert_eq!(init_f.msg_type, MSG_FILE_TRANSFER_INIT.0);
+    app.cancel_transfer_for_tab(&tab, "up-cancel-init").unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(2), upload_task)
+        .await
+        .expect("upload did not abort on cancel during init")
+        .unwrap();
+    assert!(res.is_err());
+    assert!(
+        res.unwrap_err().contains("canceled"),
+        "expected canceled error"
+    );
+}
+
+#[test]
+fn desktop_settings_are_serialized_and_reentrant_safe() {
+    struct ReentrantOpacityHooks {
+        applied: Mutex<Vec<i32>>,
+        reenter_once: std::sync::atomic::AtomicBool,
+        app_ref: Mutex<Option<Arc<App>>>,
+    }
+    impl DesktopHooks for ReentrantOpacityHooks {
+        fn set_window_opacity(&self, pct: i32) -> Result<(), String> {
+            self.applied.lock().unwrap().push(pct);
+            if self.reenter_once.swap(false, Ordering::SeqCst)
+                && let Some(app) = self.app_ref.lock().unwrap().clone()
+            {
+                // Re-entering get_settings + update_settings from inside the hook must not deadlock.
+                assert_eq!(app.get_settings().window_opacity, pct);
+                app.update_settings(|s| {
+                    s.ui_font_size = 15;
+                })
+                .unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new("desktop-settings-seq");
+    let hooks = Arc::new(ReentrantOpacityHooks {
+        applied: Mutex::new(Vec::new()),
+        reenter_once: std::sync::atomic::AtomicBool::new(true),
+        app_ref: Mutex::new(None),
+    });
+    let app = App::with_config(AppConfig {
+        settings_path: Some(dir.path().join("settings.json")),
+        desktop_hooks: hooks.clone(),
+        ..Default::default()
+    });
+    *hooks.app_ref.lock().unwrap() = Some(Arc::clone(&app));
+
+    app.set_window_opacity(65).unwrap();
+    assert_eq!(app.get_settings().window_opacity, 65);
+    assert_eq!(app.get_settings().ui_font_size, 15);
+
+    // Concurrent updates must leave the last applied desktop hook matching the final saved setting.
+    let mut handles = Vec::new();
+    for pct in [30, 45, 60, 75, 90, 50, 80, 40] {
+        let a = Arc::clone(&app);
+        handles.push(std::thread::spawn(move || {
+            a.set_window_opacity(pct).unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let last_applied = *hooks.applied.lock().unwrap().last().unwrap();
+    assert_eq!(app.get_settings().window_opacity, last_applied);
+    assert_eq!(
+        noxa_client::settings::load_settings_at(&dir.path().join("settings.json")).window_opacity,
+        last_applied
+    );
+}
+
+#[test]
+fn restore_identity_persists_active_selection_and_rolls_back_on_save_failure() {
+    let dir = TempDir::new("restore-id-persist");
+    let settings_path = dir.path().join("settings.json");
+    let mgr = IdentityManager::new(
+        dir.path(),
+        "default",
+        "off",
+        Some(Arc::new(NoopKeyProtector)),
+    );
+    let initial_id = mgr.active_identity().unwrap().0;
+    let imported_id = Identity::generate("Restored Work").unwrap();
+    let import_src = dir.path().join("backup-work.json");
+    fs::write(
+        &import_src,
+        serde_json::to_vec_pretty(&imported_id).unwrap(),
+    )
+    .unwrap();
+
+    let app = App::with_config(AppConfig {
+        settings_path: Some(settings_path.clone()),
+        identity_manager: Some(mgr),
+        ..Default::default()
+    });
+    let adopted = app.restore_identity_from(&import_src).unwrap();
+    assert_eq!(app.get_settings().active_identity, adopted);
+    let loaded_settings = noxa_client::settings::load_settings_at(&settings_path);
+    assert_eq!(loaded_settings.active_identity, adopted);
+
+    // Simulated restart: constructing a fresh App with persisted Settings selects the restored identity.
+    let mgr_restarted =
+        IdentityManager::new(dir.path(), "", "off", Some(Arc::new(NoopKeyProtector)));
+    let app_restarted = App::with_config(AppConfig {
+        settings: loaded_settings,
+        settings_path: Some(settings_path.clone()),
+        identity_manager: Some(mgr_restarted),
+        ..Default::default()
+    });
+    assert_eq!(
+        app_restarted.active_identity().unwrap().public_key,
+        imported_id.public_key
+    );
+    assert_ne!(
+        app_restarted.active_identity().unwrap().public_key,
+        initial_id.public_key
+    );
+
+    // Failure path: if saving settings fails (settings_path points at a directory),
+    // manager selection and in-memory settings stay on the previous identity.
+    let dir_bad = TempDir::new("restore-id-fail");
+    let bad_settings_path = dir_bad.path().join("settings-as-dir");
+    fs::create_dir_all(&bad_settings_path).unwrap();
+    let mgr_bad = IdentityManager::new(
+        dir_bad.path(),
+        "default",
+        "off",
+        Some(Arc::new(NoopKeyProtector)),
+    );
+    let orig_pub = mgr_bad.active_identity().unwrap().0.public_key.clone();
+    let app_bad = App::with_config(AppConfig {
+        settings_path: Some(bad_settings_path),
+        identity_manager: Some(mgr_bad),
+        ..Default::default()
+    });
+    assert!(app_bad.restore_identity_from(&import_src).is_err());
+    assert_eq!(app_bad.active_identity().unwrap().public_key, orig_pub);
+    assert!(app_bad.get_settings().active_identity.is_empty());
+}
+
+#[tokio::test]
+async fn set_status_unicode_turkish_dotted_i_matches_go_server_ack() {
+    let (cm, mut srv) = make_connected_cm(
+        "tab-status-i",
+        "status.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let srv_task = tokio::spawn(async move {
+        let f = read_frame_async(&mut srv).await.unwrap();
+        assert_eq!(f.msg_type, MSG_SET_STATUS.0);
+        // Go server runs strings.ToLower("ONLİNE") -> "online" -> acks "".
+        let ack = Frame::new(
+            MSG_STATUS_SAVED.raw(),
+            serde_json::to_vec(&json!({
+                "client_id": "cli-1",
+                "status": "",
+                "message": "here"
+            }))
+            .unwrap(),
+        );
+        write_frame_async(&mut srv, &ack).await.unwrap();
+    });
+
+    noxa_client::app::social_polls::set_status_on(&cm, "ONL\u{0130}NE", "here")
+        .await
+        .expect("ONLİNE must match Go server's empty online acknowledgement");
+    srv_task.await.unwrap();
+}
+
+#[test]
+fn trim_journal_keeps_both_snapshot_and_subscriptions_at_cap_plus_one() {
+    let mut journal = Vec::with_capacity(JOURNAL_CAP + 1);
+    journal.push(JournalEntry {
+        name: "snapshot".to_owned(),
+        payload: r#"{"channels":[]}"#.to_owned(),
+    });
+    journal.push(JournalEntry {
+        name: "subscriptions".to_owned(),
+        payload: r#"{"ids":[1]}"#.to_owned(),
+    });
+    for i in 0..(JOURNAL_CAP - 1) {
+        journal.push(JournalEntry {
+            name: "event".to_owned(),
+            payload: format!("{{\"seq\":{i}}}"),
+        });
+    }
+    assert_eq!(journal.len(), JOURNAL_CAP + 1);
+    let trimmed = trim_journal(journal);
+    assert_eq!(trimmed.len(), JOURNAL_CAP);
+    assert_eq!(trimmed[0].name, "snapshot");
+    assert_eq!(trimmed[1].name, "subscriptions");
+    assert_eq!(
+        trimmed.last().unwrap().payload,
+        format!("{{\"seq\":{}}}", JOURNAL_CAP - 2)
+    );
+}
+
+#[tokio::test]
+async fn tab_id_allocation_avoids_collisions_and_cancel_repairs_active_tab() {
+    let dir = TempDir::new("tabs-id-cancel");
+    let mgr = IdentityManager::new(
+        dir.path(),
+        "default",
+        "off",
+        Some(Arc::new(NoopKeyProtector)),
+    );
+    let _ = mgr.active_identity().unwrap();
+    let sink = Arc::new(RecordingSink::default());
+    let app = App::with_config(AppConfig {
+        identity_manager: Some(mgr),
+        event_sink: Some(sink.clone()),
+        ..Default::default()
+    });
+
+    // 1. Register a pre-built ConnManager with ID "tab-1", then register another with "tab-1".
+    let (cm1, _srv1) = make_connected_cm(
+        "tab-1",
+        "one.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let (cm2, _srv2) = make_connected_cm(
+        "tab-1",
+        "two.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let id1 = app.register_tab_with_cm(cm1.clone(), "one.example:12333", "alice", "", true);
+    let id2 = app.register_tab_with_cm(cm2.clone(), "two.example:12333", "bob", "", false);
+    assert_eq!(id1, "tab-1");
+    assert_ne!(
+        id2, "tab-1",
+        "duplicate tab ID must allocate a fresh unused ID"
+    );
+    assert_eq!(app.list_tabs().len(), 2);
+    assert!(Arc::ptr_eq(&app.tab_cm_by_id("tab-1").unwrap(), &cm1));
+
+    // 2. Start a pending connection against a stalled listener so we can select it and cancel it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let _accept_task = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener.accept().await {
+            std::future::pending::<()>().await;
+        }
+    });
+
+    let app_conn = Arc::clone(&app);
+    let mut connect_fut = Box::pin(async move {
+        app_conn
+            .connect_named_bookmark_tab_with_id("", &addr, "charlie", "", "", "")
+            .await
+    });
+    // Poll once so `new_identity_tab` registers the pending tab and starts dialing.
+    let pending_tab_id = loop {
+        tokio::select! {
+            _ = &mut connect_fut => panic!("stalled connect unexpectedly finished"),
+            () = tokio::time::sleep(Duration::from_millis(10)) => {
+                let tabs = app.list_tabs();
+                if tabs.len() == 3 {
+                    break tabs[2].id.clone();
+                }
+            }
+        }
+    };
+    assert_ne!(pending_tab_id, id1);
+    assert_ne!(pending_tab_id, id2);
+
+    let active_tab_id = |a: &App| -> String {
+        a.list_tabs()
+            .into_iter()
+            .find(|t| t.active)
+            .map(|t| t.id)
+            .unwrap_or_default()
+    };
+
+    // Select the pending tab, then drop the pending connection future.
+    app.set_active_tab(&pending_tab_id);
+    assert_eq!(active_tab_id(&app), pending_tab_id);
+    drop(connect_fut);
+
+    // Active tab and active ConnManager must switch back to a valid registered tab!
+    assert_eq!(app.list_tabs().len(), 2);
+    assert_ne!(active_tab_id(&app), pending_tab_id);
+    assert_eq!(active_tab_id(&app), id2);
+    assert!(Arc::ptr_eq(&app.cm_load().unwrap(), &cm2));
+    let events = sink.snapshot();
+    assert!(
+        events
+            .iter()
+            .any(|(n, v)| n == "tab_reset" && v == &Value::String(id2.clone()))
     );
 }

@@ -774,10 +774,23 @@ impl App {
         } else {
             0
         };
+        let mut pre_send_guard = None;
+        if let Some(Ok(ref store)) = store_res {
+            match self.begin_outbox_operation(&cm, store, scope, target, text, operation_id, ttl) {
+                Ok(guard) => pre_send_guard = Some(guard),
+                Err(super::chat_tools::OutboxBeginError::AlreadySending) => {
+                    return Err("sending has started; check history".to_owned());
+                }
+                Err(super::chat_tools::OutboxBeginError::Storage) => {}
+            }
+        }
         let send_res = self
             .send_chat_operation_ttl(&cm, scope, target, text, reply_to_id, operation_id, ttl)
             .await;
         if tracked {
+            let previous = pre_send_guard
+                .take()
+                .map(super::chat_tools::OutboxSendGuard::release);
             match send_res {
                 Ok(()) => {
                     if let Some(Ok(store)) = store_res {
@@ -809,6 +822,16 @@ impl App {
                             );
                             msg.push_str(&se);
                             msg.push(')');
+                        }
+                    } else if let Some(Ok(store)) = store_res {
+                        match previous {
+                            Some(Some(prev)) => {
+                                self.restore_outbox_operation(&store, operation_id, prev);
+                            }
+                            Some(None) => {
+                                self.forget_outbox_operation(&store, operation_id);
+                            }
+                            None => {}
                         }
                     }
                     return Err(msg);

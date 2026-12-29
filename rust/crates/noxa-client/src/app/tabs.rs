@@ -4,7 +4,7 @@
 //! `client/tab_requests.go`, `client/tab_transfers.go`, and
 //! `client/tab_transfer_reconnect.go`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::ThreadId;
 
@@ -165,58 +165,58 @@ impl TabState {
 /// [`JOURNAL_BYTE_CAP`], always retaining the newest entry as well as the
 /// latest `"snapshot"` (and latest `"subscriptions"` / `"server_rules"`)
 /// state entries so tab activation can reconstruct the tree (`trimJournal`).
-pub fn trim_journal(mut journal: Vec<JournalEntry>) -> Vec<JournalEntry> {
-    let start = journal.len().saturating_sub(JOURNAL_CAP);
-    let mut total = 0usize;
-    let mut keep = journal.len();
-    while keep > start {
-        let next = total.saturating_add(journal[keep - 1].payload.len());
-        if next > JOURNAL_BYTE_CAP && keep < journal.len() {
-            break;
-        }
-        total = next;
-        keep -= 1;
-    }
-    if keep == 0 {
+pub fn trim_journal(journal: Vec<JournalEntry>) -> Vec<JournalEntry> {
+    if journal.len() <= JOURNAL_CAP
+        && journal
+            .iter()
+            .try_fold(0usize, |acc, e| acc.checked_add(e.payload.len()))
+            .is_some_and(|total| total <= JOURNAL_BYTE_CAP)
+    {
         return journal;
     }
-    // Rescue the latest sticky base-state entries from the dropped prefix so
-    // > JOURNAL_CAP events never evict the tree snapshot, subscriptions, or
-    // pending server rules needed to rebuild state on tab switch.
-    let mut sticky_indices: Vec<usize> = Vec::with_capacity(3);
+    // Select the latest sticky base-state entries independently of the tail
+    // boundary so reserving space for one sticky entry can never evict another.
+    let mut required: Vec<usize> = Vec::with_capacity(4);
     for sticky_name in ["snapshot", "subscriptions", "server_rules"] {
-        let present_in_tail = journal[keep..].iter().any(|e| e.name == sticky_name);
-        if !present_in_tail
-            && let Some(idx) = journal[..keep].iter().rposition(|e| e.name == sticky_name)
-        {
-            sticky_indices.push(idx);
+        if let Some(idx) = journal.iter().rposition(|e| e.name == sticky_name) {
+            required.push(idx);
         }
     }
-    if sticky_indices.is_empty() {
-        journal.drain(..keep);
-        return journal;
+    if let Some(last) = journal.len().checked_sub(1)
+        && !required.contains(&last)
+    {
+        required.push(last);
     }
-    sticky_indices.sort_unstable();
-    let mut out = Vec::with_capacity(JOURNAL_CAP.min(journal.len()));
-    let mut sticky_bytes = 0usize;
-    for &idx in &sticky_indices {
-        sticky_bytes = sticky_bytes.saturating_add(journal[idx].payload.len());
-        out.push(journal[idx].clone());
+
+    let mut keep_flags = vec![false; journal.len()];
+    let mut kept_bytes = 0usize;
+    for &idx in &required {
+        keep_flags[idx] = true;
+        kept_bytes = kept_bytes.saturating_add(journal[idx].payload.len());
     }
-    let remaining_cap = JOURNAL_CAP.saturating_sub(out.len());
-    let tail_start = journal.len().saturating_sub(remaining_cap).max(keep);
-    let mut tail_keep = journal.len();
-    let mut tail_total = sticky_bytes;
-    while tail_keep > tail_start {
-        let next = tail_total.saturating_add(journal[tail_keep - 1].payload.len());
-        if next > JOURNAL_BYTE_CAP && tail_keep < journal.len() {
+    let mut kept_count = required.len();
+
+    for idx in (0..journal.len()).rev() {
+        if keep_flags[idx] {
+            continue;
+        }
+        if kept_count >= JOURNAL_CAP {
             break;
         }
-        tail_total = next;
-        tail_keep -= 1;
+        let next_bytes = kept_bytes.saturating_add(journal[idx].payload.len());
+        if next_bytes > JOURNAL_BYTE_CAP {
+            break;
+        }
+        keep_flags[idx] = true;
+        kept_count += 1;
+        kept_bytes = next_bytes;
     }
-    out.extend(journal.drain(tail_keep..));
-    out
+
+    journal
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| keep_flags[idx].then_some(entry))
+        .collect()
 }
 
 /// Recognizes an exact Unicode case-insensitive `@nickname` mention terminated
@@ -557,6 +557,7 @@ impl PublishSequencer {
 #[derive(Default)]
 pub(crate) struct TabsState {
     pub(crate) tabs: HashMap<String, TabState>,
+    pub(crate) reserved_ids: HashSet<String>,
     pub(crate) order: Vec<String>,
     pub(crate) active_id: String,
     pub(crate) activation_generation: u64,
@@ -582,6 +583,15 @@ impl App {
         Ok(Arc::clone(&tab.expect("checked valid").cm))
     }
 
+    fn next_unused_tab_id_locked(&self, st: &TabsState) -> String {
+        loop {
+            let candidate = format!("tab-{}", self.next_tab_seq());
+            if !st.tabs.contains_key(&candidate) && !st.reserved_ids.contains(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
     /// Registers a pre-built `ConnManager` as a new tab and optionally
     /// activates it (useful for tests and custom transport setups).
     pub fn register_tab_with_cm(
@@ -592,23 +602,33 @@ impl App {
         bookmark: &str,
         activate: bool,
     ) -> String {
-        let id = if cm.tab_id().is_empty() {
-            format!("tab-{}", self.next_tab_seq())
-        } else {
-            cm.tab_id().to_owned()
-        };
-        let mut ts = TabState::new(id.clone(), cm);
-        ts.info.addr = addr.to_owned();
-        ts.info.nickname = nickname.to_owned();
-        ts.info.connected = ts.cm.connected();
-        ts.bookmark = bookmark.to_owned();
-        {
+        let connected = cm.connected();
+        let requested = cm.tab_id().to_owned();
+        let id = {
             let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let id = if !requested.is_empty()
+                && !st.tabs.contains_key(&requested)
+                && !st.reserved_ids.contains(&requested)
+            {
+                if let Some(n) = requested
+                    .strip_prefix("tab-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    self.bump_tab_seq_at_least(n);
+                }
+                requested
+            } else {
+                self.next_unused_tab_id_locked(&st)
+            };
+            let mut ts = TabState::new(id.clone(), cm);
+            ts.info.addr = addr.to_owned();
+            ts.info.nickname = nickname.to_owned();
+            ts.info.connected = connected;
+            ts.bookmark = bookmark.to_owned();
             st.tabs.insert(id.clone(), ts);
-            if !st.order.iter().any(|existing| existing == &id) {
-                st.order.push(id.clone());
-            }
-        }
+            st.order.push(id.clone());
+            id
+        };
         if activate {
             self.activate(&id);
         }
@@ -1085,16 +1105,102 @@ impl App {
 
     fn new_identity_tab(self: &Arc<Self>) -> Result<(String, Arc<ConnManager>), String> {
         let id_val = self.active_identity()?;
-        let tab_id = format!("tab-{}", self.next_tab_seq());
+        let tab_id = {
+            let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_quitting() {
+                return Err("application is shutting down".to_owned());
+            }
+            let id = self.next_unused_tab_id_locked(&st);
+            st.reserved_ids.insert(id.clone());
+            id
+        };
+        struct ReserveGuard<'a> {
+            app: &'a App,
+            tab_id: Option<String>,
+        }
+        impl Drop for ReserveGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.tab_id.take() {
+                    let mut st = self
+                        .app
+                        .tabs_mu
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st.reserved_ids.remove(&id);
+                }
+            }
+        }
+        let mut reserve_guard = ReserveGuard {
+            app: self,
+            tab_id: Some(tab_id.clone()),
+        };
         let cm = self.build_tab_manager(&tab_id, Some(id_val));
         let ts = TabState::new(tab_id.clone(), Arc::clone(&cm));
         let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        st.reserved_ids.remove(&tab_id);
+        reserve_guard.tab_id = None;
         if self.is_quitting() {
             return Err("application is shutting down".to_owned());
         }
         st.tabs.insert(tab_id.clone(), ts);
         st.order.push(tab_id.clone());
         Ok((tab_id, cm))
+    }
+
+    fn remove_pending_tab_sync(&self, tab_id: &str, cm: &Arc<ConnManager>) {
+        let tab_id_owned = tab_id.to_owned();
+        let cm_ref = Arc::clone(cm);
+        self.publish_seq.serialize(self, || {
+            let (removed, next_activation) = {
+                let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                if !st
+                    .tabs
+                    .get(&tab_id_owned)
+                    .is_some_and(|ts| Arc::ptr_eq(&ts.cm, &cm_ref))
+                {
+                    return (false, None);
+                }
+                st.tabs.remove(&tab_id_owned);
+                let was_active = st.active_id == tab_id_owned;
+                let idx = st.order.iter().position(|id| id == &tab_id_owned);
+                if let Some(i) = idx {
+                    st.order.remove(i);
+                }
+                let next_activation = if was_active {
+                    let next = if let Some(i) = idx
+                        && i < st.order.len()
+                    {
+                        st.order[i].clone()
+                    } else {
+                        st.order.last().cloned().unwrap_or_default()
+                    };
+                    let act = self.activate_locked(&mut st, &next);
+                    Some((next, act))
+                } else {
+                    None
+                };
+                (true, next_activation)
+            };
+            if !removed {
+                return (false, None);
+            }
+            let publish_tab_id = tab_id_owned.clone();
+            let task: Option<PublishTask> =
+                if let Some((next, Some((active_cm, journal, generation)))) = next_activation {
+                    Some(Box::new(move |app: &App| {
+                        app.emit_plain("tab_closed", Value::String(publish_tab_id));
+                        app.finish_activate_serialized(
+                            &next,
+                            active_cm.as_ref(),
+                            &journal,
+                            generation,
+                        );
+                    }) as PublishTask)
+                } else {
+                    None
+                };
+            (true, task)
+        });
     }
 
     /// Connects in a new tab with explicit bookmark and display name
@@ -1147,21 +1253,7 @@ impl App {
                 if !self.armed {
                     return;
                 }
-                {
-                    let mut st = self
-                        .app
-                        .tabs_mu
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if st
-                        .tabs
-                        .get(&self.tab_id)
-                        .is_some_and(|ts| Arc::ptr_eq(&ts.cm, &self.cm))
-                    {
-                        st.tabs.remove(&self.tab_id);
-                        st.order.retain(|id| id != &self.tab_id);
-                    }
-                }
+                self.app.remove_pending_tab_sync(&self.tab_id, &self.cm);
                 self.cm.close_now();
             }
         }
@@ -1182,7 +1274,8 @@ impl App {
         };
         if let Err(err) = cm.connect_named(creds).await {
             pending_guard.armed = false;
-            self.remove_tab(&tab_id).await;
+            self.remove_pending_tab_sync(&tab_id, &cm);
+            cm.disconnect().await;
             let msg = format_connect_error(&cm, &err);
             return ConnectTabResult {
                 error: msg,
@@ -1192,14 +1285,6 @@ impl App {
         let still_registered = {
             let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_quitting() {
-                if st
-                    .tabs
-                    .get(&tab_id)
-                    .is_some_and(|ts| Arc::ptr_eq(&ts.cm, &cm))
-                {
-                    st.tabs.remove(&tab_id);
-                    st.order.retain(|id| id != &tab_id);
-                }
                 false
             } else if let Some(ts) = st.tabs.get_mut(&tab_id)
                 && Arc::ptr_eq(&ts.cm, &cm)
@@ -1219,6 +1304,7 @@ impl App {
         };
         if !still_registered {
             pending_guard.armed = false;
+            self.remove_pending_tab_sync(&tab_id, &cm);
             cm.disconnect().await;
             return ConnectTabResult {
                 error: ERR_TAB_CLOSED_WHILE_CONNECTING.to_owned(),
@@ -1345,20 +1431,6 @@ impl App {
                 rcm.disconnect().await;
             }
         }
-    }
-
-    async fn remove_tab(&self, tab_id: &str) {
-        let is_active = {
-            let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            st.active_id == tab_id && st.tabs.contains_key(tab_id)
-        };
-        if is_active {
-            self.close_tab_inner(tab_id, false).await;
-            return;
-        }
-        let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        st.tabs.remove(tab_id);
-        st.order.retain(|id| id != tab_id);
     }
 
     /// Recovers an unexpectedly disconnected tab in place (`ReconnectTab` in

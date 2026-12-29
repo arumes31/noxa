@@ -500,6 +500,42 @@ fn read_bounded_in_dir(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Str
     Ok(Some(out))
 }
 
+pub(crate) enum OutboxBeginError {
+    AlreadySending,
+    Storage,
+}
+
+pub(crate) struct OutboxSendGuard<'a> {
+    outbox_mu: &'a Mutex<OutboxRuntimeState>,
+    key: Option<String>,
+    previous: Option<(String, String, bool)>,
+}
+
+impl OutboxSendGuard<'_> {
+    pub(crate) fn release(mut self) -> Option<(String, String, bool)> {
+        if let Some(key) = self.key.take() {
+            let mut st = self
+                .outbox_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.sending.remove(&key);
+        }
+        self.previous.take()
+    }
+}
+
+impl Drop for OutboxSendGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut st = self
+                .outbox_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.sending.remove(&key);
+        }
+    }
+}
+
 // --- DmHistoryHost implementation for App ------------------------------------
 
 impl DmHistoryHost for App {
@@ -526,6 +562,10 @@ impl DmHistoryHost for App {
             return cm.identity();
         }
         self.active_identity()
+    }
+
+    fn erase_cleared_archive(&self, peer: &str) {
+        self.erase_cleared_archive_for_peer(peer);
     }
 }
 
@@ -577,6 +617,21 @@ impl App {
         )
     }
 
+    pub(crate) fn erase_cleared_archive_for_peer(&self, peer: &str) {
+        let Some(ref hook) = self.ratchet_hook else {
+            return;
+        };
+        let mut managers = self.all_tab_managers();
+        if let Some(active) = self.cm_load()
+            && !managers.iter().any(|m| Arc::ptr_eq(m, &active))
+        {
+            managers.push(active);
+        }
+        for cm in managers {
+            hook.erase_cleared_archive(&cm, peer);
+        }
+    }
+
     /// Clears a peer's stored DM conversation while keeping tombstones
     /// (`DMHistoryClear`).
     pub fn dm_history_clear(&self, peer: &str) -> Result<(), String> {
@@ -584,7 +639,9 @@ impl App {
             return Err("peer is required".to_owned());
         }
         let store = self.capture_dm_history_store()?;
-        store.clear_locked(self.dm_guard.dm_mutex(), peer)
+        store.clear_locked(self.dm_guard.dm_mutex(), peer)?;
+        self.erase_cleared_archive(peer);
+        Ok(())
     }
 
     /// Lists stored DM conversations most-recent first (`DMHistoryPeers`).
@@ -1020,6 +1077,105 @@ impl App {
         }
         self.send_chat_with_key_retry_on(cm, captured_epoch, msg, &entry.text)
             .await
+    }
+
+    /// Persists a tracked composer send in `"sending"` state and registers it in
+    /// `outbox_mu.sending` BEFORE awaiting the ratchet hook so dropping the
+    /// future mid-flight surfaces an `"uncertain"` entry for recovery.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_outbox_operation<'a>(
+        &'a self,
+        cm: &ConnManager,
+        store: &ChatOutboxStore,
+        scope: &str,
+        target: &str,
+        text: &str,
+        operation_id: &str,
+        ttl: i64,
+    ) -> Result<OutboxSendGuard<'a>, OutboxBeginError> {
+        let current = self
+            .outbox_store(cm)
+            .map_err(|_| OutboxBeginError::Storage)?;
+        if current.path != store.path {
+            return Err(OutboxBeginError::Storage);
+        }
+        let mut st = self
+            .outbox_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = format!("{}|{operation_id}", store.path.to_string_lossy());
+        if st.sending.contains(&key) {
+            return Err(OutboxBeginError::AlreadySending);
+        }
+        let mut entries = store
+            .load(&st.sending)
+            .map_err(|_| OutboxBeginError::Storage)?;
+        let now = now_unix_millis();
+        let previous = if let Some(existing) = entries.iter_mut().find(|e| e.id == operation_id) {
+            let prev = (
+                existing.state.clone(),
+                existing.error.clone(),
+                existing.attempted,
+            );
+            existing.state = "sending".to_owned();
+            existing.error.clear();
+            existing.attempted = true;
+            Some(prev)
+        } else {
+            if entries.len() >= OUTBOX_UNCERTAIN_CAP {
+                return Err(OutboxBeginError::Storage);
+            }
+            entries.push(ChatOutboxEntry {
+                id: operation_id.to_owned(),
+                scope: scope.to_owned(),
+                target: target.to_owned(),
+                text: text.to_owned(),
+                reply_to_id: 0,
+                created_at: now,
+                due_at: now,
+                state: "sending".to_owned(),
+                error: String::new(),
+                attempted: true,
+                ttl,
+            });
+            None
+        };
+        store
+            .save(&entries, &self.deletion_fence)
+            .map_err(|_| OutboxBeginError::Storage)?;
+        st.sending.insert(key.clone());
+        Ok(OutboxSendGuard {
+            outbox_mu: &self.outbox_mu,
+            key: Some(key),
+            previous,
+        })
+    }
+
+    /// Restores a pre-existing outbox entry's `(state, error, attempted)` when
+    /// a retried send fails definitively before committing (`uncertain == false`).
+    pub(crate) fn restore_outbox_operation(
+        &self,
+        store: &ChatOutboxStore,
+        operation_id: &str,
+        previous: (String, String, bool),
+    ) {
+        let st = self
+            .outbox_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = format!("{}|{operation_id}", store.path.to_string_lossy());
+        if st.sending.contains(&key) {
+            return;
+        }
+        let Ok(mut entries) = store.load(&st.sending) else {
+            return;
+        };
+        if let Some(existing) = entries.iter_mut().find(|e| e.id == operation_id) {
+            existing.state = previous.0;
+            existing.error = previous.1;
+            existing.attempted = previous.2;
+            let _ = store.save(&entries, &self.deletion_fence);
+        }
     }
 
     /// Records an uncertain composer send under `operation_id` (`keepOutboxOperation`).

@@ -20,7 +20,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::ThreadId;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cap_std::ambient_authority;
@@ -155,6 +156,9 @@ pub trait RatchetAppHook: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+    /// Erases archived ratchet message text for `peer` on `cm` after a local DM
+    /// history clear (`eraseClearedArchive` in `client/ratchet_session.go`).
+    fn erase_cleared_archive(&self, _cm: &ConnManager, _peer: &str) {}
 }
 
 /// Optional hook delegating legacy DM E2EE peer key/device lookups (Wave 7C-2)
@@ -287,6 +291,49 @@ struct CloseState {
     timer_cancel: Option<CloseTimerCancel>,
 }
 
+#[derive(Default)]
+struct DesktopSettingsSequencer {
+    owner: Mutex<Option<ThreadId>>,
+    cvar: Condvar,
+}
+
+impl DesktopSettingsSequencer {
+    fn serialize<R>(&self, f: impl FnOnce() -> R) -> R {
+        let me = std::thread::current().id();
+        let reentrant = {
+            let mut owner = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(cur) = *owner {
+                if cur == me {
+                    break;
+                }
+                owner = self
+                    .cvar
+                    .wait(owner)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if *owner == Some(me) {
+                true
+            } else {
+                *owner = Some(me);
+                false
+            }
+        };
+        if reentrant {
+            return f();
+        }
+        struct OwnerGuard<'a>(&'a DesktopSettingsSequencer);
+        impl Drop for OwnerGuard<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(PoisonError::into_inner);
+                *owner = None;
+                self.0.cvar.notify_all();
+            }
+        }
+        let _guard = OwnerGuard(self);
+        f()
+    }
+}
+
 /// Headless client application coordinator (`App` in `client/app.go`).
 pub struct App {
     pub(crate) file_grants: FileGrantStore,
@@ -305,6 +352,7 @@ pub struct App {
     pub(crate) publish_seq: PublishSequencer,
     tab_seq: AtomicU64,
 
+    desktop_settings_seq: DesktopSettingsSequencer,
     settings_save_mu: Mutex<()>,
     settings_mu: Mutex<Settings>,
     settings_path: Option<PathBuf>,
@@ -336,6 +384,12 @@ impl App {
     /// Creates an [`App`] with explicit headless configuration.
     #[must_use]
     pub fn with_config(cfg: AppConfig) -> Arc<Self> {
+        if let Some(ref mgr) = cfg.identity_manager {
+            let saved_active = cfg.settings.active_identity.trim();
+            if !saved_active.is_empty() && mgr.active_identity_id() != saved_active {
+                let _ = mgr.switch_identity(saved_active);
+            }
+        }
         let fence = cfg.identity_manager.as_ref().map_or_else(
             || Arc::new(DeletionFence::new()),
             IdentityManager::deletion_fence,
@@ -356,6 +410,7 @@ impl App {
             tabs_mu: Mutex::new(TabsState::default()),
             publish_seq: PublishSequencer::default(),
             tab_seq: AtomicU64::new(0),
+            desktop_settings_seq: DesktopSettingsSequencer::default(),
             settings_save_mu: Mutex::new(()),
             settings_mu: Mutex::new(cfg.settings),
             settings_path: cfg.settings_path,
@@ -403,6 +458,10 @@ impl App {
         self.tab_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    pub(crate) fn bump_tab_seq_at_least(&self, min_val: u64) {
+        self.tab_seq.fetch_max(min_val, Ordering::SeqCst);
+    }
+
     pub(crate) fn ft_dialer(&self) -> &dyn FtDialer {
         self.ft_dialer.as_ref()
     }
@@ -426,7 +485,8 @@ impl App {
 
     /// Mutates in-memory settings (and persists if `settings_path` is set).
     /// Serializes concurrent writers across mutation and disk persistence so an
-    /// older snapshot can never overwrite a newer one.
+    /// older snapshot can never overwrite a newer one, and only commits in-memory
+    /// state after disk persistence succeeds.
     pub fn update_settings<F>(&self, f: F) -> Result<Settings, String>
     where
         F: FnOnce(&mut Settings),
@@ -435,17 +495,19 @@ impl App {
             .settings_save_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let next = {
-            let mut s = self
-                .settings_mu
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            f(&mut s);
-            s.clone()
-        };
+        let mut next = self
+            .settings_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        f(&mut next);
         if let Some(ref path) = self.settings_path {
             crate::settings::save_settings_at(path, &next).map_err(|e| e.to_string())?;
         }
+        *self
+            .settings_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = next.clone();
         Ok(next)
     }
 
@@ -1185,19 +1247,23 @@ impl App {
     /// desktop opacity hook (`SetWindowOpacity`).
     pub fn set_window_opacity(&self, pct: i32) -> Result<(), String> {
         let clamped = pct.clamp(20, 100);
-        self.update_settings(|s| {
-            s.window_opacity = clamped;
-        })?;
-        self.desktop_hooks.set_window_opacity(clamped)
+        self.desktop_settings_seq.serialize(|| {
+            self.update_settings(|s| {
+                s.window_opacity = clamped;
+            })?;
+            self.desktop_hooks.set_window_opacity(clamped)
+        })
     }
 
     /// Toggles always-on-top, persists it, and notifies desktop hooks (`SetAlwaysOnTop`).
     pub fn set_always_on_top(&self, on: bool) -> Result<(), String> {
-        self.update_settings(|s| {
-            s.always_on_top = on;
-        })?;
-        self.desktop_hooks.set_always_on_top(on);
-        Ok(())
+        self.desktop_settings_seq.serialize(|| {
+            self.update_settings(|s| {
+                s.always_on_top = on;
+            })?;
+            self.desktop_hooks.set_always_on_top(on);
+            Ok(())
+        })
     }
 
     /// Scaffold smoke greeting (`Greet`).
@@ -1323,11 +1389,30 @@ impl App {
             .identity_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let prev_active = {
+            let cur = mgr.active_identity_id();
+            if !cur.is_empty() {
+                cur
+            } else {
+                let (resolved, path) = mgr.resolve_active();
+                if path.exists() {
+                    resolved
+                } else {
+                    String::new()
+                }
+            }
+        };
         let base_name = src
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("imported.json");
         let adopted_id = mgr.adopt_imported_identity(loaded, base_name)?;
+        if let Err(err) = self.update_settings(|s| {
+            s.active_identity = adopted_id.clone();
+        }) {
+            mgr.set_active_identity_id(prev_active);
+            return Err(err);
+        }
         self.bump_identity_generation();
         Ok(adopted_id)
     }

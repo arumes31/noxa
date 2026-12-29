@@ -79,6 +79,21 @@ pub fn validate_webhook_result(
     Ok(())
 }
 
+/// Matches Go's `strings.ToLower` (Unicode simple 1-to-1 per-rune lowercase
+/// mapping: `U+0130` `'İ'` maps to `'i'` rather than `"i\u{0307}"`, and `'Σ'`
+/// always maps to `'σ'`).
+fn go_simple_to_lower(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c == '\u{0130}' {
+                'i'
+            } else {
+                c.to_lowercase().next().unwrap_or(c)
+            }
+        })
+        .collect()
+}
+
 /// Sets presence status on `cm` (`setStatus` in `client/social.go`).
 pub async fn set_status_on(cm: &ConnManager, status: &str, message: &str) -> Result<(), String> {
     let ack = cm.uses_role_authorization();
@@ -98,7 +113,7 @@ pub async fn set_status_on(cm: &ConnManager, status: &str, message: &str) -> Res
     if client_id.is_empty() {
         return Err("not authenticated".to_owned());
     }
-    let mut normalized = status.trim().to_ascii_lowercase();
+    let mut normalized = go_simple_to_lower(status.trim());
     if normalized == "online" {
         normalized.clear();
     }
