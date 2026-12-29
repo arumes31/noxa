@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,9 @@ use time::macros::format_description;
 use tracing::warn;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::e2ee::nacl::{
+    NACL_NONCE_LEN, SECRETBOX_OVERHEAD, random_bytes, secretbox_open, secretbox_seal,
+};
 use crate::fs_util::{
     clean_path, create_dir_all_mode, open_parent_root, write_private_file_atomic,
 };
@@ -39,6 +43,13 @@ pub const DPAPI_PREFIX: &str = "dpapi:v1:";
 pub const PROTECTION_DPAPI: &str = "dpapi";
 /// Default identity stem migrated from legacy `identity.json`.
 pub const DEFAULT_IDENTITY_ID: &str = "default";
+/// Magic header identifying an Argon2id + XSalsa20-Poly1305 encrypted identity backup.
+pub const IDENTITY_EXPORT_MAGIC: &[u8] = b"NOXAID1\0";
+/// Salt length (bytes) for encrypted identity backups.
+pub const IDENTITY_EXPORT_SALT_LEN: usize = 16;
+const IDENTITY_EXPORT_ARGON_TIME: u32 = 1;
+const IDENTITY_EXPORT_ARGON_MEMORY_KIB: u32 = 64 * 1024;
+const IDENTITY_EXPORT_ARGON_THREADS: u32 = 4;
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
@@ -650,6 +661,130 @@ pub fn export_identity_to(
     stamp_identity_exported(src, id, out.exported_at, protector, protection_wanted)
 }
 
+/// Encrypts `id` into a portable Argon2id + XSalsa20-Poly1305 backup blob
+/// (`NOXAID1\0 || salt[16] || nonce[24] || ciphertext`). Never returns
+/// plaintext key material; rejects empty or whitespace-only passphrases.
+pub fn seal_identity_backup(id: &Identity, passphrase: &str) -> Result<Vec<u8>, String> {
+    if passphrase.trim().is_empty() {
+        return Err("backup passphrase is required".to_owned());
+    }
+    let mut portable = id.clone();
+    portable.protection.clear();
+    if portable.exported_at == 0 {
+        portable.exported_at = unix_now();
+    }
+    let plain = Zeroizing::new(serde_json::to_vec_pretty(&portable).map_err(|e| e.to_string())?);
+    let salt = random_bytes::<IDENTITY_EXPORT_SALT_LEN>()?;
+    let nonce = random_bytes::<NACL_NONCE_LEN>()?;
+    let key = derive_identity_backup_key(passphrase, &salt)?;
+    let sealed = secretbox_seal(&plain, &nonce, &key);
+    let mut out =
+        Vec::with_capacity(IDENTITY_EXPORT_MAGIC.len() + salt.len() + nonce.len() + sealed.len());
+    out.extend_from_slice(IDENTITY_EXPORT_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// Decrypts a portable encrypted identity backup produced by
+/// [`seal_identity_backup`].
+pub fn open_identity_backup(blob: &[u8], passphrase: &str) -> Result<Identity, String> {
+    if passphrase.trim().is_empty() {
+        return Err("backup passphrase is required".to_owned());
+    }
+    let header_len = IDENTITY_EXPORT_MAGIC.len() + IDENTITY_EXPORT_SALT_LEN + NACL_NONCE_LEN;
+    if blob.len() < header_len + SECRETBOX_OVERHEAD || !blob.starts_with(IDENTITY_EXPORT_MAGIC) {
+        return Err("not a valid encrypted identity backup".to_owned());
+    }
+    let salt_start = IDENTITY_EXPORT_MAGIC.len();
+    let nonce_start = salt_start + IDENTITY_EXPORT_SALT_LEN;
+    let salt = &blob[salt_start..nonce_start];
+    let mut nonce = [0u8; NACL_NONCE_LEN];
+    nonce.copy_from_slice(&blob[nonce_start..header_len]);
+    let key = derive_identity_backup_key(passphrase, salt)?;
+    let plain = secretbox_open(&blob[header_len..], &nonce, &key)
+        .ok_or_else(|| "incorrect passphrase or corrupted identity backup".to_owned())?;
+    let protector = default_key_protector();
+    decode_identity(&plain, protector.as_ref())
+}
+
+fn canonicalize_path_or_parent(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        let parent = canon.parent()?.to_path_buf();
+        let name = canon.file_name()?.to_os_string();
+        return Some((parent, name));
+    }
+    let name = path.file_name()?.to_os_string();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p).ok()?,
+        _ => fs::canonicalize(".").ok()?,
+    };
+    Some((parent, name))
+}
+
+/// Rejects export destinations that resolve to the active source identity file.
+pub fn ensure_distinct_export_path(dest: &Path, src: &Path) -> Result<(), String> {
+    if dest == src {
+        return Err("refusing to overwrite active identity file with export backup".to_owned());
+    }
+    if let (Some((dest_parent, dest_name)), Some((src_parent, src_name))) = (
+        canonicalize_path_or_parent(dest),
+        canonicalize_path_or_parent(src),
+    ) && dest_parent == src_parent
+    {
+        #[cfg(windows)]
+        let same_name = dest_name
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&src_name.to_string_lossy());
+        #[cfg(not(windows))]
+        let same_name = dest_name == src_name;
+        if same_name {
+            return Err("refusing to overwrite active identity file with export backup".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn derive_identity_backup_key(
+    passphrase: &str,
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let params = Params::new(
+        IDENTITY_EXPORT_ARGON_MEMORY_KIB,
+        IDENTITY_EXPORT_ARGON_TIME,
+        IDENTITY_EXPORT_ARGON_THREADS,
+        Some(32),
+    )
+    .map_err(|e| format!("argon2 params: {e}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key[..])
+        .map_err(|e| format!("derive backup key: {e}"))?;
+    Ok(key)
+}
+
+/// Seals `id` with `passphrase`, writes it atomically to `dest` with `0600`
+/// permissions, and stamps `exported_at` on `src` if `src` still holds the same
+/// identity UID.
+pub fn export_identity_encrypted_to(
+    dest: &Path,
+    src: &Path,
+    id: &Identity,
+    passphrase: &str,
+    protector: &dyn KeyProtector,
+    protection_wanted: bool,
+) -> Result<(), String> {
+    ensure_distinct_export_path(dest, src)?;
+    let mut out = id.clone();
+    out.protection.clear();
+    out.exported_at = unix_now();
+    let blob = seal_identity_backup(&out, passphrase)?;
+    write_private_file_atomic(dest, &blob).map_err(|e| e.to_string())?;
+    stamp_identity_exported(src, id, out.exported_at, protector, protection_wanted)
+}
+
 /// Updates `exported_at` on `src` only when the live file still matches
 /// `exported.unique_id()`. Never recreates a deleted file or overwrites a
 /// regenerated key.
@@ -666,8 +801,9 @@ pub fn stamp_identity_exported(
     if got != want {
         return Ok(());
     }
+    let strict = protection_wanted && !current.protection.is_empty();
     current.exported_at = at;
-    save_identity_with_protection(src, &mut current, protector, protection_wanted, false)
+    save_identity_with_protection(src, &mut current, protector, protection_wanted, strict)
 }
 
 /// Returns the TS3-style proof-of-work level of a PEM public key and counter:

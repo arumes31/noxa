@@ -1120,31 +1120,34 @@ feature `deterministic-for-parity` outside a dev-dependency.
   Unified Search, Quick Switcher, and Updater). Live OS window hosting
   (`eframe`/Win32 snap-layout flyout) waits for the desktop binary host wrapper.
 
-- `noxa-cmd-client` (Phase 7 desktop host binary, `noxa-client`): headless-only
-  software host binary today composing `noxa-client` (`App`, `EventSink`,
-  `DesktopHooks`, `settings`, `identity`, `tofu`, `runtime`, `app/`, and
-  `desktop/` controllers: `TrayController`, `HotkeyManager`,
+- `noxa-cmd-client` (Phase 7 desktop host binary, `noxa-client`): runnable
+  native Rust desktop host binary composing `noxa-client` (`App`, `EventSink`,
+  `DesktopHooks`, `settings`, `identity`, `tofu`, `runtime`, `app/`, `e2ee/`,
+  `ratchet/`, and `desktop/` controllers: `TrayController`, `HotkeyManager`,
   `NativeToastManager`, `GamingOverlayController`, `DisplayCapturePower`,
   `FileSingleInstanceLock`, startup bootstrap), `noxa-ui` (`NoxaUiShell`,
   `UiState`, `UiAction`, 5 themes, 33 sound + 129 EN / 129 DE speech catalogs),
-  and `noxa-client-updater` (`UpdaterEngine`, post-update
-  `StartupConfirmation::confirm` on relaunched clients). Ships CLI parsing
-  (`--version`/`-version`, `--noxa-update-supervisor` parsed and returning an
-  unsupported-mode error until Windows supervisor handoff is wired,
-  `--data-dir`, `--assets-dir`, `--headless`, `--max-frames`, `--minimized`,
-  `--connect`, `noxa://` protocol URLs, and secret-free `--print-diagnostics`),
-  confined `cap-std::fs::Dir` local WAV cue resolution (`AudioCueResolver` +
-  `AudioPlaybackBackend`), bidirectional `ClientUiBridge` (identity export,
-  linked-device revocation, and default-host E2EE DM encryption hooks return
-  explicit unavailable errors/notices rather than silently succeeding), and
-  `DesktopWindowHost` + deterministic software `egui::Context`
-  `HeadlessWindowHost` (default non-headless launch returns an explicit
-  unsupported-mode error directing users to `--headless` until a native GPU
-  window backend is wired) with live loopback TLS 1.3 E2E coverage against
-  `noxa-server::TcpServer` (`#![forbid(unsafe_code)]`, zero `ring`, zero new
-  external crates). Native OS GPU window hosting (`eframe`/Win32 snap-layout)
-  and Windows Win32/COM/WGC hardware adapters plug behind `DesktopWindowHost`
-  and `noxa-client::desktop` traits for live Windows PC hardware testing.
+  and `noxa-client-updater` (`UpdaterEngine`, `RecoveryManager`, real
+  `--noxa-update-supervisor` runner awaiting child `UpdateReadiness` and
+  rolling back on crash/timeout, plus post-update `StartupConfirmation::confirm`
+  on relaunched clients). Ships a native GPU window host (`EframeWindowHost` /
+  `NoxaEframeApp` built on `eframe 0.38.1` with `glow` + `accesskit` + `x11`
+  and `winit/wayland-dlopen`, frameless ADR-001 `1280×800` / min `960×600`
+  viewport with 5px edge resize and clean `on_exit` shutdown), deterministic
+  software `egui::Context` `HeadlessWindowHost` (`--headless`), CLI parsing
+  (`--version`/`-version`, `--noxa-update-supervisor`, `--data-dir`,
+  `--assets-dir`, `--headless`, `--max-frames`, `--minimized`, `--connect`,
+  `noxa://` protocol URLs, and secret-free `--print-diagnostics`), confined
+  `cap-std::fs::Dir` local WAV cue resolution (`AudioCueResolver` +
+  `AudioPlaybackBackend`), and bidirectional `ClientUiBridge` wired with real
+  E2EE DM + Olm Double Ratchet hooks (`HostE2eeHooks` + `HostRatchetHook` +
+  `"olm_pending"` doorbell consumer), Argon2id + XSalsa20-Poly1305 encrypted
+  identity backup export (`NOXAID1\0`, `0600` atomic write), and signed
+  linked-device revocation (`App::revoke_device_for_tab`), verified end-to-end
+  against `noxa-server::TcpServer` (`#![forbid(unsafe_code)]`, zero `ring`,
+  all transitive crate licenses inside `rust/deny.toml`). Remaining items are
+  Windows Win32/COM/WGC/WASAPI OS hardware backend adapters and live desktop
+  GPU/screen-reader QA.
 - `noxa-cmd-server` (Phase 6 Wave 6E-2, `cmd/server/`): final runnable server
   binary (`noxa-server`) composing `noxa-server` (Waves 6A–6E-1 via
   `CompositeExtensionDispatcher`: `RolesAdminExtension`, `ChatContentExtension`,
@@ -1252,7 +1255,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/eventbus/` | 775 | C | golden (32 lines) |
 | 6 | `internal/filetransfer/` | 3157 | C | golden (65 lines) |
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
-| 7 | `client/` | 30658 | C | part (93 lines): headless-only host today — native GPU window surface (`eframe`/Win32 snap-layout), Windows Win32/COM/WGC hardware backend adapters, updater supervisor handoff, and desktop E2EE DM/identity-export/device-revocation hooks wait for real Windows desktop integration |
+| 7 | `client/` | 30658 | C | part (93 lines): native `eframe` GPU window host, E2EE DM / Olm doorbell consumer, encrypted identity export, linked-device revocation, and `--noxa-update-supervisor` are wired; Windows Win32/COM/WGC/WASAPI OS hardware backend adapters and real desktop GPU/screen-reader QA wait for live Windows hardware testing |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | golden (41 lines) |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |

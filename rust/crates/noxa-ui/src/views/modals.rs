@@ -198,6 +198,7 @@ fn render_settings_modal(
                                 .clicked()
                                 {
                                     state.settings_draft.active_tab = tab;
+                                    actions.push(UiAction::OpenSettings(tab));
                                 }
                             }
                         });
@@ -348,11 +349,20 @@ fn render_settings_tab_body(
                 ui,
                 theme,
                 "Export identity backup",
-                "Save an encrypted backup of your local identity.",
+                "Enter a backup passphrase to save an encrypted identity file.",
                 |ui| {
-                    if button(ui, theme, "Export Identity", ButtonVariant::Secondary).clicked() {
-                        actions.push(UiAction::ExportIdentity);
-                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.export_passphrase)
+                                .password(true)
+                                .desired_width(180.0)
+                                .hint_text("Backup passphrase"),
+                        );
+                        if button(ui, theme, "Export Identity", ButtonVariant::Secondary).clicked()
+                        {
+                            actions.push(UiAction::ExportIdentity);
+                        }
+                    });
                 },
             );
         }

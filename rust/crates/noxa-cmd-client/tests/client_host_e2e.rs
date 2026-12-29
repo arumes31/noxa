@@ -30,9 +30,16 @@ use noxa_cmd_client::bridge::{
     BRIDGE_EVENT_CHANNEL_CAPACITY, BridgeAsyncOutcome, BridgeConfig, BridgeEvent, BridgeEventSink,
     ClientUiBridge,
 };
-use noxa_cmd_client::cli::{CliCommand, ClientLaunchConfig, parse_cli_args, parse_protocol_url};
+use noxa_cmd_client::cli::{
+    CliCommand, ClientDiagnostics, ClientLaunchConfig, parse_cli_args, parse_protocol_url,
+};
+use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{
-    DesktopWindowHost, HeadlessWindowHost, dispatch_cli, run_client_app, run_client_app_with_env,
+    DesktopWindowHost, HeadlessWindowHost, UpdateSupervisorPlan, dispatch_cli, run_client_app,
+    run_client_app_with_env, run_update_supervisor_with,
+};
+use noxa_cmd_client::native_window::{
+    DEFAULT_WINDOW_SIZE, EframeWindowHost, MIN_WINDOW_SIZE, build_native_options,
 };
 use noxa_config::Config;
 use noxa_server::{
@@ -89,15 +96,24 @@ async fn cli_version_help_supervisor_and_diagnostics() {
         assert_eq!(text.trim(), noxa_version::string());
     }
 
-    // --noxa-update-supervisor detection, strict arg rejection, and honest refusal
+    // --noxa-update-supervisor detection, strict arg rejection, and empty-plan rejection
     let parsed = parse_cli_args(&["noxa-client", UPDATE_SUPERVISOR_ARGUMENT]).expect("parse");
     assert!(matches!(parsed, CliCommand::UpdateSupervisor { .. }));
     assert!(parse_cli_args(&["noxa-client", UPDATE_SUPERVISOR_ARGUMENT, "--extra"]).is_err());
     let mut sup_out = Vec::new();
+    let empty_plan: &[u8] = b"";
     assert!(
-        dispatch_cli(&["noxa-client", UPDATE_SUPERVISOR_ARGUMENT], &mut sup_out)
-            .await
-            .is_err()
+        run_update_supervisor_with(
+            &[UPDATE_SUPERVISOR_ARGUMENT.to_owned()],
+            &mut &empty_plan[..],
+            std::path::Path::new("noxa-client.exe"),
+            &[],
+            &noxa_client_updater::OsProcessLauncher,
+            Arc::new(noxa_client_updater::DefaultExclusiveRename),
+            &mut sup_out,
+        )
+        .await
+        .is_err()
     );
 
     // --print-diagnostics includes version, paths, catalog counts, capabilities, no secrets
@@ -1901,35 +1917,73 @@ async fn data_dir_isolation_concurrent_single_instance_lock_and_max_frames_zero(
 // =========================================================================
 
 #[tokio::test]
-async fn non_headless_launch_rejected_single_instance_flag_and_tracing_log() {
-    let data_dir = temp_test_dir("non-headless-and-log");
+async fn native_eframe_host_config_single_instance_flag_and_tracing_log() {
+    let data_dir = temp_test_dir("native-eframe-and-log");
 
-    // 1. Non-headless launch must return an explicit unsupported-mode error directing to --headless.
-    let non_headless_cfg = ClientLaunchConfig {
-        data_dir: Some(data_dir.join("should-not-exist")),
-        headless: false,
-        max_frames: 2,
-        ..Default::default()
-    };
-    let host = Arc::new(HeadlessWindowHost::default());
-    let err = run_client_app(&non_headless_cfg, host)
-        .await
-        .expect_err("non-headless startup must fail explicitly");
-    assert!(
-        err.contains("--headless"),
-        "expected error directing to --headless, got: {err}"
+    // 1. ADR-001 native eframe viewport configuration & ViewportCommand queue
+    let opts = build_native_options(noxa_client::desktop::WINDOW_TITLE, false);
+    assert_eq!(opts.viewport.decorations, Some(false));
+    assert_eq!(
+        opts.viewport.inner_size,
+        Some(egui::vec2(DEFAULT_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[1]))
     );
-    assert!(!data_dir.join("should-not-exist").exists());
+    assert_eq!(
+        opts.viewport.min_inner_size,
+        Some(egui::vec2(MIN_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]))
+    );
+    assert_eq!(
+        opts.viewport.title.as_deref(),
+        Some(noxa_client::desktop::WINDOW_TITLE)
+    );
+    assert_eq!(opts.viewport.visible, None);
 
-    // CLI dispatcher without --headless must also fail explicitly.
-    let mut cli_out = Vec::new();
-    let cli_err = dispatch_cli(
-        &["noxa-client", "--data-dir", data_dir.to_str().unwrap()],
-        &mut cli_out,
-    )
-    .await
-    .expect_err("CLI default non-headless run must fail");
-    assert!(cli_err.contains("--headless"));
+    let hidden_opts = build_native_options(noxa_client::desktop::WINDOW_TITLE, true);
+    assert_eq!(hidden_opts.viewport.visible, Some(false));
+
+    let native_host = EframeWindowHost::default();
+    native_host.minimize();
+    assert!(native_host.is_minimized());
+    assert!(native_host.toggle_maximize());
+    assert!(native_host.is_maximized());
+    native_host.start_drag();
+    assert_eq!(native_host.drag_count(), 1);
+    native_host.set_always_on_top(true);
+    assert!(native_host.is_always_on_top());
+    native_host.flash();
+    assert_eq!(native_host.flash_count(), 1);
+    native_host.hide_to_tray();
+    assert!(native_host.is_hidden());
+    native_host.show_from_tray();
+    assert!(!native_host.is_hidden());
+    native_host.focus();
+    assert_eq!(native_host.focus_count(), 1);
+    native_host.close();
+    assert!(native_host.is_close_requested());
+
+    let cmds = native_host.drain_viewport_commands();
+    assert!(cmds.contains(&egui::ViewportCommand::Minimized(true)));
+    assert!(cmds.contains(&egui::ViewportCommand::Maximized(true)));
+    assert!(cmds.contains(&egui::ViewportCommand::StartDrag));
+    assert!(cmds.contains(&egui::ViewportCommand::WindowLevel(
+        egui::WindowLevel::AlwaysOnTop
+    )));
+    assert!(cmds.contains(&egui::ViewportCommand::Close));
+
+    assert!(
+        native_host
+            .open_external_url("https://example.com/noxa")
+            .is_ok()
+    );
+    assert!(
+        native_host
+            .open_external_url("javascript:alert(1)")
+            .is_err()
+    );
+    assert!(native_host.open_external_url("file:///etc/passwd").is_err());
+    assert_eq!(native_host.opened_urls(), vec!["https://example.com/noxa"]);
+
+    let diag = ClientDiagnostics::collect(&ClientLaunchConfig::default(), None);
+    assert!(diag.capabilities.native_gpu_surface);
 
     // 2. When single_instance_allowed() bypasses lock acquisition (e.g. updater handover env),
     //    single_instance_acquired must reflect actual lock guard state (false), NOT hardcoded true.
@@ -2628,5 +2682,1509 @@ async fn recent_servers_preserved_across_save_settings_and_role_policy_update() 
     assert_eq!(BRIDGE_EVENT_CHANNEL_CAPACITY, 4096);
 
     bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+// =========================================================================
+// 7. Wave C1 Regression Tests: E2EE DM + olm_pending, Encrypted Identity
+//    Export, Linked-Device Revocation, and Update Supervisor Lifecycle
+// =========================================================================
+
+#[tokio::test]
+async fn wave_c1_e2ee_dm_send_receive_and_olm_pending_consumer() {
+    use noxa_client::e2ee::{open_dm, seal_dm, signed_e2e_key_record};
+    use noxa_client::identity::Identity;
+    use noxa_client::runtime::{
+        ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
+        write_frame_async,
+    };
+    use noxa_netproto::{
+        ChatSend, KeyRequest, KeyResponse, MSG_CHAT_SEND, MSG_KEY_REQUEST, MSG_KEY_RESPONSE,
+        decode, encode,
+    };
+
+    let data_dir = temp_test_dir("wave-c1-e2ee-dm");
+    let id_mgr = IdentityManager::new(&data_dir, "default", "off", None);
+    let (alice_id, _) = id_mgr.active_identity().expect("alice identity");
+    let alice_uid = alice_id.unique_id().expect("alice uid");
+    let (alice_x_pub, _alice_x_priv) = alice_id.x25519().expect("alice x25519");
+    let alice_record = signed_e2e_key_record(&alice_id, &alice_uid).expect("alice record");
+
+    let bob_id = Identity::generate("bob").expect("bob identity");
+    let bob_uid = bob_id.unique_id().expect("bob uid");
+    let (_bob_x_pub, bob_x_priv) = bob_id.x25519().expect("bob x25519");
+    let bob_record = signed_e2e_key_record(&bob_id, &bob_uid).expect("bob record");
+
+    let hooks = HostE2eeHooks::new(&data_dir, id_mgr.deletion_fence());
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>)
+        .with_e2ee_hooks(Arc::clone(&hooks));
+    cfg.app_config.config_dir = Some(data_dir.clone());
+    cfg.app_config.identity_manager = Some(id_mgr);
+
+    let mut bridge = ClientUiBridge::new(cfg);
+    assert!(
+        bridge.dm_e2ee_supported(),
+        "HostE2eeHooks must enable dm_e2ee_supported"
+    );
+
+    // Attach a real duplex ConnManager stream to Alice's App tab.
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: "tab-dm".to_owned(),
+        identity: Some(alice_id.clone()),
+        ..ConnConfig::default()
+    });
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "cid-alice",
+        &alice_uid,
+        "dev-alice",
+        "legacy",
+        ConnCapabilities {
+            olm: false,
+            dm_devices: false,
+            ..ConnCapabilities::default()
+        },
+    );
+    let _epoch = cm.attach_stream(DialedStream {
+        stream: Box::new(client_io),
+        transport: TransportKind::TcpTls,
+        remote_addr: Some("127.0.0.1:9987".to_owned()),
+    });
+    let tab_id =
+        bridge
+            .app()
+            .register_tab_with_cm(Arc::clone(&cm), "127.0.0.1:9987", "Alice", "", true);
+
+    bridge.ui_state_mut().show_login = false;
+    bridge.ui_state_mut().servers = vec![ServerTabState {
+        tab_id: tab_id.clone(),
+        label: "E2EE DM Test".to_owned(),
+        connected: true,
+        active_channel_id: 1,
+        channels: vec![ChannelTreeItem {
+            id: 1,
+            name: "General".to_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    bridge.ui_state_mut().active_server_idx = 0;
+
+    // Mock server handles MSG_KEY_REQUEST (returning Bob's signed key record)
+    // and captures MSG_CHAT_SEND to prove ciphertext-only transmission.
+    let bob_record_for_srv = bob_record.clone();
+    let bob_uid_for_srv = bob_uid.clone();
+    let server_task = tokio::spawn(async move {
+        let mut captured_send: Option<ChatSend> = None;
+        while let Ok(frame) = read_frame_async(&mut server_io).await {
+            let mt = noxa_netproto::MessageType(frame.msg_type);
+            if mt == MSG_KEY_REQUEST {
+                let req = decode::<KeyRequest>(Some(&frame)).expect("decode KeyRequest");
+                assert_eq!(req.unique_id, bob_uid_for_srv);
+                let resp = KeyResponse {
+                    unique_id: bob_uid_for_srv.clone(),
+                    public_key: bob_record_for_srv.clone(),
+                    ..Default::default()
+                };
+                let resp_frame = encode(MSG_KEY_RESPONSE, &resp).expect("encode KeyResponse");
+                write_frame_async(&mut server_io, &resp_frame)
+                    .await
+                    .expect("write KeyResponse");
+            } else if mt == MSG_CHAT_SEND {
+                let send = decode::<ChatSend>(Some(&frame)).expect("decode ChatSend");
+                captured_send = Some(send);
+                break;
+            }
+        }
+        captured_send
+    });
+
+    // 1. Alice sends an E2EE DM to Bob through ClientUiBridge -> App -> HostE2eeHooks
+    bridge.dispatch_ui_action(UiAction::OpenDirectMessages);
+    assert_eq!(
+        bridge.ui_state().active_server().unwrap().center_mode,
+        CenterViewMode::DirectMessages
+    );
+    bridge.dispatch_ui_action(UiAction::SendMessage {
+        channel_id: 0,
+        dm_id: Some(bob_uid.clone()),
+        scope: ComposerScope::Direct,
+        text: "secret e2ee dm payload".to_owned(),
+        reply_to_id: None,
+    });
+
+    let sent = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server task timed out")
+        .expect("server task join")
+        .expect("server received MSG_CHAT_SEND");
+    assert!(sent.enc, "DM must be sent with enc=true");
+    assert_eq!(sent.to_unique_id, bob_uid);
+    assert!(
+        !sent.text.contains("secret e2ee dm payload"),
+        "wire DM payload must be ciphertext, never plaintext"
+    );
+    // Bob decrypts Alice's NaCl box with his X25519 private key and Alice's public key!
+    let decrypted_by_bob = open_dm(&sent.text, &alice_x_pub, &bob_x_priv).expect("bob opens DM");
+    assert_eq!(decrypted_by_bob, "secret e2ee dm payload");
+
+    // 2. Bob sends an encrypted DM back -> ClientUiBridge decrypts it locally via HostE2eeHooks
+    let reply_cipher = seal_dm("hello from bob", &alice_x_pub, &bob_x_priv).expect("bob seals DM");
+    assert!(!reply_cipher.contains("hello from bob"));
+    bridge.apply_app_event_for_tab(
+        Some(&tab_id),
+        "event",
+        &json!({
+            "type": "chat",
+            "data": {
+                "id": 9001,
+                "from": "Bob",
+                "from_unique_id": bob_uid,
+                "to_unique_id": alice_uid,
+                "direct": true,
+                "enc": true,
+                "sender_public_key": bob_record,
+                "recipient_public_key": alice_record,
+                "text": reply_cipher
+            }
+        }),
+    );
+    bridge.dispatch_ui_action(UiAction::SelectDmConversation(bob_uid.clone()));
+    let msgs = &bridge.ui_state().active_server().unwrap().messages;
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].text, "hello from bob");
+    assert_eq!(msgs[0].e2ee_state, E2eeBadgeState::Encrypted);
+
+    // 3. `olm_pending` doorbell triggers HostE2eeHooks::on_olm_pending consumer.
+    assert_eq!(hooks.olm_pending_count(), 0);
+    bridge.apply_app_event_for_tab(Some(&tab_id), "olm_pending", &json!(""));
+    assert_eq!(
+        hooks.olm_pending_count(),
+        1,
+        "olm_pending doorbell must invoke ratchet consumer hook"
+    );
+
+    // 4. Forged server `"ratchet_message"` on the untrusted `"event"` stream
+    //    MUST be rejected (never rendered as E2eeBadgeState::Encrypted)!
+    let forged_event = noxa_client::ratchet::RatchetMessageEvent {
+        record: noxa_client::ratchet::RatchetRecord {
+            protocol: "noxa-olm-v1".to_owned(),
+            key: "k-forged".to_owned(),
+            logical_id: "op-forged".to_owned(),
+            scope: "direct".to_owned(),
+            peer: bob_uid.clone(),
+            sender: bob_uid.clone(),
+            purpose: "chat".to_owned(),
+            body: noxa_client::ratchet::ratchet_chat_body("forged server ratchet payload"),
+            sent_at: 1_700_000_000.0,
+            is_self: false,
+            status: "received".to_owned(),
+            ..Default::default()
+        },
+        is_new: true,
+    };
+    bridge.apply_app_event_for_tab(
+        Some(&tab_id),
+        "event",
+        &json!({
+            "type": "ratchet_message",
+            "data": serde_json::to_value(&forged_event).expect("serialize forged event")
+        }),
+    );
+    assert!(
+        !bridge
+            .ui_state()
+            .active_server()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.text.contains("forged server ratchet payload")),
+        "untrusted server 'event' carrying type=ratchet_message MUST be rejected"
+    );
+
+    // 5. Trusted local ratchet record delivered via BridgeEvent::LocalRatchetMessage
+    //    projects as Encrypted, deduplicates on `rec.key`, and uses high-bit non-colliding ID!
+    let trusted_record = noxa_client::ratchet::RatchetRecord {
+        protocol: "noxa-olm-v1".to_owned(),
+        key: "k-1".to_owned(),
+        logical_id: "op-1".to_owned(),
+        scope: "direct".to_owned(),
+        peer: bob_uid.clone(),
+        sender: bob_uid.clone(),
+        purpose: "chat".to_owned(),
+        body: noxa_client::ratchet::ratchet_chat_body("ratchet decrypted message"),
+        sent_at: 1_700_000_000.0,
+        is_self: false,
+        status: "received".to_owned(),
+        ..Default::default()
+    };
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::LocalRatchetMessage {
+            tab_id: tab_id.clone(),
+            record: Box::new(trusted_record.clone()),
+        })
+        .expect("enqueue trusted ratchet record");
+    // Duplicate key must be deduplicated cleanly
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::LocalRatchetMessage {
+            tab_id: tab_id.clone(),
+            record: Box::new(trusted_record),
+        })
+        .expect("enqueue duplicate ratchet record");
+    bridge.drain_events();
+    let msgs = &bridge.ui_state().active_server().unwrap().messages;
+    let ratchet_msgs: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.text == "ratchet decrypted message")
+        .collect();
+    assert_eq!(
+        ratchet_msgs.len(),
+        1,
+        "trusted LocalRatchetMessage must render once and deduplicate on rec.key"
+    );
+    assert_eq!(ratchet_msgs[0].e2ee_state, E2eeBadgeState::Encrypted);
+    assert!(
+        ratchet_msgs[0].id >= noxa_cmd_client::LOCAL_RATCHET_MSG_ID_BASE,
+        "local ratchet message ID must occupy high-bit non-colliding namespace"
+    );
+
+    // 6. Legacy DM replay of identical ciphertext is silently dropped.
+    let count_before_replay = bridge.ui_state().active_server().unwrap().messages.len();
+    bridge.apply_app_event_for_tab(
+        Some(&tab_id),
+        "event",
+        &json!({
+            "type": "chat",
+            "data": {
+                "id": 9002,
+                "from": "Bob",
+                "from_unique_id": bob_uid,
+                "to_unique_id": alice_uid,
+                "direct": true,
+                "enc": true,
+                "sender_public_key": bob_record,
+                "recipient_public_key": alice_record,
+                "text": reply_cipher
+            }
+        }),
+    );
+    assert_eq!(
+        bridge.ui_state().active_server().unwrap().messages.len(),
+        count_before_replay,
+        "replayed legacy DM ciphertext must be dropped"
+    );
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn wave_c1_encrypted_identity_export_roundtrip_and_no_plaintext_leak() {
+    use noxa_client::{IDENTITY_EXPORT_MAGIC, open_identity_backup};
+
+    let data_dir = temp_test_dir("wave-c1-id-export");
+    let id_mgr = IdentityManager::new(&data_dir, "default", "off", None);
+    let (original_id, _) = id_mgr.active_identity().expect("generate identity");
+    let original_uid = original_id.unique_id().expect("uid");
+
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.app_config.config_dir = Some(data_dir.clone());
+    cfg.app_config.identity_manager = Some(id_mgr);
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    // 1. Empty passphrase fails closed and writes NO file.
+    let export_path = data_dir.join("backup.noxaid");
+    bridge.ui_state_mut().settings_draft.export_path = export_path.display().to_string();
+    bridge.ui_state_mut().settings_draft.export_passphrase = "   ".to_owned();
+    bridge.dispatch_ui_action(UiAction::ExportIdentity);
+    assert!(
+        !export_path.exists(),
+        "empty passphrase must never write an export file"
+    );
+    assert!(
+        bridge
+            .ui_state()
+            .toasts
+            .iter()
+            .any(|t| t.title == "Export passphrase required")
+    );
+
+    // 2. Valid passphrase exports Argon2id + XSalsa20-Poly1305 ciphertext
+    //    asynchronously via spawn_blocking, clears passphrase from UI draft,
+    //    never leaks private key bytes, and round-trips through restore_identity_encrypted_from!
+    bridge.ui_state_mut().settings_draft.export_passphrase =
+        "correct-horse-battery-staple".to_owned();
+    bridge.dispatch_ui_action(UiAction::ExportIdentity);
+    assert!(
+        bridge
+            .ui_state()
+            .settings_draft
+            .export_passphrase
+            .is_empty(),
+        "export passphrase must be cleared from UI state immediately"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        bridge.drain_events();
+        if bridge
+            .ui_state()
+            .toasts
+            .iter()
+            .any(|t| t.title == "Identity exported")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for async IdentityExportCompleted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(export_path.is_file(), "encrypted backup file must exist");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&export_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "exported identity backup must be mode 0600");
+    }
+
+    let raw_bytes = std::fs::read(&export_path).expect("read backup");
+    assert!(
+        raw_bytes.starts_with(IDENTITY_EXPORT_MAGIC),
+        "exported file must start with NOXAID1\\0 magic"
+    );
+    let lossy = String::from_utf8_lossy(&raw_bytes);
+    assert!(
+        !lossy.contains("PRIVATE KEY"),
+        "exported file must never contain plaintext PEM header"
+    );
+    assert!(
+        !lossy.contains(&original_id.private_key),
+        "exported file must never contain raw Ed25519 private key"
+    );
+    assert!(
+        !lossy.contains(&original_id.x25519_private),
+        "exported file must never contain raw X25519 private key"
+    );
+
+    // Wrong passphrase fails closed; right passphrase round-trips exact keys.
+    assert!(open_identity_backup(&raw_bytes, "wrong-passphrase").is_err());
+    let restored =
+        open_identity_backup(&raw_bytes, "correct-horse-battery-staple").expect("decrypt backup");
+    assert_eq!(restored.unique_id().expect("uid"), original_uid);
+    assert_eq!(restored.public_key, original_id.public_key);
+    assert_eq!(restored.private_key, original_id.private_key);
+    assert_eq!(restored.x25519_public, original_id.x25519_public);
+    assert_eq!(restored.x25519_private, original_id.x25519_private);
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn wave_c1_linked_device_revocation_success_and_failure() {
+    use noxa_client::identity::Identity;
+    use noxa_client::runtime::{
+        ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
+        write_frame_async,
+    };
+    use noxa_netproto::{
+        DEVICE_ACTION_LIST, DEVICE_ACTION_REVOKE, DeviceInfo, DeviceRequest, DeviceResult,
+        Error as WireError, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ERROR, decode, encode,
+    };
+
+    let data_dir = temp_test_dir("wave-c1-device-revoke");
+    let id_mgr = IdentityManager::new(&data_dir, "default", "off", None);
+    let (desktop_id, _) = id_mgr.active_identity().expect("desktop identity");
+    let principal = desktop_id.unique_id().expect("principal");
+    let mobile_id = Identity::generate("mobile").expect("mobile identity");
+
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.app_config.config_dir = Some(data_dir.clone());
+    cfg.app_config.identity_manager = Some(id_mgr);
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: "tab-dev".to_owned(),
+        identity: Some(desktop_id.clone()),
+        ..ConnConfig::default()
+    });
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "cid-1",
+        &principal,
+        "dev-desktop",
+        "legacy",
+        ConnCapabilities {
+            devices: true,
+            ..ConnCapabilities::default()
+        },
+    );
+    let _epoch = cm.attach_stream(DialedStream {
+        stream: Box::new(client_io),
+        transport: TransportKind::TcpTls,
+        remote_addr: Some("127.0.0.1:9987".to_owned()),
+    });
+    let tab_id =
+        bridge
+            .app()
+            .register_tab_with_cm(Arc::clone(&cm), "127.0.0.1:9987", "Alice", "", true);
+
+    bridge.ui_state_mut().show_login = false;
+    bridge.ui_state_mut().servers = vec![ServerTabState {
+        tab_id: tab_id.clone(),
+        label: "Devices Test".to_owned(),
+        connected: true,
+        ..Default::default()
+    }];
+    bridge.ui_state_mut().active_server_idx = 0;
+    bridge.ui_state_mut().settings_draft.linked_devices = vec![
+        LinkedDeviceEntry {
+            device_id: "dev-desktop".to_owned(),
+            label: "Desktop".to_owned(),
+            is_current: true,
+            verified: true,
+            ..Default::default()
+        },
+        LinkedDeviceEntry {
+            device_id: "dev-mobile".to_owned(),
+            label: "Phone".to_owned(),
+            is_current: false,
+            verified: true,
+            ..Default::default()
+        },
+        LinkedDeviceEntry {
+            device_id: "dev-tablet".to_owned(),
+            label: "Tablet".to_owned(),
+            is_current: false,
+            verified: true,
+            ..Default::default()
+        },
+    ];
+
+    let desktop_ed = desktop_id.public_key.clone();
+    let desktop_x = desktop_id.x25519_public.clone();
+    let mobile_ed = mobile_id.public_key.clone();
+    let mobile_x = mobile_id.x25519_public.clone();
+
+    let server_task = tokio::spawn(async move {
+        let mut saw_signed_revoke = false;
+        let mut req_count = 0usize;
+        while let Ok(frame) = read_frame_async(&mut server_io).await {
+            if frame.msg_type != MSG_DEVICE_REQUEST.0 {
+                continue;
+            }
+            req_count += 1;
+            let req = decode::<DeviceRequest>(Some(&frame)).expect("decode DeviceRequest");
+            if req.action == DEVICE_ACTION_LIST {
+                let res = DeviceResult {
+                    action: DEVICE_ACTION_LIST.to_owned(),
+                    devices: vec![
+                        DeviceInfo {
+                            device_id: "dev-desktop".to_owned(),
+                            name: "Desktop".to_owned(),
+                            kind: "desktop".to_owned(),
+                            current: true,
+                            first_device: true,
+                            confirmed: true,
+                            ed25519_public: desktop_ed.clone(),
+                            x25519_public: desktop_x.clone(),
+                            ..Default::default()
+                        },
+                        DeviceInfo {
+                            device_id: "dev-mobile".to_owned(),
+                            name: "Phone".to_owned(),
+                            kind: "web".to_owned(),
+                            current: false,
+                            confirmed: true,
+                            ed25519_public: mobile_ed.clone(),
+                            x25519_public: mobile_x.clone(),
+                            ..Default::default()
+                        },
+                        DeviceInfo {
+                            device_id: "dev-tablet".to_owned(),
+                            name: "Tablet".to_owned(),
+                            kind: "web".to_owned(),
+                            current: false,
+                            confirmed: true,
+                            ed25519_public: mobile_ed.clone(),
+                            x25519_public: mobile_x.clone(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let res_frame = encode(MSG_DEVICE_RESULT, &res).expect("encode list result");
+                write_frame_async(&mut server_io, &res_frame)
+                    .await
+                    .expect("write list result");
+            } else if req.action == DEVICE_ACTION_REVOKE {
+                if req.device_id == "dev-mobile" {
+                    assert!(
+                        !req.signature.is_empty(),
+                        "signed revocation request must include Ed25519 signature"
+                    );
+                    assert!(req.revoked_at > 0);
+                    saw_signed_revoke = true;
+                    let res = DeviceResult {
+                        action: DEVICE_ACTION_REVOKE.to_owned(),
+                        ..Default::default()
+                    };
+                    let res_frame = encode(MSG_DEVICE_RESULT, &res).expect("encode revoke ok");
+                    write_frame_async(&mut server_io, &res_frame)
+                        .await
+                        .expect("write revoke ok");
+                } else {
+                    let err = WireError {
+                        code: 404,
+                        message: "device revocation rejected by server".to_owned(),
+                        origin_type: MSG_DEVICE_REQUEST.0,
+                        ..Default::default()
+                    };
+                    let err_frame = encode(MSG_ERROR, &err).expect("encode revoke error");
+                    write_frame_async(&mut server_io, &err_frame)
+                        .await
+                        .expect("write revoke error");
+                    break;
+                }
+            }
+            if req_count >= 4 {
+                break;
+            }
+        }
+        saw_signed_revoke
+    });
+
+    // 1. Success path: revoking dev-mobile removes it ONLY after server confirmation.
+    bridge.dispatch_ui_action(UiAction::RevokeDevice("dev-mobile".to_owned()));
+    assert_eq!(
+        bridge.ui_state().settings_draft.linked_devices.len(),
+        3,
+        "must not optimistically remove device before server confirmation"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        bridge.drain_events();
+        if bridge.ui_state().settings_draft.linked_devices.len() == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for device revocation confirmation"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !bridge
+            .ui_state()
+            .settings_draft
+            .linked_devices
+            .iter()
+            .any(|d| d.device_id == "dev-mobile")
+    );
+    assert!(
+        bridge
+            .ui_state()
+            .toasts
+            .iter()
+            .any(|t| t.title == "Device revoked")
+    );
+
+    // 2. Failure path: server rejects dev-tablet -> list preserved & error toast surfaced.
+    bridge.dispatch_ui_action(UiAction::RevokeDevice("dev-tablet".to_owned()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        bridge.drain_events();
+        if bridge
+            .ui_state()
+            .toasts
+            .iter()
+            .any(|t| t.title == "Device revocation failed")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for device revocation error toast"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        bridge.ui_state().settings_draft.linked_devices.len(),
+        2,
+        "failed revocation must preserve linked_devices list"
+    );
+    assert!(
+        bridge
+            .ui_state()
+            .settings_draft
+            .linked_devices
+            .iter()
+            .any(|d| d.device_id == "dev-tablet")
+    );
+
+    let saw_signed = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server timeout")
+        .expect("server join");
+    assert!(saw_signed);
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn wave_c1_update_supervisor_readiness_success_and_crash_rollback() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use noxa_client_updater::{
+        ChildProcess, DefaultExclusiveRename, Error as UpdaterError, ProcessLauncher,
+        UPDATE_READY_ADDRESS_ENV, UPDATE_READY_NONCE_ENV, UPDATE_RESTORED_ENV,
+        confirm_update_readiness, hash_update_executable,
+    };
+
+    #[derive(Clone, Copy)]
+    enum ChildMode {
+        ConfirmReady,
+        CrashImmediately,
+        HangWithoutReady,
+    }
+
+    struct MockLauncher {
+        mode: ChildMode,
+        pid: u64,
+        saw_restored_env: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct MockChild {
+        pid: u64,
+        exit_rx: tokio::sync::oneshot::Receiver<i32>,
+        kill_tx: Option<tokio::sync::oneshot::Sender<i32>>,
+    }
+
+    impl ChildProcess for MockChild {
+        fn pid(&self) -> u64 {
+            self.pid
+        }
+
+        fn wait<'a>(
+            &'a mut self,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<i32>> + Send + 'a>> {
+            Box::pin(async move { Ok((&mut self.exit_rx).await.unwrap_or(-1)) })
+        }
+
+        fn kill<'a>(
+            &'a mut self,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                if let Some(tx) = self.kill_tx.take() {
+                    let _ = tx.send(-9);
+                }
+                Ok(())
+            })
+        }
+    }
+
+    impl ProcessLauncher for MockLauncher {
+        fn spawn(
+            &self,
+            _exe: &std::path::Path,
+            env: &[(String, String)],
+        ) -> Result<Box<dyn ChildProcess>, UpdaterError> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let is_restored = env
+                .iter()
+                .any(|(k, v)| k == UPDATE_RESTORED_ENV && v == "1");
+            if is_restored {
+                self.saw_restored_env
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            let pid = if is_restored { self.pid + 1 } else { self.pid };
+            let effective_mode = if is_restored {
+                ChildMode::ConfirmReady
+            } else {
+                self.mode
+            };
+            match effective_mode {
+                ChildMode::ConfirmReady => {
+                    let addr = env
+                        .iter()
+                        .find(|(k, _)| k == UPDATE_READY_ADDRESS_ENV)
+                        .map(|(_, v)| v.clone())
+                        .expect("readiness addr in child env");
+                    let nonce = env
+                        .iter()
+                        .find(|(k, _)| k == UPDATE_READY_NONCE_ENV)
+                        .map(|(_, v)| v.clone())
+                        .expect("readiness nonce in child env");
+                    tokio::spawn(async move {
+                        confirm_update_readiness(&addr, &nonce, pid)
+                            .await
+                            .expect("child confirms readiness");
+                    });
+                    Ok(Box::new(MockChild {
+                        pid,
+                        exit_rx: rx,
+                        kill_tx: Some(tx),
+                    }))
+                }
+                ChildMode::CrashImmediately => {
+                    let _ = tx.send(1);
+                    Ok(Box::new(MockChild {
+                        pid,
+                        exit_rx: rx,
+                        kill_tx: None,
+                    }))
+                }
+                ChildMode::HangWithoutReady => Ok(Box::new(MockChild {
+                    pid,
+                    exit_rx: rx,
+                    kill_tx: Some(tx),
+                })),
+            }
+        }
+    }
+
+    // 1. Happy path: replacement confirms UpdateReadiness and survives stability window.
+    let ok_dir = temp_test_dir("wave-c1-sup-ok");
+    let target_ok = ok_dir.join("noxa-client.exe");
+    let prev_ok = ok_dir.join(".noxa-previous-11223344.exe");
+    std::fs::write(&target_ok, b"new-verified-binary-v2").expect("write target");
+    std::fs::write(&prev_ok, b"old-verified-binary-v1").expect("write previous");
+    let new_hash_ok = hash_update_executable(&target_ok).expect("hash new");
+    let old_hash_ok = hash_update_executable(&prev_ok).expect("hash old");
+
+    let plan_ok = UpdateSupervisorPlan {
+        version: 1,
+        target: target_ok.clone(),
+        previous: prev_ok.clone(),
+        old_hash: old_hash_ok,
+        new_hash: new_hash_ok,
+        armed_address: String::new(),
+        armed_nonce: String::new(),
+        startup_timeout_ms: Some(3000),
+        startup_stability_ms: Some(50),
+        stop_timeout_ms: Some(1000),
+    };
+    let plan_bytes = serde_json::to_vec(&plan_ok).expect("serialize plan");
+    let mut out_ok = Vec::new();
+    run_update_supervisor_with(
+        &[UPDATE_SUPERVISOR_ARGUMENT.to_owned()],
+        &mut plan_bytes.as_slice(),
+        &target_ok,
+        &[],
+        &MockLauncher {
+            mode: ChildMode::ConfirmReady,
+            pid: 4242,
+            saw_restored_env: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        },
+        Arc::new(DefaultExclusiveRename),
+        &mut out_ok,
+    )
+    .await
+    .expect("supervisor succeeds when child confirms readiness");
+    assert!(String::from_utf8_lossy(&out_ok).contains("ready and stable"));
+    assert_eq!(
+        std::fs::read(&target_ok).expect("read target"),
+        b"new-verified-binary-v2"
+    );
+    let _ = std::fs::remove_dir_all(&ok_dir);
+
+    // 2. Crash rollback path: replacement exits before confirming readiness ->
+    //    supervisor rolls back target to old_hash AND relaunches restored target with NOXA_UPDATE_RESTORED=1!
+    let crash_dir = temp_test_dir("wave-c1-sup-crash");
+    let target_crash = crash_dir.join("noxa-client.exe");
+    let prev_crash = crash_dir.join(".noxa-previous-deadbeef.exe");
+    std::fs::write(&target_crash, b"broken-release-v2").expect("write target");
+    std::fs::write(&prev_crash, b"good-release-v1").expect("write previous");
+    let new_hash_crash = hash_update_executable(&target_crash).expect("hash new");
+    let old_hash_crash = hash_update_executable(&prev_crash).expect("hash old");
+
+    let plan_crash = UpdateSupervisorPlan {
+        version: 1,
+        target: target_crash.clone(),
+        previous: prev_crash.clone(),
+        old_hash: old_hash_crash,
+        new_hash: new_hash_crash,
+        armed_address: String::new(),
+        armed_nonce: String::new(),
+        startup_timeout_ms: Some(1500),
+        startup_stability_ms: Some(50),
+        stop_timeout_ms: Some(1000),
+    };
+    let crash_bytes = serde_json::to_vec(&plan_crash).expect("serialize crash plan");
+    let mut out_crash = Vec::new();
+    let saw_restored_crash = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let crash_err = run_update_supervisor_with(
+        &[UPDATE_SUPERVISOR_ARGUMENT.to_owned()],
+        &mut crash_bytes.as_slice(),
+        &target_crash,
+        &[],
+        &MockLauncher {
+            mode: ChildMode::CrashImmediately,
+            pid: 5151,
+            saw_restored_env: Arc::clone(&saw_restored_crash),
+        },
+        Arc::new(DefaultExclusiveRename),
+        &mut out_crash,
+    )
+    .await
+    .expect_err("crashed child must fail and roll back");
+    assert!(
+        crash_err.to_ascii_lowercase().contains("restor"),
+        "expected rollback message, got: {crash_err}"
+    );
+    assert!(
+        saw_restored_crash.load(std::sync::atomic::Ordering::Acquire),
+        "supervisor must relaunch restored binary with NOXA_UPDATE_RESTORED=1"
+    );
+    assert_eq!(
+        std::fs::read(&target_crash).expect("read restored target"),
+        b"good-release-v1",
+        "target binary must be rolled back to previous verified version"
+    );
+    let _ = std::fs::remove_dir_all(&crash_dir);
+
+    // 3. Timeout rollback path: replacement hangs without sending readiness ping ->
+    //    supervisor terminates child, rolls back target to old_hash, and relaunches restored target!
+    let timeout_dir = temp_test_dir("wave-c1-sup-timeout");
+    let target_to = timeout_dir.join("noxa-client.exe");
+    let prev_to = timeout_dir.join(".noxa-previous-cafebabe.exe");
+    std::fs::write(&target_to, b"hung-release-v2").expect("write target");
+    std::fs::write(&prev_to, b"stable-release-v1").expect("write previous");
+    let new_hash_to = hash_update_executable(&target_to).expect("hash new");
+    let old_hash_to = hash_update_executable(&prev_to).expect("hash old");
+
+    let plan_to = UpdateSupervisorPlan {
+        version: 1,
+        target: target_to.clone(),
+        previous: prev_to.clone(),
+        old_hash: old_hash_to,
+        new_hash: new_hash_to,
+        armed_address: String::new(),
+        armed_nonce: String::new(),
+        startup_timeout_ms: Some(150),
+        startup_stability_ms: Some(50),
+        stop_timeout_ms: Some(1000),
+    };
+    let to_bytes = serde_json::to_vec(&plan_to).expect("serialize timeout plan");
+    let mut out_to = Vec::new();
+    let saw_restored_to = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let to_err = run_update_supervisor_with(
+        &[UPDATE_SUPERVISOR_ARGUMENT.to_owned()],
+        &mut to_bytes.as_slice(),
+        &target_to,
+        &[],
+        &MockLauncher {
+            mode: ChildMode::HangWithoutReady,
+            pid: 6161,
+            saw_restored_env: Arc::clone(&saw_restored_to),
+        },
+        Arc::new(DefaultExclusiveRename),
+        &mut out_to,
+    )
+    .await
+    .expect_err("hung child must time out and roll back");
+    assert!(
+        to_err.to_ascii_lowercase().contains("restor"),
+        "expected rollback message on timeout, got: {to_err}"
+    );
+    assert!(
+        saw_restored_to.load(std::sync::atomic::Ordering::Acquire),
+        "supervisor must relaunch restored binary with NOXA_UPDATE_RESTORED=1 after timeout"
+    );
+    assert_eq!(
+        std::fs::read(&target_to).expect("read restored target"),
+        b"stable-release-v1"
+    );
+    let _ = std::fs::remove_dir_all(&timeout_dir);
+}
+
+#[tokio::test]
+async fn wave_c1_pin_mismatch_fails_closed_in_fetch_and_decrypt() {
+    use noxa_client::e2ee::{seal_dm, signed_e2e_key_record};
+    use noxa_client::identity::Identity;
+    use noxa_client::runtime::{
+        ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
+        write_frame_async,
+    };
+    use noxa_netproto::{KeyResponse, MSG_KEY_REQUEST, MSG_KEY_RESPONSE, encode};
+
+    let data_dir = temp_test_dir("wave-c1-pin-mismatch");
+    let id_mgr = IdentityManager::new(&data_dir, "default", "off", None);
+    let (alice_id, _) = id_mgr.active_identity().expect("alice identity");
+    let alice_uid = alice_id.unique_id().expect("alice uid");
+    let (alice_x_pub, _) = alice_id.x25519().expect("alice x25519");
+    let alice_record = signed_e2e_key_record(&alice_id, &alice_uid).expect("alice record");
+
+    let bob_id = Identity::generate("bob").expect("bob identity");
+    let bob_uid = bob_id.unique_id().expect("bob uid");
+    let (_, bob_x_priv) = bob_id.x25519().expect("bob x25519");
+    let bob_record = signed_e2e_key_record(&bob_id, &bob_uid).expect("bob record");
+
+    // Attacker impersonating Bob with a different keypair or raw base64 X25519 key
+    let evil_id = Identity::generate("evil").expect("evil identity");
+    let (evil_x_pub, evil_x_priv) = evil_id.x25519().expect("evil x25519");
+    let evil_record_for_bob = signed_e2e_key_record(&evil_id, &bob_uid).expect("evil record");
+    let evil_raw_b64 =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, evil_x_pub);
+
+    let hooks = HostE2eeHooks::new(&data_dir, id_mgr.deletion_fence());
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: "tab-pin".to_owned(),
+        identity: Some(alice_id.clone()),
+        ..ConnConfig::default()
+    });
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "cid-alice",
+        &alice_uid,
+        "dev-alice",
+        "legacy",
+        ConnCapabilities::default(),
+    );
+    let _ = cm.attach_stream(DialedStream {
+        stream: Box::new(client_io),
+        transport: TransportKind::TcpTls,
+        remote_addr: Some("127.0.0.1:9987".to_owned()),
+    });
+
+    let bob_uid_srv = bob_uid.clone();
+    let bob_rec_srv = bob_record.clone();
+    let evil_rec_srv = evil_record_for_bob.clone();
+    let evil_raw_srv = evil_raw_b64.clone();
+    let server_task = tokio::spawn(async move {
+        let responses = [bob_rec_srv, evil_rec_srv, evil_raw_srv];
+        for resp_pk in responses {
+            let frame = read_frame_async(&mut server_io)
+                .await
+                .expect("read key req");
+            assert_eq!(frame.msg_type, MSG_KEY_REQUEST.0);
+            let resp = KeyResponse {
+                unique_id: bob_uid_srv.clone(),
+                public_key: resp_pk,
+                ..Default::default()
+            };
+            let out = encode(MSG_KEY_RESPONSE, &resp).expect("encode key resp");
+            write_frame_async(&mut server_io, &out)
+                .await
+                .expect("write key resp");
+        }
+    });
+
+    // 1. First fetch pins Bob's legitimate key.
+    let pinned_key = hooks
+        .fetch_and_verify_peer_key(&cm, &bob_uid)
+        .await
+        .expect("initial pin fetch")
+        .expect("pinned key");
+
+    // 2. Evict in-memory cache so next fetch hits the server with substituted key -> MUST FAIL CLOSED.
+    noxa_client::app::E2eeAppHook::forget_peer_pub_key(&*hooks, &cm, &bob_uid, pinned_key);
+    assert!(
+        hooks
+            .fetch_and_verify_peer_key(&cm, &bob_uid)
+            .await
+            .is_err(),
+        "fetch_and_verify_peer_key MUST fail closed on pin mismatch"
+    );
+
+    // 3. Raw unsigned base64 key substitution -> MUST ALSO FAIL CLOSED (no raw fallback!).
+    assert!(
+        hooks
+            .fetch_and_verify_peer_key(&cm, &bob_uid)
+            .await
+            .is_err(),
+        "fetch_and_verify_peer_key MUST reject raw unsigned base64 key"
+    );
+
+    // 4. decrypt_incoming_dm MUST fail closed on substituted key record OR raw base64 key.
+    let evil_cipher = seal_dm("mitm payload", &alice_x_pub, &evil_x_priv).expect("evil seal");
+    assert!(
+        hooks
+            .decrypt_incoming_dm(
+                &cm,
+                &bob_uid,
+                &alice_uid,
+                &evil_record_for_bob,
+                &alice_record,
+                &evil_cipher,
+            )
+            .is_err(),
+        "decrypt_incoming_dm MUST fail closed on pin mismatch"
+    );
+    assert!(
+        hooks
+            .decrypt_incoming_dm(
+                &cm,
+                &bob_uid,
+                &alice_uid,
+                &evil_raw_b64,
+                &alice_record,
+                &evil_cipher,
+            )
+            .is_err(),
+        "decrypt_incoming_dm MUST reject raw base64 sender key"
+    );
+    // Companion key verification failure (missing/corrupted recipient record) MUST also fail closed.
+    let legit_cipher = seal_dm("legit", &alice_x_pub, &bob_x_priv).expect("legit seal");
+    assert!(
+        hooks
+            .decrypt_incoming_dm(
+                &cm,
+                &bob_uid,
+                &alice_uid,
+                &bob_record,
+                "invalid-recipient-record",
+                &legit_cipher,
+            )
+            .is_err(),
+        "decrypt_incoming_dm MUST require companion key verification"
+    );
+
+    server_task.await.expect("server join");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn wave_c1_identity_export_rejects_self_overwrite_and_restores_roundtrip() {
+    use noxa_client::{IDENTITY_EXPORT_MAGIC, open_identity_backup};
+
+    let data_dir = temp_test_dir("wave-c1-id-restore");
+    let id_mgr = IdentityManager::new(&data_dir, "default", "off", None);
+    let (original_id, active_path) = id_mgr.active_identity().expect("generate identity");
+    let original_uid = original_id.unique_id().expect("uid");
+
+    let app = noxa_client::App::with_config(AppConfig {
+        config_dir: Some(data_dir.clone()),
+        settings_path: Some(data_dir.join("settings.json")),
+        identity_manager: Some(id_mgr),
+        ..AppConfig::default()
+    });
+
+    // 1. Exporting onto the active identity path itself MUST be rejected BEFORE overwriting!
+    let before_bytes = std::fs::read(&active_path).expect("read active identity");
+    let err = app
+        .export_identity_encrypted("", &active_path, "strong-backup-pass")
+        .expect_err("export must refuse overwriting active identity file");
+    assert!(
+        err.to_ascii_lowercase().contains("overwrite"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&active_path).expect("re-read active identity"),
+        before_bytes,
+        "active identity file must remain untouched on rejected self-export"
+    );
+
+    // 2. Truncated blob shorter than header + SECRETBOX_OVERHEAD fails fast before Argon2id.
+    let mut short_blob = Vec::from(IDENTITY_EXPORT_MAGIC);
+    short_blob.extend_from_slice(&[0u8; 16 + 24 + 8]); // < +16 tag overhead
+    assert!(open_identity_backup(&short_blob, "strong-backup-pass").is_err());
+
+    // 3. Export to a distinct backup file and restore into a brand-new App data dir!
+    let backup_path = data_dir.join("safe-backup.noxaid");
+    app.export_identity_encrypted("", &backup_path, "strong-backup-pass")
+        .expect("export to distinct file");
+
+    let restore_dir = temp_test_dir("wave-c1-id-restore-target");
+    let restore_mgr = IdentityManager::new(&restore_dir, "default", "off", None);
+    let restore_app = noxa_client::App::with_config(AppConfig {
+        config_dir: Some(restore_dir.clone()),
+        settings_path: Some(restore_dir.join("settings.json")),
+        identity_manager: Some(restore_mgr),
+        ..AppConfig::default()
+    });
+    let adopted_id = restore_app
+        .restore_identity_encrypted_from(&backup_path, "strong-backup-pass")
+        .expect("restore encrypted identity backup");
+    assert!(!adopted_id.is_empty());
+    assert_eq!(restore_app.identity_uid(), original_uid);
+
+    // Wrong passphrase on restore fails closed.
+    assert!(
+        restore_app
+            .restore_identity_encrypted_from(&backup_path, "wrong-pass")
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&restore_dir);
+}
+
+#[test]
+fn wave_c1_supervisor_plan_validation_hardening() {
+    use noxa_client_updater::hash_update_executable;
+
+    let dir = temp_test_dir("wave-c1-sup-validate");
+    let target = dir.join("noxa-client.exe");
+    let other_exe = dir.join("other-binary.exe");
+    let prev = dir.join(".noxa-previous-abcdef01.exe");
+    let bad_prev = dir.join(".noxa-previous-nothex!.exe");
+    std::fs::write(&target, b"target-bin").expect("write target");
+    std::fs::write(&other_exe, b"other-bin").expect("write other");
+    std::fs::write(&prev, b"prev-bin").expect("write prev");
+    std::fs::write(&bad_prev, b"prev-bin").expect("write bad prev");
+    let new_hash = hash_update_executable(&target).expect("hash target");
+    let old_hash = hash_update_executable(&prev).expect("hash prev");
+
+    let valid_plan = UpdateSupervisorPlan {
+        version: 1,
+        target: target.clone(),
+        previous: prev.clone(),
+        old_hash,
+        new_hash,
+        armed_address: String::new(),
+        armed_nonce: String::new(),
+        startup_timeout_ms: Some(5_000),
+        startup_stability_ms: Some(500),
+        stop_timeout_ms: Some(2_000),
+    };
+    assert!(valid_plan.validate(&target).is_ok());
+
+    // 1. Reject arbitrary target != current_exe (LOLBin protection).
+    assert!(
+        valid_plan.validate(&other_exe).is_err(),
+        "must reject target != expected current_exe"
+    );
+
+    // 2. Reject overflowing / excessive timeout (`u64::MAX`).
+    let mut bad_timeout = valid_plan.clone();
+    bad_timeout.startup_timeout_ms = Some(u64::MAX);
+    assert!(
+        bad_timeout.validate(&target).is_err(),
+        "must reject overflowing startup_timeout_ms"
+    );
+    let mut bad_stability = valid_plan.clone();
+    bad_stability.startup_stability_ms = Some(noxa_cmd_client::MAX_SUPERVISOR_TIMEOUT_MS + 1);
+    assert!(bad_stability.validate(&target).is_err());
+
+    // 3. Reject non-hex backup suffix.
+    let mut bad_suffix = valid_plan.clone();
+    bad_suffix.previous = bad_prev;
+    assert!(
+        bad_suffix.validate(&target).is_err(),
+        "must reject non-hex .noxa-previous- suffix"
+    );
+
+    // 4. Reject symlink on target or previous (Unix symlink check).
+    #[cfg(unix)]
+    {
+        let sym_target = dir.join("sym-target.exe");
+        std::os::unix::fs::symlink(&target, &sym_target).expect("create target symlink");
+        let mut sym_plan = valid_plan.clone();
+        sym_plan.target = sym_target;
+        assert!(
+            sym_plan.validate(&target).is_err(),
+            "must reject symlink on target"
+        );
+
+        let sym_prev = dir.join(".noxa-previous-deadbeef.exe");
+        std::os::unix::fs::symlink(&prev, &sym_prev).expect("create prev symlink");
+        let mut sym_prev_plan = valid_plan;
+        sym_prev_plan.previous = sym_prev;
+        assert!(
+            sym_prev_plan.validate(&target).is_err(),
+            "must reject symlink on previous"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn wave_c1_device_revoke_completed_does_not_mutate_other_tab() {
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut bridge = ClientUiBridge::new(BridgeConfig::with_host(
+        Arc::clone(&host) as Arc<dyn DesktopWindowHost>
+    ));
+
+    bridge.ui_state_mut().show_login = false;
+    bridge.ui_state_mut().servers = vec![
+        ServerTabState {
+            tab_id: "tab-a".to_owned(),
+            label: "Server A".to_owned(),
+            connected: true,
+            ..Default::default()
+        },
+        ServerTabState {
+            tab_id: "tab-b".to_owned(),
+            label: "Server B".to_owned(),
+            connected: true,
+            ..Default::default()
+        },
+    ];
+    // User is currently viewing tab B with tab B's linked devices loaded.
+    bridge.ui_state_mut().active_server_idx = 1;
+    bridge.ui_state_mut().settings_draft.linked_devices = vec![
+        LinkedDeviceEntry {
+            device_id: "shared-id".to_owned(),
+            label: "Tab B Phone".to_owned(),
+            ..Default::default()
+        },
+        LinkedDeviceEntry {
+            device_id: "tab-b-only".to_owned(),
+            label: "Tab B Laptop".to_owned(),
+            ..Default::default()
+        },
+    ];
+
+    // Stale DeviceRevokeCompleted arrives from tab A for "shared-id" -> MUST NOT mutate tab B!
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::DeviceRevokeCompleted {
+                tab_id: "tab-a".to_owned(),
+                device_id: "shared-id".to_owned(),
+                result: Ok(()),
+            },
+        ))
+        .expect("enqueue cross-tab revoke");
+    bridge.drain_events();
+    assert_eq!(
+        bridge.ui_state().settings_draft.linked_devices.len(),
+        2,
+        "DeviceRevokeCompleted from tab-a must NOT mutate tab-b's linked_devices"
+    );
+
+    // Switching tabs clears stale linked_devices.
+    bridge.dispatch_ui_action(UiAction::SelectServerTab(0));
+    assert!(
+        bridge.ui_state().settings_draft.linked_devices.is_empty(),
+        "SelectServerTab must clear stale linked_devices"
+    );
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave_c1_erase_cleared_archive_removes_ratchet_plaintext() {
+    use noxa_client::app::RatchetAppHook;
+    use noxa_client::identity::Identity;
+    use noxa_client::ratchet::{
+        OwnedStoreLocks, RATCHET_PROTOCOL, RatchetConfig, RatchetConnectionContext, RatchetError,
+        RatchetIntent, RatchetSessionHost, RatchetSessionManager, ratchet_chat_body,
+    };
+    use noxa_client::runtime::{ConnCapabilities, ConnConfig, ConnManager};
+    use noxa_cmd_client::HostRatchetHook;
+    use noxa_netproto::{OlmAdmissionRequest, OlmDirectoryRequest, OlmDirectoryResult};
+
+    struct DummyHost;
+    impl RatchetSessionHost for DummyHost {
+        fn admission_request(
+            &self,
+            _conn_id: u64,
+            _req: OlmAdmissionRequest,
+        ) -> Result<Vec<u8>, RatchetError> {
+            Err(RatchetError::wrapped("transport", "unused"))
+        }
+        fn directory_request(
+            &self,
+            _conn_id: u64,
+            _req: OlmDirectoryRequest,
+        ) -> Result<OlmDirectoryResult, RatchetError> {
+            Err(RatchetError::wrapped("transport", "unused"))
+        }
+        fn device_key(
+            &self,
+            _principal: &str,
+            _device: &str,
+            _fresh: bool,
+        ) -> Result<[u8; 32], RatchetError> {
+            Err(RatchetError::wrapped("device_unavailable", "unused"))
+        }
+    }
+
+    let data_dir = temp_test_dir("wave-c1-erase-archive");
+    let id_mgr = IdentityManager::new(&data_dir, "default", "off", None);
+    let (alice_id, _) = id_mgr.active_identity().expect("alice id");
+    let alice_uid = alice_id.unique_id().expect("alice uid");
+    let bob_uid = Identity::generate("bob")
+        .expect("bob id")
+        .unique_id()
+        .expect("bob uid");
+
+    let hooks = HostE2eeHooks::new(&data_dir, id_mgr.deletion_fence());
+    let ratchet_hook = HostRatchetHook::new(Arc::clone(&hooks));
+
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: "tab-erase".to_owned(),
+        identity: Some(alice_id.clone()),
+        ..ConnConfig::default()
+    });
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "cid-alice",
+        &alice_uid,
+        "dev-alice",
+        "legacy",
+        ConnCapabilities {
+            olm: true,
+            ..ConnCapabilities::default()
+        },
+    );
+
+    let mgr = Arc::new(RatchetSessionManager::new(
+        Arc::new(DummyHost),
+        id_mgr.deletion_fence(),
+        Arc::new(OwnedStoreLocks::new()),
+        true,
+        Some(RatchetConfig {
+            dir: data_dir.join("ratchet"),
+            binding: "loopback:127.0.0.1:9987".to_owned(),
+            poll: Duration::from_secs(60),
+            protection: None,
+            attempt_ttl: 300,
+        }),
+    ));
+    mgr.attach_connection(RatchetConnectionContext {
+        conn_id: 1,
+        epoch: 1,
+        identity: Some(alice_id),
+        unique_id: alice_uid.clone(),
+        device_id: "dev-alice".to_owned(),
+        fingerprint: String::new(),
+        keyless: false,
+        supports_olm: true,
+    });
+    mgr.start_ratchet_recorded(1).expect("start ratchet store");
+    let consumer = mgr.ratchet_consumer_on(Some(1)).expect("active consumer");
+    consumer.mark_ready_for_test("alice-olm", 1, i64::MAX);
+
+    // Seed an inbox record for `bob_uid` directly into the consumer's durable store
+    // via a local archive record.
+    let intent = RatchetIntent {
+        logical_id: "msg-clear-1".to_owned(),
+        scope: "direct".to_owned(),
+        peer: bob_uid.clone(),
+        device: String::new(),
+        conversation: String::new(),
+        purpose: "chat".to_owned(),
+        reference: String::new(),
+        body: ratchet_chat_body("top-secret text to erase"),
+    };
+    let rec = noxa_client::ratchet::RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        key: "delivery-clear-1".to_owned(),
+        logical_id: intent.logical_id.clone(),
+        scope: "direct".to_owned(),
+        peer: bob_uid.clone(),
+        sender: bob_uid.clone(),
+        purpose: "chat".to_owned(),
+        body: intent.body,
+        sent_at: 1_700_000_000.0,
+        is_self: false,
+        status: "received".to_owned(),
+        ..Default::default()
+    };
+    consumer
+        .seed_inbox_record_for_test("delivery-clear-1", &rec)
+        .expect("seed inbox record");
+    let before = consumer.history().expect("history before erase");
+    assert!(
+        before
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("top-secret text to erase")),
+        "seeded plaintext must exist in durable archive before erase"
+    );
+
+    hooks.install_ratchet_manager_for_test(Arc::clone(&cm), Arc::clone(&mgr));
+    ratchet_hook.erase_cleared_archive(&cm, &bob_uid);
+
+    let after = consumer.history().expect("history after erase");
+    assert!(
+        !after
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("top-secret text to erase")),
+        "erase_cleared_archive must redact persisted ratchet plaintext for cleared peer"
+    );
+
+    hooks.close_all();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn wave_c1_native_host_opacity_and_async_dispatch_guards() {
+    let native_host = EframeWindowHost::default();
+    assert!(
+        native_host.set_opacity(50).is_err(),
+        "EframeWindowHost::set_opacity must return Err when unsupported"
+    );
+
+    // Non-headless CLI Run must be rejected inside async dispatch_cli.
+    let mut out = Vec::new();
+    let err = dispatch_cli(&["noxa-client"], &mut out)
+        .await
+        .expect_err("async dispatch_cli must reject non-headless native GUI run");
+    assert!(
+        err.contains("run_native_client_app"),
+        "expected guidance toward main-thread native entrypoint, got: {err}"
+    );
+
+    // HostE2eeHooks::ensure_ratchet_manager refuses plaintext non-loopback servers and empty device_id.
+    let data_dir = temp_test_dir("wave-c1-ratchet-guards");
+    let id_mgr = IdentityManager::new(&data_dir, "default", "off", None);
+    let (id, _) = id_mgr.active_identity().expect("id");
+    let uid = id.unique_id().expect("uid");
+    let hooks = HostE2eeHooks::new(&data_dir, id_mgr.deletion_fence());
+
+    let cm_remote_plain =
+        noxa_client::runtime::ConnManager::new(noxa_client::runtime::ConnConfig {
+            tab_id: "tab-remote-plain".to_owned(),
+            identity: Some(id.clone()),
+            ..noxa_client::runtime::ConnConfig::default()
+        });
+    cm_remote_plain.configure_session_for_test(
+        "chat.example.com:9987",
+        "cid-1",
+        &uid,
+        "dev-1",
+        "legacy",
+        noxa_client::runtime::ConnCapabilities {
+            olm: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        hooks.ensure_ratchet_manager(&cm_remote_plain).is_err(),
+        "must refuse non-TLS non-loopback server for Olm ratchet"
+    );
+
+    let cm_empty_dev = noxa_client::runtime::ConnManager::new(noxa_client::runtime::ConnConfig {
+        tab_id: "tab-empty-dev".to_owned(),
+        identity: Some(id),
+        ..noxa_client::runtime::ConnConfig::default()
+    });
+    cm_empty_dev.configure_session_for_test(
+        "127.0.0.1:9987",
+        "cid-2",
+        &uid,
+        "",
+        "legacy",
+        noxa_client::runtime::ConnCapabilities {
+            olm: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        hooks.ensure_ratchet_manager(&cm_empty_dev).is_err(),
+        "must refuse empty device_id instead of synthesizing desktop-<uid>"
+    );
+
     let _ = std::fs::remove_dir_all(&data_dir);
 }

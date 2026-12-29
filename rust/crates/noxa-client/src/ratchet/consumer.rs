@@ -1203,6 +1203,53 @@ impl RatchetConsumer {
         st.identity = identity.to_owned();
     }
 
+    /// Test helper: commits an inbox archive record into the durable store so
+    /// archive-redaction tests can verify `redact` removes stored plaintext.
+    #[doc(hidden)]
+    pub fn seed_inbox_record_for_test(
+        &self,
+        delivery_id: &str,
+        rec: &RatchetRecord,
+    ) -> Result<(), RatchetError> {
+        let _st = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let trust_id = "test-trust";
+        let session_id = "test-sess";
+        let trust_ref = Ref::new(noxa_e2ee_durable::TRUST, trust_id);
+        let snap0 = self.read(std::slice::from_ref(&trust_ref))?;
+        self.d.store.set_trust(&snap0, trust_id, b"{}", false)?;
+        let refs = [
+            trust_ref,
+            Ref::new(noxa_e2ee_durable::SESSION, session_id),
+            Ref::new(INBOX, delivery_id),
+        ];
+        let snap1 = self.read(&refs)?;
+        let candidate = noxa_e2ee_durable::ReceiveCandidate {
+            account_id: String::new(),
+            session_id: session_id.to_owned(),
+            trust_id: trust_id.to_owned(),
+            session: b"{}".to_vec(),
+            account: Vec::new(),
+            archive: ratchet_json(rec),
+            envelope: b"{}".to_vec(),
+            consumed_otk: String::new(),
+            context: noxa_e2ee_durable::SessionContext {
+                scope: noxa_e2ee_durable::DEVICE_PAIR_SCOPE.to_owned(),
+                local_account_id: "local".to_owned(),
+                local_epoch: 1,
+                peer_principal: rec.peer.clone(),
+                peer_device: "test-dev".to_owned(),
+                peer_identity: "test-peer-id".to_owned(),
+                peer_epoch: 1,
+                protocol: RATCHET_PROTOCOL.to_owned(),
+            },
+        };
+        let _ = self
+            .d
+            .store
+            .commit_receive(&snap1, delivery_id, &candidate)?;
+        Ok(())
+    }
+
     /// Test helper: sets the sticky error directly.
     #[doc(hidden)]
     pub fn set_sticky_for_test(&self, err: Option<RatchetError>) {

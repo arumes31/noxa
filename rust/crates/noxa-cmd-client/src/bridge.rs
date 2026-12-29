@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
@@ -20,6 +20,7 @@ use noxa_client::desktop::{
 use noxa_client::e2ee::{
     DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, signed_e2e_key_record, unseal_channel_key,
 };
+use noxa_client::ratchet::{RATCHET_PROTOCOL, RatchetRecord, ratchet_body_text};
 use noxa_client::runtime::{EventSink, set_audio_state, set_screen_share, set_video_quality};
 use noxa_client::security::external_url::external_url;
 use noxa_client::settings::{RecentServer, Settings, default_settings};
@@ -28,15 +29,15 @@ use noxa_client_updater::{
     CancelToken, ReconnectCoordinator, RestartHooks, UpdateInfo, UpdatePhase, UpdaterEngine,
 };
 use noxa_netproto::{
-    ChannelInviteRequest, ChannelKey, ChatKeyBundle, KeyPublish, MSG_KEY_PUBLISH, PollRequest,
-    RoleState, WebhookRequest,
+    ChannelInviteRequest, ChannelKey, ChatBroadcast, ChatKeyBundle, DeviceInfo, KeyPublish,
+    MSG_KEY_PUBLISH, PollRequest, RoleState, WebhookRequest,
 };
 use noxa_ui::{
     ActiveCallState, AdminRoleEntry, CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem,
-    ComposerScope, DialogState, DmConversationItem, E2eeBadgeState, MemberEntry, NoxaUiShell,
-    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, ServerTabState, SettingsDraft,
-    SettingsTab, SpeechLocale, StreamQuality, Theme, ToastTone, TofuPrompt, UiAction, UiState,
-    UpdaterPhase, sanitize_display_text,
+    ComposerScope, DialogState, DmConversationItem, E2eeBadgeState, LinkedDeviceEntry, MemberEntry,
+    NoxaUiShell, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, ServerTabState,
+    SettingsDraft, SettingsTab, SpeechLocale, StreamQuality, Theme, ToastTone, TofuPrompt,
+    UiAction, UiState, UpdaterPhase, sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -45,7 +46,12 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::audio_cues::{AudioCueResolver, AudioPlaybackBackend, NullAudioPlayback};
 use crate::cli::parse_protocol_url;
+use crate::e2ee_hooks::{DmDecryptOutcome, HostE2eeHooks, HostRatchetHook};
 use crate::host::DesktopWindowHost;
+
+/// High-bit namespace base for locally decrypted Olm ratchet messages so their
+/// UI IDs never collide with positive 63-bit server channel message IDs.
+pub const LOCAL_RATCHET_MSG_ID_BASE: u64 = 1u64 << 63;
 
 /// Bounded capacity of the bridge event queue (`App`, desktop controllers, and
 /// async worker completions) and maximum events drained per frame.
@@ -70,6 +76,13 @@ pub enum BridgeEvent {
         event: String,
         payload: Option<String>,
     },
+    /// Locally decrypted Olm Double Ratchet record emitted directly from
+    /// [`HostE2eeHooks`] over the trusted in-process channel (never from
+    /// untrusted server `MSG_EVENT` frames).
+    LocalRatchetMessage {
+        tab_id: String,
+        record: Box<RatchetRecord>,
+    },
     /// Completion of an async action dispatched by [`ClientUiBridge`].
     AsyncOutcome(BridgeAsyncOutcome),
 }
@@ -93,6 +106,11 @@ impl fmt::Debug for BridgeEvent {
                 .field("event", event)
                 .field("payload", payload)
                 .finish(),
+            Self::LocalRatchetMessage { tab_id, record } => f
+                .debug_struct("LocalRatchetMessage")
+                .field("tab_id", tab_id)
+                .field("key", &record.key)
+                .finish_non_exhaustive(),
             Self::AsyncOutcome(out) => f.debug_tuple("AsyncOutcome").field(out).finish(),
         }
     }
@@ -168,15 +186,34 @@ pub enum BridgeAsyncOutcome {
     BenchmarkCompleted {
         summary: String,
     },
+    DevicesLoaded {
+        tab_id: String,
+        result: Result<Vec<DeviceInfo>, String>,
+    },
+    DeviceRevokeCompleted {
+        tab_id: String,
+        device_id: String,
+        result: Result<(), String>,
+    },
+    IdentityExportCompleted {
+        result: Result<PathBuf, String>,
+    },
+    MultiDeviceDmDecrypted {
+        tab_id: String,
+        payload: Value,
+        result: Result<String, String>,
+    },
 }
 
 /// `noxa_client::runtime::EventSink` forwarding every `App` / `ConnManager` event
-/// into the bridge's bounded `mpsc` queue, capturing originating tab identity and
-/// flagging queue overflows for authoritative UI resync.
+/// into the bridge's bounded `mpsc` queue, capturing originating tab identity,
+/// waking any attached `egui::Context` repaint loop, and flagging queue overflows
+/// for authoritative UI resync.
 pub struct BridgeEventSink {
     tx: mpsc::Sender<BridgeEvent>,
     overflowed: Arc<AtomicBool>,
     app: Mutex<Weak<App>>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
 }
 
 impl BridgeEventSink {
@@ -187,10 +224,20 @@ impl BridgeEventSink {
 
     #[must_use]
     pub fn with_overflow_flag(tx: mpsc::Sender<BridgeEvent>, overflowed: Arc<AtomicBool>) -> Self {
+        Self::with_overflow_and_waker(tx, overflowed, Arc::new(Mutex::new(None)))
+    }
+
+    #[must_use]
+    pub fn with_overflow_and_waker(
+        tx: mpsc::Sender<BridgeEvent>,
+        overflowed: Arc<AtomicBool>,
+        repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    ) -> Self {
         Self {
             tx,
             overflowed,
             app: Mutex::new(Weak::new()),
+            repaint_ctx,
         }
     }
 
@@ -234,11 +281,23 @@ impl EventSink for BridgeEventSink {
             name: name.to_owned(),
             payload,
         }) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Ok(()) => wake_repaint(&self.repaint_ctx),
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.overflowed.store(true, Ordering::Release);
+                wake_repaint(&self.repaint_ctx);
             }
         }
+    }
+}
+
+fn wake_repaint(repaint_ctx: &Mutex<Option<egui::Context>>) {
+    if let Some(ctx) = repaint_ctx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        ctx.request_repaint();
     }
 }
 
@@ -399,6 +458,7 @@ pub struct BridgeConfig {
     pub display_power: Option<Arc<DisplayCapturePower>>,
     pub hotkeys_backend: Option<Arc<dyn noxa_client::desktop::HotkeyBackend>>,
     pub toast_backend: Option<Arc<dyn noxa_client::desktop::ToastBackend>>,
+    pub e2ee_hooks: Option<Arc<HostE2eeHooks>>,
 }
 
 impl BridgeConfig {
@@ -417,7 +477,22 @@ impl BridgeConfig {
             display_power: None,
             hotkeys_backend: None,
             toast_backend: None,
+            e2ee_hooks: None,
         }
+    }
+
+    /// Attaches real E2EE DM + Olm Double Ratchet hooks (`HostE2eeHooks`) to
+    /// both `AppConfig` and [`ClientUiBridge`].
+    #[must_use]
+    pub fn with_e2ee_hooks(mut self, hooks: Arc<HostE2eeHooks>) -> Self {
+        let e2ee: Arc<dyn noxa_client::app::E2eeAppHook> =
+            Arc::clone(&hooks) as Arc<dyn noxa_client::app::E2eeAppHook>;
+        let ratchet: Arc<dyn noxa_client::app::RatchetAppHook> =
+            HostRatchetHook::new(Arc::clone(&hooks));
+        self.app_config.e2ee_hook = Some(e2ee);
+        self.app_config.ratchet_hook = Some(ratchet);
+        self.e2ee_hooks = Some(hooks);
+        self
     }
 }
 
@@ -468,12 +543,15 @@ pub struct ClientUiBridge {
     reconnect_coordinator: Arc<ReconnectCoordinator>,
     last_update_info: Option<UpdateInfo>,
     settings_snapshot: Arc<Mutex<Settings>>,
+    e2ee_hooks: Option<Arc<HostE2eeHooks>>,
     dm_e2ee_supported: bool,
     event_tx: mpsc::Sender<BridgeEvent>,
     event_rx: mpsc::Receiver<BridgeEvent>,
     event_overflowed: Arc<AtomicBool>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     next_toast_id: AtomicU64,
     next_msg_id: AtomicU64,
+    next_local_ratchet_msg_id: AtomicU64,
     next_native_toast_seq: AtomicU64,
     next_send_seq: AtomicU64,
     next_voice_seq: AtomicU64,
@@ -481,6 +559,7 @@ pub struct ClientUiBridge {
     voice_seq_by_tab: HashMap<String, u64>,
     committed_voice: HashMap<String, (i64, Option<ActiveCallState>)>,
     scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
+    seen_ratchet_keys: HashMap<String, HashSet<String>>,
     client_id_to_uid: HashMap<String, HashMap<String, String>>,
     toast_origins: HashMap<String, (String, String)>,
     toast_origin_order: VecDeque<String>,
@@ -505,6 +584,13 @@ impl Drop for ClientUiBridge {
         }
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
+        self.ui_state.settings_draft.export_passphrase.zeroize();
+        if let Some(ref hooks) = self.e2ee_hooks {
+            hooks.close_all();
+        }
+        self.hotkeys.close();
+        self.gaming_overlay.close();
+        let _ = self.display_power.shutdown();
     }
 }
 
@@ -569,13 +655,28 @@ impl ClientUiBridge {
         let initial_settings = cfg.app_config.settings.clone();
         let settings_snapshot = Arc::new(Mutex::new(initial_settings.clone()));
         let known_servers = cfg.app_config.known_servers.clone();
+        let e2ee_hooks = cfg.e2ee_hooks.take();
+        if let Some(ref hooks) = e2ee_hooks {
+            if cfg.app_config.e2ee_hook.is_none() {
+                let e2ee: Arc<dyn noxa_client::app::E2eeAppHook> =
+                    Arc::clone(hooks) as Arc<dyn noxa_client::app::E2eeAppHook>;
+                cfg.app_config.e2ee_hook = Some(e2ee);
+            }
+            if cfg.app_config.ratchet_hook.is_none() {
+                let ratchet: Arc<dyn noxa_client::app::RatchetAppHook> =
+                    HostRatchetHook::new(Arc::clone(hooks));
+                cfg.app_config.ratchet_hook = Some(ratchet);
+            }
+        }
         let dm_e2ee_supported =
             cfg.app_config.ratchet_hook.is_some() || cfg.app_config.e2ee_hook.is_some();
         let event_overflowed = Arc::new(AtomicBool::new(false));
+        let repaint_ctx = Arc::new(Mutex::new(None));
 
-        let event_sink = Arc::new(BridgeEventSink::with_overflow_flag(
+        let event_sink = Arc::new(BridgeEventSink::with_overflow_and_waker(
             event_tx.clone(),
             Arc::clone(&event_overflowed),
+            Arc::clone(&repaint_ctx),
         ));
         let desktop_hooks = BridgeDesktopHooks::new(
             Arc::clone(&cfg.host),
@@ -589,6 +690,10 @@ impl ClientUiBridge {
 
         let app = App::with_config(cfg.app_config);
         event_sink.bind_app(&app);
+        if let Some(ref hooks) = e2ee_hooks {
+            hooks.bind_app(&app);
+            hooks.attach_local_bridge_sink(event_tx.clone(), Arc::clone(&repaint_ctx));
+        }
         hotkeys.apply_settings_hotkeys(&initial_settings);
 
         let mut ui_state = UiState {
@@ -647,12 +752,15 @@ impl ClientUiBridge {
             reconnect_coordinator: Arc::new(ReconnectCoordinator::new(None, false)),
             last_update_info: None,
             settings_snapshot,
+            e2ee_hooks,
             dm_e2ee_supported,
             event_tx,
             event_rx,
             event_overflowed,
+            repaint_ctx,
             next_toast_id: AtomicU64::new(2),
             next_msg_id: AtomicU64::new(1),
+            next_local_ratchet_msg_id: AtomicU64::new(1),
             next_native_toast_seq: AtomicU64::new(1),
             next_send_seq: AtomicU64::new(1),
             next_voice_seq: AtomicU64::new(1),
@@ -660,6 +768,7 @@ impl ClientUiBridge {
             voice_seq_by_tab: HashMap::new(),
             committed_voice: HashMap::new(),
             scoped_messages: HashMap::new(),
+            seen_ratchet_keys: HashMap::new(),
             client_id_to_uid: HashMap::new(),
             toast_origins: HashMap::new(),
             toast_origin_order: VecDeque::new(),
@@ -753,6 +862,33 @@ impl ClientUiBridge {
     }
 
     #[must_use]
+    pub fn e2ee_hooks(&self) -> Option<&Arc<HostE2eeHooks>> {
+        self.e2ee_hooks.as_ref()
+    }
+
+    /// Attaches the live `egui::Context` so background `EventSink` and local
+    /// ratchet events immediately request a repaint instead of waiting for an
+    /// idle timer.
+    pub fn attach_repaint_context(&self, ctx: egui::Context) {
+        *self.repaint_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+    }
+
+    /// Exports an Argon2id + XSalsa20-Poly1305 encrypted backup of the active
+    /// identity to `dest` (`0600` atomic write). Never writes plaintext private
+    /// keys; fails closed if `passphrase` is empty or whitespace-only.
+    pub fn export_identity_encrypted(
+        &mut self,
+        dest: &Path,
+        passphrase: &str,
+    ) -> Result<PathBuf, String> {
+        let saved = self.app.export_identity_encrypted("", dest, passphrase)?;
+        let msg = format!("Encrypted identity backup saved to {}", saved.display());
+        self.ui_state.settings_draft.save_status = Some(msg.clone());
+        self.push_toast("Identity exported", &msg, ToastTone::Success);
+        Ok(saved)
+    }
+
+    #[must_use]
     pub fn event_overflow_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.event_overflowed)
     }
@@ -784,6 +920,9 @@ impl ClientUiBridge {
                 BridgeEvent::ToastActivation(act) => self.apply_toast_activation(act),
                 BridgeEvent::TrayCommand { event, payload } => {
                     self.apply_tray_command(&event, payload.as_deref());
+                }
+                BridgeEvent::LocalRatchetMessage { tab_id, record } => {
+                    self.project_local_ratchet_message(Some(&tab_id), *record);
                 }
                 BridgeEvent::AsyncOutcome(outcome) => self.apply_async_outcome(outcome),
             }
@@ -829,6 +968,10 @@ impl ClientUiBridge {
         }
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
+        self.ui_state.settings_draft.export_passphrase.zeroize();
+        if let Some(ref hooks) = self.e2ee_hooks {
+            hooks.close_all();
+        }
         let _ = self.display_power.shutdown();
         self.hotkeys.close();
         self.gaming_overlay.close();
@@ -857,6 +1000,12 @@ impl ClientUiBridge {
         match name {
             "snapshot" => self.project_snapshot(origin_tab_id, payload),
             "event" => self.project_wrapped_server_event(origin_tab_id, payload),
+            "local_ratchet_message" => {
+                let obj = parse_json_payload(payload);
+                if let Ok(rec) = serde_json::from_value::<RatchetRecord>(obj) {
+                    self.project_local_ratchet_message(origin_tab_id, rec);
+                }
+            }
             "channel_key" => self.install_channel_key_event(origin_tab_id, payload),
             "chat_key_bundle" => self.install_chat_key_bundle_event(origin_tab_id, payload),
             "role_state" | "roles" => self.project_role_state_event(origin_tab_id, payload),
@@ -871,6 +1020,9 @@ impl ClientUiBridge {
                     self.ui_state.show_login = false;
                 }
                 self.pending_connect = None;
+                if let Some(cm) = self.cm_for_origin(origin_tab_id) {
+                    self.app.notify_authenticated(&cm);
+                }
                 self.tray.set_connected(true);
                 self.play_sound_cue("connection_connected");
             }
@@ -934,6 +1086,9 @@ impl ClientUiBridge {
                         .iter()
                         .position(|s| s.tab_id == tab_id)
                 {
+                    if self.ui_state.active_server_idx != idx {
+                        self.ui_state.settings_draft.linked_devices.clear();
+                    }
                     self.ui_state.active_server_idx = idx;
                     if self.ui_state.login.rules_prompt.is_none()
                         && self.ui_state.login.tofu_prompt.is_none()
@@ -951,6 +1106,10 @@ impl ClientUiBridge {
             "tab_closed" => {
                 if let Some(tab_id) = payload.as_str() {
                     self.record_closed_tab(tab_id);
+                    if let Some(ref hooks) = self.e2ee_hooks {
+                        hooks.close_tab(tab_id);
+                    }
+                    self.seen_ratchet_keys.remove(tab_id);
                     if let Some(idx) = self
                         .ui_state
                         .servers
@@ -960,6 +1119,8 @@ impl ClientUiBridge {
                         let _ = self.remove_server_tab(idx);
                         self.sync_unread_tray();
                         self.sync_voice_controllers();
+                    } else {
+                        self.ui_state.settings_draft.linked_devices.clear();
                     }
                 }
             }
@@ -1051,9 +1212,15 @@ impl ClientUiBridge {
                 self.app.complete_close();
                 self.host.close();
             }
+            "olm_pending" => {
+                let tab_id = self.target_tab_id(origin_tab_id).unwrap_or_default();
+                if let Some(cm) = self.cm_for_tab(&tab_id, origin_tab_id) {
+                    self.app.notify_olm_pending(&cm);
+                }
+            }
             _ => {
                 // Other informational events (`tab_replay_done`, `subscriptions`,
-                // `ft_snapshot`, `offer`, `ice`, `avatar`, `olm_pending`, `debug_frame`, etc.)
+                // `ft_snapshot`, `offer`, `ice`, `avatar`, `debug_frame`, etc.)
                 // are intentionally ignored by the pure UI projection layer.
             }
         }
@@ -1074,8 +1241,17 @@ impl ClientUiBridge {
                         .is_some_and(|s| !s.is_empty());
                 self.project_chat_message(origin_tab_id, data, is_dm);
             }
+            "ratchet_message" => {
+                // Reject server-forged `"ratchet_message"` events arriving on the
+                // untrusted `"event"` stream; only locally decrypted records
+                // emitted over `BridgeEvent::LocalRatchetMessage` / `"local_ratchet_message"`
+                // may render as `E2eeBadgeState::Encrypted`.
+            }
             "chat_edited" => {
                 let msg_id = json_u64(data.get("message_id").or_else(|| data.get("id")));
+                if msg_id == 0 || msg_id >= LOCAL_RATCHET_MSG_ID_BASE {
+                    return;
+                }
                 let Some(tab_id) = self.target_tab_id(origin_tab_id) else {
                     return;
                 };
@@ -1119,6 +1295,7 @@ impl ClientUiBridge {
             "chat_deleted" => {
                 let msg_id = json_u64(data.get("message_id").or_else(|| data.get("id")));
                 if msg_id > 0
+                    && msg_id < LOCAL_RATCHET_MSG_ID_BASE
                     && let Some(tab_id) = self.target_tab_id(origin_tab_id)
                 {
                     self.delete_tab_message(&tab_id, msg_id);
@@ -1132,6 +1309,7 @@ impl ClientUiBridge {
                     data.get("pinned").and_then(Value::as_bool).unwrap_or(true)
                 };
                 if msg_id > 0
+                    && msg_id < LOCAL_RATCHET_MSG_ID_BASE
                     && let Some(tab_id) = self.target_tab_id(origin_tab_id)
                 {
                     self.mutate_tab_message(&tab_id, msg_id, |m| {
@@ -1141,7 +1319,7 @@ impl ClientUiBridge {
             }
             "chat_reaction" => {
                 let msg_id = json_u64(data.get("message_id"));
-                if msg_id == 0 {
+                if msg_id == 0 || msg_id >= LOCAL_RATCHET_MSG_ID_BASE {
                     return;
                 }
                 let Some(tab_id) = self.target_tab_id(origin_tab_id) else {
@@ -1896,6 +2074,47 @@ impl ClientUiBridge {
             .and_then(|v| u32::try_from(v).ok());
         let claims_e2e = obj.get("e2e").and_then(Value::as_bool).unwrap_or(false);
 
+        let author_name = obj
+            .get("from")
+            .or_else(|| obj.get("author_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown");
+        let author_uid = obj
+            .get("from_unique_id")
+            .or_else(|| obj.get("author_uid"))
+            .or_else(|| obj.get("from_client_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let to_uid = obj
+            .get("to_unique_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sender_pub_key = obj
+            .get("sender_public_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let recipient_pub_key = obj
+            .get("recipient_public_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let recipient_device_id = obj
+            .get("recipient_device_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sender_device_id = obj
+            .get("sender_device_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sender_device_key = obj
+            .get("sender_device_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let dm_action = obj.get("dm_action").and_then(Value::as_str).unwrap_or("");
+        let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
+        let is_self = (!self_uid.is_empty() && author_uid == self_uid)
+            || (!self_cid.is_empty()
+                && obj.get("from_client_id").and_then(Value::as_str) == Some(self_cid.as_str()));
+
         // Only mark E2eeBadgeState::Encrypted when local cryptographic decryption
         // actually succeeds. Never trust a server-supplied `e2e: true` flag and
         // never render undecrypted ciphertext as message text.
@@ -1909,6 +2128,57 @@ impl ClientUiBridge {
                     Ok(plain) => (plain, E2eeBadgeState::Encrypted),
                     Err(_) => (DECRYPT_FAILED_TEXT.to_owned(), E2eeBadgeState::Warning),
                 }
+            } else if is_dm
+                && let Some(hooks) = self.e2ee_hooks.as_ref().cloned()
+                && let Some(cm) = self.cm_for_tab(&tab_id, origin_tab_id)
+            {
+                let chat = ChatBroadcast {
+                    from_unique_id: author_uid.to_owned(),
+                    to_unique_id: to_uid.to_owned(),
+                    sender_public_key: sender_pub_key.to_owned(),
+                    recipient_public_key: recipient_pub_key.to_owned(),
+                    recipient_device_id: recipient_device_id.to_owned(),
+                    sender_device_id: sender_device_id.to_owned(),
+                    sender_device_key: sender_device_key.to_owned(),
+                    dm_action: dm_action.to_owned(),
+                    text: raw_text.to_owned(),
+                    direct: true,
+                    enc: true,
+                    ..Default::default()
+                };
+                match hooks.decrypt_incoming_dm_broadcast(&cm, &chat) {
+                    Ok(DmDecryptOutcome::Plaintext(plain)) => (plain, E2eeBadgeState::Encrypted),
+                    Ok(DmDecryptOutcome::Replay) => {
+                        // Silently drop replayed legacy DM ciphertexts.
+                        return;
+                    }
+                    Ok(DmDecryptOutcome::NeedAsyncDeviceLookup) => {
+                        let tx = self.event_tx.clone();
+                        let repaint_ctx = Arc::clone(&self.repaint_ctx);
+                        let tab_for_task = tab_id.clone();
+                        let payload_for_task = obj.clone();
+                        if self.spawn_task(async move {
+                            let result = hooks.decrypt_incoming_dm_async(&cm, &chat).await;
+                            let _ = tx
+                                .send(BridgeEvent::AsyncOutcome(
+                                    BridgeAsyncOutcome::MultiDeviceDmDecrypted {
+                                        tab_id: tab_for_task,
+                                        payload: payload_for_task,
+                                        result,
+                                    },
+                                ))
+                                .await;
+                            wake_repaint(&repaint_ctx);
+                        }) {
+                            return;
+                        }
+                        (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
+                    }
+                    Err(err) if err.contains("unavailable") => {
+                        (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
+                    }
+                    Err(_) => (DECRYPT_FAILED_TEXT.to_owned(), E2eeBadgeState::Warning),
+                }
             } else {
                 (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
             }
@@ -1917,22 +2187,6 @@ impl ClientUiBridge {
         } else {
             (raw_text.to_owned(), E2eeBadgeState::None)
         };
-
-        let author_name = obj
-            .get("from")
-            .or_else(|| obj.get("author_name"))
-            .and_then(Value::as_str)
-            .unwrap_or("Unknown");
-        let author_uid = obj
-            .get("from_unique_id")
-            .or_else(|| obj.get("author_uid"))
-            .or_else(|| obj.get("from_client_id"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
-        let is_self = (!self_uid.is_empty() && author_uid == self_uid)
-            || (!self_cid.is_empty()
-                && obj.get("from_client_id").and_then(Value::as_str) == Some(self_cid.as_str()));
 
         let id = {
             let wire_id = json_u64(obj.get("id").or_else(|| obj.get("message_id")));
@@ -2048,6 +2302,236 @@ impl ClientUiBridge {
                 srv.unread_count = srv.unread_count.saturating_add(1);
             }
             self.play_sound_cue("channel_message");
+        }
+        self.sync_unread_tray();
+    }
+
+    fn project_local_ratchet_message(&mut self, origin_tab_id: Option<&str>, rec: RatchetRecord) {
+        if rec.protocol != RATCHET_PROTOCOL || rec.purpose != "chat" {
+            return;
+        }
+        let plain = ratchet_body_text(&rec.body);
+        let dm_id = if !rec.peer.is_empty() {
+            rec.peer.clone()
+        } else if !rec.conversation.is_empty() {
+            rec.conversation.clone()
+        } else {
+            rec.sender.clone()
+        };
+        let target_idx = if let Some(tid) = origin_tab_id.filter(|s| !s.is_empty()) {
+            let Some(pos) = self.ui_state.servers.iter().position(|s| s.tab_id == tid) else {
+                return;
+            };
+            pos
+        } else {
+            let _ = self.ensure_active_server_mut();
+            self.ui_state
+                .active_server_idx
+                .min(self.ui_state.servers.len() - 1)
+        };
+        let tab_id = self.ui_state.servers[target_idx].tab_id.clone();
+        if !rec.key.is_empty() {
+            let seen = self.seen_ratchet_keys.entry(tab_id.clone()).or_default();
+            if !seen.insert(rec.key.clone()) {
+                return;
+            }
+        }
+        let author_name = self.ui_state.servers[target_idx]
+            .members
+            .iter()
+            .find(|m| m.unique_id == rec.sender)
+            .map(|m| m.nickname.clone())
+            .unwrap_or_else(|| shorten_uid(&rec.sender));
+        let local_seq = self
+            .next_local_ratchet_msg_id
+            .fetch_add(1, Ordering::Relaxed);
+        let id = LOCAL_RATCHET_MSG_ID_BASE | (local_seq & !LOCAL_RATCHET_MSG_ID_BASE);
+        let item = ChatMessageItem {
+            id,
+            author_uid: rec.sender.clone(),
+            author_name: sanitize_display_text(&author_name),
+            author_initials: initials_of(&author_name),
+            timestamp: String::new(),
+            text: plain.clone(),
+            is_self: rec.is_self,
+            e2ee_state: E2eeBadgeState::Encrypted,
+            ..Default::default()
+        };
+        let msg_scope = ChatScope::Dm(dm_id.clone());
+        let is_active_tab = target_idx == self.ui_state.active_server_idx;
+        let view_matches = {
+            let srv = &mut self.ui_state.servers[target_idx];
+            let matches = current_view_scope(srv).as_ref() == Some(&msg_scope);
+            if matches {
+                srv.messages.push(item.clone());
+            }
+            matches && is_active_tab
+        };
+        self.scoped_messages
+            .entry((tab_id.clone(), msg_scope))
+            .or_default()
+            .push(item);
+
+        let srv = &mut self.ui_state.servers[target_idx];
+        if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
+            dm.last_preview = plain.clone();
+            dm.e2ee_state = E2eeBadgeState::Encrypted;
+            if !rec.is_self && !view_matches {
+                dm.unread_count = dm.unread_count.saturating_add(1);
+            }
+        } else {
+            srv.dm_conversations.push(DmConversationItem {
+                id: dm_id.clone(),
+                peer_uid: dm_id.clone(),
+                title: sanitize_display_text(&author_name),
+                last_preview: plain.clone(),
+                last_timestamp: String::new(),
+                unread_count: u32::from(!rec.is_self && !view_matches),
+                e2ee_state: E2eeBadgeState::Encrypted,
+                ..Default::default()
+            });
+        }
+        if !rec.is_self {
+            if !view_matches {
+                srv.unread_count = srv.unread_count.saturating_add(1);
+            }
+            self.ui_state.unread_notifications =
+                self.ui_state.unread_notifications.saturating_add(1);
+            let title = sanitize_display_text(&author_name);
+            self.push_toast(&title, &plain, ToastTone::Info);
+            self.maybe_show_native_toast(&tab_id, &dm_id, &title, &plain, true);
+            self.play_sound_cue("dm");
+        }
+        self.sync_unread_tray();
+    }
+
+    fn project_decrypted_multidevice_dm(
+        &mut self,
+        tab_id: &str,
+        obj: &Value,
+        result: Result<String, String>,
+    ) {
+        let Some(target_idx) = self
+            .ui_state
+            .servers
+            .iter()
+            .position(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        let (text, e2ee_state) = match result {
+            Ok(plain) => (plain, E2eeBadgeState::Encrypted),
+            Err(err) if err.contains("unavailable") || err.contains("untrusted") => {
+                (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
+            }
+            Err(_) => (DECRYPT_FAILED_TEXT.to_owned(), E2eeBadgeState::Warning),
+        };
+        let author_name = obj
+            .get("from")
+            .or_else(|| obj.get("author_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown");
+        let author_uid = obj
+            .get("from_unique_id")
+            .or_else(|| obj.get("author_uid"))
+            .or_else(|| obj.get("from_client_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (self_cid, self_uid) = self.self_ids_for_tab(tab_id, Some(tab_id));
+        let is_self = (!self_uid.is_empty() && author_uid == self_uid)
+            || (!self_cid.is_empty()
+                && obj.get("from_client_id").and_then(Value::as_str) == Some(self_cid.as_str()));
+        let id = {
+            let wire_id = json_u64(obj.get("id").or_else(|| obj.get("message_id")));
+            if wire_id > 0 {
+                wire_id
+            } else {
+                self.next_msg_id.fetch_add(1, Ordering::Relaxed)
+            }
+        };
+        let timestamp = obj
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let peer_uid = if is_self {
+            obj.get("to_unique_id")
+                .and_then(Value::as_str)
+                .unwrap_or(author_uid)
+        } else {
+            author_uid
+        };
+        let dm_id = obj
+            .get("dm_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if !peer_uid.is_empty() {
+                peer_uid
+            } else {
+                author_name
+            })
+            .to_owned();
+        let msg_scope = ChatScope::Dm(dm_id.clone());
+        let item = ChatMessageItem {
+            id,
+            author_uid: author_uid.to_owned(),
+            author_name: sanitize_display_text(author_name),
+            author_initials: initials_of(author_name),
+            timestamp: timestamp.clone(),
+            text: text.clone(),
+            is_self,
+            e2ee_state,
+            ..Default::default()
+        };
+        let already_seen = self
+            .scoped_messages
+            .get(&(tab_id.to_owned(), msg_scope.clone()))
+            .is_some_and(|msgs| msgs.iter().any(|m| m.id == item.id));
+        let is_active_tab = target_idx == self.ui_state.active_server_idx;
+        let view_matches = {
+            let srv = &mut self.ui_state.servers[target_idx];
+            let matches = current_view_scope(srv).as_ref() == Some(&msg_scope);
+            if matches && !srv.messages.iter().any(|m| m.id == item.id) {
+                srv.messages.push(item.clone());
+            }
+            matches && is_active_tab
+        };
+        if already_seen {
+            return;
+        }
+        self.scoped_messages
+            .entry((tab_id.to_owned(), msg_scope))
+            .or_default()
+            .push(item);
+        let srv = &mut self.ui_state.servers[target_idx];
+        if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
+            dm.last_preview = text.clone();
+            dm.last_timestamp = timestamp;
+            if !is_self && !view_matches {
+                dm.unread_count = dm.unread_count.saturating_add(1);
+            }
+        } else {
+            srv.dm_conversations.push(DmConversationItem {
+                id: dm_id.clone(),
+                peer_uid: peer_uid.to_owned(),
+                title: sanitize_display_text(author_name),
+                last_preview: text.clone(),
+                last_timestamp: timestamp,
+                unread_count: u32::from(!is_self && !view_matches),
+                e2ee_state,
+                ..Default::default()
+            });
+        }
+        if !is_self {
+            if !view_matches {
+                srv.unread_count = srv.unread_count.saturating_add(1);
+            }
+            self.ui_state.unread_notifications =
+                self.ui_state.unread_notifications.saturating_add(1);
+            let title = sanitize_display_text(author_name);
+            self.push_toast(&title, &text, ToastTone::Info);
+            self.maybe_show_native_toast(tab_id, &dm_id, &title, &text, true);
+            self.play_sound_cue("dm");
         }
         self.sync_unread_tray();
     }
@@ -2577,7 +3061,11 @@ impl ClientUiBridge {
                         let res = app
                             .reconnect_tab(&tab_id, String::new(), String::new())
                             .await;
-                        if !res.error.is_empty() {
+                        if res.error.is_empty() {
+                            if let Some(cm) = app.tab_cm_by_id(&tab_id) {
+                                app.notify_authenticated(&cm);
+                            }
+                        } else {
                             let _ = tx
                                 .send(BridgeEvent::AsyncOutcome(
                                     BridgeAsyncOutcome::MutationNotice {
@@ -2650,26 +3138,28 @@ impl ClientUiBridge {
                     }
                     self.tray.set_connected(true);
                     self.play_sound_cue("connection_connected");
-                    // Ensure the global chat scope key (0) is delivered after the
-                    // tab is activated, closing the race where an unsolicited
-                    // MSG_CHANNEL_KEY arrives before `App::activate` completes.
+                    // Ensure the Olm ratchet session initializes on authenticated
+                    // Olm-capable tabs (even before any inbox doorbell arrives)
+                    // and that the global chat scope key (0) is published.
                     if let Some(cm) = self
                         .app
                         .tab_cm_by_id(&result.tab_id)
                         .or_else(|| self.app.cm_load())
-                        && cm.scope_keys().current(0).is_none()
                     {
-                        let _ = self.spawn_task(async move {
-                            let snap = cm.session_snapshot();
-                            if !snap.unique_id.is_empty()
-                                && let Ok(id) = cm.identity()
-                                && let Ok(record) = signed_e2e_key_record(&id, &snap.unique_id)
-                            {
-                                let _ = cm
-                                    .write(MSG_KEY_PUBLISH, &KeyPublish { public_key: record })
-                                    .await;
-                            }
-                        });
+                        self.app.notify_authenticated(&cm);
+                        if cm.scope_keys().current(0).is_none() {
+                            let _ = self.spawn_task(async move {
+                                let snap = cm.session_snapshot();
+                                if !snap.unique_id.is_empty()
+                                    && let Ok(id) = cm.identity()
+                                    && let Ok(record) = signed_e2e_key_record(&id, &snap.unique_id)
+                                {
+                                    let _ = cm
+                                        .write(MSG_KEY_PUBLISH, &KeyPublish { public_key: record })
+                                        .await;
+                                }
+                            });
+                        }
                     }
                     if let Ok(updated) = self.app.update_settings(|s| {
                         s.recents.retain(|r| r.addr != addr);
@@ -2951,6 +3441,81 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::BenchmarkCompleted { summary } => {
                 self.push_toast("Connection benchmark", &summary, ToastTone::Info);
             }
+            BridgeAsyncOutcome::DevicesLoaded { tab_id, result } => {
+                let is_active = self
+                    .ui_state
+                    .active_server()
+                    .is_some_and(|s| s.tab_id == tab_id);
+                if !is_active {
+                    return;
+                }
+                match result {
+                    Ok(devices) => {
+                        self.ui_state.settings_draft.linked_devices = devices
+                            .into_iter()
+                            .map(|d| LinkedDeviceEntry {
+                                device_id: d.device_id,
+                                label: if d.name.is_empty() { d.kind } else { d.name },
+                                fingerprint: shorten_uid(&d.ed25519_public),
+                                last_seen: if d.last_seen_at > 0 {
+                                    d.last_seen_at.to_string()
+                                } else {
+                                    String::new()
+                                },
+                                is_current: d.current,
+                                verified: d.confirmed || d.first_device,
+                            })
+                            .collect();
+                    }
+                    Err(err) => {
+                        self.push_toast("Linked devices", &err, ToastTone::Warn);
+                    }
+                }
+            }
+            BridgeAsyncOutcome::DeviceRevokeCompleted {
+                tab_id,
+                device_id,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if self
+                        .ui_state
+                        .active_server()
+                        .is_some_and(|s| s.tab_id == tab_id)
+                    {
+                        self.ui_state
+                            .settings_draft
+                            .linked_devices
+                            .retain(|d| d.device_id != device_id);
+                    }
+                    self.push_toast(
+                        "Device revoked",
+                        &format!("Revoked linked device {device_id}"),
+                        ToastTone::Success,
+                    );
+                }
+                Err(err) => {
+                    self.push_toast("Device revocation failed", &err, ToastTone::Error);
+                }
+            },
+            BridgeAsyncOutcome::IdentityExportCompleted { result } => match result {
+                Ok(saved) => {
+                    let msg = format!("Encrypted identity backup saved to {}", saved.display());
+                    self.ui_state.settings_draft.save_status = Some(msg.clone());
+                    self.push_toast("Identity exported", &msg, ToastTone::Success);
+                }
+                Err(err) => {
+                    self.ui_state.settings_draft.save_status = Some(err.clone());
+                    self.push_toast("Identity export failed", &err, ToastTone::Error);
+                }
+            },
+            BridgeAsyncOutcome::MultiDeviceDmDecrypted {
+                tab_id,
+                payload,
+                result,
+            } => {
+                self.project_decrypted_multidevice_dm(&tab_id, &payload, result);
+            }
         }
     }
 
@@ -2997,6 +3562,7 @@ impl ClientUiBridge {
                     srv.unread_count = 0;
                     srv.has_mention = false;
                     self.ui_state.active_server_idx = idx;
+                    self.ui_state.settings_draft.linked_devices.clear();
                     self.pending_connect = None;
                     self.ui_state.login.password.zeroize();
                     self.ui_state.login.tofu_prompt = None;
@@ -3050,6 +3616,23 @@ impl ClientUiBridge {
                 self.ui_state.settings_draft.begin_edit();
                 self.ui_state.settings_draft.active_tab = tab;
                 self.ui_state.dialog = DialogState::Settings;
+                if tab == SettingsTab::DevicesE2eeTrust
+                    && self.app.connected()
+                    && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+                {
+                    let app = Arc::clone(&self.app);
+                    let tx = self.event_tx.clone();
+                    let tid = tab_id.clone();
+                    let _ = self.spawn_task(async move {
+                        let result = app.list_devices_for_tab(&tid).await;
+                        let _ = tx.try_send(BridgeEvent::AsyncOutcome(
+                            BridgeAsyncOutcome::DevicesLoaded {
+                                tab_id: tid,
+                                result,
+                            },
+                        ));
+                    });
+                }
             }
             UiAction::OpenAdminPanel(tab) => {
                 self.ui_state.admin_panel.active_tab = tab;
@@ -3889,22 +4472,85 @@ impl ClientUiBridge {
                 ));
             }
             UiAction::ExportIdentity => {
-                // Never silently write an unprotected plaintext identity key file
-                // when the UI promises an encrypted backup.
-                self.push_toast(
-                    "Identity export unavailable",
-                    "Encrypted identity export requires choosing a destination path and passphrase via a native file dialog.",
-                    ToastTone::Error,
-                );
+                let passphrase = Zeroizing::new(std::mem::take(
+                    &mut self.ui_state.settings_draft.export_passphrase,
+                ));
+                if passphrase.trim().is_empty() {
+                    self.push_toast(
+                        "Export passphrase required",
+                        "Enter a backup passphrase before exporting your encrypted identity.",
+                        ToastTone::Error,
+                    );
+                    return;
+                }
+                let custom_path = self.ui_state.settings_draft.export_path.trim().to_owned();
+                let dest = if !custom_path.is_empty() {
+                    PathBuf::from(custom_path)
+                } else {
+                    match self.app.config_dir() {
+                        Ok(dir) => dir.join("identity-backup.noxaid"),
+                        Err(err) => {
+                            self.push_toast("Identity export failed", &err, ToastTone::Error);
+                            return;
+                        }
+                    }
+                };
+                let app = Arc::clone(&self.app);
+                let tx = self.event_tx.clone();
+                let repaint_ctx = Arc::clone(&self.repaint_ctx);
+                let dest_for_task = dest.clone();
+                let pass_for_task = passphrase.clone();
+                if self.spawn_task(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        app.export_identity_encrypted("", &dest_for_task, &pass_for_task)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("identity export task failed: {e}")));
+                    let _ = tx
+                        .send(BridgeEvent::AsyncOutcome(
+                            BridgeAsyncOutcome::IdentityExportCompleted { result },
+                        ))
+                        .await;
+                    wake_repaint(&repaint_ctx);
+                }) {
+                    self.ui_state.settings_draft.save_status =
+                        Some("Encrypting identity backup...".to_owned());
+                } else if let Err(err) = self.export_identity_encrypted(&dest, &passphrase) {
+                    self.ui_state.settings_draft.save_status = Some(err.clone());
+                    self.push_toast("Identity export failed", &err, ToastTone::Error);
+                }
             }
-            UiAction::RevokeDevice(_device_id) => {
-                // Do not fake local revocation or mutate linked_devices until
-                // App exposes signed device-revocation requests.
-                self.push_toast(
-                    "Device revocation unavailable",
-                    "Linked-device revocation is not yet wired to the client E2EE backend.",
-                    ToastTone::Error,
-                );
+            UiAction::RevokeDevice(device_id) => {
+                let tab_id = self
+                    .ui_state
+                    .active_server()
+                    .filter(|s| s.connected)
+                    .map(|s| s.tab_id.clone())
+                    .unwrap_or_default();
+                if tab_id.is_empty() || !self.app.connected() {
+                    self.push_toast(
+                        "Device revocation failed",
+                        "Connect to a server before revoking a linked device.",
+                        ToastTone::Error,
+                    );
+                    return;
+                }
+                let app = Arc::clone(&self.app);
+                let tx = self.event_tx.clone();
+                let dev_for_task = device_id.clone();
+                let tab_for_task = tab_id.clone();
+                let _ = self.spawn_task(async move {
+                    let result = app
+                        .revoke_device_for_tab(&tab_for_task, &dev_for_task)
+                        .await;
+                    let _ = tx.try_send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::DeviceRevokeCompleted {
+                            tab_id: tab_for_task,
+                            device_id: dev_for_task,
+                            result,
+                        },
+                    ));
+                });
             }
 
             // Admin
@@ -4390,14 +5036,19 @@ impl ClientUiBridge {
             return None;
         }
         let removed = self.ui_state.servers.remove(idx);
+        if let Some(ref hooks) = self.e2ee_hooks {
+            hooks.close_tab(&removed.tab_id);
+        }
         self.scoped_messages
             .retain(|(tid, _), _| tid != &removed.tab_id);
+        self.seen_ratchet_keys.remove(&removed.tab_id);
         self.client_id_to_uid.remove(&removed.tab_id);
         self.role_policy_revision.remove(&removed.tab_id);
         self.server_roles_by_tab.remove(&removed.tab_id);
         self.committed_voice.remove(&removed.tab_id);
         self.voice_seq_by_tab.remove(&removed.tab_id);
         self.latest_send_seq_by_tab.remove(&removed.tab_id);
+        self.ui_state.settings_draft.linked_devices.clear();
         self.release_capture_lease_for_tab(&removed.tab_id);
         if self.rules_prompt_tab_id.as_deref() == Some(removed.tab_id.as_str()) {
             self.rules_prompt_tab_id = None;

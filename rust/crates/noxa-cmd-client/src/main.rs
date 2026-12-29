@@ -2,13 +2,45 @@
 
 use std::io::Write as _;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+use noxa_cmd_client::{
+    CliCommand, NullAudioPlayback, dispatch_cli, parse_cli_args, run_native_client_app_on_runtime,
+};
+
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
-    match noxa_cmd_client::dispatch_cli(&args, &mut stdout).await {
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "noxa-client: failed to initialize async runtime: {err}"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Launch native eframe directly on the OS main thread (required on
+    // Windows, macOS, and Wayland/X11 event loops), using the Tokio runtime
+    // handle for background network/updater/E2EE tasks and clean on_exit shutdown.
+    let result = match parse_cli_args(&args) {
+        Ok(CliCommand::Run(cfg)) if !cfg.headless => {
+            run_native_client_app_on_runtime(&cfg, &runtime, Arc::new(NullAudioPlayback), |k| {
+                std::env::var(k).ok()
+            })
+            .map(|_| ())
+        }
+        _ => runtime.block_on(dispatch_cli(&args, &mut stdout)),
+    };
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(stderr, "noxa-client: {err}");

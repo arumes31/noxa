@@ -1,0 +1,1307 @@
+//! Real E2EE direct-message and Olm Double Ratchet hooks (`HostE2eeHooks`)
+//! wiring `noxa-client`'s `E2eeAppHook` + `RatchetAppHook` onto live
+//! `ConnManager` connections, `DmTrustStore`, `PubKeyCache`, `DmDeviceCache`,
+//! `OwnRevocationsStore`, `SignedRevocationsStore`, `RatchetSessionManager`,
+//! and `"olm_pending"` doorbell consumption.
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
+use noxa_client::e2ee::{
+    DmDeviceCache, DmTrustStore, DmTrustedDevice, ERR_DM_DEVICES_UNVERIFIED, ERR_PEER_NO_E2E_KEY,
+    LegacyDmReplay, OwnDeviceRevocations, OwnRevocationsStore, PubKeyCache,
+    RevocationNoticeTracker, SignedRevocationsStore, apply_device_revocations, build_dm_copies,
+    open_device_copy_with, open_dm, seal_dm, sync_own_revocations_on_start, verify_dm_devices,
+    without_own_revoked_devices, without_pinned_revocations, without_revoked_approvers,
+};
+use noxa_client::identity_local_data::DeletionFence;
+use noxa_client::ratchet::{
+    ConversationSendResult, ERR_RATCHET_GUEST, ERR_RATCHET_SERVER_OUTDATED,
+    ERR_RATCHET_UNAVAILABLE, OwnedStoreLocks, RATCHET_PROTOCOL, RatchetConfig,
+    RatchetConnectionContext, RatchetConsumer, RatchetError, RatchetRecord, RatchetSessionHost,
+    RatchetSessionManager, new_client_msg_id, ratchet_body_disappearing, ratchet_failure,
+    ratchet_semantic_key, rfail,
+};
+use noxa_client::runtime::{BoxFuture, ConnManager};
+use noxa_netproto::{
+    ChatBroadcast, ChatSend, DM_ACTION_DELETE, KeyRequest, KeyResponse, MSG_KEY_REQUEST,
+    MSG_KEY_RESPONSE, MSG_OLM_ADMISSION_REQUEST, MSG_OLM_ADMISSION_RESULT,
+    MSG_OLM_DIRECTORY_REQUEST, MSG_OLM_DIRECTORY_RESULT, OlmAdmissionRequest, OlmDirectoryRequest,
+    OlmDirectoryResult, decode,
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tracing::warn;
+use zeroize::Zeroizing;
+
+use crate::bridge::BridgeEvent;
+
+const KEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const OLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Sentinel error returned when a legacy DM ciphertext has already been seen.
+pub const ERR_LEGACY_DM_REPLAY: &str = "replayed legacy direct message";
+
+/// Outcome of attempting to decrypt an incoming encrypted DM broadcast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DmDecryptOutcome {
+    /// Decrypted plaintext verified under pinned/trusted key material.
+    Plaintext(String),
+    /// Legacy DM ciphertext replay detected; caller must silently drop it.
+    Replay,
+    /// Multi-device DM sender key is not in local cache; caller should run
+    /// [`HostE2eeHooks::decrypt_incoming_dm_async`] to verify via directory.
+    NeedAsyncDeviceLookup,
+}
+
+struct PerTabCaches {
+    pub_keys: PubKeyCache,
+    dm_devices: DmDeviceCache,
+    legacy_dms: LegacyDmReplay,
+}
+
+impl Default for PerTabCaches {
+    fn default() -> Self {
+        Self {
+            pub_keys: PubKeyCache::new(),
+            dm_devices: DmDeviceCache::new(),
+            legacy_dms: LegacyDmReplay::new(),
+        }
+    }
+}
+
+struct TabRatchetEntry {
+    cm: Arc<ConnManager>,
+    mgr: Arc<RatchetSessionManager>,
+}
+
+struct LocalBridgeSink {
+    tx: mpsc::Sender<BridgeEvent>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+}
+
+/// Live E2EE DM + Olm Double Ratchet hook coordinator for `noxa-cmd-client`.
+///
+/// Implements both [`E2eeAppHook`] (peer key directory fetch + strict TOFU
+/// pinning + NaCl `seal_dm` / multi-device `build_dm_copies` + incoming DM
+/// decryption) and [`RatchetAppHook`] (`RatchetSessionManager` backed by
+/// `noxa-e2ee-ratchet`, `noxa-e2ee-durable`, `noxa-olmdir`, and
+/// `noxa-admission`, plus `"olm_pending"` doorbell drain wakeups and archive
+/// redaction).
+pub struct HostE2eeHooks {
+    config_dir: PathBuf,
+    trust: Arc<DmTrustStore>,
+    own_revocations: Arc<OwnRevocationsStore>,
+    signed_revocations: Arc<SignedRevocationsStore>,
+    revocation_notices: Arc<RevocationNoticeTracker>,
+    fence: Arc<DeletionFence>,
+    store_locks: Arc<OwnedStoreLocks>,
+    app: Mutex<Weak<App>>,
+    local_sink: Mutex<Option<LocalBridgeSink>>,
+    tabs: Mutex<HashMap<String, Arc<PerTabCaches>>>,
+    ratchets: Mutex<HashMap<String, TabRatchetEntry>>,
+    olm_pending_count: AtomicU64,
+}
+
+impl HostE2eeHooks {
+    /// Creates a real E2EE/Ratchet hook coordinator storing TOFU contact pins,
+    /// device revocations, and durable Olm ratchet state under `config_dir`.
+    #[must_use]
+    pub fn new(config_dir: impl Into<PathBuf>, fence: Arc<DeletionFence>) -> Arc<Self> {
+        let dir = config_dir.into();
+        let trust = Arc::new(DmTrustStore::new(dir.clone(), Arc::clone(&fence)));
+        Arc::new(Self {
+            config_dir: dir,
+            trust,
+            own_revocations: Arc::new(OwnRevocationsStore::new()),
+            signed_revocations: Arc::new(SignedRevocationsStore::new()),
+            revocation_notices: Arc::new(RevocationNoticeTracker::new()),
+            fence,
+            store_locks: Arc::new(OwnedStoreLocks::new()),
+            app: Mutex::new(Weak::new()),
+            local_sink: Mutex::new(None),
+            tabs: Mutex::new(HashMap::new()),
+            ratchets: Mutex::new(HashMap::new()),
+            olm_pending_count: AtomicU64::new(0),
+        })
+    }
+
+    /// Binds the owning `App` so on-demand `RatchetAppHook` calls (`is_ready`,
+    /// `send_direct`, `send_group`) can resolve the live `Arc<ConnManager>` for
+    /// a tab and initialize/rebind its `RatchetSessionManager`.
+    pub fn bind_app(&self, app: &Arc<App>) {
+        *self.app.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(app);
+    }
+
+    /// Attaches the trusted local bridge event sender so locally decrypted
+    /// ratchet records flow directly into [`ClientUiBridge`] without ever
+    /// passing through the untrusted `"event"` server stream.
+    pub fn attach_local_bridge_sink(
+        &self,
+        tx: mpsc::Sender<BridgeEvent>,
+        repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    ) {
+        *self
+            .local_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(LocalBridgeSink { tx, repaint_ctx });
+    }
+
+    /// Number of `"olm_pending"` doorbells processed by this hook instance
+    /// (useful for diagnostics and tests).
+    #[must_use]
+    pub fn olm_pending_count(&self) -> u64 {
+        self.olm_pending_count.load(Ordering::Acquire)
+    }
+
+    /// Returns a reference to the TOFU contact trust store.
+    #[must_use]
+    pub fn trust_store(&self) -> &Arc<DmTrustStore> {
+        &self.trust
+    }
+
+    /// Returns a reference to the persisted own-device revocations store.
+    #[must_use]
+    pub fn own_revocations_store(&self) -> &Arc<OwnRevocationsStore> {
+        &self.own_revocations
+    }
+
+    /// Registers a pre-built [`RatchetSessionManager`] for `cm` (used by
+    /// integration/regression tests to exercise archive redaction and lifecycle).
+    #[doc(hidden)]
+    pub fn install_ratchet_manager_for_test(
+        &self,
+        cm: Arc<ConnManager>,
+        mgr: Arc<RatchetSessionManager>,
+    ) {
+        let key = Self::tab_key(&cm);
+        let old = {
+            let mut map = self.ratchets.lock().unwrap_or_else(PoisonError::into_inner);
+            map.insert(key, TabRatchetEntry { cm, mgr })
+        };
+        if let Some(prev) = old {
+            prev.mgr.close();
+        }
+    }
+
+    fn tab_key(cm: &ConnManager) -> String {
+        let tid = cm.tab_id();
+        if tid.is_empty() {
+            "default".to_owned()
+        } else {
+            tid.to_owned()
+        }
+    }
+
+    fn caches_for(&self, cm: &ConnManager) -> Arc<PerTabCaches> {
+        let key = Self::tab_key(cm);
+        let mut map = self.tabs.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(PerTabCaches::default())),
+        )
+    }
+
+    fn resolve_arc_cm(&self, cm: &ConnManager) -> Option<Arc<ConnManager>> {
+        let tab_key = Self::tab_key(cm);
+        if let Some(existing) = self
+            .ratchets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tab_key)
+            .filter(|e| std::ptr::eq(Arc::as_ptr(&e.cm), cm))
+            .map(|e| Arc::clone(&e.cm))
+        {
+            return Some(existing);
+        }
+        let app = self
+            .app
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()?;
+        if !cm.tab_id().is_empty()
+            && let Some(found) = app.tab_cm_by_id(cm.tab_id())
+            && std::ptr::eq(Arc::as_ptr(&found), cm)
+        {
+            return Some(found);
+        }
+        if let Some(active) = app.cm_load()
+            && std::ptr::eq(Arc::as_ptr(&active), cm)
+        {
+            return Some(active);
+        }
+        None
+    }
+
+    fn active_ratchet_consumer(&self, cm: &ConnManager) -> Option<Arc<RatchetConsumer>> {
+        let key = Self::tab_key(cm);
+        let mgr = self
+            .ratchets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .filter(|e| std::ptr::eq(Arc::as_ptr(&e.cm), cm))
+            .map(|e| Arc::clone(&e.mgr))?;
+        mgr.ratchet_consumer_on(None).ok()
+    }
+
+    /// Ensures a `RatchetSessionManager` exists and is attached for `cm` when
+    /// the server advertises Olm capability (`cm.capabilities().olm`), enforcing
+    /// strict TLS binding (only permitting `loopback:{addr}` on actual loopback
+    /// hosts), requiring a real `snap.device_id`, and replacing/rebinding when
+    /// `cm` changes across reconnects (`Arc::ptr_eq`).
+    pub fn ensure_ratchet_manager(
+        self: &Arc<Self>,
+        cm: &Arc<ConnManager>,
+    ) -> Result<Arc<RatchetSessionManager>, String> {
+        if !cm.capabilities().olm {
+            return Err(ERR_RATCHET_SERVER_OUTDATED.to_owned());
+        }
+        let snap = cm.session_snapshot();
+        if snap.keyless || snap.unique_id.is_empty() {
+            return Err(ERR_RATCHET_GUEST.to_owned());
+        }
+        if snap.device_id.is_empty() {
+            return Err(ERR_RATCHET_UNAVAILABLE.to_owned());
+        }
+        let identity = cm.identity()?;
+        let sec = cm.security_snapshot();
+        let override_binding = if sec.fingerprint.is_empty() {
+            if is_loopback_addr(&snap.addr) {
+                format!("loopback:{}", snap.addr)
+            } else {
+                return Err(ERR_RATCHET_SERVER_OUTDATED.to_owned());
+            }
+        } else {
+            String::new()
+        };
+        let tab_key = Self::tab_key(cm);
+
+        let (mgr, replaced_old) = {
+            let mut map = self.ratchets.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = map.get(&tab_key)
+                && Arc::ptr_eq(&existing.cm, cm)
+            {
+                (Arc::clone(&existing.mgr), None)
+            } else {
+                let runtime = tokio::runtime::Handle::try_current()
+                    .map_err(|_| ERR_RATCHET_UNAVAILABLE.to_owned())?;
+                let host: Arc<dyn RatchetSessionHost> = Arc::new(ConnRatchetHost {
+                    cm: Arc::clone(cm),
+                    hooks: Arc::clone(self),
+                    runtime,
+                });
+                let cfg = RatchetConfig {
+                    dir: self.config_dir.join("ratchet"),
+                    binding: override_binding,
+                    poll: Duration::from_secs(5),
+                    protection: None,
+                    attempt_ttl: 300,
+                };
+                let created = Arc::new(RatchetSessionManager::new(
+                    host,
+                    Arc::clone(&self.fence),
+                    Arc::clone(&self.store_locks),
+                    true,
+                    Some(cfg),
+                ));
+                let old = map.insert(
+                    tab_key,
+                    TabRatchetEntry {
+                        cm: Arc::clone(cm),
+                        mgr: Arc::clone(&created),
+                    },
+                );
+                (created, old.map(|e| e.mgr))
+            }
+        };
+
+        if let Some(old_mgr) = replaced_old {
+            old_mgr.close();
+        }
+
+        let conn_id = snap.epoch.max(1);
+        if mgr.ratchet_consumer_on(Some(conn_id)).is_err() {
+            mgr.attach_connection(RatchetConnectionContext {
+                conn_id,
+                epoch: snap.epoch,
+                identity: Some(identity),
+                unique_id: snap.unique_id,
+                device_id: snap.device_id,
+                fingerprint: sec.fingerprint,
+                keyless: snap.keyless,
+                supports_olm: true,
+            });
+            let _ = mgr.start_ratchet_recorded(conn_id);
+        }
+        Ok(mgr)
+    }
+
+    fn ensure_manager_for_ref(
+        self: &Arc<Self>,
+        cm: &ConnManager,
+    ) -> Result<Arc<RatchetSessionManager>, String> {
+        if let Some(arc_cm) = self.resolve_arc_cm(cm) {
+            return self.ensure_ratchet_manager(&arc_cm);
+        }
+        let key = Self::tab_key(cm);
+        self.ratchets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .filter(|e| std::ptr::eq(Arc::as_ptr(&e.cm), cm))
+            .map(|e| Arc::clone(&e.mgr))
+            .ok_or_else(|| ERR_RATCHET_UNAVAILABLE.to_owned())
+    }
+
+    /// Fetches and strictly verifies `uid`'s signed E2EE key record against the
+    /// TOFU pin store (`DmTrustStore`). Fails closed on any signature or pin
+    /// verification error; never falls back to raw unverified keys.
+    pub async fn fetch_and_verify_peer_key(
+        &self,
+        cm: &ConnManager,
+        uid: &str,
+    ) -> Result<Option<[u8; 32]>, String> {
+        let caches = self.caches_for(cm);
+        let identity = cm.identity()?;
+        let snap = cm.session_snapshot();
+        let addr = snap.addr.clone();
+
+        if let Some(cached) = caches.pub_keys.get(uid) {
+            let rec = caches.pub_keys.record_for(uid, cached);
+            if !rec.is_empty()
+                && self
+                    .trust
+                    .is_cached_record_trusted(&identity, &addr, uid, cached, &rec)
+            {
+                return Ok(Some(cached));
+            }
+            caches.pub_keys.forget_key(uid, cached);
+        }
+
+        let epoch = caches.pub_keys.epoch();
+        let frame = cm
+            .request(
+                MSG_KEY_REQUEST,
+                MSG_KEY_RESPONSE,
+                &KeyRequest {
+                    unique_id: uid.to_owned(),
+                    devices: false,
+                },
+                KEY_REQUEST_TIMEOUT,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let resp = decode::<KeyResponse>(Some(&frame)).map_err(|e| e.to_string())?;
+        if resp.public_key.is_empty() {
+            return Ok(None);
+        }
+
+        let target = self.trust.peer_pin_path(&identity, &addr, uid)?;
+        let key =
+            self.trust
+                .verify_peer_record_at(uid, &resp.public_key, false, &target, None, || {})?;
+
+        let _ = caches
+            .pub_keys
+            .put_at(uid, key, epoch, Some(&resp.public_key));
+        Ok(Some(key))
+    }
+
+    async fn fetch_verified_dm_devices(
+        &self,
+        cm: &ConnManager,
+        uid: &str,
+        force: bool,
+    ) -> Result<Vec<DmTrustedDevice>, String> {
+        let caches = self.caches_for(cm);
+        let identity = cm.identity()?;
+        let snap = cm.session_snapshot();
+        let own_uid = if !snap.unique_id.is_empty() {
+            snap.unique_id.clone()
+        } else {
+            identity.unique_id().unwrap_or_default()
+        };
+        let pin_target = if uid != own_uid {
+            Some(self.trust.peer_pin_path(&identity, &snap.addr, uid)?)
+        } else {
+            None
+        };
+
+        let now = Instant::now();
+        let (cached_opt, cache_epoch, cached_pin) = caches.dm_devices.get_pinned(uid, now);
+        if !force && let Some(cached) = cached_opt {
+            if uid == own_uid {
+                let own_revoked =
+                    self.own_revocations
+                        .load(&self.trust, &identity, &snap.addr, &own_uid)?;
+                return Ok(without_own_revoked_devices(cached, &own_revoked));
+            }
+            if let Some(ref target) = pin_target
+                && let Err(err) = self
+                    .trust
+                    .cached_devices_still_pinned(&target.path, &cached_pin)
+            {
+                caches.dm_devices.forget(&[uid]);
+                return Err(err);
+            }
+            return Ok(cached);
+        }
+
+        let frame = cm
+            .request(
+                MSG_KEY_REQUEST,
+                MSG_KEY_RESPONSE,
+                &KeyRequest {
+                    unique_id: uid.to_owned(),
+                    devices: true,
+                },
+                KEY_REQUEST_TIMEOUT,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let resp = decode::<KeyResponse>(Some(&frame)).map_err(|e| e.to_string())?;
+        if resp.devices.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (signing, encryption, verified_pin): (Vec<u8>, [u8; 32], String) = if uid == own_uid {
+            let sig = noxa_auth::load_public_key(&identity.public_key)
+                .map_err(|e| e.to_string())?
+                .to_vec();
+            let enc = identity.x25519_public()?;
+            (sig, enc, String::new())
+        } else {
+            if resp.public_key.is_empty() {
+                return Err(ERR_DM_DEVICES_UNVERIFIED.to_owned());
+            }
+            let target = pin_target
+                .as_ref()
+                .ok_or_else(|| "server identity unavailable".to_owned())?;
+            let enc = self.trust.verify_peer_record_at(
+                uid,
+                &resp.public_key,
+                false,
+                target,
+                None,
+                || {},
+            )?;
+            let record =
+                noxa_e2ee::parse_key_record(&resp.public_key, uid).map_err(|e| e.to_string())?;
+            (record.signing_key.clone(), enc, record.fingerprint())
+        };
+
+        let stored_pins =
+            self.signed_revocations
+                .load_pins(&self.trust, &identity, &snap.addr, uid)?;
+        let own_revoked = if uid == own_uid {
+            self.own_revocations
+                .load(&self.trust, &identity, &snap.addr, &own_uid)?
+        } else {
+            OwnDeviceRevocations::default()
+        };
+
+        let initial_list = without_revoked_approvers(&resp.devices, &stored_pins, &own_revoked);
+        let mut devices = verify_dm_devices(uid, &signing, encryption, &initial_list)?;
+
+        let consumer = self.active_ratchet_consumer(cm);
+        let tab_key = Self::tab_key(cm);
+        let (filtered, pins, events) = apply_device_revocations(
+            &self.signed_revocations,
+            &self.revocation_notices,
+            &self.trust,
+            Some(&identity),
+            &snap.addr,
+            &tab_key,
+            uid,
+            &devices,
+            &resp.revocations,
+            consumer.as_deref(),
+        )?;
+        for ev in events {
+            if let Ok(json) = serde_json::to_string(&ev) {
+                cm.emit("device_revoked", Value::String(json));
+            }
+        }
+        devices = filtered;
+
+        let reduced = without_revoked_approvers(&resp.devices, &pins, &own_revoked);
+        if reduced.len() != initial_list.len() {
+            let reverified = verify_dm_devices(uid, &signing, encryption, &reduced)?;
+            devices = without_pinned_revocations(&reverified, &pins);
+        }
+
+        caches.dm_devices.put_pinned(
+            uid,
+            devices.clone(),
+            cache_epoch,
+            Instant::now(),
+            &verified_pin,
+        );
+        if uid == own_uid {
+            Ok(without_own_revoked_devices(devices, &own_revoked))
+        } else {
+            Ok(devices)
+        }
+    }
+
+    fn is_trusted_sender_device_cached(
+        &self,
+        cm: &ConnManager,
+        uid: &str,
+        device_id: &str,
+        key: [u8; 32],
+        own_pub: [u8; 32],
+    ) -> Result<bool, ()> {
+        let identity = cm.identity().map_err(|_| ())?;
+        let snap = cm.session_snapshot();
+        let own_uid = if !snap.unique_id.is_empty() {
+            snap.unique_id.clone()
+        } else {
+            identity.unique_id().unwrap_or_default()
+        };
+        if uid == own_uid && device_id == snap.device_id && !snap.device_id.is_empty() {
+            return Ok(key == own_pub);
+        }
+        let caches = self.caches_for(cm);
+        let (cached_opt, _, cached_pin) = caches.dm_devices.get_pinned(uid, Instant::now());
+        let Some(cached) = cached_opt else {
+            return Err(());
+        };
+        let devices = if uid == own_uid {
+            let own_revoked = self
+                .own_revocations
+                .load(&self.trust, &identity, &snap.addr, &own_uid)
+                .map_err(|_| ())?;
+            without_own_revoked_devices(cached, &own_revoked)
+        } else {
+            let target = self
+                .trust
+                .peer_pin_path(&identity, &snap.addr, uid)
+                .map_err(|_| ())?;
+            if self
+                .trust
+                .cached_devices_still_pinned(&target.path, &cached_pin)
+                .is_err()
+            {
+                caches.dm_devices.forget(&[uid]);
+                return Ok(false);
+            }
+            cached
+        };
+        if let Some(d) = devices.iter().find(|d| d.device_id == device_id) {
+            return Ok(d.x25519 == key);
+        }
+        Err(())
+    }
+
+    /// Decrypts an incoming legacy or per-device NaCl E2EE DM payload
+    /// (`enc: true`, `direct: true`) with strict TOFU pin verification and
+    /// legacy replay detection. Never falls back to unverified raw public keys.
+    pub fn decrypt_incoming_dm_broadcast(
+        &self,
+        cm: &ConnManager,
+        chat: &ChatBroadcast,
+    ) -> Result<DmDecryptOutcome, String> {
+        let identity = cm.identity()?;
+        let (own_pub, own_priv_raw) = identity.x25519()?;
+        let own_priv = Zeroizing::new(own_priv_raw);
+        let snap = cm.session_snapshot();
+        let own_uid = if !snap.unique_id.is_empty() {
+            snap.unique_id.clone()
+        } else {
+            identity.unique_id().unwrap_or_default()
+        };
+
+        // Multi-device per-device copy broadcast (`dm_devices`).
+        if !chat.recipient_device_id.is_empty() {
+            let mut need_async = false;
+            let opened = open_device_copy_with(chat, &snap.device_id, &own_priv, |u, d, k| {
+                match self.is_trusted_sender_device_cached(cm, u, d, k, own_pub) {
+                    Ok(trusted) => trusted,
+                    Err(()) => {
+                        need_async = true;
+                        false
+                    }
+                }
+            });
+            if let Some(plain) = opened {
+                return Ok(DmDecryptOutcome::Plaintext(plain));
+            }
+            if need_async {
+                return Ok(DmDecryptOutcome::NeedAsyncDeviceLookup);
+            }
+            return Err("untrusted or undecryptable multi-device DM copy".to_owned());
+        }
+
+        let caches = self.caches_for(cm);
+        let from_uid = chat.from_unique_id.as_str();
+        let to_uid = chat.to_unique_id.as_str();
+        let peer_uid = if from_uid == own_uid {
+            to_uid
+        } else {
+            from_uid
+        };
+
+        let peer_key =
+            if !chat.sender_public_key.is_empty() || !chat.recipient_public_key.is_empty() {
+                let sender = self.trust.verify_message_key(
+                    &identity,
+                    &snap.addr,
+                    from_uid,
+                    &chat.sender_public_key,
+                    &own_uid,
+                    own_pub,
+                );
+                let recipient = self.trust.verify_message_key(
+                    &identity,
+                    &snap.addr,
+                    to_uid,
+                    &chat.recipient_public_key,
+                    &own_uid,
+                    own_pub,
+                );
+                match (sender, recipient) {
+                    (Ok(s), Ok(r)) if from_uid == own_uid && s == own_pub => {
+                        (!to_uid.is_empty()).then_some(r)
+                    }
+                    (Ok(s), Ok(r)) if to_uid == own_uid && r == own_pub => {
+                        (!from_uid.is_empty()).then_some(s)
+                    }
+                    _ => None,
+                }
+            } else if !peer_uid.is_empty() {
+                if let Some(cached) = caches.pub_keys.get(peer_uid) {
+                    let rec = caches.pub_keys.record_for(peer_uid, cached);
+                    if !rec.is_empty()
+                        && self
+                            .trust
+                            .is_cached_record_trusted(&identity, &snap.addr, peer_uid, cached, &rec)
+                    {
+                        Some(cached)
+                    } else {
+                        caches.pub_keys.forget_key(peer_uid, cached);
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let peer_key = peer_key.ok_or_else(|| "peer E2EE public key unavailable".to_owned())?;
+        let plain = open_dm(&chat.text, &peer_key, &own_priv)?;
+        if !caches.legacy_dms.first(&chat.text) {
+            return Ok(DmDecryptOutcome::Replay);
+        }
+        Ok(DmDecryptOutcome::Plaintext(plain))
+    }
+
+    /// Asynchronously decrypts a multi-device DM copy (`!chat.recipient_device_id.is_empty()`),
+    /// refreshing the sender's verified device directory via
+    /// [`E2eeAppHook::is_trusted_sender_device`] before calling
+    /// [`open_device_copy_with`].
+    pub async fn decrypt_incoming_dm_async(
+        &self,
+        cm: &ConnManager,
+        chat: &ChatBroadcast,
+    ) -> Result<String, String> {
+        let identity = cm.identity()?;
+        let (own_pub, own_priv_raw) = identity.x25519()?;
+        let own_priv = Zeroizing::new(own_priv_raw);
+        let snap = cm.session_snapshot();
+
+        if chat.recipient_device_id.is_empty() {
+            return match self.decrypt_incoming_dm_broadcast(cm, chat)? {
+                DmDecryptOutcome::Plaintext(p) => Ok(p),
+                DmDecryptOutcome::Replay => Err(ERR_LEGACY_DM_REPLAY.to_owned()),
+                DmDecryptOutcome::NeedAsyncDeviceLookup => {
+                    Err("peer E2EE public key unavailable".to_owned())
+                }
+            };
+        }
+
+        let Some(sender_key) = noxa_client::e2ee::parse_device_x25519(&chat.sender_device_key)
+        else {
+            return Err("invalid sender device public key".to_owned());
+        };
+        let trusted = self
+            .is_trusted_sender_device(
+                cm,
+                &chat.from_unique_id,
+                &chat.sender_device_id,
+                sender_key,
+                own_pub,
+            )
+            .await;
+        if !trusted {
+            return Err("untrusted sender device".to_owned());
+        }
+        open_device_copy_with(chat, &snap.device_id, &own_priv, |u, d, k| {
+            u == chat.from_unique_id && d == chat.sender_device_id && k == sender_key
+        })
+        .ok_or_else(|| "multi-device DM decryption failed".to_owned())
+    }
+
+    /// Convenience wrapper decrypting a legacy DM broadcast with strict TOFU
+    /// verification and legacy replay rejection.
+    pub fn decrypt_incoming_dm(
+        &self,
+        cm: &ConnManager,
+        from_uid: &str,
+        to_uid: &str,
+        sender_public_key: &str,
+        recipient_public_key: &str,
+        ciphertext_b64: &str,
+    ) -> Result<String, String> {
+        let chat = ChatBroadcast {
+            from_unique_id: from_uid.to_owned(),
+            to_unique_id: to_uid.to_owned(),
+            sender_public_key: sender_public_key.to_owned(),
+            recipient_public_key: recipient_public_key.to_owned(),
+            text: ciphertext_b64.to_owned(),
+            direct: true,
+            enc: true,
+            ..Default::default()
+        };
+        match self.decrypt_incoming_dm_broadcast(cm, &chat)? {
+            DmDecryptOutcome::Plaintext(plain) => Ok(plain),
+            DmDecryptOutcome::Replay => Err(ERR_LEGACY_DM_REPLAY.to_owned()),
+            DmDecryptOutcome::NeedAsyncDeviceLookup => {
+                Err("peer E2EE public key unavailable".to_owned())
+            }
+        }
+    }
+
+    /// Closes and drops the `RatchetSessionManager` and caches for `tab_id` so
+    /// background `ratchet-drain` threads and durable store handles do not leak
+    /// when a tab closes.
+    pub fn close_tab(&self, tab_id: &str) {
+        let key = if tab_id.is_empty() { "default" } else { tab_id };
+        let removed_mgr = self
+            .ratchets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key)
+            .map(|e| e.mgr);
+        self.tabs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+        if let Some(mgr) = removed_mgr {
+            mgr.close();
+        }
+    }
+
+    /// Shuts down all active `RatchetSessionManager` instances cleanly.
+    pub fn close_all(&self) {
+        let managers: Vec<Arc<RatchetSessionManager>> = {
+            let mut map = self.ratchets.lock().unwrap_or_else(PoisonError::into_inner);
+            map.drain().map(|(_, e)| e.mgr).collect()
+        };
+        self.tabs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        for mgr in managers {
+            mgr.close();
+        }
+    }
+
+    /// Erases persisted decrypted ratchet records for `peer` in `cm`'s durable
+    /// store (`eraseClearedArchive` parity).
+    pub fn erase_cleared_archive_on(&self, cm: &ConnManager, peer: &str) {
+        if peer.is_empty() {
+            return;
+        }
+        let Some(consumer) = self.active_ratchet_consumer(cm) else {
+            return;
+        };
+        let Ok(records) = consumer.history() else {
+            return;
+        };
+        let mut targets = BTreeSet::new();
+        for r in records {
+            if r.protocol != RATCHET_PROTOCOL || r.scope != "direct" || r.peer != peer {
+                continue;
+            }
+            let (_, _, erased) = ratchet_body_disappearing(&r.body);
+            if erased || r.purpose == DM_ACTION_DELETE {
+                continue;
+            }
+            let target = if r.purpose == "edit" {
+                r.reference.as_str()
+            } else {
+                r.logical_id.as_str()
+            };
+            targets.insert(ratchet_semantic_key(&r.sender, target));
+        }
+        if !targets.is_empty()
+            && let Err(err) = consumer.redact(&targets)
+        {
+            warn!(peer = %peer, error = %err, "ratchet: failed to erase cleared DM archive");
+        }
+    }
+
+    fn emit_local_ratchet_record(&self, cm: &ConnManager, rec: RatchetRecord) {
+        if rec.protocol != RATCHET_PROTOCOL {
+            return;
+        }
+        let tab_id = Self::tab_key(cm);
+        let sink_guard = self
+            .local_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(sink) = sink_guard.as_ref() {
+            let _ = sink.tx.try_send(BridgeEvent::LocalRatchetMessage {
+                tab_id,
+                record: Box::new(rec),
+            });
+            if let Some(ctx) = sink
+                .repaint_ctx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                ctx.request_repaint();
+            }
+        } else if let Ok(val) = serde_json::to_value(&rec) {
+            // Dedicated event name that ConnManager never emits from MSG_EVENT.
+            cm.emit("local_ratchet_message", val);
+        }
+    }
+}
+
+impl E2eeAppHook for HostE2eeHooks {
+    fn encrypt_legacy_dm<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        target: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<ChatSend, String>> {
+        Box::pin(async move {
+            let identity = cm.identity()?;
+            let (_own_pub, own_priv_raw) = identity.x25519()?;
+            let own_priv = Zeroizing::new(own_priv_raw);
+            let snap = cm.session_snapshot();
+            let own_uid = if !snap.unique_id.is_empty() {
+                snap.unique_id.clone()
+            } else {
+                identity.unique_id().unwrap_or_default()
+            };
+
+            let Some(peer_key) = self.fetch_and_verify_peer_key(cm, target).await? else {
+                return Err(ERR_PEER_NO_E2E_KEY.to_owned());
+            };
+
+            if cm.capabilities().dm_devices {
+                let recipient_devs = self.fetch_verified_dm_devices(cm, target, false).await?;
+                let own_devs = if own_uid != target {
+                    self.fetch_verified_dm_devices(cm, &own_uid, false).await?
+                } else {
+                    Vec::new()
+                };
+                if !recipient_devs.is_empty() {
+                    let sender_dev_id = snap.device_id.clone();
+                    let copies = build_dm_copies(
+                        text,
+                        &own_priv,
+                        &recipient_devs,
+                        &own_devs,
+                        &sender_dev_id,
+                    )?;
+                    if !copies.is_empty() {
+                        return Ok(ChatSend {
+                            to_unique_id: target.to_owned(),
+                            enc: true,
+                            client_msg_id: new_client_msg_id(),
+                            copies,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+
+            let blob = seal_dm(text, &peer_key, &own_priv)?;
+            let caches = self.caches_for(cm);
+            let mut recipient_record = caches.pub_keys.record_for(target, peer_key);
+            if recipient_record.is_empty() {
+                recipient_record = BASE64_STD.encode(peer_key);
+            }
+            Ok(ChatSend {
+                to_unique_id: target.to_owned(),
+                text: blob,
+                enc: true,
+                client_msg_id: new_client_msg_id(),
+                recipient_public_key: recipient_record,
+                ..Default::default()
+            })
+        })
+    }
+
+    fn lookup_peer_pub_key<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        uid: &'a str,
+    ) -> BoxFuture<'a, Option<[u8; 32]>> {
+        Box::pin(async move { self.fetch_and_verify_peer_key(cm, uid).await.ok().flatten() })
+    }
+
+    fn is_trusted_sender_device<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        uid: &'a str,
+        device_id: &'a str,
+        key: [u8; 32],
+        own_pub: [u8; 32],
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let snap = cm.session_snapshot();
+            let own_uid = if !snap.unique_id.is_empty() {
+                snap.unique_id.clone()
+            } else {
+                cm.identity()
+                    .ok()
+                    .and_then(|id| id.unique_id().ok())
+                    .unwrap_or_default()
+            };
+            if uid == own_uid && device_id == snap.device_id && !snap.device_id.is_empty() {
+                return key == own_pub;
+            }
+            for force in [false, true] {
+                let Ok(devices) = self.fetch_verified_dm_devices(cm, uid, force).await else {
+                    return false;
+                };
+                if let Some(d) = devices.iter().find(|d| d.device_id == device_id) {
+                    return d.x25519 == key;
+                }
+            }
+            false
+        })
+    }
+
+    fn dm_device_list<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        uid: &'a str,
+        force: bool,
+    ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
+        Box::pin(async move { self.fetch_verified_dm_devices(cm, uid, force).await })
+    }
+
+    fn forget_peer_pub_key(&self, cm: &ConnManager, uid: &str, rejected: [u8; 32]) {
+        self.caches_for(cm).pub_keys.forget_key(uid, rejected);
+    }
+
+    fn forget_dm_devices(&self, cm: &ConnManager, peer_uid: &str, own_uid: &str) {
+        let caches = self.caches_for(cm);
+        if !peer_uid.is_empty() {
+            caches.dm_devices.forget(&[peer_uid]);
+        }
+        if !own_uid.is_empty() && own_uid != peer_uid {
+            caches.dm_devices.forget(&[own_uid]);
+        }
+    }
+
+    fn dm_devices_active(&self, cm: &ConnManager) -> bool {
+        cm.capabilities().dm_devices
+    }
+}
+
+/// Companion [`RatchetAppHook`] wrapper backed by [`HostE2eeHooks`].
+pub struct HostRatchetHook {
+    hooks: Arc<HostE2eeHooks>,
+}
+
+impl HostRatchetHook {
+    #[must_use]
+    pub fn new(hooks: Arc<HostE2eeHooks>) -> Arc<Self> {
+        Arc::new(Self { hooks })
+    }
+
+    /// Closes and cleans up the ratchet session and caches for `tab_id`.
+    pub fn close_tab(&self, tab_id: &str) {
+        self.hooks.close_tab(tab_id);
+    }
+}
+
+impl RatchetAppHook for HostRatchetHook {
+    fn is_configured(&self, cm: &ConnManager) -> bool {
+        cm.capabilities().olm && !cm.is_guest_snapshot()
+    }
+
+    fn is_ready<'a>(&'a self, cm: &'a ConnManager) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Ok(mgr) = self.hooks.ensure_manager_for_ref(cm) else {
+                return false;
+            };
+            mgr.ratchet_consumer_on(None).is_ok()
+        })
+    }
+
+    fn blocked_reason<'a>(&'a self, cm: &'a ConnManager) -> BoxFuture<'a, String> {
+        Box::pin(async move {
+            match self.hooks.ensure_manager_for_ref(cm) {
+                Ok(mgr) => mgr.ratchet_blocked_reason().0,
+                Err(err) => err,
+            }
+        })
+    }
+
+    fn send_direct<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        pinned_epoch: Option<u64>,
+        operation_id: &'a str,
+        target: &'a str,
+        text: &'a str,
+        ttl: i64,
+    ) -> BoxFuture<'a, Result<(), (String, bool)>> {
+        Box::pin(async move {
+            let mgr = self
+                .hooks
+                .ensure_manager_for_ref(cm)
+                .map_err(|err| (err, false))?;
+            let op_id = operation_id.to_owned();
+            let peer = target.to_owned();
+            let body = text.to_owned();
+            let res = tokio::task::spawn_blocking(move || {
+                mgr.send_ratchet_direct(pinned_epoch, &op_id, &peer, &body, ttl)
+            })
+            .await
+            .map_err(|e| (format!("ratchet send task panicked: {e}"), false))?;
+            match res {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let uncertain = err.committed.as_ref().is_some_and(|c| c.receipt.is_none());
+                    Err((ratchet_failure(&err), uncertain))
+                }
+            }
+        })
+    }
+
+    fn send_group<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        group_id: &'a str,
+        reference: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<ConversationSendResult, String>> {
+        Box::pin(async move {
+            let mgr = self.hooks.ensure_manager_for_ref(cm)?;
+            let gid = group_id.to_owned();
+            let rref = reference.to_owned();
+            let body = text.to_owned();
+            tokio::task::spawn_blocking(move || mgr.send_ratchet_group(&gid, &rref, &body))
+                .await
+                .map_err(|e| format!("ratchet group send panicked: {e}"))?
+        })
+    }
+
+    fn erase_cleared_archive(&self, cm: &ConnManager, peer: &str) {
+        self.hooks.erase_cleared_archive_on(cm, peer);
+    }
+
+    fn on_authenticated(&self, cm: &Arc<ConnManager>) {
+        let _ = self.hooks.ensure_ratchet_manager(cm);
+    }
+
+    fn on_olm_pending(&self, cm: &Arc<ConnManager>) {
+        self.hooks.olm_pending_count.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mgr) = self.hooks.ensure_ratchet_manager(cm) {
+            mgr.ring_ratchet();
+        }
+    }
+
+    fn on_device_revoked(
+        &self,
+        cm: &ConnManager,
+        principal: &str,
+        device_id: &str,
+        signing_key: Option<&[u8; 32]>,
+    ) -> Result<(), String> {
+        let caches = self.hooks.caches_for(cm);
+        if !principal.is_empty() {
+            caches.dm_devices.forget(&[principal]);
+        }
+        let snap = cm.session_snapshot();
+        if device_id.is_empty() || device_id == snap.device_id || principal.is_empty() {
+            return Ok(());
+        }
+        let identity = cm.identity()?;
+        self.hooks
+            .own_revocations
+            .record(
+                &self.hooks.trust,
+                &identity,
+                &snap.addr,
+                principal,
+                device_id,
+                signing_key,
+            )
+            .map_err(|e| {
+                format!(
+                    "the server signed the device out, but this desktop could not record the revocation: {e}"
+                )
+            })?;
+        if let Some(consumer) = self.hooks.active_ratchet_consumer(cm)
+            && let Err(err) = consumer.revoke_device(principal, device_id)
+        {
+            warn!(device_id = %device_id, error = %err, "ratchet: failed to record revoked device");
+        }
+        Ok(())
+    }
+}
+
+struct ConnRatchetHost {
+    cm: Arc<ConnManager>,
+    hooks: Arc<HostE2eeHooks>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl RatchetSessionHost for ConnRatchetHost {
+    fn admission_request(
+        &self,
+        _conn_id: u64,
+        req: OlmAdmissionRequest,
+    ) -> Result<Vec<u8>, RatchetError> {
+        let cm = Arc::clone(&self.cm);
+        let frame = self
+            .runtime
+            .block_on(async move {
+                cm.request(
+                    MSG_OLM_ADMISSION_REQUEST,
+                    MSG_OLM_ADMISSION_RESULT,
+                    &req,
+                    OLM_REQUEST_TIMEOUT,
+                )
+                .await
+            })
+            .map_err(|e| RatchetError::wrapped("transport", e.to_string()))?;
+        Ok(frame.payload)
+    }
+
+    fn directory_request(
+        &self,
+        _conn_id: u64,
+        req: OlmDirectoryRequest,
+    ) -> Result<OlmDirectoryResult, RatchetError> {
+        let cm = Arc::clone(&self.cm);
+        let frame = self
+            .runtime
+            .block_on(async move {
+                cm.request(
+                    MSG_OLM_DIRECTORY_REQUEST,
+                    MSG_OLM_DIRECTORY_RESULT,
+                    &req,
+                    OLM_REQUEST_TIMEOUT,
+                )
+                .await
+            })
+            .map_err(|e| RatchetError::wrapped("transport", e.to_string()))?;
+        decode::<OlmDirectoryResult>(Some(&frame))
+            .map_err(|e| RatchetError::wrapped("invalid", e.to_string()))
+    }
+
+    fn device_key(
+        &self,
+        principal: &str,
+        device: &str,
+        fresh: bool,
+    ) -> Result<[u8; 32], RatchetError> {
+        let cm = Arc::clone(&self.cm);
+        let hooks = Arc::clone(&self.hooks);
+        let principal_s = principal.to_owned();
+        let devices = self
+            .runtime
+            .block_on(async move {
+                hooks
+                    .fetch_verified_dm_devices(&cm, &principal_s, fresh)
+                    .await
+            })
+            .map_err(|e| RatchetError::wrapped("device_unverified", e))?;
+        devices
+            .into_iter()
+            .find(|d| d.device_id == device)
+            .map(|d| d.signing)
+            .ok_or_else(|| rfail("device_unavailable"))
+    }
+
+    fn on_sync_own_revocations(&self, consumer: &RatchetConsumer) {
+        let Ok(identity) = self.cm.identity() else {
+            return;
+        };
+        let snap = self.cm.session_snapshot();
+        let principal = if !snap.unique_id.is_empty() {
+            snap.unique_id
+        } else {
+            identity.unique_id().unwrap_or_default()
+        };
+        if principal.is_empty() {
+            return;
+        }
+        sync_own_revocations_on_start(
+            &self.hooks.own_revocations,
+            &self.hooks.trust,
+            &identity,
+            &snap.addr,
+            &principal,
+            consumer,
+        );
+    }
+
+    fn on_emit_event(&self, event_json: &str) {
+        let Ok(val) = serde_json::from_str::<Value>(event_json) else {
+            return;
+        };
+        let Some(kind) = val.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        let data = val.get("data").unwrap_or(&Value::Null);
+        if kind == "ratchet_message" {
+            if let Ok(rec) = serde_json::from_value::<RatchetRecord>(data.clone()) {
+                self.hooks.emit_local_ratchet_record(&self.cm, rec);
+            }
+            return;
+        }
+        // Other locally produced ratchet lifecycle notices travel on a
+        // dedicated local event name, never on the untrusted `"event"` channel.
+        self.cm
+            .emit("local_ratchet_status", Value::String(event_json.to_owned()));
+    }
+}
+
+/// Returns `true` strictly when `addr`'s host component is `localhost` or a
+/// loopback IP address (`127.0.0.0/8`, `::1`).
+pub(crate) fn is_loopback_addr(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
+        if port.bytes().all(|b| b.is_ascii_digit()) && !h.contains(':') {
+            h
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
