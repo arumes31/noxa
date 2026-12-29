@@ -156,7 +156,7 @@ async fn save_private_call_on<C: GenericClient>(
         .iter()
         .map(|p| p.unique_id.clone())
         .collect();
-    client
+    let rows = client
         .execute(
             "INSERT INTO private_call_history(call_id, revision, created_at, ended_at, participant_uids, state) \
              VALUES($1::text::uuid, $2, $3, $4, $5, $6::text::jsonb) \
@@ -174,6 +174,24 @@ async fn save_private_call_on<C: GenericClient>(
         )
         .await
         .map_err(|e| Error::database("saving private call", e))?;
+    if rows == 0
+        && let Some(existing) = client
+            .query_opt(
+                "SELECT revision, state::text FROM private_call_history WHERE call_id = $1::text::uuid",
+                &[&call.id],
+            )
+            .await
+            .map_err(|e| Error::database("verifying private call revision", e))?
+    {
+        let stored_rev: i64 = existing.get(0);
+        let stored_state: String = existing.get(1);
+        if stored_rev == call.revision {
+            let stored_call = decode_call_session(&stored_state)?;
+            if stored_call != *call {
+                return Err(Error::message("private call revision conflict"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -196,6 +214,27 @@ impl Store {
     where
         F: FnOnce(&Conversation) -> Result<CallSession, Error>,
     {
+        self.start_private_group_call_async(
+            uid,
+            group_id,
+            move |group| async move { build(&group) },
+        )
+        .await
+    }
+
+    /// Native-async variant of [`Self::start_private_group_call`] whose builder
+    /// runs directly on the caller's Tokio task without spawning or blocking
+    /// threads.
+    pub async fn start_private_group_call_async<F, Fut>(
+        &self,
+        uid: &str,
+        group_id: &str,
+        build: F,
+    ) -> Result<CallSession, Error>
+    where
+        F: FnOnce(Conversation) -> Fut,
+        Fut: std::future::Future<Output = Result<CallSession, Error>>,
+    {
         let mut client = self.get_client("starting private group call").await?;
         let tx = client
             .transaction()
@@ -210,7 +249,7 @@ impl Store {
             if member.pending {
                 return Err(ConversationError::Denied.into());
             }
-            let call = build(&group)?;
+            let call = build(group).await?;
             save_private_call_on(&tx, &call).await?;
             Ok(call)
         }

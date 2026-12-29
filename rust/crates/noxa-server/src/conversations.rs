@@ -612,9 +612,14 @@ impl ChatContentExtension {
         }
 
         let now = Instant::now();
+        let arc_srv = server.self_arc();
+        let ext_disp = server.deps.extension_dispatcher.as_ref();
         if req.action == "leave" {
             if let Some(hooks) = self.extra_hooks.as_ref() {
                 hooks.remove_conversation_caller(&req.id, &uid);
+            }
+            if let (Some(srv), Some(ext)) = (arc_srv.as_ref(), ext_disp) {
+                ext.on_conversation_member_removed(srv, &req.id, &uid).await;
             }
             self.conversation_files.revoke(&uid, &req.id);
             self.conversation_activity.revoke(&uid, &req.id, now);
@@ -623,6 +628,10 @@ impl ChatContentExtension {
             if let Some(hooks) = self.extra_hooks.as_ref() {
                 hooks.remove_conversation_caller(&req.id, &req.target);
             }
+            if let (Some(srv), Some(ext)) = (arc_srv.as_ref(), ext_disp) {
+                ext.on_conversation_member_removed(srv, &req.id, &req.target)
+                    .await;
+            }
             self.conversation_files.revoke(&req.target, &req.id);
             self.conversation_activity.revoke(&req.target, &req.id, now);
         }
@@ -630,6 +639,10 @@ impl ChatContentExtension {
             for recip in &recipients {
                 if let Some(hooks) = self.extra_hooks.as_ref() {
                     hooks.remove_conversation_caller(&req.id, recip);
+                }
+                if let (Some(srv), Some(ext)) = (arc_srv.as_ref(), ext_disp) {
+                    ext.on_conversation_member_removed(srv, &req.id, recip)
+                        .await;
                 }
                 self.conversation_files.revoke(recip, &req.id);
                 self.conversation_activity.revoke(recip, &req.id, now);

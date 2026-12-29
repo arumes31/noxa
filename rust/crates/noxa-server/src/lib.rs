@@ -53,6 +53,16 @@ pub mod conversations;
 pub mod polls_webhooks;
 pub mod rules_moderation;
 
+// Phase 6 Wave 6D: Voice, Video, Media E2EE, Limits, Streams, Relay, Private Calls
+pub mod media_e2ee;
+pub mod media_ext;
+pub mod media_limits;
+pub mod private_calls;
+pub mod relay_handlers;
+pub mod stream_diagnostics;
+pub mod video_streams;
+pub mod voice_handlers;
+
 pub use auth_handlers::{
     AUTH_CHALLENGE_TTL, AuthIdentity, INTEGRATION_ONLY_REASON, dedupe_nickname_against,
     new_guest_unique_id,
@@ -195,4 +205,53 @@ pub use polls_webhooks::{
 };
 pub use rules_moderation::{
     EVENT_MEMBER_VOICE_CHANGED, KickEvent, ban_expiration, ban_expiration_millis, guest_ban_ip,
+};
+
+// Phase 6 Wave 6D re-exports
+pub use media_e2ee::{
+    EVENT_MEDIA_DEVICE_CHANGED, MediaDeviceEvent, MediaE2eeConfig, MediaSeatId, MediaSeats,
+    RecordingNotice, RecordingNoticeManager, SeatUndo, acknowledge_media_control,
+    broadcast_channel_updated, media_e2ee_error,
+};
+pub use media_ext::{MediaExtension, MediaExtensionBuilder};
+pub use media_limits::{
+    MEDIA_LIMITS_NOTIFICATION, MediaLimitsCommitter, MediaLimitsError, MediaLimitsManager,
+    PersistMediaLimitsFn, WebRtcMediaLimitsCommitter,
+};
+pub use private_calls::{
+    CallPushNotice, ERR_CALL_KEY_UNAVAILABLE, EVENT_PRIVATE_CALL, EVENT_PRIVATE_CALL_SIGNAL,
+    GroupCallBuilderFn, MAX_CALL_SIGNAL_BYTES, MAX_LIVE_PRIVATE_CALLS, MIN_CALL_SIGNAL_RAW_BYTES,
+    PRIVATE_CALL_RETIRE_DELAY, PRIVATE_CALL_RING_TIMEOUT, PgPrivateCallStore, PrivateCallStore,
+    PrivateCallsManager, PushNotifyHook, is_valid_uuid, new_uuid_v4, project_call,
+};
+pub use relay_handlers::{
+    RELAY_ACTIVITY_WINDOW, RELAY_MAINTAIN_INTERVAL, RELAY_REVOKE_COOLDOWN, RelayState,
+    handle_relay, maintain_relay_authorization, reconcile_relay, relay_allowed,
+};
+pub use stream_diagnostics::{
+    DiagnosticHttpResponse, MAX_STREAM_OPERATOR_QUERY_BYTES, MAX_STREAM_OPERATOR_RESPONSE_BYTES,
+    MAX_STREAM_STATUS_LOG_BYTES, MAX_STREAM_TIMING_QUERY_BYTES, StreamRouteResult,
+    StreamTimingResult, attach_video_sender_report, enrich_stream_operator_snapshot,
+    handle_stream_operator_diagnostics_http, handle_stream_route_diagnostics_http,
+    handle_stream_timing_diagnostics_http, is_direct_loopback, log_stream_status,
+    stream_diagnostics, stream_operator_filter, stream_route_query, stream_timing_query,
+};
+pub use video_streams::{
+    EVENT_STREAM_UPLOAD_CHANGED, EVENT_STREAM_WATCH_STARTED, MAX_STREAM_CONTROL_SMALL_PAYLOAD,
+    StreamWatchStartedEvent, handle_video_stream_control, notify_stream_upload_changed,
+    publish_video_with_mode, visible_stream_viewers, watch_video_with_codecs,
+};
+pub use voice_handlers::{
+    ChannelLifecycleBackend, ChannelLifecycleStartFn, EVENT_AUDIO_STATE_CHANGED, EVENT_POSITION,
+    EVENT_PRIORITY_SPEAKER_CHANGED, EVENT_SPEAKING_CHANGED, EVENT_VOICE_QUEUE_CHANGED,
+    EVENT_WHISPER, MAX_VOICE_DIAGNOSTICS_CLIENTS, MAX_VOICE_HISTORY_POINTS, MediaRecorderBackend,
+    MediaVoiceBackend, POSITION_UPDATE_MIN_INTERVAL, PositionEvent, PrioritySpeakerEvent,
+    SpeakingEvent, StartedRecording, TalkDecision, VOICE_CONNECT_GRACE, VOICE_HISTORY_WINDOW_MS,
+    VOICE_REPORT_STALE_MS, VOICE_TELEMETRY_MIN_INTERVAL, VoiceBackendError, VoiceConnecting,
+    VoiceState, WebRtcMediaVoiceBackend, WhisperEvent, correlate_voice_path,
+    handle_audio_state_set, handle_ice_candidate, handle_position_update, handle_priority_speaker,
+    handle_recording_control, handle_screen_share, handle_video_quality,
+    handle_voice_diagnostics_http, handle_voice_queue, handle_voice_telemetry,
+    handle_webrtc_answer, handle_webrtc_offer, handle_whisper_set, refresh_role_publishers,
+    resolve_talk, same_voice_queue, with_role_channel_lease, write_voice_signal,
 };

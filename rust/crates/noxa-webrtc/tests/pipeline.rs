@@ -2402,3 +2402,95 @@ fn inject_gop_clears_preferred_offset_ok_on_early_failure() {
     assert!(!out.started && out.advanced);
     assert!(!cont.preferred_offset_ok);
 }
+
+#[test]
+fn router_set_stream_video_quality_and_live_subscriber_channel_guard() {
+    use noxa_webrtc::Router;
+
+    let router = Router::new();
+    router.join_channel(10, "pub");
+    router.join_channel(10, "sub");
+
+    // Verify PublisherAccess exposes live subscriber_channel_id.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(i64, i64)>::new()));
+    let seen_clone = Arc::clone(&seen);
+    router.set_publisher_guard(Some(Arc::new(move |access: PublisherAccess| {
+        seen_clone
+            .lock()
+            .unwrap()
+            .push((access.channel_id, access.subscriber_channel_id));
+        access.channel_id == access.subscriber_channel_id
+    })));
+
+    let gen_id = router
+        .publish_video_with_mode("pub", SLOT_SCREEN, 0, true, "source")
+        .unwrap();
+    let sess = router.video_watch_session("sub");
+    assert!(
+        router
+            .watch_video("sub", "pub", SLOT_SCREEN, gen_id, 1, sess, true)
+            .unwrap()
+    );
+
+    // Invalid quality rejected.
+    assert!(
+        router
+            .set_stream_video_quality("sub", "pub", SLOT_SCREEN, gen_id, sess, "ultra")
+            .is_err()
+    );
+    // Source-mode publication rejects low/mid overrides.
+    assert!(
+        router
+            .set_stream_video_quality("sub", "pub", SLOT_SCREEN, gen_id, sess, "low")
+            .is_err()
+    );
+    // Source-mode accepts high and default.
+    router
+        .set_stream_video_quality("sub", "pub", SLOT_SCREEN, gen_id, sess, "high")
+        .unwrap();
+    router
+        .set_stream_video_quality("sub", "pub", SLOT_SCREEN, gen_id, sess, "default")
+        .unwrap();
+
+    // Guard observed live (channel_id=10, subscriber_channel_id=10) during quality control.
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|&(p, s)| p == 10 && s == 10),
+        "expected guard to observe live subscriber_channel_id=10"
+    );
+
+    // Moving both peers to channel 20 updates subscriber_channel_id live in guard.
+    seen.lock().unwrap().clear();
+    router.join_channel(20, "pub");
+    router.join_channel(20, "sub");
+    let gen_id2 = router
+        .publish_video_with_mode("pub", SLOT_SCREEN, 0, true, "source")
+        .unwrap();
+    let sess2 = router.video_watch_session("sub");
+    assert!(
+        router
+            .watch_video("sub", "pub", SLOT_SCREEN, gen_id2, 1, sess2, true)
+            .unwrap()
+    );
+    router
+        .set_stream_video_quality("sub", "pub", SLOT_SCREEN, gen_id2, sess2, "high")
+        .unwrap();
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|&(p, s)| p == 20 && s == 20),
+        "expected guard to observe live subscriber_channel_id=20"
+    );
+
+    // Moving subscriber away to channel 30 rejects stale cross-channel quality control.
+    router.join_channel(30, "sub");
+    assert!(
+        router
+            .set_stream_video_quality("sub", "pub", SLOT_SCREEN, gen_id2, sess2, "high")
+            .is_err(),
+        "stale cross-channel watch must be rejected"
+    );
+}

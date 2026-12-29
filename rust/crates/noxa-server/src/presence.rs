@@ -731,6 +731,9 @@ impl TcpServer {
                 && prev.hide_lobby_presence == current.hide_lobby_presence
         });
         if !unchanged {
+            if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+                ext.on_presence_changed(self, &cid);
+            }
             self.broadcast_event(
                 EVENT_STATUS_CHANGED,
                 &StatusEvent {

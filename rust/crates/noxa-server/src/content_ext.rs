@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use noxa_auth::{LoginFailureLimiter, LoginFailureLimiterConfig};
+use noxa_authorization::RoleEvaluator;
 use noxa_netproto::{
-    CAPABILITY_CONVERSATION_ACTIVITY, Frame, MSG_CHANNEL_ACCESS_PREVIEW,
+    AuthResponse, CAPABILITY_CONVERSATION_ACTIVITY, Frame, MSG_CHANNEL_ACCESS_PREVIEW,
     MSG_CHANNEL_INVITE_REQUEST, MSG_CHAT_DELETE, MSG_CHAT_DELIVERED, MSG_CHAT_EDIT,
     MSG_CHAT_FILTER_GET, MSG_CHAT_FILTER_SET, MSG_CHAT_HISTORY, MSG_CHAT_KEY_REQUEST, MSG_CHAT_PIN,
     MSG_CHAT_PINS, MSG_CHAT_REACT, MSG_CHAT_READ, MSG_CHAT_SEND, MSG_CONVERSATION_REQUEST,
@@ -311,7 +312,7 @@ impl ExtensionDispatcher for ChatContentExtension {
         self.deliver_spooled(server, client, user_id).await;
     }
 
-    async fn on_disconnect(&self, _server: &TcpServer, client: &Arc<Client>) {
+    async fn on_disconnect(&self, _server: &Arc<TcpServer>, client: &Arc<Client>) {
         self.forget_spool_waits(client);
     }
 }
@@ -372,15 +373,144 @@ impl ExtensionDispatcher for CompositeExtensionDispatcher {
         None
     }
 
+    async fn intercept_broadcast(
+        &self,
+        server: &TcpServer,
+        client: &Arc<Client>,
+        payload: &[u8],
+    ) -> Result<bool, DispatchError> {
+        for ext in &self.extensions {
+            if ext.intercept_broadcast(server, client, payload).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn write_auth_response(
+        &self,
+        server: &TcpServer,
+        client: &Arc<Client>,
+        resp: &mut AuthResponse,
+    ) -> Result<bool, DispatchError> {
+        for ext in &self.extensions {
+            if ext.write_auth_response(server, client, resp).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn filter_role_event(
+        &self,
+        server: &TcpServer,
+        client: &Client,
+        kind: &str,
+        data: &[u8],
+        evaluator: &RoleEvaluator,
+    ) -> Option<bool> {
+        for ext in &self.extensions {
+            if let Some(decision) = ext
+                .filter_role_event(server, client, kind, data, evaluator)
+                .await
+            {
+                return Some(decision);
+            }
+        }
+        None
+    }
+
     async fn on_authenticated(&self, server: &TcpServer, client: &Arc<Client>, user_id: i64) {
         for ext in &self.extensions {
             ext.on_authenticated(server, client, user_id).await;
         }
     }
 
-    async fn on_disconnect(&self, server: &TcpServer, client: &Arc<Client>) {
+    async fn on_disconnect(&self, server: &Arc<TcpServer>, client: &Arc<Client>) {
         for ext in &self.extensions {
             ext.on_disconnect(server, client).await;
+        }
+    }
+
+    fn carry_media_seat(
+        &self,
+        server: &TcpServer,
+        client_id: &str,
+        channel_id: i64,
+    ) -> Option<Result<crate::media_e2ee::SeatUndo, noxa_netproto::MediaE2eeChannelFull>> {
+        for ext in &self.extensions {
+            if let Some(res) = ext.carry_media_seat(server, client_id, channel_id) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    fn park_media_seat(&self, client_id: &str) {
+        for ext in &self.extensions {
+            ext.park_media_seat(client_id);
+        }
+    }
+
+    fn park_media_seat_from(&self, client_id: &str, channel_id: i64) {
+        for ext in &self.extensions {
+            ext.park_media_seat_from(client_id, channel_id);
+        }
+    }
+
+    fn release_media_seat(&self, client_id: &str) {
+        for ext in &self.extensions {
+            ext.release_media_seat(client_id);
+        }
+    }
+
+    async fn on_conversation_member_removed(
+        &self,
+        server: &Arc<TcpServer>,
+        conversation_id: &str,
+        unique_id: &str,
+    ) {
+        for ext in &self.extensions {
+            ext.on_conversation_member_removed(server, conversation_id, unique_id)
+                .await;
+        }
+    }
+
+    fn on_shutdown(&self) {
+        for ext in &self.extensions {
+            ext.on_shutdown();
+        }
+    }
+
+    async fn on_shutdown_drain(&self, budget: std::time::Duration) {
+        let deadline = std::time::Instant::now() + budget;
+        for ext in &self.extensions {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            ext.on_shutdown_drain(rem).await;
+        }
+    }
+
+    fn decorate_snapshot(&self, snapshot: &mut noxa_broadcast::TreeSnapshot) {
+        for ext in &self.extensions {
+            ext.decorate_snapshot(snapshot);
+        }
+    }
+
+    fn on_presence_changed(&self, server: &TcpServer, client_id: &str) {
+        for ext in &self.extensions {
+            ext.on_presence_changed(server, client_id);
+        }
+    }
+
+    fn on_channel_joined(&self, server: &Arc<TcpServer>, client_id: &str) {
+        for ext in &self.extensions {
+            ext.on_channel_joined(server, client_id);
+        }
+    }
+
+    async fn on_policy_reconcile(&self, server: &TcpServer, evaluator: &RoleEvaluator) {
+        for ext in &self.extensions {
+            ext.on_policy_reconcile(server, evaluator).await;
         }
     }
 }

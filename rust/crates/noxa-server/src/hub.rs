@@ -243,6 +243,7 @@ pub(crate) struct OverviewSample {
     pub rtt_observed_at: Option<SystemTime>,
     pub voice_telemetry: Option<VoiceTelemetry>,
     pub voice_telemetry_at: Option<SystemTime>,
+    pub voice_telemetry_mono: Option<Instant>,
     pub voice_telemetry_epoch: u64,
 }
 
@@ -257,6 +258,7 @@ struct ClientMutable {
     authed: bool,
     revoked: bool,
     disconnect_cleaned: bool,
+    extension_disconnect_cleaned: bool,
     bot: bool,
     authorization_model: String,
     rules_pending: bool,
@@ -272,6 +274,7 @@ struct ClientMutable {
     rtt_known: bool,
     voice_telemetry: Option<VoiceTelemetry>,
     voice_telemetry_at: Option<SystemTime>,
+    voice_telemetry_mono: Option<Instant>,
     voice_telemetry_epoch: u64,
     challenge: Option<Vec<u8>>,
     challenge_uid: String,
@@ -364,6 +367,7 @@ impl Client {
                 authed: false,
                 revoked: false,
                 disconnect_cleaned: false,
+                extension_disconnect_cleaned: false,
                 bot: false,
                 authorization_model: String::new(),
                 rules_pending: false,
@@ -379,6 +383,7 @@ impl Client {
                 rtt_known: false,
                 voice_telemetry: None,
                 voice_telemetry_at: None,
+                voice_telemetry_mono: None,
                 voice_telemetry_epoch: 0,
                 challenge: None,
                 challenge_uid: String::new(),
@@ -477,6 +482,19 @@ impl Client {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .disconnect_cleaned = true;
+    }
+
+    /// Claims one-shot extension disconnect cleanup for an authenticated
+    /// session so extension-owned peers and private calls are still torn down
+    /// when moderation removal already marked core disconnect cleanup complete.
+    #[must_use]
+    pub fn claim_extension_disconnect_cleanup(&self) -> bool {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if !st.authed || st.extension_disconnect_cleaned {
+            return false;
+        }
+        st.extension_disconnect_cleaned = true;
+        true
     }
 
     pub fn set_identity(&self, unique_id: &str, nickname: &str, user_id: i64, bot: bool) {
@@ -584,6 +602,7 @@ impl Client {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.voice_telemetry = Some(report);
         st.voice_telemetry_at = Some(at);
+        st.voice_telemetry_mono = Some(Instant::now());
         st.voice_telemetry_epoch = channel_epoch;
     }
 
@@ -606,6 +625,7 @@ impl Client {
             rtt_observed_at: st.rtt_observed_at,
             voice_telemetry: st.voice_telemetry.clone(),
             voice_telemetry_at: st.voice_telemetry_at,
+            voice_telemetry_mono: st.voice_telemetry_mono,
             voice_telemetry_epoch: st.voice_telemetry_epoch,
         }
     }
@@ -1223,6 +1243,10 @@ impl Client {
         self.role_action_mu.write().await
     }
 
+    pub async fn read_role_action(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.role_action_mu.read().await
+    }
+
     /// Writes `frame` to the underlying async writer with an optional timeout.
     pub async fn write_frame_with_timeout(
         &self,
@@ -1522,6 +1546,10 @@ impl TcpServer {
             .server_short_version_override
             .write()
             .unwrap_or_else(|e| e.into_inner()) = version;
+    }
+
+    pub(crate) fn self_arc(&self) -> Option<Arc<Self>> {
+        self.self_weak.get().and_then(Weak::upgrade)
     }
 
     #[must_use]
@@ -1877,6 +1905,15 @@ impl TcpServer {
         authority.evaluator()
     }
 
+    pub(crate) fn try_role_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        let authority: &Arc<dyn RoleAuthorityBackend> = self
+            .deps
+            .authority
+            .as_ref()
+            .ok_or(AuthzError::Unavailable(None))?;
+        authority.try_evaluator()
+    }
+
     pub(crate) fn require_role_session(
         &self,
         client: &Client,
@@ -2220,6 +2257,10 @@ impl TcpServer {
         snapshot.total_channels = visit_ctx.total_channels;
         snapshot.total_clients = visit_ctx.total_clients;
 
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.decorate_snapshot(&mut snapshot);
+        }
+
         if let Some(obs) = self.deps.observe_snapshot.as_ref() {
             obs(started.elapsed());
         }
@@ -2389,6 +2430,18 @@ impl TcpServer {
                 if *close_rx.borrow() {
                     return;
                 }
+                if let Some(srv) = weak.upgrade()
+                    && let Some(ext) = srv.deps.extension_dispatcher.as_ref()
+                {
+                    match ext.intercept_broadcast(&srv, &client, &payload).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(_) => {
+                            client.close_connection();
+                            return;
+                        }
+                    }
+                }
                 if !role_mode {
                     // Legacy / no-authority mode: deliver every queued event in order without
                     // coalescing or discarding consecutive structural events.
@@ -2496,7 +2549,10 @@ impl TcpServer {
                 return true;
             }
         };
-        let Some(frame) = self.role_broadcast_frame(client, payload, &evaluator) else {
+        let Some(frame) = self
+            .role_broadcast_frame_async(client, payload, &evaluator)
+            .await
+        else {
             return true;
         };
         let ceiling = if metadata {
@@ -2823,6 +2879,61 @@ impl TcpServer {
                     return None;
                 }
             }
+            "whisper" => {
+                #[derive(Deserialize)]
+                struct WhisperData<'a> {
+                    #[serde(default)]
+                    channel_id: i64,
+                    #[serde(default)]
+                    from_client_id: &'a str,
+                    #[serde(default)]
+                    speaking: bool,
+                }
+                let ev = serde_json::from_str::<WhisperData>(env.data_str()).ok()?;
+                let sender = self.client_by_id(ev.from_client_id)?;
+                if ev.channel_id <= 0 {
+                    return None;
+                }
+                let sm = self.deps.state.as_ref()?;
+                let source = sm.get_client(ev.from_client_id)?;
+                if source.channel_id != ev.channel_id {
+                    return None;
+                }
+                let target = sm.get_client(&cid)?;
+                if target.channel_id <= 0
+                    || !evaluator
+                        .evaluate(client.user_id(), target.channel_id, &Capability::CONNECT)
+                        .allowed
+                    || !evaluator
+                        .evaluate(
+                            client.user_id(),
+                            source.channel_id,
+                            &Capability::VIEW_CHANNEL,
+                        )
+                        .allowed
+                    || !evaluator
+                        .evaluate(sender.user_id(), source.channel_id, &Capability::WHISPER)
+                        .allowed
+                    || !evaluator
+                        .evaluate(sender.user_id(), target.channel_id, &Capability::WHISPER)
+                        .allowed
+                {
+                    return None;
+                }
+                if ev.speaking
+                    && (source.server_muted || target.server_deafened || !source.is_speaking)
+                {
+                    return None;
+                }
+                if sm.presence_hidden(&source)
+                    && source.unique_id != client.unique_id()
+                    && !evaluator
+                        .evaluate(client.user_id(), 0, &Capability::VIEW_CONNECTION_INFO)
+                        .allowed
+                {
+                    return None;
+                }
+            }
             "channel_icon_changed" => {
                 #[derive(Deserialize)]
                 struct ChannelEv {
@@ -2875,6 +2986,31 @@ impl TcpServer {
         ))
     }
 
+    /// Async wrapper around [`Self::role_broadcast_frame`] that also delegates
+    /// extension-owned role events (such as `private_call_signal`,
+    /// `stream_watch_started`, and `stream_upload_changed`) to
+    /// `deps.extension_dispatcher`.
+    async fn role_broadcast_frame_async(
+        &self,
+        client: &Client,
+        payload: &[u8],
+        evaluator: &RoleEvaluator,
+    ) -> Option<Frame> {
+        if let Some(frame) = self.role_broadcast_frame(client, payload, evaluator) {
+            return Some(frame);
+        }
+        let ext = self.deps.extension_dispatcher.as_ref()?;
+        let env = serde_json::from_slice::<EnvelopeHeader>(payload).ok()?;
+        if ext
+            .filter_role_event(self, client, env.kind, env.data_bytes(), evaluator)
+            .await
+            == Some(true)
+        {
+            return Some(Frame::new(MSG_EVENT.raw(), payload.to_vec()));
+        }
+        None
+    }
+
     /// Writes a role-filtered broadcast payload directly to `client` (used for
     /// pending shutdown/announcement events right after login).
     pub async fn write_role_broadcast(
@@ -2886,7 +3022,10 @@ impl TcpServer {
             let evaluator = self
                 .require_role_session(client)
                 .map_err(|e| DispatchError::Protocol(e.to_string()))?;
-            let Some(frame) = self.role_broadcast_frame(client, payload, &evaluator) else {
+            let Some(frame) = self
+                .role_broadcast_frame_async(client, payload, &evaluator)
+                .await
+            else {
                 return Ok(());
             };
             frame
@@ -2901,13 +3040,49 @@ impl TcpServer {
         Ok(())
     }
 
+    /// Moves a seated encrypted-voice session with a channel move via the
+    /// configured [`ExtensionDispatcher`], if any.
+    pub fn carry_media_seat(
+        &self,
+        client_id: &str,
+        channel_id: i64,
+    ) -> Result<crate::media_e2ee::SeatUndo, noxa_netproto::MediaE2eeChannelFull> {
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref()
+            && let Some(res) = ext.carry_media_seat(self, client_id, channel_id)
+        {
+            return res;
+        }
+        Ok(crate::media_e2ee::SeatUndo::noop())
+    }
+
+    /// Parks a session's encrypted-voice seat via the configured
+    /// [`ExtensionDispatcher`], if any.
+    pub fn park_media_seat(&self, client_id: &str) {
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.park_media_seat(client_id);
+        }
+    }
+
+    /// Parks a session's encrypted-voice seat only while still seated in
+    /// `channel_id` via the configured [`ExtensionDispatcher`], if any.
+    pub fn park_media_seat_from(&self, client_id: &str, channel_id: i64) {
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.park_media_seat_from(client_id, channel_id);
+        }
+    }
+
+    /// Releases a session's encrypted-voice seat via the configured
+    /// [`ExtensionDispatcher`], if any.
+    pub fn release_media_seat(&self, client_id: &str) {
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.release_media_seat(client_id);
+        }
+    }
+
     // --- Disconnect cleanup (tcp.go onDisconnect) ---
 
     /// Performs idempotent post-disconnect cleanup for `client`.
     pub async fn on_disconnect(self: &Arc<Self>, client: &Arc<Client>) {
-        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
-            ext.on_disconnect(self, client).await;
-        }
         self.release_handover_slot(client);
         if let Some(handover_cid) = client.drop_handover() {
             self.resume.end_handover(&handover_cid, client);
@@ -2919,8 +3094,16 @@ impl TcpServer {
             relay.remove(&cid);
         }
         if !client.needs_disconnect_cleanup() {
-            // Preserve any resume token intentionally parked by the first
-            // cleanup pass; unauthenticated sessions never held one.
+            // Core cleanup already ran (for example during moderation kick/ban)
+            // or the session never authenticated. Still run extension teardown
+            // once for authenticated sessions so extension-owned voice peers
+            // and private-call participation do not leak, while preserving any
+            // parked resume token.
+            if client.claim_extension_disconnect_cleanup()
+                && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+            {
+                ext.on_disconnect(self, client).await;
+            }
             return;
         }
         if self.deps.authority.is_some()
@@ -2935,6 +3118,13 @@ impl TcpServer {
         let revoked = client.session_revoked();
         let mut departure = client.departure_reason().to_string();
         let mut kept = false;
+        let mut removed_departure: Option<(
+            noxa_state::Client,
+            String,
+            noxa_gocompat_time::Time,
+            String,
+            crate::session_resume::PreparedPark,
+        )> = None;
 
         {
             let _meta = if self.deps.authority.is_some() {
@@ -2976,63 +3166,18 @@ impl TcpServer {
                         let (key, _) = client.presence_session_key();
                         if !key.is_empty() {
                             let now = system_time_to_go(SystemTime::now());
-                            let raw_dep = client.departure_reason();
-                            let parked_reason =
-                                self.park_session(client, &removed, raw_dep, revoked, now);
-                            if !parked_reason.is_empty() {
-                                departure = parked_reason.to_string();
-                                kept = true;
-                            } else if raw_dep == DEPARTURE_UPDATING {
-                                departure.clear();
-                            } else {
-                                departure = raw_dep.to_string();
-                            }
-                            self.presence.note_departure(
-                                &cid,
-                                &key,
-                                &departure,
-                                channel_id,
-                                was_invisible,
-                                now,
-                            );
-                            if (departure == DEPARTURE_UPDATING
-                                || departure == DEPARTURE_RECONNECTING)
-                                && !client.is_resume_takeover()
-                            {
-                                let mut ghost = updating_ghost(&removed);
-                                ghost.lost_aloud = departure == DEPARTURE_RECONNECTING
-                                    && client.is_fast_heartbeat();
-                                self.presence.note_updating(
-                                    &key,
-                                    ghost,
-                                    &departure,
-                                    was_invisible,
-                                    now,
-                                );
-                                let srv_weak = Arc::downgrade(self);
-                                let key_owned = key.clone();
-                                let cid_owned = cid.clone();
-                                let uid_owned = client.unique_id();
-                                let nick_owned = client.nickname();
-                                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                                    handle.spawn(async move {
-                                        tokio::time::sleep(PRESENCE_UPDATE_WINDOW).await;
-                                        if let Some(srv) = srv_weak.upgrade() {
-                                            srv.expire_updating_departure(
-                                                &key_owned,
-                                                &cid_owned,
-                                                &uid_owned,
-                                                &nick_owned,
-                                                now,
-                                            )
-                                            .await;
-                                        }
-                                    });
-                                }
-                            }
+                            let raw_dep = client.departure_reason().to_string();
+                            // Snapshot parked state (including video_watch_pairs)
+                            // BEFORE voice teardown, but do not publish the parked
+                            // entry into `self.resume` until AFTER `ext.on_disconnect`
+                            // finishes so a resumed session reusing `cid` can never
+                            // race stale extension disconnect cleanup.
+                            let prepared = self.prepare_park_session(client, &removed);
+                            removed_departure = Some((removed, key, now, raw_dep, prepared));
                         }
                     }
                 }
+                self.release_media_seat(&cid);
                 if let Some(voice) = self.deps.voice.as_ref()
                     && let Err(err) = voice.close_peer(&cid)
                 {
@@ -3043,7 +3188,64 @@ impl TcpServer {
         }
 
         if already_cleaned {
+            if client.claim_extension_disconnect_cleanup()
+                && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+            {
+                ext.on_disconnect(self, client).await;
+            }
             return;
+        }
+        // Run extension disconnect cleanup strictly BEFORE publishing the
+        // parked resume entry (and before `transport.rs` signals `mark_gone`)
+        // so `claim_resume` can never reuse `cid` while stale cleanup is still
+        // tearing down the old WebRTC peer, media seat, or private call.
+        if client.claim_extension_disconnect_cleanup()
+            && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+        {
+            ext.on_disconnect(self, client).await;
+        }
+
+        if let Some((removed, key, now, raw_dep, prepared)) = removed_departure {
+            let parked_reason = self.commit_park_session(client, prepared, &raw_dep, revoked, now);
+            if !parked_reason.is_empty() {
+                departure = parked_reason.to_string();
+                kept = true;
+            } else if raw_dep == DEPARTURE_UPDATING {
+                departure.clear();
+            } else {
+                departure = raw_dep;
+            }
+            self.presence
+                .note_departure(&cid, &key, &departure, channel_id, was_invisible, now);
+            if (departure == DEPARTURE_UPDATING || departure == DEPARTURE_RECONNECTING)
+                && !client.is_resume_takeover()
+            {
+                let mut ghost = updating_ghost(&removed);
+                ghost.lost_aloud =
+                    departure == DEPARTURE_RECONNECTING && client.is_fast_heartbeat();
+                self.presence
+                    .note_updating(&key, ghost, &departure, was_invisible, now);
+                let srv_weak = Arc::downgrade(self);
+                let key_owned = key.clone();
+                let cid_owned = cid.clone();
+                let uid_owned = client.unique_id();
+                let nick_owned = client.nickname();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        tokio::time::sleep(PRESENCE_UPDATE_WINDOW).await;
+                        if let Some(srv) = srv_weak.upgrade() {
+                            srv.expire_updating_departure(
+                                &key_owned,
+                                &cid_owned,
+                                &uid_owned,
+                                &nick_owned,
+                                now,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
         }
         if !kept {
             self.resume.revoke(client);
@@ -3144,6 +3346,11 @@ impl TcpServer {
 
         if let Some(rec) = self.deps.recorder.as_ref() {
             let _ = rec.close();
+        }
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.on_shutdown();
+            let ext_budget = deadline.saturating_duration_since(Instant::now());
+            ext.on_shutdown_drain(ext_budget).await;
         }
         let audit_budget = deadline.saturating_duration_since(Instant::now());
         self.drain_shield_audits(audit_budget).await;

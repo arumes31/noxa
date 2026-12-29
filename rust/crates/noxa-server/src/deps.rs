@@ -21,7 +21,7 @@ use noxa_broadcast::Broadcaster;
 use noxa_channels::ChannelManager;
 use noxa_chatcrypto::KekRing;
 use noxa_metrics::Sink as MetricsSink;
-use noxa_netproto::{ChannelKey, ConversationMember, Frame, IceServer, MessageType};
+use noxa_netproto::{AuthResponse, ChannelKey, ConversationMember, Frame, IceServer, MessageType};
 use noxa_olmdir::{Bundle as OlmBundle, Reset as OlmReset};
 use noxa_recorder::Recorder as ChannelMediaRecorder;
 use noxa_rules::Pending as RulesPending;
@@ -1946,6 +1946,12 @@ pub trait RoleAuthorityBackend: Send + Sync {
     /// Returns an immutable snapshot of the current [`RoleEvaluator`].
     fn evaluator(&self) -> Result<RoleEvaluator, AuthzError>;
 
+    /// Non-blocking snapshot for per-packet media gates; returns
+    /// `Err(AuthzError::Busy)` when a policy reload currently holds the lock.
+    fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        self.evaluator()
+    }
+
     /// Refreshes policy if `user_id` changed externally and has no live sessions.
     async fn refresh_if_changed(
         &self,
@@ -1979,6 +1985,11 @@ where
         self.inner.with_policy(&Background, |e| {
             RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
         })
+    }
+
+    fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        self.inner
+            .try_with_policy(|e| RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from))
     }
 
     async fn refresh_if_changed(
@@ -2045,6 +2056,15 @@ impl RoleAuthorityBackend for StaticRoleAuthority {
         RoleEvaluator::new(policy).map_err(AuthzError::from)
     }
 
+    fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        let guard = match self.policy.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return Err(AuthzError::Busy),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        RoleEvaluator::new(guard.clone()).map_err(AuthzError::from)
+    }
+
     async fn refresh_if_changed(
         &self,
         _user_id: i64,
@@ -2082,14 +2102,114 @@ pub trait ExtensionDispatcher: Send + Sync {
         None
     }
 
+    /// Intercepts an internal queued broadcast marker before legacy or
+    /// role-mode framing (e.g. `MEDIA_LIMITS_NOTIFICATION`). Returns `Ok(true)`
+    /// if handled, `Ok(false)` to continue normal delivery, or `Err(...)` to
+    /// close the client connection.
+    async fn intercept_broadcast(
+        &self,
+        _server: &TcpServer,
+        _client: &Arc<Client>,
+        _payload: &[u8],
+    ) -> Result<bool, crate::hub::DispatchError> {
+        Ok(false)
+    }
+
+    /// Writes `AuthResponse` when the extension needs to stamp extension-owned
+    /// fields (e.g. `media_limits` / `media_limits_revision`) and arm post-auth
+    /// delivery tracking. Returns `Ok(true)` if written, or `Ok(false)` to fall
+    /// back to `TcpServer::write_message`.
+    async fn write_auth_response(
+        &self,
+        _server: &TcpServer,
+        _client: &Arc<Client>,
+        _resp: &mut AuthResponse,
+    ) -> Result<bool, crate::hub::DispatchError> {
+        Ok(false)
+    }
+
+    /// Evaluates whether an extension-owned role-mode broadcast event may be
+    /// delivered to `client` under `evaluator`. Returns `Some(true)` to allow,
+    /// `Some(false)` to drop, or `None` if this extension does not own `kind`.
+    async fn filter_role_event(
+        &self,
+        _server: &TcpServer,
+        _client: &Client,
+        _kind: &str,
+        _data: &[u8],
+        _evaluator: &RoleEvaluator,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Invoked after a non-guest session finishes authentication (or session
     /// resume) outside any policy lease, allowing extensions to replay offline
     /// spooled messages.
     async fn on_authenticated(&self, _server: &TcpServer, _client: &Arc<Client>, _user_id: i64) {}
 
-    /// Invoked during disconnect cleanup so extensions can detach session-bound
-    /// state such as awaited offline spool receipts.
-    async fn on_disconnect(&self, _server: &TcpServer, _client: &Arc<Client>) {}
+    /// Cleans up extension-owned per-client state on disconnect (e.g. awaited
+    /// offline spool receipts, media seats, voice/relay/private-call state).
+    async fn on_disconnect(&self, _server: &Arc<TcpServer>, _client: &Arc<Client>) {}
+
+    /// Moves a seated encrypted-voice session with a channel move. Returns
+    /// `Some(Ok(SeatUndo))` to commit (or roll back on move failure),
+    /// `Some(Err(MediaE2eeChannelFull))` if the destination channel is at the
+    /// 64-seat encrypted-voice cap, or `None` if this extension does not own
+    /// media seats.
+    fn carry_media_seat(
+        &self,
+        _server: &TcpServer,
+        _client_id: &str,
+        _channel_id: i64,
+    ) -> Option<Result<crate::media_e2ee::SeatUndo, noxa_netproto::MediaE2eeChannelFull>> {
+        None
+    }
+
+    /// Parks a session's encrypted-voice seat when leaving to lobby.
+    fn park_media_seat(&self, _client_id: &str) {}
+
+    /// Parks a session's encrypted-voice seat only while still seated in
+    /// `channel_id` (used when deleting a channel subtree).
+    fn park_media_seat_from(&self, _client_id: &str, _channel_id: i64) {}
+
+    /// Releases a session's encrypted-voice seat (used on disconnect or
+    /// moderation removal).
+    fn release_media_seat(&self, _client_id: &str) {}
+
+    /// Removes `unique_id` from any active group call bound to `conversation_id`
+    /// after a successful conversation leave, remove, or delete.
+    async fn on_conversation_member_removed(
+        &self,
+        _server: &Arc<TcpServer>,
+        _conversation_id: &str,
+        _unique_id: &str,
+    ) {
+    }
+
+    /// Signals extensions that the server is shutting down so background
+    /// watchers (such as recording capture watchers) can exit promptly.
+    fn on_shutdown(&self) {}
+
+    /// Drains any background extension tasks (e.g. recording completion
+    /// watchers) within `budget` during server shutdown.
+    async fn on_shutdown_drain(&self, _budget: Duration) {}
+
+    /// Decorates a built role snapshot before encoding (e.g. setting
+    /// `connecting = true` on members whose voice peers are still connecting).
+    fn decorate_snapshot(&self, _snapshot: &mut noxa_broadcast::TreeSnapshot) {}
+
+    /// Notifies extensions that a client's status/visibility changed so
+    /// publisher guards and active forwarding pairs can be re-evaluated.
+    fn on_presence_changed(&self, _server: &TcpServer, _client_id: &str) {}
+
+    /// Notifies extensions that a client joined a voice channel (e.g. to mark
+    /// the voice connecting indicator).
+    fn on_channel_joined(&self, _server: &Arc<TcpServer>, _client_id: &str) {}
+
+    /// Reconciles extension-owned active media/recording state after a policy
+    /// or authority update (e.g. stopping active channel recordings whose
+    /// owner lost `RECORD_CHANNEL`).
+    async fn on_policy_reconcile(&self, _server: &TcpServer, _evaluator: &RoleEvaluator) {}
 }
 
 /// Server password verifier callback type.

@@ -722,6 +722,7 @@ impl ChatContentExtension {
             }
             None
         };
+        server.release_media_seat(&tid);
         let voice_err = server
             .deps
             .voice

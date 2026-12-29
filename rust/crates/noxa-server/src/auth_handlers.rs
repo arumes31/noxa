@@ -1444,13 +1444,27 @@ impl TcpServer {
                 resp.motd_enc = false;
                 resp.motd_key_id = 0;
             }
-            self.write_metadata_reply(client, MSG_AUTH_RESPONSE, &resp)
-                .await?;
+            let wrote_auth = if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+                ext.write_auth_response(self, client, &mut resp).await?
+            } else {
+                false
+            };
+            if !wrote_auth {
+                self.write_metadata_reply(client, MSG_AUTH_RESPONSE, &resp)
+                    .await?;
+            }
         } else {
             if client.session_revoked() || client.is_closed() {
                 return Err(DispatchError::Protocol("session revoked".into()));
             }
-            self.write_message(client, MSG_AUTH_RESPONSE, &resp).await?;
+            let wrote_auth = if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+                ext.write_auth_response(self, client, &mut resp).await?
+            } else {
+                false
+            };
+            if !wrote_auth {
+                self.write_message(client, MSG_AUTH_RESPONSE, &resp).await?;
+            }
         }
 
         self.send_snapshot(client).await?;

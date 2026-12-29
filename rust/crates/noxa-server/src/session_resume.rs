@@ -581,6 +581,12 @@ impl Drop for HandoverCommitGuard<'_> {
     }
 }
 
+/// Snapshot captured before voice teardown and parked only after extension
+/// disconnect cleanup finishes.
+pub(crate) struct PreparedPark {
+    parked: ResumeParked,
+}
+
 impl TcpServer {
     /// Spends the client's presented resume token before session publication.
     /// Closes any half-open old connection silently and awaits its cleanup.
@@ -635,31 +641,14 @@ impl TcpServer {
         }
     }
 
-    /// Decides whether a departing session keeps its place and parks its state.
-    pub fn park_session(
+    /// Snapshots a departing session's state (including `video_watch_pairs`)
+    /// before voice teardown so it can be parked only after extension
+    /// disconnect cleanup completes.
+    pub(crate) fn prepare_park_session(
         &self,
         client: &Arc<Client>,
         removed: &StateClient,
-        reason: &str,
-        revoked: bool,
-        now: Time,
-    ) -> &'static str {
-        let keepable = client.user_id() != 0;
-        let kept = if revoked {
-            ""
-        } else if client.is_resume_takeover() {
-            DEPARTURE_RECONNECTING
-        } else if reason == DEPARTURE_UPDATING && keepable {
-            DEPARTURE_UPDATING
-        } else if reason == DEPARTURE_CONNECTION_LOST && client.resumable() && keepable {
-            DEPARTURE_RECONNECTING
-        } else {
-            ""
-        };
-        if kept.is_empty() {
-            self.resume.revoke(client);
-            return "";
-        }
+    ) -> PreparedPark {
         let channel_password = self
             .deps
             .state
@@ -673,31 +662,76 @@ impl TcpServer {
             .as_ref()
             .map(|v| v.video_watch_pairs(&client.id()))
             .unwrap_or_default();
-        let parked = ResumeParked {
-            client_id: client.id(),
-            silent: client.is_resume_takeover(),
-            unique_id: removed.unique_id.clone(),
-            channel_id: removed.channel_id,
-            channel_password,
-            self_muted: removed.self_muted,
-            self_deafened: removed.self_deafened,
-            server_muted: removed.server_muted,
-            server_deafened: removed.server_deafened,
-            status: removed.status.clone(),
-            status_message: removed.status_message.clone(),
-            watching: watching
-                .into_iter()
-                .map(|(client_id, slot)| ResumeWatch { client_id, slot })
-                .collect(),
-            watchers: watchers
-                .into_iter()
-                .map(|(client_id, slot)| ResumeWatch { client_id, slot })
-                .collect(),
+        PreparedPark {
+            parked: ResumeParked {
+                client_id: client.id(),
+                silent: client.is_resume_takeover(),
+                unique_id: removed.unique_id.clone(),
+                channel_id: removed.channel_id,
+                channel_password,
+                self_muted: removed.self_muted,
+                self_deafened: removed.self_deafened,
+                server_muted: removed.server_muted,
+                server_deafened: removed.server_deafened,
+                status: removed.status.clone(),
+                status_message: removed.status_message.clone(),
+                watching: watching
+                    .into_iter()
+                    .map(|(client_id, slot)| ResumeWatch { client_id, slot })
+                    .collect(),
+                watchers: watchers
+                    .into_iter()
+                    .map(|(client_id, slot)| ResumeWatch { client_id, slot })
+                    .collect(),
+            },
+        }
+    }
+
+    /// Commits a previously prepared parked snapshot into [`ResumeStore`] once
+    /// disconnect cleanup (including extension teardown) has finished.
+    pub(crate) fn commit_park_session(
+        &self,
+        client: &Arc<Client>,
+        mut prepared: PreparedPark,
+        reason: &str,
+        revoked: bool,
+        now: Time,
+    ) -> &'static str {
+        let keepable = client.user_id() != 0;
+        let is_takeover = client.is_resume_takeover();
+        let kept = if revoked {
+            ""
+        } else if is_takeover {
+            DEPARTURE_RECONNECTING
+        } else if reason == DEPARTURE_UPDATING && keepable {
+            DEPARTURE_UPDATING
+        } else if reason == DEPARTURE_CONNECTION_LOST && client.resumable() && keepable {
+            DEPARTURE_RECONNECTING
+        } else {
+            ""
         };
-        if !self.resume.park(client, parked, now) {
+        if kept.is_empty() {
+            self.resume.revoke(client);
+            return "";
+        }
+        prepared.parked.silent = is_takeover;
+        if !self.resume.park(client, prepared.parked, now) {
             return "";
         }
         kept
+    }
+
+    /// Decides whether a departing session keeps its place and parks its state.
+    pub fn park_session(
+        &self,
+        client: &Arc<Client>,
+        removed: &StateClient,
+        reason: &str,
+        revoked: bool,
+        now: Time,
+    ) -> &'static str {
+        let prepared = self.prepare_park_session(client, removed);
+        self.commit_park_session(client, prepared, reason, revoked, now)
     }
 
     /// Restores a resumed session's audio state, presence status, and channel
@@ -763,6 +797,9 @@ impl TcpServer {
             return;
         }
         let _action = client.lock_role_action().await;
+        let Ok(undo_seat) = self.carry_media_seat(&cid, channel_id) else {
+            return;
+        };
         let moved = if let Some(channels) = self.deps.channels.as_ref() {
             channels
                 .move_client_within_capacity(&cid, channel_id)
@@ -771,7 +808,11 @@ impl TcpServer {
         } else {
             sm.move_client_within_capacity(&cid, channel_id).is_ok()
         };
-        if moved && let Some(voice) = self.deps.voice.as_ref() {
+        if !moved {
+            undo_seat.undo();
+            return;
+        }
+        if let Some(voice) = self.deps.voice.as_ref() {
             voice.join_channel(&cid, channel_id);
         }
     }

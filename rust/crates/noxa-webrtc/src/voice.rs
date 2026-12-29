@@ -176,6 +176,19 @@ impl Voice {
         self.router.set_video_quality(client_id, quality)
     }
 
+    pub fn set_stream_video_quality(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
+        quality: &str,
+    ) -> Result<(), String> {
+        self.router
+            .set_stream_video_quality(subscriber, publisher, slot, generation, session, quality)
+    }
+
     pub fn declare_track_slots(&self, client_id: &str, slots: &HashMap<String, String>) {
         self.router.set_track_slots(client_id, slots);
     }

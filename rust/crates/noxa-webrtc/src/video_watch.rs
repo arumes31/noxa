@@ -89,6 +89,7 @@ pub struct PublisherAccess {
     pub subscriber_id: String,
     pub publisher_id: String,
     pub channel_id: i64,
+    pub subscriber_channel_id: i64,
 }
 
 /// Pair `(client_id, slot)` returned by [`VideoWatchManager::video_watch_pairs`].
@@ -292,14 +293,20 @@ impl VideoWatchManager {
         self.recording_consumer = check.map(|f| Box::new(f) as RecordingCheckFn);
     }
 
-    pub fn set_preview_timestamp_ms(&mut self, publisher: &str, slot: &str, captured_ms: i64) {
-        self.preview_captured_ms.insert(
-            PublicationKey {
-                publisher: publisher.to_owned(),
-                slot: slot.to_owned(),
-            },
-            captured_ms,
-        );
+    pub fn set_preview_timestamp_ms(
+        &mut self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        captured_ms: i64,
+    ) {
+        let key = PublicationKey {
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        };
+        if self.publications.get(&key).copied() == Some(generation) {
+            self.preview_captured_ms.insert(key, captured_ms);
+        }
     }
 
     fn publisher_allowed(&self, subscriber: &str, publisher: &str) -> bool {
@@ -307,10 +314,12 @@ impl VideoWatchManager {
             return true;
         };
         let channel_id = self.client_chan.get(publisher).copied().unwrap_or(0);
+        let subscriber_channel_id = self.client_chan.get(subscriber).copied().unwrap_or(0);
         guard(PublisherAccess {
             subscriber_id: subscriber.to_owned(),
             publisher_id: publisher.to_owned(),
             channel_id,
+            subscriber_channel_id,
         })
     }
 
