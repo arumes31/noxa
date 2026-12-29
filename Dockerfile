@@ -75,9 +75,9 @@ COPY VERSION go.mod ./
 COPY internal/store/migrations ./internal/store/migrations
 COPY rust ./rust
 
-RUN --mount=type=cache,id=noxa-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=noxa-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=noxa-cargo-target-${TARGETARCH},target=/cargo-target \
+RUN --mount=type=cache,id=noxa-cargo-registry-${TARGETARCH},sharing=locked,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=noxa-cargo-git-${TARGETARCH},sharing=locked,target=/usr/local/cargo/git \
+    --mount=type=cache,id=noxa-cargo-target-${TARGETARCH},sharing=locked,target=/cargo-target \
     set -eu; \
     case "${TARGETARCH}" in \
       amd64) RUST_TARGET="x86_64-unknown-linux-musl"; CLANG_TARGET="x86_64-alpine-linux-musl" ;; \
