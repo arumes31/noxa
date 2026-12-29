@@ -19,8 +19,8 @@
 # have a folder, and a folder must have such a row.
 #
 # Before the units: the workspace has one TLS crypto provider, aws-lc-rs
-# (ADR-012). The package ring anywhere in `cargo tree` fails, for whatever
-# reason it is there, and so does a rustls without the feature aws_lc_rs.
+# (ADR-012, ADR-015). The package ring anywhere in `cargo tree` for any
+# native build target fails, and so does a rustls without aws_lc_rs.
 #
 # The Unicode tables of noxa-speechnames are the ones Go's unicode package
 # gives: its generator is run and must print the committed file.
@@ -105,7 +105,7 @@ provider_problem() {
     $1 == "rustls" && $2 ~ /^v[0-9]/ { rustls = 1 }
     $1 == "rustls" && $2 == "feature" && $3 == "\"aws_lc_rs\"" { aws = 1 }
     END {
-      if (ring) print "the package ring is in the tree (cargo tree --workspace --target all -i ring shows who asks for it); ADR-012 has aws-lc-rs as the one provider"
+      if (ring) print "the package ring is in the tree (cargo tree --workspace --target <target> -i ring shows who asks for it); ADR-012/ADR-015 have aws-lc-rs as the one provider on native targets"
       else if (!rustls) print "no rustls in the tree: the check of the crypto provider reads nothing"
       else if (!aws) print "rustls is built without its feature aws_lc_rs"
     }'
@@ -156,11 +156,14 @@ else
   [[ -z "$problem" ]] || fail "$problem"
 fi
 
-if ! (cd rust && cargo tree --workspace --locked --target all -e features --prefix none) >"$work/tree"; then
-  fail "cargo tree failed"
-fi
-problem="$(provider_problem <"$work/tree")"
-[[ -z "$problem" ]] || fail "$problem"
+for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+  if ! (cd rust && cargo tree --workspace --locked --target "$target" -e features --prefix none) >"$work/tree"; then
+    fail "cargo tree failed for $target"
+    continue
+  fi
+  problem="$(provider_problem <"$work/tree")"
+  [[ -z "$problem" ]] || fail "$target: $problem"
+done
 
 rows="$(map_rows <rust/MAP.md)"
 [[ -n "$rows" ]] || fail "rust/MAP.md has no lane C rows"

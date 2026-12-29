@@ -608,3 +608,50 @@ looking at what the gate counts.
 Revisit with a tool version whose `literals` check reads the package an
 adapter wraps, or when the unit is compared without an adapter. Then the
 line is removed and the unit becomes `gated`; the proof can stay.
+
+## ADR-015: Native-target scoping of the `ring` ban for `quinn-proto`
+
+Decided 2026-12-29 as part of full Rust server/client QUIC failover (authorized
+by the project owner selecting full Rust failover on top of ADR-012).
+
+Context: ADR-012 chose `quinn` (0.11.12) with `rustls-aws-lc-rs` (and
+`default-features = false`, resolving `quinn-proto >= 0.11.19`) for the QUIC
+control transport, while keeping `aws-lc-rs` as the single TLS crypto provider
+and banning `ring` across the workspace.
+
+When `noxa-quicconn` added `quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }`,
+`Cargo.lock` resolved `quinn-proto 0.11.19`. On every native build target,
+`ring` is completely absent (`cargo tree --workspace --locked --target <t> -i ring`
+is empty for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and
+`x86_64-pc-windows-msvc`). However, `quinn-proto 0.11.19`'s `Cargo.toml`
+declares an unconditional `wasm32`-only dependency:
+
+```toml
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies.ring]
+version = "0.17"
+features = ["wasm32_unknown_unknown_js"]
+```
+
+Because `cargo tree --target all` and an unscoped `rust/deny.toml` `[graph]`
+evaluate every target in `Cargo.toml` (including `wasm32-unknown-unknown`,
+which the Rust workspace does not build; `internal/e2ee/ratchet/rust` is
+outside the workspace per ADR-003), they flag that `wasm32`-only edge even
+though `ring` is never resolved, compiled, or linked on any native target.
+
+Decision:
+- Scope `rust/deny.toml` `[graph]` to the workspace's three native targets:
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and
+  `x86_64-pc-windows-msvc`. Keep `ring` denied in `[bans].deny`.
+- Update `rust/tools/golden.sh` to run `provider_problem` over `cargo tree`
+  for each of those three native targets (instead of `--target all`), keeping
+  `ring` 100% forbidden and `rustls` feature `aws_lc_rs` required on every
+  native target.
+
+Consequences:
+- `aws-lc-rs` remains the sole TLS/QUIC crypto provider on every shipped
+  target (`X25519MLKEM768`, `X25519`, `secp256r1` via `noxa-tlscert::provider()`).
+- Adding a new native target requires adding it to both `rust/deny.toml`
+  `[graph].targets` and the target loop in `rust/tools/golden.sh`.
+- Revisit if a future `quinn-proto` release gates its `wasm32` `ring`
+  dependency behind the optional `ring` feature; the workspace can then return
+  to target-independent checks.

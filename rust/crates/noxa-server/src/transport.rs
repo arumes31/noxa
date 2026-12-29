@@ -4,8 +4,10 @@
 //!
 //! TLS 1.3 uses `noxa_tlscert::provider()` (`aws-lc-rs`, zero `ring`).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -19,6 +21,7 @@ use noxa_netproto::{
     MAX_FRAME_SIZE, MAX_PAYLOAD_SIZE, MSG_HANDOVER_COMMIT, MSG_PING, MessageType, Ping,
     control_read_close_reason, control_write_close_reason,
 };
+use noxa_quicconn::{CLOSE_LINGER as QUIC_CLOSE_LINGER, QuicConn, quinn};
 use noxa_tlscert::{
     Certificate as TlsCertificate, ensure as ensure_tls_cert, provider as tls_provider,
 };
@@ -26,7 +29,7 @@ use noxa_traffic::CountedIo;
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::budget::{PREAUTH_FRAME_LIMIT, PreauthPermit};
@@ -66,12 +69,25 @@ impl std::error::Error for ConnectionRejectedError {}
 
 /// Metadata describing a control connection admitted through
 /// [`TcpServer::serve_external_conn`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExternalConnInfo {
     pub remote_addr: String,
+    pub remote_addr_fn: Option<Arc<dyn Fn() -> SocketAddr + Send + Sync>>,
     pub web_transport: bool,
     pub web_origin: String,
     pub transport_label: &'static str,
+}
+
+impl fmt::Debug for ExternalConnInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalConnInfo")
+            .field("remote_addr", &self.remote_addr)
+            .field("remote_addr_fn", &self.remote_addr_fn.is_some())
+            .field("web_transport", &self.web_transport)
+            .field("web_origin", &self.web_origin)
+            .field("transport_label", &self.transport_label)
+            .finish()
+    }
 }
 
 impl ExternalConnInfo {
@@ -79,6 +95,7 @@ impl ExternalConnInfo {
     pub fn tcp(remote_addr: impl Into<String>) -> Self {
         Self {
             remote_addr: remote_addr.into(),
+            remote_addr_fn: None,
             web_transport: false,
             web_origin: String::new(),
             transport_label: "tcp",
@@ -89,11 +106,42 @@ impl ExternalConnInfo {
     pub fn web_socket(remote_addr: impl Into<String>, origin: impl Into<String>) -> Self {
         Self {
             remote_addr: remote_addr.into(),
+            remote_addr_fn: None,
             web_transport: true,
             web_origin: origin.into(),
             transport_label: "ws",
         }
     }
+
+    #[must_use]
+    pub fn quic(remote_addr: impl Into<String>) -> Self {
+        Self {
+            remote_addr: remote_addr.into(),
+            remote_addr_fn: None,
+            web_transport: false,
+            web_origin: String::new(),
+            transport_label: "quic",
+        }
+    }
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// Extracts the port portion from a Go/Rust `host:port` string (`:12333`,
+/// `0.0.0.0:12333`, `[::]:12333`), rejecting malformed or non-numeric ports.
+fn split_port(addr: &str) -> Option<&str> {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (_, port_part) = rest.split_once("]:")?;
+        return is_valid_port(port_part).then_some(port_part);
+    }
+    let (host, port) = trimmed.rsplit_once(':')?;
+    if host.contains(':') || !is_valid_port(port) {
+        return None;
+    }
+    Some(port)
 }
 
 /// Classifies a dispatch error into a bounded [`ControlCloseReason`]
@@ -275,6 +323,25 @@ impl Drop for ActiveConnGuard {
             .unwrap_or_else(|e| e.into_inner());
         lc.active_conns = lc.active_conns.saturating_sub(1);
         let _ = self.server.active_conns_tx.send_replace(lc.active_conns);
+    }
+}
+
+/// RAII guard ensuring `serve_quic` closes the QUIC endpoint and clears
+/// `lifecycle.quic_local_addr` on both normal return and task abort.
+struct QuicListenerGuard {
+    server: Arc<TcpServer>,
+    endpoint: quinn::Endpoint,
+}
+
+impl Drop for QuicListenerGuard {
+    fn drop(&mut self) {
+        self.endpoint.close(quinn::VarInt::from_u32(0), b"");
+        let mut lc = self
+            .server
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lc.quic_local_addr = None;
     }
 }
 
@@ -512,6 +579,279 @@ impl TcpServer {
         Ok(())
     }
 
+    /// Returns the configured QUIC control address (`cfg.quic_addr`, falling
+    /// back to `cfg.tcp_addr` when empty, matching Go `TCPServer.quicAddr`).
+    #[must_use]
+    pub fn quic_addr(&self) -> String {
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        if !cfg.quic_addr.is_empty() {
+            cfg.quic_addr.clone()
+        } else {
+            cfg.tcp_addr.clone()
+        }
+    }
+
+    /// Reports whether the UDP probe or WebRTC UDP listener is configured on
+    /// the same port as [`Self::quic_addr`] (`quicPortShared` in `quic.go`).
+    #[must_use]
+    pub fn quic_port_shared(&self) -> bool {
+        let (quic_addr, udp_addr, webrtc_udp_addr) = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            let qa = if !cfg.quic_addr.is_empty() {
+                cfg.quic_addr.clone()
+            } else {
+                cfg.tcp_addr.clone()
+            };
+            (qa, cfg.udp_addr.clone(), cfg.webrtc.udp_addr.clone())
+        };
+        let Some(port) = split_port(&quic_addr) else {
+            return false;
+        };
+        let Ok(port_num) = port.parse::<u16>() else {
+            return false;
+        };
+        if port_num == 0 {
+            return false;
+        }
+        [udp_addr.as_str(), webrtc_udp_addr.as_str()]
+            .into_iter()
+            .any(|addr| split_port(addr).and_then(|p| p.parse::<u16>().ok()) == Some(port_num))
+    }
+
+    /// Binds a QUIC server [`quinn::Endpoint`] on `addr` using the control TLS
+    /// certificate (`ALPN = "noxa-control/1"`, TLS 1.3 only, `aws-lc-rs`,
+    /// max 1 incoming bidirectional stream, 0 incoming unidirectional streams).
+    pub async fn bind_quic_endpoint(
+        addr: &str,
+        cert: &TlsCertificate,
+    ) -> Result<quinn::Endpoint, String> {
+        let server_cfg =
+            noxa_quicconn::server_config(cert).map_err(|e| format!("quic server config: {e}"))?;
+        let trimmed = addr.trim();
+        let normalized: Cow<'_, str> = if let Some(port) = trimmed.strip_prefix(':')
+            && !port.is_empty()
+            && !port.contains(':')
+        {
+            Cow::Owned(format!("0.0.0.0:{port}"))
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        if let Ok(sock_addr) = normalized.parse::<SocketAddr>() {
+            return quinn::Endpoint::server(server_cfg, sock_addr)
+                .map_err(|e| format!("quic listen on {sock_addr}: {e}"));
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(normalized.as_ref())
+            .await
+            .map_err(|e| format!("resolving quic addr {addr}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("resolving quic addr {addr}: no addresses returned"));
+        }
+        let mut last_err = None;
+        for sock_addr in addrs {
+            match quinn::Endpoint::server(server_cfg.clone(), sock_addr) {
+                Ok(ep) => return Ok(ep),
+                Err(e) => last_err = Some((sock_addr, e)),
+            }
+        }
+        let (sock_addr, err) = last_err.expect("addrs is non-empty");
+        Err(format!("quic listen on {sock_addr}: {err}"))
+    }
+
+    /// Binds a QUIC control listener on `addr` with `cert`, notifies `ready_tx`
+    /// with the bound address, and serves incoming QUIC control connections
+    /// until [`Self::shutdown`] is called.
+    pub async fn run_quic_listener(
+        self: &Arc<Self>,
+        addr: &str,
+        cert: &TlsCertificate,
+        ready_tx: Option<oneshot::Sender<SocketAddr>>,
+    ) -> Result<(), String> {
+        let endpoint = Self::bind_quic_endpoint(addr, cert).await?;
+        let bound = endpoint
+            .local_addr()
+            .map_err(|e| format!("quic local addr: {e}"))?;
+        {
+            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            lc.quic_local_addr = Some(bound);
+        }
+        tracing::info!(addr = %bound, "QUIC control listener started");
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(bound);
+        }
+        self.serve_quic(endpoint).await
+    }
+
+    /// Accepts QUIC control connections from `endpoint`, enforces QUIC Retry
+    /// source-address validation, shares the pre-auth admission limits and auth
+    /// deadline with TCP, adapts the single bidirectional control stream via
+    /// [`QuicConn`], and feeds it into the control handler with transport tag
+    /// `"quic"` (matching Go `internal/server/quic.go`).
+    pub async fn serve_quic(self: &Arc<Self>, endpoint: quinn::Endpoint) -> Result<(), String> {
+        let local_addr = endpoint.local_addr().ok();
+        {
+            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            lc.quic_local_addr = local_addr;
+        }
+        let _listener_guard = QuicListenerGuard {
+            server: Arc::clone(self),
+            endpoint: endpoint.clone(),
+        };
+
+        // Wait until the server is marked running (either via `start()` or
+        // `mark_running_for_external()`) so early packets aren't rejected during
+        // concurrent TCP+QUIC startup.
+        if !*self.started_tx.borrow() && !self.is_stopping() {
+            self.wait_started().await;
+        }
+
+        let mut stop_rx = self.stop_tx.subscribe();
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            let incoming = tokio::select! {
+                _ = stop_rx.wait_for(|&s| s) => break,
+                inc = endpoint.accept() => match inc {
+                    Some(inc) => inc,
+                    None => break,
+                },
+            };
+
+            // Every unvalidated address answers a stateless QUIC Retry first so
+            // spoofed sources cannot consume pre-auth slots or amplification bytes.
+            if !incoming.remote_address_validated() {
+                let _ = incoming.retry();
+                continue;
+            }
+
+            let remote = incoming.remote_address();
+            let remote_str = remote.to_string();
+            let ip_key = source_address_key(&remote.ip().to_string());
+            let (permit, conn_guard) = match self.admit_connection(&ip_key, "quic") {
+                Ok(pair) => pair,
+                Err(_) => {
+                    incoming.refuse();
+                    continue;
+                }
+            };
+
+            let srv = Arc::clone(self);
+            let traffic = self.deps.traffic.clone();
+            let auth_deadline = tokio::time::Instant::now() + self.auth_timeout();
+            tokio::spawn(async move {
+                let mut conn_stop_rx = srv.conn_stop_tx.subscribe();
+                let connecting = match incoming.accept() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        srv.metrics_sink()
+                            .inc_control_disconnect("quic", CONTROL_CLOSE_LOCAL.as_str());
+                        drop(permit);
+                        drop(conn_guard);
+                        return;
+                    }
+                };
+
+                let conn = tokio::select! {
+                    _ = conn_stop_rx.wait_for(|&s| s) => {
+                        srv.metrics_sink()
+                            .inc_control_disconnect("quic", CONTROL_CLOSE_SHUTDOWN.as_str());
+                        drop(permit);
+                        drop(conn_guard);
+                        return;
+                    }
+                    res = tokio::time::timeout_at(auth_deadline, connecting) => match res {
+                        Ok(Ok(conn)) => conn,
+                        Ok(Err(_)) => {
+                            srv.metrics_sink()
+                                .inc_control_disconnect("quic", CONTROL_CLOSE_LOCAL.as_str());
+                            drop(permit);
+                            drop(conn_guard);
+                            return;
+                        }
+                        Err(_) => {
+                            srv.metrics_sink()
+                                .inc_control_disconnect("quic", CONTROL_CLOSE_AUTH_TIMEOUT.as_str());
+                            drop(permit);
+                            drop(conn_guard);
+                            return;
+                        }
+                    }
+                };
+
+                let (send, recv) = tokio::select! {
+                    _ = conn_stop_rx.wait_for(|&s| s) => {
+                        conn.close(quinn::VarInt::from_u32(0), b"");
+                        srv.metrics_sink()
+                            .inc_control_disconnect("quic", CONTROL_CLOSE_SHUTDOWN.as_str());
+                        drop(permit);
+                        drop(conn_guard);
+                        return;
+                    }
+                    res = tokio::time::timeout_at(auth_deadline, conn.accept_bi()) => match res {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(_)) => {
+                            conn.close(quinn::VarInt::from_u32(0), b"");
+                            srv.metrics_sink()
+                                .inc_control_disconnect("quic", CONTROL_CLOSE_LOCAL.as_str());
+                            drop(permit);
+                            drop(conn_guard);
+                            return;
+                        }
+                        Err(_) => {
+                            conn.close(quinn::VarInt::from_u32(0), b"");
+                            srv.metrics_sink()
+                                .inc_control_disconnect("quic", CONTROL_CLOSE_AUTH_TIMEOUT.as_str());
+                            drop(permit);
+                            drop(conn_guard);
+                            return;
+                        }
+                    }
+                };
+
+                let conn_for_addr = conn.clone();
+                let qconn = match local_addr {
+                    Some(la) => QuicConn::with_local_addr(conn, send, recv, la),
+                    None => QuicConn::new(conn, send, recv),
+                };
+                let counted = CountedIo::new(qconn, traffic);
+                let mut info = ExternalConnInfo::quic(remote_str);
+                info.remote_addr_fn = Some(Arc::new(move || conn_for_addr.remote_address()));
+                srv.serve_admitted_stream(counted, info, permit, conn_guard, auth_deadline)
+                    .await;
+            });
+        }
+
+        // Stop accepting new QUIC connections and let final frames (such as
+        // `server_shutdown`) linger cleanly before closing the UDP socket.
+        endpoint.set_server_config(None);
+        let shutdown_budget = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            let nanos = cfg.shutdown_timeout.as_nanos();
+            if nanos > 0 {
+                Duration::from_nanos(nanos as u64)
+            } else {
+                Duration::from_secs(30)
+            }
+        };
+        let shutdown_deadline = tokio::time::Instant::now() + shutdown_budget;
+        let min_idle = QUIC_CLOSE_LINGER + Duration::from_secs(1);
+        let drain_budget = if shutdown_budget > min_idle {
+            shutdown_budget - min_idle
+        } else {
+            shutdown_budget
+        };
+        let mut active_rx = self.active_conns_tx.subscribe();
+        let _ = tokio::time::timeout(drain_budget, active_rx.wait_for(|&n| n == 0)).await;
+        let remaining = shutdown_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let idle_budget = remaining.min(min_idle);
+        if !idle_budget.is_zero() {
+            let _ = tokio::time::timeout(idle_budget, endpoint.wait_idle()).await;
+        }
+        // `_listener_guard` closes `endpoint` and clears `lc.quic_local_addr`.
+        Ok(())
+    }
+
     /// Admits and serves an external control stream (e.g., WebSocket from
     /// `noxa-web`, or in-memory `tokio::io::duplex` stream) with identical
     /// pre-auth admission limits, auth deadline, dispatch, and shutdown tracking
@@ -581,9 +921,10 @@ impl TcpServer {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (raw_reader, writer) = tokio::io::split(stream);
-        let client = Client::new(
+        let client = Client::new_with_remote_addr_fn(
             new_client_id(),
             info.remote_addr.clone(),
+            info.remote_addr_fn.clone(),
             info.web_transport,
             info.web_origin.clone(),
             info.transport_label,
@@ -977,5 +1318,39 @@ mod tests {
         // Once authenticated, inactivity close is no longer suppressed.
         client.set_identity("alice", "Alice", 1, false);
         assert!(!inactivity_check_suppressed(&client, now));
+    }
+
+    #[test]
+    fn quic_steps_aside_for_shared_udp_port() {
+        let cases = [
+            ("defaults", ":12333", "", ":12334", "", false),
+            ("probe port", ":12333", "", "0.0.0.0:12333", "", true),
+            ("webrtc port", ":12333", "", ":12334", ":12333", true),
+            ("own quic addr", ":12333", ":12400", ":12333", "", false),
+            (
+                "ephemeral :0 never collides",
+                ":0",
+                "",
+                "0.0.0.0:0",
+                "[::]:0",
+                false,
+            ),
+            ("malformed port ignored", ":abc", "", ":abc", "", false),
+        ];
+        for (name, tcp_addr, quic_addr, udp_addr, webrtc_udp_addr, want) in cases {
+            let mut cfg = noxa_config::Config::default();
+            cfg.tcp_addr = tcp_addr.to_string();
+            cfg.quic_addr = quic_addr.to_string();
+            cfg.udp_addr = udp_addr.to_string();
+            cfg.webrtc.udp_addr = webrtc_udp_addr.to_string();
+            let srv = TcpServer::new(cfg, crate::Deps::default());
+            assert_eq!(srv.quic_port_shared(), want, "case: {name}");
+        }
+        assert_eq!(split_port(":12333"), Some("12333"));
+        assert_eq!(split_port("[::]:12333"), Some("12333"));
+        assert_eq!(split_port(":abc"), None);
+        assert_eq!(split_port("[::]:12:34"), None);
+        assert_eq!(split_port(":99999"), None);
+        assert_eq!(split_port(":+80"), None);
     }
 }

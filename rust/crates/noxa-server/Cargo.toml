@@ -40,6 +40,7 @@ noxa-netguard = { path = "../noxa-netguard" }
 noxa-netproto = { path = "../noxa-netproto" }
 noxa-olmdir = { path = "../noxa-olmdir" }
 noxa-query = { path = "../noxa-query" }
+noxa-quicconn = { path = "../noxa-quicconn" }
 noxa-recorder = { path = "../noxa-recorder" }
 noxa-rules = { path = "../noxa-rules" }
 noxa-speechnames = { path = "../noxa-speechnames" }

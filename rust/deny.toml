@@ -1,7 +1,12 @@
 # cargo-deny v2 configuration for the Rust workspace (rust/).
-# Checked against the base stack policy in rust/DECISIONS.md (ADR-012).
+# Checked against the base stack policy in rust/DECISIONS.md (ADR-012, ADR-015).
 
 [graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
 all-features = false
 
 [advisories]
@@ -35,7 +40,7 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-    { crate = "ring", use-instead = "aws-lc-rs", reason = "ADR-012 pins aws-lc-rs as the single TLS crypto provider (X25519MLKEM768)" },
+    { crate = "ring", use-instead = "aws-lc-rs", reason = "ADR-012/ADR-015 pin aws-lc-rs as the single TLS crypto provider on all native targets (X25519MLKEM768)" },
 ]
 
 [sources]

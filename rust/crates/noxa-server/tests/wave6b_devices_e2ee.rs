@@ -3779,12 +3779,7 @@ async fn finding7_passkey_login_begin_extends_preauth_deadline_for_web_transport
         let _ = srv
             .serve_external_conn(
                 server_io,
-                ExternalConnInfo {
-                    remote_addr: "127.0.0.1:45678".to_string(),
-                    web_transport: true,
-                    web_origin: "https://chat.example.com".to_string(),
-                    transport_label: "ws",
-                },
+                ExternalConnInfo::web_socket("127.0.0.1:45678", "https://chat.example.com"),
             )
             .await;
     });

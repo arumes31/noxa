@@ -1641,10 +1641,11 @@ pub fn build_role_client_info(
             .evaluate(actor_id, 0, &Capability::VIEW_REMOTE_ADDRESSES)
             .allowed
     {
-        if let Ok(addr) = target.remote_addr().parse::<SocketAddr>() {
+        let remote = target.remote_addr();
+        if let Ok(addr) = remote.parse::<SocketAddr>() {
             resp.ip = addr.ip().to_string();
             resp.port = i64::from(addr.port());
-        } else if let Some((host, port_str)) = target.remote_addr().rsplit_once(':') {
+        } else if let Some((host, port_str)) = remote.rsplit_once(':') {
             resp.ip = host.trim_matches(['[', ']']).to_string();
             resp.port = port_str.parse::<i64>().unwrap_or(0);
         }

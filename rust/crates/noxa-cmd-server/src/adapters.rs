@@ -1399,12 +1399,10 @@ impl ControlServer for WebControlAdapter {
     ) -> noxa_web::BoxFuture<'static, Result<(), String>> {
         let server = Arc::clone(&self.server);
         Box::pin(async move {
-            let info = noxa_server::ExternalConnInfo {
-                remote_addr: conn.remote_addr().to_string(),
-                web_transport: true,
-                web_origin: conn.web_origin().to_owned(),
-                transport_label: "ws",
-            };
+            let info = noxa_server::ExternalConnInfo::web_socket(
+                conn.remote_addr().to_string(),
+                conn.web_origin().to_owned(),
+            );
             let stream = bridge_ws_conn(conn, shutdown);
             server
                 .serve_external_conn(stream, info)
