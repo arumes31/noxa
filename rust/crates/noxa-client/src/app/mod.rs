@@ -1566,7 +1566,6 @@ impl App {
         portable.protection.clear();
         portable.exported_at = exported_at;
         let blob = seal_identity_backup(&portable, passphrase)?;
-        write_private_file_atomic(dest, &blob).map_err(|e| e.to_string())?;
         let _guard = self
             .identity_mu
             .lock()
@@ -1575,6 +1574,13 @@ impl App {
             .identity_manager
             .as_ref()
             .ok_or_else(|| "identity manager not configured".to_owned())?;
+        // Re-check all managed identity paths under `identity_mu` right before
+        // writing so a concurrent import/restore cannot be overwritten.
+        ensure_distinct_export_path(dest, &src)?;
+        for managed in mgr.managed_identity_paths() {
+            ensure_distinct_export_path(dest, &managed)?;
+        }
+        write_private_file_atomic(dest, &blob).map_err(|e| e.to_string())?;
         stamp_identity_exported(
             &src,
             &loaded,

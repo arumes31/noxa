@@ -580,6 +580,7 @@ pub struct ClientUiBridge {
     scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
     seen_ratchet_keys: HashMap<String, HashSet<String>>,
     ratchet_msg_lookup: HashMap<(String, String), (ChatScope, u64)>,
+    pending_ratchet_changes: HashMap<(String, String), Vec<RatchetRecord>>,
     client_id_to_uid: HashMap<String, HashMap<String, String>>,
     toast_origins: HashMap<String, (String, String)>,
     toast_origin_order: VecDeque<String>,
@@ -806,6 +807,7 @@ impl ClientUiBridge {
             scoped_messages: HashMap::new(),
             seen_ratchet_keys: HashMap::new(),
             ratchet_msg_lookup: HashMap::new(),
+            pending_ratchet_changes: HashMap::new(),
             client_id_to_uid: HashMap::new(),
             toast_origins: HashMap::new(),
             toast_origin_order: VecDeque::new(),
@@ -1179,6 +1181,8 @@ impl ClientUiBridge {
                     }
                     self.seen_ratchet_keys.remove(tab_id);
                     self.ratchet_msg_lookup.retain(|(tid, _), _| tid != tab_id);
+                    self.pending_ratchet_changes
+                        .retain(|(tid, _), _| tid != tab_id);
                     if let Some(idx) = self
                         .ui_state
                         .servers
@@ -2442,72 +2446,33 @@ impl ClientUiBridge {
                 None
             };
             let Some((scope, msg_id)) = target_lookup else {
+                // Out-of-order replay (e.g. sender clock skew where delete/edit
+                // sorts before the original chat message): retain the change
+                // until the target message is projected.
+                let queue_key = if !rec.reference_key.is_empty() {
+                    Some(rec.reference_key.clone())
+                } else if !rec.reference.is_empty() {
+                    Some(ratchet_semantic_key(&rec.sender, &rec.reference))
+                } else {
+                    None
+                };
+                if let Some(ref_key) = queue_key
+                    && (self.pending_ratchet_changes.len() < 1024
+                        || self
+                            .pending_ratchet_changes
+                            .contains_key(&(tab_id.clone(), ref_key.clone())))
+                {
+                    let list = self
+                        .pending_ratchet_changes
+                        .entry((tab_id, ref_key))
+                        .or_default();
+                    if list.len() < 64 {
+                        list.push(rec);
+                    }
+                }
                 return;
             };
-            // Verify sender ownership so only the original author can mutate
-            // their ratchet message.
-            if !rec.sender.is_empty() {
-                let sender_matches = self
-                    .scoped_messages
-                    .get(&(tab_id.clone(), scope.clone()))
-                    .and_then(|msgs| msgs.iter().find(|m| m.id == msg_id))
-                    .is_some_and(|m| m.author_uid.is_empty() || m.author_uid == rec.sender);
-                if !sender_matches {
-                    return;
-                }
-            }
-            if rec.purpose == "edit" {
-                let new_text = ratchet_body_text(&rec.body);
-                if new_text.trim().is_empty() {
-                    return;
-                }
-                if let Some(msgs) = self
-                    .scoped_messages
-                    .get_mut(&(tab_id.clone(), scope.clone()))
-                    && let Some(m) = msgs.iter_mut().find(|m| m.id == msg_id)
-                {
-                    m.text = new_text.clone();
-                    m.edited = true;
-                }
-                let srv = &mut self.ui_state.servers[target_idx];
-                if let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id) {
-                    m.text = new_text;
-                    m.edited = true;
-                }
-                if let ChatScope::Dm(ref dm_id) = scope {
-                    let preview = self
-                        .scoped_messages
-                        .get(&(tab_id, scope.clone()))
-                        .and_then(|msgs| msgs.last())
-                        .map(|m| m.text.clone())
-                        .unwrap_or_default();
-                    if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
-                        dm.last_preview = preview;
-                    }
-                }
-            } else {
-                if let Some(msgs) = self
-                    .scoped_messages
-                    .get_mut(&(tab_id.clone(), scope.clone()))
-                {
-                    msgs.retain(|m| m.id != msg_id);
-                }
-                let srv = &mut self.ui_state.servers[target_idx];
-                srv.messages.retain(|m| m.id != msg_id);
-                self.ratchet_msg_lookup
-                    .retain(|(tid, _), (_, id)| !(tid == &tab_id && *id == msg_id));
-                if let ChatScope::Dm(ref dm_id) = scope {
-                    let preview = self
-                        .scoped_messages
-                        .get(&(tab_id, scope.clone()))
-                        .and_then(|msgs| msgs.last())
-                        .map(|m| m.text.clone())
-                        .unwrap_or_default();
-                    if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
-                        dm.last_preview = preview;
-                    }
-                }
-            }
+            self.apply_ratchet_change_to_target(target_idx, &tab_id, &scope, msg_id, &rec);
             return;
         }
 
@@ -2637,6 +2602,106 @@ impl ClientUiBridge {
         }
         if is_new {
             self.sync_unread_tray();
+        }
+        // Apply any authenticated edit/delete records that arrived before this
+        // target chat message (e.g. due to clock skew during history replay).
+        let mut pending = Vec::new();
+        if !rec.key.is_empty()
+            && let Some(mut list) = self
+                .pending_ratchet_changes
+                .remove(&(tab_id.clone(), rec.key.clone()))
+        {
+            pending.append(&mut list);
+        }
+        if !rec.logical_id.is_empty() {
+            let sem = ratchet_semantic_key(&rec.sender, &rec.logical_id);
+            if let Some(mut list) = self.pending_ratchet_changes.remove(&(tab_id.clone(), sem)) {
+                pending.append(&mut list);
+            }
+            if let Some(mut list) = self
+                .pending_ratchet_changes
+                .remove(&(tab_id.clone(), rec.logical_id.clone()))
+            {
+                pending.append(&mut list);
+            }
+        }
+        let target_scope = ChatScope::Dm(dm_id);
+        for change in pending {
+            self.apply_ratchet_change_to_target(target_idx, &tab_id, &target_scope, id, &change);
+        }
+    }
+
+    fn apply_ratchet_change_to_target(
+        &mut self,
+        target_idx: usize,
+        tab_id: &str,
+        scope: &ChatScope,
+        msg_id: u64,
+        rec: &RatchetRecord,
+    ) {
+        // Verify sender ownership so only the original author can mutate
+        // their ratchet message.
+        if !rec.sender.is_empty() {
+            let sender_matches = self
+                .scoped_messages
+                .get(&(tab_id.to_owned(), scope.clone()))
+                .and_then(|msgs| msgs.iter().find(|m| m.id == msg_id))
+                .is_some_and(|m| m.author_uid.is_empty() || m.author_uid == rec.sender);
+            if !sender_matches {
+                return;
+            }
+        }
+        if rec.purpose == "edit" {
+            let new_text = ratchet_body_text(&rec.body);
+            if new_text.trim().is_empty() {
+                return;
+            }
+            if let Some(msgs) = self
+                .scoped_messages
+                .get_mut(&(tab_id.to_owned(), scope.clone()))
+                && let Some(m) = msgs.iter_mut().find(|m| m.id == msg_id)
+            {
+                m.text = new_text.clone();
+                m.edited = true;
+            }
+            let srv = &mut self.ui_state.servers[target_idx];
+            if let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id) {
+                m.text = new_text;
+                m.edited = true;
+            }
+            if let ChatScope::Dm(ref dm_id) = *scope {
+                let preview = self
+                    .scoped_messages
+                    .get(&(tab_id.to_owned(), scope.clone()))
+                    .and_then(|msgs| msgs.last())
+                    .map(|m| m.text.clone())
+                    .unwrap_or_default();
+                if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
+                    dm.last_preview = preview;
+                }
+            }
+        } else {
+            if let Some(msgs) = self
+                .scoped_messages
+                .get_mut(&(tab_id.to_owned(), scope.clone()))
+            {
+                msgs.retain(|m| m.id != msg_id);
+            }
+            let srv = &mut self.ui_state.servers[target_idx];
+            srv.messages.retain(|m| m.id != msg_id);
+            self.ratchet_msg_lookup
+                .retain(|(tid, _), (_, id)| !(tid == tab_id && *id == msg_id));
+            if let ChatScope::Dm(ref dm_id) = *scope {
+                let preview = self
+                    .scoped_messages
+                    .get(&(tab_id.to_owned(), scope.clone()))
+                    .and_then(|msgs| msgs.last())
+                    .map(|m| m.text.clone())
+                    .unwrap_or_default();
+                if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
+                    dm.last_preview = preview;
+                }
+            }
         }
     }
 
@@ -5319,6 +5384,8 @@ impl ClientUiBridge {
             .retain(|(tid, _), _| tid != &removed.tab_id);
         self.seen_ratchet_keys.remove(&removed.tab_id);
         self.ratchet_msg_lookup
+            .retain(|(tid, _), _| tid != &removed.tab_id);
+        self.pending_ratchet_changes
             .retain(|(tid, _), _| tid != &removed.tab_id);
         self.client_id_to_uid.remove(&removed.tab_id);
         self.role_policy_revision.remove(&removed.tab_id);

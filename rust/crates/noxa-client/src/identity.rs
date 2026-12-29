@@ -775,11 +775,14 @@ fn same_resolved_path(a: &Path, b: &Path) -> bool {
 /// Rejects export destinations that resolve to a protected identity file,
 /// contain parent-directory (`..`) traversal, or cannot be resolved cleanly.
 pub fn ensure_distinct_export_path(dest: &Path, src: &Path) -> Result<(), String> {
-    if dest == src {
+    let cleaned_src = clean_path(src);
+    if dest == src || dest == cleaned_src {
         return Err("refusing to overwrite managed identity file with export backup".to_owned());
     }
     let resolved_dest = resolve_export_path(dest)?;
-    let resolved_src = resolve_export_path(src)?;
+    // Apply `clean_path` to `src` before resolving so symlink + `..` roots
+    // match `read_identity_at`'s normalization identically.
+    let resolved_src = resolve_export_path(&cleaned_src)?;
     if same_resolved_path(&resolved_dest, &resolved_src) {
         return Err("refusing to overwrite managed identity file with export backup".to_owned());
     }
