@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -305,8 +305,7 @@ type ConnectionStateHandler = Arc<dyn Fn(PeerConnectionState) + Send + Sync>;
 struct SharedMetrics {
     video_ssrc: u32,
     rtx_ssrc: u32,
-    min_bitrate: AtomicI64,
-    max_bitrate: AtomicI64,
+    bitrate_bounds: Mutex<(i64, i64)>,
     packets_sent: AtomicU64,
     bytes_sent: AtomicU64,
     retransmitted_packets: AtomicU64,
@@ -322,11 +321,11 @@ struct SharedMetrics {
 
 impl SharedMetrics {
     fn new(video_ssrc: u32, rtx_ssrc: u32, min_bitrate: i64, max_bitrate: i64) -> Self {
+        let min_b = min_bitrate.min(max_bitrate);
         Self {
             video_ssrc,
             rtx_ssrc,
-            min_bitrate: AtomicI64::new(min_bitrate),
-            max_bitrate: AtomicI64::new(max_bitrate),
+            bitrate_bounds: Mutex::new((min_b, max_bitrate)),
             packets_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             retransmitted_packets: AtomicU64::new(0),
@@ -342,15 +341,52 @@ impl SharedMetrics {
     }
 
     fn set_bitrate_bounds(&self, min_bitrate: i64, max_bitrate: i64) {
-        self.min_bitrate.store(min_bitrate, Ordering::Release);
-        self.max_bitrate.store(max_bitrate, Ordering::Release);
+        let min_b = min_bitrate.min(max_bitrate);
+        *self
+            .bitrate_bounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (min_b, max_bitrate);
+    }
+
+    fn bitrate_bounds(&self) -> (i64, i64) {
+        *self
+            .bitrate_bounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn update_remb(&self, bps: i64, now: Instant) {
-        let min = self.min_bitrate.load(Ordering::Acquire);
-        let max = self.max_bitrate.load(Ordering::Acquire);
+        let (min, max) = self.bitrate_bounds();
         let clamped = bps.clamp(min, max);
         *self.remb_state.lock().unwrap_or_else(|e| e.into_inner()) = Some((clamped, now));
+    }
+
+    fn expire_remb_if_needed(&self, gcc_bps: i64, now: Instant) {
+        let expired_remb = {
+            let mut guard = self.remb_state.lock().unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some((bps, updated_at))
+                    if now.saturating_duration_since(updated_at) >= REMB_EXPIRY =>
+                {
+                    *guard = None;
+                    Some(bps)
+                }
+                _ => None,
+            }
+        };
+        if let Some(old_remb) = expired_remb {
+            let (min, max) = self.bitrate_bounds();
+            let old_eff = if old_remb > 0 {
+                gcc_bps.min(old_remb)
+            } else {
+                gcc_bps
+            }
+            .clamp(min, max);
+            let new_eff = gcc_bps.clamp(min, max);
+            if new_eff != old_eff {
+                self.queue_estimate(new_eff);
+            }
+        }
     }
 
     fn effective_bitrate_at(&self, gcc_bps: i64, now: Instant) -> i64 {
@@ -369,8 +405,7 @@ impl SharedMetrics {
                 None => 0,
             }
         };
-        let min = self.min_bitrate.load(Ordering::Acquire);
-        let max = self.max_bitrate.load(Ordering::Acquire);
+        let (min, max) = self.bitrate_bounds();
         let raw = if remb > 0 { gcc_bps.min(remb) } else { gcc_bps };
         raw.clamp(min, max)
     }
@@ -846,6 +881,12 @@ impl TransportInner {
                 let _ = st.pc.handle_timeout(now);
             }
         }
+        let gcc_bps = self
+            .bwe
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_target_bitrate();
+        self.metrics.expire_remb_if_needed(gcc_bps, now);
         self.pump_events_and_flush();
     }
 
@@ -1866,7 +1907,9 @@ mod tests {
             metrics.effective_bitrate_at(6_000_000, t0 + Duration::from_secs(7)),
             1_200_000
         );
-        // After REMB_EXPIRY (8s), stale REMB expires and GCC target resumes.
+        // After REMB_EXPIRY (8s), periodic expiry restores GCC target and queues an estimate notification.
+        metrics.expire_remb_if_needed(6_000_000, t0 + REMB_EXPIRY);
+        assert_eq!(metrics.drain_estimates(), vec![6_000_000]);
         assert_eq!(
             metrics.effective_bitrate_at(6_000_000, t0 + REMB_EXPIRY),
             6_000_000

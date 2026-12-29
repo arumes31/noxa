@@ -536,13 +536,12 @@ pub async fn run(
     options: Options,
     progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
 ) -> Result<BenchmarkResult, Error> {
-    let factory = RtcMediaPeerFactory::for_address(&options.address);
-    run_with_peer(
+    run_with_optional_peer(
         options,
         progress,
         Duration::from_secs(20),
         Duration::from_secs(2),
-        &factory,
+        None,
     )
     .await
 }
@@ -556,24 +555,20 @@ pub async fn run_with_peer(
     drain: Duration,
     peer_factory: &dyn MediaPeerFactory,
 ) -> Result<BenchmarkResult, Error> {
+    run_with_optional_peer(options, progress, duration, drain, Some(peer_factory)).await
+}
+
+async fn run_with_optional_peer(
+    options: Options,
+    progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    duration: Duration,
+    drain: Duration,
+    peer_factory: Option<&dyn MediaPeerFactory>,
+) -> Result<BenchmarkResult, Error> {
     let tls_cfg = trusted_tls_config(&options.fingerprint)?;
-    // Resolve binary version off the async worker thread and outside the
-    // network handshake deadline (unstamped debug test binaries hash the
-    // executable once into OnceLock).
-    let client_version = tokio::task::spawn_blocking(noxa_version::short)
-        .await
-        .unwrap_or_else(|_| noxa_version::DEFAULT_VERSION.to_owned());
     tokio::time::timeout(
         Duration::from_secs(45),
-        run_inner(
-            options,
-            tls_cfg,
-            client_version,
-            progress,
-            duration,
-            drain,
-            peer_factory,
-        ),
+        run_inner(options, tls_cfg, progress, duration, drain, peer_factory),
     )
     .await
     .map_err(|_| Error::Message("context deadline exceeded".into()))?
@@ -582,11 +577,10 @@ pub async fn run_with_peer(
 async fn run_inner(
     options: Options,
     tls_cfg: rustls::ClientConfig,
-    client_version: String,
     progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
     duration: Duration,
     drain: Duration,
-    peer_factory: &dyn MediaPeerFactory,
+    peer_factory: Option<&dyn MediaPeerFactory>,
 ) -> Result<BenchmarkResult, Error> {
     let report = |phase: &str, seconds: i64| {
         if let Some(cb) = &progress {
@@ -598,10 +592,17 @@ async fn run_inner(
     };
     report("connecting", 0);
 
+    // Resolve binary version off the async worker thread while still bounded
+    // by the overall 45-second benchmark timeout.
+    let client_version = tokio::task::spawn_blocking(noxa_version::short)
+        .await
+        .unwrap_or_else(|_| noxa_version::DEFAULT_VERSION.to_owned());
+
     let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&options.address))
         .await
         .map_err(|_| Error::Message("benchmark connection failed: timeout".into()))?
         .map_err(|e| Error::Message(format!("benchmark connection failed: {e}")))?;
+    let resolved_peer_addr = tcp.peer_addr().ok();
 
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name = server_name_for_address(&options.address);
@@ -641,7 +642,18 @@ async fn run_inner(
     let ice_servers = bounded_ice_servers(&raw_ice);
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let peer = peer_factory
+    let default_factory;
+    let factory: &dyn MediaPeerFactory = match peer_factory {
+        Some(f) => f,
+        None => {
+            let target = resolved_peer_addr
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| options.address.clone());
+            default_factory = RtcMediaPeerFactory::for_address(&target);
+            &default_factory
+        }
+    };
+    let peer = factory
         .create_peer(ice_servers, event_tx)
         .await
         .map_err(Error::Message)?;
