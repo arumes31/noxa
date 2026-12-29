@@ -88,5 +88,9 @@ config.yaml
 output/
 .jules/
 
-# Local Rust rebuild cache; the committed core.wasm is the shipped asset.
+# Local Rust rebuild caches and verification-only fixtures; the committed
+# core.wasm is the shipped asset, and the server build only uses rust/crates/.
 internal/e2ee/ratchet/rust/target/
+rust/target/
+rust/*-rs/
+rust/golden/
