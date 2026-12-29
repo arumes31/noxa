@@ -707,10 +707,11 @@ mod win32_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateIconFromResourceEx, DestroyIcon, EnumWindows, FlashWindow, GW_OWNER, GWL_EXSTYLE,
-        GWL_STYLE, GetClassNameW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowTextW,
-        GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, IsWindow, IsWindowVisible,
-        LWA_ALPHA, PostMessageW, SM_CXICON, SM_CXSMICON, SetLayeredWindowAttributes,
-        SetWindowLongW, WM_SETICON, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        GWL_STYLE, GetClassNameW, GetSystemMetrics, GetWindow, GetWindowLongW,
+        GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, InternalGetWindowText, IsWindow,
+        IsWindowVisible, LWA_ALPHA, PostMessageW, SM_CXICON, SM_CXSMICON,
+        SetLayeredWindowAttributes, SetWindowLongW, WM_SETICON, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        WS_OVERLAPPEDWINDOW,
     };
 
     use super::{is_excluded_window_class, is_overlay_hwnd, to_wide_nul};
@@ -1138,11 +1139,15 @@ mod win32_impl {
 
         // Hidden fallback: only accept windows matching the `"noXa"` title or
         // `WS_OVERLAPPEDWINDOW`, and keep enumerating in case a visible window exists.
+        // Use `InternalGetWindowText` (kernel-buffer read without cross-thread
+        // `SendMessageW(WM_GETTEXT)`) to avoid AB-BA deadlocks with `TrayController::inner`.
         if search.hidden_named.is_null() {
             let mut title_buf = [0u16; 128];
-            // SAFETY: `GetWindowTextW` writes up to `title_buf.len()` UTF-16 code units.
-            let title_len =
-                unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+            // SAFETY: `InternalGetWindowText` writes up to `title_buf.len()` UTF-16 code units
+            // directly from kernel state without dispatching messages to the owning thread.
+            let title_len = unsafe {
+                InternalGetWindowText(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32)
+            };
             if title_len > 0 {
                 let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
                 if title.to_ascii_lowercase().contains("noxa") {

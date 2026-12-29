@@ -155,9 +155,11 @@ impl TrayBackend for Win32TrayBackend {
 
 #[cfg(target_os = "windows")]
 mod win32_impl {
+    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::mem;
     use std::ptr;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, Once, mpsc};
     use std::thread::JoinHandle;
@@ -202,7 +204,10 @@ mod win32_impl {
         SetTitle(String),
         SetTooltip(String),
         UpdateMenu(TrayMenuState),
+        ReaddIcon,
     }
+
+    type TrayStateHandle = Rc<RefCell<TrayWindowState>>;
 
     pub(super) struct TrayThreadHandle {
         hwnd: usize,
@@ -288,68 +293,6 @@ mod win32_impl {
             }
         }
 
-        #[allow(unsafe_code)]
-        fn init_icon(&mut self) {
-            self.hicon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
-            let nid = self.build_nid(NIF_MESSAGE | NIF_TIP | NIF_ICON);
-            // SAFETY: `nid` is fully initialized with `cbSize = size_of::<NOTIFYICONDATAW>()`.
-            let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-            self.icon_added = ok != 0;
-        }
-
-        #[allow(unsafe_code)]
-        fn readd_icon_after_taskbar_restart(&mut self) {
-            self.icon_added = false;
-            if self.hicon.is_null() {
-                self.hicon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
-            }
-            let nid = self.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
-            // SAFETY: `nid` is fully initialized with `cbSize = size_of::<NOTIFYICONDATAW>()`.
-            let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-            self.icon_added = ok != 0;
-        }
-
-        #[allow(unsafe_code)]
-        fn apply_icon(&mut self, bytes: &[u8]) {
-            let new_icon = create_hicon_from_bytes(bytes);
-            if new_icon.is_null() {
-                return;
-            }
-            let old_icon = self.hicon;
-            self.hicon = new_icon;
-            let (msg, flags) = if self.icon_added {
-                (NIM_MODIFY, NIF_ICON)
-            } else {
-                (NIM_ADD, NIF_MESSAGE | NIF_ICON | NIF_TIP)
-            };
-            let nid = self.build_nid(flags);
-            // SAFETY: `nid` is valid and `self.hicon` is a live HICON.
-            let ok = unsafe { Shell_NotifyIconW(msg, &nid) };
-            if ok != 0 {
-                self.icon_added = true;
-            }
-            if !old_icon.is_null() {
-                // SAFETY: `old_icon` was created by `CreateIconFromResourceEx`
-                // and has been replaced by `new_icon`.
-                unsafe {
-                    DestroyIcon(old_icon);
-                }
-            }
-        }
-
-        #[allow(unsafe_code)]
-        fn apply_tooltip(&mut self, tooltip: String) {
-            self.tooltip = tooltip;
-            if !self.icon_added {
-                return;
-            }
-            let nid = self.build_nid(NIF_TIP);
-            // SAFETY: `nid` is valid and initialized.
-            unsafe {
-                Shell_NotifyIconW(NIM_MODIFY, &nid);
-            }
-        }
-
         fn build_nid(&self, flags: u32) -> NOTIFYICONDATAW {
             // SAFETY: `NOTIFYICONDATAW` is a plain C ABI struct where all-zeros
             // is a valid initial representation before setting `cbSize`.
@@ -366,72 +309,215 @@ mod win32_impl {
             nid.szTip[..copy_len].copy_from_slice(&encoded[..copy_len]);
             nid
         }
+    }
 
-        fn drain_commands(&mut self) {
-            let cmds: Vec<TrayCommand> = {
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.drain(..).collect()
+    #[allow(unsafe_code)]
+    fn init_tray_icon(state: &TrayStateHandle) {
+        let new_icon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
+        let nid = {
+            let mut st = state.borrow_mut();
+            st.hicon = new_icon;
+            st.build_nid(NIF_MESSAGE | NIF_TIP | NIF_ICON)
+        };
+        // SAFETY: `nid` is initialized and no `RefCell` borrow is held across
+        // `Shell_NotifyIconW`, preventing re-entrant aliasing if Win32 dispatches
+        // synchronous cross-thread messages (e.g. `TaskbarCreated`).
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+        if let Ok(mut st) = state.try_borrow_mut()
+            && st.alive.load(Ordering::Acquire)
+        {
+            st.icon_added = ok != 0;
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn drain_tray_commands(state: &TrayStateHandle) {
+        let cmds: Vec<TrayCommand> = {
+            let Ok(st) = state.try_borrow() else {
+                return;
             };
-            for cmd in cmds {
-                match cmd {
-                    TrayCommand::SetIcon(bytes) => self.apply_icon(&bytes),
-                    TrayCommand::SetTitle(title) => {
-                        if self.tooltip.is_empty() {
-                            self.apply_tooltip(title);
+            if !st.alive.load(Ordering::Acquire) {
+                return;
+            }
+            let mut q = st.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        };
+        for cmd in cmds {
+            let is_alive = state
+                .try_borrow()
+                .is_ok_and(|st| st.alive.load(Ordering::Acquire));
+            if !is_alive {
+                return;
+            }
+            match cmd {
+                TrayCommand::SetIcon(bytes) => {
+                    let new_icon = create_hicon_from_bytes(&bytes);
+                    if new_icon.is_null() {
+                        continue;
+                    }
+                    let prepared = {
+                        let Ok(mut st) = state.try_borrow_mut() else {
+                            // SAFETY: Clean up unused icon handle.
+                            unsafe {
+                                DestroyIcon(new_icon);
+                            }
+                            continue;
+                        };
+                        if !st.alive.load(Ordering::Acquire) {
+                            drop(st);
+                            // SAFETY: Clean up unused icon handle after close.
+                            unsafe {
+                                DestroyIcon(new_icon);
+                            }
+                            return;
+                        }
+                        let old_icon = st.hicon;
+                        st.hicon = new_icon;
+                        let (msg, flags) = if st.icon_added {
+                            (NIM_MODIFY, NIF_ICON)
+                        } else {
+                            (NIM_ADD, NIF_MESSAGE | NIF_ICON | NIF_TIP)
+                        };
+                        let nid = st.build_nid(flags);
+                        (old_icon, msg, nid)
+                    };
+                    let (old_icon, msg, nid) = prepared;
+                    // SAFETY: No `RefCell` borrow is held across `Shell_NotifyIconW`.
+                    let ok = unsafe { Shell_NotifyIconW(msg, &nid) };
+                    if ok != 0
+                        && let Ok(mut st) = state.try_borrow_mut()
+                        && st.alive.load(Ordering::Acquire)
+                    {
+                        st.icon_added = true;
+                    }
+                    if !old_icon.is_null() {
+                        // SAFETY: `old_icon` was replaced by `new_icon`.
+                        unsafe {
+                            DestroyIcon(old_icon);
                         }
                     }
-                    TrayCommand::SetTooltip(tip) => self.apply_tooltip(tip),
-                    TrayCommand::UpdateMenu(menu) => self.menu = menu,
+                }
+                TrayCommand::SetTitle(title) => {
+                    let nid = {
+                        let Ok(mut st) = state.try_borrow_mut() else {
+                            continue;
+                        };
+                        if !st.tooltip.is_empty() {
+                            None
+                        } else {
+                            st.tooltip = title;
+                            st.icon_added.then(|| st.build_nid(NIF_TIP))
+                        }
+                    };
+                    if let Some(nid) = nid {
+                        // SAFETY: No `RefCell` borrow is held across `Shell_NotifyIconW`.
+                        unsafe {
+                            Shell_NotifyIconW(NIM_MODIFY, &nid);
+                        }
+                    }
+                }
+                TrayCommand::SetTooltip(tip) => {
+                    let nid = {
+                        let Ok(mut st) = state.try_borrow_mut() else {
+                            continue;
+                        };
+                        st.tooltip = tip;
+                        st.icon_added.then(|| st.build_nid(NIF_TIP))
+                    };
+                    if let Some(nid) = nid {
+                        // SAFETY: No `RefCell` borrow is held across `Shell_NotifyIconW`.
+                        unsafe {
+                            Shell_NotifyIconW(NIM_MODIFY, &nid);
+                        }
+                    }
+                }
+                TrayCommand::UpdateMenu(menu) => {
+                    if let Ok(mut st) = state.try_borrow_mut() {
+                        st.menu = menu;
+                    }
+                }
+                TrayCommand::ReaddIcon => {
+                    let nid = {
+                        let Ok(mut st) = state.try_borrow_mut() else {
+                            continue;
+                        };
+                        if !st.alive.load(Ordering::Acquire) {
+                            return;
+                        }
+                        st.icon_added = false;
+                        if st.hicon.is_null() {
+                            st.hicon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
+                        }
+                        st.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
+                    };
+                    // SAFETY: No `RefCell` borrow is held across `Shell_NotifyIconW`.
+                    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+                    if let Ok(mut st) = state.try_borrow_mut()
+                        && st.alive.load(Ordering::Acquire)
+                    {
+                        st.icon_added = ok != 0;
+                    }
                 }
             }
         }
+    }
 
-        fn mark_dead_and_cleanup(&mut self) {
+    #[allow(unsafe_code)]
+    fn mark_dead_and_cleanup(state: &TrayStateHandle) {
+        let (delete_nid, old_icon) = {
+            let Ok(mut st) = state.try_borrow_mut() else {
+                return;
+            };
             {
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                self.alive.store(false, Ordering::Release);
+                let mut q = st.queue.lock().unwrap_or_else(|e| e.into_inner());
+                st.alive.store(false, Ordering::Release);
                 q.clear();
             }
-            self.cleanup();
+            let delete_nid = if st.icon_added {
+                st.icon_added = false;
+                Some(st.build_nid(0))
+            } else {
+                None
+            };
+            let old_icon = st.hicon;
+            st.hicon = ptr::null_mut();
+            (delete_nid, old_icon)
+        };
+        if let Some(nid) = delete_nid {
+            // SAFETY: No `RefCell` borrow is held across `Shell_NotifyIconW(NIM_DELETE)`.
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
         }
+        if !old_icon.is_null() {
+            // SAFETY: `old_icon` was taken out of `TrayWindowState`.
+            unsafe {
+                DestroyIcon(old_icon);
+            }
+        }
+    }
 
-        #[allow(unsafe_code)]
-        fn cleanup(&mut self) {
-            if self.icon_added {
-                let nid = self.build_nid(0);
-                // SAFETY: `nid` identifies the active notification icon owned by `self.hwnd`.
-                unsafe {
-                    Shell_NotifyIconW(NIM_DELETE, &nid);
-                }
-                self.icon_added = false;
-            }
-            if !self.hicon.is_null() {
-                // SAFETY: `self.hicon` was created by `CreateIconFromResourceEx`.
-                unsafe {
-                    DestroyIcon(self.hicon);
-                }
-                self.hicon = ptr::null_mut();
-            }
+    #[allow(unsafe_code)]
+    fn clone_state_handle(hwnd: HWND) -> Option<TrayStateHandle> {
+        // SAFETY: `GWLP_USERDATA` stores a `Box<TrayStateHandle>` owned by this
+        // thread until `WM_DESTROY` reclaims it. Cloning the `Rc` keeps the
+        // state alive even if `WM_DESTROY` runs re-entrantly during Win32 calls.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayStateHandle;
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { Rc::clone(&*ptr) })
         }
     }
 
     struct MenuOpenResetGuard {
-        hwnd: HWND,
+        state: TrayStateHandle,
     }
 
     impl Drop for MenuOpenResetGuard {
-        #[allow(unsafe_code)]
         fn drop(&mut self) {
-            // SAFETY: Re-read `GWLP_USERDATA` rather than reusing an old pointer
-            // because `WM_DESTROY` may have freed `TrayWindowState` while
-            // `TrackPopupMenuEx` ran its nested message loop.
-            unsafe {
-                if IsWindow(self.hwnd) != 0 {
-                    let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut TrayWindowState;
-                    if !ptr.is_null() {
-                        (*ptr).menu_open = false;
-                    }
-                }
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.menu_open = false;
             }
         }
     }
@@ -534,46 +620,41 @@ mod win32_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = std::panic::catch_unwind(|| {
-            // SAFETY: `GetWindowLongPtrW` reads the `TrayWindowState` pointer
-            // stored during `spawn_tray_thread` on this same OS thread.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayWindowState;
             match msg {
                 WM_NCCREATE => 1,
                 WM_TRAY_COMMAND => {
-                    if !ptr.is_null() {
-                        // SAFETY: `ptr` is exclusively owned by this window thread
-                        // until `WM_DESTROY` frees it.
-                        unsafe { (*ptr).drain_commands() };
+                    if let Some(state) = clone_state_handle(hwnd) {
+                        drain_tray_commands(&state);
                     }
                     0
                 }
                 WM_TRAY_CALLBACK => {
                     let event = (lparam as u32) & 0xFFFF;
-                    if !ptr.is_null() {
+                    if let Some(state) = clone_state_handle(hwnd) {
                         match event {
                             WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                                // SAFETY: Clone callback Arc and drop all references to
-                                // `*ptr` BEFORE invoking `show_window` to prevent re-entrant
-                                // aliasing or UAF.
-                                let show_window =
-                                    unsafe { Arc::clone(&(*ptr).callbacks.show_window) };
-                                show_window();
+                                let show_window = state
+                                    .try_borrow()
+                                    .ok()
+                                    .map(|st| Arc::clone(&st.callbacks.show_window));
+                                if let Some(cb) = show_window {
+                                    cb();
+                                }
                             }
                             WM_RBUTTONUP | WM_CONTEXTMENU => {
-                                // SAFETY: Guard re-entry and clone `(menu, callbacks)`, then
-                                // drop all references to `*ptr` BEFORE `TrackPopupMenuEx`.
-                                let menu_ctx = unsafe {
-                                    let st = &mut *ptr;
-                                    if st.menu_open {
+                                let menu_ctx = state.try_borrow_mut().ok().and_then(|mut st| {
+                                    if st.menu_open || !st.alive.load(Ordering::Acquire) {
                                         None
                                     } else {
                                         st.menu_open = true;
                                         Some((st.menu.clone(), st.callbacks.clone()))
                                     }
-                                };
+                                });
                                 if let Some((menu, callbacks)) = menu_ctx {
                                     let selected = {
-                                        let _reset = MenuOpenResetGuard { hwnd };
+                                        let _reset = MenuOpenResetGuard {
+                                            state: Rc::clone(&state),
+                                        };
                                         show_context_menu_popup(hwnd, &menu)
                                     };
                                     dispatch_context_menu_selection(selected, &callbacks);
@@ -585,10 +666,8 @@ mod win32_impl {
                     0
                 }
                 WM_CLOSE => {
-                    if !ptr.is_null() {
-                        // SAFETY: Clear `alive` under `queue` lock and clean up tray icon
-                        // before `DestroyWindow` so senders never post to a recycled HWND.
-                        unsafe { (*ptr).mark_dead_and_cleanup() };
+                    if let Some(state) = clone_state_handle(hwnd) {
+                        mark_dead_and_cleanup(&state);
                     }
                     // SAFETY: Destroys this tray window, triggering `WM_DESTROY`.
                     unsafe {
@@ -597,14 +676,18 @@ mod win32_impl {
                     0
                 }
                 WM_DESTROY => {
+                    // SAFETY: Take back ownership of the boxed `TrayStateHandle`
+                    // exactly once and clear `GWLP_USERDATA`. Any active stack
+                    // frame holding a cloned `Rc` keeps `TrayWindowState` alive
+                    // safely until it unwinds.
+                    let ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayStateHandle;
                     if !ptr.is_null() {
-                        // SAFETY: Take back ownership of the boxed `TrayWindowState`
-                        // exactly once and clear `GWLP_USERDATA`.
                         unsafe {
                             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                            let mut state = Box::from_raw(ptr);
-                            state.mark_dead_and_cleanup();
                         }
+                        let state = unsafe { Box::from_raw(ptr) };
+                        mark_dead_and_cleanup(&state);
                     }
                     // SAFETY: Ends the tray thread's `GetMessageW` loop.
                     unsafe {
@@ -613,12 +696,26 @@ mod win32_impl {
                     0
                 }
                 _ => {
-                    if !ptr.is_null() {
-                        // SAFETY: Read `taskbar_created_msg` on the owning thread.
-                        let tb_msg = unsafe { (*ptr).taskbar_created_msg };
-                        if tb_msg != 0 && msg == tb_msg {
-                            // SAFETY: Re-add complete tray icon state after Explorer restart.
-                            unsafe { (*ptr).readd_icon_after_taskbar_restart() };
+                    if let Some(state) = clone_state_handle(hwnd) {
+                        let readd_ctx = state.try_borrow().ok().and_then(|st| {
+                            if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+                                Some((Arc::clone(&st.alive), Arc::clone(&st.queue)))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((alive, queue)) = readd_ctx {
+                            // Defer `Shell_NotifyIconW(NIM_ADD)` out of the
+                            // synchronous `TaskbarCreated` broadcast via
+                            // `PostMessageW` so re-entrancy is impossible.
+                            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            if alive.load(Ordering::Acquire) {
+                                q.push_back(TrayCommand::ReaddIcon);
+                                // SAFETY: `alive` is true under `queue` lock.
+                                unsafe {
+                                    PostMessageW(hwnd, WM_TRAY_COMMAND, 0, 0);
+                                }
+                            }
                             return 0;
                         }
                     }
@@ -715,19 +812,20 @@ mod win32_impl {
                     return;
                 }
 
-                let mut state = Box::new(TrayWindowState::new(
+                let state: TrayStateHandle = Rc::new(RefCell::new(TrayWindowState::new(
                     hwnd,
                     callbacks,
                     Arc::clone(&alive_for_thread),
                     Arc::clone(&queue_for_thread),
                     taskbar_created_msg,
-                ));
-                state.init_icon();
-                let state_ptr = Box::into_raw(state);
+                )));
+                let state_ptr = Box::into_raw(Box::new(Rc::clone(&state)));
                 // SAFETY: Store `state_ptr` on this thread's HWND; `WM_DESTROY` reclaims it.
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
                 }
+                init_tray_icon(&state);
+                drop(state);
 
                 let _ = ready_tx.send(Ok(hwnd as usize));
 
@@ -751,18 +849,18 @@ mod win32_impl {
                     q.clear();
                 }
                 // SAFETY: On this owning thread, destroy `hwnd` if still alive and
-                // reclaim any remaining boxed `TrayWindowState` without leaking.
+                // reclaim any remaining boxed `TrayStateHandle` without leaking.
                 unsafe {
                     if IsWindow(hwnd) != 0 {
                         DestroyWindow(hwnd);
                     }
                     if IsWindow(hwnd) != 0 {
                         let remaining =
-                            GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWindowState;
+                            GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayStateHandle;
                         if !remaining.is_null() {
                             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                            let mut st = Box::from_raw(remaining);
-                            st.mark_dead_and_cleanup();
+                            let st = Box::from_raw(remaining);
+                            mark_dead_and_cleanup(&st);
                         }
                     }
                 }
