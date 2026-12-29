@@ -2,7 +2,7 @@
 //! backend for [`crate::MediaPeer`] and [`crate::MediaPeerFactory`].
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -53,6 +53,7 @@ pub const BENCHMARK_STREAM_ID: &str = "synthetic-self-echo";
 const OPUS_PAYLOAD_TYPE: u8 = 111;
 const AUDIO_LEVEL_URI: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 const UDP_RECV_BUF_SIZE: usize = 16_384;
+const TIMEOUT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 static NEXT_BENCH_SSRC: AtomicU32 = AtomicU32::new(0x4245_0001);
 
@@ -78,9 +79,12 @@ pub struct LocalCandidate {
 pub struct RtcMediaPeerConfig {
     /// Local UDP socket bind address (defaults to `0.0.0.0:0`).
     pub bind_addr: SocketAddr,
-    /// Whether to include `127.0.0.1` as a host ICE candidate when bound to an
-    /// unspecified address.
+    /// Whether to include loopback (`127.0.0.1` / `::1`) as a host ICE
+    /// candidate when bound to an unspecified address.
     pub include_loopback: bool,
+    /// Optional target destination used to probe the outbound local interface
+    /// when `bind_addr` is unspecified.
+    pub probe_target: Option<SocketAddr>,
 }
 
 impl Default for RtcMediaPeerConfig {
@@ -88,6 +92,7 @@ impl Default for RtcMediaPeerConfig {
         Self {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             include_loopback: false,
+            probe_target: None,
         }
     }
 }
@@ -99,21 +104,49 @@ impl RtcMediaPeerConfig {
         Self {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             include_loopback: true,
+            probe_target: None,
         }
     }
 
-    /// Chooses loopback configuration automatically when dialing a loopback
-    /// target address (e.g. `127.0.0.1:...` or `localhost:...`).
+    /// Chooses bind address family and loopback configuration automatically
+    /// from the dialed target `address` (preserving IPv6 for `[::1]:...` and
+    /// IPv6 literals).
     #[must_use]
     pub fn for_target_address(address: &str) -> Self {
+        let parsed_sock = address.parse::<SocketAddr>().ok();
         let host = if let Some(rest) = address.strip_prefix('[') {
             rest.split(']').next().unwrap_or("")
-        } else {
+        } else if address.matches(':').count() == 1 {
             address.rsplit_once(':').map_or(address, |(h, _)| h)
+        } else {
+            address
         };
-        let is_loopback = host.eq_ignore_ascii_case("localhost")
-            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        if is_loopback {
+        let host_no_zone = host.split('%').next().unwrap_or(host);
+        if let Ok(ip) = host_no_zone.parse::<IpAddr>() {
+            return match ip {
+                IpAddr::V6(v6) if v6.is_loopback() => Self {
+                    bind_addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+                    include_loopback: true,
+                    probe_target: parsed_sock,
+                },
+                IpAddr::V6(_) => Self {
+                    bind_addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                    include_loopback: false,
+                    probe_target: parsed_sock,
+                },
+                IpAddr::V4(v4) if v4.is_loopback() => Self {
+                    bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    include_loopback: true,
+                    probe_target: parsed_sock,
+                },
+                IpAddr::V4(_) => Self {
+                    bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                    include_loopback: false,
+                    probe_target: parsed_sock,
+                },
+            };
+        }
+        if host_no_zone.eq_ignore_ascii_case("localhost") {
             Self::loopback()
         } else {
             Self::default()
@@ -192,29 +225,86 @@ fn format_host_candidate(address: IpAddr, port: u16) -> Result<String, String> {
     Ok(json.candidate)
 }
 
-fn discover_local_addrs(bind_addr: SocketAddr, include_loopback: bool) -> Vec<SocketAddr> {
+fn discover_local_addrs(
+    bind_addr: SocketAddr,
+    include_loopback: bool,
+    probe_target: Option<SocketAddr>,
+) -> Vec<SocketAddr> {
     let port = bind_addr.port();
     if !bind_addr.ip().is_unspecified() {
         return vec![bind_addr];
     }
+    let (probe_bind, probe_dest, loopback_ip) = match bind_addr {
+        SocketAddr::V4(_) => {
+            let dest = match probe_target {
+                Some(SocketAddr::V4(dst)) if !dst.ip().is_unspecified() => SocketAddr::V4(dst),
+                _ => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 80)),
+            };
+            (
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                dest,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+        }
+        SocketAddr::V6(_) => {
+            let dest = match probe_target {
+                Some(SocketAddr::V6(dst)) if !dst.ip().is_unspecified() => SocketAddr::V6(dst),
+                _ => SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+                    80,
+                    0,
+                    0,
+                )),
+            };
+            (
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                dest,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            )
+        }
+    };
+
     let mut ips: Vec<IpAddr> = Vec::new();
-    if let Ok(probe) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-        && probe.connect("192.0.2.1:80").is_ok()
+    if let Ok(probe) = UdpSocket::bind(probe_bind)
+        && probe.connect(probe_dest).is_ok()
         && let Ok(local) = probe.local_addr()
         && !local.ip().is_unspecified()
         && (!local.ip().is_loopback() || include_loopback)
     {
         ips.push(local.ip());
     }
-    if include_loopback || ips.is_empty() {
-        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        if !ips.contains(&lo) {
-            ips.push(lo);
-        }
+    if include_loopback && !ips.contains(&loopback_ip) {
+        ips.push(loopback_ip);
     }
     ips.into_iter()
         .map(|ip| SocketAddr::new(ip, port))
         .collect()
+}
+
+fn sanitize_ice_servers(servers: Vec<IceServer>) -> Vec<RTCIceServer> {
+    let mut out = Vec::new();
+    for s in servers {
+        let valid_urls: Vec<String> = s
+            .urls
+            .into_iter()
+            .filter(|u| {
+                let probe = RTCIceServer {
+                    urls: vec![u.clone()],
+                    username: s.username.clone(),
+                    credential: s.credential.clone(),
+                };
+                probe.urls().is_ok()
+            })
+            .collect();
+        if !valid_urls.is_empty() {
+            out.push(RTCIceServer {
+                urls: valid_urls,
+                username: s.username,
+                credential: s.credential,
+            });
+        }
+    }
+    out
 }
 
 fn generate_ephemeral_certificate() -> Result<RTCCertificate, String> {
@@ -366,12 +456,22 @@ impl PeerInner {
         if candidates.is_empty() {
             return;
         }
-        {
+        let fresh: Vec<LocalCandidate> = {
             let mut stored = self
                 .local_candidates
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            stored.extend(candidates.iter().cloned());
+            let mut added = Vec::new();
+            for c in candidates {
+                if !stored.contains(&c) {
+                    stored.push(c.clone());
+                    added.push(c);
+                }
+            }
+            added
+        };
+        if fresh.is_empty() {
+            return;
         }
         let cb = self
             .on_local_candidate
@@ -379,7 +479,7 @@ impl PeerInner {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(cb) = cb {
-            for c in candidates {
+            for c in fresh {
                 cb(c);
             }
         }
@@ -487,25 +587,18 @@ impl PeerInner {
         }
     }
 
-    fn ensure_local_candidates_locked(&self, st: &mut PeerState) -> Vec<LocalCandidate> {
+    fn ensure_local_candidates_locked(&self, st: &mut PeerState) {
         if st.local_candidates_added {
-            return Vec::new();
+            return;
         }
-        let mut emitted = Vec::new();
         for line in &self.local_candidate_lines {
             let _ = st.pc.add_local_candidate(RTCIceCandidateInit {
                 candidate: line.clone(),
                 ..Default::default()
             });
-            emitted.push(LocalCandidate {
-                candidate: line.clone(),
-                sdp_mid: "0".to_owned(),
-                sdp_mline_index: 0,
-            });
         }
         let _ = st.pc.add_local_candidate(RTCIceCandidateInit::default());
         st.local_candidates_added = true;
-        emitted
     }
 }
 
@@ -532,7 +625,8 @@ impl RtcMediaPeer {
             .set_read_timeout(Some(Duration::from_millis(5)))
             .map_err(|e| format!("setting benchmark UDP read timeout: {e}"))?;
 
-        let local_addrs = discover_local_addrs(bound_addr, config.include_loopback);
+        let local_addrs =
+            discover_local_addrs(bound_addr, config.include_loopback, config.probe_target);
         let mut local_candidate_lines = Vec::with_capacity(local_addrs.len());
         for addr in &local_addrs {
             local_candidate_lines.push(format_host_candidate(addr.ip(), addr.port())?);
@@ -569,15 +663,7 @@ impl RtcMediaPeer {
         let registry = configure_rtcp_reports(registry);
 
         let certificate = generate_ephemeral_certificate()?;
-        let rtc_ice: Vec<RTCIceServer> = ice_servers
-            .into_iter()
-            .filter(|s| !s.urls.is_empty())
-            .map(|s| RTCIceServer {
-                urls: s.urls,
-                username: s.username,
-                credential: s.credential,
-            })
-            .collect();
+        let rtc_ice = sanitize_ice_servers(ice_servers);
 
         let mut cfg_builder = RTCConfigurationBuilder::new().with_certificates(vec![certificate]);
         if !rtc_ice.is_empty() {
@@ -636,6 +722,7 @@ impl RtcMediaPeer {
             .name("noxa-bench-rtc".to_owned())
             .spawn(move || {
                 let mut buf = [0u8; UDP_RECV_BUF_SIZE];
+                let mut last_timeout_poll = Instant::now();
                 while !worker.closed.load(Ordering::Acquire) {
                     let recv_res = {
                         let guard = worker.socket.read().unwrap_or_else(|e| e.into_inner());
@@ -644,9 +731,33 @@ impl RtcMediaPeer {
                             None => break,
                         }
                     };
+                    let mut timed_out = false;
                     match recv_res {
                         Ok((n, from)) => worker.handle_datagram(&buf[..n], from),
-                        Err(_) => worker.poll_timeout_and_pump(Instant::now()),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            timed_out = true;
+                        }
+                        Err(_) => {
+                            if worker.closed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                            timed_out = true;
+                        }
+                    }
+                    let now = Instant::now();
+                    if timed_out
+                        || now.saturating_duration_since(last_timeout_poll) >= TIMEOUT_POLL_INTERVAL
+                    {
+                        last_timeout_poll = now;
+                        worker.poll_timeout_and_pump(now);
                     }
                 }
             })
@@ -701,31 +812,34 @@ impl RtcMediaPeer {
     }
 
     fn close_sync(&self) {
-        if self.inner.closed.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        *self
-            .inner
-            .on_local_candidate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        let outbound = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = st.pc.close();
-            st.drain_writes()
-        };
-        self.inner.send_datagrams_best_effort(outbound);
-        let _ = self
-            .inner
-            .socket
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(handle) = self.driver.lock().unwrap_or_else(|e| e.into_inner()).take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let _ = handle.join();
-        }
+        let handle = self.driver.lock().unwrap_or_else(|e| e.into_inner()).take();
+        close_peer_inner(&self.inner, handle);
+    }
+}
+
+fn close_peer_inner(inner: &PeerInner, handle: Option<JoinHandle<()>>) {
+    if inner.closed.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    *inner
+        .on_local_candidate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    let outbound = {
+        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = st.pc.close();
+        st.drain_writes()
+    };
+    inner.send_datagrams_best_effort(outbound);
+    let _ = inner
+        .socket
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(handle) = handle
+        && handle.thread().id() != thread::current().id()
+    {
+        let _ = handle.join();
     }
 }
 
@@ -745,9 +859,9 @@ impl MediaPeer for RtcMediaPeer {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err("peer connection closed".to_owned());
             }
-            let (sdp, emitted) = {
+            let sdp = {
                 let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                let emitted = self.inner.ensure_local_candidates_locked(&mut st);
+                self.inner.ensure_local_candidates_locked(&mut st);
                 let offer = st
                     .pc
                     .create_offer(None)
@@ -760,11 +874,8 @@ impl MediaPeer for RtcMediaPeer {
                     .local_description()
                     .map(|d| d.sdp)
                     .ok_or_else(|| "missing local offer description".to_owned())?;
-                let wire_sdp =
-                    inject_candidates_into_sdp(&local_sdp, &self.inner.local_candidate_lines);
-                (wire_sdp, emitted)
+                inject_candidates_into_sdp(&local_sdp, &self.inner.local_candidate_lines)
             };
-            self.inner.emit_local_candidates(emitted);
             self.inner.pump_events_and_flush();
             Ok(sdp)
         })
@@ -799,6 +910,10 @@ impl MediaPeer for RtcMediaPeer {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err("peer connection closed".to_owned());
             }
+            let candidate = candidate
+                .strip_prefix("a=")
+                .unwrap_or(&candidate)
+                .to_owned();
             let init = RTCIceCandidateInit {
                 candidate,
                 sdp_mid: Some(sdp_mid),
@@ -823,13 +938,13 @@ impl MediaPeer for RtcMediaPeer {
             }
             let offer = RTCSessionDescription::offer(sdp)
                 .map_err(|e| format!("parsing remote offer: {e}"))?;
-            let (answer_sdp, emitted) = {
+            let answer_sdp = {
                 let now = Instant::now();
                 let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.pc
                     .set_remote_description(now, offer)
                     .map_err(|e| format!("setting remote offer: {e}"))?;
-                let emitted = self.inner.ensure_local_candidates_locked(&mut st);
+                self.inner.ensure_local_candidates_locked(&mut st);
                 let answer = st
                     .pc
                     .create_answer(None)
@@ -843,11 +958,8 @@ impl MediaPeer for RtcMediaPeer {
                     .local_description()
                     .map(|d| d.sdp)
                     .ok_or_else(|| "missing local answer description".to_owned())?;
-                let wire_sdp =
-                    inject_candidates_into_sdp(&local_sdp, &self.inner.local_candidate_lines);
-                (wire_sdp, emitted)
+                inject_candidates_into_sdp(&local_sdp, &self.inner.local_candidate_lines)
             };
-            self.inner.emit_local_candidates(emitted);
             self.inner.pump_events_and_flush();
             Ok(answer_sdp)
         })
@@ -938,8 +1050,13 @@ impl MediaPeer for RtcMediaPeer {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
+        let inner = Arc::clone(&self.inner);
+        let handle = self.driver.lock().unwrap_or_else(|e| e.into_inner()).take();
         Box::pin(async move {
-            self.close_sync();
+            let _ = tokio::task::spawn_blocking(move || {
+                close_peer_inner(&inner, handle);
+            })
+            .await;
         })
     }
 }
@@ -991,5 +1108,91 @@ impl MediaPeerFactory for RtcMediaPeerFactory {
             let peer = RtcMediaPeer::new(ice_servers, events, config)?;
             Ok(Arc::new(peer) as Arc<dyn MediaPeer>)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_target_address_preserves_ipv6_family() {
+        let v6_lo = RtcMediaPeerConfig::for_target_address("[::1]:4433");
+        assert_eq!(
+            v6_lo.bind_addr,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
+        );
+        assert!(v6_lo.include_loopback);
+        assert_eq!(v6_lo.probe_target, "[::1]:4433".parse().ok());
+
+        let v6_remote = RtcMediaPeerConfig::for_target_address("[2001:db8::1]:4433");
+        assert_eq!(
+            v6_remote.bind_addr,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        );
+        assert!(!v6_remote.include_loopback);
+        assert_eq!(v6_remote.probe_target, "[2001:db8::1]:4433".parse().ok());
+
+        let v4_lo = RtcMediaPeerConfig::for_target_address("127.0.0.1:4433");
+        assert_eq!(
+            v4_lo.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        );
+        assert!(v4_lo.include_loopback);
+
+        let v4_remote = RtcMediaPeerConfig::for_target_address("198.51.100.10:4433");
+        assert_eq!(
+            v4_remote.bind_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        );
+        assert!(!v4_remote.include_loopback);
+    }
+
+    #[test]
+    fn discover_local_addrs_never_substitutes_loopback_when_disabled() {
+        let v4 = discover_local_addrs(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5000),
+            false,
+            None,
+        );
+        assert!(v4.iter().all(|a| !a.ip().is_loopback()));
+
+        let v6 = discover_local_addrs(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 5000),
+            false,
+            None,
+        );
+        assert!(v6.iter().all(|a| !a.ip().is_loopback() && a.is_ipv6()));
+    }
+
+    #[test]
+    fn sanitize_ice_servers_drops_malformed_and_credentialless_turn() {
+        let out = sanitize_ice_servers(vec![
+            IceServer {
+                urls: vec![
+                    "stun:stun.example.com:3478".to_owned(),
+                    "turn:turn.example.com:3478?transport=udp".to_owned(),
+                    "not-a-valid-ice-url".to_owned(),
+                ],
+                username: String::new(),
+                credential: String::new(),
+            },
+            IceServer {
+                urls: vec!["turns:turn.example.com:5349?transport=tcp".to_owned()],
+                username: "user".to_owned(),
+                credential: "pass".to_owned(),
+            },
+            IceServer {
+                urls: vec!["turn:turn.example.com:3478".to_owned()],
+                username: "only-user".to_owned(),
+                credential: String::new(),
+            },
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].urls, vec!["stun:stun.example.com:3478"]);
+        assert_eq!(
+            out[1].urls,
+            vec!["turns:turn.example.com:5349?transport=tcp"]
+        );
     }
 }

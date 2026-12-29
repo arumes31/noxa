@@ -50,6 +50,7 @@ const H264_PAYLOAD_TYPE: u8 = 102;
 const H264_RTX_PAYLOAD_TYPE: u8 = 103;
 const OPUS_PAYLOAD_TYPE: u8 = 111;
 const UDP_RECV_BUF_SIZE: usize = 16_384;
+const TIMEOUT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 fn map_connection_state(state: RTCPeerConnectionState) -> PeerConnectionState {
     match state {
@@ -151,6 +152,7 @@ struct RtcPeerState {
     pc: RTCPeerConnection,
     connection_state: PeerConnectionState,
     remote_description_set: bool,
+    pending_remote_candidates: Vec<RTCIceCandidateInit>,
     local_candidate_added: bool,
     receiver_is_audio: HashMap<RTCRtpReceiverId, bool>,
     ssrc_is_audio: HashMap<u32, bool>,
@@ -509,6 +511,7 @@ impl RtcLoopbackReceiver {
                 pc,
                 connection_state: PeerConnectionState::New,
                 remote_description_set: false,
+                pending_remote_candidates: Vec::new(),
                 local_candidate_added: false,
                 receiver_is_audio: HashMap::new(),
                 ssrc_is_audio: HashMap::new(),
@@ -541,6 +544,7 @@ impl RtcLoopbackReceiver {
             .name("noxa-sendertest-rtc".to_owned())
             .spawn(move || {
                 let mut buf = [0u8; UDP_RECV_BUF_SIZE];
+                let mut last_timeout_poll = Instant::now();
                 while !worker.closed.load(Ordering::Acquire) {
                     let recv_res = {
                         let guard = worker.socket.read().unwrap_or_else(|e| e.into_inner());
@@ -549,9 +553,33 @@ impl RtcLoopbackReceiver {
                             None => break,
                         }
                     };
+                    let mut timed_out = false;
                     match recv_res {
                         Ok((n, from)) => worker.handle_datagram(&buf[..n], from),
-                        Err(_) => worker.poll_timeout_and_pump(Instant::now()),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            timed_out = true;
+                        }
+                        Err(_) => {
+                            if worker.closed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                            timed_out = true;
+                        }
+                    }
+                    let now = Instant::now();
+                    if timed_out
+                        || now.saturating_duration_since(last_timeout_poll) >= TIMEOUT_POLL_INTERVAL
+                    {
+                        last_timeout_poll = now;
+                        worker.poll_timeout_and_pump(now);
                     }
                 }
             })
@@ -834,7 +862,7 @@ impl Signaling for RtcLoopbackReceiver {
         let rtc_offer = RTCSessionDescription::offer(offer.sdp)
             .map_err(|e| SenderError::Signaling(format!("parsing offer SDP: {e}")))?;
 
-        let (answer_sdp, emit_host) = {
+        let answer_sdp = {
             let now = Instant::now();
             let mut st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());
             st.pc
@@ -842,14 +870,20 @@ impl Signaling for RtcLoopbackReceiver {
                 .map_err(|e| SenderError::Signaling(format!("setting remote offer: {e}")))?;
             st.remote_description_set = true;
 
-            let mut emit = false;
+            let pending = std::mem::take(&mut st.pending_remote_candidates);
+            for init in pending {
+                st.pc.add_remote_candidate(init).map_err(|e| {
+                    SenderError::Signaling(format!("adding buffered remote candidate: {e}"))
+                })?;
+            }
+
             if !st.local_candidate_added {
                 let _ = st.pc.add_local_candidate(RTCIceCandidateInit {
                     candidate: self.inner.local_candidate_line.clone(),
                     ..Default::default()
                 });
+                let _ = st.pc.add_local_candidate(RTCIceCandidateInit::default());
                 st.local_candidate_added = true;
-                emit = true;
             }
             let answer = st
                 .pc
@@ -859,17 +893,9 @@ impl Signaling for RtcLoopbackReceiver {
             st.pc
                 .set_local_description(now, answer)
                 .map_err(|e| SenderError::Signaling(format!("setting local answer: {e}")))?;
-            (wire_sdp, emit)
+            wire_sdp
         };
 
-        if emit_host {
-            self.inner.emit_local_candidate(IceCandidate {
-                candidate: self.inner.local_candidate_line.clone(),
-                sdp_mid: "0".to_owned(),
-                sdp_mline_index: 0,
-                peer: PEER_NATIVE.to_owned(),
-            });
-        }
         self.inner.pump_events_and_flush();
         Ok(WebRtcAnswer {
             sdp: answer_sdp,
@@ -883,31 +909,37 @@ impl Signaling for RtcLoopbackReceiver {
                 "candidate without native peer tag".to_owned(),
             ));
         }
-        let remote_set = self
-            .inner
-            .pc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remote_description_set;
-        if !remote_set {
+        let stripped = c
+            .candidate
+            .strip_prefix("a=")
+            .unwrap_or(&c.candidate)
+            .to_owned();
+        let init = RTCIceCandidateInit {
+            candidate: stripped,
+            sdp_mid: Some(c.sdp_mid),
+            sdp_mline_index: Some(c.sdp_mline_index),
+            ..Default::default()
+        };
+        let buffered = {
+            let mut st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.remote_description_set {
+                st.pending_remote_candidates.push(init);
+                true
+            } else {
+                st.pc
+                    .add_remote_candidate(init)
+                    .map_err(|e| SenderError::Signaling(format!("adding remote candidate: {e}")))?;
+                false
+            }
+        };
+        if buffered {
             self.inner
                 .queues
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .candidates_before_offer
-                .push(c.candidate.clone());
-        }
-        let init = RTCIceCandidateInit {
-            candidate: c.candidate,
-            sdp_mid: Some(c.sdp_mid),
-            sdp_mline_index: Some(c.sdp_mline_index),
-            ..Default::default()
-        };
-        {
-            let mut st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());
-            st.pc
-                .add_remote_candidate(init)
-                .map_err(|e| SenderError::Signaling(format!("adding remote candidate: {e}")))?;
+                .push(c.candidate);
+            return Ok(());
         }
         self.inner.pump_events_and_flush();
         Ok(())

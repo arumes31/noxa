@@ -3,7 +3,7 @@
 //! screen video and optional Opus screen audio.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -20,7 +20,7 @@ use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInf
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::certificate::{CertificateParams, RTCCertificate};
 use rtc::peer_connection::configuration::interceptor_registry::{
-    configure_nack, configure_rtcp_reports, configure_twcc,
+    configure_nack, configure_rtcp_reports, configure_twcc_sender_only,
 };
 use rtc::peer_connection::configuration::media_engine::{
     MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_RTX, MediaEngine,
@@ -30,7 +30,7 @@ use rtc::peer_connection::configuration::{
     RTCBundlePolicy, RTCConfigurationBuilder, RTCIceTransportPolicy,
 };
 use rtc::peer_connection::event::RTCPeerConnectionEvent;
-use rtc::peer_connection::message::{RTCMessage, TaggedRTCMessage};
+use rtc::peer_connection::message::TaggedRTCMessage;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::state::RTCPeerConnectionState;
 use rtc::peer_connection::transport::{
@@ -41,6 +41,7 @@ use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use rtc::rtcp::receiver_report::ReceiverReport as RtcReceiverReport;
+use rtc::rtcp::reception_report::ReceptionReport as RtcReceptionReport;
 use rtc::rtcp::sender_report::SenderReport as RtcSenderReport;
 use rtc::rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk as RtcTwccChunk, SymbolTypeTcc, TransportLayerCc as RtcTransportLayerCc,
@@ -66,6 +67,9 @@ const H264_PAYLOAD_TYPE: u8 = 102;
 const H264_RTX_PAYLOAD_TYPE: u8 = 103;
 const OPUS_PAYLOAD_TYPE: u8 = 111;
 const UDP_RECV_BUF_SIZE: usize = 16_384;
+const TIMEOUT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const REMB_EXPIRY: Duration = Duration::from_secs(8);
+const MAX_SENT_SRS: usize = 64;
 
 static NEXT_NATIVE_SSRC: AtomicU32 = AtomicU32::new(0x4e53_0001);
 
@@ -172,24 +176,64 @@ fn discover_local_addrs(bind_addr: SocketAddr, include_loopback: bool) -> Vec<So
     if !bind_addr.ip().is_unspecified() {
         return vec![bind_addr];
     }
+    let (probe_bind, probe_dest, loopback_ip) = match bind_addr {
+        SocketAddr::V4(_) => (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 80)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ),
+        SocketAddr::V6(_) => (
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+                80,
+                0,
+                0,
+            )),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ),
+    };
     let mut ips: Vec<IpAddr> = Vec::new();
-    if let Ok(probe) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-        && probe.connect("192.0.2.1:80").is_ok()
+    if let Ok(probe) = UdpSocket::bind(probe_bind)
+        && probe.connect(probe_dest).is_ok()
         && let Ok(local) = probe.local_addr()
         && !local.ip().is_unspecified()
         && (!local.ip().is_loopback() || include_loopback)
     {
         ips.push(local.ip());
     }
-    if include_loopback || ips.is_empty() {
-        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        if !ips.contains(&lo) {
-            ips.push(lo);
-        }
+    if include_loopback && !ips.contains(&loopback_ip) {
+        ips.push(loopback_ip);
     }
     ips.into_iter()
         .map(|ip| SocketAddr::new(ip, port))
         .collect()
+}
+
+fn sanitize_ice_servers(servers: Vec<IceServer>) -> Vec<RTCIceServer> {
+    let mut out = Vec::new();
+    for s in servers {
+        let valid_urls: Vec<String> = s
+            .urls
+            .into_iter()
+            .filter(|u| {
+                let probe = RTCIceServer {
+                    urls: vec![u.clone()],
+                    username: s.username.clone(),
+                    credential: s.credential.clone(),
+                };
+                probe.urls().is_ok()
+            })
+            .collect();
+        if !valid_urls.is_empty() {
+            out.push(RTCIceServer {
+                urls: valid_urls,
+                username: s.username,
+                credential: s.credential,
+            });
+        }
+    }
+    out
 }
 
 fn generate_ephemeral_certificate() -> Result<RTCCertificate, Error> {
@@ -261,15 +305,18 @@ type ConnectionStateHandler = Arc<dyn Fn(PeerConnectionState) + Send + Sync>;
 struct SharedMetrics {
     video_ssrc: u32,
     rtx_ssrc: u32,
-    min_bitrate: i64,
-    max_bitrate: i64,
+    min_bitrate: AtomicI64,
+    max_bitrate: AtomicI64,
     packets_sent: AtomicU64,
     bytes_sent: AtomicU64,
     retransmitted_packets: AtomicU64,
     retransmitted_bytes: AtomicU64,
-    remb_bps: AtomicI64,
+    remb_state: Mutex<Option<(i64, Instant)>>,
     has_remote: AtomicBool,
     fraction_lost_bits: AtomicU64,
+    rtt_nanos: AtomicU64,
+    pending_estimates: Mutex<VecDeque<i64>>,
+    pending_rtcp: Mutex<VecDeque<RtcpFeedbackPacket>>,
     estimate_handler: Mutex<Option<EstimateHandler>>,
 }
 
@@ -278,34 +325,88 @@ impl SharedMetrics {
         Self {
             video_ssrc,
             rtx_ssrc,
-            min_bitrate,
-            max_bitrate,
+            min_bitrate: AtomicI64::new(min_bitrate),
+            max_bitrate: AtomicI64::new(max_bitrate),
             packets_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             retransmitted_packets: AtomicU64::new(0),
             retransmitted_bytes: AtomicU64::new(0),
-            remb_bps: AtomicI64::new(0),
+            remb_state: Mutex::new(None),
             has_remote: AtomicBool::new(false),
             fraction_lost_bits: AtomicU64::new(0),
+            rtt_nanos: AtomicU64::new(0),
+            pending_estimates: Mutex::new(VecDeque::new()),
+            pending_rtcp: Mutex::new(VecDeque::new()),
             estimate_handler: Mutex::new(None),
         }
     }
 
-    fn effective_bitrate(&self, gcc_bps: i64) -> i64 {
-        let remb = self.remb_bps.load(Ordering::Acquire);
-        let raw = if remb > 0 { gcc_bps.min(remb) } else { gcc_bps };
-        raw.clamp(self.min_bitrate, self.max_bitrate)
+    fn set_bitrate_bounds(&self, min_bitrate: i64, max_bitrate: i64) {
+        self.min_bitrate.store(min_bitrate, Ordering::Release);
+        self.max_bitrate.store(max_bitrate, Ordering::Release);
     }
 
-    fn emit_estimate(&self, bps: i64) {
-        let cb = self
-            .estimate_handler
+    fn update_remb(&self, bps: i64, now: Instant) {
+        let min = self.min_bitrate.load(Ordering::Acquire);
+        let max = self.max_bitrate.load(Ordering::Acquire);
+        let clamped = bps.clamp(min, max);
+        *self.remb_state.lock().unwrap_or_else(|e| e.into_inner()) = Some((clamped, now));
+    }
+
+    fn effective_bitrate_at(&self, gcc_bps: i64, now: Instant) -> i64 {
+        let remb = {
+            let mut guard = self.remb_state.lock().unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some((bps, updated_at))
+                    if now.saturating_duration_since(updated_at) < REMB_EXPIRY =>
+                {
+                    bps
+                }
+                Some(_) => {
+                    *guard = None;
+                    0
+                }
+                None => 0,
+            }
+        };
+        let min = self.min_bitrate.load(Ordering::Acquire);
+        let max = self.max_bitrate.load(Ordering::Acquire);
+        let raw = if remb > 0 { gcc_bps.min(remb) } else { gcc_bps };
+        raw.clamp(min, max)
+    }
+
+    fn effective_bitrate(&self, gcc_bps: i64) -> i64 {
+        self.effective_bitrate_at(gcc_bps, Instant::now())
+    }
+
+    fn queue_estimate(&self, bps: i64) {
+        self.pending_estimates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = cb {
-            cb(bps);
-        }
+            .push_back(bps);
+    }
+
+    fn drain_estimates(&self) -> Vec<i64> {
+        self.pending_estimates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    fn queue_rtcp(&self, pkt: RtcpFeedbackPacket) {
+        self.pending_rtcp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(pkt);
+    }
+
+    fn drain_rtcp(&self) -> Vec<RtcpFeedbackPacket> {
+        self.pending_rtcp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
     }
 }
 
@@ -362,26 +463,70 @@ impl Interceptor for DeliverRtcpInterceptor {
 }
 
 /// Wire-most interceptor feeding `noxa_mediacc_gcc::SendSideBwe` on outbound
-/// RTP sends and inbound TWCC/REMB/RR feedback while recording primary & RTX
+/// RTP sends and inbound TWCC/REMB/SR/RR feedback, filtering video PLI/FIR,
+/// computing RFC 3550 RTT from SR/RR timestamps, and recording primary & RTX
 /// outbound packet/byte counters.
 struct GccAndStatsInterceptor {
-    bwe: Arc<SendSideBwe>,
+    bwe: Arc<RwLock<Arc<SendSideBwe>>>,
     metrics: Arc<SharedMetrics>,
     twcc_ext_by_ssrc: HashMap<u32, u8>,
     rtx_to_primary: HashMap<u32, u32>,
+    sent_srs: VecDeque<(u32, Instant)>,
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
 }
 
 impl GccAndStatsInterceptor {
-    fn new(bwe: Arc<SendSideBwe>, metrics: Arc<SharedMetrics>) -> Self {
+    fn new(bwe: Arc<RwLock<Arc<SendSideBwe>>>, metrics: Arc<SharedMetrics>) -> Self {
         Self {
             bwe,
             metrics,
             twcc_ext_by_ssrc: HashMap::new(),
             rtx_to_primary: HashMap::new(),
+            sent_srs: VecDeque::new(),
             read: VecDeque::new(),
             write: VecDeque::new(),
+        }
+    }
+
+    fn current_bwe(&self) -> Arc<SendSideBwe> {
+        Arc::clone(&self.bwe.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn record_sent_sr(&mut self, lsr: u32, now: Instant) {
+        if lsr == 0 {
+            return;
+        }
+        if let Some(pos) = self.sent_srs.iter().position(|(k, _)| *k == lsr) {
+            self.sent_srs.remove(pos);
+        }
+        self.sent_srs.push_back((lsr, now));
+        while self.sent_srs.len() > MAX_SENT_SRS {
+            self.sent_srs.pop_front();
+        }
+    }
+
+    fn record_reception_report(&self, report: &RtcReceptionReport, now: Instant) {
+        if report.ssrc != self.metrics.video_ssrc {
+            return;
+        }
+        self.metrics.has_remote.store(true, Ordering::Release);
+        let frac = f64::from(report.fraction_lost) / 256.0;
+        self.metrics
+            .fraction_lost_bits
+            .store(frac.to_bits(), Ordering::Release);
+        if report.last_sender_report != 0
+            && let Some((_, send_time)) = self
+                .sent_srs
+                .iter()
+                .rev()
+                .find(|(lsr, _)| *lsr == report.last_sender_report)
+        {
+            let total = now.saturating_duration_since(*send_time);
+            let dlsr_nanos = ((u128::from(report.delay) * 1_000_000_000) >> 16) as u64;
+            let rtt = total.saturating_sub(Duration::from_nanos(dlsr_nanos));
+            let rtt_nanos = u64::try_from(rtt.as_nanos()).unwrap_or(u64::MAX);
+            self.metrics.rtt_nanos.store(rtt_nanos, Ordering::Release);
         }
     }
 }
@@ -394,45 +539,59 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for GccAndStatsInterceptor {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
+        let now = msg.now;
         if let Packet::Rtcp(ref pkts) = msg.message.packet {
+            let bwe = self.current_bwe();
             for pkt in pkts {
                 if let Some(twcc) = pkt.as_any().downcast_ref::<RtcTransportLayerCc>() {
                     let cc_fb = convert_twcc(twcc);
-                    let _ = self
-                        .bwe
-                        .write_rtcp(&[GccRtcpPacket::TransportLayerCc(cc_fb)]);
+                    let _ = bwe.write_rtcp(&[GccRtcpPacket::TransportLayerCc(cc_fb)]);
                 } else if let Some(remb) = pkt
                     .as_any()
                     .downcast_ref::<ReceiverEstimatedMaximumBitrate>()
                 {
-                    if remb.bitrate.is_finite() && remb.bitrate > 0.0 {
-                        let clamped = (remb.bitrate as i64)
-                            .clamp(self.metrics.min_bitrate, self.metrics.max_bitrate);
-                        self.metrics.remb_bps.store(clamped, Ordering::Release);
+                    if (remb.ssrcs.is_empty() || remb.ssrcs.contains(&self.metrics.video_ssrc))
+                        && remb.bitrate.is_finite()
+                        && remb.bitrate > 0.0
+                    {
+                        self.metrics.update_remb(remb.bitrate as i64, now);
                         let effective = self
                             .metrics
-                            .effective_bitrate(self.bwe.get_target_bitrate());
-                        self.metrics.emit_estimate(effective);
+                            .effective_bitrate_at(bwe.get_target_bitrate(), now);
+                        self.metrics.queue_estimate(effective);
+                    }
+                } else if let Some(pli) = pkt.as_any().downcast_ref::<PictureLossIndication>() {
+                    if pli.media_ssrc == self.metrics.video_ssrc || pli.media_ssrc == 0 {
+                        self.metrics
+                            .queue_rtcp(RtcpFeedbackPacket::PictureLossIndication {
+                                media_ssrc: pli.media_ssrc,
+                            });
+                    }
+                } else if let Some(fir) = pkt.as_any().downcast_ref::<FullIntraRequest>() {
+                    if fir.fir.is_empty() {
+                        if fir.media_ssrc == self.metrics.video_ssrc || fir.media_ssrc == 0 {
+                            self.metrics
+                                .queue_rtcp(RtcpFeedbackPacket::FullIntraRequest {
+                                    media_ssrc: fir.media_ssrc,
+                                });
+                        }
+                    } else {
+                        for entry in &fir.fir {
+                            if entry.ssrc == self.metrics.video_ssrc {
+                                self.metrics
+                                    .queue_rtcp(RtcpFeedbackPacket::FullIntraRequest {
+                                        media_ssrc: entry.ssrc,
+                                    });
+                            }
+                        }
                     }
                 } else if let Some(rr) = pkt.as_any().downcast_ref::<RtcReceiverReport>() {
                     for report in &rr.reports {
-                        if report.ssrc == self.metrics.video_ssrc {
-                            self.metrics.has_remote.store(true, Ordering::Release);
-                            let frac = f64::from(report.fraction_lost) / 256.0;
-                            self.metrics
-                                .fraction_lost_bits
-                                .store(frac.to_bits(), Ordering::Release);
-                        }
+                        self.record_reception_report(report, now);
                     }
                 } else if let Some(sr) = pkt.as_any().downcast_ref::<RtcSenderReport>() {
                     for report in &sr.reports {
-                        if report.ssrc == self.metrics.video_ssrc {
-                            self.metrics.has_remote.store(true, Ordering::Release);
-                            let frac = f64::from(report.fraction_lost) / 256.0;
-                            self.metrics
-                                .fraction_lost_bits
-                                .store(frac.to_bits(), Ordering::Release);
-                        }
+                        self.record_reception_report(report, now);
                     }
                 }
             }
@@ -447,30 +606,43 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for GccAndStatsInterceptor {
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
         let is_retransmit = msg.message.has(&Attribute::Retransmission);
-        if let Packet::Rtp(ref rtc_pkt) = msg.message.packet {
-            let ssrc = rtc_pkt.header.ssrc;
-            let payload_len = rtc_pkt.payload.len() as u64;
-            if ssrc == self.metrics.rtx_ssrc
-                || self.rtx_to_primary.contains_key(&ssrc)
-                || is_retransmit
-            {
-                self.metrics
-                    .retransmitted_packets
-                    .fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .retransmitted_bytes
-                    .fetch_add(payload_len, Ordering::Relaxed);
-            } else if ssrc == self.metrics.video_ssrc {
-                self.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .bytes_sent
-                    .fetch_add(payload_len, Ordering::Relaxed);
+        let now = msg.now;
+        match msg.message.packet {
+            Packet::Rtp(ref rtc_pkt) => {
+                let ssrc = rtc_pkt.header.ssrc;
+                let payload_len = rtc_pkt.payload.len() as u64;
+                if ssrc == self.metrics.rtx_ssrc
+                    || self.rtx_to_primary.contains_key(&ssrc)
+                    || is_retransmit
+                {
+                    self.metrics
+                        .retransmitted_packets
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .retransmitted_bytes
+                        .fetch_add(payload_len, Ordering::Relaxed);
+                } else if ssrc == self.metrics.video_ssrc {
+                    self.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .bytes_sent
+                        .fetch_add(payload_len, Ordering::Relaxed);
+                }
+                let cc_hdr = to_cc_header(&rtc_pkt.header);
+                let twcc_id = self.twcc_ext_by_ssrc.get(&ssrc).copied();
+                let bwe = self.current_bwe();
+                let _ = bwe.on_sent(wall_now(), &cc_hdr, rtc_pkt.payload.len() as i64, twcc_id);
             }
-            let cc_hdr = to_cc_header(&rtc_pkt.header);
-            let twcc_id = self.twcc_ext_by_ssrc.get(&ssrc).copied();
-            let _ = self
-                .bwe
-                .on_sent(wall_now(), &cc_hdr, rtc_pkt.payload.len() as i64, twcc_id);
+            Packet::Rtcp(ref pkts) => {
+                for pkt in pkts {
+                    if let Some(sr) = pkt.as_any().downcast_ref::<RtcSenderReport>()
+                        && sr.ssrc == self.metrics.video_ssrc
+                    {
+                        let lsr = (sr.ntp_time >> 16) as u32;
+                        self.record_sent_sr(lsr, now);
+                    }
+                }
+            }
+            _ => {}
         }
         self.write.push_back(msg);
         Ok(())
@@ -499,9 +671,6 @@ impl Interceptor for GccAndStatsInterceptor {
             .filter(|&id| id != 0);
         if let Some(id) = twcc_id {
             self.twcc_ext_by_ssrc.insert(info.ssrc, id);
-            if let Some(rtx) = info.ssrc_rtx {
-                self.twcc_ext_by_ssrc.insert(rtx, id);
-            }
         }
         if let Some(rtx) = info.ssrc_rtx {
             self.rtx_to_primary.insert(rtx, info.ssrc);
@@ -511,7 +680,6 @@ impl Interceptor for GccAndStatsInterceptor {
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
         self.twcc_ext_by_ssrc.remove(&info.ssrc);
         if let Some(rtx) = info.ssrc_rtx {
-            self.twcc_ext_by_ssrc.remove(&rtx);
             self.rtx_to_primary.remove(&rtx);
         }
     }
@@ -599,7 +767,7 @@ struct TransportInner {
     video_ssrc: u32,
     rtx_ssrc: u32,
     audio_ssrc: u32,
-    bwe: Arc<SendSideBwe>,
+    bwe: Arc<RwLock<Arc<SendSideBwe>>>,
     metrics: Arc<SharedMetrics>,
     callbacks: Mutex<Callbacks>,
     closed: AtomicBool,
@@ -684,7 +852,6 @@ impl TransportInner {
     fn pump_events_and_flush(&self) {
         let mut state_changes = Vec::new();
         let mut ice_candidates = Vec::new();
-        let mut rtcp_feedback = Vec::new();
         let outbound: Vec<(BytesMut, SocketAddr)>;
 
         {
@@ -712,34 +879,17 @@ impl TransportInner {
                 }
             }
 
-            while let Some(TaggedRTCMessage { message, .. }) = st.pc.poll_read() {
-                if let RTCMessage::RtcpPacket(_, packets) = message {
-                    for pkt in packets {
-                        if let Some(pli) = pkt.as_any().downcast_ref::<PictureLossIndication>() {
-                            rtcp_feedback.push(RtcpFeedbackPacket::PictureLossIndication {
-                                media_ssrc: pli.media_ssrc,
-                            });
-                        } else if let Some(fir) = pkt.as_any().downcast_ref::<FullIntraRequest>() {
-                            if fir.fir.is_empty() {
-                                rtcp_feedback.push(RtcpFeedbackPacket::FullIntraRequest {
-                                    media_ssrc: fir.media_ssrc,
-                                });
-                            } else {
-                                for entry in &fir.fir {
-                                    rtcp_feedback.push(RtcpFeedbackPacket::FullIntraRequest {
-                                        media_ssrc: entry.ssrc,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // Drain application-delivered RTCP packets so the queue stays bounded
+            // (filtered PLI/FIR are already captured in GccAndStatsInterceptor).
+            while let Some(TaggedRTCMessage { .. }) = st.pc.poll_read() {}
 
             outbound = st.drain_writes();
         }
 
         self.send_datagrams_best_effort(outbound);
+
+        let rtcp_feedback = self.metrics.drain_rtcp();
+        let pending_estimates = self.metrics.drain_estimates();
 
         let (on_cand, on_rtcp, on_state) = {
             let cbs = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
@@ -749,6 +899,12 @@ impl TransportInner {
                 cbs.connection_state.clone(),
             )
         };
+        let on_estimate = self
+            .metrics
+            .estimate_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         if let Some(cb) = on_cand {
             for cand in ice_candidates {
@@ -765,6 +921,11 @@ impl TransportInner {
         {
             cb(rtcp_feedback);
         }
+        if let Some(cb) = on_estimate {
+            for bps in pending_estimates {
+                cb(bps);
+            }
+        }
     }
 }
 
@@ -779,6 +940,12 @@ impl RtcPeerTransport {
     /// optional Opus audio), NACK/RTX, RTCP reports, TWCC, and GCC send-side
     /// bandwidth estimation.
     pub fn new(cfg: RtcTransportConfig) -> Result<Self, Error> {
+        if cfg.ice_transport_policy == IceTransportPolicy::Relay {
+            return Err(Error::Transport(
+                "IceTransportPolicy::Relay is not supported: sans-IO rtc-ice 0.21.5 does not perform TURN relay allocations; refusing to leak host candidates".to_owned(),
+            ));
+        }
+
         let max_bitrate = if cfg.max_bitrate <= 0 {
             8_000_000
         } else {
@@ -899,18 +1066,13 @@ impl RtcPeerTransport {
             min_bitrate,
             max_bitrate,
         ));
-        let bwe = Arc::new(SendSideBwe::new(SendSideBweConfig {
+        let bwe_inst = build_send_side_bwe(
             initial_bitrate,
             min_bitrate,
             max_bitrate,
-            pacer: Some(Arc::new(NoOpPacer::new())),
-            ..SendSideBweConfig::default()
-        }));
-        let metrics_bwe = Arc::clone(&metrics);
-        bwe.on_target_bitrate_change(move |bps| {
-            let effective = metrics_bwe.effective_bitrate(bps);
-            metrics_bwe.emit_estimate(effective);
-        });
+            Arc::clone(&metrics),
+        );
+        let bwe = Arc::new(RwLock::new(bwe_inst));
 
         let registry = Registry::new()
             .with(
@@ -919,21 +1081,12 @@ impl RtcPeerTransport {
             )
             .with(Slot::from(14_000), DeliverRtcpInterceptor::default());
         let registry = configure_nack(registry, &mut media);
-        let registry = configure_twcc(registry, &mut media)
-            .map_err(|e| Error::Transport(format!("configuring TWCC interceptor: {e}")))?;
+        let registry = configure_twcc_sender_only(registry, &mut media)
+            .map_err(|e| Error::Transport(format!("configuring TWCC sender interceptor: {e}")))?;
         let registry = configure_rtcp_reports(registry);
 
         let certificate = generate_ephemeral_certificate()?;
-        let rtc_ice: Vec<RTCIceServer> = cfg
-            .ice_servers
-            .into_iter()
-            .filter(|s| !s.urls.is_empty())
-            .map(|s| RTCIceServer {
-                urls: s.urls,
-                username: s.username,
-                credential: s.credential,
-            })
-            .collect();
+        let rtc_ice = sanitize_ice_servers(cfg.ice_servers);
         let rtc_policy = match cfg.ice_transport_policy {
             IceTransportPolicy::All => RTCIceTransportPolicy::All,
             IceTransportPolicy::Relay => RTCIceTransportPolicy::Relay,
@@ -1041,6 +1194,7 @@ impl RtcPeerTransport {
             .name("noxa-native-rtc".to_owned())
             .spawn(move || {
                 let mut buf = [0u8; UDP_RECV_BUF_SIZE];
+                let mut last_timeout_poll = Instant::now();
                 while !worker.closed.load(Ordering::Acquire) {
                     let recv_res = {
                         let guard = worker.socket.read().unwrap_or_else(|e| e.into_inner());
@@ -1049,9 +1203,33 @@ impl RtcPeerTransport {
                             None => break,
                         }
                     };
+                    let mut timed_out = false;
                     match recv_res {
                         Ok((n, from)) => worker.handle_datagram(&buf[..n], from),
-                        Err(_) => worker.poll_timeout_and_pump(Instant::now()),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            timed_out = true;
+                        }
+                        Err(_) => {
+                            if worker.closed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                            timed_out = true;
+                        }
+                    }
+                    let now = Instant::now();
+                    if timed_out
+                        || now.saturating_duration_since(last_timeout_poll) >= TIMEOUT_POLL_INTERVAL
+                    {
+                        last_timeout_poll = now;
+                        worker.poll_timeout_and_pump(now);
                     }
                 }
             })
@@ -1065,8 +1243,8 @@ impl RtcPeerTransport {
 
     /// Accesses the underlying `noxa-mediacc-gcc` send-side bandwidth estimator.
     #[must_use]
-    pub fn bwe(&self) -> &Arc<SendSideBwe> {
-        &self.inner.bwe
+    pub fn bwe(&self) -> Arc<SendSideBwe> {
+        Arc::clone(&self.inner.bwe.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Returns the local UDP socket address bound by this transport.
@@ -1095,7 +1273,14 @@ impl RtcPeerTransport {
             .estimate_handler
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        let _ = self.inner.bwe.close();
+        let _ = self.inner.metrics.drain_estimates();
+        let _ = self.inner.metrics.drain_rtcp();
+        let _ = self
+            .inner
+            .bwe
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .close();
         let outbound = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let _ = st.pc.close();
@@ -1169,31 +1354,58 @@ impl PeerTransport for RtcPeerTransport {
             .connection_state = Some(handler);
     }
 
+    fn configure_bitrate(&self, initial_bitrate: i64, min_bitrate: i64, max_bitrate: i64) {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let max_bps = if max_bitrate <= 0 {
+            8_000_000
+        } else {
+            max_bitrate
+        };
+        let min_bps = if min_bitrate <= 0 {
+            MIN_BITRATE
+        } else {
+            min_bitrate
+        }
+        .min(max_bps);
+        let init_bps = if initial_bitrate <= 0 {
+            2_500_000_i64.min(max_bps)
+        } else {
+            initial_bitrate
+        }
+        .clamp(min_bps, max_bps);
+
+        self.inner.metrics.set_bitrate_bounds(min_bps, max_bps);
+        let replacement =
+            build_send_side_bwe(init_bps, min_bps, max_bps, Arc::clone(&self.inner.metrics));
+        let previous = {
+            let mut slot = self.inner.bwe.write().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *slot, replacement)
+        };
+        let _ = previous.close();
+    }
+
     fn create_offer_sdp(&self, has_audio: bool) -> Result<String, Error> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
-        let (offer_sdp, host_candidates) = {
+        let offer_sdp = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if has_audio && st.audio_sender_id.is_none() {
-                return Err(Error::Transport(
-                    "RtcPeerTransport was constructed without include_audio".to_owned(),
-                ));
+            if has_audio != st.audio_sender_id.is_some() {
+                return Err(Error::Transport(format!(
+                    "RtcPeerTransport include_audio ({}) does not match Sender audio track configuration ({has_audio})",
+                    st.audio_sender_id.is_some()
+                )));
             }
-            let mut emitted = Vec::new();
             if !st.local_candidates_added {
                 for line in &self.inner.local_candidate_lines {
                     let _ = st.pc.add_local_candidate(RTCIceCandidateInit {
                         candidate: line.clone(),
                         ..Default::default()
                     });
-                    emitted.push(IceCandidate {
-                        candidate: line.clone(),
-                        sdp_mid: "0".to_owned(),
-                        sdp_mline_index: 0,
-                        peer: PEER_NATIVE.to_owned(),
-                    });
                 }
+                let _ = st.pc.add_local_candidate(RTCIceCandidateInit::default());
                 st.local_candidates_added = true;
             }
             let offer = st
@@ -1204,23 +1416,11 @@ impl PeerTransport for RtcPeerTransport {
             st.pc
                 .set_local_description(Instant::now(), offer)
                 .map_err(|e| Error::Transport(format!("setting local native offer: {e}")))?;
-            (wire_sdp, emitted)
+            wire_sdp
         };
 
-        // Emit gathered host candidates through the local candidate handler so
-        // Sender stages them until after the remote answer arrives.
-        let cb = self
-            .inner
-            .callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .local_candidate
-            .clone();
-        if let Some(cb) = cb {
-            for cand in host_candidates {
-                cb(cand);
-            }
-        }
+        // OnIceCandidateEvent queued by add_local_candidate is drained here and
+        // delivered once through Sender's local_candidate handler.
         self.inner.pump_events_and_flush();
         Ok(offer_sdp)
     }
@@ -1247,8 +1447,13 @@ impl PeerTransport for RtcPeerTransport {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
+        let stripped = candidate
+            .candidate
+            .strip_prefix("a=")
+            .unwrap_or(&candidate.candidate)
+            .to_owned();
         let init = RTCIceCandidateInit {
-            candidate: candidate.candidate,
+            candidate: stripped,
             sdp_mid: Some(candidate.sdp_mid),
             sdp_mline_index: Some(candidate.sdp_mline_index),
             ..Default::default()
@@ -1348,6 +1553,8 @@ impl PeerTransport for RtcPeerTransport {
     }
 
     fn transport_stats(&self) -> TransportStats {
+        let bwe = self.bwe();
+        let metrics_has_remote = self.inner.metrics.has_remote.load(Ordering::Acquire);
         let mut out = TransportStats {
             packets_sent: self.inner.metrics.packets_sent.load(Ordering::Relaxed),
             bytes_sent: self.inner.metrics.bytes_sent.load(Ordering::Relaxed),
@@ -1364,15 +1571,15 @@ impl PeerTransport for RtcPeerTransport {
             estimate_bps: self
                 .inner
                 .metrics
-                .effective_bitrate(self.inner.bwe.get_target_bitrate()),
-            has_remote: self.inner.metrics.has_remote.load(Ordering::Acquire),
+                .effective_bitrate(bwe.get_target_bitrate()),
+            has_remote: metrics_has_remote,
             fraction_lost: f64::from_bits(
                 self.inner
                     .metrics
                     .fraction_lost_bits
                     .load(Ordering::Acquire),
             ),
-            rtt: Duration::ZERO,
+            rtt: Duration::from_nanos(self.inner.metrics.rtt_nanos.load(Ordering::Acquire)),
         };
 
         if !self.inner.closed.load(Ordering::Acquire) {
@@ -1387,7 +1594,9 @@ impl PeerTransport for RtcPeerTransport {
                         || stat.received_rtp_stream_stats.packets_received > 0)
                 {
                     out.has_remote = true;
-                    out.fraction_lost = stat.fraction_lost;
+                    if !metrics_has_remote {
+                        out.fraction_lost = stat.fraction_lost;
+                    }
                     if stat.round_trip_time > 0.0 && stat.round_trip_time.is_finite() {
                         out.rtt = Duration::from_secs_f64(stat.round_trip_time);
                     }
@@ -1400,5 +1609,293 @@ impl PeerTransport for RtcPeerTransport {
     fn close(&self) -> Result<(), Error> {
         self.close_sync();
         Ok(())
+    }
+}
+
+fn build_send_side_bwe(
+    initial_bitrate: i64,
+    min_bitrate: i64,
+    max_bitrate: i64,
+    metrics: Arc<SharedMetrics>,
+) -> Arc<SendSideBwe> {
+    let bwe = Arc::new(SendSideBwe::new(SendSideBweConfig {
+        initial_bitrate,
+        min_bitrate,
+        max_bitrate,
+        pacer: Some(Arc::new(NoOpPacer::new())),
+        ..SendSideBweConfig::default()
+    }));
+    bwe.on_target_bitrate_change(move |bps| {
+        let effective = metrics.effective_bitrate(bps);
+        metrics.queue_estimate(effective);
+    });
+    bwe
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtc::interceptor::TaggedPacket;
+    use rtc::rtcp::payload_feedbacks::full_intra_request::FirEntry;
+
+    fn make_tagged_rtcp(now: Instant, pkts: Vec<Box<dyn rtc::rtcp::Packet>>) -> TaggedPacket {
+        TaggedPacket {
+            now,
+            transport: TransportContext::default(),
+            message: rtc::interceptor::AttributedPacket::new(Packet::Rtcp(pkts)),
+        }
+    }
+
+    fn make_interceptor(
+        video_ssrc: u32,
+        initial: i64,
+        min: i64,
+        max: i64,
+    ) -> (GccAndStatsInterceptor, Arc<SharedMetrics>) {
+        let metrics = Arc::new(SharedMetrics::new(video_ssrc, video_ssrc + 1, min, max));
+        let bwe = Arc::new(RwLock::new(build_send_side_bwe(
+            initial,
+            min,
+            max,
+            Arc::clone(&metrics),
+        )));
+        (
+            GccAndStatsInterceptor::new(bwe, Arc::clone(&metrics)),
+            metrics,
+        )
+    }
+
+    #[test]
+    fn relay_policy_fails_closed_without_leaking_host_candidates() {
+        let err = match RtcPeerTransport::new(RtcTransportConfig {
+            ice_transport_policy: IceTransportPolicy::Relay,
+            include_loopback: true,
+            ..RtcTransportConfig::default()
+        }) {
+            Ok(_) => panic!("Relay policy must fail closed"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("Relay"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("host candidates"),
+            "error should explain fail-closed host protection: {msg}"
+        );
+    }
+
+    #[test]
+    fn create_offer_rejects_audio_mismatch_both_directions() {
+        let t_no_audio =
+            RtcPeerTransport::new(RtcTransportConfig::loopback(false)).expect("transport");
+        assert!(t_no_audio.create_offer_sdp(true).is_err());
+        t_no_audio.close().expect("close");
+
+        let t_with_audio =
+            RtcPeerTransport::new(RtcTransportConfig::loopback(true)).expect("transport");
+        assert!(t_with_audio.create_offer_sdp(false).is_err());
+        t_with_audio.close().expect("close");
+    }
+
+    #[test]
+    fn interceptor_computes_rfc3550_rtt_from_sr_and_rr() {
+        let ssrc = 0x1122_3344;
+        let (mut ic, metrics) = make_interceptor(ssrc, 4_000_000, MIN_BITRATE, 8_000_000);
+        let t0 = Instant::now();
+        let ntp_time: u64 = 0x1234_5678_9abc_def0;
+        let expected_lsr = (ntp_time >> 16) as u32;
+
+        // Outbound SenderReport at t0.
+        let sr = RtcSenderReport {
+            ssrc,
+            ntp_time,
+            rtp_time: 90_000,
+            packet_count: 10,
+            octet_count: 12_000,
+            reports: Vec::new(),
+            profile_extensions: Bytes::new(),
+        };
+        ic.handle_write(make_tagged_rtcp(t0, vec![Box::new(sr)]))
+            .expect("handle_write SR");
+        let _ = ic.poll_write();
+
+        // Inbound ReceiverReport 50ms later with DLSR = 10ms (655.36 -> 655 units).
+        let t1 = t0 + Duration::from_millis(50);
+        let dlsr_10ms: u32 = (65_536 * 10) / 1000;
+        let rr = RtcReceiverReport {
+            ssrc: 0x9999_0001,
+            reports: vec![RtcReceptionReport {
+                ssrc,
+                fraction_lost: 16,
+                total_lost: 1,
+                last_sequence_number: 10,
+                jitter: 5,
+                last_sender_report: expected_lsr,
+                delay: dlsr_10ms,
+            }],
+            profile_extensions: Bytes::new(),
+        };
+        ic.handle_read(make_tagged_rtcp(t1, vec![Box::new(rr)]))
+            .expect("handle_read RR");
+        let _ = ic.poll_read();
+
+        assert!(metrics.has_remote.load(Ordering::Acquire));
+        let rtt = Duration::from_nanos(metrics.rtt_nanos.load(Ordering::Acquire));
+        assert!(
+            rtt >= Duration::from_millis(39) && rtt <= Duration::from_millis(41),
+            "expected ~40ms RFC 3550 RTT, got {rtt:?}"
+        );
+
+        // DLSR exceeding elapsed time clamps cleanly to Duration::ZERO (no underflow).
+        let rr_large_dlsr = RtcReceiverReport {
+            ssrc: 0x9999_0001,
+            reports: vec![RtcReceptionReport {
+                ssrc,
+                fraction_lost: 0,
+                total_lost: 0,
+                last_sequence_number: 11,
+                jitter: 0,
+                last_sender_report: expected_lsr,
+                delay: 65_536, // 1s > 50ms elapsed
+            }],
+            profile_extensions: Bytes::new(),
+        };
+        ic.handle_read(make_tagged_rtcp(t1, vec![Box::new(rr_large_dlsr)]))
+            .expect("handle_read RR large DLSR");
+        assert_eq!(
+            Duration::from_nanos(metrics.rtt_nanos.load(Ordering::Acquire)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn interceptor_filters_pli_fir_remb_by_ssrc_and_expires_stale_remb() {
+        let video_ssrc = 0xaaaa_1111;
+        let other_ssrc = 0xbbbb_2222;
+        let (mut ic, metrics) = make_interceptor(video_ssrc, 6_000_000, MIN_BITRATE, 8_000_000);
+        let t0 = Instant::now();
+
+        // Non-matching PLI, FIR, and REMB must all be ignored.
+        ic.handle_read(make_tagged_rtcp(
+            t0,
+            vec![
+                Box::new(PictureLossIndication {
+                    sender_ssrc: 1,
+                    media_ssrc: other_ssrc,
+                }),
+                Box::new(FullIntraRequest {
+                    sender_ssrc: 1,
+                    media_ssrc: other_ssrc,
+                    fir: vec![FirEntry {
+                        ssrc: other_ssrc,
+                        sequence_number: 1,
+                    }],
+                }),
+                Box::new(FullIntraRequest {
+                    sender_ssrc: 1,
+                    media_ssrc: other_ssrc,
+                    fir: Vec::new(),
+                }),
+                Box::new(ReceiverEstimatedMaximumBitrate {
+                    sender_ssrc: 1,
+                    bitrate: 900_000.0,
+                    ssrcs: vec![other_ssrc],
+                }),
+            ],
+        ))
+        .expect("handle_read unrelated");
+        assert!(metrics.drain_rtcp().is_empty());
+        assert!(metrics.drain_estimates().is_empty());
+        assert_eq!(metrics.effective_bitrate_at(6_000_000, t0), 6_000_000);
+
+        // Matching PLI (exact + wildcard 0), FIR (entry match + empty wildcard 0), and REMB.
+        ic.handle_read(make_tagged_rtcp(
+            t0,
+            vec![
+                Box::new(PictureLossIndication {
+                    sender_ssrc: 1,
+                    media_ssrc: video_ssrc,
+                }),
+                Box::new(PictureLossIndication {
+                    sender_ssrc: 1,
+                    media_ssrc: 0,
+                }),
+                Box::new(FullIntraRequest {
+                    sender_ssrc: 1,
+                    media_ssrc: 0,
+                    fir: vec![
+                        FirEntry {
+                            ssrc: other_ssrc,
+                            sequence_number: 1,
+                        },
+                        FirEntry {
+                            ssrc: video_ssrc,
+                            sequence_number: 2,
+                        },
+                    ],
+                }),
+                Box::new(FullIntraRequest {
+                    sender_ssrc: 1,
+                    media_ssrc: 0,
+                    fir: Vec::new(),
+                }),
+                Box::new(ReceiverEstimatedMaximumBitrate {
+                    sender_ssrc: 1,
+                    bitrate: 1_200_000.0,
+                    ssrcs: vec![video_ssrc],
+                }),
+            ],
+        ))
+        .expect("handle_read matching");
+
+        let fb = metrics.drain_rtcp();
+        assert_eq!(
+            fb,
+            vec![
+                RtcpFeedbackPacket::PictureLossIndication {
+                    media_ssrc: video_ssrc,
+                },
+                RtcpFeedbackPacket::PictureLossIndication { media_ssrc: 0 },
+                RtcpFeedbackPacket::FullIntraRequest {
+                    media_ssrc: video_ssrc,
+                },
+                RtcpFeedbackPacket::FullIntraRequest { media_ssrc: 0 },
+            ]
+        );
+        assert_eq!(metrics.drain_estimates(), vec![1_200_000]);
+        assert_eq!(
+            metrics.effective_bitrate_at(6_000_000, t0 + Duration::from_secs(7)),
+            1_200_000
+        );
+        // After REMB_EXPIRY (8s), stale REMB expires and GCC target resumes.
+        assert_eq!(
+            metrics.effective_bitrate_at(6_000_000, t0 + REMB_EXPIRY),
+            6_000_000
+        );
+    }
+
+    #[test]
+    fn sanitize_ice_servers_filters_invalid_and_credentialless_turn() {
+        let out = sanitize_ice_servers(vec![
+            IceServer {
+                urls: vec![
+                    "stun:stun.example.com:3478".to_owned(),
+                    "turn:turn.example.com:3478".to_owned(),
+                    "bad://url".to_owned(),
+                ],
+                username: String::new(),
+                credential: String::new(),
+            },
+            IceServer {
+                urls: vec!["turn:turn.example.com:3478?transport=udp".to_owned()],
+                username: "u".to_owned(),
+                credential: "p".to_owned(),
+            },
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].urls, vec!["stun:stun.example.com:3478"]);
+        assert_eq!(
+            out[1].urls,
+            vec!["turn:turn.example.com:3478?transport=udp"]
+        );
     }
 }

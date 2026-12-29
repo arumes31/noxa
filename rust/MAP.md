@@ -559,8 +559,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `Stats`, `OnConnectionStateChange`, `Close`), and the live `rtc` 0.21.5
   (`crypto-aws-lc-rs`, zero `ring`) `RtcPeerTransport` wired to
   `noxa-mediacc-gcc`'s `SendSideBwe` (TWCC / REMB / RTCP feedback -> bitrate
-  estimate updates feeding `Ladder`) and live SRTCP PLI/FIR delivery over a
-  pluggable `PeerTransport` trait. `on_keyframe_request` runs synchronously
+  estimate updates feeding `Ladder`, RFC 3550 SR/RR RTT) and live SRTCP
+  PLI/FIR delivery over a pluggable `PeerTransport` trait. Sans-IO `rtc-ice`
+  0.21.5 does not yet perform external STUN/TURN reflexive or relay candidate
+  gathering, so `IceTransportPolicy::Relay` fails closed with an explicit error
+  rather than leaking host candidates. `on_keyframe_request` runs synchronously
   after releasing `Sender`'s internal lock (rather than spawning a goroutine).
   Signaling wire structs (`TrackSlot`, `WebRtcOffer`, `WebRtcAnswer`,
   `IceCandidate`, `PEER_NATIVE`) live in this crate until unified with
@@ -612,7 +615,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   live `rtc` 0.21.5 (`crypto-aws-lc-rs`, zero `ring`) `RtcMediaPeer` and
   `RtcMediaPeerFactory` backend (defaulting `run()` onto real ICE/DTLS/SRTP
   Opus exchange, trickle ICE, SDP renegotiation, and selected candidate pair
-  inspection) are ported and tested end-to-end over loopback TLS 1.3 + UDP.
+  inspection) are ported and tested end-to-end over loopback TLS 1.3 + UDP;
+  external STUN/TURN server-reflexive and relay candidate gathering waits for
+  sans-IO `rtc-ice` support (direct host UDP candidates work end-to-end).
 - `noxa-web`: serves HTTP/1.1+HTTP/2 on tokio, hyper 1, and `tokio-rustls`
   with `noxa-tlscert::provider()` (`aws-lc-rs`, ADR-012) and logs through
   `tracing` rather than `*zap.Logger`. `/ws` and `/ft` implement RFC 6455
@@ -1189,11 +1194,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 3 | `cmd/e2e/` | 2538 | C | golden (47 lines) |
 | 3 | `cmd/loadtest/` | 1064 | C | golden (49 lines) |
 | 3 | `internal/botvoice/` | 214 | C | golden (159 lines) |
-| 3 | `internal/connectionbenchmark/` | 627 | C | golden (9 lines) |
+| 3 | `internal/connectionbenchmark/` | 627 | C | part (9 lines): sans-IO rtc-ice 0.21.5 does not yet gather external STUN/TURN reflexive or relay candidates |
 | 3 | `internal/devicetrust/` | 179 | C | golden (36 lines) |
 | 3 | `internal/linkpreview/` | 879 | C | golden (82 lines) |
 | 3 | `internal/metrics/` | 479 | C | golden (272 lines) |
-| 3 | `internal/nativesender/` | 495 | C | golden (34 lines) |
+| 3 | `internal/nativesender/` | 495 | C | part (34 lines): sans-IO rtc-ice 0.21.5 does not yet gather external STUN/TURN reflexive or relay candidates (relay-only policy fails closed) |
 | 3 | `internal/nativesender/sendertest/` | 194 | C | golden (11 lines) |
 | 3 | `internal/web/` | 427 | C | part (28 lines): ACME automatic TLS (autocert) waits for a Rust ACME client |
 | 3 | `internal/webrtc/` | 13709 | C | golden (204 lines) |

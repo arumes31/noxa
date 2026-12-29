@@ -187,3 +187,54 @@ fn rtc_loopback_receiver_decrypts_live_srtp_h264_and_opus() {
     sender.close().expect("close sender");
     receiver.close();
 }
+
+#[test]
+fn rtc_loopback_receiver_buffers_candidate_before_offer_and_strips_a_prefix() {
+    let receiver = Arc::new(RtcLoopbackReceiver::new().expect("rtc loopback receiver"));
+
+    // Deliver a remote ICE candidate (with leading "a=" prefix) BEFORE offer().
+    receiver
+        .candidate(IceCandidate {
+            candidate: "a=candidate:99 1 udp 2122260223 127.0.0.1 12345 typ host".to_owned(),
+            sdp_mid: "0".to_owned(),
+            sdp_mline_index: 0,
+            peer: PEER_NATIVE.to_owned(),
+        })
+        .expect("candidate before offer must be buffered cleanly");
+    assert_eq!(receiver.candidates_before_offer().len(), 1);
+
+    // Now negotiate a live Sender through the same receiver; buffered candidate
+    // is drained right after set_remote_description and the session connects.
+    let transport = Arc::new(
+        RtcPeerTransport::new(RtcTransportConfig::loopback(false)).expect("rtc peer transport"),
+    );
+    let video_keys = Arc::new(Mutex::new(Encryptor::new()));
+    let sender = Arc::new(
+        Sender::new(Config {
+            signaling: Some(Arc::clone(&receiver) as Arc<dyn Signaling>),
+            transport: Some(transport),
+            keys: Some(video_keys),
+            audio_keys: None,
+            on_keyframe_request: None,
+            on_estimate: None,
+            initial_bitrate: 0,
+            max_bitrate: 0,
+            start_time: None,
+        })
+        .expect("new sender after pre-offer candidate"),
+    );
+    receiver.set_sender(&sender);
+
+    assert!(
+        receiver.wait_connected(Duration::from_secs(10)),
+        "receiver did not connect after draining buffered pre-offer candidate"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sender.connection_state() != PeerConnectionState::Connected {
+        assert!(Instant::now() < deadline, "sender did not connect");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    sender.close().expect("close sender");
+    receiver.close();
+}

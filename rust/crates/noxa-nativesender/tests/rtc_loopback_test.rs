@@ -1,12 +1,12 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use noxa_framecrypt::{Encryptor, canonical_h264};
 use noxa_gocompat_time::Time;
 use noxa_nativesender::{
-    AUDIO_TRACK_ID, Config, Error, Ladder, Level, PEER_NATIVE, PeerConnectionState,
-    RtcPeerTransport, RtcTransportConfig, Sender, TRACK_ID, TrackSlot,
+    AUDIO_TRACK_ID, Config, Error, IceTransportPolicy, Ladder, Level, PEER_NATIVE,
+    PeerConnectionState, RtcPeerTransport, RtcTransportConfig, Sender, TRACK_ID, TrackSlot,
 };
 use noxa_nativesender_sendertest::{RtcLoopbackReceiver, decrypt, decrypt_opus};
 use noxa_netproto::MEDIA_E2EE_VERSION;
@@ -104,19 +104,28 @@ fn rtc_sender_streams_encrypted_h264_and_handles_pli_fir_and_gcc_ladder() {
         "local candidates must be staged until answer"
     );
 
+    // Verify Sender::Config initial_bitrate (6 Mbps) was wired into RtcPeerTransport.
+    assert_eq!(
+        sender.stats().estimate_bps,
+        6_000_000,
+        "Sender::Config initial_bitrate must be wired into SendSideBwe"
+    );
+
     // Wait for real ICE + DTLS + SRTP handshake to finish on both peers.
     assert!(
         receiver.wait_connected(Duration::from_secs(10)),
         "receiver did not reach Connected"
     );
     let deadline = Instant::now() + Duration::from_secs(10);
-    while sender.connection_state() != PeerConnectionState::Connected {
+    while sender.connection_state() != PeerConnectionState::Connected
+        || !saw_connected_cb.load(Ordering::SeqCst)
+    {
         assert!(Instant::now() < deadline, "sender did not reach Connected");
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        saw_connected_cb.load(Ordering::SeqCst)
-            || sender.connection_state() == PeerConnectionState::Connected
+        saw_connected_cb.load(Ordering::SeqCst),
+        "on_connection_state_change callback did not observe Connected"
     );
 
     // Key gap & fail-closed checks.
@@ -202,13 +211,19 @@ fn rtc_sender_streams_encrypted_h264_and_handles_pli_fir_and_gcc_ladder() {
         .write_rtcp_remb(ssrc, 1_200_000.0)
         .expect("write REMB");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while estimate_updates.load(Ordering::SeqCst) == 0 {
+    loop {
+        let cur_est = sender.stats().estimate_bps;
+        let cur_level = ladder.lock().unwrap().current();
+        if cur_est == 1_200_000 && cur_level.fps == 30 && cur_level.max_height == 720 {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
-            "REMB did not trigger on_estimate"
+            "REMB did not lower effective bitrate and step down ladder (estimate_bps={cur_est}, level={cur_level:?})"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(estimate_updates.load(Ordering::SeqCst) > 0);
     let level = ladder.lock().unwrap().current();
     assert_eq!(level.fps, 30, "expected ladder step-down to 30 fps");
     assert_eq!(level.max_height, 720, "expected ladder step-down to 720p");
@@ -348,6 +363,164 @@ fn rtc_sender_streams_encrypted_h264_and_opus_audio_loopback() {
     assert_eq!(st.frames_sent, 5);
     assert_eq!(st.audio_frames_sent, 20);
     assert_eq!(st.audio_frames_dropped, 1);
+
+    sender.close().expect("close");
+    receiver.close();
+}
+
+#[test]
+fn rtc_transport_relay_policy_fails_closed_without_host_leak() {
+    let err = match RtcPeerTransport::new(RtcTransportConfig {
+        ice_transport_policy: IceTransportPolicy::Relay,
+        include_loopback: true,
+        ..RtcTransportConfig::default()
+    }) {
+        Ok(_) => panic!("Relay policy must fail closed"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, Error::Transport(ref msg) if msg.contains("Relay") && msg.contains("host candidates")),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn rtc_on_estimate_calling_sender_stats_does_not_deadlock() {
+    let receiver = Arc::new(RtcLoopbackReceiver::new().expect("loopback receiver"));
+    let transport = Arc::new(
+        RtcPeerTransport::new(RtcTransportConfig::loopback(false)).expect("rtc peer transport"),
+    );
+
+    let material = [0x33u8; 32];
+    let keys = Arc::new(Mutex::new(Encryptor::new()));
+    {
+        let mut enc = keys.lock().unwrap();
+        enc.set_key(1, 2, &material).expect("set key");
+        enc.activate(1).expect("activate");
+    }
+
+    let sender_ref: Arc<OnceLock<Weak<Sender>>> = Arc::new(OnceLock::new());
+    let sender_ref_cb = Arc::clone(&sender_ref);
+    let observed_stats_bps = Arc::new(AtomicI64::new(0));
+    let obs_cb = Arc::clone(&observed_stats_bps);
+    let start = Time::from_unix(1_700_000_000, 0);
+
+    let sender = Arc::new(
+        Sender::new(Config {
+            signaling: Some(Arc::clone(&receiver) as Arc<dyn noxa_nativesender::Signaling>),
+            transport: Some(Arc::clone(&transport) as Arc<dyn noxa_nativesender::PeerTransport>),
+            keys: Some(keys),
+            audio_keys: None,
+            on_keyframe_request: None,
+            on_estimate: Some(Arc::new(move |bps| {
+                // Re-entrantly calling sender.stats() inside on_estimate must
+                // NEVER deadlock on TransportInner::state.
+                if let Some(weak) = sender_ref_cb.get()
+                    && let Some(s) = weak.upgrade()
+                {
+                    let st = s.stats();
+                    if st.estimate_bps == 1_000_000 {
+                        obs_cb.store(bps, Ordering::SeqCst);
+                    }
+                }
+            })),
+            initial_bitrate: 4_000_000,
+            max_bitrate: 8_000_000,
+            start_time: Some(start),
+        })
+        .expect("new sender"),
+    );
+    let _ = sender_ref.set(Arc::downgrade(&sender));
+    receiver.set_sender(&sender);
+
+    assert!(receiver.wait_connected(Duration::from_secs(10)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sender.connection_state() != PeerConnectionState::Connected {
+        assert!(Instant::now() < deadline, "sender did not connect");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let au = encoder_au(true, &[0x11; 200]);
+    sender.write_frame(&au, true, &[], start).expect("frame");
+    let ssrc = receiver.wait_ssrc(Duration::from_secs(5)).expect("ssrc");
+
+    receiver
+        .write_rtcp_remb(ssrc, 1_000_000.0)
+        .expect("write REMB");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while observed_stats_bps.load(Ordering::SeqCst) != 1_000_000 {
+        assert!(
+            Instant::now() < deadline,
+            "on_estimate callback calling sender.stats() timed out or deadlocked"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    sender.close().expect("close");
+    receiver.close();
+}
+
+#[test]
+fn rtc_live_twcc_and_rtcp_sr_rr_feedback() {
+    let receiver = Arc::new(RtcLoopbackReceiver::new().expect("loopback receiver"));
+    let transport = Arc::new(
+        RtcPeerTransport::new(RtcTransportConfig::loopback(false)).expect("rtc peer transport"),
+    );
+
+    let material = [0x44u8; 32];
+    let keys = Arc::new(Mutex::new(Encryptor::new()));
+    {
+        let mut enc = keys.lock().unwrap();
+        enc.set_key(1, 2, &material).expect("set key");
+        enc.activate(1).expect("activate");
+    }
+
+    let start = Time::from_unix(1_700_000_000, 0);
+    let sender = Arc::new(
+        Sender::new(Config {
+            signaling: Some(Arc::clone(&receiver) as Arc<dyn noxa_nativesender::Signaling>),
+            transport: Some(Arc::clone(&transport) as Arc<dyn noxa_nativesender::PeerTransport>),
+            keys: Some(keys),
+            audio_keys: None,
+            on_keyframe_request: None,
+            on_estimate: None,
+            initial_bitrate: 3_000_000,
+            max_bitrate: 8_000_000,
+            start_time: Some(start),
+        })
+        .expect("new sender"),
+    );
+    receiver.set_sender(&sender);
+
+    assert!(receiver.wait_connected(Duration::from_secs(10)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sender.connection_state() != PeerConnectionState::Connected {
+        assert!(Instant::now() < deadline, "sender did not connect");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Stream paced video frames across >1s so rtc's 1s SR/RR interceptors and
+    // TWCC receiver feedback both fire over live UDP/SRTP/SRTCP.
+    let stream_deadline = Instant::now() + Duration::from_secs(4);
+    let mut frame_idx = 0i64;
+    while !sender.stats().has_remote && Instant::now() < stream_deadline {
+        let is_key = frame_idx % 15 == 0;
+        let au = encoder_au(is_key, &[0x21; 1400]);
+        sender
+            .write_frame(&au, is_key, &[], start.add(frame_idx * 50_000_000))
+            .expect("write frame");
+        frame_idx += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let st = sender.stats();
+    assert!(
+        st.has_remote,
+        "expected live RTCP ReceiverReport from RtcLoopbackReceiver (frames_sent={})",
+        st.frames_sent
+    );
+    assert!(st.estimate_bps > 0);
+    assert!(st.packets_sent >= st.frames_sent);
 
     sender.close().expect("close");
     receiver.close();

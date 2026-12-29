@@ -43,16 +43,31 @@ async fn live_two_rtc_media_peers_loopback_handshake_and_rtp() {
         .await
         .expect("peer_a set_remote_answer");
 
-    // Also exercise trickle ICE candidate exchange explicitly.
-    for c in peer_a.local_candidates() {
-        let _ = peer_b
-            .add_ice_candidate(c.candidate, c.sdp_mid, c.sdp_mline_index)
-            .await;
+    // Verify each loopback peer emits its host candidate exactly once (no duplicates)
+    // and that trickle ICE admission (including optional leading "a=" prefix) succeeds.
+    let cands_a = peer_a.local_candidates();
+    let cands_b = peer_b.local_candidates();
+    assert_eq!(
+        cands_a.len(),
+        1,
+        "expected 1 unique local candidate on peer_a"
+    );
+    assert_eq!(
+        cands_b.len(),
+        1,
+        "expected 1 unique local candidate on peer_b"
+    );
+    for c in cands_a {
+        peer_b
+            .add_ice_candidate(format!("a={}", c.candidate), c.sdp_mid, c.sdp_mline_index)
+            .await
+            .expect("peer_b add_ice_candidate");
     }
-    for c in peer_b.local_candidates() {
-        let _ = peer_a
+    for c in cands_b {
+        peer_a
             .add_ice_candidate(c.candidate, c.sdp_mid, c.sdp_mline_index)
-            .await;
+            .await
+            .expect("peer_a add_ice_candidate");
     }
 
     // Wait for both peers to connect over real ICE + DTLS + SRTP.

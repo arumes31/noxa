@@ -176,6 +176,9 @@ pub trait PeerTransport: Send + Sync {
         _handler: Arc<dyn Fn(PeerConnectionState) + Send + Sync>,
     ) {
     }
+    /// Applies initial/min/max bitrate limits (bits/s) to the transport's
+    /// bandwidth estimator prior to SDP negotiation.
+    fn configure_bitrate(&self, _initial_bitrate: i64, _min_bitrate: i64, _max_bitrate: i64) {}
     fn create_offer_sdp(&self, has_audio: bool) -> Result<String, Error>;
     fn set_remote_answer_sdp(&self, sdp: &str) -> Result<(), Error>;
     fn add_ice_candidate(&self, candidate: IceCandidate) -> Result<(), Error>;
@@ -358,23 +361,35 @@ impl Sender {
         let (Some(signaling), Some(keys)) = (cfg.signaling, cfg.keys) else {
             return Err(Error::MissingSignalingOrKeys);
         };
-        let Some(transport) = cfg.transport else {
-            return Err(Error::Transport(
-                "native sender needs peer transport".into(),
-            ));
-        };
+        let has_audio = cfg.audio_keys.is_some();
         let max_bitrate = if cfg.max_bitrate <= 0 {
             8_000_000
         } else {
             cfg.max_bitrate
         };
+        let min_bitrate = MIN_BITRATE.min(max_bitrate);
         let initial_bitrate = if cfg.initial_bitrate <= 0 {
             2_500_000_i64.min(max_bitrate)
         } else {
             cfg.initial_bitrate
+        }
+        .clamp(min_bitrate, max_bitrate);
+        let transport: Arc<dyn PeerTransport> = match cfg.transport {
+            Some(t) => {
+                if cfg.initial_bitrate > 0 || cfg.max_bitrate > 0 {
+                    t.configure_bitrate(initial_bitrate, min_bitrate, max_bitrate);
+                }
+                t
+            }
+            None => Arc::new(RtcPeerTransport::new(RtcTransportConfig {
+                initial_bitrate,
+                max_bitrate,
+                min_bitrate,
+                include_audio: has_audio,
+                ..RtcTransportConfig::default()
+            })?),
         };
         let ssrc = transport.video_ssrc();
-        let has_audio = cfg.audio_keys.is_some();
         let audio_ssrc = if has_audio { transport.audio_ssrc() } else { 0 };
         let stats = Stats {
             ssrc,
