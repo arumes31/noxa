@@ -173,7 +173,14 @@ impl TcpServer {
                     _ => unreachable!(),
                 }
             }
-            MSG_CLIENT_INFO_QUERY => self.handle_client_info_query(client, mt, frame).await,
+            MSG_CLIENT_INFO_QUERY => {
+                if let Some(ext) = self.deps.extension_dispatcher.as_ref()
+                    && ext.dispatch(self, client, mt, frame).await?
+                {
+                    return Ok(());
+                }
+                self.handle_client_info_query(client, mt, frame).await
+            }
             MSG_COMPLAINT => self.handle_complaint(client, mt, frame).await,
             MSG_COMPLAINT_LIST => self.handle_complaint_list(client, mt, frame).await,
             MSG_COMPLAINT_CLEAR => self.handle_complaint_clear(client, mt, frame).await,
