@@ -7,9 +7,12 @@
 //! invariants. On non-Windows targets, this crate compiles with zero `unsafe`
 //! and returns clean portable fallbacks.
 
+pub mod audio_playback;
 pub mod gaming_overlay;
 pub mod hotkeys;
 pub mod keyprotect;
+pub mod native_capture;
+pub mod opus_loader;
 pub mod rename;
 pub mod system;
 pub mod tray;
@@ -19,23 +22,36 @@ use std::sync::Arc;
 use noxa_client::KeyProtector;
 use noxa_client::desktop::{
     BalloonBackend, CpuTimeBackend, DesktopIntegrationBackend, DisplayCapturePowerBackend,
-    GamingOverlayBackend, HotkeyBackend, PriorityBoostBackend, TaskbarBackend, ToastBackend,
-    TrayBackend, WindowControlBackend,
+    GamingOverlayBackend, HotkeyBackend, NativeCaptureBackend, PriorityBoostBackend,
+    TaskbarBackend, ToastBackend, TrayBackend, WindowControlBackend,
 };
 #[cfg(not(target_os = "windows"))]
 use noxa_client::desktop::{
     NoopDesktopIntegrationBackend, NoopPriorityBoostBackend, NoopTaskbarBackend,
     NoopWindowControlBackend, UnsupportedBalloonBackend, UnsupportedCpuBackend,
     UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend,
-    UnsupportedToastBackend,
+    UnsupportedNativeCaptureBackend, UnsupportedToastBackend,
 };
 #[cfg(not(target_os = "windows"))]
 use noxa_client_updater::DefaultExclusiveRename;
 use noxa_client_updater::ExclusiveRename;
 
+pub use audio_playback::{
+    MAX_GAIN, MAX_PCM_OUT_BYTES, MAX_SAMPLE_RATE, MAX_WAV_BYTES, MIN_SAMPLE_RATE, ScaledPcm,
+    Win32WaveOutPlayer, parse_and_scale_wav_pcm,
+};
 pub use gaming_overlay::Win32GamingOverlayBackend;
 pub use hotkeys::Win32HotkeyBackend;
 pub use keyprotect::Win32KeyProtector;
+pub use native_capture::{
+    THUMBNAIL_JPEG_QUALITY, Win32MonitorInfo, Win32NativeCaptureBackend, bgra_to_rgba,
+    encode_bgra_thumbnail_jpeg, thumbnail_output_size,
+};
+pub use opus_loader::{
+    MAX_OPUS_DLL_BYTES, MAX_OPUS_PACKET_BYTES, OpusEncoder, OpusLibrary,
+    PINNED_OPUS_DLL_SHA256_RAW, default_opus_dll_path, parse_sha256_pin, pinned_opus_sha256,
+    verify_opus_file_sha256, verify_sha256_bytes,
+};
 pub use rename::{Win32ExclusiveRename, recovery_windows_extended_path};
 pub use system::{
     Win32BalloonBackend, Win32CpuTimeBackend, Win32DesktopIntegrationBackend,
@@ -96,6 +112,21 @@ pub fn default_window_control_backend() -> Arc<dyn WindowControlBackend> {
     }
 }
 
+/// Returns the platform default [`NativeCaptureBackend`]: real Win32 monitor
+/// and window discovery + GDI thumbnail rendering ([`Win32NativeCaptureBackend`])
+/// on Windows, and [`UnsupportedNativeCaptureBackend`] elsewhere.
+#[must_use]
+pub fn default_native_capture_backend() -> Arc<dyn NativeCaptureBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(Win32NativeCaptureBackend)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(UnsupportedNativeCaptureBackend)
+    }
+}
+
 /// Bundle of platform desktop backends constructed by [`build_platform_backends`].
 pub struct PlatformDesktopBackends {
     pub tray_backend: Option<Arc<dyn TrayBackend>>,
@@ -109,6 +140,7 @@ pub struct PlatformDesktopBackends {
     pub window_control: Arc<dyn WindowControlBackend>,
     pub gaming_overlay_backend: Arc<dyn GamingOverlayBackend>,
     pub toast_backend: Arc<dyn ToastBackend>,
+    pub native_capture_backend: Arc<dyn NativeCaptureBackend>,
 }
 
 /// Builds the full platform desktop backend bundle: real Win32 implementations
@@ -143,6 +175,7 @@ pub fn build_platform_backends(
             window_control: Arc::new(Win32WindowControlBackend),
             gaming_overlay_backend: Arc::new(Win32GamingOverlayBackend),
             toast_backend: Arc::new(Win32ToastBackend::new()),
+            native_capture_backend: Arc::new(Win32NativeCaptureBackend),
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -160,6 +193,7 @@ pub fn build_platform_backends(
             window_control: Arc::new(NoopWindowControlBackend),
             gaming_overlay_backend: Arc::new(UnsupportedGamingOverlayBackend),
             toast_backend: Arc::new(UnsupportedToastBackend),
+            native_capture_backend: Arc::new(UnsupportedNativeCaptureBackend),
         }
     }
 }
@@ -181,6 +215,8 @@ mod tests {
         }
         let _renamer = default_exclusive_rename();
         let _wc = default_window_control_backend();
+        let nc = default_native_capture_backend();
+        assert_eq!(nc.supported(), cfg!(target_os = "windows"));
         let bundle = build_platform_backends(None);
         assert!(bundle.tray_backend.is_none());
         assert_eq!(
@@ -189,6 +225,10 @@ mod tests {
         );
         assert_eq!(
             bundle.hotkey_backend.passive_available(),
+            cfg!(target_os = "windows")
+        );
+        assert_eq!(
+            bundle.native_capture_backend.supported(),
             cfg!(target_os = "windows")
         );
     }

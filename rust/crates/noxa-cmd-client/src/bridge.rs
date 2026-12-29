@@ -13,10 +13,11 @@ use noxa_client::app::{App, AppConfig, ConnectTabResult, DesktopHooks, TabInfo};
 use noxa_client::desktop::{
     BalloonNotifier, CaptureBoost, CpuSampler, DesktopIntegrationBackend, DisplayCapturePower,
     GamingOverlayController, GamingOverlaySnapshot, GamingOverlaySpeaker, HotkeyEvent,
-    HotkeyManager, NativeToastActivation, NativeToastManager, NativeToastRequest,
-    NoopDesktopIntegrationBackend, NoopTaskbarBackend, TaskbarBackend, TrayBackend, TrayController,
-    TrayIconKey, TrayMenuState, UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend,
-    UnsupportedHotkeyBackend, UnsupportedToastBackend,
+    HotkeyManager, NativeCaptureBackend, NativeToastActivation, NativeToastManager,
+    NativeToastRequest, NoopDesktopIntegrationBackend, NoopTaskbarBackend, TaskbarBackend,
+    TrayBackend, TrayController, TrayIconKey, TrayMenuState, UnsupportedDisplayCapturePower,
+    UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend, UnsupportedNativeCaptureBackend,
+    UnsupportedToastBackend,
 };
 use noxa_client::e2ee::{
     DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, signed_e2e_key_record, unseal_channel_key,
@@ -520,6 +521,7 @@ pub struct BridgeConfig {
     pub cpu_sampler: Option<Arc<CpuSampler>>,
     pub balloon_notifier: Option<Arc<BalloonNotifier>>,
     pub login_password_store: Option<LoginPasswordStore>,
+    pub native_capture_backend: Option<Arc<dyn NativeCaptureBackend>>,
     pub e2ee_hooks: Option<Arc<HostE2eeHooks>>,
 }
 
@@ -546,6 +548,7 @@ impl BridgeConfig {
             cpu_sampler: None,
             balloon_notifier: None,
             login_password_store: None,
+            native_capture_backend: None,
             e2ee_hooks: None,
         }
     }
@@ -613,6 +616,7 @@ pub struct ClientUiBridge {
     cpu_sampler: Arc<CpuSampler>,
     balloon_notifier: Arc<BalloonNotifier>,
     login_password_store: Option<LoginPasswordStore>,
+    native_capture: Arc<dyn NativeCaptureBackend>,
     audio_cues: AudioCueResolver,
     audio_playback: Arc<dyn AudioPlaybackBackend>,
     updater: Option<Arc<UpdaterEngine>>,
@@ -800,6 +804,10 @@ impl ClientUiBridge {
             .take()
             .unwrap_or_else(|| Arc::new(BalloonNotifier::unsupported()));
         let login_password_store = cfg.login_password_store.take();
+        let native_capture = cfg
+            .native_capture_backend
+            .take()
+            .unwrap_or_else(|| Arc::new(UnsupportedNativeCaptureBackend));
 
         let initial_settings = cfg.app_config.settings.clone();
         let settings_snapshot = Arc::new(Mutex::new(initial_settings.clone()));
@@ -899,6 +907,7 @@ impl ClientUiBridge {
             cpu_sampler,
             balloon_notifier,
             login_password_store,
+            native_capture,
             audio_cues: cfg.audio_cues,
             audio_playback: cfg.audio_playback,
             updater: cfg.updater,
@@ -1022,6 +1031,11 @@ impl ClientUiBridge {
     #[must_use]
     pub fn login_password_store(&self) -> Option<&LoginPasswordStore> {
         self.login_password_store.as_ref()
+    }
+
+    #[must_use]
+    pub fn native_capture(&self) -> &Arc<dyn NativeCaptureBackend> {
+        &self.native_capture
     }
 
     /// Reports whether a live native OS tray icon backend actually initialized.

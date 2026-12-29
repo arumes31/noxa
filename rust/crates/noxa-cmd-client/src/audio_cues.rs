@@ -4,7 +4,7 @@
 
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
@@ -92,6 +92,60 @@ impl AudioPlaybackBackend for RecordingAudioPlayback {
     }
 
     fn stop_all(&self) {}
+}
+
+/// Native Windows WAV audio cue playback backend backed by
+/// [`noxa_client_win32::Win32WaveOutPlayer`] and a confined
+/// [`AudioCueResolver`]. Remains 100% safe (`#![forbid(unsafe_code)]`) by
+/// delegating Win32 `waveOut` FFI to `noxa-client-win32`.
+pub struct Win32AudioPlayback {
+    resolver: AudioCueResolver,
+    player: noxa_client_win32::Win32WaveOutPlayer,
+}
+
+impl Win32AudioPlayback {
+    /// Creates a new [`Win32AudioPlayback`] anchored at `resolver`.
+    pub fn new(resolver: AudioCueResolver) -> Result<Self, String> {
+        let player = noxa_client_win32::Win32WaveOutPlayer::new()?;
+        Ok(Self { resolver, player })
+    }
+}
+
+impl AudioPlaybackBackend for Win32AudioPlayback {
+    fn play_cue(&self, cue: &ResolvedAudioCue, gain: f32) -> Result<(), String> {
+        let wav_bytes = self.resolver.load_wav_bytes(&cue.relative_asset_path)?;
+        self.player.play_wav_bytes(&wav_bytes, gain)
+    }
+
+    fn stop_all(&self) {
+        self.player.stop_all();
+    }
+}
+
+/// Returns the default native non-headless [`AudioPlaybackBackend`]:
+/// [`Win32AudioPlayback`] on Windows (falling back to [`NullAudioPlayback`]
+/// with a warning if worker init fails) and [`NullAudioPlayback`] on
+/// non-Windows targets.
+#[must_use]
+pub fn default_native_audio_playback(resolver: AudioCueResolver) -> Arc<dyn AudioPlaybackBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        match Win32AudioPlayback::new(resolver) {
+            Ok(backend) => Arc::new(backend),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to initialize Win32 audio playback backend; falling back to silent audio"
+                );
+                Arc::new(NullAudioPlayback)
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = resolver;
+        Arc::new(NullAudioPlayback)
+    }
 }
 
 /// Confined local WAV cue resolver backed by `cap_std::fs::Dir` so catalog
@@ -347,4 +401,64 @@ pub fn is_safe_wav_relpath(rel: &str) -> bool {
 #[must_use]
 pub fn is_valid_wav_header(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win32_audio_playback_validates_and_plays_confined_wav_cue() {
+        let dir = std::env::temp_dir().join(format!(
+            "noxa-audio-cue-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sounds_dir = dir.join("sounds");
+        std::fs::create_dir_all(&sounds_dir).expect("create temp sounds dir");
+
+        // 16-bit mono 48 kHz 10 ms silence WAV
+        let data = vec![0u8; 480 * 2];
+        let riff_size = (4 + 24 + 8 + data.len()) as u32;
+        let mut wav = Vec::with_capacity(8 + riff_size as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(sounds_dir.join("dm.wav"), &wav).expect("write dm.wav");
+
+        let resolver = AudioCueResolver::from_assets_dir(dir.clone());
+        let cue = resolver.resolve_sound("dm").expect("resolve dm sound cue");
+        let playback = Win32AudioPlayback::new(resolver.clone()).expect("init Win32AudioPlayback");
+        playback.play_cue(&cue, 0.5).expect("play valid cue");
+        playback.stop_all();
+
+        let bad_cue = ResolvedAudioCue {
+            id: "bad",
+            kind: AudioCueKind::Sound,
+            relative_asset_path: "../escape.wav".to_owned(),
+            resolved_path: None,
+            gain: 1.0,
+        };
+        assert!(playback.play_cue(&bad_cue, 1.0).is_err());
+
+        let default_backend = default_native_audio_playback(resolver);
+        default_backend
+            .play_cue(&cue, 0.25)
+            .expect("default native audio playback plays cue");
+        default_backend.stop_all();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

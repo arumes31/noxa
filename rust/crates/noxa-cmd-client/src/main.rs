@@ -2,10 +2,10 @@
 
 use std::io::Write as _;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use noxa_cmd_client::{
-    CliCommand, NullAudioPlayback, dispatch_cli, parse_cli_args, run_native_client_app_on_runtime,
+    AudioCueResolver, CliCommand, default_native_audio_playback, dispatch_cli, parse_cli_args,
+    run_native_client_app_on_runtime,
 };
 
 fn main() -> ExitCode {
@@ -32,7 +32,10 @@ fn main() -> ExitCode {
     // handle for background network/updater/E2EE tasks and clean on_exit shutdown.
     let result = match parse_cli_args(&args) {
         Ok(CliCommand::Run(cfg)) if !cfg.headless => {
-            run_native_client_app_on_runtime(&cfg, &runtime, Arc::new(NullAudioPlayback), |k| {
+            let audio_playback = default_native_audio_playback(AudioCueResolver::discover(
+                cfg.assets_dir.as_deref(),
+            ));
+            run_native_client_app_on_runtime(&cfg, &runtime, audio_playback, |k| {
                 std::env::var(k).ok()
             })
             .map(|_| ())
