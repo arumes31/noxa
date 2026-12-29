@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
-  <img src=".github/assets/banner-light.svg" width="100%" alt="noXa: Self-hosted voice, video, screen sharing and chat.">
-</picture>
+<img src="assets/readme/hero.svg" width="100%" alt="noXa: self-hosted voice, video, screen sharing and chat on a server you run yourself. Go server, Windows desktop client, installable web app, PostgreSQL." />
 
 [![Release](https://img.shields.io/github/v/release/arumes31/noxa?style=flat-square&labelColor=black&logo=github)](https://github.com/arumes31/noxa/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/arumes31/noxa/ci.yml?branch=main&style=flat-square&labelColor=black&logo=githubactions&label=CI)](https://github.com/arumes31/noxa/actions/workflows/ci.yml)
