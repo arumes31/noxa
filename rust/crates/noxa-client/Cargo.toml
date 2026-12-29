@@ -1,6 +1,6 @@
 [package]
 name = "noxa-client"
-description = "Client core, Double Ratchet, E2EE/DM, and control-connection/media runtime layer (port of client/ Waves 7A, 7C-1, 7C-2, 7D-1)"
+description = "Client core, Double Ratchet, E2EE/DM, control-connection/media runtime, and headless app/tabs/chat/files/admin/previews layer (port of client/ Waves 7A, 7C-1, 7C-2, 7D-1, 7D-2a)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+argon2 = "0.5"
 base64 = "0.23.1"
 blake2 = "0.10.6"
 cap-std = "4"
@@ -17,6 +18,7 @@ hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 noxa-admission = { path = "../noxa-admission" }
 noxa-auth = { path = "../noxa-auth" }
+noxa-authorization = { path = "../noxa-authorization" }
 noxa-connectionbenchmark = { path = "../noxa-connectionbenchmark" }
 noxa-deviceproof = { path = "../noxa-deviceproof" }
 noxa-devicetrust = { path = "../noxa-devicetrust" }
@@ -42,6 +44,9 @@ tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 url = "2"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }

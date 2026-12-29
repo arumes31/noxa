@@ -19,8 +19,8 @@ use noxa_client::config_migration::migrate_legacy_config;
 use noxa_client::identity::{
     DPAPI_PREFIX, Identity, IdentityManager, PROTECTION_DPAPI, decode_identity, export_identity_to,
     identity_id_from_name, load_identity_at_strict, load_or_create_identity_at,
-    migrate_legacy_identity, resolve_active_in, save_identity_with_protection, security_level,
-    stamp_identity_exported, validate_identity_id,
+    migrate_legacy_identity, migrate_legacy_identity_checked, resolve_active_in,
+    save_identity_with_protection, security_level, stamp_identity_exported, validate_identity_id,
 };
 use noxa_client::identity_local_data::{
     DeletionFence, LocalTomb, RATCHET_CONFLICT, RATCHET_ERASING, RATCHET_TOMBSTONE, ServerScope,
@@ -34,7 +34,7 @@ use noxa_client::login_passwords::{
     LoginCredentialManager, LoginPasswordStore, LoginPasswords, LoginRequest, login_password_key,
 };
 use noxa_client::security::download::{
-    DownloadHistory, DownloadReservationRegistry, MAX_DOWNLOAD_HISTORY,
+    DownloadHistory, DownloadReservationRegistry, MAX_DOWNLOAD_HISTORY, partial_download_path,
 };
 use noxa_client::security::external_url::external_url;
 use noxa_client::security::hotkeyspec::{
@@ -998,7 +998,14 @@ fn download_destination_and_folder_history() {
     let target = dir.path().join("report.pdf");
     let guard = reg.reserve(&target).unwrap();
     assert!(reg.reserve(&target).is_err());
-    assert!(reg.reserve(&dir.path().join("report.pdf.vcxpart")).is_err());
+    // Completed filename ending in .vcxpart lives in the separate destination namespace.
+    let vcxpart_dest = dir.path().join("report.pdf.vcxpart");
+    let vcx_guard = reg.reserve(&vcxpart_dest).unwrap();
+    drop(vcx_guard);
+    // Reserving the dedicated partial path directly must collide with `target`.
+    let part = partial_download_path(&target).unwrap();
+    fs::create_dir_all(part.parent().unwrap()).unwrap();
+    assert!(reg.reserve(&part).is_err());
     drop(guard);
     assert!(reg.reserve(&target).is_ok());
 
@@ -1768,4 +1775,66 @@ fn coderabbit_wave7a_regressions_identities_log_redaction_and_hue() {
     let spam = "http://".repeat(10_000);
     let out = redact_log_secrets(spam.as_bytes());
     assert_eq!(out, spam.as_bytes());
+}
+
+#[test]
+fn migrate_legacy_identity_checked_never_overwrites_or_swallows_dir_errors() {
+    let dir = TempDir::new("id-migrate-checked");
+    let ids_dir = dir.path().join("identities");
+    fs::create_dir_all(&ids_dir).unwrap();
+
+    let legacy_id = Identity::generate("legacy").unwrap();
+    let newer_id = Identity::generate("newer").unwrap();
+    let legacy_raw = serde_json::to_vec_pretty(&legacy_id).unwrap();
+    let newer_raw = serde_json::to_vec_pretty(&newer_id).unwrap();
+    fs::write(dir.path().join("identity.json"), &legacy_raw).unwrap();
+    let default_path = ids_dir.join("default.json");
+    fs::write(&default_path, &newer_raw).unwrap();
+
+    // Existing default.json must remain intact.
+    migrate_legacy_identity_checked(dir.path(), &ids_dir).unwrap();
+    assert_eq!(fs::read(&default_path).unwrap(), newer_raw);
+
+    // Non-NotFound directory errors (e.g. ENOTDIR when identities path is a file)
+    // must propagate rather than being swallowed as an empty store.
+    let bad_dir = TempDir::new("id-migrate-enotdir");
+    fs::write(bad_dir.path().join("identity.json"), &legacy_raw).unwrap();
+    let not_a_dir = bad_dir.path().join("identities");
+    fs::write(&not_a_dir, b"not a directory").unwrap();
+    let err_notdir = migrate_legacy_identity_checked(bad_dir.path(), &not_a_dir)
+        .expect_err("non-directory identities path must propagate error");
+    assert!(
+        err_notdir.contains("reading identities directory"),
+        "err={err_notdir}"
+    );
+
+    // On Unix, a write/traverse-only identities/ dir (0300) cannot be enumerated:
+    // migration must propagate the directory-access error instead of treating the
+    // store as empty and overwriting default.json.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Skip permission assertion only when running as root (UID 0 bypasses 0300).
+        let is_root = fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("Uid:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .map(|u| u == "0")
+            })
+            .unwrap_or(false);
+        if !is_root {
+            fs::set_permissions(&ids_dir, fs::Permissions::from_mode(0o300)).unwrap();
+            let err = migrate_legacy_identity_checked(dir.path(), &ids_dir)
+                .expect_err("0300 directory enumeration error must propagate");
+            assert!(err.contains("reading identities directory"), "err={err}");
+            fs::set_permissions(&ids_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                fs::read(&default_path).unwrap(),
+                newer_raw,
+                "newer default.json must not be overwritten by legacy copy"
+            );
+        }
+    }
 }

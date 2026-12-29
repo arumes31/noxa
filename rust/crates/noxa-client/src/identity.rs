@@ -4,8 +4,8 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -276,16 +276,18 @@ pub fn write_identity_at(path: &Path, raw: &[u8]) -> io::Result<()> {
     write_private_file_atomic(&dir.join(name), raw)
 }
 
-/// Lists sorted valid identity file stems inside `dir`.
-pub fn identity_ids(dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+/// Lists sorted valid identity file stems inside `dir`, returning `Ok(vec![])`
+/// only when `dir` does not exist and propagating directory-access errors.
+fn identity_ids_checked(dir: &Path) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+    for entry in entries {
+        let entry = entry?;
+        let ft = entry.file_type()?;
         if ft.is_dir() {
             continue;
         }
@@ -300,19 +302,88 @@ pub fn identity_ids(dir: &Path) -> Vec<String> {
         }
     }
     out.sort();
-    out
+    Ok(out)
+}
+
+/// Lists sorted valid identity file stems inside `dir`.
+pub fn identity_ids(dir: &Path) -> Vec<String> {
+    identity_ids_checked(dir).unwrap_or_default()
+}
+
+/// Atomically creates a new identity file at `path` (mode `0600`) without ever
+/// overwriting an existing file. Returns `Ok(false)` if `path` already exists.
+fn write_identity_exclusive_at(path: &Path, raw: &[u8]) -> io::Result<bool> {
+    let (dir, name) =
+        identity_file_location(path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    create_dir_all_mode(&dir, 0o700)?;
+    let target = dir.join(&name);
+
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| io::Error::other(e.to_string()))?;
+    let temp = dir.join(format!(".migrate-tmp-{}", hex::encode(nonce)));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&temp)?;
+    let write_res = f.write_all(raw).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+
+    let link_res = fs::hard_link(&temp, &target);
+    let _ = fs::remove_file(&temp);
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => {
+            // Filesystem without hardlink support: exclusive O_CREAT|O_EXCL fallback.
+            let mut ex_opts = OpenOptions::new();
+            ex_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                ex_opts.mode(0o600);
+            }
+            match ex_opts.open(&target) {
+                Ok(mut out) => {
+                    if let Err(err) = out.write_all(raw).and_then(|()| out.sync_all()) {
+                        drop(out);
+                        let _ = fs::remove_file(&target);
+                        return Err(err);
+                    }
+                    Ok(true)
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(err) => Err(err),
+            }
+        }
+    }
 }
 
 /// Copies legacy `<root_dir>/identity.json` into `<identities_dir>/default.json`
 /// when `identities_dir` has no identities yet (leaving legacy intact).
 ///
-/// Propagates read/permission/copy failures when a legacy `identity.json`
-/// exists so callers do not silently mint a replacement identity.
+/// Propagates directory-enumeration and read/permission/copy failures so access
+/// errors never look like an empty store and an existing `default.json` can
+/// never be overwritten.
 pub fn migrate_legacy_identity_checked(
     root_dir: &Path,
     identities_dir: &Path,
 ) -> Result<(), String> {
-    if !identity_ids(identities_dir).is_empty() {
+    let existing = identity_ids_checked(identities_dir).map_err(|err| {
+        format!(
+            "reading identities directory {}: {err}",
+            identities_dir.display()
+        )
+    })?;
+    if !existing.is_empty() {
         return Ok(());
     }
     let legacy = root_dir.join("identity.json");
@@ -329,11 +400,12 @@ pub fn migrate_legacy_identity_checked(
     if raw.is_empty() {
         return Ok(());
     }
-    write_identity_at(
+    let _ = write_identity_exclusive_at(
         &identities_dir.join(format!("{DEFAULT_IDENTITY_ID}.json")),
         &raw,
     )
-    .map_err(|err| format!("migrating legacy identity failed: {err}"))
+    .map_err(|err| format!("migrating legacy identity failed: {err}"))?;
+    Ok(())
 }
 
 /// Copies legacy `<root_dir>/identity.json` into `<identities_dir>/default.json`
@@ -758,6 +830,49 @@ impl IdentityManager {
         Arc::clone(&self.fence)
     }
 
+    /// Returns the key protector configured for this manager.
+    #[must_use]
+    pub fn protector(&self) -> &dyn KeyProtector {
+        self.protector.as_ref()
+    }
+
+    /// Reports whether OS key protection is enabled (`protection_mode != "off"`).
+    #[must_use]
+    pub fn protection_wanted(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .protection_mode
+            != "off"
+    }
+
+    /// Resolves `(active_id, path)` for the currently selected identity.
+    #[must_use]
+    pub fn resolve_active(&self) -> (String, PathBuf) {
+        let active = self.active_identity_id();
+        resolve_active_in(&self.root_dir, &self.identities_dir(), &active)
+    }
+
+    /// Returns the file path for identity `id` after validating its identifier.
+    pub fn identity_path_for(&self, id: &str) -> Result<PathBuf, String> {
+        self.path_for(id)
+    }
+
+    /// Loads or creates the currently active identity and returns `(identity, path)`.
+    pub fn active_identity(&self) -> Result<(Identity, PathBuf), String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.identities_dir();
+        migrate_legacy_identity_checked(&self.root_dir, &dir)?;
+        let (active_id, active_path) =
+            resolve_active_in(&self.root_dir, &dir, &guard.active_identity);
+        let wanted = guard.protection_mode != "off";
+        let id = load_or_create_identity_at(&active_path, self.protector.as_ref(), wanted)?;
+        if guard.active_identity != active_id {
+            guard.active_identity = active_id;
+        }
+        Ok((id, active_path))
+    }
+
     /// Sweeps interrupted local-data deletions under the manager's mutation lock.
     pub fn sweep_local_tombs(&self) -> bool {
         let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -771,6 +886,15 @@ impl IdentityManager {
             .unwrap_or_else(|e| e.into_inner())
             .active_identity
             .clone()
+    }
+
+    /// Sets the in-memory active identity ID without touching disk (used for
+    /// rolling back an uncommitted settings update).
+    pub fn set_active_identity_id(&self, id: impl Into<String>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_identity = id.into();
     }
 
     /// Returns the identity change generation counter.

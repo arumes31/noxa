@@ -2899,3 +2899,87 @@ fn stream_diagnostic_exporter_recovers_from_poisoned_mutex() {
     let outcome = exporter.save_with(r#"{"ok":true}"#, || Ok(None));
     assert_eq!(outcome, SaveDiagnosticOutcome::Cancelled);
 }
+
+#[tokio::test]
+async fn concurrent_plaintext_dial_cannot_clobber_attached_tls_transfer_metadata() {
+    let dir = temp_dir("tls-bound-transport");
+    let (_acceptor, fp) = spawn_tls_server_cert(&dir);
+    let cert_der = b"attached-tls-leaf-cert-der".to_vec();
+
+    // Start a plaintext listener that rejects TLS and accepts plaintext fallback.
+    let plain_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind plain");
+    let plain_addr = plain_listener.local_addr().unwrap().to_string();
+    let plain_srv = tokio::spawn(async move {
+        // 1st connection: TLS ClientHello -> send garbage to force plaintext fallback.
+        if let Ok((mut s, _)) = plain_listener.accept().await {
+            let _ = s.write_all(b"not tls\n").await;
+        }
+        // 2nd connection: plaintext dial -> hold open briefly so connect_with does not install.
+        if let Ok((mut s, _)) = plain_listener.accept().await {
+            let _ = read_frame_async(&mut s).await;
+            let reject = encode(
+                MSG_AUTH_RESPONSE,
+                &AuthResponse {
+                    ok: false,
+                    reason: "rejected".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let _ = write_frame_async(&mut s, &reject).await;
+        }
+    });
+
+    let cm = ConnManager::new(ConnConfig {
+        allow_plaintext: true,
+        ..Default::default()
+    });
+    let (client_stream, _server_stream) = tokio::io::duplex(16 * 1024);
+    cm.set_tls_metadata_for_test(true, &fp, false);
+    cm.set_peer_certificate_der_for_test(cert_der.clone());
+    cm.attach_stream(DialedStream {
+        stream: Box::new(client_stream),
+        transport: TransportKind::TcpTls,
+        remote_addr: Some("127.0.0.1:12333".to_owned()),
+    });
+
+    let before = cm.transfer_target_snapshot().expect("attached snapshot");
+    assert!(before.tls_used);
+    assert_eq!(before.fingerprint, fp);
+    assert_eq!(before.peer_certificate_der, cert_der);
+
+    // A second connect_with dialing a plaintext server fails auth without installing.
+    let err = cm
+        .connect_with(&plain_addr, &plain_addr, Authenticate::default(), None)
+        .await
+        .expect_err("second connect should be rejected");
+    assert!(err.to_string().contains("rejected"), "err={err}");
+
+    // The still-installed TLS transport must retain its original TLS metadata so
+    // transfer target resolution cannot be downgraded to plaintext.
+    let after = cm
+        .transfer_target_snapshot()
+        .expect("still attached snapshot");
+    assert!(after.tls_used, "installed transport must remain TLS");
+    assert_eq!(after.fingerprint, fp);
+    assert_eq!(after.peer_certificate_der, cert_der);
+    assert_eq!(after.transfer_epoch, before.transfer_epoch);
+
+    let err_downgrade = noxa_client::app::files::resolve_ft_target(
+        &cm,
+        &noxa_netproto::FileTransferInitResponse {
+            port: 12334,
+            tls: false,
+            ..Default::default()
+        },
+    )
+    .expect_err("must still refuse plaintext transfer port");
+    assert!(
+        err_downgrade.contains("plaintext"),
+        "unexpected err: {err_downgrade}"
+    );
+
+    cm.disconnect().await;
+    let _ = plain_srv.await;
+    let _ = fs::remove_dir_all(&dir);
+}
