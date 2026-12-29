@@ -29,7 +29,7 @@ RUN npx vite build --outDir /out/web/app && npx vite build -c vite.sw.config.js 
 
 # -----------------------------------------------------------------------------
 # Target-architecture musl sysroot for cross-compiling C dependencies
-# (aws-lc-sys, zstd-sys) without running rustc under QEMU emulation.
+# (aws-lc-sys) without running rustc under QEMU emulation.
 # -----------------------------------------------------------------------------
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS rust-sysroot
 RUN apk add --no-cache musl-dev libgcc libgcc-static
@@ -77,18 +77,19 @@ COPY rust ./rust
 
 RUN --mount=type=cache,id=noxa-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=noxa-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=noxa-cargo-target-${TARGETARCH},target=/src/rust/target \
+    --mount=type=cache,id=noxa-cargo-target-${TARGETARCH},target=/cargo-target \
     set -eu; \
     case "${TARGETARCH}" in \
-      amd64) RUST_TARGET="x86_64-unknown-linux-musl"; CLANG_TARGET="x86_64-alpine-linux-musl"; CMAKE_ARCH="x86_64" ;; \
-      arm64) RUST_TARGET="aarch64-unknown-linux-musl"; CLANG_TARGET="aarch64-alpine-linux-musl"; CMAKE_ARCH="aarch64" ;; \
+      amd64) RUST_TARGET="x86_64-unknown-linux-musl"; CLANG_TARGET="x86_64-alpine-linux-musl" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-musl"; CLANG_TARGET="aarch64-alpine-linux-musl" ;; \
       *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    export RUSTUP_TOOLCHAIN=1.100.1; \
+    export CARGO_TARGET_DIR=/cargo-target; \
+    export RUSTUP_TOOLCHAIN="${RUST_VERSION}"; \
     cd /src/rust; \
     if [ -z "${NOXA_VERSION}" ]; then \
       cargo build --release --locked -p noxa-cmd-version; \
-      NOXA_VERSION="$(/src/rust/target/release/noxa-cmd-version -root /src -format version)"; \
+      NOXA_VERSION="$(/cargo-target/release/noxa-cmd-version -root /src -format version)"; \
     fi; \
     export NOXA_VERSION NOXA_COMMIT NOXA_DIRTY NOXA_BUILD_DATE NOXA_UPDATE_REPO; \
     export CARGO_PROFILE_RELEASE_STRIP=symbols; \
@@ -102,16 +103,6 @@ RUN --mount=type=cache,id=noxa-cargo-registry,target=/usr/local/cargo/registry \
       export "CXXFLAGS_${TARGET_ENV}=--target=${CLANG_TARGET} --sysroot=/sysroot"; \
       export "CARGO_TARGET_${TARGET_UPPER}_LINKER=clang"; \
       export "CARGO_TARGET_${TARGET_UPPER}_RUSTFLAGS=-C target-feature=+crt-static -C link-arg=--target=${CLANG_TARGET} -C link-arg=--sysroot=/sysroot -C link-arg=-fuse-ld=lld"; \
-      export CMAKE_SYSTEM_NAME=Linux; \
-      export CMAKE_SYSTEM_PROCESSOR="${CMAKE_ARCH}"; \
-      export CMAKE_C_COMPILER=clang; \
-      export CMAKE_C_COMPILER_TARGET="${CLANG_TARGET}"; \
-      export CMAKE_ASM_COMPILER=clang; \
-      export CMAKE_ASM_COMPILER_TARGET="${CLANG_TARGET}"; \
-      export CMAKE_AR=/usr/bin/llvm-ar; \
-      export CMAKE_RANLIB=/usr/bin/llvm-ranlib; \
-      export CMAKE_SYSROOT=/sysroot; \
-      export CMAKE_C_COMPILER_WORKS=1; \
     else \
       export RUSTFLAGS="-C target-feature=+crt-static"; \
     fi; \
@@ -121,10 +112,10 @@ RUN --mount=type=cache,id=noxa-cargo-registry,target=/usr/local/cargo/registry \
       -p noxa-cmd-adduser --bin noxa-adduser \
       -p noxa-cmd-role-setup --bin noxa-role-setup; \
     mkdir -p /out; \
-    cp "/src/rust/target/${RUST_TARGET}/release/noxa-server" /out/noxa; \
-    cp "/src/rust/target/${RUST_TARGET}/release/noxa-migrate" /out/migrate; \
-    cp "/src/rust/target/${RUST_TARGET}/release/noxa-adduser" /out/adduser; \
-    cp "/src/rust/target/${RUST_TARGET}/release/noxa-role-setup" /out/role-setup
+    cp "/cargo-target/${RUST_TARGET}/release/noxa-server" /out/noxa; \
+    cp "/cargo-target/${RUST_TARGET}/release/noxa-migrate" /out/migrate; \
+    cp "/cargo-target/${RUST_TARGET}/release/noxa-adduser" /out/adduser; \
+    cp "/cargo-target/${RUST_TARGET}/release/noxa-role-setup" /out/role-setup
 
 # -----------------------------------------------------------------------------
 # Speech engine stage: the sherpa-onnx TTS CLI and the Supertonic 3 int8 model
