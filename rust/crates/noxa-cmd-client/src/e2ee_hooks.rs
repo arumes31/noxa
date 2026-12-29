@@ -1168,7 +1168,15 @@ impl RatchetAppHook for HostRatchetHook {
         entry: &'a ChatOutboxEntry,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            if entry.scope != "direct" || !entry.attempted || !self.is_configured(cm) {
+            let snap = cm.session_snapshot();
+            // Fail closed when disconnected (`!snap.connected`) because
+            // `detach_state_locked` clears `caps.olm`; only skip when non-direct,
+            // never attempted, guest, or connected to a server without Olm.
+            if entry.scope != "direct"
+                || !entry.attempted
+                || snap.is_guest
+                || (snap.connected && !snap.caps.olm)
+            {
                 return Ok(());
             }
             let consumer = if let Some(c) = self.hooks.active_ratchet_consumer(cm) {
@@ -1390,6 +1398,12 @@ impl RatchetSessionHost for ConnRatchetHost {
         };
         let data = val.get("data").unwrap_or(&Value::Null);
         if kind == "ratchet_message" {
+            let is_new = data.get("is_new").and_then(Value::as_bool).unwrap_or(true);
+            if !is_new {
+                // `on_project` already emitted `!is_new` records; skip here to
+                // avoid double-emitting updates and duplicates.
+                return;
+            }
             if let Ok(rec) = serde_json::from_value::<RatchetRecord>(data.clone()) {
                 self.hooks.emit_local_ratchet_record(&self.cm, rec, true);
             }

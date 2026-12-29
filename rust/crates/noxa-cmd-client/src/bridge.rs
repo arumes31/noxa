@@ -950,14 +950,11 @@ impl ClientUiBridge {
     pub fn drain_events(&mut self) -> usize {
         self.in_flight_tasks.retain(|h| !h.is_finished());
         let mut count = 0usize;
-        // Drain locally authenticated ratchet records losslessly before/alongside
-        // the bounded server-event queue so remote traffic can never drop local
-        // ratchet history replay or live decrypted messages.
-        while let Ok(ev) = self.local_ratchet_rx.try_recv() {
-            count += 1;
-            self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
-        }
         let mut bounded_drained = 0usize;
+        // Drain bounded server/UI events (and resync on overflow) BEFORE local
+        // ratchet records so newly created server tabs (`tab_update`) and
+        // member rosters (`snapshot`) are populated before ratchet history
+        // replay is projected onto those tabs.
         while bounded_drained < BRIDGE_EVENT_CHANNEL_CAPACITY {
             let Ok(ev) = self.event_rx.try_recv() else {
                 break;
@@ -987,6 +984,12 @@ impl ClientUiBridge {
         }
         if self.event_overflowed.swap(false, Ordering::AcqRel) {
             self.resync_after_event_overflow();
+        }
+        // Drain locally authenticated ratchet records losslessly so remote
+        // traffic can never drop local ratchet history replay or live messages.
+        while let Ok(ev) = self.local_ratchet_rx.try_recv() {
+            count += 1;
+            self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
         }
         count
     }
@@ -1379,9 +1382,10 @@ impl ClientUiBridge {
                     && let Some(tab_id) = self.target_tab_id(origin_tab_id)
                 {
                     // Never allow untrusted server `chat_deleted` to delete an
-                    // authenticated E2EE message; ratchet deletes travel over
-                    // the authenticated local ratchet channel.
-                    if self.message_is_encrypted(&tab_id, msg_id) {
+                    // authenticated E2EE DM; ratchet deletes travel over the
+                    // authenticated local ratchet channel. Encrypted channel
+                    // and server-wide messages still delete via `chat_deleted`.
+                    if self.message_is_encrypted_dm(&tab_id, msg_id) {
                         return;
                     }
                     self.delete_tab_message(&tab_id, msg_id);
@@ -2409,6 +2413,12 @@ impl ClientUiBridge {
         let tab_id = self.ui_state.servers[target_idx].tab_id.clone();
 
         if rec.purpose == "edit" || rec.purpose == "delete" {
+            // Skip unaccepted (`pending`/`rejected`/`aborted`) outbound self
+            // mutations before marking `rec.key` seen, matching
+            // `apply_ratchet_record` in `noxa-client/src/ratchet/session.rs`.
+            if rec.is_self && !rec.status.is_empty() && rec.status != "accepted" {
+                return;
+            }
             if !rec.key.is_empty() {
                 let seen = self.seen_ratchet_keys.entry(tab_id.clone()).or_default();
                 if !seen.insert(rec.key.clone()) {
