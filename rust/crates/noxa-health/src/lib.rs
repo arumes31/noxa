@@ -17,6 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -64,8 +65,36 @@ const FORWARDING_HEADERS: [&str; 5] = [
 /// Boxed `Send` future used by handlers and probes.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Boxed body error type for streaming HTTP handlers.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Boxed HTTP response body supporting both buffered and streaming responses.
+pub type BoxedBody = BoxBody<Bytes, BoxError>;
+
 /// Asynchronous HTTP handler operating on buffered request/response bodies.
 pub type Handler = Arc<dyn Fn(Request<Bytes>) -> BoxFuture<'static, Response<Bytes>> + Send + Sync>;
+
+/// Asynchronous raw HTTP handler supporting streaming response bodies (such as
+/// `/dl/`) and HTTP/1.1 protocol upgrades (such as `/events` WebSockets).
+pub type RawHandler = Arc<
+    dyn Fn(
+            Request<Incoming>,
+            PeerInfo,
+            watch::Receiver<bool>,
+        ) -> BoxFuture<'static, Response<BoxedBody>>
+        + Send
+        + Sync,
+>;
+
+/// Converts a buffered [`Response<Bytes>`] into a [`Response<BoxedBody>`].
+#[must_use]
+pub fn boxed_bytes_response(resp: Response<Bytes>) -> Response<BoxedBody> {
+    let (parts, body) = resp.into_parts();
+    Response::from_parts(
+        parts,
+        Full::new(body).map_err(|never| match never {}).boxed(),
+    )
+}
 
 /// Readiness probe callback: `Ok(())` means ready; `Err(reason)` means not ready.
 pub type ReadyProbe = Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
@@ -242,6 +271,57 @@ pub fn direct_loopback(req: &Request<Bytes>) -> bool {
     is_direct_loopback(&peer.remote_addr, req.headers())
 }
 
+/// Validates TLS, direct loopback, or trusted-proxy `X-Forwarded-Proto: https`
+/// transport requirements for requests carrying credentials or sensitive
+/// content, returning the effective [`PeerInfo`] (with `remote_addr` rewritten
+/// to the nearest untrusted `X-Forwarded-For` hop when behind a trusted proxy)
+/// or a `403 Forbidden` response.
+pub fn check_secure_credentials(
+    headers: &HeaderMap,
+    peer: &PeerInfo,
+    trusted: &[IpNet],
+) -> Result<PeerInfo, Response<Bytes>> {
+    let parsed_peer = addr::parse_addr_port(&peer.remote_addr).map(|(ip, _)| ip.unmap());
+    let peer_trusted = parsed_peer
+        .as_ref()
+        .is_some_and(|ip| addr::trusted_addr(ip, trusted));
+
+    let proto_values: Vec<&[u8]> = headers
+        .get_all("x-forwarded-proto")
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    let proxy_https =
+        peer_trusted && proto_values.len() == 1 && proto_values[0].eq_ignore_ascii_case(b"https");
+
+    if !peer.is_tls && !is_direct_loopback(&peer.remote_addr, headers) && !proxy_https {
+        let mut res = http_error(
+            StatusCode::FORBIDDEN,
+            "content and credentials require HTTPS",
+        );
+        res.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Err(res);
+    }
+
+    let mut effective = peer.clone();
+    if peer_trusted && let Some(peer_ip) = parsed_peer {
+        let xff: Vec<&[u8]> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .collect();
+        let client = forwarded_client(&peer_ip, &xff, trusted);
+        if client != peer_ip {
+            effective = PeerInfo {
+                remote_addr: client.format_with_port(0),
+                is_tls: peer.is_tls,
+            };
+        }
+    }
+    Ok(effective)
+}
+
 /// Requires TLS, direct loopback access, or a single `X-Forwarded-Proto: https`
 /// assertion from an explicitly trusted immediate proxy.
 ///
@@ -255,51 +335,15 @@ pub fn require_secure_credentials(next: Handler, trusted: Vec<IpNet>) -> Handler
         let trusted = trusted.clone();
         async move {
             let peer = peer_info(&req);
-            let parsed_peer = addr::parse_addr_port(&peer.remote_addr).map(|(ip, _)| ip.unmap());
-            let peer_trusted = parsed_peer
-                .as_ref()
-                .is_some_and(|ip| addr::trusted_addr(ip, &trusted));
-
-            let proto_values: Vec<&[u8]> = req
-                .headers()
-                .get_all("x-forwarded-proto")
-                .iter()
-                .map(HeaderValue::as_bytes)
-                .collect();
-            let proxy_https = peer_trusted
-                && proto_values.len() == 1
-                && proto_values[0].eq_ignore_ascii_case(b"https");
-
-            if !peer.is_tls && !direct_loopback(&req) && !proxy_https {
-                let mut res = http_error(
-                    StatusCode::FORBIDDEN,
-                    "content and credentials require HTTPS",
-                );
-                res.headers_mut()
-                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                return res;
-            }
-
-            if peer_trusted && let Some(peer_ip) = parsed_peer {
-                let xff: Vec<&[u8]> = req
-                    .headers()
-                    .get_all("x-forwarded-for")
-                    .iter()
-                    .map(HeaderValue::as_bytes)
-                    .collect();
-                let client = forwarded_client(&peer_ip, &xff, &trusted);
-                if client != peer_ip {
-                    set_peer_info(
-                        &mut req,
-                        PeerInfo {
-                            remote_addr: client.format_with_port(0),
-                            is_tls: peer.is_tls,
-                        },
-                    );
+            match check_secure_credentials(req.headers(), &peer, &trusted) {
+                Ok(effective) => {
+                    if effective != peer {
+                        set_peer_info(&mut req, effective);
+                    }
+                    next(req).await
                 }
+                Err(res) => res,
             }
-
-            next(req).await
         }
     })
 }
@@ -460,9 +504,15 @@ enum RoutePrecheck {
 }
 
 #[derive(Clone)]
+enum RouteHandler {
+    Buffered(Handler),
+    Raw(RawHandler),
+}
+
+#[derive(Clone)]
 struct RouteEntry {
     pattern: String,
-    handler: Handler,
+    handler: RouteHandler,
     precheck: RoutePrecheck,
     skip_body: bool,
 }
@@ -475,6 +525,30 @@ struct Mux {
 
 impl Mux {
     fn handle(&self, pattern: String, handler: Handler, precheck: RoutePrecheck, skip_body: bool) {
+        self.insert(
+            pattern,
+            RouteHandler::Buffered(handler),
+            precheck,
+            skip_body,
+        );
+    }
+
+    fn handle_raw(&self, pattern: String, handler: RawHandler) {
+        self.insert(
+            pattern,
+            RouteHandler::Raw(handler),
+            RoutePrecheck::Any,
+            true,
+        );
+    }
+
+    fn insert(
+        &self,
+        pattern: String,
+        handler: RouteHandler,
+        precheck: RoutePrecheck,
+        skip_body: bool,
+    ) {
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = routes.iter_mut().find(|r| r.pattern == pattern) {
             existing.handler = handler;
@@ -512,7 +586,17 @@ impl Mux {
             async move {
                 let path = req.uri().path();
                 match mux.lookup(path) {
-                    Some(entry) => (entry.handler)(req).await,
+                    Some(RouteEntry {
+                        handler: RouteHandler::Buffered(h),
+                        ..
+                    }) => h(req).await,
+                    Some(RouteEntry {
+                        handler: RouteHandler::Raw(_),
+                        ..
+                    }) => http_error(
+                        StatusCode::NOT_IMPLEMENTED,
+                        "raw streaming route requires live listener",
+                    ),
                     None => http_error(StatusCode::NOT_FOUND, "404 page not found"),
                 }
             }
@@ -710,6 +794,11 @@ impl Server {
             .handle(pattern.into(), handler, RoutePrecheck::Any, false);
     }
 
+    /// Registers a raw streaming or upgrade-capable handler on the server's mux.
+    pub fn handle_raw(&self, pattern: impl Into<String>, handler: RawHandler) {
+        self.mux.handle_raw(pattern.into(), handler);
+    }
+
     /// Registers a GET-only endpoint suitable for authenticated or remote routes.
     pub fn handle_get(&self, pattern: impl Into<String>, handler: Handler) {
         self.mux.handle(
@@ -815,6 +904,7 @@ impl Server {
             let mux = mux.clone();
             let acceptor = acceptor.clone();
             let watcher = graceful.watcher();
+            let conn_shutdown_rx = self.shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut builder = auto::Builder::new(TokioExecutor::new());
                 builder
@@ -832,11 +922,12 @@ impl Server {
                 let svc = |is_tls: bool| {
                     let mux = mux.clone();
                     let remote_addr = peer_addr.to_string();
+                    let conn_shutdown_rx = conn_shutdown_rx.clone();
                     service_fn(move |req: Request<Incoming>| {
                         let mux = mux.clone();
                         let remote_addr = remote_addr.clone();
+                        let conn_shutdown_rx = conn_shutdown_rx.clone();
                         async move {
-                            let (parts, body) = req.into_parts();
                             let peer = PeerInfo {
                                 remote_addr,
                                 is_tls,
@@ -844,16 +935,23 @@ impl Server {
 
                             // Reject unknown routes, wrong methods, and non-loopback
                             // callers before buffering any request body bytes.
-                            let Some(route) = mux.lookup(parts.uri.path()) else {
+                            let Some(route) = mux.lookup(req.uri().path()) else {
                                 let mut res =
                                     http_error(StatusCode::NOT_FOUND, "404 page not found");
                                 apply_operational_headers(res.headers_mut());
-                                let (rparts, rbody) = res.into_parts();
-                                return Ok::<_, std::convert::Infallible>(Response::from_parts(
-                                    rparts,
-                                    Full::new(rbody),
+                                return Ok::<_, std::convert::Infallible>(boxed_bytes_response(
+                                    res,
                                 ));
                             };
+                            if let RouteHandler::Raw(raw_handler) = route.handler {
+                                let mut resp = raw_handler(req, peer, conn_shutdown_rx).await;
+                                apply_operational_headers(resp.headers_mut());
+                                return Ok::<_, std::convert::Infallible>(resp);
+                            }
+                            let RouteHandler::Buffered(buffered_handler) = route.handler else {
+                                unreachable!()
+                            };
+                            let (parts, body) = req.into_parts();
                             if matches!(
                                 route.precheck,
                                 RoutePrecheck::GetOnly | RoutePrecheck::LocalGet
@@ -861,10 +959,8 @@ impl Server {
                             {
                                 let mut res = method_not_allowed();
                                 apply_operational_headers(res.headers_mut());
-                                let (rparts, rbody) = res.into_parts();
-                                return Ok::<_, std::convert::Infallible>(Response::from_parts(
-                                    rparts,
-                                    Full::new(rbody),
+                                return Ok::<_, std::convert::Infallible>(boxed_bytes_response(
+                                    res,
                                 ));
                             }
                             if route.precheck == RoutePrecheck::LocalGet
@@ -875,10 +971,8 @@ impl Server {
                                     "endpoint is available on loopback only",
                                 );
                                 apply_operational_headers(res.headers_mut());
-                                let (rparts, rbody) = res.into_parts();
-                                return Ok::<_, std::convert::Infallible>(Response::from_parts(
-                                    rparts,
-                                    Full::new(rbody),
+                                return Ok::<_, std::convert::Infallible>(boxed_bytes_response(
+                                    res,
                                 ));
                             }
 
@@ -904,9 +998,8 @@ impl Server {
                                                 )
                                             };
                                         apply_operational_headers(res.headers_mut());
-                                        let (rparts, rbody) = res.into_parts();
                                         return Ok::<_, std::convert::Infallible>(
-                                            Response::from_parts(rparts, Full::new(rbody)),
+                                            boxed_bytes_response(res),
                                         );
                                     }
                                     Err(_) => {
@@ -915,9 +1008,8 @@ impl Server {
                                             "request timeout",
                                         );
                                         apply_operational_headers(res.headers_mut());
-                                        let (rparts, rbody) = res.into_parts();
                                         return Ok::<_, std::convert::Infallible>(
-                                            Response::from_parts(rparts, Full::new(rbody)),
+                                            boxed_bytes_response(res),
                                         );
                                     }
                                 }
@@ -925,13 +1017,9 @@ impl Server {
 
                             let mut buffered = Request::from_parts(parts, bytes);
                             set_peer_info(&mut buffered, peer);
-                            let mut resp = (route.handler)(buffered).await;
+                            let mut resp = buffered_handler(buffered).await;
                             apply_operational_headers(resp.headers_mut());
-                            let (rparts, rbody) = resp.into_parts();
-                            Ok::<_, std::convert::Infallible>(Response::from_parts(
-                                rparts,
-                                Full::new(rbody),
-                            ))
+                            Ok::<_, std::convert::Infallible>(boxed_bytes_response(resp))
                         }
                     })
                 };
@@ -947,7 +1035,7 @@ impl Server {
                         timeouts.idle_timeout,
                         timeouts.write_timeout,
                     ));
-                    let conn = builder.serve_connection(io, svc(true));
+                    let conn = builder.serve_connection_with_upgrades(io, svc(true));
                     let _ = watcher.watch(conn).await;
                 } else {
                     let io = TokioIo::new(TimeoutStream::new(
@@ -955,7 +1043,7 @@ impl Server {
                         timeouts.idle_timeout,
                         timeouts.write_timeout,
                     ));
-                    let conn = builder.serve_connection(io, svc(false));
+                    let conn = builder.serve_connection_with_upgrades(io, svc(false));
                     let _ = watcher.watch(conn).await;
                 }
             });

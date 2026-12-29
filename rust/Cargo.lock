@@ -2131,6 +2131,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-cmd-server"
+version = "0.7.1"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "ed25519-dalek",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "noxa-auth",
+ "noxa-authorization",
+ "noxa-broadcast",
+ "noxa-channels",
+ "noxa-chatcrypto",
+ "noxa-config",
+ "noxa-deviceproof",
+ "noxa-eventbus",
+ "noxa-filetransfer",
+ "noxa-grpcserver",
+ "noxa-health",
+ "noxa-logging",
+ "noxa-metrics",
+ "noxa-netproto",
+ "noxa-query",
+ "noxa-recorder",
+ "noxa-retention",
+ "noxa-rules",
+ "noxa-safecast",
+ "noxa-server",
+ "noxa-speechnames",
+ "noxa-state",
+ "noxa-store",
+ "noxa-tlscert",
+ "noxa-traffic",
+ "noxa-turn",
+ "noxa-version",
+ "noxa-web",
+ "noxa-webpush",
+ "noxa-webrtc",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "noxa-cmd-signrelease"
 version = "0.7.1"
 dependencies = [

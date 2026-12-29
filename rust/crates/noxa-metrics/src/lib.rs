@@ -169,9 +169,19 @@ impl HistogramState {
     }
 }
 
+/// Event-bus statistics sampled at scrape time (`registerEventBusMetrics` in `cmd/server/main.go`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventBusStats {
+    pub subscribers: i64,
+    pub published: u64,
+    pub dropped: u64,
+    pub evicted: u64,
+}
+
 type StateStatsFn = Box<dyn Fn() -> (i64, i64) + Send + Sync>;
 type IntCallbackFn = Box<dyn Fn() -> i64 + Send + Sync>;
 type DbPoolStatsFn = Box<dyn Fn() -> DbPoolStats + Send + Sync>;
+type EventBusStatsFn = Box<dyn Fn() -> EventBusStats + Send + Sync>;
 
 /// Prometheus-backed [`Sink`] and scrape registry.
 pub struct Metrics {
@@ -184,6 +194,7 @@ pub struct Metrics {
     udp_inbound_queue_depth: OnceLock<IntCallbackFn>,
     recorder_session_count: OnceLock<IntCallbackFn>,
     db_pool_stats: OnceLock<DbPoolStatsFn>,
+    event_bus_stats: OnceLock<EventBusStatsFn>,
 
     udp_dropped: AtomicU64,
     udp_rate_limited: AtomicU64,
@@ -229,6 +240,7 @@ impl Metrics {
             udp_inbound_queue_depth: OnceLock::new(),
             recorder_session_count: OnceLock::new(),
             db_pool_stats: OnceLock::new(),
+            event_bus_stats: OnceLock::new(),
             udp_dropped: AtomicU64::new(0),
             udp_rate_limited: AtomicU64::new(0),
             tcp_connections: AtomicU64::new(0),
@@ -256,6 +268,15 @@ impl Metrics {
         F: Fn() -> DbPoolStats + Send + Sync + 'static,
     {
         let _ = self.db_pool_stats.set(Box::new(stats));
+    }
+
+    /// Registers a scrape-time event-bus statistics callback (`noxa_eventbus_*`).
+    /// First registration wins.
+    pub fn register_event_bus_stats<F>(&self, stats: F)
+    where
+        F: Fn() -> EventBusStats + Send + Sync + 'static,
+    {
+        let _ = self.event_bus_stats.set(Box::new(stats));
     }
 
     /// Registers the state snapshot callback `(clients, channels)`. First
@@ -509,6 +530,31 @@ impl Metrics {
                 "noxa_db_pool_wait_duration_seconds_total",
                 "Total time spent waiting for PostgreSQL pool connections.",
                 s.wait_duration.as_secs_f64(),
+            ));
+        }
+
+        // eventbus_* (only when registered)
+        if let Some(cb) = self.event_bus_stats.get() {
+            let s = cb();
+            families.push(scalar_counter(
+                "noxa_eventbus_dropped_total",
+                "Events dropped because a subscriber was not draining its buffer.",
+                s.dropped as f64,
+            ));
+            families.push(scalar_counter(
+                "noxa_eventbus_evicted_total",
+                "Subscribers evicted for persistently failing to drain.",
+                s.evicted as f64,
+            ));
+            families.push(scalar_counter(
+                "noxa_eventbus_published_total",
+                "Events published to the event bus.",
+                s.published as f64,
+            ));
+            families.push(scalar_gauge(
+                "noxa_eventbus_subscribers",
+                "Current number of event-bus subscribers (bots).",
+                non_negative(s.subscribers),
             ));
         }
 
