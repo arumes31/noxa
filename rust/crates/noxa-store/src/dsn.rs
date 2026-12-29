@@ -25,7 +25,7 @@ use rustls::{
 use tokio::task::JoinHandle;
 use tokio_postgres::{Client, Config as PgConfig, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
-use x509_parser::extensions::GeneralName;
+use x509_parser::extensions::{GeneralName, ParsedExtension};
 use zeroize::Zeroizing;
 
 use crate::error::Error;
@@ -543,12 +543,16 @@ impl ServerCertVerifier for NoCertificateVerification {
 ///
 /// Delegates to `WebPkiServerVerifier` first. When `rustls-webpki` rejects an
 /// explicitly configured `sslrootcert` certificate with `CaUsedAsEndEntity`
-/// (the standard self-signed `CA:TRUE` PostgreSQL server certificate accepted
-/// by libpq and Go's `crypto/x509`), accepts it ONLY when the server's
-/// presented leaf certificate is an exact byte-for-byte match to one of the
-/// operator's explicitly pinned `sslrootcert` certificates, is self-signed
-/// (`subject == issuer`), is within its validity window, and (for
+/// (surfaced as `CertificateError::Other(_)` for the standard self-issued
+/// `CA:TRUE` PostgreSQL server certificate accepted by libpq and Go's
+/// `crypto/x509`), accepts it ONLY when the server's presented leaf certificate
+/// is an exact byte-for-byte match to one of the operator's explicitly pinned
+/// `sslrootcert` certificates, is self-issued (`subject == issuer`) with
+/// `CA:TRUE`, has no unhandled critical extensions, satisfies Key Usage /
+/// Extended Key Usage (when present), is within its validity window, and (for
 /// `verify-full`) matches `server_name` via Subject Alternative Name.
+/// Proof-of-possession of the private key is still enforced by
+/// `verify_tls12_signature` / `verify_tls13_signature`.
 #[derive(Debug)]
 struct PgServerVerifier {
     inner: Arc<WebPkiServerVerifier>,
@@ -572,16 +576,66 @@ impl PgServerVerifier {
             return Err(original_err);
         }
 
-        let (_, cert) = x509_parser::parse_x509_certificate(end_entity.as_ref())
+        let (rem, cert) = x509_parser::parse_x509_certificate(end_entity.as_ref())
             .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        if !rem.is_empty() {
+            return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
+        }
 
         let is_ca = cert
             .basic_constraints()
-            .ok()
-            .flatten()
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?
             .is_some_and(|bc| bc.value.ca);
         if !is_ca || cert.subject() != cert.issuer() {
             return Err(original_err);
+        }
+
+        // Reject any unrecognized critical extension per RFC 5280 §4.2.
+        for ext in cert.extensions() {
+            if !ext.critical {
+                continue;
+            }
+            let supported = matches!(
+                ext.parsed_extension(),
+                ParsedExtension::BasicConstraints(_)
+                    | ParsedExtension::KeyUsage(_)
+                    | ParsedExtension::ExtendedKeyUsage(_)
+                    | ParsedExtension::SubjectAlternativeName(_)
+                    | ParsedExtension::SubjectKeyIdentifier(_)
+                    | ParsedExtension::AuthorityKeyIdentifier(_)
+            );
+            if !supported {
+                return Err(original_err);
+            }
+        }
+
+        // Enforce Extended Key Usage when present (must allow serverAuth or anyEKU).
+        match cert.extended_key_usage() {
+            Ok(Some(eku)) => {
+                if !(eku.value.server_auth || eku.value.any) {
+                    return Err(TlsError::InvalidCertificate(
+                        CertificateError::InvalidPurpose,
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding)),
+        }
+
+        // Enforce Key Usage when present (must allow TLS server authentication).
+        match cert.key_usage() {
+            Ok(Some(ku)) => {
+                if !(ku.value.digital_signature()
+                    || ku.value.key_encipherment()
+                    || ku.value.key_agreement())
+                {
+                    return Err(TlsError::InvalidCertificate(
+                        CertificateError::InvalidPurpose,
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding)),
         }
 
         let now_secs = i64::try_from(now.as_secs())
@@ -674,11 +728,9 @@ impl ServerCertVerifier for PgServerVerifier {
             Err(TlsError::InvalidCertificate(
                 CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
             )) if !self.verify_hostname => Ok(ServerCertVerified::assertion()),
-            Err(
-                err @ TlsError::InvalidCertificate(
-                    CertificateError::Other(_) | CertificateError::UnknownIssuer,
-                ),
-            ) => self.verify_pinned_self_signed_ca(end_entity, server_name, now, err),
+            Err(err @ TlsError::InvalidCertificate(CertificateError::Other(_))) => {
+                self.verify_pinned_self_signed_ca(end_entity, server_name, now, err)
+            }
             Err(err) => Err(err),
         }
     }
@@ -961,6 +1013,7 @@ mod tests {
                 SanType::DnsName("postgres".try_into().unwrap()),
                 SanType::DnsName("*.db.internal".try_into().unwrap()),
                 SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                SanType::IpAddress(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
             ],
             valid_before,
             valid_after,
@@ -1005,7 +1058,11 @@ mod tests {
         let ip_ok = ServerName::try_from("127.0.0.1").unwrap();
         full_verifier
             .verify_server_cert(&pg_der, &[], &ip_ok, &[], now_unix)
-            .expect("matching IP SAN must pass verify-full");
+            .expect("matching IPv4 SAN must pass verify-full");
+        let ip6_ok = ServerName::try_from("::1").unwrap();
+        full_verifier
+            .verify_server_cert(&pg_der, &[], &ip6_ok, &[], now_unix)
+            .expect("matching IPv6 SAN must pass verify-full");
 
         // Mismatched DNS, multi-label wildcard, bare suffix, and mismatched IP fail verify-full.
         for bad in [
@@ -1013,6 +1070,7 @@ mod tests {
             "a.b.db.internal",
             "db.internal",
             "127.0.0.2",
+            "::2",
         ] {
             let name = ServerName::try_from(bad).unwrap();
             let err = full_verifier
@@ -1063,5 +1121,106 @@ mod tests {
         full_verifier
             .verify_server_cert(&other_ca_der, &[], &pg_name, &[], now_unix)
             .expect_err("unpinned CA cert must never pass");
+
+        // A pinned self-signed CA cert with clientAuth-only EKU must be rejected.
+        let mut client_eku_params = CertificateParams::default();
+        client_eku_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        client_eku_params.subject_alt_names =
+            vec![SanType::DnsName("postgres".try_into().unwrap())];
+        client_eku_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        client_eku_params.not_before = valid_before;
+        client_eku_params.not_after = valid_after;
+        let client_eku_der = client_eku_params
+            .self_signed(&KeyPair::generate().unwrap())
+            .unwrap()
+            .der()
+            .clone();
+        let mut eku_store = RootCertStore::empty();
+        eku_store.add(client_eku_der.clone()).unwrap();
+        let eku_inner = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(eku_store),
+            Arc::new(noxa_tlscert::provider()),
+        )
+        .build()
+        .unwrap();
+        let eku_verifier = PgServerVerifier {
+            inner: eku_inner,
+            verify_hostname: true,
+            pinned_roots: vec![client_eku_der.clone()],
+        };
+        let err = eku_verifier
+            .verify_server_cert(&client_eku_der, &[], &pg_name, &[], now_unix)
+            .expect_err("clientAuth-only EKU must be rejected");
+        assert!(matches!(
+            err,
+            TlsError::InvalidCertificate(CertificateError::InvalidPurpose)
+        ));
+
+        // A pinned self-signed CA cert with keyCertSign-only KeyUsage must be rejected.
+        let mut ku_params = CertificateParams::default();
+        ku_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ku_params.subject_alt_names = vec![SanType::DnsName("postgres".try_into().unwrap())];
+        ku_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        ku_params.not_before = valid_before;
+        ku_params.not_after = valid_after;
+        let ku_der = ku_params
+            .self_signed(&KeyPair::generate().unwrap())
+            .unwrap()
+            .der()
+            .clone();
+        let mut ku_store = RootCertStore::empty();
+        ku_store.add(ku_der.clone()).unwrap();
+        let ku_inner = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(ku_store),
+            Arc::new(noxa_tlscert::provider()),
+        )
+        .build()
+        .unwrap();
+        let ku_verifier = PgServerVerifier {
+            inner: ku_inner,
+            verify_hostname: true,
+            pinned_roots: vec![ku_der.clone()],
+        };
+        let err = ku_verifier
+            .verify_server_cert(&ku_der, &[], &pg_name, &[], now_unix)
+            .expect_err("keyCertSign-only KeyUsage must be rejected");
+        assert!(matches!(
+            err,
+            TlsError::InvalidCertificate(CertificateError::InvalidPurpose)
+        ));
+
+        // A pinned self-signed CA cert with an unrecognized critical extension must be rejected.
+        let mut crit_params = CertificateParams::default();
+        crit_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        crit_params.subject_alt_names = vec![SanType::DnsName("postgres".try_into().unwrap())];
+        let mut custom_ext = rcgen::CustomExtension::from_oid_content(
+            &[1, 2, 840, 113549, 1, 9, 99],
+            vec![0x05, 0x00],
+        );
+        custom_ext.set_criticality(true);
+        crit_params.custom_extensions = vec![custom_ext];
+        crit_params.not_before = valid_before;
+        crit_params.not_after = valid_after;
+        let crit_der = crit_params
+            .self_signed(&KeyPair::generate().unwrap())
+            .unwrap()
+            .der()
+            .clone();
+        let mut crit_store = RootCertStore::empty();
+        crit_store.add(crit_der.clone()).unwrap();
+        let crit_inner = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(crit_store),
+            Arc::new(noxa_tlscert::provider()),
+        )
+        .build()
+        .unwrap();
+        let crit_verifier = PgServerVerifier {
+            inner: crit_inner,
+            verify_hostname: true,
+            pinned_roots: vec![crit_der.clone()],
+        };
+        crit_verifier
+            .verify_server_cert(&crit_der, &[], &pg_name, &[], now_unix)
+            .expect_err("unrecognized critical extension must be rejected");
     }
 }
