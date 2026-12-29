@@ -110,7 +110,7 @@ impl QuicDialer for QuinnQuicDialer {
         &'a self,
         addr: &'a str,
         mut tls_config: ClientConfig,
-        _state: Arc<Mutex<TofuHandshakeState>>,
+        state: Arc<Mutex<TofuHandshakeState>>,
     ) -> BoxFuture<'a, Result<DialedStream, ConnError>> {
         let timeout = self.dial_timeout;
         Box::pin(async move {
@@ -131,61 +131,122 @@ impl QuicDialer for QuinnQuicDialer {
             let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
 
             let resolve_budget = deadline.saturating_duration_since(Instant::now());
-            let mut addrs = tokio::time::timeout(resolve_budget, tokio::net::lookup_host(addr))
-                .await
-                .map_err(|_| ConnError::Timeout("dial quic resolve timeout".to_owned()))?
-                .map_err(|e| ConnError::Io(format!("dial quic resolve {addr}: {e}")))?;
-            let remote_addr = addrs
-                .next()
-                .ok_or_else(|| ConnError::Io(format!("dial quic: no addresses for {addr}")))?;
-
-            let bind_addr = bind_addr_for_target(remote_addr);
-            let mut endpoint = quinn::Endpoint::client(bind_addr)
-                .map_err(|e| ConnError::Io(format!("dial quic bind {bind_addr}: {e}")))?;
-            endpoint.set_default_client_config(client_cfg);
+            if resolve_budget.is_zero() {
+                return Err(ConnError::Timeout("dial quic resolve timeout".to_owned()));
+            }
+            let addrs: Vec<SocketAddr> =
+                tokio::time::timeout(resolve_budget, tokio::net::lookup_host(addr))
+                    .await
+                    .map_err(|_| ConnError::Timeout("dial quic resolve timeout".to_owned()))?
+                    .map_err(|e| ConnError::Io(format!("dial quic resolve {addr}: {e}")))?
+                    .collect();
+            if addrs.is_empty() {
+                return Err(ConnError::Io(format!("dial quic: no addresses for {addr}")));
+            }
 
             let sni = server_name_str(addr);
-            let connecting = endpoint
-                .connect(remote_addr, &sni)
-                .map_err(|e| ConnError::Transport(format!("dial quic connect: {e}")))?;
+            let mut last_err: Option<ConnError> = None;
 
-            let hs_budget = deadline.saturating_duration_since(Instant::now());
-            let conn = tokio::time::timeout(hs_budget, connecting)
-                .await
-                .map_err(|_| ConnError::Timeout("QUIC handshake timeout".to_owned()))?
-                .map_err(|e| ConnError::Transport(format!("QUIC handshake failed: {e}")))?;
-
-            let stream_budget = deadline.saturating_duration_since(Instant::now());
-            let (send, recv) = match tokio::time::timeout(stream_budget, conn.open_bi()).await {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(err)) => {
-                    conn.close(quinn::VarInt::from_u32(0), b"");
-                    return Err(ConnError::Transport(format!(
-                        "QUIC open control stream: {err}"
-                    )));
+            for (idx, remote_addr) in addrs.iter().copied().enumerate() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    last_err.get_or_insert_with(|| {
+                        ConnError::Timeout("QUIC handshake timeout".to_owned())
+                    });
+                    break;
                 }
-                Err(_) => {
-                    conn.close(quinn::VarInt::from_u32(0), b"");
-                    return Err(ConnError::Timeout(
-                        "QUIC open control stream timeout".to_owned(),
-                    ));
-                }
-            };
+                let remaining_addrs = (addrs.len() - idx) as u32;
+                let addr_budget = if remaining_addrs > 1 {
+                    (remaining / remaining_addrs)
+                        .max(Duration::from_millis(250))
+                        .min(remaining)
+                } else {
+                    remaining
+                };
+                let addr_deadline = Instant::now() + addr_budget;
 
-            let quic_conn = match endpoint.local_addr() {
-                Ok(local) => QuicConn::with_local_addr(conn, send, recv, local),
-                Err(_) => QuicConn::new(conn, send, recv),
-            };
-            let stream = ClientQuicStream {
-                conn: quic_conn,
-                _endpoint: endpoint,
-            };
+                let bind_addr = bind_addr_for_target(remote_addr);
+                let mut endpoint = match quinn::Endpoint::client(bind_addr) {
+                    Ok(ep) => ep,
+                    Err(e) => {
+                        last_err = Some(ConnError::Io(format!("dial quic bind {bind_addr}: {e}")));
+                        continue;
+                    }
+                };
+                endpoint.set_default_client_config(client_cfg.clone());
 
-            Ok(DialedStream {
-                stream: Box::new(stream),
-                transport: TransportKind::Quic,
-                remote_addr: Some(remote_addr.to_string()),
-            })
+                let connecting = match endpoint.connect(remote_addr, &sni) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        endpoint.close(quinn::VarInt::from_u32(0), b"");
+                        last_err = Some(ConnError::Transport(format!("dial quic connect: {e}")));
+                        continue;
+                    }
+                };
+
+                let hs_budget = addr_deadline.saturating_duration_since(Instant::now());
+                let conn = match tokio::time::timeout(hs_budget, connecting).await {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(e)) => {
+                        endpoint.close(quinn::VarInt::from_u32(0), b"");
+                        let err = ConnError::Transport(format!("QUIC handshake failed: {e}"));
+                        // Fail-closed TOFU trust error is terminal: do not retry other addresses.
+                        if state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .trust_err
+                            .is_some()
+                        {
+                            return Err(err);
+                        }
+                        last_err = Some(err);
+                        continue;
+                    }
+                    Err(_) => {
+                        endpoint.close(quinn::VarInt::from_u32(0), b"");
+                        last_err = Some(ConnError::Timeout("QUIC handshake timeout".to_owned()));
+                        continue;
+                    }
+                };
+
+                let stream_budget = addr_deadline.saturating_duration_since(Instant::now());
+                let (send, recv) = match tokio::time::timeout(stream_budget, conn.open_bi()).await {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        conn.close(quinn::VarInt::from_u32(0), b"");
+                        endpoint.close(quinn::VarInt::from_u32(0), b"");
+                        last_err = Some(ConnError::Transport(format!(
+                            "QUIC open control stream: {err}"
+                        )));
+                        continue;
+                    }
+                    Err(_) => {
+                        conn.close(quinn::VarInt::from_u32(0), b"");
+                        endpoint.close(quinn::VarInt::from_u32(0), b"");
+                        last_err = Some(ConnError::Timeout(
+                            "QUIC open control stream timeout".to_owned(),
+                        ));
+                        continue;
+                    }
+                };
+
+                let quic_conn = match endpoint.local_addr() {
+                    Ok(local) => QuicConn::with_local_addr(conn, send, recv, local),
+                    Err(_) => QuicConn::new(conn, send, recv),
+                };
+                let stream = ClientQuicStream {
+                    conn: quic_conn,
+                    _endpoint: endpoint,
+                };
+
+                return Ok(DialedStream {
+                    stream: Box::new(stream),
+                    transport: TransportKind::Quic,
+                    remote_addr: Some(remote_addr.to_string()),
+                });
+            }
+
+            Err(last_err.unwrap_or_else(|| ConnError::Timeout("QUIC handshake timeout".to_owned())))
         })
     }
 }

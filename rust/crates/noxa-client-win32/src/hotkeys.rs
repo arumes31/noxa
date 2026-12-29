@@ -68,7 +68,7 @@ impl HotkeyBackend for Win32HotkeyBackend {
         #[cfg(target_os = "windows")]
         {
             if action == "ptt" {
-                return Ok(win32_impl::spawn_passive_monitor(spec.clone(), on_press));
+                return win32_impl::spawn_passive_monitor(spec.clone(), on_press);
             }
             let mut guard = self.service.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
@@ -101,12 +101,52 @@ impl HotkeyBackend for Win32HotkeyBackend {
     }
 }
 
+/// Reusable Win32 hotkey ID allocator strictly bounded to `0x0001..=0xBFFF`
+/// (per Win32 `RegisterHotKey` application ID range).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct HotkeyIdPool {
+    next: i32,
+    free: Vec<i32>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl HotkeyIdPool {
+    const MIN_ID: i32 = 0x0001;
+    const MAX_ID: i32 = 0xBFFF;
+
+    fn new() -> Self {
+        Self {
+            next: Self::MIN_ID,
+            free: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self) -> Option<i32> {
+        if let Some(id) = self.free.pop() {
+            return Some(id);
+        }
+        if self.next <= Self::MAX_ID {
+            let id = self.next;
+            self.next += 1;
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    fn release(&mut self, id: i32) {
+        if (Self::MIN_ID..=Self::MAX_ID).contains(&id) && !self.free.contains(&id) {
+            self.free.push(id);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win32_impl {
     use std::collections::{HashMap, VecDeque};
     use std::mem;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, Once, mpsc};
     use std::thread::JoinHandle;
 
@@ -124,10 +164,12 @@ mod win32_impl {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
         GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
-        HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
-        TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_NCCREATE, WNDCLASSEXW,
+        HWND_MESSAGE, IsWindow, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+        SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_NCCREATE,
+        WNDCLASSEXW,
     };
 
+    use super::HotkeyIdPool;
     use crate::system::to_wide_nul;
 
     const HOTKEY_CLASS_NAME: &str = "NoXaHotkeyMessageWindow";
@@ -202,7 +244,7 @@ mod win32_impl {
     pub(super) fn spawn_passive_monitor(
         spec: HotkeySpec,
         on_press: HotkeyPressCallback,
-    ) -> Arc<dyn HotkeyRegistrationHandle> {
+    ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
@@ -219,11 +261,11 @@ mod win32_impl {
                     on_press(false);
                 }
             })
-            .ok();
-        Arc::new(PassiveHandle {
+            .map_err(|e| format!("spawn Win32 passive PTT thread: {e}"))?;
+        Ok(Arc::new(PassiveHandle {
             stop,
-            thread: Mutex::new(thread),
-        })
+            thread: Mutex::new(Some(thread)),
+        }))
     }
 
     // --- RegisterHotKey / UnregisterHotKey dedicated message thread ---
@@ -241,10 +283,16 @@ mod win32_impl {
         },
     }
 
+    struct HotkeyShared {
+        queue: VecDeque<HotkeyServiceCmd>,
+        id_pool: HotkeyIdPool,
+    }
+
     struct RegisteredHandle {
         id: i32,
         hwnd: usize,
-        queue: Arc<Mutex<VecDeque<HotkeyServiceCmd>>>,
+        alive: Arc<AtomicBool>,
+        shared: Arc<Mutex<HotkeyShared>>,
         stopped: AtomicBool,
     }
 
@@ -254,11 +302,15 @@ mod win32_impl {
             if self.stopped.swap(true, Ordering::AcqRel) {
                 return;
             }
-            self.queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.alive.load(Ordering::Acquire) {
+                return;
+            }
+            shared
+                .queue
                 .push_back(HotkeyServiceCmd::Unregister { id: self.id });
-            // SAFETY: Posting `WM_HOTKEY_COMMAND` to the hotkey service HWND is thread-safe.
+            // SAFETY: `self.alive` is true while holding `self.shared`; the worker
+            // clears `self.alive` under this same lock before `DestroyWindow`.
             unsafe {
                 PostMessageW(self.hwnd as HWND, WM_HOTKEY_COMMAND, 0, 0);
             }
@@ -273,7 +325,8 @@ mod win32_impl {
 
     struct HotkeyThreadState {
         hwnd: HWND,
-        queue: Arc<Mutex<VecDeque<HotkeyServiceCmd>>>,
+        alive: Arc<AtomicBool>,
+        shared: Arc<Mutex<HotkeyShared>>,
         callbacks: HashMap<i32, HotkeyPressCallback>,
     }
 
@@ -281,8 +334,8 @@ mod win32_impl {
         #[allow(unsafe_code)]
         fn drain_commands(&mut self) {
             let cmds: Vec<HotkeyServiceCmd> = {
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.drain(..).collect()
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                shared.queue.drain(..).collect()
             };
             for cmd in cmds {
                 match cmd {
@@ -301,6 +354,11 @@ mod win32_impl {
                             let _ = reply.send(Ok(()));
                         } else {
                             let err = std::io::Error::last_os_error();
+                            self.shared
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .id_pool
+                                .release(id);
                             let _ = reply.send(Err(format!("RegisterHotKey failed: {err}")));
                         }
                     }
@@ -310,13 +368,26 @@ mod win32_impl {
                         unsafe {
                             UnregisterHotKey(self.hwnd, id);
                         }
+                        self.shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .id_pool
+                            .release(id);
                     }
                 }
             }
         }
 
         #[allow(unsafe_code)]
-        fn unregister_all(&mut self) {
+        fn mark_dead_and_unregister_all(&mut self) {
+            let drained: Vec<HotkeyServiceCmd> = {
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                self.alive.store(false, Ordering::Release);
+                shared.queue.drain(..).collect()
+            };
+            // Drop any pending `Register` reply senders outside the lock so blocked
+            // callers wake immediately with an error instead of deadlocking.
+            drop(drained);
             for id in self.callbacks.keys().copied().collect::<Vec<_>>() {
                 // SAFETY: Unregisters every live hotkey owned by `self.hwnd`.
                 unsafe {
@@ -348,7 +419,8 @@ mod win32_impl {
                 }
                 WM_HOTKEY => {
                     if !ptr.is_null() {
-                        // SAFETY: `ptr` is valid on this thread until `WM_DESTROY`.
+                        // SAFETY: Clone callback before invoking so no reference to `*ptr`
+                        // is held across user callback execution.
                         let cb = unsafe { (*ptr).callbacks.get(&(wparam as i32)).cloned() };
                         if let Some(cb) = cb {
                             cb(true);
@@ -358,8 +430,9 @@ mod win32_impl {
                 }
                 WM_CLOSE => {
                     if !ptr.is_null() {
-                        // SAFETY: `ptr` is valid on this thread until `WM_DESTROY`.
-                        unsafe { (*ptr).unregister_all() };
+                        // SAFETY: Mark dead under queue lock, drain pending replies, and
+                        // unregister all hotkeys before `DestroyWindow`.
+                        unsafe { (*ptr).mark_dead_and_unregister_all() };
                     }
                     // SAFETY: Triggers `WM_DESTROY` and loop shutdown.
                     unsafe {
@@ -373,7 +446,7 @@ mod win32_impl {
                         unsafe {
                             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                             let mut st = Box::from_raw(ptr);
-                            st.unregister_all();
+                            st.mark_dead_and_unregister_all();
                         }
                     }
                     // SAFETY: Exits `GetMessageW` loop on this thread.
@@ -431,8 +504,8 @@ mod win32_impl {
 
     pub(super) struct HotkeyThreadService {
         hwnd: usize,
-        queue: Arc<Mutex<VecDeque<HotkeyServiceCmd>>>,
-        next_id: AtomicI32,
+        alive: Arc<AtomicBool>,
+        shared: Arc<Mutex<HotkeyShared>>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -440,8 +513,13 @@ mod win32_impl {
         #[allow(unsafe_code)]
         pub(super) fn start() -> Result<Self, String> {
             register_hotkey_class()?;
-            let queue = Arc::new(Mutex::new(VecDeque::new()));
-            let queue_worker = Arc::clone(&queue);
+            let alive = Arc::new(AtomicBool::new(true));
+            let alive_worker = Arc::clone(&alive);
+            let shared = Arc::new(Mutex::new(HotkeyShared {
+                queue: VecDeque::new(),
+                id_pool: HotkeyIdPool::new(),
+            }));
+            let shared_worker = Arc::clone(&shared);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize, String>>(1);
             let thread = std::thread::Builder::new()
                 .name("noxa-win32-hotkeys".to_owned())
@@ -473,7 +551,8 @@ mod win32_impl {
                     }
                     let state = Box::into_raw(Box::new(HotkeyThreadState {
                         hwnd,
-                        queue: queue_worker,
+                        alive: Arc::clone(&alive_worker),
+                        shared: Arc::clone(&shared_worker),
                         callbacks: HashMap::new(),
                     }));
                     // SAFETY: Stores `state` pointer; freed in `WM_DESTROY`.
@@ -494,14 +573,39 @@ mod win32_impl {
                             DispatchMessageW(&msg);
                         }
                     }
+
+                    // Ensure `alive` is cleared, pending `reply` senders are dropped,
+                    // and `hwnd`/state are freed even when `GetMessageW` returns `-1`.
+                    let drained: Vec<HotkeyServiceCmd> = {
+                        let mut sh = shared_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        alive_worker.store(false, Ordering::Release);
+                        sh.queue.drain(..).collect()
+                    };
+                    drop(drained);
+                    // SAFETY: On this owning thread, destroy `hwnd` if still alive and
+                    // reclaim any remaining boxed `HotkeyThreadState` without leaking.
+                    unsafe {
+                        if IsWindow(hwnd) != 0 {
+                            DestroyWindow(hwnd);
+                        }
+                        if IsWindow(hwnd) != 0 {
+                            let remaining =
+                                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HotkeyThreadState;
+                            if !remaining.is_null() {
+                                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                                let mut st = Box::from_raw(remaining);
+                                st.mark_dead_and_unregister_all();
+                            }
+                        }
+                    }
                 })
                 .map_err(|e| format!("spawn Win32 hotkey thread: {e}"))?;
 
             match ready_rx.recv() {
                 Ok(Ok(hwnd)) => Ok(Self {
                     hwnd,
-                    queue,
-                    next_id: AtomicI32::new(1),
+                    alive,
+                    shared,
                     thread: Some(thread),
                 }),
                 Ok(Err(err)) => {
@@ -532,27 +636,39 @@ mod win32_impl {
                     Modifier::Win => mods |= MOD_WIN,
                 }
             }
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            self.queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(HotkeyServiceCmd::Register {
+            let id = {
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.alive.load(Ordering::Acquire) {
+                    return Err("Win32 hotkey thread is not running".to_owned());
+                }
+                let Some(id) = shared.id_pool.alloc() else {
+                    return Err("Win32 hotkey ID pool exhausted (0x0001..=0xBFFF)".to_owned());
+                };
+                shared.queue.push_back(HotkeyServiceCmd::Register {
                     id,
                     mods,
                     vk: u32::from(vk),
                     on_press,
                     reply: reply_tx,
                 });
-            // SAFETY: Thread-safe wake of the hotkey message thread.
-            unsafe {
-                PostMessageW(self.hwnd as HWND, WM_HOTKEY_COMMAND, 0, 0);
-            }
+                // SAFETY: `self.alive` is true and `self.shared` is locked across
+                // `PostMessageW`, preventing `DestroyWindow` from running concurrently.
+                let posted = unsafe { PostMessageW(self.hwnd as HWND, WM_HOTKEY_COMMAND, 0, 0) };
+                if posted == 0 {
+                    let err = std::io::Error::last_os_error();
+                    shared.queue.pop_back();
+                    shared.id_pool.release(id);
+                    return Err(format!("PostMessageW(WM_HOTKEY_COMMAND): {err}"));
+                }
+                id
+            };
             match reply_rx.recv() {
                 Ok(Ok(())) => Ok(Arc::new(RegisteredHandle {
                     id,
                     hwnd: self.hwnd,
-                    queue: Arc::clone(&self.queue),
+                    alive: Arc::clone(&self.alive),
+                    shared: Arc::clone(&self.shared),
                     stopped: AtomicBool::new(false),
                 })),
                 Ok(Err(err)) => Err(err),
@@ -562,14 +678,51 @@ mod win32_impl {
 
         #[allow(unsafe_code)]
         pub(super) fn shutdown(mut self) {
-            // SAFETY: Closes the hotkey HWND and exits its message loop.
-            unsafe {
-                PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+            {
+                let _shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if self.alive.load(Ordering::Acquire) {
+                    // SAFETY: `self.alive` is true under `self.shared`; posting
+                    // `WM_CLOSE` closes the hotkey HWND and exits its message loop.
+                    unsafe {
+                        PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+                    }
+                }
             }
-            if let Some(thread) = self.thread.take() {
+            if let Some(thread) = self.thread.take()
+                && thread.thread().id() != std::thread::current().id()
+            {
                 let _ = thread.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HotkeyIdPool;
+
+    #[test]
+    fn hotkey_id_pool_recycles_within_win32_bounds() {
+        let mut pool = HotkeyIdPool::new();
+        let first = pool.alloc().expect("first id");
+        let second = pool.alloc().expect("second id");
+        assert_eq!(first, HotkeyIdPool::MIN_ID);
+        assert_eq!(second, HotkeyIdPool::MIN_ID + 1);
+        pool.release(first);
+        assert_eq!(pool.alloc(), Some(first));
+
+        // Exhaust the pool to MAX_ID, verify None, then release and recycle.
+        let mut last = second;
+        while let Some(id) = pool.alloc() {
+            assert!((HotkeyIdPool::MIN_ID..=HotkeyIdPool::MAX_ID).contains(&id));
+            last = id;
+        }
+        assert_eq!(last, HotkeyIdPool::MAX_ID);
+        assert_eq!(pool.alloc(), None);
+
+        pool.release(0x0042);
+        assert_eq!(pool.alloc(), Some(0x0042));
+        assert_eq!(pool.alloc(), None);
     }
 }
 

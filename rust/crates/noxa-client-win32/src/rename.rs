@@ -2,30 +2,66 @@
 //! matching `client/updater_restore_rename_windows.go`.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use noxa_client_updater::ExclusiveRename;
 
+fn normalize_backslash_segments(rest: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join(r"\")
+}
+
 /// Formats an absolute Windows path with the extended-length prefix (`\\?\` or
 /// `\\?\UNC\`) so Win32 rename APIs preserve long-path support.
+///
+/// Paths already prefixed with `\\?\` (verbatim) or `\\.\` (Win32 device
+/// namespace) are returned unchanged. Ordinary Windows paths have `/`
+/// normalized to `\` and `.` / `..` components resolved before adding `\\?\`.
 #[must_use]
 pub fn recovery_windows_extended_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    if raw.starts_with(r"\\?\") {
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
         return raw.into_owned();
     }
-    if let Some(unc) = raw.strip_prefix(r"\\") {
+    let normalized_slashes = raw.replace('/', r"\");
+    if normalized_slashes.starts_with(r"\\?\") || normalized_slashes.starts_with(r"\\.\") {
+        return normalized_slashes;
+    }
+    if let Some(unc) = normalized_slashes.strip_prefix(r"\\") {
+        let mut split = unc.splitn(3, '\\');
+        let server = split.next().unwrap_or_default();
+        let share = split.next().unwrap_or_default();
+        let tail = split.next().unwrap_or_default();
+        if !server.is_empty() && !share.is_empty() {
+            let norm_tail = normalize_backslash_segments(tail);
+            if norm_tail.is_empty() {
+                return format!(r"\\?\UNC\{server}\{share}");
+            }
+            return format!(r"\\?\UNC\{server}\{share}\{norm_tail}");
+        }
         return format!(r"\\?\UNC\{unc}");
     }
-    format!(r"\\?\{raw}")
-}
-
-fn resolve_absolute_path(path: &Path) -> io::Result<PathBuf> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        Ok(std::env::current_dir()?.join(path))
+    let bytes = normalized_slashes.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &normalized_slashes[..2];
+        let rest = &normalized_slashes[2..];
+        let norm_rest = normalize_backslash_segments(rest);
+        if norm_rest.is_empty() {
+            return format!(r"\\?\{drive}\");
+        }
+        return format!(r"\\?\{drive}\{norm_rest}");
     }
+    let norm = normalize_backslash_segments(&normalized_slashes);
+    format!(r"\\?\{norm}")
 }
 
 /// Windows [`ExclusiveRename`] implementation calling `MoveFileExW(src, dst, 0)`
@@ -36,17 +72,13 @@ pub struct Win32ExclusiveRename;
 
 impl ExclusiveRename for Win32ExclusiveRename {
     fn rename_no_replace(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        let src_abs = resolve_absolute_path(source)?;
-        let dst_abs = resolve_absolute_path(destination)?;
         #[cfg(target_os = "windows")]
         {
-            let src_ext = recovery_windows_extended_path(&src_abs);
-            let dst_ext = recovery_windows_extended_path(&dst_abs);
-            win32_impl::move_file_no_replace(&src_ext, &dst_ext)
+            win32_impl::move_file_no_replace(source, destination)
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (src_abs, dst_abs);
+            let _ = (source, destination);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Win32ExclusiveRename is only supported on Windows",
@@ -58,26 +90,75 @@ impl ExclusiveRename for Win32ExclusiveRename {
 #[cfg(target_os = "windows")]
 mod win32_impl {
     use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
 
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError};
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
-    fn encode_wide_nul(s: &str) -> io::Result<Vec<u16>> {
-        if s.contains('\0') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path contains interior NUL character",
-            ));
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const DEVICE_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+    const UNC_PREFIX: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+    const EXTENDED_UNC_PREFIX: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+
+    fn encode_os_wide_checked(path: &Path) -> io::Result<Vec<u16>> {
+        let mut wide = Vec::new();
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path contains interior NUL character",
+                ));
+            }
+            wide.push(unit);
         }
-        let mut wide: Vec<u16> = s.encode_utf16().collect();
-        wide.push(0);
         Ok(wide)
     }
 
+    pub(super) fn encode_extended_wide_nul(path: &Path) -> io::Result<Vec<u16>> {
+        let raw_wide = encode_os_wide_checked(path)?;
+        if raw_wide.starts_with(&VERBATIM_PREFIX) || raw_wide.starts_with(&DEVICE_PREFIX) {
+            let mut out = raw_wide;
+            out.push(0);
+            return Ok(out);
+        }
+
+        let abs = std::path::absolute(path)?;
+        let abs_wide = encode_os_wide_checked(&abs)?;
+        if abs_wide.starts_with(&VERBATIM_PREFIX) || abs_wide.starts_with(&DEVICE_PREFIX) {
+            let mut out = abs_wide;
+            out.push(0);
+            return Ok(out);
+        }
+
+        if let Some(unc_tail) = abs_wide.strip_prefix(&UNC_PREFIX) {
+            let mut out = Vec::with_capacity(EXTENDED_UNC_PREFIX.len() + unc_tail.len() + 1);
+            out.extend_from_slice(&EXTENDED_UNC_PREFIX);
+            out.extend_from_slice(unc_tail);
+            out.push(0);
+            return Ok(out);
+        }
+
+        let mut out = Vec::with_capacity(VERBATIM_PREFIX.len() + abs_wide.len() + 1);
+        out.extend_from_slice(&VERBATIM_PREFIX);
+        out.extend_from_slice(&abs_wide);
+        out.push(0);
+        Ok(out)
+    }
+
     #[allow(unsafe_code)]
-    pub(super) fn move_file_no_replace(source: &str, destination: &str) -> io::Result<()> {
-        let src = encode_wide_nul(source)?;
-        let dst = encode_wide_nul(destination)?;
+    pub(super) fn move_file_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+        let src = encode_extended_wide_nul(source)?;
+        let dst = encode_extended_wide_nul(destination)?;
         // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 buffers alive
         // for the synchronous duration of `MoveFileExW`. Passing `dwFlags = 0`
         // omits `MOVEFILE_REPLACE_EXISTING`, guaranteeing atomic no-replace.
@@ -102,18 +183,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extended_path_formatting_handles_drive_verbatim_and_unc() {
+    fn extended_path_formatting_handles_drive_dotdot_device_unc_and_verbatim() {
         assert_eq!(
             recovery_windows_extended_path(Path::new(r"C:\noxa\app.exe")),
             r"\\?\C:\noxa\app.exe"
         );
         assert_eq!(
-            recovery_windows_extended_path(Path::new(r"\\?\C:\noxa\app.exe")),
-            r"\\?\C:\noxa\app.exe"
+            recovery_windows_extended_path(Path::new("C:/dir/../app.exe")),
+            r"\\?\C:\app.exe"
+        );
+        assert_eq!(
+            recovery_windows_extended_path(Path::new(r"\\.\pipe\foo")),
+            r"\\.\pipe\foo"
         );
         assert_eq!(
             recovery_windows_extended_path(Path::new(r"\\server\share\app.exe")),
             r"\\?\UNC\server\share\app.exe"
+        );
+        assert_eq!(
+            recovery_windows_extended_path(Path::new(r"\\?\C:\already\prefixed.exe")),
+            r"\\?\C:\already\prefixed.exe"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_wide_encoding_normalizes_and_preserves_unpaired_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let to_utf16_str = |wide: Vec<u16>| -> String {
+            assert_eq!(wide.last(), Some(&0));
+            String::from_utf16(&wide[..wide.len() - 1]).expect("valid UTF-16")
+        };
+
+        assert_eq!(
+            to_utf16_str(
+                win32_impl::encode_extended_wide_nul(Path::new("C:/dir/../app.exe")).unwrap()
+            ),
+            r"\\?\C:\app.exe"
+        );
+        assert_eq!(
+            to_utf16_str(win32_impl::encode_extended_wide_nul(Path::new(r"\\.\pipe\foo")).unwrap()),
+            r"\\.\pipe\foo"
+        );
+        assert_eq!(
+            to_utf16_str(
+                win32_impl::encode_extended_wide_nul(Path::new(r"\\server\share\app.exe")).unwrap()
+            ),
+            r"\\?\UNC\server\share\app.exe"
+        );
+        assert_eq!(
+            to_utf16_str(
+                win32_impl::encode_extended_wide_nul(Path::new(r"\\?\C:\already\prefixed.exe"))
+                    .unwrap()
+            ),
+            r"\\?\C:\already\prefixed.exe"
+        );
+
+        // Lossless preservation of unpaired UTF-16 surrogate code unit (0xD800).
+        let mut units: Vec<u16> = r"C:\noxa\".encode_utf16().collect();
+        units.push(0xD800);
+        units.extend(".bin".encode_utf16());
+        let surrogate_path = PathBuf::from(OsString::from_wide(&units));
+        let encoded = win32_impl::encode_extended_wide_nul(&surrogate_path).unwrap();
+        assert_eq!(encoded.last(), Some(&0));
+        assert!(
+            encoded.contains(&0xD800),
+            "unpaired surrogate 0xD800 must be preserved losslessly"
         );
     }
 

@@ -116,6 +116,22 @@ fn unescape_xml_entities(input: &str) -> String {
     out
 }
 
+/// Reports whether a Win32 window class belongs to internal noXa helper
+/// windows or well-known OS/runtime hidden helper windows (IME/OLE/Cicero)
+/// that must never be selected as the main application window.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_excluded_window_class(class_name: &str) -> bool {
+    class_name.starts_with("NoXa")
+        || matches!(
+            class_name,
+            "Default IME"
+                | "MSCTFIME UI"
+                | "OleMainThreadWndClass"
+                | "CicMarshalWndClass"
+                | "MS_WebcheckMonitor"
+        )
+}
+
 #[cfg(target_os = "windows")]
 fn overlay_hwnds() -> &'static Mutex<HashSet<usize>> {
     static HWNDS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
@@ -414,8 +430,9 @@ impl PriorityBoostBackend for Win32PriorityBoostBackend {
         {
             let mut guard = self.saved_class.lock().unwrap_or_else(|e| e.into_inner());
             if !on {
-                if let Some(prev) = guard.take() {
+                if let Some(prev) = *guard {
                     win32_impl::set_current_priority_class(prev)?;
+                    *guard = None;
                 }
                 return Ok(());
             }
@@ -660,6 +677,7 @@ mod win32_impl {
     use std::io;
     use std::mem;
     use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -689,12 +707,13 @@ mod win32_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateIconFromResourceEx, DestroyIcon, EnumWindows, FlashWindow, GW_OWNER, GWL_EXSTYLE,
-        GetClassNameW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
-        HICON, ICON_BIG, ICON_SMALL, IsWindowVisible, LWA_ALPHA, PostMessageW, SM_CXICON,
-        SM_CXSMICON, SetLayeredWindowAttributes, SetWindowLongW, WM_SETICON, WS_EX_LAYERED,
+        GWL_STYLE, GetClassNameW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowTextW,
+        GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, IsWindow, IsWindowVisible,
+        LWA_ALPHA, PostMessageW, SM_CXICON, SM_CXSMICON, SetLayeredWindowAttributes,
+        SetWindowLongW, WM_SETICON, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
-    use super::{is_overlay_hwnd, to_wide_nul};
+    use super::{is_excluded_window_class, is_overlay_hwnd, to_wide_nul};
 
     // --- HKCU Registry helpers ---
 
@@ -1061,7 +1080,9 @@ mod win32_impl {
     struct WindowSearch {
         pid: u32,
         include_hidden: bool,
-        found: HWND,
+        visible: HWND,
+        hidden_named: HWND,
+        hidden_overlapped: HWND,
     }
 
     #[allow(unsafe_code)]
@@ -1086,28 +1107,58 @@ mod win32_impl {
         if !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
             return 1;
         }
-        // Skip our own helper classes if any are ever top-level.
+        // Skip tool windows (e.g. tray helper, floating palettes, IME helpers).
+        // SAFETY: `GetWindowLongW(hwnd, GWL_EXSTYLE)` is a read-only query.
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if ex_style & WS_EX_TOOLWINDOW != 0 {
+            return 1;
+        }
+        // Skip our own `NoXa*` helper classes and known OS/runtime IME/OLE classes.
         let mut class_buf = [0u16; 128];
         // SAFETY: `GetClassNameW` writes up to `class_buf.len()` UTF-16 code units.
         let class_len =
             unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
         if class_len > 0 {
             let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-            if matches!(
-                class_name.as_str(),
-                "NoXaGamingOverlay" | "NoXaTrayMessageWindow" | "NoXaHotkeyMessageWindow"
-            ) {
+            if is_excluded_window_class(&class_name) {
                 return 1;
             }
         }
+
+        // SAFETY: `IsWindowVisible` is a read-only query.
+        let is_visible = unsafe { IsWindowVisible(hwnd) } != 0;
+        if is_visible {
+            search.visible = hwnd;
+            return 0;
+        }
+
         if !search.include_hidden {
-            // SAFETY: `IsWindowVisible` is a read-only query.
-            if unsafe { IsWindowVisible(hwnd) } == 0 {
-                return 1;
+            return 1;
+        }
+
+        // Hidden fallback: only accept windows matching the `"noXa"` title or
+        // `WS_OVERLAPPEDWINDOW`, and keep enumerating in case a visible window exists.
+        if search.hidden_named.is_null() {
+            let mut title_buf = [0u16; 128];
+            // SAFETY: `GetWindowTextW` writes up to `title_buf.len()` UTF-16 code units.
+            let title_len =
+                unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+            if title_len > 0 {
+                let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+                if title.to_ascii_lowercase().contains("noxa") {
+                    search.hidden_named = hwnd;
+                    return 1;
+                }
             }
         }
-        search.found = hwnd;
-        0
+        if search.hidden_overlapped.is_null() {
+            // SAFETY: `GetWindowLongW(hwnd, GWL_STYLE)` is a read-only query.
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            if style & WS_OVERLAPPEDWINDOW == WS_OVERLAPPEDWINDOW {
+                search.hidden_overlapped = hwnd;
+            }
+        }
+        1
     }
 
     #[allow(unsafe_code)]
@@ -1117,7 +1168,9 @@ mod win32_impl {
         let mut search = WindowSearch {
             pid,
             include_hidden,
-            found: ptr::null_mut(),
+            visible: ptr::null_mut(),
+            hidden_named: ptr::null_mut(),
+            hidden_overlapped: ptr::null_mut(),
         };
         // SAFETY: `EnumWindows` invokes `enum_window_proc` synchronously on this
         // thread while `search` lives on the stack.
@@ -1127,7 +1180,13 @@ mod win32_impl {
                 (&mut search as *mut WindowSearch) as LPARAM,
             );
         }
-        search.found
+        if !search.visible.is_null() {
+            search.visible
+        } else if !search.hidden_named.is_null() {
+            search.hidden_named
+        } else {
+            search.hidden_overlapped
+        }
     }
 
     #[allow(unsafe_code)]
@@ -1167,14 +1226,23 @@ mod win32_impl {
 
     // --- Silent balloon notifications ---
 
+    static NEXT_BALLOON_UID: AtomicU32 = AtomicU32::new(1);
+
     #[allow(unsafe_code)]
     pub(super) fn show_silent_balloon(data: &SilentBalloonData) -> Result<(), String> {
         let hwnd = find_main_window(true);
+        if hwnd.is_null() {
+            return Err("no window available for native notification".to_owned());
+        }
+        // Allocate a unique monotonic uID per transient balloon so back-to-back
+        // notifications within 3 seconds never collide on `NIM_ADD` or cancel each
+        // other early (distinct from `TRAY_ICON_UID = 0x4E58_5452`).
+        let uid = 0x4E59_0000u32 | (NEXT_BALLOON_UID.fetch_add(1, Ordering::Relaxed) & 0xFFFF);
         // SAFETY: All-zero initialization of C ABI `NOTIFYICONDATAW`.
         let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
         nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
-        nid.uID = data.id;
+        nid.uID = uid;
         nid.uFlags = NIF_INFO | NIF_REALTIME;
         nid.dwInfoFlags = data.info_flags;
         let title_len = data.title_utf16.len().min(nid.szInfoTitle.len() - 1);
@@ -1182,24 +1250,33 @@ mod win32_impl {
         let info_len = data.info_utf16.len().min(nid.szInfo.len() - 1);
         nid.szInfo[..info_len].copy_from_slice(&data.info_utf16[..info_len]);
 
-        // SAFETY: `nid` is initialized and valid for `Shell_NotifyIconW`.
+        // SAFETY: `nid` is initialized with a valid live `hwnd` for `Shell_NotifyIconW`.
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if ok == 0 {
             return Err("native notification failed".to_owned());
         }
         let cleanup_hwnd = hwnd as usize;
-        let cleanup_id = data.id;
+        let cleanup_id = uid;
         let _ = std::thread::Builder::new()
             .name("noxa-win32-balloon-cleanup".to_owned())
             .spawn(move || {
                 std::thread::sleep(Duration::from_secs(3));
-                // SAFETY: Removes the transient balloon icon after 3 seconds.
-                let mut del: NOTIFYICONDATAW = unsafe { mem::zeroed() };
-                del.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
-                del.hWnd = cleanup_hwnd as HWND;
-                del.uID = cleanup_id;
-                unsafe {
-                    Shell_NotifyIconW(NIM_DELETE, &del);
+                let target = cleanup_hwnd as HWND;
+                // SAFETY: Verify `target` is still a live window owned by this
+                // process before passing it to `Shell_NotifyIconW(NIM_DELETE, ...)`.
+                let mut owner_pid: u32 = 0;
+                let still_ours = !target.is_null() && unsafe { IsWindow(target) } != 0 && {
+                    unsafe { GetWindowThreadProcessId(target, &mut owner_pid) };
+                    owner_pid == std::process::id()
+                };
+                if still_ours {
+                    let mut del: NOTIFYICONDATAW = unsafe { mem::zeroed() };
+                    del.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+                    del.hWnd = target;
+                    del.uID = cleanup_id;
+                    unsafe {
+                        Shell_NotifyIconW(NIM_DELETE, &del);
+                    }
                 }
             });
         Ok(())
@@ -1316,6 +1393,19 @@ mod tests {
         let encoded3 = encode_utf16_bounded_nul(s, 3);
         assert_eq!(encoded3.len(), 4); // 'a' + 2 surrogate units + NUL
         assert_eq!(*encoded3.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn excluded_window_classes_filter_helpers_and_ime_ole() {
+        assert!(is_excluded_window_class("NoXaGamingOverlay"));
+        assert!(is_excluded_window_class("NoXaTrayMessageWindow"));
+        assert!(is_excluded_window_class("NoXaHotkeyMessageWindow"));
+        assert!(is_excluded_window_class("Default IME"));
+        assert!(is_excluded_window_class("MSCTFIME UI"));
+        assert!(is_excluded_window_class("OleMainThreadWndClass"));
+        assert!(is_excluded_window_class("CicMarshalWndClass"));
+        assert!(is_excluded_window_class("MS_WebcheckMonitor"));
+        assert!(!is_excluded_window_class("Window Class"));
     }
 
     #[test]

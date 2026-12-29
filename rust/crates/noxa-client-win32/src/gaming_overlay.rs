@@ -217,8 +217,11 @@ mod win32_impl {
                 CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0)
             };
             if bitmap.is_null() || bits.is_null() {
-                // SAFETY: Clean up `dc` on failure.
+                // SAFETY: Clean up `bitmap` (if allocated) and `dc` on failure.
                 unsafe {
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap.cast());
+                    }
                     DeleteDC(dc);
                 }
                 return Err("CreateDIBSection failed".to_owned());
@@ -573,7 +576,7 @@ mod win32_impl {
         let started = Instant::now();
         let mut visible = false;
         let mut monitors: Vec<GamingOverlayMonitor> = Vec::new();
-        let mut monitor_refresh = Instant::now() - Duration::from_secs(10);
+        let mut monitor_refresh: Option<Instant> = None;
         let mut presence = OverlayPresence::new();
         let mut last_poll = Instant::now();
         let mut polling = false;
@@ -640,9 +643,11 @@ mod win32_impl {
             }
 
             let s = scene.snapshot.clone();
-            if now.saturating_duration_since(monitor_refresh) > Duration::from_secs(1) {
+            if monitor_refresh
+                .is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(1))
+            {
                 monitors = enumerate_monitors();
-                monitor_refresh = now;
+                monitor_refresh = Some(now);
             }
             let monitor = select_overlay_monitor(&monitors, &s.monitor);
             let (x, y, width, height) = gaming_overlay_placement(s.clone(), &monitor);

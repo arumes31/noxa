@@ -147,13 +147,15 @@ mod win32_impl {
 
         // SAFETY: On success, DPAPI allocated `out_blob.cbData` plaintext bytes
         // at `out_blob.pbData` via `LocalAlloc`. We copy into a `Zeroizing<Vec<u8>>`,
-        // zero the Win32 buffer in place, and release it with `LocalFree`.
+        // volatile-zero the Win32 buffer in place via `zeroize::Zeroize`, and
+        // release it with `LocalFree`.
         let result = unsafe {
             let mut out = Zeroizing::new(Vec::with_capacity(out_blob.cbData as usize));
             if !out_blob.pbData.is_null() && out_blob.cbData > 0 {
-                let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+                let slice =
+                    std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
                 out.extend_from_slice(slice);
-                ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+                zeroize::Zeroize::zeroize(slice);
             }
             if !out_blob.pbData.is_null() {
                 LocalFree(out_blob.pbData.cast());

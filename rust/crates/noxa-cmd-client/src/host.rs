@@ -853,7 +853,7 @@ where
         );
     }
 
-    if start_hidden {
+    if start_hidden && cfg.headless {
         host.hide_to_tray();
     }
 
@@ -1021,9 +1021,10 @@ where
                 .to_owned(),
         );
     }
+    // Start with `has_os_tray = false` and only enable hide-to-tray (`Visible(false)`)
+    // after `prepare_client_session` confirms the native OS tray backend initialized.
     let host = Arc::new(
         EframeWindowHost::new(WINDOW_TITLE)
-            .with_os_tray(noxa_client_win32::has_os_tray())
             .with_window_control(noxa_client_win32::default_window_control_backend()),
     );
     let session = runtime.block_on(prepare_client_session(
@@ -1055,6 +1056,12 @@ where
             },
         });
     };
+
+    let os_tray_active = bridge.has_os_tray();
+    host.set_os_tray(os_tray_active);
+    if start_hidden && os_tray_active {
+        host.hide_to_tray();
+    }
 
     let rt_handle = runtime.handle().clone();
     let on_first_frame: Option<Box<dyn FnOnce() + Send>> =

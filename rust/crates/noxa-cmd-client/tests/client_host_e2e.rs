@@ -5239,9 +5239,27 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
         ..Default::default()
     }));
 
-    // 1. Start live server with BOTH TCP/TLS 1.3 and QUIC on the exact same port.
+    // 1. Bind a TCP sentinel listener on an ephemeral loopback port and run the
+    //    live QUIC listener on the exact same port so we can prove the stale-pin
+    //    QUIC TOFU mismatch phase NEVER triggers a TCP fallback before TofuAccept.
+    let tcp_sentinel = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp sentinel listener");
+    let addr = tcp_sentinel
+        .local_addr()
+        .expect("sentinel local addr")
+        .to_string();
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let tcp_accepts_worker = Arc::clone(&tcp_accepts);
+    let tcp_sentinel_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = tcp_sentinel.accept().await {
+            tcp_accepts_worker.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
     let mut srv_cfg = Config::default();
-    srv_cfg.tcp_addr = "127.0.0.1:0".to_owned();
+    srv_cfg.tcp_addr = addr.clone();
     srv_cfg.tls_enabled = true;
     srv_cfg.quic_enabled = true;
     srv_cfg.dev_mode = true;
@@ -5273,11 +5291,7 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
         key: tls_cert.key.clone_key(),
     };
     server.use_tls_material(tls_cert, server_fp.clone());
-
-    let srv_run = Arc::clone(&server);
-    let server_task = tokio::spawn(async move { srv_run.start().await });
-    server.wait_started().await;
-    let addr = server.local_addr().expect("bound server addr").to_string();
+    server.mark_running_for_external();
 
     let (quic_ready_tx, quic_ready_rx) = tokio::sync::oneshot::channel();
     let quic_srv = Arc::clone(&server);
@@ -5349,6 +5363,13 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
         .expect("tofu prompt");
     assert!(tofu.is_mismatch());
     assert_eq!(tofu.fingerprint, server_fp);
+    // Allow any errant delayed TCP fallback beyond the QUIC head-start window to show up.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        0,
+        "stale-pin QUIC TOFU mismatch must NOT trigger TCP fallback before TofuAccept"
+    );
 
     // 3. Trust fingerprint -> connects over live QUIC (`TransportKind::Quic`)!
     bridge.dispatch_ui_action(UiAction::TofuAccept {
@@ -5383,6 +5404,11 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
         Some(TransportKind::Quic),
         "expected active transport to be QUIC"
     );
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        0,
+        "accepted QUIC connection should not have dialed TCP"
+    );
 
     // 4. Send and receive encrypted chat message over live QUIC!
     let msg_text = "Hello live QUIC noXa desktop!";
@@ -5412,8 +5438,8 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
 
     bridge.shutdown().await;
     let _ = server.shutdown(Duration::from_secs(5)).await;
-    let _ = server_task.await;
     let _ = quic_task.await;
+    tcp_sentinel_task.abort();
 
     // 5. Boot a TCP-only server (QUIC blocked/disabled on server) and verify
     //    QuinnQuicDialer automatically falls back to TCP/TLS 1.3 (`TransportKind::TcpTls`)!
@@ -5557,6 +5583,54 @@ async fn wave_c2a_eframe_window_control_and_tray_commands() {
     .unwrap();
     bridge.drain_events();
     assert!(host.is_hidden());
+    assert!(!bridge.tray().visible());
+
+    // Left-click tray show_window command syncs TrayController.visible AND shows/focuses host.
+    tx.try_send(BridgeEvent::TrayCommand {
+        event: "tray_show_window".to_owned(),
+        payload: None,
+    })
+    .unwrap();
+    bridge.drain_events();
+    assert!(!host.is_hidden());
+    assert!(bridge.tray().visible());
+    assert!(host.focus_count() >= 1);
+
+    // Persisted window_opacity (< 100) is applied on the first native frame render.
+    let mut opacity_settings = default_settings();
+    opacity_settings.window_opacity = 72;
+    let opacity_wc = Arc::new(RecordingWindowControl {
+        last_opacity: Mutex::new(None),
+        flashes: AtomicUsize::new(0),
+    });
+    let opacity_host = Arc::new(
+        EframeWindowHost::default()
+            .with_window_control(Arc::clone(&opacity_wc) as Arc<dyn WindowControlBackend>),
+    );
+    let mut opacity_cfg =
+        BridgeConfig::with_host(Arc::clone(&opacity_host) as Arc<dyn DesktopWindowHost>);
+    opacity_cfg.app_config.settings = opacity_settings;
+    let opacity_bridge = ClientUiBridge::new(opacity_cfg);
+    let summary = Arc::new(Mutex::new(HeadlessRunSummary {
+        frames_rendered: 0,
+        total_events_drained: 0,
+        total_actions_dispatched: 0,
+        close_requested: false,
+    }));
+    let mut app = NoxaEframeApp::new(
+        opacity_bridge,
+        Arc::clone(&opacity_host),
+        tokio::runtime::Handle::current(),
+        summary,
+    );
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.render_ui_frame(ui);
+    });
+    out.textures_delta.clear();
+    assert_eq!(*opacity_wc.last_opacity.lock().unwrap(), Some(72));
+    assert_eq!(opacity_host.opacity(), 72);
+    drop(app);
 
     tx.try_send(BridgeEvent::TrayCommand {
         event: "tray_quit".to_owned(),
@@ -5566,4 +5640,96 @@ async fn wave_c2a_eframe_window_control_and_tray_commands() {
     bridge.drain_events();
     assert!(host.is_close_requested());
     bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_password_store_saves_post_auth_and_respects_remember_flag() {
+    use noxa_client::login_passwords::{LoginPasswordStore, LoginPasswords};
+    use noxa_client::{KeyProtectError, KeyProtector};
+    use zeroize::Zeroizing;
+
+    struct FakeProtector;
+    impl KeyProtector for FakeProtector {
+        fn available(&self) -> bool {
+            true
+        }
+        fn protection_name(&self) -> &str {
+            "test-protector"
+        }
+        fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, KeyProtectError> {
+            Ok(plain.iter().map(|b| b ^ 0x5A).collect())
+        }
+        fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyProtectError> {
+            Ok(Zeroizing::new(blob.iter().map(|b| b ^ 0x5A).collect()))
+        }
+    }
+
+    let dir = temp_test_dir("login-pw-intent");
+    let store = LoginPasswordStore::new(dir.join("pw"), Arc::new(FakeProtector));
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.login_password_store = Some(store.clone());
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    // 1. Submitting with remember_password = true must NOT persist before auth succeeds.
+    bridge.dispatch_ui_action(UiAction::ConnectSubmit {
+        addr: "127.0.0.1:1".to_owned(),
+        nickname: "alice".to_owned(),
+        display_name: "Alice".to_owned(),
+        password: "secret-password".to_owned(),
+        remember_password: true,
+        guest_mode: false,
+    });
+    assert!(
+        store.load("127.0.0.1:1", "alice").unwrap().is_empty(),
+        "password must NOT be saved before authentication succeeds"
+    );
+
+    // 2. Simulating ConnectCompleted success persists the password.
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::ConnectCompleted {
+                addr: "127.0.0.1:1".to_owned(),
+                nickname: "alice".to_owned(),
+                result: ConnectTabResult {
+                    tab_id: "tab-1".to_owned(),
+                    error: String::new(),
+                    ..Default::default()
+                },
+            },
+        ))
+        .unwrap();
+    bridge.drain_events();
+    assert_eq!(
+        store.load("127.0.0.1:1", "alice").unwrap().password,
+        "secret-password"
+    );
+
+    // 3. Re-submitting with remember_password = false deletes stored credentials.
+    store
+        .save(
+            "127.0.0.1:2",
+            "bob",
+            &LoginPasswords {
+                password: "old-password".to_owned(),
+                server_password: String::new(),
+            },
+        )
+        .unwrap();
+    bridge.dispatch_ui_action(UiAction::ConnectSubmit {
+        addr: "127.0.0.1:2".to_owned(),
+        nickname: "bob".to_owned(),
+        display_name: "Bob".to_owned(),
+        password: String::new(),
+        remember_password: false,
+        guest_mode: false,
+    });
+    assert!(
+        store.load("127.0.0.1:2", "bob").unwrap().is_empty(),
+        "unchecking remember_password must delete stored credentials"
+    );
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

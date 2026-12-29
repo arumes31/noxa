@@ -363,6 +363,12 @@ impl BridgeTrayBackend {
     pub fn snapshot(&self) -> TraySnapshot {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    /// Reports whether a live native OS tray backend delegate is attached.
+    #[must_use]
+    pub fn has_os_tray_delegate(&self) -> bool {
+        self.delegate.is_some()
+    }
 }
 
 impl TrayBackend for BridgeTrayBackend {
@@ -558,13 +564,14 @@ impl BridgeConfig {
     }
 }
 
-/// Credentials retained strictly in memory (zeroized on drop) only while a TOFU
-/// confirmation dialog is awaiting the user's trust decision.
+/// Credentials retained strictly in memory (zeroized on drop) while a connect
+/// or TOFU confirmation dialog is in flight.
 struct PendingConnectContext {
     addr: String,
     nickname: String,
     display_name: String,
     password: Zeroizing<String>,
+    remember_password: bool,
     guest_mode: bool,
 }
 
@@ -690,14 +697,18 @@ impl ClientUiBridge {
         let repaint_ctx = Arc::new(Mutex::new(None));
 
         let os_tray_delegate = cfg.os_tray_factory.take().and_then(|factory| {
-            let show_host = Arc::clone(&cfg.host);
+            let show_tx = event_tx.clone();
+            let show_repaint = Arc::clone(&repaint_ctx);
             let hide_host = Arc::clone(&cfg.host);
             let tray_tx = event_tx.clone();
             let tray_repaint = Arc::clone(&repaint_ctx);
             factory(noxa_client_win32::Win32TrayCallbacks {
                 show_window: Arc::new(move || {
-                    show_host.show_from_tray();
-                    show_host.focus();
+                    let _ = show_tx.try_send(BridgeEvent::TrayCommand {
+                        event: "tray_show_window".to_owned(),
+                        payload: None,
+                    });
+                    wake_repaint(&show_repaint);
                 }),
                 hide_window: Arc::new(move || {
                     hide_host.hide_to_tray();
@@ -1007,6 +1018,12 @@ impl ClientUiBridge {
     #[must_use]
     pub fn login_password_store(&self) -> Option<&LoginPasswordStore> {
         self.login_password_store.as_ref()
+    }
+
+    /// Reports whether a live native OS tray icon backend actually initialized.
+    #[must_use]
+    pub fn has_os_tray(&self) -> bool {
+        self.tray_backend.has_os_tray_delegate()
     }
 
     #[must_use]
@@ -3510,6 +3527,11 @@ impl ClientUiBridge {
             }
             "tray_mute" => self.dispatch_ui_action(UiAction::ToggleMicMute),
             "tray_deafen" => self.dispatch_ui_action(UiAction::ToggleDeafen),
+            "tray_show_window" => {
+                self.tray.mark_shown();
+                self.host.show_from_tray();
+                self.host.focus();
+            }
             "tray_toggle_window" => self.tray.toggle_window(),
             "tray_quit" => self.host.close(),
             _ => {}
@@ -3525,6 +3547,7 @@ impl ClientUiBridge {
             } => {
                 self.ui_state.login.connecting = false;
                 if result.error.is_empty() {
+                    let completed_pending = self.pending_connect.take();
                     if !result.tab_id.is_empty() && self.closed_tab_ids.contains(&result.tab_id) {
                         // Stale connect completion for a tab already closed by the user:
                         // drop it cleanly instead of resurrecting a ghost tab.
@@ -3537,6 +3560,21 @@ impl ClientUiBridge {
                         }
                         return;
                     }
+                    if let Some(pending) = completed_pending
+                        && !pending.guest_mode
+                        && pending.remember_password
+                        && !pending.password.is_empty()
+                        && pending.addr == addr
+                        && pending.nickname == nickname
+                        && let Some(ref store) = self.login_password_store
+                        && store.is_available()
+                    {
+                        let creds = LoginPasswords {
+                            password: (*pending.password).clone(),
+                            server_password: String::new(),
+                        };
+                        let _ = store.save(&addr, &nickname, &creds);
+                    }
                     self.ui_state.login.error = None;
                     self.ui_state.login.error_category = None;
                     self.ui_state.login.tofu_prompt = None;
@@ -3545,7 +3583,6 @@ impl ClientUiBridge {
                     {
                         self.ui_state.show_login = false;
                     }
-                    self.pending_connect = None;
                     if !self
                         .ui_state
                         .servers
@@ -4106,23 +4143,27 @@ impl ClientUiBridge {
                 // Zeroize raw password from LoginFormState immediately after submission.
                 self.ui_state.login.password.zeroize();
                 let mut effective_password = Zeroizing::new(password);
-                if let Some(ref store) = self.login_password_store
-                    && store.is_available()
-                {
-                    if remember_password && !effective_password.is_empty() {
-                        let creds = LoginPasswords {
-                            password: (*effective_password).clone(),
-                            server_password: String::new(),
-                        };
-                        let _ = store.save(&addr, &nickname, &creds);
+                if !guest_mode && let Some(ref store) = self.login_password_store {
+                    if !remember_password {
+                        // Unchecking "Remember password" explicitly forgets any stored
+                        // credentials and never auto-loads a previously saved password.
+                        let _ = store.remove(&addr, &nickname);
                     } else if effective_password.is_empty()
+                        && store.is_available()
                         && let Ok(saved) = store.load(&addr, &nickname)
                         && !saved.password.is_empty()
                     {
                         effective_password = Zeroizing::new(saved.password.clone());
                     }
                 }
-                self.start_connect(addr, nickname, display_name, effective_password, guest_mode);
+                self.start_connect(
+                    addr,
+                    nickname,
+                    display_name,
+                    effective_password,
+                    remember_password,
+                    guest_mode,
+                );
             }
             UiAction::SelectBookmark(idx) => {
                 if let Some(bm) = self.ui_state.login.bookmarks.get(idx).cloned() {
@@ -4176,6 +4217,7 @@ impl ClientUiBridge {
                                 pending.nickname,
                                 pending.display_name,
                                 pending.password,
+                                pending.remember_password,
                                 pending.guest_mode,
                             );
                         }
@@ -5416,6 +5458,7 @@ impl ClientUiBridge {
         nickname: String,
         display_name: String,
         password: Zeroizing<String>,
+        remember_password: bool,
         guest_mode: bool,
     ) {
         self.ui_state.login.connecting = true;
@@ -5426,6 +5469,7 @@ impl ClientUiBridge {
             nickname: nickname.clone(),
             display_name: display_name.clone(),
             password: password.clone(),
+            remember_password,
             guest_mode,
         });
 

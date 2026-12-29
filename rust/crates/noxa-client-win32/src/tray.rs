@@ -1,5 +1,6 @@
 //! Native Windows system tray backend (`Shell_NotifyIconW`, dedicated
-//! message-only HWND thread, `CreateIconFromResourceEx`, popup context menu).
+//! hidden top-level HWND thread with `TaskbarCreated` recovery,
+//! `CreateIconFromResourceEx`, popup context menu).
 
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
@@ -18,9 +19,10 @@ pub struct Win32TrayCallbacks {
     pub emit_event: TrayEventCallback,
 }
 
-/// Native Windows [`TrayBackend`] backed by a dedicated message-only Win32
-/// window (`HWND_MESSAGE`), `Shell_NotifyIconW`, `CreateIconFromResourceEx`,
-/// and right-click popup context menu (`CreatePopupMenu` / `TrackPopupMenuEx`).
+/// Native Windows [`TrayBackend`] backed by a dedicated hidden top-level Win32
+/// window (so `TaskbarCreated` broadcasts restore the icon after Explorer
+/// restarts), `Shell_NotifyIconW`, `CreateIconFromResourceEx`, and right-click
+/// popup context menu (`CreatePopupMenu` / `TrackPopupMenuEx`).
 pub struct Win32TrayBackend {
     callbacks: Win32TrayCallbacks,
     #[cfg(target_os = "windows")]
@@ -156,6 +158,7 @@ mod win32_impl {
     use std::collections::VecDeque;
     use std::mem;
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, Once, mpsc};
     use std::thread::JoinHandle;
 
@@ -171,11 +174,12 @@ mod win32_impl {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, HWND_MESSAGE, MF_GRAYED,
-        MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSMICON,
-        SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, IsWindow, MF_GRAYED, MF_SEPARATOR,
+        MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        SM_CXSMICON, SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP,
+        WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     use super::Win32TrayCallbacks;
@@ -202,6 +206,7 @@ mod win32_impl {
 
     pub(super) struct TrayThreadHandle {
         hwnd: usize,
+        alive: Arc<AtomicBool>,
         queue: Arc<Mutex<VecDeque<TrayCommand>>>,
         thread: Option<JoinHandle<()>>,
     }
@@ -209,12 +214,14 @@ mod win32_impl {
     impl TrayThreadHandle {
         #[allow(unsafe_code)]
         pub(super) fn send_command(&self, cmd: TrayCommand) {
-            self.queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(cmd);
-            // SAFETY: `self.hwnd` is the live message-only window created on the
-            // tray thread; `PostMessageW` is thread-safe and ignores stale handles.
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.alive.load(Ordering::Acquire) {
+                return;
+            }
+            q.push_back(cmd);
+            // SAFETY: `self.alive` is checked while holding `self.queue`, and
+            // `DestroyWindow` only runs after `self.alive` is cleared under this
+            // exact lock, so `self.hwnd` is guaranteed live and non-recycled.
             unsafe {
                 PostMessageW(self.hwnd as HWND, WM_TRAY_COMMAND, 0, 0);
             }
@@ -222,12 +229,19 @@ mod win32_impl {
 
         #[allow(unsafe_code)]
         pub(super) fn close(mut self) {
-            // SAFETY: Posting `WM_CLOSE` wakes `GetMessageW` on the tray thread,
-            // which removes the tray icon, destroys the window, and exits cleanly.
-            unsafe {
-                PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+            {
+                let _q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if self.alive.load(Ordering::Acquire) {
+                    // SAFETY: Posting `WM_CLOSE` while holding `self.queue` with
+                    // `alive == true` guarantees `self.hwnd` is still live.
+                    unsafe {
+                        PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+                    }
+                }
             }
-            if let Some(thread) = self.thread.take() {
+            if let Some(thread) = self.thread.take()
+                && thread.thread().id() != std::thread::current().id()
+            {
                 let _ = thread.join();
             }
         }
@@ -236,22 +250,28 @@ mod win32_impl {
     struct TrayWindowState {
         hwnd: HWND,
         callbacks: Win32TrayCallbacks,
+        alive: Arc<AtomicBool>,
         queue: Arc<Mutex<VecDeque<TrayCommand>>>,
         menu: TrayMenuState,
         tooltip: String,
         hicon: HICON,
         icon_added: bool,
+        taskbar_created_msg: u32,
+        menu_open: bool,
     }
 
     impl TrayWindowState {
         fn new(
             hwnd: HWND,
             callbacks: Win32TrayCallbacks,
+            alive: Arc<AtomicBool>,
             queue: Arc<Mutex<VecDeque<TrayCommand>>>,
+            taskbar_created_msg: u32,
         ) -> Self {
             Self {
                 hwnd,
                 callbacks,
+                alive,
                 queue,
                 menu: TrayMenuState {
                     show_hide_title: "Hide noXa".to_owned(),
@@ -263,15 +283,27 @@ mod win32_impl {
                 tooltip: "noXa".to_owned(),
                 hicon: ptr::null_mut(),
                 icon_added: false,
+                taskbar_created_msg,
+                menu_open: false,
             }
         }
 
         #[allow(unsafe_code)]
         fn init_icon(&mut self) {
             self.hicon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
-            let mut nid = self.build_nid(NIF_MESSAGE | NIF_TIP | NIF_ICON);
-            nid.uCallbackMessage = WM_TRAY_CALLBACK;
-            nid.hIcon = self.hicon;
+            let nid = self.build_nid(NIF_MESSAGE | NIF_TIP | NIF_ICON);
+            // SAFETY: `nid` is fully initialized with `cbSize = size_of::<NOTIFYICONDATAW>()`.
+            let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+            self.icon_added = ok != 0;
+        }
+
+        #[allow(unsafe_code)]
+        fn readd_icon_after_taskbar_restart(&mut self) {
+            self.icon_added = false;
+            if self.hicon.is_null() {
+                self.hicon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
+            }
+            let nid = self.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
             // SAFETY: `nid` is fully initialized with `cbSize = size_of::<NOTIFYICONDATAW>()`.
             let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
             self.icon_added = ok != 0;
@@ -285,8 +317,12 @@ mod win32_impl {
             }
             let old_icon = self.hicon;
             self.hicon = new_icon;
-            let nid = self.build_nid(NIF_ICON);
-            let msg = if self.icon_added { NIM_MODIFY } else { NIM_ADD };
+            let (msg, flags) = if self.icon_added {
+                (NIM_MODIFY, NIF_ICON)
+            } else {
+                (NIM_ADD, NIF_MESSAGE | NIF_ICON | NIF_TIP)
+            };
+            let nid = self.build_nid(flags);
             // SAFETY: `nid` is valid and `self.hicon` is a live HICON.
             let ok = unsafe { Shell_NotifyIconW(msg, &nid) };
             if ok != 0 {
@@ -350,58 +386,13 @@ mod win32_impl {
             }
         }
 
-        #[allow(unsafe_code)]
-        fn show_context_menu(&self) {
-            // SAFETY: All Win32 menu APIs are called on the owning HWND thread
-            // with valid NUL-terminated UTF-16 labels and cleaned up via `DestroyMenu`.
-            unsafe {
-                let hmenu = CreatePopupMenu();
-                if hmenu.is_null() {
-                    return;
-                }
-                let append = |id: usize, text: &str, enabled: bool| {
-                    let wide = to_wide_nul(text);
-                    let flags = if enabled {
-                        MF_STRING
-                    } else {
-                        MF_STRING | MF_GRAYED
-                    };
-                    AppendMenuW(hmenu, flags, id, wide.as_ptr());
-                };
-                append(CMD_SHOW_HIDE, &self.menu.show_hide_title, true);
-                AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-                append(CMD_MUTE, &self.menu.mute_title, true);
-                append(CMD_DEAFEN, &self.menu.deafen_title, true);
-                AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-                append(CMD_RECONNECT, "Reconnect", self.menu.reconnect_enabled);
-                append(CMD_DISCONNECT, "Disconnect", self.menu.disconnect_enabled);
-                AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-                append(CMD_QUIT, "Quit noXa", true);
-
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                SetForegroundWindow(self.hwnd);
-                let selected = TrackPopupMenuEx(
-                    hmenu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                    pt.x,
-                    pt.y,
-                    self.hwnd,
-                    ptr::null(),
-                );
-                PostMessageW(self.hwnd, WM_NULL, 0, 0);
-                DestroyMenu(hmenu);
-
-                match selected as usize {
-                    CMD_SHOW_HIDE => (self.callbacks.emit_event)("tray_toggle_window", None),
-                    CMD_MUTE => (self.callbacks.emit_event)("tray_mute", None),
-                    CMD_DEAFEN => (self.callbacks.emit_event)("tray_deafen", None),
-                    CMD_RECONNECT => (self.callbacks.emit_event)("tray_reconnect", None),
-                    CMD_DISCONNECT => (self.callbacks.emit_event)("tray_disconnect", None),
-                    CMD_QUIT => (self.callbacks.emit_event)("tray_quit", None),
-                    _ => {}
-                }
+        fn mark_dead_and_cleanup(&mut self) {
+            {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                self.alive.store(false, Ordering::Release);
+                q.clear();
             }
+            self.cleanup();
         }
 
         #[allow(unsafe_code)]
@@ -421,6 +412,87 @@ mod win32_impl {
                 }
                 self.hicon = ptr::null_mut();
             }
+        }
+    }
+
+    struct MenuOpenResetGuard {
+        hwnd: HWND,
+    }
+
+    impl Drop for MenuOpenResetGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: Re-read `GWLP_USERDATA` rather than reusing an old pointer
+            // because `WM_DESTROY` may have freed `TrayWindowState` while
+            // `TrackPopupMenuEx` ran its nested message loop.
+            unsafe {
+                if IsWindow(self.hwnd) != 0 {
+                    let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut TrayWindowState;
+                    if !ptr.is_null() {
+                        (*ptr).menu_open = false;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn show_context_menu_popup(hwnd: HWND, menu: &TrayMenuState) -> usize {
+        // SAFETY: All Win32 menu APIs are called on the owning HWND thread with
+        // valid NUL-terminated UTF-16 labels and cleaned up via `DestroyMenu`.
+        // No reference to `TrayWindowState` is held across `TrackPopupMenuEx`.
+        unsafe {
+            let hmenu = CreatePopupMenu();
+            if hmenu.is_null() {
+                return 0;
+            }
+            let append = |id: usize, text: &str, enabled: bool| {
+                let wide = to_wide_nul(text);
+                let flags = if enabled {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                AppendMenuW(hmenu, flags, id, wide.as_ptr());
+            };
+            append(CMD_SHOW_HIDE, &menu.show_hide_title, true);
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+            append(CMD_MUTE, &menu.mute_title, true);
+            append(CMD_DEAFEN, &menu.deafen_title, true);
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+            append(CMD_RECONNECT, "Reconnect", menu.reconnect_enabled);
+            append(CMD_DISCONNECT, "Disconnect", menu.disconnect_enabled);
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+            append(CMD_QUIT, "Quit noXa", true);
+
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(hwnd);
+            let selected = TrackPopupMenuEx(
+                hmenu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                hwnd,
+                ptr::null(),
+            );
+            if IsWindow(hwnd) != 0 {
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
+            DestroyMenu(hmenu);
+            selected as usize
+        }
+    }
+
+    fn dispatch_context_menu_selection(selected: usize, callbacks: &Win32TrayCallbacks) {
+        match selected {
+            CMD_SHOW_HIDE => (callbacks.emit_event)("tray_toggle_window", None),
+            CMD_MUTE => (callbacks.emit_event)("tray_mute", None),
+            CMD_DEAFEN => (callbacks.emit_event)("tray_deafen", None),
+            CMD_RECONNECT => (callbacks.emit_event)("tray_reconnect", None),
+            CMD_DISCONNECT => (callbacks.emit_event)("tray_disconnect", None),
+            CMD_QUIT => (callbacks.emit_event)("tray_quit", None),
+            _ => {}
         }
     }
 
@@ -463,7 +535,7 @@ mod win32_impl {
     ) -> LRESULT {
         let handled = std::panic::catch_unwind(|| {
             // SAFETY: `GetWindowLongPtrW` reads the `TrayWindowState` pointer
-            // stored during `CreateWindowExW` on this same OS thread.
+            // stored during `spawn_tray_thread` on this same OS thread.
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayWindowState;
             match msg {
                 WM_NCCREATE => 1,
@@ -478,14 +550,34 @@ mod win32_impl {
                 WM_TRAY_CALLBACK => {
                     let event = (lparam as u32) & 0xFFFF;
                     if !ptr.is_null() {
-                        // SAFETY: `ptr` is valid on this window thread until `WM_DESTROY`.
-                        let state = unsafe { &*ptr };
                         match event {
                             WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                                (state.callbacks.show_window)();
+                                // SAFETY: Clone callback Arc and drop all references to
+                                // `*ptr` BEFORE invoking `show_window` to prevent re-entrant
+                                // aliasing or UAF.
+                                let show_window =
+                                    unsafe { Arc::clone(&(*ptr).callbacks.show_window) };
+                                show_window();
                             }
                             WM_RBUTTONUP | WM_CONTEXTMENU => {
-                                state.show_context_menu();
+                                // SAFETY: Guard re-entry and clone `(menu, callbacks)`, then
+                                // drop all references to `*ptr` BEFORE `TrackPopupMenuEx`.
+                                let menu_ctx = unsafe {
+                                    let st = &mut *ptr;
+                                    if st.menu_open {
+                                        None
+                                    } else {
+                                        st.menu_open = true;
+                                        Some((st.menu.clone(), st.callbacks.clone()))
+                                    }
+                                };
+                                if let Some((menu, callbacks)) = menu_ctx {
+                                    let selected = {
+                                        let _reset = MenuOpenResetGuard { hwnd };
+                                        show_context_menu_popup(hwnd, &menu)
+                                    };
+                                    dispatch_context_menu_selection(selected, &callbacks);
+                                }
                             }
                             _ => {}
                         }
@@ -494,10 +586,11 @@ mod win32_impl {
                 }
                 WM_CLOSE => {
                     if !ptr.is_null() {
-                        // SAFETY: `ptr` is valid on this window thread until `WM_DESTROY`.
-                        unsafe { (*ptr).cleanup() };
+                        // SAFETY: Clear `alive` under `queue` lock and clean up tray icon
+                        // before `DestroyWindow` so senders never post to a recycled HWND.
+                        unsafe { (*ptr).mark_dead_and_cleanup() };
                     }
-                    // SAFETY: Destroys this message-only window, triggering `WM_DESTROY`.
+                    // SAFETY: Destroys this tray window, triggering `WM_DESTROY`.
                     unsafe {
                         DestroyWindow(hwnd);
                     }
@@ -510,7 +603,7 @@ mod win32_impl {
                         unsafe {
                             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                             let mut state = Box::from_raw(ptr);
-                            state.cleanup();
+                            state.mark_dead_and_cleanup();
                         }
                     }
                     // SAFETY: Ends the tray thread's `GetMessageW` loop.
@@ -519,8 +612,19 @@ mod win32_impl {
                     }
                     0
                 }
-                // SAFETY: Standard Win32 default message processing.
-                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+                _ => {
+                    if !ptr.is_null() {
+                        // SAFETY: Read `taskbar_created_msg` on the owning thread.
+                        let tb_msg = unsafe { (*ptr).taskbar_created_msg };
+                        if tb_msg != 0 && msg == tb_msg {
+                            // SAFETY: Re-add complete tray icon state after Explorer restart.
+                            unsafe { (*ptr).readd_icon_after_taskbar_restart() };
+                            return 0;
+                        }
+                    }
+                    // SAFETY: Standard Win32 default message processing.
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
             }
         });
         handled.unwrap_or_default()
@@ -571,6 +675,8 @@ mod win32_impl {
         callbacks: Win32TrayCallbacks,
     ) -> Result<TrayThreadHandle, String> {
         register_tray_class()?;
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_for_thread = Arc::clone(&alive);
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let queue_for_thread = Arc::clone(&queue);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize, String>>(1);
@@ -580,20 +686,24 @@ mod win32_impl {
             .spawn(move || {
                 let class_name = to_wide_nul(TRAY_CLASS_NAME);
                 let title = to_wide_nul("noXa Tray");
-                // SAFETY: Create a message-only window (`HWND_MESSAGE`) owned by
-                // this dedicated Win32 message-pump thread.
+                let taskbar_msg_name = to_wide_nul("TaskbarCreated");
+                // SAFETY: `RegisterWindowMessageW` takes a valid NUL-terminated UTF-16 string.
+                let taskbar_created_msg =
+                    unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
+                // SAFETY: Create a hidden top-level zero-size window (not `HWND_MESSAGE`)
+                // so Explorer `TaskbarCreated` broadcasts reach this tray window.
                 let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
                 let hwnd = unsafe {
                     CreateWindowExW(
-                        0,
+                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                         class_name.as_ptr(),
                         title.as_ptr(),
+                        WS_POPUP,
                         0,
                         0,
                         0,
                         0,
-                        0,
-                        HWND_MESSAGE,
+                        ptr::null_mut(),
                         ptr::null_mut(),
                         hinstance,
                         ptr::null(),
@@ -605,7 +715,13 @@ mod win32_impl {
                     return;
                 }
 
-                let mut state = Box::new(TrayWindowState::new(hwnd, callbacks, queue_for_thread));
+                let mut state = Box::new(TrayWindowState::new(
+                    hwnd,
+                    callbacks,
+                    Arc::clone(&alive_for_thread),
+                    Arc::clone(&queue_for_thread),
+                    taskbar_created_msg,
+                ));
                 state.init_icon();
                 let state_ptr = Box::into_raw(state);
                 // SAFETY: Store `state_ptr` on this thread's HWND; `WM_DESTROY` reclaims it.
@@ -627,12 +743,36 @@ mod win32_impl {
                         DispatchMessageW(&msg);
                     }
                 }
+
+                // Clean up even if `GetMessageW` exited with `-1` without `WM_DESTROY`.
+                {
+                    let mut q = queue_for_thread.lock().unwrap_or_else(|e| e.into_inner());
+                    alive_for_thread.store(false, Ordering::Release);
+                    q.clear();
+                }
+                // SAFETY: On this owning thread, destroy `hwnd` if still alive and
+                // reclaim any remaining boxed `TrayWindowState` without leaking.
+                unsafe {
+                    if IsWindow(hwnd) != 0 {
+                        DestroyWindow(hwnd);
+                    }
+                    if IsWindow(hwnd) != 0 {
+                        let remaining =
+                            GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWindowState;
+                        if !remaining.is_null() {
+                            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                            let mut st = Box::from_raw(remaining);
+                            st.mark_dead_and_cleanup();
+                        }
+                    }
+                }
             })
             .map_err(|e| format!("spawn Win32 tray thread: {e}"))?;
 
         match ready_rx.recv() {
             Ok(Ok(hwnd)) => Ok(TrayThreadHandle {
                 hwnd,
+                alive,
                 queue,
                 thread: Some(thread),
             }),
