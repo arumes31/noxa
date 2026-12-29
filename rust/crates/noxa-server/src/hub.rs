@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -306,6 +307,7 @@ struct ClientMutable {
 pub struct Client {
     remote_addr: String,
     remote_ip: String,
+    remote_addr_fn: Option<Arc<dyn Fn() -> SocketAddr + Send + Sync>>,
     web_transport: bool,
     web_origin: String,
     transport_label: &'static str,
@@ -336,12 +338,36 @@ impl Client {
         transport_label: &'static str,
         writer: Option<BoxedAsyncWrite>,
     ) -> Arc<Self> {
+        Self::new_with_remote_addr_fn(
+            id,
+            remote_addr,
+            None,
+            web_transport,
+            web_origin,
+            transport_label,
+            writer,
+        )
+    }
+
+    /// Creates a new unauthenticated `Client` with an optional live remote
+    /// address callback (used by QUIC so `remote_addr()` and `remote_ip()`
+    /// track connection migration).
+    pub(crate) fn new_with_remote_addr_fn(
+        id: String,
+        remote_addr: String,
+        remote_addr_fn: Option<Arc<dyn Fn() -> SocketAddr + Send + Sync>>,
+        web_transport: bool,
+        web_origin: String,
+        transport_label: &'static str,
+        writer: Option<BoxedAsyncWrite>,
+    ) -> Arc<Self> {
         let remote_ip = noxa_auth::host_only(&remote_addr).to_string();
         let (close_tx, _) = watch::channel(false);
         let (gone_tx, _) = watch::channel(false);
         let client = Arc::new(Self {
             remote_addr,
             remote_ip,
+            remote_addr_fn,
             web_transport,
             web_origin,
             transport_label,
@@ -429,12 +455,18 @@ impl Client {
     }
 
     #[must_use]
-    pub fn remote_addr(&self) -> &str {
-        &self.remote_addr
+    pub fn remote_addr(&self) -> String {
+        if let Some(ref f) = self.remote_addr_fn {
+            return f().to_string();
+        }
+        self.remote_addr.clone()
     }
 
     #[must_use]
     pub fn remote_ip(&self) -> String {
+        if let Some(ref f) = self.remote_addr_fn {
+            return f().ip().to_string();
+        }
         self.remote_ip.clone()
     }
 
@@ -1651,7 +1683,9 @@ impl TcpServer {
             .quic_local_addr
     }
 
-    pub(crate) fn is_stopping(&self) -> bool {
+    /// Reports whether [`Self::shutdown`] has started stopping the server.
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
         *self.stop_tx.borrow()
     }
 

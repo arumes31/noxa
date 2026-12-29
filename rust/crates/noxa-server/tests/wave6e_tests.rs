@@ -1313,15 +1313,7 @@ async fn login_user(server: &Arc<TcpServer>, username: &str, channel_id: i64) ->
     let srv = Arc::clone(server);
     let task = tokio::spawn(async move {
         let _ = srv
-            .serve_external_conn(
-                server_stream,
-                ExternalConnInfo {
-                    remote_addr: "127.0.0.1:4242".into(),
-                    web_transport: false,
-                    web_origin: String::new(),
-                    transport_label: "tcp",
-                },
-            )
+            .serve_external_conn(server_stream, ExternalConnInfo::tcp("127.0.0.1:4242"))
             .await;
     });
     let (mut cr, mut cw) = tokio::io::split(client_stream);
@@ -1367,15 +1359,7 @@ async fn login_guest(
     let srv = Arc::clone(server);
     let task = tokio::spawn(async move {
         let _ = srv
-            .serve_external_conn(
-                server_stream,
-                ExternalConnInfo {
-                    remote_addr: "127.0.0.1:4242".into(),
-                    web_transport: false,
-                    web_origin: String::new(),
-                    transport_label: "tcp",
-                },
-            )
+            .serve_external_conn(server_stream, ExternalConnInfo::tcp("127.0.0.1:4242"))
             .await;
     });
     let (mut cr, mut cw) = tokio::io::split(client_stream);

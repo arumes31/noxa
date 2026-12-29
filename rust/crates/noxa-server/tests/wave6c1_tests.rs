@@ -3683,12 +3683,7 @@ async fn live_sessions_move_mute_disconnect_kick_and_ban() {
     ) {
         let (client_stream, server_stream) = duplex(64 * 1024);
         let srv = Arc::clone(server);
-        let info = noxa_server::ExternalConnInfo {
-            remote_addr: remote.into(),
-            web_transport: false,
-            web_origin: String::new(),
-            transport_label: "tcp",
-        };
+        let info = noxa_server::ExternalConnInfo::tcp(remote);
         let handle = tokio::spawn(async move {
             let _ = srv.serve_external_conn(server_stream, info).await;
         });
@@ -4254,12 +4249,7 @@ async fn review_fix_5_spool_lifecycle_hook_and_partial_pass_deadline() {
         let _ = srv
             .serve_external_conn(
                 server_stream,
-                noxa_server::ExternalConnInfo {
-                    remote_addr: "203.0.113.9:5000".into(),
-                    web_transport: false,
-                    web_origin: String::new(),
-                    transport_label: "tcp",
-                },
+                noxa_server::ExternalConnInfo::tcp("203.0.113.9:5000"),
             )
             .await;
     });
@@ -4656,15 +4646,7 @@ async fn review_fix_7_9_10_11_voice_parity_spam_fail_closed_ban_unconfirmed_and_
         let ip_owned = ip.to_string();
         let h = tokio::spawn(async move {
             let _ = srv
-                .serve_external_conn(
-                    ss,
-                    noxa_server::ExternalConnInfo {
-                        remote_addr: ip_owned,
-                        web_transport: false,
-                        web_origin: String::new(),
-                        transport_label: "tcp",
-                    },
-                )
+                .serve_external_conn(ss, noxa_server::ExternalConnInfo::tcp(ip_owned))
                 .await;
         });
         let (mut cr, mut cw) = tokio::io::split(cs);

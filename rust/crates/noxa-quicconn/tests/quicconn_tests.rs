@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use noxa_quicconn::{ALPN, CLOSE_LINGER, QuicConn, client_config, server_config};
+use noxa_quicconn::{
+    ALPN, CLOSE_LINGER, QuicConn, client_config, client_tls_config, server_config,
+    server_tls_config,
+};
 use noxa_tlscert::{
     Certificate, ensure as ensure_tls_cert, fingerprint_der, provider as tls_provider,
 };
@@ -194,6 +197,29 @@ async fn test_conn_round_trip_and_local_close() {
 #[tokio::test]
 async fn tls_negotiates_alpn_and_pq_kx() {
     let (cert, fp) = temp_cert("alpn");
+    let srv_tls = server_tls_config(&cert).expect("server_tls_config");
+    let cli_tls =
+        client_tls_config(Arc::new(PinnedVerifier::new(fp.clone()))).expect("client_tls_config");
+    let want_kx = [
+        rustls::NamedGroup::X25519MLKEM768,
+        rustls::NamedGroup::X25519,
+        rustls::NamedGroup::secp256r1,
+    ];
+    let srv_kx: Vec<_> = srv_tls
+        .crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .collect();
+    let cli_kx: Vec<_> = cli_tls
+        .crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .collect();
+    assert_eq!(srv_kx, want_kx, "server PQ KX group order mismatch");
+    assert_eq!(cli_kx, want_kx, "client PQ KX group order mismatch");
+
     let srv_cfg = server_config(&cert).expect("server_config");
     let cli_cfg = client_config(Arc::new(PinnedVerifier::new(fp))).expect("client_config");
 
@@ -226,6 +252,139 @@ async fn tls_negotiates_alpn_and_pq_kx() {
 
     c_conn.close(0u32.into(), b"");
     s_conn.close(0u32.into(), b"");
+    server_ep.close(0u32.into(), b"");
+    client_ep.close(0u32.into(), b"");
+}
+
+#[tokio::test]
+async fn poll_shutdown_is_idempotent_and_preserves_close_linger() {
+    let (cert, fp) = temp_cert("shutdown-idempotent");
+    let srv_cfg = server_config(&cert).expect("server_config");
+    let cli_cfg = client_config(Arc::new(PinnedVerifier::new(fp))).expect("client_config");
+
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server_ep = Endpoint::server(srv_cfg, loopback).expect("server endpoint");
+    let server_addr = server_ep.local_addr().expect("server local addr");
+
+    let mut client_ep = Endpoint::client(loopback).expect("client endpoint");
+    client_ep.set_default_client_config(cli_cfg);
+
+    let server_ep_accept = server_ep.clone();
+    let server_task = tokio::spawn(async move {
+        let incoming = server_ep_accept.accept().await.expect("incoming");
+        let conn = incoming.await.expect("server handshake");
+        let (send, recv) = conn.accept_bi().await.expect("accept bi");
+        QuicConn::new(conn, send, recv)
+    });
+
+    let c_conn = client_ep
+        .connect(server_addr, "localhost")
+        .expect("connect")
+        .await
+        .expect("client handshake");
+    let (c_send, c_recv) = c_conn.open_bi().await.expect("open bi");
+    let mut client = QuicConn::new(c_conn, c_send, c_recv);
+
+    client.write_all(b"hi").await.expect("client write");
+    client.flush().await.expect("client flush");
+
+    let mut server = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server accept timeout")
+        .expect("server join");
+
+    let mut buf = [0u8; 8];
+    let n = server.read(&mut buf).await.expect("server read");
+    assert_eq!(&buf[..n], b"hi");
+
+    // Repeated shutdown() calls must both succeed without tripping peer_done
+    // and skipping CLOSE_LINGER.
+    server
+        .write_all(b"final-frame")
+        .await
+        .expect("server write final");
+    server.flush().await.expect("server flush final");
+    server.shutdown().await.expect("first shutdown");
+    server.shutdown().await.expect("second shutdown");
+
+    let server_close = tokio::spawn(async move { server.close().await });
+    // Brief delay before reading verifies close() lingered instead of sending
+    // immediate CONNECTION_CLOSE.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut received))
+        .await
+        .expect("client read timeout")
+        .expect("client read final");
+    assert_eq!(received, b"final-frame");
+
+    client.close().await.expect("client close");
+    server_close
+        .await
+        .expect("server close join")
+        .expect("server close ok");
+    server_ep.close(0u32.into(), b"");
+    client_ep.close(0u32.into(), b"");
+}
+
+#[tokio::test]
+async fn close_cancelled_mid_linger_still_closes_connection() {
+    let (cert, fp) = temp_cert("close-cancel");
+    let srv_cfg = server_config(&cert).expect("server_config");
+    let cli_cfg = client_config(Arc::new(PinnedVerifier::new(fp))).expect("client_config");
+
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server_ep = Endpoint::server(srv_cfg, loopback).expect("server endpoint");
+    let server_addr = server_ep.local_addr().expect("server local addr");
+
+    let mut client_ep = Endpoint::client(loopback).expect("client endpoint");
+    client_ep.set_default_client_config(cli_cfg);
+
+    let server_ep_accept = server_ep.clone();
+    let server_task = tokio::spawn(async move {
+        let incoming = server_ep_accept.accept().await.expect("incoming");
+        let conn = incoming.await.expect("server handshake");
+        let (send, recv) = conn.accept_bi().await.expect("accept bi");
+        QuicConn::new(conn, send, recv)
+    });
+
+    let c_conn = client_ep
+        .connect(server_addr, "localhost")
+        .expect("connect")
+        .await
+        .expect("client handshake");
+    let (c_send, c_recv) = c_conn.open_bi().await.expect("open bi");
+    let mut client = QuicConn::new(c_conn, c_send, c_recv);
+
+    client.write_all(b"hi").await.expect("client write");
+    client.flush().await.expect("client flush");
+
+    let mut server = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server accept timeout")
+        .expect("server join");
+    let mut buf = [0u8; 8];
+    let _ = server.read(&mut buf).await.expect("server read");
+
+    // Cancel client.close() mid-CLOSE_LINGER while keeping `client` alive
+    // (and without closing `server`). The underlying connection must still close.
+    let raw_conn = client.connection().clone();
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), client.close()).await;
+    assert!(
+        cancelled.is_err(),
+        "close() should still be lingering at 50ms"
+    );
+    assert!(client.is_closed());
+
+    tokio::time::timeout(Duration::from_secs(2), raw_conn.closed())
+        .await
+        .expect("cancelled close() must still close underlying QUIC connection");
+
+    // Repeat close() remains idempotent.
+    client.close().await.expect("repeat close after cancel");
+    drop(client);
+    drop(server);
     server_ep.close(0u32.into(), b"");
     client_ep.close(0u32.into(), b"");
 }

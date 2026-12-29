@@ -1443,6 +1443,10 @@ async fn run_with_store_inner(
         } else {
             let qaddr = tcp_server.quic_addr();
             if qaddr.ends_with(":0") && cfg.quic_addr.is_empty() {
+                tracing::debug!(
+                    tcp_addr = %qaddr,
+                    "QUIC control listener skipped: tcp_addr uses ephemeral port :0 and quic_addr is unset"
+                );
                 None
             } else {
                 match TcpServer::bind_quic_endpoint(&qaddr, &qcert).await {
@@ -1451,7 +1455,21 @@ async fn run_with_store_inner(
                             tracing::info!(addr = %bound, "QUIC control listener started");
                         }
                         let ts = Arc::clone(&tcp_server);
-                        Some(tokio::spawn(async move { ts.serve_quic(endpoint).await }))
+                        Some(tokio::spawn(async move {
+                            let res = ts.serve_quic(endpoint).await;
+                            if !ts.is_stopping() {
+                                match &res {
+                                    Ok(()) => tracing::warn!(
+                                        "QUIC control listener exited unexpectedly while server is running"
+                                    ),
+                                    Err(err) => tracing::error!(
+                                        error = %err,
+                                        "QUIC control listener failed unexpectedly while server is running"
+                                    ),
+                                }
+                            }
+                            res
+                        }))
                     }
                     Err(err) => {
                         // QUIC is optional alongside TCP TLS 1.3; a busy UDP port

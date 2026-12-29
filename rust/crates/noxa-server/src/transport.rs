@@ -4,6 +4,7 @@
 //!
 //! TLS 1.3 uses `noxa_tlscert::provider()` (`aws-lc-rs`, zero `ring`).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -68,12 +69,25 @@ impl std::error::Error for ConnectionRejectedError {}
 
 /// Metadata describing a control connection admitted through
 /// [`TcpServer::serve_external_conn`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExternalConnInfo {
     pub remote_addr: String,
+    pub remote_addr_fn: Option<Arc<dyn Fn() -> SocketAddr + Send + Sync>>,
     pub web_transport: bool,
     pub web_origin: String,
     pub transport_label: &'static str,
+}
+
+impl fmt::Debug for ExternalConnInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalConnInfo")
+            .field("remote_addr", &self.remote_addr)
+            .field("remote_addr_fn", &self.remote_addr_fn.is_some())
+            .field("web_transport", &self.web_transport)
+            .field("web_origin", &self.web_origin)
+            .field("transport_label", &self.transport_label)
+            .finish()
+    }
 }
 
 impl ExternalConnInfo {
@@ -81,6 +95,7 @@ impl ExternalConnInfo {
     pub fn tcp(remote_addr: impl Into<String>) -> Self {
         Self {
             remote_addr: remote_addr.into(),
+            remote_addr_fn: None,
             web_transport: false,
             web_origin: String::new(),
             transport_label: "tcp",
@@ -91,6 +106,7 @@ impl ExternalConnInfo {
     pub fn web_socket(remote_addr: impl Into<String>, origin: impl Into<String>) -> Self {
         Self {
             remote_addr: remote_addr.into(),
+            remote_addr_fn: None,
             web_transport: true,
             web_origin: origin.into(),
             transport_label: "ws",
@@ -101,6 +117,7 @@ impl ExternalConnInfo {
     pub fn quic(remote_addr: impl Into<String>) -> Self {
         Self {
             remote_addr: remote_addr.into(),
+            remote_addr_fn: None,
             web_transport: false,
             web_origin: String::new(),
             transport_label: "quic",
@@ -108,16 +125,20 @@ impl ExternalConnInfo {
     }
 }
 
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
 /// Extracts the port portion from a Go/Rust `host:port` string (`:12333`,
-/// `0.0.0.0:12333`, `[::]:12333`).
+/// `0.0.0.0:12333`, `[::]:12333`), rejecting malformed or non-numeric ports.
 fn split_port(addr: &str) -> Option<&str> {
     let trimmed = addr.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         let (_, port_part) = rest.split_once("]:")?;
-        return (!port_part.is_empty()).then_some(port_part);
+        return is_valid_port(port_part).then_some(port_part);
     }
     let (host, port) = trimmed.rsplit_once(':')?;
-    if host.contains(':') || port.is_empty() {
+    if host.contains(':') || !is_valid_port(port) {
         return None;
     }
     Some(port)
@@ -302,6 +323,25 @@ impl Drop for ActiveConnGuard {
             .unwrap_or_else(|e| e.into_inner());
         lc.active_conns = lc.active_conns.saturating_sub(1);
         let _ = self.server.active_conns_tx.send_replace(lc.active_conns);
+    }
+}
+
+/// RAII guard ensuring `serve_quic` closes the QUIC endpoint and clears
+/// `lifecycle.quic_local_addr` on both normal return and task abort.
+struct QuicListenerGuard {
+    server: Arc<TcpServer>,
+    endpoint: quinn::Endpoint,
+}
+
+impl Drop for QuicListenerGuard {
+    fn drop(&mut self) {
+        self.endpoint.close(quinn::VarInt::from_u32(0), b"");
+        let mut lc = self
+            .server
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lc.quic_local_addr = None;
     }
 }
 
@@ -567,9 +607,15 @@ impl TcpServer {
         let Some(port) = split_port(&quic_addr) else {
             return false;
         };
+        let Ok(port_num) = port.parse::<u16>() else {
+            return false;
+        };
+        if port_num == 0 {
+            return false;
+        }
         [udp_addr.as_str(), webrtc_udp_addr.as_str()]
             .into_iter()
-            .any(|addr| split_port(addr) == Some(port))
+            .any(|addr| split_port(addr).and_then(|p| p.parse::<u16>().ok()) == Some(port_num))
     }
 
     /// Binds a QUIC server [`quinn::Endpoint`] on `addr` using the control TLS
@@ -581,16 +627,35 @@ impl TcpServer {
     ) -> Result<quinn::Endpoint, String> {
         let server_cfg =
             noxa_quicconn::server_config(cert).map_err(|e| format!("quic server config: {e}"))?;
-        let sock_addr: SocketAddr = match addr.parse() {
-            Ok(sa) => sa,
-            Err(_) => tokio::net::lookup_host(addr)
-                .await
-                .map_err(|e| format!("resolving quic addr {addr}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("resolving quic addr {addr}: no addresses returned"))?,
+        let trimmed = addr.trim();
+        let normalized: Cow<'_, str> = if let Some(port) = trimmed.strip_prefix(':')
+            && !port.is_empty()
+            && !port.contains(':')
+        {
+            Cow::Owned(format!("0.0.0.0:{port}"))
+        } else {
+            Cow::Borrowed(trimmed)
         };
-        quinn::Endpoint::server(server_cfg, sock_addr)
-            .map_err(|e| format!("quic listen on {sock_addr}: {e}"))
+        if let Ok(sock_addr) = normalized.parse::<SocketAddr>() {
+            return quinn::Endpoint::server(server_cfg, sock_addr)
+                .map_err(|e| format!("quic listen on {sock_addr}: {e}"));
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(normalized.as_ref())
+            .await
+            .map_err(|e| format!("resolving quic addr {addr}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("resolving quic addr {addr}: no addresses returned"));
+        }
+        let mut last_err = None;
+        for sock_addr in addrs {
+            match quinn::Endpoint::server(server_cfg.clone(), sock_addr) {
+                Ok(ep) => return Ok(ep),
+                Err(e) => last_err = Some((sock_addr, e)),
+            }
+        }
+        let (sock_addr, err) = last_err.expect("addrs is non-empty");
+        Err(format!("quic listen on {sock_addr}: {err}"))
     }
 
     /// Binds a QUIC control listener on `addr` with `cert`, notifies `ready_tx`
@@ -606,6 +671,10 @@ impl TcpServer {
         let bound = endpoint
             .local_addr()
             .map_err(|e| format!("quic local addr: {e}"))?;
+        {
+            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            lc.quic_local_addr = Some(bound);
+        }
         tracing::info!(addr = %bound, "QUIC control listener started");
         if let Some(tx) = ready_tx {
             let _ = tx.send(bound);
@@ -624,6 +693,10 @@ impl TcpServer {
             let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             lc.quic_local_addr = local_addr;
         }
+        let _listener_guard = QuicListenerGuard {
+            server: Arc::clone(self),
+            endpoint: endpoint.clone(),
+        };
 
         // Wait until the server is marked running (either via `start()` or
         // `mark_running_for_external()`) so early packets aren't rejected during
@@ -736,12 +809,14 @@ impl TcpServer {
                     }
                 };
 
+                let conn_for_addr = conn.clone();
                 let qconn = match local_addr {
                     Some(la) => QuicConn::with_local_addr(conn, send, recv, la),
                     None => QuicConn::new(conn, send, recv),
                 };
                 let counted = CountedIo::new(qconn, traffic);
-                let info = ExternalConnInfo::quic(remote_str);
+                let mut info = ExternalConnInfo::quic(remote_str);
+                info.remote_addr_fn = Some(Arc::new(move || conn_for_addr.remote_address()));
                 srv.serve_admitted_stream(counted, info, permit, conn_guard, auth_deadline)
                     .await;
             });
@@ -750,19 +825,30 @@ impl TcpServer {
         // Stop accepting new QUIC connections and let final frames (such as
         // `server_shutdown`) linger cleanly before closing the UDP socket.
         endpoint.set_server_config(None);
+        let shutdown_budget = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            let nanos = cfg.shutdown_timeout.as_nanos();
+            if nanos > 0 {
+                Duration::from_nanos(nanos as u64)
+            } else {
+                Duration::from_secs(30)
+            }
+        };
+        let shutdown_deadline = tokio::time::Instant::now() + shutdown_budget;
+        let min_idle = QUIC_CLOSE_LINGER + Duration::from_secs(1);
+        let drain_budget = if shutdown_budget > min_idle {
+            shutdown_budget - min_idle
+        } else {
+            shutdown_budget
+        };
         let mut active_rx = self.active_conns_tx.subscribe();
-        let _ = tokio::time::timeout(Duration::from_secs(5), active_rx.wait_for(|&n| n == 0)).await;
-        let _ = tokio::time::timeout(
-            QUIC_CLOSE_LINGER + Duration::from_millis(250),
-            endpoint.wait_idle(),
-        )
-        .await;
-        endpoint.close(quinn::VarInt::from_u32(0), b"");
-
-        {
-            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-            lc.quic_local_addr = None;
+        let _ = tokio::time::timeout(drain_budget, active_rx.wait_for(|&n| n == 0)).await;
+        let remaining = shutdown_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let idle_budget = remaining.min(min_idle);
+        if !idle_budget.is_zero() {
+            let _ = tokio::time::timeout(idle_budget, endpoint.wait_idle()).await;
         }
+        // `_listener_guard` closes `endpoint` and clears `lc.quic_local_addr`.
         Ok(())
     }
 
@@ -835,9 +921,10 @@ impl TcpServer {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (raw_reader, writer) = tokio::io::split(stream);
-        let client = Client::new(
+        let client = Client::new_with_remote_addr_fn(
             new_client_id(),
             info.remote_addr.clone(),
+            info.remote_addr_fn.clone(),
             info.web_transport,
             info.web_origin.clone(),
             info.transport_label,
@@ -1240,6 +1327,15 @@ mod tests {
             ("probe port", ":12333", "", "0.0.0.0:12333", "", true),
             ("webrtc port", ":12333", "", ":12334", ":12333", true),
             ("own quic addr", ":12333", ":12400", ":12333", "", false),
+            (
+                "ephemeral :0 never collides",
+                ":0",
+                "",
+                "0.0.0.0:0",
+                "[::]:0",
+                false,
+            ),
+            ("malformed port ignored", ":abc", "", ":abc", "", false),
         ];
         for (name, tcp_addr, quic_addr, udp_addr, webrtc_udp_addr, want) in cases {
             let mut cfg = noxa_config::Config::default();
@@ -1250,5 +1346,11 @@ mod tests {
             let srv = TcpServer::new(cfg, crate::Deps::default());
             assert_eq!(srv.quic_port_shared(), want, "case: {name}");
         }
+        assert_eq!(split_port(":12333"), Some("12333"));
+        assert_eq!(split_port("[::]:12333"), Some("12333"));
+        assert_eq!(split_port(":abc"), None);
+        assert_eq!(split_port("[::]:12:34"), None);
+        assert_eq!(split_port(":99999"), None);
+        assert_eq!(split_port(":+80"), None);
     }
 }

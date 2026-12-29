@@ -33,6 +33,12 @@ pub const CLOSE_LINGER: Duration = Duration::from_millis(500);
 
 /// Maximum age of an address-validation token from an earlier connection
 /// (matching Go `MaxTokenAge: 5 * time.Minute` in `internal/server/quic.go`).
+///
+/// Applied to `NEW_TOKEN` validation tokens via
+/// `ServerConfig::validation_token`; stateless Retry tokens keep Quinn's 15s
+/// default. Note that `quinn`'s `bloom` feature is disabled in this crate, so
+/// `NEW_TOKEN` issuance/acceptance is off by default and every new connection
+/// performs a fresh 15s stateless Retry.
 pub const MAX_TOKEN_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// Error returned while constructing QUIC/TLS configurations.
@@ -87,8 +93,12 @@ pub fn server_tls_config(cert: &Certificate) -> Result<rustls::ServerConfig, Err
 
 /// Builds a `quinn::ServerConfig` for the control listener: TLS 1.3 only,
 /// `noxa_tlscert::provider()` KX order `[X25519MLKEM768, X25519, secp256r1]`,
-/// ALPN [`ALPN`], at most 1 incoming bidirectional control stream, and 0
-/// incoming unidirectional streams (matching Go `internal/server/quic.go`).
+/// ALPN [`ALPN`], at most 1 incoming bidirectional control stream, 0 incoming
+/// unidirectional streams, tightened pre-accept buffering caps, and
+/// `NEW_TOKEN` validation token lifetime [`MAX_TOKEN_AGE`] (matching Go
+/// `internal/server/quic.go`). Stateless Retry tokens retain Quinn's 15s
+/// default; because `quinn`'s `bloom` feature is disabled, `NEW_TOKEN` is off
+/// and every new connection performs a fresh 15s Retry.
 pub fn server_config(cert: &Certificate) -> Result<quinn::ServerConfig, Error> {
     let tls = server_tls_config(cert)?;
     let quic_crypto = QuicServerConfig::try_from(tls)?;
@@ -97,7 +107,13 @@ pub fn server_config(cert: &Certificate) -> Result<quinn::ServerConfig, Error> {
     transport.max_concurrent_bidi_streams(VarInt::from_u32(1));
     transport.max_concurrent_uni_streams(VarInt::from_u32(0));
     cfg.transport_config(Arc::new(transport));
-    cfg.retry_token_lifetime(MAX_TOKEN_AGE);
+    // Keep Quinn's 15s default retry_token_lifetime; apply MAX_TOKEN_AGE only
+    // to NEW_TOKEN validation tokens (off while quinn's `bloom` feature is
+    // disabled, so every new connection performs a fresh 15s Retry).
+    cfg.validation_token.lifetime(MAX_TOKEN_AGE);
+    cfg.max_incoming(2048);
+    cfg.incoming_buffer_size(64 * 1024);
+    cfg.incoming_buffer_size_total(16 * 1024 * 1024);
     Ok(cfg)
 }
 
@@ -161,8 +177,39 @@ pub struct QuicConn {
     recv: RecvStream,
     local_addr: Option<SocketAddr>,
     peer_done: AtomicBool,
+    send_finished: AtomicBool,
     closing: AtomicBool,
     closed_once: AtomicBool,
+    conn_closed: AtomicBool,
+}
+
+struct CloseGuard<'a> {
+    conn: &'a Connection,
+    conn_closed: &'a AtomicBool,
+    linger_deadline: tokio::time::Instant,
+    armed: bool,
+}
+
+impl Drop for CloseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed || self.conn_closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let conn = self.conn.clone();
+        let remaining = self
+            .linger_deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if !remaining.is_zero()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(remaining, conn.closed()).await;
+                conn.close(VarInt::from_u32(0), b"");
+            });
+            return;
+        }
+        conn.close(VarInt::from_u32(0), b"");
+    }
 }
 
 impl fmt::Debug for QuicConn {
@@ -185,8 +232,10 @@ impl QuicConn {
             recv,
             local_addr: None,
             peer_done: AtomicBool::new(false),
+            send_finished: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             closed_once: AtomicBool::new(false),
+            conn_closed: AtomicBool::new(false),
         }
     }
 
@@ -205,8 +254,10 @@ impl QuicConn {
             recv,
             local_addr: Some(local_addr),
             peer_done: AtomicBool::new(false),
+            send_finished: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             closed_once: AtomicBool::new(false),
+            conn_closed: AtomicBool::new(false),
         }
     }
 
@@ -253,6 +304,8 @@ impl QuicConn {
     /// peer, so unless the peer has already finished, `close` stops reading,
     /// finishes the send stream (FIN), and waits up to [`CLOSE_LINGER`] (500 ms)
     /// for the peer to close the connection before sending `CONNECTION_CLOSE`.
+    /// If the returned future is dropped mid-linger, an internal drop guard
+    /// still closes the underlying connection after the remaining linger.
     pub async fn close(&mut self) -> io::Result<()> {
         if self.closed_once.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -260,10 +313,22 @@ impl QuicConn {
         self.closing.store(true, Ordering::Release);
         if !self.peer_done.load(Ordering::Acquire) {
             let _ = self.recv.stop(VarInt::from_u32(0));
-            let _ = self.send.finish();
-            let _ = tokio::time::timeout(CLOSE_LINGER, self.conn.closed()).await;
+            if !self.send_finished.swap(true, Ordering::AcqRel) {
+                let _ = self.send.finish();
+            }
+            let deadline = tokio::time::Instant::now() + CLOSE_LINGER;
+            let mut guard = CloseGuard {
+                conn: &self.conn,
+                conn_closed: &self.conn_closed,
+                linger_deadline: deadline,
+                armed: true,
+            };
+            let _ = tokio::time::timeout_at(deadline, self.conn.closed()).await;
+            guard.armed = false;
         }
-        self.conn.close(VarInt::from_u32(0), b"");
+        if !self.conn_closed.swap(true, Ordering::AcqRel) {
+            self.conn.close(VarInt::from_u32(0), b"");
+        }
         Ok(())
     }
 }
@@ -271,23 +336,32 @@ impl QuicConn {
 impl Drop for QuicConn {
     fn drop(&mut self) {
         if self.closed_once.swap(true, Ordering::AcqRel) {
+            if !self.conn_closed.swap(true, Ordering::AcqRel) {
+                self.conn.close(VarInt::from_u32(0), b"");
+            }
             return;
         }
         self.closing.store(true, Ordering::Release);
         if self.peer_done.load(Ordering::Acquire) {
-            self.conn.close(VarInt::from_u32(0), b"");
+            if !self.conn_closed.swap(true, Ordering::AcqRel) {
+                self.conn.close(VarInt::from_u32(0), b"");
+            }
             return;
         }
         let _ = self.recv.stop(VarInt::from_u32(0));
-        let _ = self.send.finish();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let conn = self.conn.clone();
-            handle.spawn(async move {
-                let _ = tokio::time::timeout(CLOSE_LINGER, conn.closed()).await;
-                conn.close(VarInt::from_u32(0), b"");
-            });
-        } else {
-            self.conn.close(VarInt::from_u32(0), b"");
+        if !self.send_finished.swap(true, Ordering::AcqRel) {
+            let _ = self.send.finish();
+        }
+        if !self.conn_closed.swap(true, Ordering::AcqRel) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let conn = self.conn.clone();
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(CLOSE_LINGER, conn.closed()).await;
+                    conn.close(VarInt::from_u32(0), b"");
+                });
+            } else {
+                self.conn.close(VarInt::from_u32(0), b"");
+            }
         }
     }
 }
@@ -347,12 +421,15 @@ impl AsyncWrite for QuicConn {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.closing.load(Ordering::Acquire) {
+        if self.closing.load(Ordering::Acquire) || self.send_finished.load(Ordering::Acquire) {
             return Poll::Ready(Ok(()));
         }
         match AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(())) => {
+                self.send_finished.store(true, Ordering::Release);
+                Poll::Ready(Ok(()))
+            }
             Poll::Ready(Err(err)) => Poll::Ready(Err(self.note_err(err))),
         }
     }
