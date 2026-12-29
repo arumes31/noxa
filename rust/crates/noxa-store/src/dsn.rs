@@ -622,13 +622,12 @@ impl PgServerVerifier {
             Err(_) => return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding)),
         }
 
-        // Enforce Key Usage when present (must allow TLS server authentication).
+        // Enforce Key Usage when present: rustls only negotiates signing key
+        // exchanges (TLS 1.3 and TLS 1.2 ECDHE), which require digitalSignature
+        // per RFC 8446 §4.4.2.2 when Key Usage is present.
         match cert.key_usage() {
             Ok(Some(ku)) => {
-                if !(ku.value.digital_signature()
-                    || ku.value.key_encipherment()
-                    || ku.value.key_agreement())
-                {
+                if !ku.value.digital_signature() {
                     return Err(TlsError::InvalidCertificate(
                         CertificateError::InvalidPurpose,
                     ));
@@ -1156,38 +1155,44 @@ mod tests {
             TlsError::InvalidCertificate(CertificateError::InvalidPurpose)
         ));
 
-        // A pinned self-signed CA cert with keyCertSign-only KeyUsage must be rejected.
-        let mut ku_params = CertificateParams::default();
-        ku_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ku_params.subject_alt_names = vec![SanType::DnsName("postgres".try_into().unwrap())];
-        ku_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-        ku_params.not_before = valid_before;
-        ku_params.not_after = valid_after;
-        let ku_der = ku_params
-            .self_signed(&KeyPair::generate().unwrap())
-            .unwrap()
-            .der()
-            .clone();
-        let mut ku_store = RootCertStore::empty();
-        ku_store.add(ku_der.clone()).unwrap();
-        let ku_inner = WebPkiServerVerifier::builder_with_provider(
-            Arc::new(ku_store),
-            Arc::new(noxa_tlscert::provider()),
-        )
-        .build()
-        .unwrap();
-        let ku_verifier = PgServerVerifier {
-            inner: ku_inner,
-            verify_hostname: true,
-            pinned_roots: vec![ku_der.clone()],
-        };
-        let err = ku_verifier
-            .verify_server_cert(&ku_der, &[], &pg_name, &[], now_unix)
-            .expect_err("keyCertSign-only KeyUsage must be rejected");
-        assert!(matches!(
-            err,
-            TlsError::InvalidCertificate(CertificateError::InvalidPurpose)
-        ));
+        // Pinned self-signed CA certs with non-signing KeyUsage must be rejected.
+        for bad_ku in [
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::KeyEncipherment,
+            rcgen::KeyUsagePurpose::KeyAgreement,
+        ] {
+            let mut ku_params = CertificateParams::default();
+            ku_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ku_params.subject_alt_names = vec![SanType::DnsName("postgres".try_into().unwrap())];
+            ku_params.key_usages = vec![bad_ku];
+            ku_params.not_before = valid_before;
+            ku_params.not_after = valid_after;
+            let ku_der = ku_params
+                .self_signed(&KeyPair::generate().unwrap())
+                .unwrap()
+                .der()
+                .clone();
+            let mut ku_store = RootCertStore::empty();
+            ku_store.add(ku_der.clone()).unwrap();
+            let ku_inner = WebPkiServerVerifier::builder_with_provider(
+                Arc::new(ku_store),
+                Arc::new(noxa_tlscert::provider()),
+            )
+            .build()
+            .unwrap();
+            let ku_verifier = PgServerVerifier {
+                inner: ku_inner,
+                verify_hostname: true,
+                pinned_roots: vec![ku_der.clone()],
+            };
+            let err = ku_verifier
+                .verify_server_cert(&ku_der, &[], &pg_name, &[], now_unix)
+                .expect_err("non-signing KeyUsage must be rejected");
+            assert!(matches!(
+                err,
+                TlsError::InvalidCertificate(CertificateError::InvalidPurpose)
+            ));
+        }
 
         // A pinned self-signed CA cert with an unrecognized critical extension must be rejected.
         let mut crit_params = CertificateParams::default();
