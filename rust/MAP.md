@@ -864,8 +864,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   5-byte gRPC wire frame parity is verified by Go's `proto.Unmarshal` in
   `rust/golden/grpcserver/gen.go -verify`. Logging goes through `tracing`
   rather than `*zap.Logger`.
-- `noxa-server` (Waves 6A + 6B + 6C-1 + 6D — core hub, devices/E2EE/Olm/push/extras,
-  channels/chat/conversations/polls/webhooks/moderation, and media/voice/video/relay/private calls):
+- `noxa-server` (Waves 6A + 6B + 6C-1 + 6C-2 + 6D — core hub, devices/E2EE/Olm/
+  push/extras, channels/chat/conversations/polls/webhooks/moderation,
+  files/assets/avatars/link previews, and media/voice/video/relay/private calls):
   Wave 6A ports the core hub, lifecycle, TCP + TLS 1.3 (`noxa-tlscert::provider()`,
   `aws-lc-rs`, zero `ring`) and external stream transport, UDP ping/pong probe
   listener and per-IP rate limiter, anti-raid ingress shield and PoW pre-auth
@@ -897,7 +898,20 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `CompositeExtensionDispatcher` + `PgContentStore`, using pure-Rust
   XSalsa20-Poly1305 + X25519 + HSalsa20 + Blake2b-192 anonymous sealed boxes,
   `noxa-netguard` SSRF guards, strict PNG/JPEG/GIF/WebP structural/dimension
-  validation, and atomic `spawn_blocking` asset storage.
+  validation, and atomic `spawn_blocking` asset storage. Wave 6C-2 adds 5
+  `noxa-server` modules (`file_handlers`, `asset_handlers`, `avatar_cache`,
+  `link_preview_handlers`, `files_assets_ext`) porting 10 Go server files
+  (`files.go`, `file_ack.go`, `role_files.go`, `assets.go`, `asset_ack.go`,
+  `asset_chunks.go`, `role_assets.go`, `avatar_animation.go`,
+  `avatar_cache.go`, `linkpreview.go`, plus the asset/avatar/icon/banner
+  handlers of `extras.go`) via `FilesAssetsExtension`,
+  `FileTransferServerAdapter`, and weak-ref `RoleFileAccessGuard`, with
+  `cap-std::fs::Dir` handle-verified confinement and handle-based `fchmod`,
+  lexically normalized root/namespace lock sets, explicit `image::Limits` and
+  WebP `VP8 `/`VP8L` bitstream dimension preflight, generation-stamped
+  `AvatarChunkCache`, 30-day `avatars-previous` retention and daily pruner,
+  shared `Arc<ConversationFileAccess>` revocations with `ChatContentExtension`,
+  and bounded server-side link previews.
   Wave 6D adds 8 `noxa-server` modules (`voice_handlers`, `media_e2ee`,
   `media_limits`, `video_streams`, `stream_diagnostics`, `relay_handlers`,
   `private_calls`, `media_ext`) porting 21 Go files (`voice.go`,
@@ -920,7 +934,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `RoleAuthorityBackend` clones immutable `RoleEvaluator` snapshots without
   holding `noxa-authorization::Authority`'s sync lock across I/O. Clean trait
   hooks (`EventBusHook`, `DeviceProofHook`, `FileTransferBackend`,
-  `ExtensionDispatcher`, `ContentServerHooks`) let Waves 6C-2/6E drop in
+  `ExtensionDispatcher`, `ContentServerHooks`) let Wave 6E drop in
   without modifying Waves 6A–6D.
 - `noxa-client` (Wave 7A, `part` of `client/`): ports core client data,
   identity (`identity`, `identity_settings`, `identity_local_data`,
@@ -1106,6 +1120,6 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 6 | `internal/turn/` | 875 | C | golden (43 lines) |
 | 7 | `client/` | 30658 | C | part (93 lines): Wave 7A core data/identity/TOFU/settings/security, Wave 7B auto-updater (`noxa-client-updater`), Wave 7C-1 Double Ratchet (`ratchet/`, 12 Go files), Wave 7C-2 E2EE/Media E2EE/Devices/Revocations/Olm Directory/DM (`e2ee/`, 14 Go files), Wave 7D-1 control connection/transport/probe/benchmark/session/media/relay/stream-diag/private-calls runtime (`runtime/`, 26 Go files), and Wave 7E native `egui` design-system & desktop UI shell (`noxa-ui`) ported; Wave 7D-2+ app bindings, voice/video pipelines, and desktop window host wrapper wait |
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
-| 7 | `internal/server/` | 23231 | C | part (41 lines): Waves 6A–6B core hub, transport, auth, sessions, presence, devices, passkeys, E2EE, prekeys, Olm, push & extras + Wave 6C-1 channels, chat, keys/migrate, chatx, conversations, discussions, polls, webhooks & moderation + Wave 6D voice, video, media E2EE/seats/limits, streams, diagnostics, managed relay & private calls ported; Waves 6C-2/6E files/assets/roles wait |
+| 7 | `internal/server/` | 23231 | C | part (41 lines): Waves 6A–6B core hub, transport, auth, sessions, presence, devices, passkeys, E2EE, prekeys, Olm, push & extras + Wave 6C-1 channels, chat, keys/migrate, chatx, conversations, discussions, polls, webhooks & moderation + Wave 6C-2 files, confined assets, avatars, animation/cache & link previews + Wave 6D voice, video, media E2EE/seats/limits, streams, diagnostics, managed relay & private calls ported; Wave 6E roles/admin/cmd wait |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
 | 9 | `cmd/server/` | 1241 | - | todo |
