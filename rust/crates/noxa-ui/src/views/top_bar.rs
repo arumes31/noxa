@@ -1,14 +1,20 @@
 //! Frameless window top bar (ADR-001): brand, menus, server tabs, quality pill,
 //! updater badge, notifications bell, and custom window controls.
 
-use egui::{CornerRadius, Sense, Stroke, Ui, WidgetInfo, accesskit::Role, vec2};
+use egui::{
+    CornerRadius, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, accesskit::Role,
+    scroll_area::ScrollBarVisibility, vec2,
+};
 
 use crate::animations::AnimationClock;
-use crate::model::{AdminTab, ConnectionQuality, SettingsTab, UiAction, UiState, UpdaterPhase};
+use crate::model::{
+    AdminTab, ConnectionQuality, SettingsTab, UiAction, UiState, UpdaterPhase, safe_clamp_f32,
+    sanitize_display_text,
+};
 use crate::theme::Theme;
 use crate::widgets::{
-    BadgeTone, ButtonVariant, badge_pill, button, icon_button_sized, named_region, paint_glow,
-    window_control_button,
+    BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, named_region,
+    paint_glow, window_control_button,
 };
 
 /// Render the 44px frameless application top bar.
@@ -28,6 +34,8 @@ pub fn render(
         bar_rect.bottom() - 0.5,
         c.border_stroke(),
     );
+
+    let auth_gate = state.is_auth_gate_active();
 
     named_region(ui, "top-bar", Role::Toolbar, "Top bar", |ui| {
         ui.horizontal_centered(|ui| {
@@ -51,11 +59,11 @@ pub fn render(
 
             ui.add_space(6.0);
 
-            // Compact top-level menus
+            // Compact top-level menus (Admin suppressed while auth/TOFU/rules gate is active)
             if button(ui, theme, "Settings", ButtonVariant::Ghost).clicked() {
                 actions.push(UiAction::OpenSettings(SettingsTab::AccountIdentity));
             }
-            if button(ui, theme, "Admin", ButtonVariant::Ghost).clicked() {
+            if !auth_gate && button(ui, theme, "Admin", ButtonVariant::Ghost).clicked() {
                 actions.push(UiAction::OpenAdminPanel(AdminTab::Roles));
             }
             if button(ui, theme, "About", ButtonVariant::Ghost).clicked() {
@@ -64,68 +72,122 @@ pub fn render(
 
             ui.separator();
 
-            // Multi-server tab strip
+            // Reserve deterministic right-side budget so unbounded server tabs can NEVER
+            // push window controls (minimize/maximize/close) outside the viewport.
+            let mut right_budget = 148.0; // 3x42px window controls + spacing
+            right_budget += 38.0; // Notifications bell
+            if state
+                .active_server()
+                .and_then(|srv| srv.latency_ms)
+                .is_some()
+            {
+                right_budget += 80.0;
+            }
+            if state.updater.visible {
+                right_budget += 144.0;
+            }
+            if !auth_gate {
+                right_budget += 136.0; // "Search  Ctrl+K"
+            }
+            if state.alpha_badge.is_some() {
+                right_budget += 64.0;
+            }
+
+            let add_btn_reserve = 36.0;
+            let tabs_budget = (ui.available_width() - right_budget - add_btn_reserve).max(48.0);
+
+            // Bounded, horizontally scrollable multi-server tab strip
             let mut select_tab = None;
             let mut close_tab = None;
-            for (idx, srv) in state.servers.iter().enumerate() {
-                let active = idx == state.active_server_idx && !state.show_login;
-                let frame_fill = if active { c.bg_panel } else { c.bg_raised };
-                let frame_border = if active { c.border_accent } else { c.border };
-                egui::Frame::NONE
-                    .fill(frame_fill)
-                    .stroke(Stroke::new(1.0, frame_border))
-                    .corner_radius(CornerRadius::same(theme.radius.md))
-                    .inner_margin(egui::Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let dot_color = if srv.connected {
-                                c.online
-                            } else if srv.reconnecting {
-                                c.warn
-                            } else {
-                                c.text_faint
-                            };
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 3.5, dot_color);
+            if !state.servers.is_empty() {
+                ui.allocate_ui(vec2(tabs_budget, bar_rect.height()), |ui| {
+                    ScrollArea::horizontal()
+                        .id_salt("top-bar-server-tabs")
+                        .max_width(tabs_budget)
+                        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                for (idx, srv) in state.servers.iter().enumerate() {
+                                    let active =
+                                        idx == state.active_server_idx && !state.show_login;
+                                    let frame_fill = if active { c.bg_panel } else { c.bg_raised };
+                                    let frame_border =
+                                        if active { c.border_accent } else { c.border };
+                                    egui::Frame::NONE
+                                        .fill(frame_fill)
+                                        .stroke(Stroke::new(1.0, frame_border))
+                                        .corner_radius(CornerRadius::same(theme.radius.md))
+                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let dot_color = if srv.connected {
+                                                    c.online
+                                                } else if srv.reconnecting {
+                                                    c.warn
+                                                } else {
+                                                    c.text_faint
+                                                };
+                                                let (dot_rect, _) = ui.allocate_exact_size(
+                                                    vec2(8.0, 8.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    dot_rect.center(),
+                                                    3.5,
+                                                    dot_color,
+                                                );
 
-                            let tab_label = if srv.unread_count > 0 {
-                                format!("{} ({})", srv.label, srv.unread_count)
-                            } else {
-                                srv.label.clone()
-                            };
-                            let tab_resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&tab_label)
-                                        .size(theme.typography.sm)
-                                        .strong()
-                                        .color(if active { c.text } else { c.text_dim }),
-                                )
-                                .sense(Sense::click()),
-                            );
-                            tab_resp.widget_info(|| {
-                                WidgetInfo::selected(Role::Tab, true, active, &srv.label)
+                                                let clean_label = sanitize_display_text(&srv.label);
+                                                let tab_label = if srv.unread_count > 0 {
+                                                    format!("{clean_label} ({})", srv.unread_count)
+                                                } else {
+                                                    clean_label.clone()
+                                                };
+                                                let tab_resp = ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&tab_label)
+                                                            .size(theme.typography.sm)
+                                                            .strong()
+                                                            .color(if active {
+                                                                c.text
+                                                            } else {
+                                                                c.text_dim
+                                                            }),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                );
+                                                tab_resp.widget_info(|| {
+                                                    WidgetInfo::selected(
+                                                        Role::Tab,
+                                                        true,
+                                                        active,
+                                                        &clean_label,
+                                                    )
+                                                });
+                                                if tab_resp.clicked() {
+                                                    select_tab = Some(idx);
+                                                }
+
+                                                if icon_button_sized(
+                                                    ui,
+                                                    theme,
+                                                    Icon::Close,
+                                                    "Disconnect and close server tab",
+                                                    vec2(20.0, 20.0),
+                                                    false,
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    close_tab = Some(idx);
+                                                }
+                                            });
+                                        });
+                                }
                             });
-                            if tab_resp.clicked() {
-                                select_tab = Some(idx);
-                            }
-
-                            if icon_button_sized(
-                                ui,
-                                theme,
-                                "×",
-                                "Disconnect and close server tab",
-                                vec2(20.0, 20.0),
-                                false,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                close_tab = Some(idx);
-                            }
                         });
-                    });
+                });
             }
 
             if let Some(idx) = select_tab {
@@ -140,7 +202,7 @@ pub fn render(
             if icon_button_sized(
                 ui,
                 theme,
-                "+",
+                Icon::Plus,
                 "Connect to another server",
                 vec2(28.0, 28.0),
                 false,
@@ -155,19 +217,23 @@ pub fn render(
             // Right-aligned tools & frameless window buttons
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Close / Maximize-or-Restore / Minimize (right-to-left order!)
-                if window_control_button(ui, theme, "×", "Close window", true).clicked() {
+                if window_control_button(ui, theme, Icon::WindowClose, "Close window", true)
+                    .clicked()
+                {
                     actions.push(UiAction::WindowClose);
                 }
-                let (max_glyph, max_tip) = if state.window_maximized {
-                    ("❐", "Restore window")
+                let (max_icon, max_tip) = if state.window_maximized {
+                    (Icon::WindowRestore, "Restore window")
                 } else {
-                    ("□", "Maximize window")
+                    (Icon::WindowMaximize, "Maximize window")
                 };
-                if window_control_button(ui, theme, max_glyph, max_tip, false).clicked() {
+                if window_control_button(ui, theme, max_icon, max_tip, false).clicked() {
                     state.window_maximized = !state.window_maximized;
                     actions.push(UiAction::WindowToggleMaximize);
                 }
-                if window_control_button(ui, theme, "—", "Minimize window", false).clicked() {
+                if window_control_button(ui, theme, Icon::WindowMinimize, "Minimize window", false)
+                    .clicked()
+                {
                     actions.push(UiAction::WindowMinimize);
                 }
 
@@ -178,7 +244,7 @@ pub fn render(
                 if icon_button_sized(
                     ui,
                     theme,
-                    "🔔",
+                    Icon::Bell,
                     &bell_tip,
                     vec2(28.0, 28.0),
                     state.unread_notifications > 0,
@@ -216,6 +282,14 @@ pub fn render(
                                 c.bg_hover,
                             );
                         }
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                rect.expand(1.0),
+                                CornerRadius::same(theme.radius.sm.saturating_add(1)),
+                                Stroke::new(2.0, c.border_accent),
+                                StrokeKind::Outside,
+                            );
+                        }
                         let center = egui::pos2(rect.left() + 10.0, rect.center().y);
                         if quality == ConnectionQuality::Good {
                             paint_glow(ui, center, 3.5, 6, dot.gamma_multiply(0.4));
@@ -239,13 +313,15 @@ pub fn render(
 
                 // Update indicator button (visible text -> NO hover tooltip!)
                 if state.updater.visible {
+                    let pct = safe_clamp_f32(state.updater.progress_pct, 0.0, 100.0);
                     let label = match state.updater.phase {
                         UpdaterPhase::Available => {
-                            format!("Update {}", state.updater.target_version)
+                            format!(
+                                "Update {}",
+                                sanitize_display_text(&state.updater.target_version)
+                            )
                         }
-                        UpdaterPhase::Downloading => {
-                            format!("Updating {:.0}%", state.updater.progress_pct)
-                        }
+                        UpdaterPhase::Downloading => format!("Updating {pct:.0}%"),
                         UpdaterPhase::ReadyToRestart => "Restart to update".to_owned(),
                         UpdaterPhase::Error => "Update error".to_owned(),
                         _ => "Updater".to_owned(),
@@ -260,14 +336,16 @@ pub fn render(
                     }
                 }
 
-                // Quick search button (visible text -> NO hover tooltip!)
-                if button(ui, theme, "Search  Ctrl+K", ButtonVariant::Secondary).clicked() {
+                // Quick search button (visible text -> NO hover tooltip!; suppressed during auth gate)
+                if !auth_gate
+                    && button(ui, theme, "Search  Ctrl+K", ButtonVariant::Secondary).clicked()
+                {
                     actions.push(UiAction::OpenQuickSwitcher);
                 }
 
                 // Optional ALPHA badge
                 if let Some(badge) = &state.alpha_badge {
-                    badge_pill(ui, theme, badge, BadgeTone::Warn);
+                    badge_pill(ui, theme, &sanitize_display_text(badge), BadgeTone::Warn);
                 }
             });
         });

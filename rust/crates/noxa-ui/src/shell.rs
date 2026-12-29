@@ -1,15 +1,21 @@
 //! Top-level `NoxaUiShell` orchestrating `egui::Context` frames, theme sync,
 //! keyboard shortcuts, modal escape dismissal, and AccessKit landmarks.
 
+use std::time::Duration;
+
 use egui::{Id, Key, Modifiers, ScrollArea, Sense, Ui, accesskit::Role, vec2};
 
-use crate::animations::AnimationClock;
-use crate::model::{CenterViewMode, DialogState, SettingsTab, UiAction, UiState};
+use crate::animations::{AnimationClock, PACED_FRAME_INTERVAL_SECS};
+use crate::model::{
+    CenterViewMode, DialogState, SettingsTab, UiAction, UiState, sanitize_display_text,
+};
 use crate::theme::{Theme, install_fonts, parse_hex_color};
 use crate::views;
 use crate::widgets::{
-    BadgeTone, badge_pill, icon_button_sized, named_region, paint_avatar, toast_overlay,
+    BadgeTone, Icon, badge_pill, icon_button_sized, named_region, paint_avatar, toast_overlay,
 };
+
+type ThemeCacheSignature = (String, String, i32, String, i32, i32);
 
 /// Top-level native `egui` desktop shell for noXa.
 ///
@@ -20,7 +26,8 @@ pub struct NoxaUiShell {
     theme: Theme,
     clock: AnimationClock,
     fonts_installed: bool,
-    applied_theme_sig: Option<(String, String, i32, String)>,
+    applied_theme_sig: Option<ThemeCacheSignature>,
+    last_dialog_open: bool,
 }
 
 impl Default for NoxaUiShell {
@@ -37,6 +44,7 @@ impl NoxaUiShell {
             clock: AnimationClock::new(false),
             fonts_installed: false,
             applied_theme_sig: None,
+            last_dialog_open: false,
         }
     }
 
@@ -90,11 +98,13 @@ impl NoxaUiShell {
 
         // Sync theme and reduced-motion preference from settings draft.
         let s = &state.settings_draft.settings;
-        let sig = (
+        let sig: ThemeCacheSignature = (
             s.theme.clone(),
             s.accent_color.clone(),
             s.ui_font_size,
             s.ui_font.clone(),
+            s.sidebar_width,
+            s.details_width,
         );
         if self.applied_theme_sig.as_ref() != Some(&sig) {
             self.theme = Theme::from_settings(s);
@@ -107,6 +117,24 @@ impl NoxaUiShell {
 
         // Global keyboard shortcuts (Escape dismisses modals; Ctrl+K / Ctrl+, / Ctrl+F).
         handle_shortcuts(&ctx, state, &mut actions);
+
+        // If a dialog just opened (via shortcut or state mutation), immediately
+        // surrender any background widget focus so underlying TextEdits cannot
+        // consume keystrokes or Enter on the opening frame before egui's modal
+        // layer locks interaction.
+        let dialog_open = state.dialog != DialogState::None;
+        if dialog_open && !self.last_dialog_open {
+            ctx.memory_mut(|m| {
+                if let Some(fid) = m.focused() {
+                    m.surrender_focus(fid);
+                }
+            });
+        }
+        self.last_dialog_open = dialog_open;
+
+        // Release any mouse-owned PTT hold if the sidebar is hidden (login/auth gate)
+        // or the pointer primary button was released while away.
+        release_orphaned_ptt(&ctx, state, &mut actions);
 
         // 1. Frameless top bar (ADR-001)
         egui::Panel::top("noxa-top-bar")
@@ -180,15 +208,42 @@ impl NoxaUiShell {
             actions.push(UiAction::DismissToast(id));
         }
 
-        // Request next repaint only when animations are active and motion is enabled.
+        // Schedule paced ambient repaints (30 FPS) when animations are active,
+        // and ALWAYS schedule timer-driven wakeups for toasts / updater countdowns
+        // even under reduced motion.
         if !self.clock.reduce_motion() && state.has_active_animations() {
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_secs_f64(PACED_FRAME_INTERVAL_SECS));
+        } else if let Some(next_secs) = state.next_timer_repaint_secs() {
+            ctx.request_repaint_after(Duration::from_secs_f32(next_secs.max(0.016)));
         }
 
         // Mirror immediate local dialog-opening actions if the host didn't intercept yet
         apply_local_navigation_actions(state, &actions);
 
         actions
+    }
+}
+
+fn release_orphaned_ptt(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    let primary_down = ctx.input(|i| i.pointer.primary_down());
+    let sidebar_hidden = state.show_login || state.servers.is_empty();
+    for (idx, srv) in state.servers.iter_mut().enumerate() {
+        let ptt_id = Id::unique(("ptt-pointer-owned", srv.tab_id.as_str()));
+        let owned = ctx.data(|d| d.get_temp::<bool>(ptt_id).unwrap_or(false));
+        if !owned {
+            continue;
+        }
+        let is_active_tab = !sidebar_hidden && idx == state.active_server_idx;
+        let connected = srv.active_call.is_some();
+        if !primary_down || !is_active_tab || !connected {
+            ctx.data_mut(|d| d.insert_temp(ptt_id, false));
+            if let Some(call) = srv.active_call.as_mut()
+                && call.ptt_active
+            {
+                call.ptt_active = false;
+                actions.push(UiAction::SetPttActive(false));
+            }
+        }
     }
 }
 
@@ -203,8 +258,27 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
     });
 
     if escape && state.dialog != DialogState::None {
-        state.dialog = DialogState::None;
-        actions.push(UiAction::CloseDialog);
+        let prev = std::mem::replace(&mut state.dialog, DialogState::None);
+        match prev {
+            DialogState::Confirm(cfg) => {
+                actions.push(UiAction::ConfirmDialogResult {
+                    id: cfg.id,
+                    confirmed: false,
+                });
+            }
+            DialogState::Settings => {
+                state.settings_draft.cancel_edit();
+                actions.push(UiAction::CloseDialog);
+            }
+            _ => {
+                actions.push(UiAction::CloseDialog);
+            }
+        }
+        return;
+    }
+
+    // Suppress workspace shortcuts while login/TOFU/rules gate or another modal is active.
+    if state.is_auth_gate_active() || state.dialog != DialogState::None {
         return;
     }
 
@@ -214,6 +288,7 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
         };
         actions.push(UiAction::OpenQuickSwitcher);
     } else if ctrl_comma {
+        state.settings_draft.begin_edit();
         state.dialog = DialogState::Settings;
         actions.push(UiAction::OpenSettings(SettingsTab::AccountIdentity));
     } else if ctrl_f && let Some(srv) = state.active_server_mut() {
@@ -225,6 +300,7 @@ fn apply_local_navigation_actions(state: &mut UiState, actions: &[UiAction]) {
     for act in actions {
         match act {
             UiAction::OpenSettings(tab) => {
+                state.settings_draft.begin_edit();
                 state.settings_draft.active_tab = *tab;
                 state.dialog = DialogState::Settings;
             }
@@ -249,6 +325,7 @@ fn apply_local_navigation_actions(state: &mut UiState, actions: &[UiAction]) {
                 state.dialog = DialogState::About;
             }
             UiAction::OpenVoiceDiagnostics => {
+                state.settings_draft.begin_edit();
                 state.settings_draft.active_tab = SettingsTab::NetworkDiagnostics;
                 state.dialog = DialogState::Settings;
             }
@@ -289,7 +366,7 @@ fn render_details_panel(
                             if icon_button_sized(
                                 ui,
                                 theme,
-                                "×",
+                                Icon::Close,
                                 "Close room details",
                                 vec2(26.0, 26.0),
                                 false,
@@ -306,40 +383,48 @@ fn render_details_panel(
 
             ui.separator();
 
-            ScrollArea::vertical()
-                .id_salt("details-members-scroll")
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    egui::Frame::NONE
-                        .inner_margin(egui::Margin::same(14))
-                        .show(ui, |ui| {
-                            if let Some(ch) = srv.active_channel() {
-                                ui.label(
-                                    egui::RichText::new(&ch.name)
-                                        .size(theme.typography.lg)
-                                        .strong()
-                                        .color(c.text),
-                                );
-                                if !ch.topic.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(&ch.topic)
-                                            .size(theme.typography.sm)
-                                            .color(c.text_dim),
-                                    );
-                                }
-                                ui.add_space(10.0);
-                                ui.separator();
-                                ui.add_space(8.0);
-                            }
-
+                    if let Some(ch) = srv.active_channel() {
+                        let ch_name = sanitize_display_text(&ch.name);
+                        ui.label(
+                            egui::RichText::new(ch_name)
+                                .size(theme.typography.lg)
+                                .strong()
+                                .color(c.text),
+                        );
+                        if !ch.topic.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!("Members ({})", srv.members.len()))
+                                egui::RichText::new(&ch.topic)
                                     .size(theme.typography.sm)
-                                    .strong()
                                     .color(c.text_dim),
                             );
-                            ui.add_space(6.0);
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
 
-                            for member in &srv.members {
+                    ui.label(
+                        egui::RichText::new(format!("Members ({})", srv.members.len()))
+                            .size(theme.typography.sm)
+                            .strong()
+                            .color(c.text_dim),
+                    );
+                });
+
+            // Virtualized member list for large servers.
+            ScrollArea::vertical()
+                .id_salt("details-members-scroll")
+                .auto_shrink([false, false])
+                .show_rows(ui, 42.0, srv.members.len(), |ui, row_range| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(14, 4))
+                        .show(ui, |ui| {
+                            for idx in row_range {
+                                let member = &srv.members[idx];
+                                let nick = sanitize_display_text(&member.nickname);
                                 ui.horizontal(|ui| {
                                     let (av_rect, _) =
                                         ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
@@ -357,18 +442,14 @@ fn render_details_panel(
                                     ui.vertical(|ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                egui::RichText::new(&member.nickname)
+                                                egui::RichText::new(nick)
                                                     .size(theme.typography.body)
                                                     .strong()
                                                     .color(c.text),
                                             );
                                             if !member.role_name.is_empty() {
-                                                badge_pill(
-                                                    ui,
-                                                    theme,
-                                                    &member.role_name,
-                                                    BadgeTone::Neutral,
-                                                );
+                                                let role = sanitize_display_text(&member.role_name);
+                                                badge_pill(ui, theme, &role, BadgeTone::Neutral);
                                             }
                                         });
                                         let status = if member.deafened {

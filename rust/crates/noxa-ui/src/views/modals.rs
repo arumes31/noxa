@@ -1,16 +1,104 @@
 //! Modal overlays: Settings (all 10 tabs), Admin/Roles/Moderation/Audit/Webhooks/Invites,
 //! Unified Search, Quick Switcher, Updater progress/restart, Confirmation, and About.
 
-use egui::{CornerRadius, ScrollArea, Ui, vec2};
+use egui::{CornerRadius, ScrollArea, TextEdit, Ui, vec2};
 
 use crate::animations::AnimationClock;
 use crate::audio_catalog::{SOUND_CATALOG, SoundCategory, SpeechLocale, sound_cues_in_category};
-use crate::model::{AdminTab, DialogState, SettingsTab, UiAction, UiState, UpdaterPhase};
-use crate::theme::{Theme, ThemeId};
-use crate::widgets::{
-    BadgeTone, ButtonVariant, badge_pill, button, button_enabled, confirm_dialog, dropdown,
-    modal_frame, search_input, text_input, toggle_switch,
+use crate::model::{
+    AdminTab, CenterViewMode, DialogState, SettingsTab, UiAction, UiState, UpdaterPhase,
+    safe_clamp_f32, safe_unit_f32, sanitize_display_text,
 };
+use crate::theme::Theme;
+use crate::widgets::{
+    BadgeTone, ButtonVariant, Icon, badge_pill, button, button_enabled, confirm_dialog, dropdown,
+    inline_icon, modal_frame, search_input, text_input_with_width, toggle_switch,
+};
+
+/// Supported discrete camera FPS values matching `noxa-client/src/settings.rs::validate_settings`.
+const SUPPORTED_CAMERA_FPS: &[i32] = &[0, 15, 30, 60];
+
+/// Supported discrete update polling intervals matching `noxa-client/src/settings.rs::normalize_settings`.
+const SUPPORTED_UPDATE_INTERVALS_HOURS: &[i32] = &[1, 2, 4, 8, 24];
+
+/// Supported UI font choices.
+const SUPPORTED_UI_FONTS: &[&str] = &["outfit", "jetbrains"];
+
+fn camera_fps_label(fps: i32) -> &'static str {
+    match fps {
+        0 => "Auto",
+        15 => "15 FPS",
+        30 => "30 FPS",
+        60 => "60 FPS",
+        _ => "30 FPS",
+    }
+}
+
+fn update_interval_label(hours: i32) -> &'static str {
+    match hours {
+        1 => "Every 1 hour",
+        2 => "Every 2 hours",
+        4 => "Every 4 hours",
+        8 => "Every 8 hours",
+        24 => "Every 24 hours",
+        _ => "Every 2 hours",
+    }
+}
+
+fn ui_font_label(code: &str) -> &'static str {
+    if code.eq_ignore_ascii_case("jetbrains") {
+        "JetBrains Mono"
+    } else {
+        "Outfit"
+    }
+}
+
+fn device_dropdown(
+    ui: &mut Ui,
+    id_salt: impl egui::AsIdSalt,
+    selected: &mut String,
+    devices: &[String],
+) -> bool {
+    let mut changed = false;
+    let display = if selected.is_empty() {
+        "System Default".to_owned()
+    } else {
+        sanitize_display_text(selected)
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(display)
+        .width(210.0)
+        .show_ui(ui, |ui| {
+            let mut choices: Vec<String> = if devices.is_empty() {
+                vec!["System Default".to_owned()]
+            } else {
+                devices.to_vec()
+            };
+            if !selected.is_empty() && !choices.iter().any(|d| d == selected) {
+                choices.push(selected.clone());
+            }
+            for dev in &choices {
+                let is_default = dev == "System Default";
+                let is_selected = if is_default {
+                    selected.is_empty() || selected == "System Default"
+                } else {
+                    selected == dev
+                };
+                if ui
+                    .selectable_label(is_selected, sanitize_display_text(dev))
+                    .clicked()
+                {
+                    *selected = if is_default {
+                        String::new()
+                    } else {
+                        dev.clone()
+                    };
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
 
 /// Render whichever modal dialog is currently active in `state.dialog`.
 pub fn render(
@@ -56,6 +144,9 @@ fn render_settings_modal(
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
 ) {
+    // Capture a pre-edit snapshot if the modal was opened directly via state mutation.
+    state.settings_draft.begin_edit();
+
     let c = &theme.colors;
     let closed = modal_frame(
         ctx,
@@ -145,6 +236,9 @@ fn render_settings_modal(
                     ui.horizontal(|ui| {
                         if button(ui, theme, "Reset Defaults", ButtonVariant::Ghost).clicked() {
                             state.settings_draft.settings = noxa_client::Settings::default();
+                            state.settings_draft.speech_locale = SpeechLocale::from_code(
+                                &state.settings_draft.settings.speech_language,
+                            );
                             state.settings_draft.dirty = true;
                             actions.push(UiAction::ResetSettingsDefaults);
                         }
@@ -158,13 +252,14 @@ fn render_settings_modal(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if button(ui, theme, "Save Settings", ButtonVariant::Primary).clicked()
                             {
-                                state.settings_draft.dirty = false;
+                                state.settings_draft.commit_edit();
                                 actions.push(UiAction::SaveSettings(Box::new(
                                     state.settings_draft.settings.clone(),
                                 )));
                                 state.dialog = DialogState::None;
                             }
                             if button(ui, theme, "Cancel", ButtonVariant::Secondary).clicked() {
+                                state.settings_draft.cancel_edit();
                                 state.dialog = DialogState::None;
                                 actions.push(UiAction::CloseDialog);
                             }
@@ -176,6 +271,7 @@ fn render_settings_modal(
     );
 
     if closed {
+        state.settings_draft.cancel_edit();
         state.dialog = DialogState::None;
         actions.push(UiAction::CloseDialog);
     }
@@ -200,7 +296,7 @@ fn render_settings_tab_body(
                 "Display name",
                 "Shown alongside your nickname.",
                 |ui| {
-                    if text_input(
+                    if text_input_with_width(
                         ui,
                         theme,
                         "set-display-name",
@@ -208,6 +304,7 @@ fn render_settings_tab_body(
                         "Optional display name",
                         false,
                         "Display name",
+                        220.0,
                     )
                     .changed()
                     {
@@ -221,14 +318,15 @@ fn render_settings_tab_body(
                 "Active identity UID",
                 "Ed25519 fingerprint for this profile.",
                 |ui| {
+                    let uid = if draft.identity_uid.is_empty() {
+                        "Local identity not loaded".to_owned()
+                    } else {
+                        sanitize_display_text(&draft.identity_uid)
+                    };
                     ui.label(
-                        egui::RichText::new(if draft.identity_uid.is_empty() {
-                            "Local identity not loaded"
-                        } else {
-                            &draft.identity_uid
-                        })
-                        .font(theme.typography.mono_font(theme.typography.xs))
-                        .color(c.accent),
+                        egui::RichText::new(uid)
+                            .font(theme.typography.mono_font(theme.typography.xs))
+                            .color(c.accent),
                     );
                 },
             );
@@ -286,7 +384,7 @@ fn render_settings_tab_body(
             let mut revoke_id = None;
             for dev in &draft.linked_devices {
                 ui.horizontal(|ui| {
-                    ui.label(&dev.label);
+                    ui.label(sanitize_display_text(&dev.label));
                     if dev.is_current {
                         badge_pill(ui, theme, "This device", BadgeTone::Accent);
                     }
@@ -294,7 +392,7 @@ fn render_settings_tab_body(
                         badge_pill(ui, theme, "Verified", BadgeTone::Success);
                     }
                     ui.label(
-                        egui::RichText::new(&dev.fingerprint)
+                        egui::RichText::new(sanitize_display_text(&dev.fingerprint))
                             .font(theme.typography.mono_font(theme.typography.xs))
                             .color(c.text_faint),
                     );
@@ -313,6 +411,38 @@ fn render_settings_tab_body(
             setting_row(
                 ui,
                 theme,
+                "Capture device",
+                "Microphone used for voice transmission.",
+                |ui| {
+                    if device_dropdown(
+                        ui,
+                        "set-capture-device",
+                        &mut s.capture_device_id,
+                        &draft.capture_devices,
+                    ) {
+                        draft.dirty = true;
+                    }
+                },
+            );
+            setting_row(
+                ui,
+                theme,
+                "Playback device",
+                "Speakers or headphones used for voice playback.",
+                |ui| {
+                    if device_dropdown(
+                        ui,
+                        "set-playback-device",
+                        &mut s.playback_device_id,
+                        &draft.playback_devices,
+                    ) {
+                        draft.dirty = true;
+                    }
+                },
+            );
+            setting_row(
+                ui,
+                theme,
                 "Output volume",
                 "Master playback level (%).",
                 |ui| {
@@ -325,10 +455,13 @@ fn render_settings_tab_body(
                 ui,
                 theme,
                 "Voice activation threshold",
-                "Lower values trigger more easily.",
+                "Sensitivity percentage (1-100%; lower triggers more easily).",
                 |ui| {
+                    if !s.vad_threshold.is_finite() {
+                        s.vad_threshold = 50.0;
+                    }
                     if ui
-                        .add(egui::Slider::new(&mut s.vad_threshold, 0.0..=1.0))
+                        .add(egui::Slider::new(&mut s.vad_threshold, 1.0..=100.0).suffix("%"))
                         .changed()
                     {
                         draft.dirty = true;
@@ -403,13 +536,39 @@ fn render_settings_tab_body(
             setting_row(
                 ui,
                 theme,
-                "Camera FPS",
-                "Target capture frame rate.",
+                "Camera device",
+                "Video capture device for camera streams.",
                 |ui| {
-                    if ui
-                        .add(egui::Slider::new(&mut s.camera_fps, 15..=60))
-                        .changed()
-                    {
+                    if device_dropdown(
+                        ui,
+                        "set-camera-device",
+                        &mut s.camera_device_id,
+                        &draft.camera_devices,
+                    ) {
+                        draft.dirty = true;
+                    }
+                },
+            );
+            setting_row(
+                ui,
+                theme,
+                "Camera FPS",
+                "Supported capture frame rates (Auto, 15, 30, or 60 FPS).",
+                |ui| {
+                    let mut fps = if SUPPORTED_CAMERA_FPS.contains(&s.camera_fps) {
+                        s.camera_fps
+                    } else {
+                        30
+                    };
+                    if dropdown(
+                        ui,
+                        theme,
+                        "set-camera-fps",
+                        &mut fps,
+                        SUPPORTED_CAMERA_FPS,
+                        camera_fps_label,
+                    ) {
+                        s.camera_fps = fps;
                         draft.dirty = true;
                     }
                 },
@@ -436,10 +595,10 @@ fn render_settings_tab_body(
                 ui,
                 theme,
                 "Background blur strength",
-                "Virtual camera blur intensity.",
+                "Virtual camera blur radius (2-30).",
                 |ui| {
                     if ui
-                        .add(egui::Slider::new(&mut s.camera_blur_strength, 0..=100))
+                        .add(egui::Slider::new(&mut s.camera_blur_strength, 2..=30))
                         .changed()
                     {
                         draft.dirty = true;
@@ -467,7 +626,7 @@ fn render_settings_tab_body(
                 "Push-to-Talk key",
                 "Hold to transmit while in PTT mode.",
                 |ui| {
-                    if text_input(
+                    if text_input_with_width(
                         ui,
                         theme,
                         "hk-ptt",
@@ -475,6 +634,7 @@ fn render_settings_tab_body(
                         "e.g. Ctrl+Space",
                         false,
                         "PTT hotkey",
+                        200.0,
                     )
                     .changed()
                     {
@@ -502,7 +662,7 @@ fn render_settings_tab_body(
                 "Mute toggle hotkey",
                 "Toggle microphone mute globally.",
                 |ui| {
-                    if text_input(
+                    if text_input_with_width(
                         ui,
                         theme,
                         "hk-mute",
@@ -510,6 +670,7 @@ fn render_settings_tab_body(
                         "Unbound",
                         false,
                         "Mute hotkey",
+                        200.0,
                     )
                     .changed()
                     {
@@ -523,7 +684,7 @@ fn render_settings_tab_body(
                 "Deafen toggle hotkey",
                 "Toggle speaker + mic mute.",
                 |ui| {
-                    if text_input(
+                    if text_input_with_width(
                         ui,
                         theme,
                         "hk-deafen",
@@ -531,6 +692,7 @@ fn render_settings_tab_body(
                         "Unbound",
                         false,
                         "Deafen hotkey",
+                        200.0,
                     )
                     .changed()
                     {
@@ -544,7 +706,7 @@ fn render_settings_tab_body(
                 "Compact mode hotkey",
                 "Toggle compact window mode.",
                 |ui| {
-                    if text_input(
+                    if text_input_with_width(
                         ui,
                         theme,
                         "hk-compact",
@@ -552,6 +714,7 @@ fn render_settings_tab_body(
                         "Unbound",
                         false,
                         "Compact hotkey",
+                        200.0,
                     )
                     .changed()
                     {
@@ -561,34 +724,26 @@ fn render_settings_tab_body(
             );
         }
         SettingsTab::AppearanceThemes => {
+            // Mirrors `client/frontend/src/settings-ui.js::pageAppearance` and
+            // `noxa-client/src/settings.rs::normalize_settings`, where persisted
+            // desktop theme is locked to OLED Midnight while accent color & font
+            // are user-customizable.
             setting_row(
                 ui,
                 theme,
                 "Theme",
-                "Choose a built-in noXa color palette.",
+                "Persisted desktop palette (customize highlights with Accent color below).",
                 |ui| {
-                    let mut current = ThemeId::from_setting(&s.theme);
-                    if dropdown(
-                        ui,
-                        theme,
-                        "set-theme",
-                        &mut current,
-                        ThemeId::ALL,
-                        ThemeId::display_name,
-                    ) {
-                        s.theme = current.as_str().to_owned();
-                        draft.dirty = true;
-                        actions.push(UiAction::ApplyTheme(current));
-                    }
+                    badge_pill(ui, theme, "OLED Midnight", BadgeTone::Accent);
                 },
             );
             setting_row(
                 ui,
                 theme,
                 "Custom accent (#RRGGBB)",
-                "Leave empty to use the theme accent.",
+                "Leave empty to use the default OLED Midnight accent.",
                 |ui| {
-                    if text_input(
+                    if text_input_with_width(
                         ui,
                         theme,
                         "set-accent",
@@ -596,6 +751,7 @@ fn render_settings_tab_body(
                         "#34d9ef",
                         false,
                         "Custom accent color hex",
+                        160.0,
                     )
                     .changed()
                     {
@@ -603,14 +759,32 @@ fn render_settings_tab_body(
                     }
                 },
             );
+            setting_row(ui, theme, "UI font", "Bundled local font family.", |ui| {
+                let mut current_font = if s.ui_font.eq_ignore_ascii_case("jetbrains") {
+                    "jetbrains"
+                } else {
+                    "outfit"
+                };
+                if dropdown(
+                    ui,
+                    theme,
+                    "set-ui-font",
+                    &mut current_font,
+                    SUPPORTED_UI_FONTS,
+                    ui_font_label,
+                ) {
+                    s.ui_font = current_font.to_owned();
+                    draft.dirty = true;
+                }
+            });
             setting_row(
                 ui,
                 theme,
                 "UI font size (px)",
-                "Base scale for the entire interface.",
+                "Base scale for the entire interface (10-20 px).",
                 |ui| {
                     if ui
-                        .add(egui::Slider::new(&mut s.ui_font_size, 11..=20))
+                        .add(egui::Slider::new(&mut s.ui_font_size, 10..=20))
                         .changed()
                     {
                         draft.dirty = true;
@@ -729,7 +903,7 @@ fn render_settings_tab_body(
             for &cat in SoundCategory::ALL {
                 let count = sound_cues_in_category(cat).count();
                 ui.label(
-                    egui::RichText::new(format!("• {} ({count} cues)", cat.label()))
+                    egui::RichText::new(format!("- {} ({count} cues)", cat.label()))
                         .size(theme.typography.xs)
                         .color(c.text_dim),
                 );
@@ -771,10 +945,10 @@ fn render_settings_tab_body(
                 ui,
                 theme,
                 "Overlay scale (%)",
-                "Resize the HUD roster.",
+                "Resize the HUD roster (75-200%).",
                 |ui| {
                     if ui
-                        .add(egui::Slider::new(&mut s.gaming_overlay_scale, 50..=200))
+                        .add(egui::Slider::new(&mut s.gaming_overlay_scale, 75..=200))
                         .changed()
                     {
                         draft.dirty = true;
@@ -785,7 +959,7 @@ fn render_settings_tab_body(
                 ui,
                 theme,
                 "Overlay opacity (%)",
-                "Transparency of HUD cards.",
+                "Transparency of HUD cards (20-100%).",
                 |ui| {
                     if ui
                         .add(egui::Slider::new(&mut s.gaming_overlay_opacity, 20..=100))
@@ -872,11 +1046,16 @@ fn render_settings_tab_body(
                 && let Some(call) = &srv.active_call
             {
                 let d = &call.diagnostics;
+                let jitter = safe_clamp_f32(d.jitter_ms, 0.0, 9999.0);
+                let loss = safe_clamp_f32(d.packet_loss_pct, 0.0, 100.0);
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "Live Voice: RTT {} ms · Jitter {:.1} ms · Loss {:.2}% · {} ({} kbps) · E2EE epoch {}",
-                        d.rtt_ms, d.jitter_ms, d.packet_loss_pct, d.codec, d.bitrate_kbps, d.e2ee_epoch
+                        "Live Voice: RTT {} ms · Jitter {jitter:.1} ms · Loss {loss:.2}% · {} ({} kbps) · E2EE epoch {}",
+                        d.rtt_ms,
+                        sanitize_display_text(&d.codec),
+                        d.bitrate_kbps,
+                        d.e2ee_epoch
                     ))
                     .font(theme.typography.mono_font(theme.typography.xs))
                     .color(c.text_dim),
@@ -918,16 +1097,25 @@ fn render_settings_tab_body(
             setting_row(
                 ui,
                 theme,
-                "Check interval (hours)",
-                "Periodic update polling cadence.",
+                "Check interval",
+                "Supported periodic update polling intervals (1, 2, 4, 8, or 24 hours).",
                 |ui| {
-                    if ui
-                        .add(egui::Slider::new(
-                            &mut s.updates_check_interval_hours,
-                            1..=168,
-                        ))
-                        .changed()
+                    let mut hours = if SUPPORTED_UPDATE_INTERVALS_HOURS
+                        .contains(&s.updates_check_interval_hours)
                     {
+                        s.updates_check_interval_hours
+                    } else {
+                        2
+                    };
+                    if dropdown(
+                        ui,
+                        theme,
+                        "set-update-interval",
+                        &mut hours,
+                        SUPPORTED_UPDATE_INTERVALS_HOURS,
+                        update_interval_label,
+                    ) {
+                        s.updates_check_interval_hours = hours;
                         draft.dirty = true;
                     }
                 },
@@ -1004,180 +1192,247 @@ fn render_admin_modal(
             });
             ui.separator();
 
-            ScrollArea::vertical()
-                .id_salt("admin-body-scroll")
-                .max_height(460.0)
-                .show(ui, |ui| match state.admin_panel.active_tab {
-                    AdminTab::Roles => {
-                        let mut save_role = None;
-                        for role in &mut state.admin_panel.roles {
-                            egui::Frame::NONE
-                                .fill(c.bg_panel)
-                                .stroke(c.border_stroke())
-                                .corner_radius(CornerRadius::same(theme.radius.md))
-                                .inner_margin(egui::Margin::same(10))
-                                .show(ui, |ui| {
+            match state.admin_panel.active_tab {
+                AdminTab::AuditLog => {
+                    // Virtualized audit log for large server histories.
+                    ScrollArea::vertical()
+                        .id_salt("admin-audit-scroll")
+                        .max_height(460.0)
+                        .auto_shrink([false, false])
+                        .show_rows(
+                            ui,
+                            28.0,
+                            state.admin_panel.audit_entries.len(),
+                            |ui, row_range| {
+                                for idx in row_range {
+                                    let entry = &state.admin_panel.audit_entries[idx];
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new(&role.name).strong().color(c.text),
+                                            egui::RichText::new(sanitize_display_text(
+                                                &entry.timestamp,
+                                            ))
+                                            .font(theme.typography.mono_font(theme.typography.xs))
+                                            .color(c.text_faint),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(sanitize_display_text(
+                                                &entry.actor,
+                                            ))
+                                            .strong(),
                                         );
                                         badge_pill(
                                             ui,
                                             theme,
-                                            &format!("{} members", role.member_count),
-                                            BadgeTone::Neutral,
+                                            &sanitize_display_text(&entry.action),
+                                            BadgeTone::Accent,
                                         );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if button(
+                                        ui.label(sanitize_display_text(&entry.detail));
+                                    });
+                                    ui.separator();
+                                }
+                            },
+                        );
+                }
+                _ => {
+                    ScrollArea::vertical()
+                        .id_salt("admin-body-scroll")
+                        .max_height(460.0)
+                        .show(ui, |ui| match state.admin_panel.active_tab {
+                            AdminTab::Roles => {
+                                let mut save_role = None;
+                                for role in &mut state.admin_panel.roles {
+                                    let safe_role = sanitize_display_text(&role.name);
+                                    egui::Frame::NONE
+                                        .fill(c.bg_panel)
+                                        .stroke(c.border_stroke())
+                                        .corner_radius(CornerRadius::same(theme.radius.md))
+                                        .inner_margin(egui::Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&safe_role)
+                                                        .strong()
+                                                        .color(c.text),
+                                                );
+                                                badge_pill(
                                                     ui,
                                                     theme,
-                                                    "Save Role",
-                                                    ButtonVariant::Primary,
-                                                )
-                                                .clicked()
-                                                {
-                                                    save_role = Some((
-                                                        role.id.clone(),
-                                                        role.capabilities.clone(),
-                                                    ));
-                                                }
+                                                    &format!("{} members", role.member_count),
+                                                    BadgeTone::Neutral,
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if button(
+                                                            ui,
+                                                            theme,
+                                                            "Save Role",
+                                                            ButtonVariant::Primary,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            save_role = Some((
+                                                                role.id.clone(),
+                                                                role.capabilities.clone(),
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            for (cap, granted) in &mut role.capabilities {
+                                                ui.horizontal(|ui| {
+                                                    toggle_switch(ui, theme, granted, cap);
+                                                    ui.label(sanitize_display_text(cap));
+                                                });
+                                            }
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                                if let Some((role_id, capabilities)) = save_role {
+                                    actions.push(UiAction::SaveRolePermissions {
+                                        role_id,
+                                        capabilities,
+                                    });
+                                }
+                            }
+                            AdminTab::Moderation => {
+                                let mut revoke_ban = None;
+                                if state.admin_panel.bans.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No active bans.").color(c.text_faint),
+                                    );
+                                }
+                                for ban in &state.admin_panel.bans {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(sanitize_display_text(
+                                                &ban.target_name,
+                                            ))
+                                            .strong(),
+                                        );
+                                        ui.label(sanitize_display_text(&ban.reason));
+                                        ui.label(
+                                            egui::RichText::new(sanitize_display_text(
+                                                &ban.expires_at,
+                                            ))
+                                            .size(theme.typography.xs)
+                                            .color(c.text_faint),
+                                        );
+                                        if button(ui, theme, "Unban", ButtonVariant::Danger)
+                                            .clicked()
+                                        {
+                                            revoke_ban = Some(ban.id.clone());
+                                        }
+                                    });
+                                    ui.separator();
+                                }
+                                if let Some(id) = revoke_ban {
+                                    actions.push(UiAction::RevokeBan(id));
+                                }
+                            }
+                            AdminTab::AuditLog => {}
+                            AdminTab::Webhooks => {
+                                ui.horizontal(|ui| {
+                                    let input_w = (ui.available_width() - 154.0).max(160.0);
+                                    text_input_with_width(
+                                        ui,
+                                        theme,
+                                        "new-webhook-name",
+                                        &mut state.admin_panel.new_webhook_name,
+                                        "New webhook name",
+                                        false,
+                                        "New webhook name",
+                                        input_w,
+                                    );
+                                    if button_enabled(
+                                        ui,
+                                        theme,
+                                        "Create Webhook",
+                                        ButtonVariant::Primary,
+                                        !state.admin_panel.new_webhook_name.trim().is_empty(),
+                                    )
+                                    .clicked()
+                                    {
+                                        let name =
+                                            std::mem::take(&mut state.admin_panel.new_webhook_name);
+                                        actions.push(UiAction::CreateWebhook { name });
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                for hook in &state.admin_panel.webhooks {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(sanitize_display_text(&hook.name))
+                                                .strong(),
+                                        );
+                                        ui.label(format!(
+                                            "#{}",
+                                            sanitize_display_text(&hook.channel_name)
+                                        ));
+                                        badge_pill(
+                                            ui,
+                                            theme,
+                                            if hook.enabled { "Enabled" } else { "Disabled" },
+                                            if hook.enabled {
+                                                BadgeTone::Success
+                                            } else {
+                                                BadgeTone::Neutral
                                             },
                                         );
                                     });
-                                    for (cap, granted) in &mut role.capabilities {
-                                        ui.horizontal(|ui| {
-                                            toggle_switch(ui, theme, granted, cap);
-                                            ui.label(cap.as_str());
+                                }
+                            }
+                            AdminTab::ChannelInvites => {
+                                ui.label(
+                                    egui::RichText::new("Channel Invite Link")
+                                        .strong()
+                                        .color(c.text),
+                                );
+                                ui.add_space(4.0);
+                                // Read-only selectable TextEdit (passing `&mut &str` prevents editing).
+                                let clean_url =
+                                    sanitize_display_text(&state.admin_panel.invite_url);
+                                let mut readonly_slice = clean_url.as_str();
+                                ui.add(
+                                    TextEdit::singleline(&mut readonly_slice)
+                                        .id_salt("invite-url")
+                                        .hint_text("No active invite link")
+                                        .desired_width(f32::INFINITY)
+                                        .font(theme.typography.mono_font(theme.typography.sm))
+                                        .text_color(c.text),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if button(
+                                        ui,
+                                        theme,
+                                        "Regenerate Invite",
+                                        ButtonVariant::Primary,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::RegenerateChannelInvite {
+                                            channel_id: state.admin_panel.invite_channel_id,
+                                            access_kind: state
+                                                .admin_panel
+                                                .invite_access_kind
+                                                .clone(),
+                                        });
+                                    }
+                                    if button(ui, theme, "Revoke Invite", ButtonVariant::Danger)
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::RevokeChannelInvite {
+                                            channel_id: state.admin_panel.invite_channel_id,
                                         });
                                     }
                                 });
-                            ui.add_space(6.0);
-                        }
-                        if let Some((role_id, capabilities)) = save_role {
-                            actions.push(UiAction::SaveRolePermissions {
-                                role_id,
-                                capabilities,
-                            });
-                        }
-                    }
-                    AdminTab::Moderation => {
-                        let mut revoke_ban = None;
-                        if state.admin_panel.bans.is_empty() {
-                            ui.label(egui::RichText::new("No active bans.").color(c.text_faint));
-                        }
-                        for ban in &state.admin_panel.bans {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(&ban.target_name).strong());
-                                ui.label(&ban.reason);
-                                ui.label(
-                                    egui::RichText::new(&ban.expires_at)
-                                        .size(theme.typography.xs)
-                                        .color(c.text_faint),
-                                );
-                                if button(ui, theme, "Unban", ButtonVariant::Danger).clicked() {
-                                    revoke_ban = Some(ban.id.clone());
-                                }
-                            });
-                            ui.separator();
-                        }
-                        if let Some(id) = revoke_ban {
-                            actions.push(UiAction::RevokeBan(id));
-                        }
-                    }
-                    AdminTab::AuditLog => {
-                        for entry in &state.admin_panel.audit_entries {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(&entry.timestamp)
-                                        .font(theme.typography.mono_font(theme.typography.xs))
-                                        .color(c.text_faint),
-                                );
-                                ui.label(egui::RichText::new(&entry.actor).strong());
-                                badge_pill(ui, theme, &entry.action, BadgeTone::Accent);
-                                ui.label(&entry.detail);
-                            });
-                            ui.separator();
-                        }
-                    }
-                    AdminTab::Webhooks => {
-                        ui.horizontal(|ui| {
-                            text_input(
-                                ui,
-                                theme,
-                                "new-webhook-name",
-                                &mut state.admin_panel.new_webhook_name,
-                                "New webhook name",
-                                false,
-                                "New webhook name",
-                            );
-                            if button_enabled(
-                                ui,
-                                theme,
-                                "Create Webhook",
-                                ButtonVariant::Primary,
-                                !state.admin_panel.new_webhook_name.trim().is_empty(),
-                            )
-                            .clicked()
-                            {
-                                let name = std::mem::take(&mut state.admin_panel.new_webhook_name);
-                                actions.push(UiAction::CreateWebhook { name });
                             }
                         });
-                        ui.add_space(8.0);
-                        for hook in &state.admin_panel.webhooks {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(&hook.name).strong());
-                                ui.label(format!("#{}", hook.channel_name));
-                                badge_pill(
-                                    ui,
-                                    theme,
-                                    if hook.enabled { "Enabled" } else { "Disabled" },
-                                    if hook.enabled {
-                                        BadgeTone::Success
-                                    } else {
-                                        BadgeTone::Neutral
-                                    },
-                                );
-                            });
-                        }
-                    }
-                    AdminTab::ChannelInvites => {
-                        ui.label(
-                            egui::RichText::new("Channel Invite Link")
-                                .strong()
-                                .color(c.text),
-                        );
-                        ui.add_space(4.0);
-                        let mut readonly_url = state.admin_panel.invite_url.clone();
-                        text_input(
-                            ui,
-                            theme,
-                            "invite-url",
-                            &mut readonly_url,
-                            "No active invite link",
-                            false,
-                            "Channel invite URL",
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if button(ui, theme, "Regenerate Invite", ButtonVariant::Primary)
-                                .clicked()
-                            {
-                                actions.push(UiAction::RegenerateChannelInvite {
-                                    channel_id: state.admin_panel.invite_channel_id,
-                                    access_kind: state.admin_panel.invite_access_kind.clone(),
-                                });
-                            }
-                            if button(ui, theme, "Revoke Invite", ButtonVariant::Danger).clicked() {
-                                actions.push(UiAction::RevokeChannelInvite {
-                                    channel_id: state.admin_panel.invite_channel_id,
-                                });
-                            }
-                        });
-                    }
-                });
+                }
+            }
 
             if let Some(status) = &state.admin_panel.status_message {
                 ui.add_space(6.0);
@@ -1203,6 +1458,16 @@ fn render_unified_search_modal(
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
+    let channel_options: Vec<(i64, String)> = state
+        .active_server()
+        .map(|srv| {
+            srv.channels
+                .iter()
+                .map(|ch| (ch.id, sanitize_display_text(&ch.name)))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let closed = modal_frame(
         ctx,
         theme,
@@ -1210,21 +1475,18 @@ fn render_unified_search_modal(
         "Unified Search",
         vec2(820.0, 560.0),
         |ui| {
-            ui.horizontal(|ui| {
-                search_input(
-                    ui,
-                    theme,
-                    "unified-search-query",
-                    &mut state.unified_search.query,
-                    "Search across channels and direct messages...",
-                    "Unified search query",
-                );
-            });
+            search_input(
+                ui,
+                theme,
+                "unified-search-query",
+                &mut state.unified_search.query,
+                "Search across channels and direct messages...",
+                "Unified search query",
+            );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Author:");
-                ui.set_max_width(220.0);
-                text_input(
+                text_input_with_width(
                     ui,
                     theme,
                     "unified-search-author",
@@ -1232,7 +1494,48 @@ fn render_unified_search_modal(
                     "Any author",
                     false,
                     "Author filter",
+                    170.0,
                 );
+
+                ui.add_space(8.0);
+                ui.label("Channel:");
+                let selected_ch_label = state
+                    .unified_search
+                    .channel_filter
+                    .and_then(|id| {
+                        channel_options
+                            .iter()
+                            .find(|(cid, _)| *cid == id)
+                            .map(|(_, name)| format!("#{name}"))
+                    })
+                    .unwrap_or_else(|| "All channels".to_owned());
+                egui::ComboBox::from_id_salt("unified-search-channel")
+                    .selected_text(selected_ch_label)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                state.unified_search.channel_filter.is_none(),
+                                "All channels",
+                            )
+                            .clicked()
+                        {
+                            state.unified_search.channel_filter = None;
+                        }
+                        for (cid, name) in &channel_options {
+                            if ui
+                                .selectable_label(
+                                    state.unified_search.channel_filter == Some(*cid),
+                                    format!("#{name}"),
+                                )
+                                .clicked()
+                            {
+                                state.unified_search.channel_filter = Some(*cid);
+                            }
+                        }
+                    });
+
+                ui.add_space(8.0);
                 toggle_switch(
                     ui,
                     theme,
@@ -1249,24 +1552,45 @@ fn render_unified_search_modal(
                 .author_filter
                 .trim()
                 .to_ascii_lowercase();
+            let ch_filter = state.unified_search.channel_filter;
+            let filtered_indices: Vec<usize> = state
+                .unified_search
+                .hits
+                .iter()
+                .enumerate()
+                .filter(|(_, hit)| {
+                    if state.unified_search.has_attachment && !hit.has_attachment {
+                        return false;
+                    }
+                    if let Some(cid) = ch_filter
+                        && hit.channel_id != cid
+                    {
+                        return false;
+                    }
+                    if !q.is_empty() && !hit.snippet.to_ascii_lowercase().contains(&q) {
+                        return false;
+                    }
+                    if !author_q.is_empty()
+                        && !hit.author_name.to_ascii_lowercase().contains(&author_q)
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .map(|(i, _)| i)
+                .collect();
+
             let mut jump = None;
 
+            // Virtualized search hits list
             ScrollArea::vertical()
                 .id_salt("unified-search-hits")
                 .max_height(380.0)
-                .show(ui, |ui| {
-                    for (idx, hit) in state.unified_search.hits.iter().enumerate() {
-                        if state.unified_search.has_attachment && !hit.has_attachment {
-                            continue;
-                        }
-                        if !q.is_empty() && !hit.snippet.to_ascii_lowercase().contains(&q) {
-                            continue;
-                        }
-                        if !author_q.is_empty()
-                            && !hit.author_name.to_ascii_lowercase().contains(&author_q)
-                        {
-                            continue;
-                        }
+                .auto_shrink([false, false])
+                .show_rows(ui, 72.0, filtered_indices.len(), |ui, row_range| {
+                    for pos in row_range {
+                        let idx = filtered_indices[pos];
+                        let hit = &state.unified_search.hits[idx];
                         egui::Frame::NONE
                             .fill(if state.unified_search.selected_hit == Some(idx) {
                                 c.accent_dim
@@ -1281,12 +1605,17 @@ fn render_unified_search_modal(
                                     badge_pill(
                                         ui,
                                         theme,
-                                        &format!("#{}", hit.channel_name),
+                                        &format!("#{}", sanitize_display_text(&hit.channel_name)),
                                         BadgeTone::Neutral,
                                     );
-                                    ui.label(egui::RichText::new(&hit.author_name).strong());
                                     ui.label(
-                                        egui::RichText::new(&hit.timestamp)
+                                        egui::RichText::new(sanitize_display_text(
+                                            &hit.author_name,
+                                        ))
+                                        .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(sanitize_display_text(&hit.timestamp))
                                             .font(theme.typography.mono_font(theme.typography.xs))
                                             .color(c.text_faint),
                                     );
@@ -1348,6 +1677,9 @@ fn render_quick_switcher_modal(
             ui.add_space(8.0);
             let needle = query.trim().to_ascii_lowercase();
             let mut close_now = false;
+            let mut chosen_channel: Option<i64> = None;
+            let mut chosen_dm: Option<String> = None;
+
             ScrollArea::vertical()
                 .id_salt("qs-results")
                 .max_height(280.0)
@@ -1358,10 +1690,21 @@ fn render_quick_switcher_modal(
                             {
                                 continue;
                             }
-                            if button(ui, theme, &format!("# {}", ch.name), ButtonVariant::Ghost)
-                                .clicked()
+                            let label = format!("# {}", sanitize_display_text(&ch.name));
+                            if button(ui, theme, &label, ButtonVariant::Ghost).clicked() {
+                                chosen_channel = Some(ch.id);
+                                close_now = true;
+                            }
+                        }
+                        for dm in &srv.dm_conversations {
+                            if !needle.is_empty()
+                                && !dm.title.to_ascii_lowercase().contains(&needle)
                             {
-                                actions.push(UiAction::SelectChannel(ch.id));
+                                continue;
+                            }
+                            let label = format!("DM: {}", sanitize_display_text(&dm.title));
+                            if button(ui, theme, &label, ButtonVariant::Ghost).clicked() {
+                                chosen_dm = Some(dm.id.clone());
                                 close_now = true;
                             }
                         }
@@ -1384,6 +1727,27 @@ fn render_quick_switcher_modal(
                         }
                     }
                 });
+
+            if let Some(ch_id) = chosen_channel {
+                if let Some(srv) = state.active_server_mut() {
+                    srv.active_channel_id = ch_id;
+                    if matches!(
+                        srv.center_mode,
+                        CenterViewMode::DirectMessages | CenterViewMode::Stage
+                    ) {
+                        srv.center_mode = CenterViewMode::ChannelChat;
+                    }
+                }
+                actions.push(UiAction::SelectChannel(ch_id));
+            }
+            if let Some(dm_id) = chosen_dm {
+                if let Some(srv) = state.active_server_mut() {
+                    srv.active_dm_id = Some(dm_id.clone());
+                    srv.center_mode = CenterViewMode::DirectMessages;
+                }
+                actions.push(UiAction::SelectDmConversation(dm_id));
+            }
+
             if close_now {
                 state.dialog = DialogState::None;
             } else {
@@ -1414,18 +1778,20 @@ fn render_updater_modal(
         vec2(560.0, 400.0),
         |ui| {
             let upd = &state.updater;
+            let cur_ver = sanitize_display_text(&upd.current_version);
+            let target_ver = sanitize_display_text(&upd.target_version);
             ui.horizontal(|ui| {
                 badge_pill(
                     ui,
                     theme,
-                    &format!("Current: {}", upd.current_version),
+                    &format!("Current: {cur_ver}"),
                     BadgeTone::Neutral,
                 );
-                ui.label("→");
+                inline_icon(ui, Icon::ArrowRight, 14.0, c.text_dim);
                 badge_pill(
                     ui,
                     theme,
-                    &format!("Target: {}", upd.target_version),
+                    &format!("Target: {target_ver}"),
                     BadgeTone::Accent,
                 );
             });
@@ -1440,12 +1806,9 @@ fn render_updater_modal(
                 }
                 UpdaterPhase::Available => {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Version {} is ready to download.",
-                            upd.target_version
-                        ))
-                        .strong()
-                        .color(c.text),
+                        egui::RichText::new(format!("Version {target_ver} is ready to download."))
+                            .strong()
+                            .color(c.text),
                     );
                     if !upd.release_notes.is_empty() {
                         ui.add_space(6.0);
@@ -1464,10 +1827,8 @@ fn render_updater_modal(
                         "Downloading signed update package..."
                     });
                     ui.add_space(6.0);
-                    ui.add(
-                        egui::ProgressBar::new((upd.progress_pct / 100.0).clamp(0.0, 1.0))
-                            .show_percentage(),
-                    );
+                    let pct_unit = safe_unit_f32(upd.progress_pct / 100.0);
+                    ui.add(egui::ProgressBar::new(pct_unit).show_percentage());
                     ui.label(
                         egui::RichText::new(format!(
                             "{} / {} bytes ({} KB/s)",
@@ -1485,11 +1846,13 @@ fn render_updater_modal(
                             .strong()
                             .color(c.online),
                     );
-                    if let Some(secs) = upd.countdown_secs {
+                    if let Some(secs) = upd.countdown_secs
+                        && secs.is_finite()
+                    {
+                        let display_secs = secs.max(0.0).ceil();
                         ui.label(
                             egui::RichText::new(format!(
-                                "Automatic restart in {:.0} seconds...",
-                                secs.ceil()
+                                "Automatic restart in {display_secs:.0} seconds..."
                             ))
                             .color(c.accent),
                         );
@@ -1563,9 +1926,12 @@ fn render_about_modal(
             if !state.login.identity_uid_short.is_empty() {
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(format!("Identity: {}", state.login.identity_uid_short))
-                        .font(theme.typography.mono_font(theme.typography.xs))
-                        .color(theme.colors.text_faint),
+                    egui::RichText::new(format!(
+                        "Identity: {}",
+                        sanitize_display_text(&state.login.identity_uid_short)
+                    ))
+                    .font(theme.typography.mono_font(theme.typography.xs))
+                    .color(theme.colors.text_faint),
                 );
             }
             ui.add_space(14.0);

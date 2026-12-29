@@ -1,10 +1,11 @@
 //! Login, bookmarks, recents, guest/passkey auth, TOFU fingerprint verification,
 //! and server rules acceptance screen (`login.css`).
 
-use egui::{CornerRadius, ScrollArea, Stroke, Ui, accesskit::Role};
+use egui::{CornerRadius, Id, ScrollArea, Stroke, Ui, accesskit::Role};
+use noxa_client::TrustStatus;
 
 use crate::animations::AnimationClock;
-use crate::model::{UiAction, UiState};
+use crate::model::{UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
 use crate::widgets::{
     BadgeTone, ButtonVariant, badge_pill, button, button_enabled, named_region, text_input,
@@ -176,7 +177,12 @@ pub fn render(
                             if let Some(err) = &state.login.error {
                                 ui.add_space(10.0);
                                 if let Some(cat) = &state.login.error_category {
-                                    badge_pill(ui, theme, cat, BadgeTone::Danger);
+                                    badge_pill(
+                                        ui,
+                                        theme,
+                                        &sanitize_display_text(cat),
+                                        BadgeTone::Danger,
+                                    );
                                     ui.add_space(4.0);
                                 }
                                 ui.label(
@@ -253,10 +259,11 @@ pub fn render(
                                 ui.add_space(4.0);
                                 let mut chosen_bm = None;
                                 for (idx, bm) in state.login.bookmarks.iter().enumerate() {
+                                    let bm_addr = sanitize_display_text(&bm.addr);
                                     let text = if bm.name.is_empty() {
-                                        bm.addr.clone()
+                                        bm_addr
                                     } else {
-                                        format!("{}  —  {}", bm.name, bm.addr)
+                                        format!("{}  -  {bm_addr}", sanitize_display_text(&bm.name))
                                     };
                                     if button(ui, theme, &text, ButtonVariant::Ghost).clicked() {
                                         chosen_bm = Some(idx);
@@ -264,6 +271,11 @@ pub fn render(
                                 }
                                 if let Some(idx) = chosen_bm {
                                     if let Some(bm) = state.login.bookmarks.get(idx) {
+                                        // Clear any password typed for a different server so
+                                        // credentials can never leak across server switches.
+                                        if state.login.addr.trim() != bm.addr.trim() {
+                                            state.login.password.clear();
+                                        }
                                         state.login.addr = bm.addr.clone();
                                         if !bm.nickname.is_empty() {
                                             state.login.nickname = bm.nickname.clone();
@@ -284,13 +296,20 @@ pub fn render(
                                 ui.add_space(4.0);
                                 let mut chosen_recent = None;
                                 for (idx, rec) in state.login.recents.iter().enumerate() {
-                                    let label = format!("{} ({})", rec.addr, rec.nickname);
+                                    let label = format!(
+                                        "{} ({})",
+                                        sanitize_display_text(&rec.addr),
+                                        sanitize_display_text(&rec.nickname)
+                                    );
                                     if button(ui, theme, &label, ButtonVariant::Ghost).clicked() {
                                         chosen_recent = Some(idx);
                                     }
                                 }
                                 if let Some(idx) = chosen_recent {
                                     if let Some(rec) = state.login.recents.get(idx) {
+                                        if state.login.addr.trim() != rec.addr.trim() {
+                                            state.login.password.clear();
+                                        }
                                         state.login.addr = rec.addr.clone();
                                         state.login.nickname = rec.nickname.clone();
                                     }
@@ -307,7 +326,7 @@ pub fn render(
                         ui.label(
                             egui::RichText::new(format!(
                                 "Identity: {}",
-                                state.login.identity_uid_short
+                                sanitize_display_text(&state.login.identity_uid_short)
                             ))
                             .font(theme.typography.mono_font(theme.typography.xs))
                             .color(c.text_faint),
@@ -315,7 +334,7 @@ pub fn render(
                     }
                     if !state.login.client_version.is_empty() {
                         ui.label(
-                            egui::RichText::new(&state.login.client_version)
+                            egui::RichText::new(sanitize_display_text(&state.login.client_version))
                                 .size(theme.typography.xs)
                                 .color(c.text_faint),
                         );
@@ -334,69 +353,125 @@ fn render_tofu_card(
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
-    let mismatch = tofu.is_mismatch();
+    let status = tofu.trust_status;
+    let safe_addr = sanitize_display_text(&tofu.server_addr);
+    let safe_fp = sanitize_display_text(&tofu.fingerprint);
+    let can_accept = !tofu.fingerprint.trim().is_empty();
+
     ui.vertical(|ui| {
-        badge_pill(
-            ui,
-            theme,
-            if mismatch {
-                "CERTIFICATE CHANGED"
-            } else {
-                "VERIFY SERVER FINGERPRINT"
-            },
-            if mismatch {
-                BadgeTone::Danger
-            } else {
-                BadgeTone::Warn
-            },
-        );
+        let (badge_label, badge_tone, explanation, explanation_color) = match status {
+            TrustStatus::Mismatch => (
+                "CERTIFICATE CHANGED",
+                BadgeTone::Danger,
+                "Warning: This server presented a different TLS certificate than the one previously pinned. Only accept if the server operator rotated certificates.",
+                c.danger,
+            ),
+            TrustStatus::Unknown => (
+                "VERIFY SERVER FINGERPRINT",
+                BadgeTone::Warn,
+                "First connection to this server. Verify the SHA-256 certificate fingerprint before trusting it.",
+                c.text_dim,
+            ),
+            TrustStatus::Ok => (
+                "CERTIFICATE VERIFIED",
+                BadgeTone::Success,
+                "This server's TLS certificate matches the pinned fingerprint.",
+                c.online,
+            ),
+        };
+
+        badge_pill(ui, theme, badge_label, badge_tone);
         ui.add_space(8.0);
         ui.label(
-            egui::RichText::new(format!("Server: {}", tofu.server_addr))
+            egui::RichText::new(format!("Server: {safe_addr}"))
                 .strong()
                 .color(c.text),
         );
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new(if mismatch {
-                "Warning: This server presented a different TLS certificate than the one previously pinned. Only accept if the server operator rotated certificates."
-            } else {
-                "First connection to this server. Verify the SHA-256 certificate fingerprint before trusting it."
-            })
-            .size(theme.typography.sm)
-            .color(if mismatch { c.danger } else { c.text_dim }),
+            egui::RichText::new(explanation)
+                .size(theme.typography.sm)
+                .color(explanation_color),
         );
         ui.add_space(8.0);
         ui.label(
-            egui::RichText::new(&tofu.fingerprint)
-                .font(theme.typography.mono_font(theme.typography.xs))
-                .color(c.accent),
+            egui::RichText::new(if safe_fp.is_empty() {
+                "(missing certificate fingerprint)"
+            } else {
+                &safe_fp
+            })
+            .font(theme.typography.mono_font(theme.typography.xs))
+            .color(if can_accept { c.accent } else { c.danger }),
         );
         if let Some(prev) = &tofu.previous_fingerprint {
+            let safe_prev = sanitize_display_text(prev);
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new(format!("Previous: {prev}"))
+                egui::RichText::new(format!("Previous: {safe_prev}"))
                     .font(theme.typography.mono_font(theme.typography.xs))
                     .color(c.text_faint),
             );
         }
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            let accept_variant = if mismatch {
-                ButtonVariant::Danger
+            if matches!(status, TrustStatus::Mismatch) {
+                // On certificate mismatch, Abort Connection comes first and receives initial focus.
+                let abort_resp = button(ui, theme, "Abort Connection", ButtonVariant::Secondary);
+                let focus_key = Id::unique((
+                    "tofu-mismatch-focused",
+                    tofu.server_addr.as_str(),
+                    tofu.fingerprint.as_str(),
+                ));
+                let already_focused = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(focus_key).unwrap_or(false));
+                if !already_focused {
+                    abort_resp.request_focus();
+                    ui.ctx().data_mut(|d| d.insert_temp(focus_key, true));
+                }
+                if abort_resp.clicked() {
+                    actions.push(UiAction::TofuReject {
+                        server_addr: tofu.server_addr.clone(),
+                    });
+                }
+                if button_enabled(
+                    ui,
+                    theme,
+                    "Replace Pinned Certificate",
+                    ButtonVariant::Danger,
+                    can_accept,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::TofuAccept {
+                        server_addr: tofu.server_addr.clone(),
+                        fingerprint: tofu.fingerprint.clone(),
+                    });
+                }
             } else {
-                ButtonVariant::Primary
-            };
-            if button(ui, theme, "Trust & Pin Fingerprint", accept_variant).clicked() {
-                actions.push(UiAction::TofuAccept {
-                    server_addr: tofu.server_addr.clone(),
-                    fingerprint: tofu.fingerprint.clone(),
-                });
-            }
-            if button(ui, theme, "Abort Connection", ButtonVariant::Secondary).clicked() {
-                actions.push(UiAction::TofuReject {
-                    server_addr: tofu.server_addr.clone(),
-                });
+                let accept_label = match status {
+                    TrustStatus::Ok => "Continue",
+                    _ => "Trust & Pin Fingerprint",
+                };
+                if button_enabled(
+                    ui,
+                    theme,
+                    accept_label,
+                    ButtonVariant::Primary,
+                    can_accept,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::TofuAccept {
+                        server_addr: tofu.server_addr.clone(),
+                        fingerprint: tofu.fingerprint.clone(),
+                    });
+                }
+                if button(ui, theme, "Abort Connection", ButtonVariant::Secondary).clicked() {
+                    actions.push(UiAction::TofuReject {
+                        server_addr: tofu.server_addr.clone(),
+                    });
+                }
             }
         });
     });
@@ -407,15 +482,17 @@ fn render_rules_card(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
     let Some(rules) = state.login.rules_prompt.as_mut() else {
         return;
     };
+    let safe_server = sanitize_display_text(&rules.server_name);
+    let safe_version = sanitize_display_text(&rules.version);
     ui.vertical(|ui| {
         ui.label(
-            egui::RichText::new(format!("{} — Server Rules", rules.server_name))
+            egui::RichText::new(format!("{safe_server} - Server Rules"))
                 .size(theme.typography.lg)
                 .strong()
                 .color(c.text),
         );
         ui.label(
-            egui::RichText::new(format!("Version {}", rules.version))
+            egui::RichText::new(format!("Version {safe_version}"))
                 .size(theme.typography.xs)
                 .color(c.text_faint),
         );

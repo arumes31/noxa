@@ -3,11 +3,106 @@
 //! Every view renders purely from `&mut UiState` and emits typed `UiAction`
 //! values for the host/runtime layer to execute asynchronously.
 
+use std::fmt;
+
 use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::audio_catalog::SpeechLocale;
 use crate::theme::ThemeId;
+
+/// Maximum number of concurrent floating toast notifications kept in `UiState`.
+pub const MAX_TOASTS: usize = 8;
+
+/// Clamp a finite `f32` to `[lo, hi]`, returning `lo` when non-finite.
+pub fn safe_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { lo }
+}
+
+/// Clamp a finite `f32` to `[0.0, 1.0]`, returning `0.0` when non-finite.
+pub fn safe_unit_f32(v: f32) -> f32 {
+    safe_clamp_f32(v, 0.0, 1.0)
+}
+
+/// Strip C0/DEL/C1 control characters and Unicode BiDi override/isolate marks
+/// from untrusted single-line display metadata (filenames, nicknames, addresses,
+/// domains, fingerprints).
+pub fn sanitize_display_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        let is_c0 = code <= 0x1F;
+        let is_del_or_c1 = (0x7F..=0x9F).contains(&code);
+        let is_bidi = matches!(
+            code,
+            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        );
+        if is_c0 || is_del_or_c1 || is_bidi {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Validate that a link preview URL uses `http://` or `https://` (ASCII
+/// case-insensitive), has a non-empty host, and contains no control, BiDi,
+/// or whitespace bytes.
+pub fn is_safe_http_url(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.chars().any(|ch| {
+        let code = ch as u32;
+        ch.is_whitespace()
+            || code <= 0x1F
+            || (0x7F..=0x9F).contains(&code)
+            || matches!(
+                code,
+                0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+            )
+    }) {
+        return false;
+    }
+    let rest = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
+        &raw[8..]
+    } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+        &raw[7..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        // IPv6 literal `[::1]` or `[::1]:8080`
+        let Some(end) = after_open.find(']') else {
+            return false;
+        };
+        let inner = &after_open[..end];
+        if inner.is_empty() {
+            return false;
+        }
+        let trailing = &after_open[end + 1..];
+        if !trailing.is_empty()
+            && !trailing
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        inner
+    } else if let Some((h, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    !host.is_empty() && !host.starts_with('.') && !host.ends_with('.')
+}
 
 /// Format live stream telemetry (`1080p60 · 6.2 Mbps`) matching `shell-model.js`.
 pub fn format_stream_stats(height: u32, fps: f32, bitrate_bps: u64) -> String {
@@ -431,11 +526,15 @@ pub struct RulesPrompt {
 }
 
 /// Login / connect screen state.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `password` is excluded from serialization and redacted in `Debug` output so
+/// credentials cannot leak into logs, snapshots, or crash reports.
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginFormState {
     pub addr: String,
     pub nickname: String,
     pub display_name: String,
+    #[serde(skip)]
     pub password: String,
     pub remember_password: bool,
     pub guest_mode: bool,
@@ -450,6 +549,30 @@ pub struct LoginFormState {
     pub identity_uid_short: String,
     pub client_version: String,
     pub options_expanded: bool,
+}
+
+impl fmt::Debug for LoginFormState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginFormState")
+            .field("addr", &self.addr)
+            .field("nickname", &self.nickname)
+            .field("display_name", &self.display_name)
+            .field("password", &"[REDACTED]")
+            .field("remember_password", &self.remember_password)
+            .field("guest_mode", &self.guest_mode)
+            .field("connecting", &self.connecting)
+            .field("error", &self.error)
+            .field("error_category", &self.error_category)
+            .field("passkey_prompt", &self.passkey_prompt)
+            .field("tofu_prompt", &self.tofu_prompt)
+            .field("rules_prompt", &self.rules_prompt)
+            .field("bookmarks", &self.bookmarks)
+            .field("recents", &self.recents)
+            .field("identity_uid_short", &self.identity_uid_short)
+            .field("client_version", &self.client_version)
+            .field("options_expanded", &self.options_expanded)
+            .finish()
+    }
 }
 
 /// Active view mode for the center workspace pane.
@@ -510,6 +633,8 @@ pub struct ServerTabState {
     pub composer_scope: ComposerScope,
     pub reply_to: Option<ReplyPreview>,
     pub send_error: Option<String>,
+    #[serde(skip)]
+    pub last_submitted_draft: Option<(String, Option<ReplyPreview>)>,
     pub stage_layout: StageLayout,
     pub stage_fullscreen: bool,
     pub channels: Vec<ChannelTreeItem>,
@@ -537,6 +662,17 @@ impl ServerTabState {
     pub fn active_dm(&self) -> Option<&DmConversationItem> {
         let id = self.active_dm_id.as_deref()?;
         self.dm_conversations.iter().find(|d| d.id == id)
+    }
+
+    /// Restore a failed message draft and reply target without overwriting text
+    /// the user has already started typing since the failed submission.
+    pub fn restore_failed_send(&mut self, text: String, reply_to: Option<ReplyPreview>) {
+        if self.composer_text.trim().is_empty() {
+            self.composer_text = text;
+        }
+        if self.reply_to.is_none() {
+            self.reply_to = reply_to;
+        }
     }
 }
 
@@ -636,6 +772,8 @@ pub struct LinkedDeviceEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsDraft {
     pub settings: Settings,
+    #[serde(skip)]
+    pub committed_snapshot: Option<Settings>,
     pub active_tab: SettingsTab,
     pub search_query: String,
     pub dirty: bool,
@@ -659,6 +797,7 @@ impl SettingsDraft {
         let speech_locale = SpeechLocale::from_code(&settings.speech_language);
         Self {
             settings,
+            committed_snapshot: None,
             active_tab: SettingsTab::AccountIdentity,
             search_query: String::new(),
             dirty: false,
@@ -670,6 +809,29 @@ impl SettingsDraft {
             linked_devices: Vec::new(),
             speech_locale,
         }
+    }
+
+    /// Snapshot the committed settings before opening the Settings modal so
+    /// Cancel / Close / Escape can revert uncommitted edits cleanly.
+    pub fn begin_edit(&mut self) {
+        if self.committed_snapshot.is_none() {
+            self.committed_snapshot = Some(self.settings.clone());
+        }
+    }
+
+    /// Revert any uncommitted edits back to the pre-edit snapshot.
+    pub fn cancel_edit(&mut self) {
+        if let Some(snapshot) = self.committed_snapshot.take() {
+            self.settings = snapshot;
+            self.speech_locale = SpeechLocale::from_code(&self.settings.speech_language);
+        }
+        self.dirty = false;
+    }
+
+    /// Mark the current draft settings as committed.
+    pub fn commit_edit(&mut self) {
+        self.committed_snapshot = None;
+        self.dirty = false;
     }
 }
 
@@ -906,7 +1068,16 @@ impl UiState {
         self.servers.get_mut(self.active_server_idx)
     }
 
-    /// Push a transient toast notification.
+    /// Returns `true` when the login screen, TOFU fingerprint check, or server
+    /// rules acceptance gate is active and workspace actions must be suppressed.
+    pub fn is_auth_gate_active(&self) -> bool {
+        self.show_login
+            || self.servers.is_empty()
+            || self.login.tofu_prompt.is_some()
+            || self.login.rules_prompt.is_some()
+    }
+
+    /// Push a transient toast notification (bounded to [`MAX_TOASTS`]).
     pub fn push_toast(
         &mut self,
         id: u64,
@@ -914,6 +1085,9 @@ impl UiState {
         body: impl Into<String>,
         tone: ToastTone,
     ) {
+        while self.toasts.len() >= MAX_TOASTS {
+            self.toasts.remove(0);
+        }
         self.toasts.push(ToastItem {
             id,
             title: title.into(),
@@ -933,10 +1107,58 @@ impl UiState {
             0.0
         };
         for toast in &mut self.toasts {
-            toast.age_secs += dt;
+            let age = if toast.age_secs.is_finite() {
+                toast.age_secs.max(0.0)
+            } else {
+                0.0
+            };
+            toast.age_secs = age + dt;
         }
-        self.toasts
-            .retain(|t| !t.dismissing && t.age_secs < t.duration_secs.max(0.55));
+        self.toasts.retain(|t| {
+            let dur = if t.duration_secs.is_finite() {
+                t.duration_secs.max(0.55)
+            } else {
+                4.0
+            };
+            !t.dismissing && t.age_secs.is_finite() && t.age_secs < dur
+        });
+    }
+
+    /// Earliest deadline (in seconds) at which a toast or updater countdown
+    /// needs a repaint even when reduced motion is enabled.
+    pub fn next_timer_repaint_secs(&self) -> Option<f32> {
+        let mut soonest: Option<f32> = None;
+        for toast in &self.toasts {
+            if toast.dismissing {
+                continue;
+            }
+            let age = if toast.age_secs.is_finite() {
+                toast.age_secs.max(0.0)
+            } else {
+                0.0
+            };
+            let dur = if toast.duration_secs.is_finite() {
+                toast.duration_secs.max(0.55)
+            } else {
+                4.0
+            };
+            let rem = (dur - age).max(0.016);
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        }
+        if let Some(secs) = self.updater.countdown_secs
+            && secs.is_finite()
+            && secs > 0.0
+        {
+            let rem = secs.clamp(0.016, 0.25);
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        }
+        soonest
     }
 
     /// Returns `true` when any continuous visual animation needs frame repaints.
@@ -965,7 +1187,9 @@ impl UiState {
 }
 
 /// Typed actions emitted by `NoxaUiShell::render` for the host runtime to handle.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Custom `Debug` redacts credential fields (`ConnectSubmit::password`).
+#[derive(Clone, PartialEq)]
 pub enum UiAction {
     // Window chrome (ADR-001)
     WindowMinimize,
@@ -1110,4 +1334,179 @@ pub enum UiAction {
         confirmed: bool,
     },
     DismissToast(u64),
+}
+
+impl fmt::Debug for UiAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WindowMinimize => f.write_str("WindowMinimize"),
+            Self::WindowToggleMaximize => f.write_str("WindowToggleMaximize"),
+            Self::WindowClose => f.write_str("WindowClose"),
+            Self::WindowStartDrag => f.write_str("WindowStartDrag"),
+            Self::SelectServerTab(v) => f.debug_tuple("SelectServerTab").field(v).finish(),
+            Self::CloseServerTab(v) => f.debug_tuple("CloseServerTab").field(v).finish(),
+            Self::OpenAddServer => f.write_str("OpenAddServer"),
+            Self::OpenNotifications => f.write_str("OpenNotifications"),
+            Self::OpenQuickSwitcher => f.write_str("OpenQuickSwitcher"),
+            Self::OpenUnifiedSearch => f.write_str("OpenUnifiedSearch"),
+            Self::OpenSettings(v) => f.debug_tuple("OpenSettings").field(v).finish(),
+            Self::OpenAdminPanel(v) => f.debug_tuple("OpenAdminPanel").field(v).finish(),
+            Self::OpenUpdaterModal => f.write_str("OpenUpdaterModal"),
+            Self::OpenAbout => f.write_str("OpenAbout"),
+            Self::CloseDialog => f.write_str("CloseDialog"),
+            Self::ConnectSubmit {
+                addr,
+                nickname,
+                display_name,
+                password: _,
+                remember_password,
+                guest_mode,
+            } => f
+                .debug_struct("ConnectSubmit")
+                .field("addr", addr)
+                .field("nickname", nickname)
+                .field("display_name", display_name)
+                .field("password", &"[REDACTED]")
+                .field("remember_password", remember_password)
+                .field("guest_mode", guest_mode)
+                .finish(),
+            Self::SelectBookmark(v) => f.debug_tuple("SelectBookmark").field(v).finish(),
+            Self::SelectRecentServer(v) => f.debug_tuple("SelectRecentServer").field(v).finish(),
+            Self::TriggerPasskeyAuth => f.write_str("TriggerPasskeyAuth"),
+            Self::TofuAccept {
+                server_addr,
+                fingerprint,
+            } => f
+                .debug_struct("TofuAccept")
+                .field("server_addr", server_addr)
+                .field("fingerprint", fingerprint)
+                .finish(),
+            Self::TofuReject { server_addr } => f
+                .debug_struct("TofuReject")
+                .field("server_addr", server_addr)
+                .finish(),
+            Self::AcceptServerRules { version } => f
+                .debug_struct("AcceptServerRules")
+                .field("version", version)
+                .finish(),
+            Self::DeclineServerRules => f.write_str("DeclineServerRules"),
+            Self::SelectChannel(v) => f.debug_tuple("SelectChannel").field(v).finish(),
+            Self::JoinVoiceChannel(v) => f.debug_tuple("JoinVoiceChannel").field(v).finish(),
+            Self::ToggleChannelCollapse(v) => {
+                f.debug_tuple("ToggleChannelCollapse").field(v).finish()
+            }
+            Self::CreateChannelPrompt => f.write_str("CreateChannelPrompt"),
+            Self::OpenDirectMessages => f.write_str("OpenDirectMessages"),
+            Self::SelectDmConversation(v) => {
+                f.debug_tuple("SelectDmConversation").field(v).finish()
+            }
+            Self::StartNewDm => f.write_str("StartNewDm"),
+            Self::ToggleDetailsPanel => f.write_str("ToggleDetailsPanel"),
+            Self::ToggleMicMute => f.write_str("ToggleMicMute"),
+            Self::ToggleDeafen => f.write_str("ToggleDeafen"),
+            Self::SetPttActive(v) => f.debug_tuple("SetPttActive").field(v).finish(),
+            Self::ToggleCamera => f.write_str("ToggleCamera"),
+            Self::ToggleScreenShare => f.write_str("ToggleScreenShare"),
+            Self::ToggleLowBandwidth => f.write_str("ToggleLowBandwidth"),
+            Self::DisconnectVoice => f.write_str("DisconnectVoice"),
+            Self::OpenVoiceDiagnostics => f.write_str("OpenVoiceDiagnostics"),
+            Self::AcceptPrivateCall(v) => f.debug_tuple("AcceptPrivateCall").field(v).finish(),
+            Self::DeclinePrivateCall(v) => f.debug_tuple("DeclinePrivateCall").field(v).finish(),
+            Self::SetStageLayout(v) => f.debug_tuple("SetStageLayout").field(v).finish(),
+            Self::ToggleStageFullscreen => f.write_str("ToggleStageFullscreen"),
+            Self::FocusVideoTile(v) => f.debug_tuple("FocusVideoTile").field(v).finish(),
+            Self::SetVideoTileQuality { tile_id, quality } => f
+                .debug_struct("SetVideoTileQuality")
+                .field("tile_id", tile_id)
+                .field("quality", quality)
+                .finish(),
+            Self::SelectStageAudioSource(v) => {
+                f.debug_tuple("SelectStageAudioSource").field(v).finish()
+            }
+            Self::VerifyCallSafetyNumber => f.write_str("VerifyCallSafetyNumber"),
+            Self::SendMessage {
+                channel_id,
+                dm_id,
+                scope,
+                text,
+                reply_to_id,
+            } => f
+                .debug_struct("SendMessage")
+                .field("channel_id", channel_id)
+                .field("dm_id", dm_id)
+                .field("scope", scope)
+                .field("text", text)
+                .field("reply_to_id", reply_to_id)
+                .finish(),
+            Self::CopyMessageText(v) => f.debug_tuple("CopyMessageText").field(v).finish(),
+            Self::ReplyToMessage(v) => f.debug_tuple("ReplyToMessage").field(v).finish(),
+            Self::ToggleReaction { message_id, emoji } => f
+                .debug_struct("ToggleReaction")
+                .field("message_id", message_id)
+                .field("emoji", emoji)
+                .finish(),
+            Self::OpenThread(v) => f.debug_tuple("OpenThread").field(v).finish(),
+            Self::TogglePinMessage(v) => f.debug_tuple("TogglePinMessage").field(v).finish(),
+            Self::ToggleSaveMessage(v) => f.debug_tuple("ToggleSaveMessage").field(v).finish(),
+            Self::VotePoll { poll_id, option_id } => f
+                .debug_struct("VotePoll")
+                .field("poll_id", poll_id)
+                .field("option_id", option_id)
+                .finish(),
+            Self::OpenAttachment(v) => f.debug_tuple("OpenAttachment").field(v).finish(),
+            Self::TriggerAttachFiles => f.write_str("TriggerAttachFiles"),
+            Self::TriggerVoiceNote => f.write_str("TriggerVoiceNote"),
+            Self::OpenCreatePoll => f.write_str("OpenCreatePoll"),
+            Self::OpenEmojiPicker => f.write_str("OpenEmojiPicker"),
+            Self::OpenLinkUrl(v) => f.debug_tuple("OpenLinkUrl").field(v).finish(),
+            Self::JumpToSearchHit {
+                channel_id,
+                message_id,
+            } => f
+                .debug_struct("JumpToSearchHit")
+                .field("channel_id", channel_id)
+                .field("message_id", message_id)
+                .finish(),
+            Self::ApplyTheme(v) => f.debug_tuple("ApplyTheme").field(v).finish(),
+            Self::SaveSettings(v) => f.debug_tuple("SaveSettings").field(v).finish(),
+            Self::ResetSettingsDefaults => f.write_str("ResetSettingsDefaults"),
+            Self::RunConnectionBenchmark => f.write_str("RunConnectionBenchmark"),
+            Self::ExportIdentity => f.write_str("ExportIdentity"),
+            Self::RevokeDevice(v) => f.debug_tuple("RevokeDevice").field(v).finish(),
+            Self::SaveRolePermissions {
+                role_id,
+                capabilities,
+            } => f
+                .debug_struct("SaveRolePermissions")
+                .field("role_id", role_id)
+                .field("capabilities", capabilities)
+                .finish(),
+            Self::RevokeBan(v) => f.debug_tuple("RevokeBan").field(v).finish(),
+            Self::CreateWebhook { name } => {
+                f.debug_struct("CreateWebhook").field("name", name).finish()
+            }
+            Self::RegenerateChannelInvite {
+                channel_id,
+                access_kind,
+            } => f
+                .debug_struct("RegenerateChannelInvite")
+                .field("channel_id", channel_id)
+                .field("access_kind", access_kind)
+                .finish(),
+            Self::RevokeChannelInvite { channel_id } => f
+                .debug_struct("RevokeChannelInvite")
+                .field("channel_id", channel_id)
+                .finish(),
+            Self::CheckForUpdates => f.write_str("CheckForUpdates"),
+            Self::StartUpdateDownload => f.write_str("StartUpdateDownload"),
+            Self::RestartToApplyUpdate => f.write_str("RestartToApplyUpdate"),
+            Self::DismissUpdater => f.write_str("DismissUpdater"),
+            Self::ConfirmDialogResult { id, confirmed } => f
+                .debug_struct("ConfirmDialogResult")
+                .field("id", id)
+                .field("confirmed", confirmed)
+                .finish(),
+            Self::DismissToast(v) => f.debug_tuple("DismissToast").field(v).finish(),
+        }
+    }
 }

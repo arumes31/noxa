@@ -2,14 +2,19 @@
 //! voice/text channel tree with live speaking avatars, search filter, and
 //! bottom voice-status dock (`midnight.css`, `app-shell.css`).
 
-use egui::{CornerRadius, ScrollArea, Sense, Stroke, Ui, WidgetInfo, accesskit::Role, vec2};
+use std::collections::HashMap;
+
+use egui::{CornerRadius, Id, ScrollArea, Sense, Stroke, Ui, WidgetInfo, accesskit::Role, vec2};
 
 use crate::animations::AnimationClock;
-use crate::model::{CenterViewMode, ChannelKind, UiAction, UiState, server_initial};
+use crate::model::{
+    CenterViewMode, ChannelKind, MemberEntry, UiAction, UiState, sanitize_display_text,
+    server_initial,
+};
 use crate::theme::{Theme, parse_hex_color};
 use crate::widgets::{
-    BadgeTone, ButtonVariant, badge_pill, button, icon_button_sized, named_region, paint_avatar,
-    paint_status_dot, search_input,
+    BadgeTone, ButtonVariant, Icon, badge_pill, button, hold_button_enabled, icon_button_sized,
+    inline_icon, named_region, paint_avatar, paint_status_dot, search_input,
 };
 
 /// Render the left sidebar panel for the active server tab.
@@ -36,7 +41,8 @@ pub fn render(
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let initial = server_initial(&srv.label);
+                        let safe_srv_label = sanitize_display_text(&srv.label);
+                        let initial = server_initial(&safe_srv_label);
                         let (badge_rect, _) =
                             ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
                         ui.painter().rect(
@@ -61,14 +67,14 @@ pub fn render(
 
                         ui.vertical(|ui| {
                             ui.label(
-                                egui::RichText::new(&srv.label)
+                                egui::RichText::new(safe_srv_label)
                                     .size(theme.typography.md)
                                     .strong()
                                     .color(c.text),
                             );
                             if !srv.server_summary.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(&srv.server_summary)
+                                    egui::RichText::new(sanitize_display_text(&srv.server_summary))
                                         .size(theme.typography.xs)
                                         .color(c.text_dim),
                                 );
@@ -121,7 +127,7 @@ pub fn render(
                                         if icon_button_sized(
                                             ui,
                                             theme,
-                                            "+",
+                                            Icon::Plus,
                                             "New direct message",
                                             vec2(22.0, 22.0),
                                             false,
@@ -135,8 +141,10 @@ pub fn render(
                                 );
                             });
 
-                            let dm_unread: u32 =
-                                srv.dm_conversations.iter().map(|d| d.unread_count).sum();
+                            let dm_unread: u32 = srv
+                                .dm_conversations
+                                .iter()
+                                .fold(0u32, |acc, d| acc.saturating_add(d.unread_count));
                             let dm_label = if dm_unread > 0 {
                                 format!("Messages  ({dm_unread})")
                             } else {
@@ -169,6 +177,7 @@ pub fn render(
                                 }
                                 let is_open = dm_active
                                     && srv.active_dm_id.as_deref() == Some(dm.id.as_str());
+                                let safe_title = sanitize_display_text(&dm.title);
                                 ui.horizontal(|ui| {
                                     ui.add_space(6.0);
                                     let (dot_rect, _) =
@@ -183,7 +192,7 @@ pub fn render(
                                     );
                                     let row_resp = ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(&dm.title)
+                                            egui::RichText::new(&safe_title)
                                                 .size(theme.typography.sm)
                                                 .color(if is_open { c.accent } else { c.text_dim }),
                                         )
@@ -194,7 +203,7 @@ pub fn render(
                                             Role::ListItem,
                                             true,
                                             is_open,
-                                            &dm.title,
+                                            &safe_title,
                                         )
                                     });
                                     if row_resp.clicked() {
@@ -232,7 +241,7 @@ pub fn render(
                                         if icon_button_sized(
                                             ui,
                                             theme,
-                                            "+",
+                                            Icon::Plus,
                                             "Create channel",
                                             vec2(22.0, 22.0),
                                             false,
@@ -246,6 +255,14 @@ pub fn render(
                                 );
                             });
 
+                            // Group members by voice channel once per frame (O(M) instead of O(C * M)).
+                            let mut voice_members: HashMap<i64, Vec<&MemberEntry>> = HashMap::new();
+                            for m in &srv.members {
+                                if m.voice_channel_id > 0 {
+                                    voice_members.entry(m.voice_channel_id).or_default().push(m);
+                                }
+                            }
+
                             let mut toggle_collapse = None;
                             let mut join_voice = None;
                             let mut select_channel = None;
@@ -254,11 +271,8 @@ pub fn render(
                                 if ch.kind != ChannelKind::Voice {
                                     continue;
                                 }
-                                let members_here: Vec<_> = srv
-                                    .members
-                                    .iter()
-                                    .filter(|m| m.voice_channel_id == ch.id)
-                                    .collect();
+                                let members_here =
+                                    voice_members.get(&ch.id).map(Vec::as_slice).unwrap_or(&[]);
                                 let matches_filter = filter.is_empty()
                                     || ch.name.to_ascii_lowercase().contains(&filter)
                                     || members_here
@@ -268,14 +282,20 @@ pub fn render(
                                     continue;
                                 }
 
+                                let depth = ch.depth.min(8);
+                                let safe_ch_name = sanitize_display_text(&ch.name);
                                 let is_mine = ch.is_current_voice || srv.voice_channel_id == ch.id;
                                 ui.horizontal(|ui| {
-                                    ui.add_space(f32::from(ch.depth) * 12.0);
-                                    let chevron = if ch.collapsed { "▸" } else { "▾" };
+                                    ui.add_space(f32::from(depth) * 12.0);
+                                    let chevron_icon = if ch.collapsed {
+                                        Icon::ChevronRight
+                                    } else {
+                                        Icon::ChevronDown
+                                    };
                                     if icon_button_sized(
                                         ui,
                                         theme,
-                                        chevron,
+                                        chevron_icon,
                                         if ch.collapsed {
                                             "Expand channel"
                                         } else {
@@ -290,15 +310,20 @@ pub fn render(
                                         toggle_collapse = Some(ch.id);
                                     }
 
-                                    let prefix = if ch.locked || ch.password_protected {
-                                        "🔒 "
+                                    let ch_icon = if ch.locked || ch.password_protected {
+                                        Icon::Lock
                                     } else {
-                                        "🔊 "
+                                        Icon::Speaker
                                     };
-                                    let ch_text = format!("{prefix}{}", ch.name);
+                                    inline_icon(
+                                        ui,
+                                        ch_icon,
+                                        14.0,
+                                        if is_mine { c.accent } else { c.text_dim },
+                                    );
                                     let resp = ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(&ch_text)
+                                            egui::RichText::new(&safe_ch_name)
                                                 .size(theme.typography.body)
                                                 .strong()
                                                 .color(if is_mine { c.accent } else { c.text }),
@@ -310,8 +335,7 @@ pub fn render(
                                             Role::TreeItem,
                                             true,
                                             format!(
-                                                "Voice channel {}, {} members",
-                                                ch.name,
+                                                "Voice channel {safe_ch_name}, {} members",
                                                 members_here.len()
                                             ),
                                         )
@@ -345,8 +369,9 @@ pub fn render(
                                 // Render connected voice members beneath channel
                                 if !ch.collapsed {
                                     for member in members_here {
+                                        let safe_nick = sanitize_display_text(&member.nickname);
                                         ui.horizontal(|ui| {
-                                            ui.add_space(f32::from(ch.depth) * 12.0 + 22.0);
+                                            ui.add_space(f32::from(depth) * 12.0 + 22.0);
                                             let (av_rect, _) = ui.allocate_exact_size(
                                                 vec2(26.0, 26.0),
                                                 Sense::hover(),
@@ -381,7 +406,7 @@ pub fn render(
                                                 c.text_dim
                                             };
                                             ui.label(
-                                                egui::RichText::new(&member.nickname)
+                                                egui::RichText::new(&safe_nick)
                                                     .size(theme.typography.sm)
                                                     .color(name_color),
                                             );
@@ -398,16 +423,18 @@ pub fn render(
                                                         );
                                                     }
                                                     if member.deafened {
-                                                        ui.label(
-                                                            egui::RichText::new("🔇")
-                                                                .size(theme.typography.xs)
-                                                                .color(c.danger),
+                                                        inline_icon(
+                                                            ui,
+                                                            Icon::HeadphonesOff,
+                                                            13.0,
+                                                            c.danger,
                                                         );
                                                     } else if member.muted {
-                                                        ui.label(
-                                                            egui::RichText::new("🎙×")
-                                                                .size(theme.typography.xs)
-                                                                .color(c.text_faint),
+                                                        inline_icon(
+                                                            ui,
+                                                            Icon::MicOff,
+                                                            13.0,
+                                                            c.text_faint,
                                                         );
                                                     }
                                                 },
@@ -432,13 +459,16 @@ pub fn render(
                                 {
                                     continue;
                                 }
-                                let selected = srv.center_mode != CenterViewMode::DirectMessages
-                                    && srv.active_channel_id == ch.id;
+                                let safe_ch_name = sanitize_display_text(&ch.name);
+                                let selected = !matches!(
+                                    srv.center_mode,
+                                    CenterViewMode::DirectMessages | CenterViewMode::Stage
+                                ) && srv.active_channel_id == ch.id;
                                 ui.horizontal(|ui| {
                                     ui.add_space(4.0);
                                     let row_resp = ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(format!("# {}", ch.name))
+                                            egui::RichText::new(format!("# {safe_ch_name}"))
                                                 .size(theme.typography.sm)
                                                 .color(if selected {
                                                     c.accent
@@ -455,7 +485,7 @@ pub fn render(
                                             Role::Tab,
                                             true,
                                             selected,
-                                            format!("Text channel {}", ch.name),
+                                            format!("Text channel {safe_ch_name}"),
                                         )
                                     });
                                     if row_resp.clicked() {
@@ -496,7 +526,10 @@ pub fn render(
                             }
                             if let Some(id) = select_channel {
                                 srv.active_channel_id = id;
-                                if srv.center_mode == CenterViewMode::DirectMessages {
+                                if matches!(
+                                    srv.center_mode,
+                                    CenterViewMode::DirectMessages | CenterViewMode::Stage
+                                ) {
                                     srv.center_mode = CenterViewMode::ChannelChat;
                                 }
                                 actions.push(UiAction::SelectChannel(id));
@@ -534,15 +567,25 @@ fn render_voice_dock(
                         call.ptt_active,
                         call.camera_on,
                         call.screen_sharing,
-                        call.label.clone(),
+                        sanitize_display_text(&call.label),
                     ),
-                    None => (false, false, false, false, false, false, "Voice disconnected".to_owned()),
+                    None => (
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        "Voice disconnected".to_owned(),
+                    ),
                 };
+
+            let safe_nick = sanitize_display_text(&srv.nickname);
 
             // Identity + status row
             ui.horizontal(|ui| {
                 let (av_rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                let initials = server_initial(&srv.nickname);
+                let initials = server_initial(&safe_nick);
                 paint_avatar(
                     ui,
                     theme,
@@ -554,7 +597,7 @@ fn render_voice_dock(
                 );
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new(&srv.nickname)
+                        egui::RichText::new(&safe_nick)
                             .size(theme.typography.body)
                             .strong()
                             .color(c.text),
@@ -573,7 +616,7 @@ fn render_voice_dock(
                     if icon_button_sized(
                         ui,
                         theme,
-                        "📊",
+                        Icon::Chart,
                         "Voice diagnostics",
                         vec2(26.0, 26.0),
                         false,
@@ -588,13 +631,16 @@ fn render_voice_dock(
 
             ui.add_space(6.0);
 
-            // Push-to-talk hold button (visible text -> NO hover tooltip)
+            // Push-to-talk hold button (visible text -> NO hover tooltip).
+            // Disabled when not connected to voice; tracks pointer-owned hold in egui temp
+            // memory so releasing the pointer outside the button always clears PTT without
+            // interfering with a keyboard-hotkey-owned PTT hold.
             let ptt_label = if ptt_active {
                 "TRANSMITTING (PTT)"
             } else {
                 "Hold to Talk"
             };
-            let ptt_resp = button(
+            let ptt_resp = hold_button_enabled(
                 ui,
                 theme,
                 ptt_label,
@@ -603,17 +649,32 @@ fn render_voice_dock(
                 } else {
                     ButtonVariant::Secondary
                 },
+                connected_voice,
             );
-            if ptt_resp.is_pointer_button_down_on() && !ptt_active {
-                if let Some(call) = srv.active_call.as_mut() {
-                    call.ptt_active = true;
+            let ptt_id = Id::unique(("ptt-pointer-owned", srv.tab_id.as_str()));
+            let pointer_owned = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(ptt_id).unwrap_or(false));
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+
+            if connected_voice && ptt_resp.is_pointer_button_down_on() {
+                if !pointer_owned {
+                    ui.ctx().data_mut(|d| d.insert_temp(ptt_id, true));
                 }
-                actions.push(UiAction::SetPttActive(true));
-            } else if !ptt_resp.is_pointer_button_down_on() && ptt_active && ptt_resp.clicked() {
-                if let Some(call) = srv.active_call.as_mut() {
+                if !ptt_active {
+                    if let Some(call) = srv.active_call.as_mut() {
+                        call.ptt_active = true;
+                    }
+                    actions.push(UiAction::SetPttActive(true));
+                }
+            } else if pointer_owned && (!primary_down || !connected_voice) {
+                ui.ctx().data_mut(|d| d.insert_temp(ptt_id, false));
+                if let Some(call) = srv.active_call.as_mut()
+                    && call.ptt_active
+                {
                     call.ptt_active = false;
+                    actions.push(UiAction::SetPttActive(false));
                 }
-                actions.push(UiAction::SetPttActive(false));
             }
 
             ui.add_space(6.0);
@@ -623,7 +684,7 @@ fn render_voice_dock(
                 if icon_button_sized(
                     ui,
                     theme,
-                    if mic_muted { "🎙×" } else { "🎙" },
+                    if mic_muted { Icon::MicOff } else { Icon::Mic },
                     if mic_muted {
                         "Unmute microphone"
                     } else {
@@ -644,7 +705,11 @@ fn render_voice_dock(
                 if icon_button_sized(
                     ui,
                     theme,
-                    if deafened { "🔇" } else { "🎧" },
+                    if deafened {
+                        Icon::HeadphonesOff
+                    } else {
+                        Icon::Headphones
+                    },
                     if deafened { "Undeafen" } else { "Deafen" },
                     vec2(38.0, 32.0),
                     deafened,
@@ -661,7 +726,7 @@ fn render_voice_dock(
                 if icon_button_sized(
                     ui,
                     theme,
-                    "📷",
+                    Icon::Camera,
                     if camera_on {
                         "Turn camera off"
                     } else {
@@ -682,7 +747,7 @@ fn render_voice_dock(
                 if icon_button_sized(
                     ui,
                     theme,
-                    "🖥",
+                    Icon::Screen,
                     if sharing {
                         "Stop screen sharing"
                     } else {
@@ -704,7 +769,7 @@ fn render_voice_dock(
                     && icon_button_sized(
                         ui,
                         theme,
-                        "✕",
+                        Icon::Disconnect,
                         "Disconnect voice",
                         vec2(38.0, 32.0),
                         false,

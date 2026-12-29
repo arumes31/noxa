@@ -3,20 +3,25 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportId, accesskit::Role, vec2};
-use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus};
+use egui::{
+    Color32, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId,
+    accesskit::Role, vec2,
+};
+use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus, validate_settings};
 use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
     AuditLogEntry, BanEntry, ButtonVariant, CenterViewMode, ChannelKind, ChannelTreeItem,
-    ChatMessageItem, ConfirmDialogState, ConnectionQuality, DeliveryReceipt, DialogState,
-    DmConversationItem, E2eeBadgeState, LinkPreviewCard, LinkPreviewKind, LinkedDeviceEntry,
-    MemberEntry, NoxaUiShell, PollItem, PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview,
-    RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit, ServerTabState,
-    SettingsTab, SoundCategory, SpeakingRingState, SpeechLocale, StageLayout, StreamQuality, Theme,
-    ThemeId, ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim,
-    UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry,
-    alternate_ease_in_out, build_font_definitions, button, find_sound_cue, find_speech_cue,
-    format_stream_stats, icon_button, parse_hex_color, server_initial,
+    ChatMessageItem, ComposerScope, ConfirmDialogState, ConnectionQuality, DeliveryReceipt,
+    DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkPreviewCard, LinkPreviewKind,
+    LinkedDeviceEntry, MAX_TOASTS, MemberEntry, NoxaUiShell, PollItem, PollOptionItem,
+    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE,
+    SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState,
+    SpeechLocale, StageLayout, StreamQuality, Theme, ThemeId, ToastSlideAnim, ToastTone,
+    TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase, VideoTileKind,
+    VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
+    build_font_definitions, button, css_filter_brightness_saturate, find_sound_cue,
+    find_speech_cue, format_stream_stats, icon_button, is_safe_http_url, paint_icon,
+    parse_hex_color, sanitize_display_text, search_input, server_initial,
 };
 
 fn raw_input_sized(width: f32, height: f32) -> RawInput {
@@ -766,7 +771,7 @@ fn tooltip_contract_icon_only_has_tooltip_and_text_button_has_none() {
     // Frame 1: locate both buttons
     let mut out = ctx.run_ui(raw_input_sized(400.0, 200.0), |ui| {
         egui::CentralPanel::default().show(ui, |ui| {
-            let ir = icon_button(ui, &theme, "×", "Close item", false, false);
+            let ir = icon_button(ui, &theme, Icon::Close, "Close item", false, false);
             icon_center = ir.rect.center();
             icon_id = ir.id;
             let tr = button(ui, &theme, "Save Changes", ButtonVariant::Primary);
@@ -783,7 +788,7 @@ fn tooltip_contract_icon_only_has_tooltip_and_text_button_has_none() {
         hover_icon.events.push(Event::PointerMoved(icon_center));
         let mut out = ctx.run_ui(hover_icon, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let r = icon_button(ui, &theme, "×", "Close item", false, false);
+                let r = icon_button(ui, &theme, Icon::Close, "Close item", false, false);
                 assert!(r.hovered());
                 let _ = button(ui, &theme, "Save Changes", ButtonVariant::Primary);
             });
@@ -802,7 +807,7 @@ fn tooltip_contract_icon_only_has_tooltip_and_text_button_has_none() {
         hover_text.events.push(Event::PointerMoved(text_center));
         let mut out = ctx.run_ui(hover_text, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = icon_button(ui, &theme, "×", "Close item", false, false);
+                let _ = icon_button(ui, &theme, Icon::Close, "Close item", false, false);
                 let r = button(ui, &theme, "Save Changes", ButtonVariant::Primary);
                 assert!(r.hovered());
             });
@@ -812,5 +817,1035 @@ fn tooltip_contract_icon_only_has_tooltip_and_text_button_has_none() {
     assert!(
         !egui::Tooltip::was_tooltip_open_last_frame(&ctx, text_id),
         "button with visible text MUST NOT show hover tooltip"
+    );
+}
+
+fn find_ak_node_rect(out: &egui::FullOutput, label: &str) -> Option<Rect> {
+    let ak = out.platform_output.accesskit_update.as_ref()?;
+    for (_, node) in &ak.nodes {
+        if (node.label() == Some(label) || node.value() == Some(label))
+            && let Some(b) = node.bounds()
+        {
+            return Some(Rect::from_min_max(
+                Pos2::new(b.x0 as f32, b.y0 as f32),
+                Pos2::new(b.x1 as f32, b.y1 as f32),
+            ));
+        }
+    }
+    None
+}
+
+fn click_at(
+    ctx: &egui::Context,
+    shell: &mut NoxaUiShell,
+    state: &mut UiState,
+    pos: Pos2,
+    size: (f32, f32),
+) -> (egui::FullOutput, Vec<UiAction>) {
+    let mut down = raw_input_sized(size.0, size.1);
+    down.events.push(Event::PointerMoved(pos));
+    down.events.push(Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, mut acts) = run_shell_frame(ctx, shell, state, down, 0.016);
+
+    let mut up = raw_input_sized(size.0, size.1);
+    up.events.push(Event::PointerMoved(pos));
+    up.events.push(Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (out, more) = run_shell_frame(ctx, shell, state, up, 0.016);
+    acts.extend(more);
+    (out, acts)
+}
+
+#[test]
+fn modal_backdrop_click_keeps_dialog_above_scrim_and_blocks_background_keyboard() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+
+    // Frame 1: focus the background chat composer.
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let composer_rect = find_ak_node_rect(&out, "Message composer").expect("composer rect");
+    click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        composer_rect.center(),
+        (1280.0, 800.0),
+    );
+
+    // Open About modal while composer was focused.
+    state.dialog = DialogState::About;
+    run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+
+    // Typing + Enter while modal is open MUST NOT reach the background chat composer.
+    let mut type_raw = raw_input_sized(1280.0, 800.0);
+    type_raw.events.push(Event::Text("leaked".to_owned()));
+    type_raw.events.push(Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, acts) = run_shell_frame(&ctx, &mut shell, &mut state, type_raw, 0.016);
+    assert!(
+        state.active_server().unwrap().composer_text.is_empty(),
+        "background composer received text behind modal"
+    );
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SendMessage { .. })),
+        "background composer submitted behind modal"
+    );
+
+    // Click outside the modal on the backdrop scrim, then click the modal's Close dialog icon.
+    let (after_backdrop, _) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        Pos2::new(10.0, 790.0),
+        (1280.0, 800.0),
+    );
+    assert_eq!(state.dialog, DialogState::About);
+    let close_rect =
+        find_ak_node_rect(&after_backdrop, "Close dialog").expect("modal close icon rect");
+    let (_, close_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        close_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert_eq!(
+        state.dialog,
+        DialogState::None,
+        "modal close button must still receive clicks after clicking backdrop"
+    );
+    assert!(close_acts.contains(&UiAction::CloseDialog));
+}
+
+#[test]
+fn vector_icons_render_every_variant_without_glyph_fallbacks() {
+    let ctx = egui::Context::default();
+    noxa_ui::install_fonts(&ctx);
+    for &icon in Icon::ALL {
+        let mut out = ctx.run_ui(raw_input_sized(64.0, 64.0), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let rect = Rect::from_min_size(Pos2::new(8.0, 8.0), vec2(24.0, 24.0));
+                paint_icon(ui, icon, rect, Color32::WHITE);
+            });
+        });
+        out.textures_delta.clear();
+        assert!(
+            !out.shapes.is_empty(),
+            "vector icon {icon:?} produced no painted shapes"
+        );
+    }
+}
+
+#[test]
+fn dm_send_requires_selected_conversation_and_forces_direct_scope() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+
+    // Enter DM mode with NO active DM conversation while composer_scope was Server.
+    {
+        let srv = state.active_server_mut().unwrap();
+        srv.center_mode = CenterViewMode::DirectMessages;
+        srv.active_dm_id = None;
+        srv.composer_scope = ComposerScope::Server;
+        srv.composer_text = "secret dm".to_owned();
+    }
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let send_rect = find_ak_node_rect(&out, "Send").expect("Send button");
+    let (_, acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        send_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SendMessage { .. })),
+        "DM submission must be blocked when no DM conversation is selected"
+    );
+
+    // Select a valid DM conversation while composer_scope is still Server -> MUST send as Direct.
+    state.active_server_mut().unwrap().active_dm_id = Some("dm-bob".to_owned());
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let send_rect = find_ak_node_rect(&out, "Send").expect("Send button");
+    let (_, acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        send_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert!(
+        acts.iter().any(|a| matches!(
+            a,
+            UiAction::SendMessage {
+                channel_id: 0,
+                dm_id: Some(dm),
+                scope: ComposerScope::Direct,
+                text,
+                ..
+            } if dm == "dm-bob" && text == "secret dm"
+        )),
+        "expected Direct DM SendMessage, got {acts:?}"
+    );
+}
+
+#[test]
+fn variable_height_chat_virtualization_renders_tall_message_and_large_history() {
+    let ctx = egui::Context::default();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(300);
+    // Make message #0 very tall (many wrapped lines + attachment + poll + link preview).
+    state.active_server_mut().unwrap().messages[0].text = (0..40)
+        .map(|i| format!("Tall line {i} with extra wrapped content"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for _ in 0..3 {
+        let (out, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut state,
+            raw_input_sized(1280.0, 800.0),
+            0.016,
+        );
+        assert!(!out.shapes.is_empty());
+    }
+}
+
+#[test]
+fn vad_threshold_stays_on_1_to_100_percentage_scale_and_validates() {
+    let ctx = egui::Context::default();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::AudioVoice;
+    assert_eq!(state.settings_draft.settings.vad_threshold, 50.0);
+
+    run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    assert!(
+        (state.settings_draft.settings.vad_threshold - 50.0).abs() < 1e-6,
+        "rendering AudioVoice tab must not clamp vad_threshold from 50.0 to 1.0 (got {})",
+        state.settings_draft.settings.vad_threshold
+    );
+    assert!(validate_settings(&state.settings_draft.settings).is_ok());
+}
+
+#[test]
+fn ptt_hold_disabled_without_voice_and_releases_when_pointer_drifts_outside() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+
+    // 1. Without active voice call, pressing Hold to Talk must not activate PTT.
+    state.active_server_mut().unwrap().active_call = None;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let ptt_rect = find_ak_node_rect(&out, "Hold to Talk").expect("PTT button");
+    let (_, acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        ptt_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert!(!acts.contains(&UiAction::SetPttActive(true)));
+
+    // 2. With active voice call, press on button, drift outside, then release -> emits SetPttActive(false).
+    state = sample_workspace_state(1);
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let ptt_rect = find_ak_node_rect(&out, "Hold to Talk").expect("PTT button");
+    let mut press = raw_input_sized(1280.0, 800.0);
+    press.events.push(Event::PointerMoved(ptt_rect.center()));
+    press.events.push(Event::PointerButton {
+        pos: ptt_rect.center(),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, down_acts) = run_shell_frame(&ctx, &mut shell, &mut state, press, 0.016);
+    assert!(down_acts.contains(&UiAction::SetPttActive(true)));
+    assert!(
+        state
+            .active_server()
+            .unwrap()
+            .active_call
+            .as_ref()
+            .unwrap()
+            .ptt_active
+    );
+
+    // Release far outside the button rect
+    let outside = Pos2::new(950.0, 120.0);
+    let mut release = raw_input_sized(1280.0, 800.0);
+    release.events.push(Event::PointerMoved(outside));
+    release.events.push(Event::PointerButton {
+        pos: outside,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, up_acts) = run_shell_frame(&ctx, &mut shell, &mut state, release, 0.016);
+    assert!(
+        up_acts.contains(&UiAction::SetPttActive(false)),
+        "PTT must release when mouse button is released outside button rect"
+    );
+    assert!(
+        !state
+            .active_server()
+            .unwrap()
+            .active_call
+            .as_ref()
+            .unwrap()
+            .ptt_active
+    );
+
+    // 3. Keyboard-owned PTT (not pressed via pointer) must remain active across idle frames.
+    state
+        .active_server_mut()
+        .unwrap()
+        .active_call
+        .as_mut()
+        .unwrap()
+        .ptt_active = true;
+    let (_, idle_acts) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    assert!(!idle_acts.contains(&UiAction::SetPttActive(false)));
+    assert!(
+        state
+            .active_server()
+            .unwrap()
+            .active_call
+            .as_ref()
+            .unwrap()
+            .ptt_active
+    );
+}
+
+#[test]
+fn stage_back_to_chat_and_sidebar_channel_click_exit_stage() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.active_server_mut().unwrap().center_mode = CenterViewMode::Stage;
+
+    // 1. Stage header "Back to Chat" exits Stage
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let back_rect = find_ak_node_rect(&out, "Back to Chat").expect("Back to Chat button");
+    click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        back_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert_eq!(
+        state.active_server().unwrap().center_mode,
+        CenterViewMode::ChannelChat
+    );
+
+    // 2. Sidebar text channel click from Stage exits Stage
+    state.active_server_mut().unwrap().center_mode = CenterViewMode::Stage;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let ch_rect =
+        find_ak_node_rect(&out, "Text channel deployments").expect("deployments text channel");
+    click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        ch_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert_eq!(
+        state.active_server().unwrap().center_mode,
+        CenterViewMode::ChannelChat
+    );
+    assert_eq!(state.active_server().unwrap().active_channel_id, 2);
+}
+
+#[test]
+fn tofu_mismatch_puts_abort_first_suppresses_shortcuts_and_bookmark_clears_password() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = UiState::default();
+    state.login.tofu_prompt = Some(TofuPrompt {
+        server_addr: "voice.example.org:9443".to_owned(),
+        fingerprint: String::new(),
+        previous_fingerprint: Some("SHA256:old".to_owned()),
+        trust_status: TrustStatus::Mismatch,
+    });
+
+    // Ctrl+K and Ctrl+, must be suppressed during TOFU gate
+    let mut shortcut = raw_input_sized(1280.0, 800.0);
+    shortcut.events.push(Event::Key {
+        key: Key::K,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    });
+    let (out, acts) = run_shell_frame(&ctx, &mut shell, &mut state, shortcut, 0.016);
+    assert_eq!(state.dialog, DialogState::None);
+    assert!(!acts.contains(&UiAction::OpenQuickSwitcher));
+    assert!(
+        find_ak_node_rect(&out, "Admin").is_none(),
+        "Admin menu must be hidden while login/TOFU gate is active"
+    );
+
+    let abort_rect = find_ak_node_rect(&out, "Abort Connection").expect("Abort Connection button");
+    let replace_rect = find_ak_node_rect(&out, "Replace Pinned Certificate")
+        .expect("Replace Pinned Certificate button");
+    assert!(
+        abort_rect.left() < replace_rect.left(),
+        "Abort Connection must appear before Replace Pinned Certificate on mismatch"
+    );
+
+    // Clicking disabled Replace button with empty fingerprint must NOT emit TofuAccept
+    let (_, accept_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        replace_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert!(
+        !accept_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::TofuAccept { .. }))
+    );
+
+    // Selecting a different bookmark clears the previous server's password
+    state.login.tofu_prompt = None;
+    state.login.addr = "server-a.example:9443".to_owned();
+    state.login.password = "server-a-secret".to_owned();
+    state.login.bookmarks.push(Bookmark {
+        name: "Server B".to_owned(),
+        addr: "server-b.example:9443".to_owned(),
+        nickname: "Alice".to_owned(),
+        ..Default::default()
+    });
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let bm_rect =
+        find_ak_node_rect(&out, "Server B  -  server-b.example:9443").expect("bookmark button");
+    click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        bm_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert_eq!(state.login.addr, "server-b.example:9443");
+    assert!(
+        state.login.password.is_empty(),
+        "switching to a different server must clear previous password"
+    );
+}
+
+#[test]
+fn link_preview_blocks_unsafe_schemes_and_allows_https() {
+    assert!(is_safe_http_url("https://example.org/watch?v=1"));
+    assert!(is_safe_http_url("HTTP://localhost:8080/ok"));
+    assert!(is_safe_http_url("https://[::1]:8443/path"));
+    assert!(!is_safe_http_url("javascript:alert(1)"));
+    assert!(!is_safe_http_url("file:///C:/Windows/System32/calc.exe"));
+    assert!(!is_safe_http_url(
+        "data:text/html,<script>alert(1)</script>"
+    ));
+    assert!(!is_safe_http_url("https:///no-host"));
+    assert!(!is_safe_http_url("https://user@phish.example/"));
+    assert!(!is_safe_http_url("https://example.org/bad\nline"));
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    state.active_server_mut().unwrap().messages[0]
+        .link_preview
+        .as_mut()
+        .unwrap()
+        .url = "javascript:alert(1)".to_owned();
+
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&out, "Open Link").is_none(),
+        "unsafe link preview must not render an active Open Link button"
+    );
+    assert!(
+        find_ak_node_rect(&out, "Unsafe link blocked").is_some(),
+        "unsafe link preview must show blocked indicator"
+    );
+}
+
+#[test]
+fn password_is_redacted_in_debug_and_skipped_in_serde() {
+    let mut state = UiState::default();
+    state.login.password = "super-secret-pass-99".to_owned();
+
+    let dbg_login = format!("{:?}", state.login);
+    assert!(dbg_login.contains("[REDACTED]"));
+    assert!(!dbg_login.contains("super-secret-pass-99"));
+
+    // Verify `#[serde(skip)]` on `LoginFormState::password` without adding dev-dependencies.
+    struct FieldCollector {
+        keys: Vec<&'static str>,
+        strings: Vec<String>,
+    }
+    #[derive(Debug)]
+    struct DummyErr;
+    impl std::fmt::Display for DummyErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("dummy")
+        }
+    }
+    impl std::error::Error for DummyErr {}
+    impl serde::ser::Error for DummyErr {
+        fn custom<T: std::fmt::Display>(_msg: T) -> Self {
+            Self
+        }
+    }
+    struct NoopSeq<'a>(&'a mut FieldCollector);
+    impl serde::ser::SerializeSeq for NoopSeq<'_> {
+        type Ok = ();
+        type Error = DummyErr;
+        fn serialize_element<T: ?Sized + serde::Serialize>(
+            &mut self,
+            v: &T,
+        ) -> Result<(), DummyErr> {
+            v.serialize(&mut *self.0)
+        }
+        fn end(self) -> Result<(), DummyErr> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeTuple for NoopSeq<'_> {
+        type Ok = ();
+        type Error = DummyErr;
+        fn serialize_element<T: ?Sized + serde::Serialize>(
+            &mut self,
+            v: &T,
+        ) -> Result<(), DummyErr> {
+            v.serialize(&mut *self.0)
+        }
+        fn end(self) -> Result<(), DummyErr> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeTupleStruct for NoopSeq<'_> {
+        type Ok = ();
+        type Error = DummyErr;
+        fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, v: &T) -> Result<(), DummyErr> {
+            v.serialize(&mut *self.0)
+        }
+        fn end(self) -> Result<(), DummyErr> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeTupleVariant for NoopSeq<'_> {
+        type Ok = ();
+        type Error = DummyErr;
+        fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, v: &T) -> Result<(), DummyErr> {
+            v.serialize(&mut *self.0)
+        }
+        fn end(self) -> Result<(), DummyErr> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeMap for NoopSeq<'_> {
+        type Ok = ();
+        type Error = DummyErr;
+        fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, k: &T) -> Result<(), DummyErr> {
+            k.serialize(&mut *self.0)
+        }
+        fn serialize_value<T: ?Sized + serde::Serialize>(&mut self, v: &T) -> Result<(), DummyErr> {
+            v.serialize(&mut *self.0)
+        }
+        fn end(self) -> Result<(), DummyErr> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeStruct for NoopSeq<'_> {
+        type Ok = ();
+        type Error = DummyErr;
+        fn serialize_field<T: ?Sized + serde::Serialize>(
+            &mut self,
+            key: &'static str,
+            v: &T,
+        ) -> Result<(), DummyErr> {
+            self.0.keys.push(key);
+            v.serialize(&mut *self.0)
+        }
+        fn end(self) -> Result<(), DummyErr> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeStructVariant for NoopSeq<'_> {
+        type Ok = ();
+        type Error = DummyErr;
+        fn serialize_field<T: ?Sized + serde::Serialize>(
+            &mut self,
+            key: &'static str,
+            v: &T,
+        ) -> Result<(), DummyErr> {
+            self.0.keys.push(key);
+            v.serialize(&mut *self.0)
+        }
+        fn end(self) -> Result<(), DummyErr> {
+            Ok(())
+        }
+    }
+    impl<'a> serde::Serializer for &'a mut FieldCollector {
+        type Ok = ();
+        type Error = DummyErr;
+        type SerializeSeq = NoopSeq<'a>;
+        type SerializeTuple = NoopSeq<'a>;
+        type SerializeTupleStruct = NoopSeq<'a>;
+        type SerializeTupleVariant = NoopSeq<'a>;
+        type SerializeMap = NoopSeq<'a>;
+        type SerializeStruct = NoopSeq<'a>;
+        type SerializeStructVariant = NoopSeq<'a>;
+
+        fn serialize_bool(self, _: bool) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_i8(self, _: i8) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_i16(self, _: i16) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_i32(self, _: i32) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_i64(self, _: i64) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_u8(self, _: u8) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_u16(self, _: u16) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_u32(self, _: u32) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_u64(self, _: u64) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_f32(self, _: f32) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_f64(self, _: f64) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_char(self, _: char) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_str(self, v: &str) -> Result<(), DummyErr> {
+            self.strings.push(v.to_owned());
+            Ok(())
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_none(self) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_some<T: ?Sized + serde::Serialize>(self, v: &T) -> Result<(), DummyErr> {
+            v.serialize(self)
+        }
+        fn serialize_unit(self) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<(), DummyErr> {
+            Ok(())
+        }
+        fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+            self,
+            _: &'static str,
+            v: &T,
+        ) -> Result<(), DummyErr> {
+            v.serialize(self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            v: &T,
+        ) -> Result<(), DummyErr> {
+            v.serialize(self)
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, DummyErr> {
+            Ok(NoopSeq(self))
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, DummyErr> {
+            Ok(NoopSeq(self))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, DummyErr> {
+            Ok(NoopSeq(self))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, DummyErr> {
+            Ok(NoopSeq(self))
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, DummyErr> {
+            Ok(NoopSeq(self))
+        }
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStruct, DummyErr> {
+            Ok(NoopSeq(self))
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, DummyErr> {
+            Ok(NoopSeq(self))
+        }
+    }
+
+    let mut collector = FieldCollector {
+        keys: Vec::new(),
+        strings: Vec::new(),
+    };
+    serde::Serialize::serialize(&state.login, &mut collector).expect("serialize login state");
+    assert!(
+        !collector.keys.contains(&"password"),
+        "LoginFormState::password must be skipped during serialization"
+    );
+    assert!(
+        !collector
+            .strings
+            .iter()
+            .any(|s| s.contains("super-secret-pass-99")),
+        "password value must not appear in serialized LoginFormState"
+    );
+
+    let act = UiAction::ConnectSubmit {
+        addr: "voice.example:9443".to_owned(),
+        nickname: "Alice".to_owned(),
+        display_name: String::new(),
+        password: "super-secret-pass-99".to_owned(),
+        remember_password: false,
+        guest_mode: false,
+    };
+    let dbg_act = format!("{act:?}");
+    assert!(dbg_act.contains("[REDACTED]"));
+    assert!(!dbg_act.contains("super-secret-pass-99"));
+}
+
+#[test]
+fn settings_cancel_and_escape_revert_changes_and_escape_on_confirm_emits_false() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+
+    // Open Settings and make uncommitted changes
+    state.settings_draft.begin_edit();
+    state.dialog = DialogState::Settings;
+    state.settings_draft.settings.display_name = "TempName".to_owned();
+    state.settings_draft.settings.reduce_motion = true;
+    state.settings_draft.settings.speech_language = "de".to_owned();
+    state.settings_draft.speech_locale = SpeechLocale::De;
+
+    // Run 2 frames so egui::Modal completes its initial centering sizing pass.
+    run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let cancel_rect = find_ak_node_rect(&out, "Cancel").expect("Settings Cancel button");
+    click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        cancel_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert_eq!(state.dialog, DialogState::None);
+    assert!(state.settings_draft.settings.display_name.is_empty());
+    assert!(!state.settings_draft.settings.reduce_motion);
+    assert_eq!(state.settings_draft.speech_locale, SpeechLocale::En);
+
+    // Escape on Confirm dialog must emit ConfirmDialogResult { confirmed: false }
+    state.dialog = DialogState::Confirm(ConfirmDialogState {
+        id: "confirm-kick".to_owned(),
+        title: "Kick".to_owned(),
+        body: "Kick user?".to_owned(),
+        confirm_label: "Kick".to_owned(),
+        danger: true,
+    });
+    let mut esc = raw_input_sized(1280.0, 800.0);
+    esc.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, acts) = run_shell_frame(&ctx, &mut shell, &mut state, esc, 0.016);
+    assert_eq!(state.dialog, DialogState::None);
+    assert!(acts.contains(&UiAction::ConfirmDialogResult {
+        id: "confirm-kick".to_owned(),
+        confirmed: false,
+    }));
+}
+
+#[test]
+fn top_bar_with_eight_long_server_tabs_keeps_window_controls_in_viewport() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+
+    for i in 2..=8 {
+        state.servers.push(ServerTabState {
+            tab_id: format!("srv-{i}"),
+            label: format!("Very Long Organization Voice Server Name #{i}"),
+            connected: true,
+            ..Default::default()
+        });
+    }
+
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    for control in ["Minimize window", "Maximize window", "Close window"] {
+        let rect = find_ak_node_rect(&out, control)
+            .unwrap_or_else(|| panic!("missing window control: {control}"));
+        assert!(
+            rect.left() >= 0.0 && rect.right() <= 1280.5,
+            "window control `{control}` pushed outside 1280px viewport: {rect:?}"
+        );
+    }
+}
+
+#[test]
+fn misc_fixes_clock_filter_sanitize_toast_cap_and_search_clear() {
+    // 1. AnimationClock records exactly 30 paced ticks per second
+    let mut clock = AnimationClock::new(false);
+    assert!(clock.advance(1.0));
+    assert_eq!(clock.paced_tick_count(), 30);
+
+    // 2. css_filter_brightness_saturate preserves translucent colors at (1.0, 1.0)
+    let translucent = Color32::from_rgba_unmultiplied(200, 100, 50, 128);
+    assert_eq!(
+        css_filter_brightness_saturate(translucent, 1.0, 1.0),
+        translucent
+    );
+
+    // 3. sanitize_display_text strips C0, C1, and BiDi override characters
+    assert_eq!(
+        sanitize_display_text("safe\u{202E}txt.exe\x07\u{0085}"),
+        "safetxt.exe"
+    );
+
+    // 4. Toast queue is bounded to MAX_TOASTS (8)
+    let mut state = sample_workspace_state(1);
+    for id in 2..=20 {
+        state.push_toast(id, "T", "Body", ToastTone::Info);
+    }
+    assert_eq!(state.toasts.len(), MAX_TOASTS);
+
+    // 5. Reduced motion still schedules toast expiration repaint
+    let ctx = egui::Context::default();
+    let mut shell = NoxaUiShell::default();
+    state.settings_draft.settings.reduce_motion = true;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    let repaint_after = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+    assert!(
+        repaint_after.as_secs_f32() <= 5.0,
+        "reduced motion must still schedule repaint for active toast expiration (got {repaint_after:?})"
+    );
+
+    // 6. search_input marks response changed when Clear icon is clicked
+    let sctx = egui::Context::default();
+    sctx.enable_accesskit();
+    noxa_ui::install_fonts(&sctx);
+    let theme = Theme::default();
+    let mut query = "hello".to_owned();
+    let mut out = sctx.run_ui(raw_input_sized(400.0, 100.0), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            search_input(ui, &theme, "s-test", &mut query, "Search", "Search");
+        });
+    });
+    out.textures_delta.clear();
+    let clear_rect = find_ak_node_rect(&out, "Clear search").expect("Clear search icon button");
+    let mut down = raw_input_sized(400.0, 100.0);
+    down.events.push(Event::PointerMoved(clear_rect.center()));
+    down.events.push(Event::PointerButton {
+        pos: clear_rect.center(),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    let mut changed_on_clear = false;
+    let _ = sctx.run_ui(down, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let r = search_input(ui, &theme, "s-test", &mut query, "Search", "Search");
+            changed_on_clear |= r.changed();
+        });
+    });
+    let mut up = raw_input_sized(400.0, 100.0);
+    up.events.push(Event::PointerMoved(clear_rect.center()));
+    up.events.push(Event::PointerButton {
+        pos: clear_rect.center(),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = sctx.run_ui(up, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let r = search_input(ui, &theme, "s-test", &mut query, "Search", "Search");
+            changed_on_clear |= r.changed();
+        });
+    });
+    assert!(query.is_empty());
+    assert!(
+        changed_on_clear,
+        "clearing search_input must call mark_changed()"
     );
 }

@@ -4,7 +4,7 @@
 //! `speaking-avatar.css`, `style.css`, and `updater.css`, with full reduced-motion
 //! compliance (ADR-005).
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use egui::Color32;
 
@@ -14,10 +14,16 @@ pub const ANIMATION_FPS: f32 = 30.0;
 /// Nominal milliseconds per paced ambient frame (`1000 / 30`).
 pub const ANIMATION_FRAME_MS: f32 = 1000.0 / ANIMATION_FPS;
 
+/// Nominal seconds per paced ambient frame (`1.0 / 30.0`), used for tick accumulation.
+pub const ANIMATION_FRAME_SECS: f64 = 1.0 / (ANIMATION_FPS as f64);
+
 /// Timer jitter slack in milliseconds (`animation-clock.js`).
 pub const ANIMATION_FRAME_SLACK_MS: f32 = 4.0;
 
-/// Effective paced frame interval in seconds (`(33.33 - 4.0) / 1000`).
+/// Effective wake-up scheduling interval in seconds (`(33.33 - 4.0) / 1000`).
+///
+/// Used only when scheduling the next wake-up timer (`request_repaint_after`)
+/// so OS timer jitter does not drop a valid frame, without inflating tick cadence.
 pub const PACED_FRAME_INTERVAL_SECS: f64 =
     ((ANIMATION_FRAME_MS - ANIMATION_FRAME_SLACK_MS) / 1000.0) as f64;
 
@@ -107,7 +113,7 @@ impl AnimationClock {
     /// Advance the clock by `dt_secs` (clamped to `[0.0, 1.0]` to guard against
     /// NaN, negative values, or system sleep spikes).
     ///
-    /// Returns `true` when a 30 FPS paced ambient tick occurred.
+    /// Returns `true` when one or more 30 FPS paced ambient ticks elapsed.
     pub fn advance(&mut self, dt_secs: f32) -> bool {
         let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
             f64::from(dt_secs.min(1.0))
@@ -118,10 +124,12 @@ impl AnimationClock {
         self.elapsed_secs += dt;
         self.paced_accumulator_secs += dt;
 
-        if self.paced_accumulator_secs >= PACED_FRAME_INTERVAL_SECS {
-            let ticks = (self.paced_accumulator_secs / PACED_FRAME_INTERVAL_SECS).floor() as u64;
+        // Guard against floating-point representation error on exact multiples like `1.0 / 30.0`.
+        const EPS: f64 = 1e-9;
+        if self.paced_accumulator_secs + EPS >= ANIMATION_FRAME_SECS {
+            let ticks = ((self.paced_accumulator_secs + EPS) / ANIMATION_FRAME_SECS).floor() as u64;
             self.paced_tick_count = self.paced_tick_count.saturating_add(ticks.max(1));
-            self.paced_accumulator_secs %= PACED_FRAME_INTERVAL_SECS;
+            self.paced_accumulator_secs = 0.0;
             true
         } else {
             false
@@ -148,22 +156,31 @@ impl AnimationClock {
     }
 }
 
-/// Evaluate CSS `cubic-bezier(0.42, 0.0, 0.58, 1.0)` (`ease-in-out`) for `x` in `0.0..=1.0`.
-pub fn cubic_bezier_ease_in_out(x: f64) -> f32 {
-    let x = x.clamp(0.0, 1.0);
+/// Evaluate CSS `cubic-bezier(p1x, p1y, p2x, p2y)` for `x` in `0.0..=1.0`.
+pub fn cubic_bezier(p1x: f64, p1y: f64, p2x: f64, p2y: f64, x: f64) -> f32 {
+    let x = if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let bez = |p1: f64, p2: f64, u: f64| {
         3.0 * p1 * u * (1.0 - u).powi(2) + 3.0 * p2 * u * u * (1.0 - u) + u.powi(3)
     };
     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
     for _ in 0..24 {
         let mid = 0.5 * (lo + hi);
-        if bez(0.42, 0.58, mid) < x {
+        if bez(p1x, p2x, mid) < x {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    bez(0.0, 1.0, 0.5 * (lo + hi)) as f32
+    bez(p1y, p2y, 0.5 * (lo + hi)) as f32
+}
+
+/// Evaluate CSS `cubic-bezier(0.42, 0.0, 0.58, 1.0)` (`ease-in-out`) for `x` in `0.0..=1.0`.
+pub fn cubic_bezier_ease_in_out(x: f64) -> f32 {
+    cubic_bezier(0.42, 0.0, 0.58, 1.0, x)
 }
 
 /// CSS `animation-direction: alternate` with `ease-in-out`: `0 -> 1 -> 0`, one way per `period_secs`.
@@ -176,12 +193,23 @@ pub fn alternate_ease_in_out(elapsed_secs: f64, period_secs: f64) -> f32 {
     cubic_bezier_ease_in_out(x)
 }
 
-/// Apply CSS `filter: brightness(b) saturate(s)` to an sRGB color.
+/// Apply CSS `filter: brightness(b) saturate(s)` to an sRGB color (unmultiplying alpha first).
 pub fn css_filter_brightness_saturate(col: Color32, brightness: f32, saturate: f32) -> Color32 {
-    let [r, g, b] = [col.r(), col.g(), col.b()].map(|v| f32::from(v) * brightness);
+    let [ur, ug, ub, ua] = col.to_srgba_unmultiplied();
+    let brightness = if brightness.is_finite() {
+        brightness.max(0.0)
+    } else {
+        1.0
+    };
+    let saturate = if saturate.is_finite() {
+        saturate.max(0.0)
+    } else {
+        1.0
+    };
+    let [r, g, b] = [ur, ug, ub].map(|v| f32::from(v) * brightness);
     let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    let channel = |v: f32| (luma + (v - luma) * saturate).clamp(0.0, 255.0) as u8;
-    Color32::from_rgba_unmultiplied(channel(r), channel(g), channel(b), col.a())
+    let channel = |v: f32| (luma + (v - luma) * saturate).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(channel(r), channel(g), channel(b), ua)
 }
 
 /// Evaluated state of the speaking avatar light and plasma halo (`speaking-avatar.js` / `.css`).
@@ -202,15 +230,20 @@ pub struct SpeakingRingState {
 impl SpeakingRingState {
     /// Evaluate the speaking ring at `elapsed_secs`.
     pub fn evaluate(elapsed_secs: f64, reduce_motion: bool) -> Self {
+        let elapsed = if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
+            elapsed_secs
+        } else {
+            0.0
+        };
         let light_phase = if reduce_motion {
             0.5
         } else {
-            alternate_ease_in_out(elapsed_secs, SPEAKING_LIGHT_PERIOD_SECS)
+            alternate_ease_in_out(elapsed, SPEAKING_LIGHT_PERIOD_SECS)
         };
         let plasma_time = if reduce_motion {
             SPEAKING_PLASMA_REDUCED_PHASE
         } else {
-            elapsed_secs * SPEAKING_PLASMA_SPEED
+            elapsed * SPEAKING_PLASMA_SPEED
         };
         Self {
             light_phase,
@@ -246,11 +279,56 @@ impl SpeakingRingState {
         steps: usize,
     ) -> Vec<egui::Pos2> {
         let steps = steps.max(8);
-        let scale = avatar_radius / 13.0;
+        let safe_r = if avatar_radius.is_finite() && avatar_radius > 0.0 {
+            avatar_radius
+        } else {
+            13.0
+        };
+        let scale = safe_r / 13.0;
         (0..=steps)
             .map(|i| {
                 let angle = (i as f64 / steps as f64) * TAU;
                 let dist = self.plasma_radius(angle) * scale;
+                egui::pos2(
+                    center.x + (angle.cos() as f32) * dist,
+                    center.y + (angle.sin() as f32) * dist,
+                )
+            })
+            .collect()
+    }
+
+    /// Sample one of the 4 swaying side echo arcs (`side` in `0..2`, `echo` in `0..2`)
+    /// matching `speaking-avatar.js::drawPlasma`.
+    pub fn sample_echo_arc_points(
+        &self,
+        center: egui::Pos2,
+        avatar_radius: f32,
+        side: u8,
+        echo: u8,
+        steps: usize,
+    ) -> Vec<egui::Pos2> {
+        let steps = steps.max(8);
+        let safe_r = if avatar_radius.is_finite() && avatar_radius > 0.0 {
+            avatar_radius
+        } else {
+            13.0
+        };
+        let scale = safe_r / 13.0;
+        let t = self.plasma_time;
+        let side_f = f64::from(side.min(1));
+        let echo_f = f64::from(echo.min(1));
+        let sway = (1.0 + (t * 4.3 + side_f * PI + echo_f * 0.9).sin()) * 0.5;
+        let start = side_f * PI - 0.67;
+        let length = 1.34;
+        (0..=steps)
+            .map(|i| {
+                let angle = start + (i as f64 / steps as f64) * length;
+                let r = 18.5
+                    + echo_f * 1.8
+                    + 2.1 * sway
+                    + 0.45 * (9.0 * angle + t * 5.0 + echo_f).sin()
+                    + 0.2 * (13.0 * angle - t * 6.4).sin();
+                let dist = (r as f32) * scale;
                 egui::pos2(
                     center.x + (angle.cos() as f32) * dist,
                     center.y + (angle.sin() as f32) * dist,
@@ -294,7 +372,11 @@ pub struct UpdateCountdownAnim {
 impl UpdateCountdownAnim {
     /// Create a countdown timer starting at `total_secs`.
     pub fn new(total_secs: f32) -> Self {
-        let total = total_secs.max(0.0);
+        let total = if total_secs.is_finite() {
+            total_secs.max(0.0)
+        } else {
+            0.0
+        };
         Self {
             total_secs: total,
             remaining_secs: total,
@@ -309,14 +391,27 @@ impl UpdateCountdownAnim {
         } else {
             0.0
         };
-        self.bloom_elapsed_secs = (self.bloom_elapsed_secs + dt).min(UPDATE_BLOOM_SECS);
-        self.remaining_secs = (self.remaining_secs - dt).max(0.0);
+        let bloom = if self.bloom_elapsed_secs.is_finite() {
+            self.bloom_elapsed_secs
+        } else {
+            0.0
+        };
+        let rem = if self.remaining_secs.is_finite() {
+            self.remaining_secs
+        } else {
+            0.0
+        };
+        self.bloom_elapsed_secs = (bloom + dt).min(UPDATE_BLOOM_SECS);
+        self.remaining_secs = (rem - dt).max(0.0);
         self.remaining_secs <= 0.0
     }
 
     /// Remaining ratio in `[0.0, 1.0]`.
     pub fn remaining_fraction(&self) -> f32 {
-        if self.total_secs <= 0.0 {
+        if !self.total_secs.is_finite()
+            || self.total_secs <= 0.0
+            || !self.remaining_secs.is_finite()
+        {
             0.0
         } else {
             (self.remaining_secs / self.total_secs).clamp(0.0, 1.0)
@@ -324,12 +419,19 @@ impl UpdateCountdownAnim {
     }
 
     /// Download panel bloom opacity (`[0.0, 1.0]`, immediate `1.0` under reduced motion).
+    ///
+    /// Matches `updater.css` `cubic-bezier(0.2, 0.7, 0.2, 1.0)`.
     pub fn bloom_opacity(&self, reduce_motion: bool) -> f32 {
         if reduce_motion || UPDATE_BLOOM_SECS <= 0.0 {
             1.0
         } else {
-            let x = f64::from((self.bloom_elapsed_secs / UPDATE_BLOOM_SECS).clamp(0.0, 1.0));
-            cubic_bezier_ease_in_out(x)
+            let elapsed = if self.bloom_elapsed_secs.is_finite() {
+                self.bloom_elapsed_secs
+            } else {
+                0.0
+            };
+            let x = f64::from((elapsed / UPDATE_BLOOM_SECS).clamp(0.0, 1.0));
+            cubic_bezier(0.2, 0.7, 0.2, 1.0, x)
         }
     }
 }
@@ -350,8 +452,17 @@ impl ToastSlideAnim {
         dismissing: bool,
         reduce_motion: bool,
     ) -> Self {
-        let age = age_secs.max(0.0);
-        let duration = duration_secs.max(TOAST_ENTER_SECS + TOAST_EXIT_SECS);
+        let age = if age_secs.is_finite() {
+            age_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let dur_in = if duration_secs.is_finite() {
+            duration_secs
+        } else {
+            4.0
+        };
+        let duration = dur_in.max(TOAST_ENTER_SECS + TOAST_EXIT_SECS);
         let exit_start = (duration - TOAST_EXIT_SECS).max(0.0);
 
         if dismissing || age >= duration {

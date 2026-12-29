@@ -7,10 +7,13 @@
 use egui::{CornerRadius, ScrollArea, Sense, Stroke, Ui, accesskit::Role, vec2};
 
 use crate::animations::AnimationClock;
-use crate::model::{StageLayout, StreamQuality, UiAction, UiState, VideoTileKind, VideoTileState};
+use crate::model::{
+    CenterViewMode, StageLayout, StreamQuality, UiAction, UiState, VideoTileKind, VideoTileState,
+    sanitize_display_text,
+};
 use crate::theme::Theme;
 use crate::widgets::{
-    BadgeTone, ButtonVariant, badge_pill, button, icon_button_sized, named_region,
+    BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, named_region,
 };
 
 /// Render the active voice/video/screen-share & private-call stage.
@@ -36,6 +39,7 @@ pub fn render(
             if let Some(call) = srv.active_call.clone()
                 && call.incoming_ringing
             {
+                let safe_caller = sanitize_display_text(&call.label);
                 egui::Frame::NONE
                     .fill(c.accent_dim)
                     .stroke(c.accent_stroke())
@@ -50,8 +54,7 @@ pub fn render(
                             ui.painter().circle_filled(r.center(), 5.0, dot_color);
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Incoming private call from {}",
-                                    call.label
+                                    "Incoming private call from {safe_caller}"
                                 ))
                                 .size(theme.typography.md)
                                 .strong()
@@ -79,15 +82,20 @@ pub fn render(
                     });
             }
 
-            // Stage header bar (layout switcher, theater/fullscreen, E2EE safety badge)
+            // Stage header bar (Back to Chat, layout switcher, theater/fullscreen, E2EE safety badge)
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(16, 10))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        if button(ui, theme, "Back to Chat", ButtonVariant::Secondary).clicked() {
+                            srv.center_mode = CenterViewMode::ChannelChat;
+                        }
+
                         let heading = srv
                             .active_call
                             .as_ref()
-                            .map_or("Stage", |call| call.label.as_str());
+                            .map(|call| sanitize_display_text(&call.label))
+                            .unwrap_or_else(|| "Stage".to_owned());
                         ui.label(
                             egui::RichText::new(heading)
                                 .size(theme.typography.lg)
@@ -104,10 +112,11 @@ pub fn render(
                         if let Some(call) = &srv.active_call
                             && let Some(sn) = &call.safety_number
                         {
+                            let safe_sn = sanitize_display_text(sn);
                             let badge_text = if call.e2ee_verified {
-                                format!("E2EE Verified · {sn}")
+                                format!("E2EE Verified · {safe_sn}")
                             } else {
-                                format!("Safety # {sn}")
+                                format!("Safety # {safe_sn}")
                             };
                             badge_pill(
                                 ui,
@@ -188,136 +197,143 @@ pub fn render(
             let stage_h = (ui.available_height() - controls_h).max(160.0);
 
             ScrollArea::vertical()
-            .id_salt("stage-grid-scroll")
-            .max_height(stage_h)
-            .show(ui, |ui| {
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::same(16))
-                    .show(ui, |ui| {
-                        if srv.video_tiles.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(40.0);
-                                ui.label(
-                                    egui::RichText::new("No active video or screen shares.")
-                                        .size(theme.typography.md)
-                                        .color(c.text_dim),
-                                );
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Turn on your camera or start sharing your screen from the controls below.",
-                                    )
-                                    .size(theme.typography.sm)
-                                    .color(c.text_faint),
-                                );
-                            });
-                            return;
-                        }
+                .id_salt("stage-grid-scroll")
+                .max_height(stage_h)
+                .show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::same(16))
+                        .show(ui, |ui| {
+                            if srv.video_tiles.is_empty() {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(40.0);
+                                    ui.label(
+                                        egui::RichText::new("No active video or screen shares.")
+                                            .size(theme.typography.md)
+                                            .color(c.text_dim),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Turn on your camera or start sharing your screen from the controls below.",
+                                        )
+                                        .size(theme.typography.sm)
+                                        .color(c.text_faint),
+                                    );
+                                });
+                                return;
+                            }
 
-                        let cols = match srv.stage_layout {
-                            StageLayout::Stack | StageLayout::Theater => 1usize,
-                            StageLayout::Focus => 1usize,
-                            StageLayout::Grid => {
-                                if srv.video_tiles.len() <= 1 {
-                                    1
-                                } else if srv.video_tiles.len() <= 4 {
-                                    2
-                                } else {
-                                    3
+                            let available_w = ui.available_width().max(220.0);
+                            let gap = 12.0;
+                            let min_tile_w = 220.0;
+                            let max_fitting_cols =
+                                ((available_w + gap) / (min_tile_w + gap)).floor().max(1.0)
+                                    as usize;
+
+                            let desired_cols = match srv.stage_layout {
+                                StageLayout::Stack | StageLayout::Theater | StageLayout::Focus => {
+                                    1usize
+                                }
+                                StageLayout::Grid => {
+                                    if srv.video_tiles.len() <= 1 {
+                                        1
+                                    } else if srv.video_tiles.len() <= 4 {
+                                        2
+                                    } else {
+                                        3
+                                    }
+                                }
+                            };
+                            let cols = desired_cols.min(max_fitting_cols).max(1);
+                            let tile_w = ((available_w - gap * (cols.saturating_sub(1) as f32))
+                                / cols as f32)
+                                .clamp(160.0, available_w);
+
+                            let mut focus_tile_id = None;
+                            let mut quality_change = None;
+                            let mut audio_src = None;
+
+                            if srv.stage_layout == StageLayout::Focus {
+                                // Focused primary tile on top + filmstrip below
+                                let focused_idx = srv
+                                    .video_tiles
+                                    .iter()
+                                    .position(|t| t.focused)
+                                    .unwrap_or(0);
+                                if let Some(tile) = srv.video_tiles.get(focused_idx) {
+                                    render_video_tile(
+                                        ui,
+                                        theme,
+                                        tile,
+                                        available_w,
+                                        (available_w * 9.0 / 16.0).clamp(180.0, 360.0),
+                                        &mut focus_tile_id,
+                                        &mut quality_change,
+                                        &mut audio_src,
+                                    );
+                                }
+                                if srv.video_tiles.len() > 1 {
+                                    ui.add_space(10.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (i, tile) in srv.video_tiles.iter().enumerate() {
+                                            if i == focused_idx {
+                                                continue;
+                                            }
+                                            render_video_tile(
+                                                ui,
+                                                theme,
+                                                tile,
+                                                200.0_f32.min(available_w),
+                                                124.0,
+                                                &mut focus_tile_id,
+                                                &mut quality_change,
+                                                &mut audio_src,
+                                            );
+                                        }
+                                    });
+                                }
+                            } else {
+                                let tile_h = (tile_w * 9.0 / 16.0).clamp(150.0, 340.0);
+                                for row in srv.video_tiles.chunks(cols) {
+                                    ui.horizontal(|ui| {
+                                        for tile in row {
+                                            render_video_tile(
+                                                ui,
+                                                theme,
+                                                tile,
+                                                tile_w,
+                                                tile_h,
+                                                &mut focus_tile_id,
+                                                &mut quality_change,
+                                                &mut audio_src,
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(gap);
                                 }
                             }
-                        };
 
-                        let available_w = ui.available_width().max(260.0);
-                        let gap = 12.0;
-                        let tile_w = ((available_w - gap * (cols.saturating_sub(1) as f32))
-                            / cols as f32)
-                            .max(220.0);
-
-                        let mut focus_tile_id = None;
-                        let mut quality_change = None;
-                        let mut audio_src = None;
-
-                        if srv.stage_layout == StageLayout::Focus {
-                            // Focused primary tile on top + filmstrip below
-                            let focused_idx = srv
-                                .video_tiles
-                                .iter()
-                                .position(|t| t.focused)
-                                .unwrap_or(0);
-                            if let Some(tile) = srv.video_tiles.get(focused_idx) {
-                                render_video_tile(
-                                    ui,
-                                    theme,
-                                    tile,
-                                    available_w,
-                                    (available_w * 9.0 / 16.0).min(360.0),
-                                    &mut focus_tile_id,
-                                    &mut quality_change,
-                                    &mut audio_src,
-                                );
+                            if let Some(id) = focus_tile_id {
+                                for tile in &mut srv.video_tiles {
+                                    tile.focused = tile.id == id;
+                                }
+                                actions.push(UiAction::FocusVideoTile(id));
                             }
-                            if srv.video_tiles.len() > 1 {
-                                ui.add_space(10.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    for (i, tile) in srv.video_tiles.iter().enumerate() {
-                                        if i == focused_idx {
-                                            continue;
-                                        }
-                                        render_video_tile(
-                                            ui,
-                                            theme,
-                                            tile,
-                                            200.0,
-                                            120.0,
-                                            &mut focus_tile_id,
-                                            &mut quality_change,
-                                            &mut audio_src,
-                                        );
-                                    }
-                                });
+                            if let Some((tile_id, quality)) = quality_change {
+                                if let Some(tile) =
+                                    srv.video_tiles.iter_mut().find(|t| t.id == tile_id)
+                                {
+                                    tile.quality = quality;
+                                }
+                                actions.push(UiAction::SetVideoTileQuality { tile_id, quality });
                             }
-                        } else {
-                            let tile_h = (tile_w * 9.0 / 16.0).clamp(150.0, 340.0);
-                            for row in srv.video_tiles.chunks(cols) {
-                                ui.horizontal(|ui| {
-                                    for tile in row {
-                                        render_video_tile(
-                                            ui,
-                                            theme,
-                                            tile,
-                                            tile_w,
-                                            tile_h,
-                                            &mut focus_tile_id,
-                                            &mut quality_change,
-                                            &mut audio_src,
-                                        );
-                                    }
-                                });
-                                ui.add_space(gap);
+                            if let Some(id) = audio_src {
+                                for tile in &mut srv.video_tiles {
+                                    tile.audio_source = tile.id == id;
+                                }
+                                actions.push(UiAction::SelectStageAudioSource(id));
                             }
-                        }
-
-                        if let Some(id) = focus_tile_id {
-                            for tile in &mut srv.video_tiles {
-                                tile.focused = tile.id == id;
-                            }
-                            actions.push(UiAction::FocusVideoTile(id));
-                        }
-                        if let Some((tile_id, quality)) = quality_change {
-                            if let Some(tile) = srv.video_tiles.iter_mut().find(|t| t.id == tile_id)
-                            {
-                                tile.quality = quality;
-                            }
-                            actions.push(UiAction::SetVideoTileQuality { tile_id, quality });
-                        }
-                        if let Some(id) = audio_src {
-                            for tile in &mut srv.video_tiles {
-                                tile.audio_source = tile.id == id;
-                            }
-                            actions.push(UiAction::SelectStageAudioSource(id));
-                        }
-                    });
-            });
+                        });
+                });
 
             // Bottom call controls bar
             ui.separator();
@@ -343,14 +359,18 @@ fn render_video_tile(
     } else {
         c.border
     };
+    let safe_owner = sanitize_display_text(&tile.owner_name);
+    let inner_w = (width - 20.0).max(120.0);
+    let inner_h = (height - 20.0).max(96.0);
+
     egui::Frame::NONE
         .fill(c.bg_panel)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(theme.radius.lg))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            ui.set_min_size(vec2(width - 20.0, height - 20.0));
-            ui.set_max_size(vec2(width - 20.0, height - 20.0));
+            ui.set_min_size(vec2(inner_w, inner_h));
+            ui.set_max_size(vec2(inner_w, inner_h));
             ui.vertical(|ui| {
                 // Top row: LIVE badge + owner + quality selector
                 ui.horizontal(|ui| {
@@ -362,7 +382,7 @@ fn render_video_tile(
                         VideoTileKind::ScreenShare => "Screen",
                     };
                     badge_pill(ui, theme, kind_txt, BadgeTone::Neutral);
-                    ui.label(egui::RichText::new(&tile.owner_name).strong().color(c.text));
+                    ui.label(egui::RichText::new(&safe_owner).strong().color(c.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mut q = tile.quality;
                         egui::ComboBox::from_id_salt(("tile-quality", &tile.id))
@@ -379,28 +399,30 @@ fn render_video_tile(
                     });
                 });
 
-                ui.add_space(12.0);
-
-                // Video surface placeholder (live frame texture binds here in eframe host)
+                // Reserve bottom toolbar height (32px) BEFORE centered surface so
+                // Focus and Audio Source buttons always stay inside tile bounds.
+                let body_h = (ui.available_height() - 32.0).max(20.0);
                 let stats = tile.stats_summary();
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        egui::RichText::new(if stats.is_empty() {
-                            format!("{} stream active", tile.owner_name)
-                        } else {
-                            stats
-                        })
-                        .font(theme.typography.mono_font(theme.typography.sm))
-                        .color(c.text_dim),
-                    );
+                ui.allocate_ui(vec2(inner_w, body_h), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            egui::RichText::new(if stats.is_empty() {
+                                format!("{safe_owner} stream active")
+                            } else {
+                                stats
+                            })
+                            .font(theme.typography.mono_font(theme.typography.sm))
+                            .color(c.text_dim),
+                        );
+                    });
                 });
 
-                // Bottom tile actions
+                // Bottom tile actions strictly inside tile bounds
                 ui.horizontal(|ui| {
                     if icon_button_sized(
                         ui,
                         theme,
-                        "📌",
+                        Icon::Pin,
                         "Focus stream tile",
                         vec2(26.0, 26.0),
                         tile.focused,
@@ -413,7 +435,7 @@ fn render_video_tile(
                     if icon_button_sized(
                         ui,
                         theme,
-                        "🔊",
+                        Icon::Speaker,
                         "Use as stage audio source",
                         vec2(26.0, 26.0),
                         tile.audio_source,
