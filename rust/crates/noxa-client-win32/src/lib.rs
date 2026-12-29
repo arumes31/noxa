@@ -1,0 +1,195 @@
+//! Isolated Windows Win32 FFI desktop backends for noXa (ADR-016).
+//!
+//! All portable workspace crates (`noxa-client`, `noxa-ui`, `noxa-cmd-client`,
+//! `noxa-client-updater`, etc.) remain `#![forbid(unsafe_code)]`. This crate
+//! confines Win32 FFI to `#[cfg(target_os = "windows")]` leaf functions under
+//! `unsafe_code = "deny"` with explicit `#[allow(unsafe_code)]` and `// SAFETY:`
+//! invariants. On non-Windows targets, this crate compiles with zero `unsafe`
+//! and returns clean portable fallbacks.
+
+pub mod gaming_overlay;
+pub mod hotkeys;
+pub mod keyprotect;
+pub mod rename;
+pub mod system;
+pub mod tray;
+
+use std::sync::Arc;
+
+use noxa_client::KeyProtector;
+use noxa_client::desktop::{
+    BalloonBackend, CpuTimeBackend, DesktopIntegrationBackend, DisplayCapturePowerBackend,
+    GamingOverlayBackend, HotkeyBackend, PriorityBoostBackend, TaskbarBackend, ToastBackend,
+    TrayBackend, WindowControlBackend,
+};
+#[cfg(not(target_os = "windows"))]
+use noxa_client::desktop::{
+    NoopDesktopIntegrationBackend, NoopPriorityBoostBackend, NoopTaskbarBackend,
+    NoopWindowControlBackend, UnsupportedBalloonBackend, UnsupportedCpuBackend,
+    UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend,
+    UnsupportedToastBackend,
+};
+#[cfg(not(target_os = "windows"))]
+use noxa_client_updater::DefaultExclusiveRename;
+use noxa_client_updater::ExclusiveRename;
+
+pub use gaming_overlay::Win32GamingOverlayBackend;
+pub use hotkeys::Win32HotkeyBackend;
+pub use keyprotect::Win32KeyProtector;
+pub use rename::{Win32ExclusiveRename, recovery_windows_extended_path};
+pub use system::{
+    Win32BalloonBackend, Win32CpuTimeBackend, Win32DesktopIntegrationBackend,
+    Win32DisplayCapturePowerBackend, Win32PriorityBoostBackend, Win32TaskbarBackend,
+    Win32ToastBackend, Win32WindowControlBackend, encode_utf16_bounded_nul,
+    extract_toast_xml_texts,
+};
+pub use tray::{Win32TrayBackend, Win32TrayCallbacks};
+
+/// Reports whether a real native OS system tray icon backend is available on
+/// this platform (`true` on Windows, `false` on headless/other targets).
+#[must_use]
+pub const fn has_os_tray() -> bool {
+    cfg!(target_os = "windows")
+}
+
+/// Returns the platform default [`KeyProtector`]: Windows DPAPI
+/// ([`Win32KeyProtector`]) on Windows and [`noxa_client::NoopKeyProtector`]
+/// on non-Windows targets.
+#[must_use]
+pub fn default_key_protector() -> Arc<dyn KeyProtector> {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(Win32KeyProtector)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        noxa_client::default_key_protector()
+    }
+}
+
+/// Returns the platform default atomic no-replace [`ExclusiveRename`] backend:
+/// `MoveFileExW(src, dst, 0)` ([`Win32ExclusiveRename`]) on Windows and
+/// [`DefaultExclusiveRename`] (`renameat2(RENAME_NOREPLACE)` on Linux) elsewhere.
+#[must_use]
+pub fn default_exclusive_rename() -> Arc<dyn ExclusiveRename> {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(Win32ExclusiveRename)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(DefaultExclusiveRename)
+    }
+}
+
+/// Returns the platform default [`WindowControlBackend`]: real Win32 layered
+/// opacity + `FlashWindow` on Windows and [`NoopWindowControlBackend`] elsewhere.
+#[must_use]
+pub fn default_window_control_backend() -> Arc<dyn WindowControlBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(Win32WindowControlBackend)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(NoopWindowControlBackend)
+    }
+}
+
+/// Bundle of platform desktop backends constructed by [`build_platform_backends`].
+pub struct PlatformDesktopBackends {
+    pub tray_backend: Option<Arc<dyn TrayBackend>>,
+    pub taskbar_backend: Arc<dyn TaskbarBackend>,
+    pub hotkey_backend: Arc<dyn HotkeyBackend>,
+    pub desktop_integration: Arc<dyn DesktopIntegrationBackend>,
+    pub display_power_backend: Arc<dyn DisplayCapturePowerBackend>,
+    pub priority_boost_backend: Arc<dyn PriorityBoostBackend>,
+    pub cpu_backend: Arc<dyn CpuTimeBackend>,
+    pub balloon_backend: Arc<dyn BalloonBackend>,
+    pub window_control: Arc<dyn WindowControlBackend>,
+    pub gaming_overlay_backend: Arc<dyn GamingOverlayBackend>,
+    pub toast_backend: Arc<dyn ToastBackend>,
+}
+
+/// Builds the full platform desktop backend bundle: real Win32 implementations
+/// on Windows, and clean portable stubs on non-Windows targets.
+///
+/// When `tray_callbacks` is `Some` on Windows, a live [`Win32TrayBackend`]
+/// message thread is spawned and returned in `tray_backend`. Pass `None` when
+/// constructing backends without spawning an OS tray icon (e.g. headless mode).
+#[must_use]
+pub fn build_platform_backends(
+    tray_callbacks: Option<Win32TrayCallbacks>,
+) -> PlatformDesktopBackends {
+    #[cfg(target_os = "windows")]
+    {
+        let tray_backend =
+            tray_callbacks.and_then(|callbacks| match Win32TrayBackend::new(callbacks) {
+                Ok(tray) => Some(tray as Arc<dyn TrayBackend>),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to start Win32 system tray backend");
+                    None
+                }
+            });
+        PlatformDesktopBackends {
+            tray_backend,
+            taskbar_backend: Arc::new(Win32TaskbarBackend::new()),
+            hotkey_backend: Arc::new(Win32HotkeyBackend::new()),
+            desktop_integration: Arc::new(Win32DesktopIntegrationBackend::new()),
+            display_power_backend: Arc::new(Win32DisplayCapturePowerBackend::new()),
+            priority_boost_backend: Arc::new(Win32PriorityBoostBackend::new()),
+            cpu_backend: Arc::new(Win32CpuTimeBackend),
+            balloon_backend: Arc::new(Win32BalloonBackend::new()),
+            window_control: Arc::new(Win32WindowControlBackend),
+            gaming_overlay_backend: Arc::new(Win32GamingOverlayBackend),
+            toast_backend: Arc::new(Win32ToastBackend::new()),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = tray_callbacks;
+        PlatformDesktopBackends {
+            tray_backend: None,
+            taskbar_backend: Arc::new(NoopTaskbarBackend),
+            hotkey_backend: Arc::new(UnsupportedHotkeyBackend),
+            desktop_integration: Arc::new(NoopDesktopIntegrationBackend),
+            display_power_backend: Arc::new(UnsupportedDisplayCapturePower),
+            priority_boost_backend: Arc::new(NoopPriorityBoostBackend),
+            cpu_backend: Arc::new(UnsupportedCpuBackend),
+            balloon_backend: Arc::new(UnsupportedBalloonBackend),
+            window_control: Arc::new(NoopWindowControlBackend),
+            gaming_overlay_backend: Arc::new(UnsupportedGamingOverlayBackend),
+            toast_backend: Arc::new(UnsupportedToastBackend),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factories_match_target_platform() {
+        assert_eq!(has_os_tray(), cfg!(target_os = "windows"));
+        let kp = default_key_protector();
+        assert_eq!(kp.available(), cfg!(target_os = "windows"));
+        if cfg!(target_os = "windows") {
+            assert_eq!(
+                kp.protection_name(),
+                noxa_client::NoopKeyProtector::WINDOWS_PROTECTION_NAME
+            );
+        }
+        let _renamer = default_exclusive_rename();
+        let _wc = default_window_control_backend();
+        let bundle = build_platform_backends(None);
+        assert!(bundle.tray_backend.is_none());
+        assert_eq!(
+            bundle.gaming_overlay_backend.available(),
+            cfg!(target_os = "windows")
+        );
+        assert_eq!(
+            bundle.hotkey_backend.passive_available(),
+            cfg!(target_os = "windows")
+        );
+    }
+}

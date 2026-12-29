@@ -655,3 +655,48 @@ Consequences:
 - Revisit if a future `quinn-proto` release gates its `wasm32` `ring`
   dependency behind the optional `ring` feature; the workspace can then return
   to target-independent checks.
+
+## ADR-016: Isolated Windows FFI crate (`noxa-client-win32`)
+
+Decided 2026-12-29 as part of Wave C2A (Windows native OS desktop backends).
+
+Context: The workspace sets `[workspace.lints.rust] unsafe_code = "forbid"` in
+`rust/Cargo.toml` so every portable crate (`noxa-client`, `noxa-ui`,
+`noxa-cmd-client`, `noxa-client-updater`, protocol, server, E2EE, and media
+logic) stays 100% safe Rust. Shipping the Windows desktop client requires real
+Win32 API calls that have no safe standard-library equivalents: DPAPI
+(`CryptProtectData` / `CryptUnprotectData`), atomic no-replace rename
+(`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`), system tray
+(`Shell_NotifyIconW`, message-only HWND, popup menu), global hotkeys & passive
+push-to-talk (`RegisterHotKey` / `GetAsyncKeyState`), HKCU registry autostart
+and `noxa://` protocol registration, display-capture keep-awake
+(`SetThreadExecutionState`), process priority boost (`GetPriorityClass` /
+`SetPriorityClass`), host CPU sampling (`GetSystemTimes`), layered window
+opacity (`WS_EX_LAYERED` + `SetLayeredWindowAttributes`), taskbar icons
+(`WM_SETICON`), silent balloons / toast registration, and the topmost
+click-through gaming overlay (`CreateDIBSection` + `UpdateLayeredWindow` +
+`SetWindowDisplayAffinity(WDA_EXCLUDE_FROM_CAPTURE)`).
+
+Decision:
+- Create one dedicated, narrow FFI crate `rust/crates/noxa-client-win32` that
+  implements the portable backend traits already defined in `noxa-client` and
+  `noxa-client-updater`, and exposes cross-platform factory constructors.
+- Keep `[workspace.lints.rust] unsafe_code = "forbid"` unchanged for all
+  existing crates (`noxa-client`, `noxa-ui`, `noxa-cmd-client`,
+  `noxa-client-updater`, etc.).
+- Configure `rust/crates/noxa-client-win32/Cargo.toml` with
+  `[lints.rust] unsafe_code = "deny"` (instead of inheriting `forbid`), with
+  tight `#[allow(unsafe_code)]` and `// SAFETY:` comments strictly on
+  `#[cfg(target_os = "windows")]` leaf FFI functions. On non-Windows targets,
+  `noxa-client-win32` compiles with zero `unsafe` and returns portable fallback
+  implementations.
+- Depend solely on `windows-sys` (`0.61.2`, already in `rust/Cargo.lock`,
+  `MIT OR Apache-2.0`) under `[target.'cfg(windows)'.dependencies]` — adding
+  zero new external crates or non-MIT/Apache dependencies.
+
+Consequences:
+- Every unsafe Win32 call in the client is isolated to one auditable crate with
+  documented safety invariants and zero unsafe leakage into business logic,
+  cryptography, networking, or UI rendering.
+- `noxa-cmd-client` remains `#![forbid(unsafe_code)]` while wiring real Windows
+  desktop backends on Windows and clean portable fallbacks on Linux/macOS.

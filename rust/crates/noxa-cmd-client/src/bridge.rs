@@ -11,15 +11,17 @@ use std::time::Instant;
 use noxa_authorization::{Capability, Role, RoleChange, RoleChangeKind};
 use noxa_client::app::{App, AppConfig, ConnectTabResult, DesktopHooks, TabInfo};
 use noxa_client::desktop::{
-    DisplayCapturePower, GamingOverlayController, GamingOverlaySnapshot, GamingOverlaySpeaker,
-    HotkeyEvent, HotkeyManager, NativeToastActivation, NativeToastManager, NativeToastRequest,
-    NoopTaskbarBackend, TrayBackend, TrayController, TrayIconKey, TrayMenuState,
-    UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend,
-    UnsupportedToastBackend,
+    BalloonNotifier, CaptureBoost, CpuSampler, DesktopIntegrationBackend, DisplayCapturePower,
+    GamingOverlayController, GamingOverlaySnapshot, GamingOverlaySpeaker, HotkeyEvent,
+    HotkeyManager, NativeToastActivation, NativeToastManager, NativeToastRequest,
+    NoopDesktopIntegrationBackend, NoopTaskbarBackend, TaskbarBackend, TrayBackend, TrayController,
+    TrayIconKey, TrayMenuState, UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend,
+    UnsupportedHotkeyBackend, UnsupportedToastBackend,
 };
 use noxa_client::e2ee::{
     DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, signed_e2e_key_record, unseal_channel_key,
 };
+use noxa_client::login_passwords::{LoginPasswordStore, LoginPasswords};
 use noxa_client::ratchet::{
     RATCHET_PROTOCOL, RatchetRecord, new_client_msg_id, ratchet_body_text, ratchet_semantic_key,
 };
@@ -137,6 +139,7 @@ impl fmt::Debug for BridgeEvent {
 #[derive(Debug)]
 pub enum BridgeAsyncOutcome {
     ConnectCompleted {
+        attempt_id: u64,
         addr: String,
         nickname: String,
         result: ConnectTabResult,
@@ -328,19 +331,31 @@ pub struct TraySnapshot {
 }
 
 /// Safe `TrayBackend` implementation bridging [`TrayController`] to
-/// [`DesktopWindowHost`] and [`ClientUiBridge`].
+/// [`DesktopWindowHost`], [`ClientUiBridge`], and an optional native OS tray
+/// delegate (such as `Win32TrayBackend` on Windows).
 pub struct BridgeTrayBackend {
     host: Arc<dyn DesktopWindowHost>,
     tx: mpsc::Sender<BridgeEvent>,
+    delegate: Option<Arc<dyn TrayBackend>>,
     state: Mutex<TraySnapshot>,
 }
 
 impl BridgeTrayBackend {
     #[must_use]
     pub fn new(host: Arc<dyn DesktopWindowHost>, tx: mpsc::Sender<BridgeEvent>) -> Arc<Self> {
+        Self::with_delegate(host, tx, None)
+    }
+
+    #[must_use]
+    pub fn with_delegate(
+        host: Arc<dyn DesktopWindowHost>,
+        tx: mpsc::Sender<BridgeEvent>,
+        delegate: Option<Arc<dyn TrayBackend>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             host,
             tx,
+            delegate,
             state: Mutex::new(TraySnapshot::default()),
         })
     }
@@ -349,26 +364,44 @@ impl BridgeTrayBackend {
     pub fn snapshot(&self) -> TraySnapshot {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    /// Reports whether a live native OS tray backend delegate is attached.
+    #[must_use]
+    pub fn has_os_tray_delegate(&self) -> bool {
+        self.delegate.is_some()
+    }
 }
 
 impl TrayBackend for BridgeTrayBackend {
-    fn set_icon(&self, key: TrayIconKey, _icon_bytes: &[u8]) {
+    fn set_icon(&self, key: TrayIconKey, icon_bytes: &[u8]) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .icon_key = Some(key);
+        if let Some(ref delegate) = self.delegate {
+            delegate.set_icon(key, icon_bytes);
+        }
     }
 
     fn set_title(&self, title: &str) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).title = title.to_owned();
+        if let Some(ref delegate) = self.delegate {
+            delegate.set_title(title);
+        }
     }
 
     fn set_tooltip(&self, tooltip: &str) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).tooltip = tooltip.to_owned();
+        if let Some(ref delegate) = self.delegate {
+            delegate.set_tooltip(tooltip);
+        }
     }
 
     fn update_menu(&self, menu: &TrayMenuState) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).menu = Some(menu.clone());
+        if let Some(ref delegate) = self.delegate {
+            delegate.update_menu(menu);
+        }
     }
 
     fn show_window(&self) {
@@ -461,6 +494,11 @@ impl DesktopHooks for BridgeDesktopHooks {
     }
 }
 
+/// Factory constructing a native OS [`TrayBackend`] wired to the bridge's
+/// tray callbacks (show/hide window + command emission).
+pub type OsTrayBackendFactory =
+    Box<dyn FnOnce(noxa_client_win32::Win32TrayCallbacks) -> Option<Arc<dyn TrayBackend>>>;
+
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].
 pub struct BridgeConfig {
     pub app_config: AppConfig,
@@ -475,6 +513,13 @@ pub struct BridgeConfig {
     pub display_power: Option<Arc<DisplayCapturePower>>,
     pub hotkeys_backend: Option<Arc<dyn noxa_client::desktop::HotkeyBackend>>,
     pub toast_backend: Option<Arc<dyn noxa_client::desktop::ToastBackend>>,
+    pub taskbar_backend: Option<Arc<dyn TaskbarBackend>>,
+    pub os_tray_factory: Option<OsTrayBackendFactory>,
+    pub desktop_integration: Option<Arc<dyn DesktopIntegrationBackend>>,
+    pub priority_boost: Option<Arc<CaptureBoost>>,
+    pub cpu_sampler: Option<Arc<CpuSampler>>,
+    pub balloon_notifier: Option<Arc<BalloonNotifier>>,
+    pub login_password_store: Option<LoginPasswordStore>,
     pub e2ee_hooks: Option<Arc<HostE2eeHooks>>,
 }
 
@@ -494,6 +539,13 @@ impl BridgeConfig {
             display_power: None,
             hotkeys_backend: None,
             toast_backend: None,
+            taskbar_backend: None,
+            os_tray_factory: None,
+            desktop_integration: None,
+            priority_boost: None,
+            cpu_sampler: None,
+            balloon_notifier: None,
+            login_password_store: None,
             e2ee_hooks: None,
         }
     }
@@ -513,13 +565,15 @@ impl BridgeConfig {
     }
 }
 
-/// Credentials retained strictly in memory (zeroized on drop) only while a TOFU
-/// confirmation dialog is awaiting the user's trust decision.
+/// Credentials retained strictly in memory (zeroized on drop) while a connect
+/// or TOFU confirmation dialog is in flight.
 struct PendingConnectContext {
+    attempt_id: u64,
     addr: String,
     nickname: String,
     display_name: String,
     password: Zeroizing<String>,
+    remember_password: bool,
     guest_mode: bool,
 }
 
@@ -554,6 +608,11 @@ pub struct ClientUiBridge {
     toasts: Arc<NativeToastManager>,
     gaming_overlay: Arc<GamingOverlayController>,
     display_power: Arc<DisplayCapturePower>,
+    desktop_integration: Arc<dyn DesktopIntegrationBackend>,
+    priority_boost: Arc<CaptureBoost>,
+    cpu_sampler: Arc<CpuSampler>,
+    balloon_notifier: Arc<BalloonNotifier>,
+    login_password_store: Option<LoginPasswordStore>,
     audio_cues: AudioCueResolver,
     audio_playback: Arc<dyn AudioPlaybackBackend>,
     updater: Option<Arc<UpdaterEngine>>,
@@ -574,6 +633,7 @@ pub struct ClientUiBridge {
     next_native_toast_seq: AtomicU64,
     next_send_seq: AtomicU64,
     next_voice_seq: AtomicU64,
+    next_connect_attempt_id: AtomicU64,
     latest_send_seq_by_tab: HashMap<String, u64>,
     voice_seq_by_tab: HashMap<String, u64>,
     committed_voice: HashMap<String, (i64, Option<ActiveCallState>)>,
@@ -602,6 +662,7 @@ impl Drop for ClientUiBridge {
         }
         if let Some((_, lease)) = self.active_capture_lease.take() {
             let _ = self.display_power.release(&lease);
+            self.priority_boost.set("capture", false);
         }
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
@@ -636,11 +697,46 @@ impl ClientUiBridge {
     pub fn new(mut cfg: BridgeConfig) -> Self {
         let (event_tx, event_rx) = mpsc::channel(BRIDGE_EVENT_CHANNEL_CAPACITY);
         let (local_ratchet_tx, local_ratchet_rx) = mpsc::unbounded_channel();
+        let repaint_ctx = Arc::new(Mutex::new(None));
 
-        let tray_backend = BridgeTrayBackend::new(Arc::clone(&cfg.host), event_tx.clone());
+        let os_tray_delegate = cfg.os_tray_factory.take().and_then(|factory| {
+            let show_tx = event_tx.clone();
+            let show_repaint = Arc::clone(&repaint_ctx);
+            let hide_host = Arc::clone(&cfg.host);
+            let tray_tx = event_tx.clone();
+            let tray_repaint = Arc::clone(&repaint_ctx);
+            factory(noxa_client_win32::Win32TrayCallbacks {
+                show_window: Arc::new(move || {
+                    let _ = show_tx.try_send(BridgeEvent::TrayCommand {
+                        event: "tray_show_window".to_owned(),
+                        payload: None,
+                    });
+                    wake_repaint(&show_repaint);
+                }),
+                hide_window: Arc::new(move || {
+                    hide_host.hide_to_tray();
+                }),
+                emit_event: Arc::new(move |event, payload| {
+                    let _ = tray_tx.try_send(BridgeEvent::TrayCommand {
+                        event: event.to_owned(),
+                        payload: payload.map(str::to_owned),
+                    });
+                    wake_repaint(&tray_repaint);
+                }),
+            })
+        });
+        let tray_backend = BridgeTrayBackend::with_delegate(
+            Arc::clone(&cfg.host),
+            event_tx.clone(),
+            os_tray_delegate,
+        );
+        let taskbar_backend = cfg
+            .taskbar_backend
+            .take()
+            .unwrap_or_else(|| Arc::new(NoopTaskbarBackend));
         let tray = Arc::new(TrayController::new(
             Arc::clone(&tray_backend) as Arc<dyn TrayBackend>,
-            Arc::new(NoopTaskbarBackend),
+            taskbar_backend,
             cfg.launch_hidden,
             cfg!(target_os = "windows"),
         ));
@@ -687,6 +783,24 @@ impl ClientUiBridge {
             )))
         });
 
+        let desktop_integration = cfg
+            .desktop_integration
+            .take()
+            .unwrap_or_else(|| Arc::new(NoopDesktopIntegrationBackend));
+        let priority_boost = cfg
+            .priority_boost
+            .take()
+            .unwrap_or_else(|| Arc::new(CaptureBoost::noop()));
+        let cpu_sampler = cfg
+            .cpu_sampler
+            .take()
+            .unwrap_or_else(|| Arc::new(CpuSampler::unsupported()));
+        let balloon_notifier = cfg
+            .balloon_notifier
+            .take()
+            .unwrap_or_else(|| Arc::new(BalloonNotifier::unsupported()));
+        let login_password_store = cfg.login_password_store.take();
+
         let initial_settings = cfg.app_config.settings.clone();
         let settings_snapshot = Arc::new(Mutex::new(initial_settings.clone()));
         let known_servers = cfg.app_config.known_servers.clone();
@@ -706,7 +820,6 @@ impl ClientUiBridge {
         let dm_e2ee_supported =
             cfg.app_config.ratchet_hook.is_some() || cfg.app_config.e2ee_hook.is_some();
         let event_overflowed = Arc::new(AtomicBool::new(false));
-        let repaint_ctx = Arc::new(Mutex::new(None));
 
         let event_sink = Arc::new(BridgeEventSink::with_overflow_and_waker(
             event_tx.clone(),
@@ -781,6 +894,11 @@ impl ClientUiBridge {
             toasts,
             gaming_overlay,
             display_power,
+            desktop_integration,
+            priority_boost,
+            cpu_sampler,
+            balloon_notifier,
+            login_password_store,
             audio_cues: cfg.audio_cues,
             audio_playback: cfg.audio_playback,
             updater: cfg.updater,
@@ -801,6 +919,7 @@ impl ClientUiBridge {
             next_native_toast_seq: AtomicU64::new(1),
             next_send_seq: AtomicU64::new(1),
             next_voice_seq: AtomicU64::new(1),
+            next_connect_attempt_id: AtomicU64::new(1),
             latest_send_seq_by_tab: HashMap::new(),
             voice_seq_by_tab: HashMap::new(),
             committed_voice: HashMap::new(),
@@ -878,6 +997,37 @@ impl ClientUiBridge {
     #[must_use]
     pub fn display_power(&self) -> &Arc<DisplayCapturePower> {
         &self.display_power
+    }
+
+    #[must_use]
+    pub fn desktop_integration(&self) -> &Arc<dyn DesktopIntegrationBackend> {
+        &self.desktop_integration
+    }
+
+    #[must_use]
+    pub fn priority_boost(&self) -> &Arc<CaptureBoost> {
+        &self.priority_boost
+    }
+
+    #[must_use]
+    pub fn cpu_sampler(&self) -> &Arc<CpuSampler> {
+        &self.cpu_sampler
+    }
+
+    #[must_use]
+    pub fn balloon_notifier(&self) -> &Arc<BalloonNotifier> {
+        &self.balloon_notifier
+    }
+
+    #[must_use]
+    pub fn login_password_store(&self) -> Option<&LoginPasswordStore> {
+        self.login_password_store.as_ref()
+    }
+
+    /// Reports whether a live native OS tray icon backend actually initialized.
+    #[must_use]
+    pub fn has_os_tray(&self) -> bool {
+        self.tray_backend.has_os_tray_delegate()
     }
 
     #[must_use]
@@ -1028,6 +1178,7 @@ impl ClientUiBridge {
         }
         if let Some((_, lease)) = self.active_capture_lease.take() {
             let _ = self.display_power.release(&lease);
+            self.priority_boost.set("capture", false);
         }
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
@@ -3380,6 +3531,13 @@ impl ClientUiBridge {
             }
             "tray_mute" => self.dispatch_ui_action(UiAction::ToggleMicMute),
             "tray_deafen" => self.dispatch_ui_action(UiAction::ToggleDeafen),
+            "tray_show_window" => {
+                self.tray.mark_shown();
+                self.host.show_from_tray();
+                self.host.focus();
+            }
+            "tray_toggle_window" => self.tray.toggle_window(),
+            "tray_quit" => self.host.close(),
             _ => {}
         }
     }
@@ -3387,12 +3545,24 @@ impl ClientUiBridge {
     fn apply_async_outcome(&mut self, outcome: BridgeAsyncOutcome) {
         match outcome {
             BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id,
                 addr,
                 nickname,
                 result,
             } => {
-                self.ui_state.login.connecting = false;
+                let matches_pending = self
+                    .pending_connect
+                    .as_ref()
+                    .is_some_and(|p| p.attempt_id == attempt_id);
+                if matches_pending || self.pending_connect.is_none() {
+                    self.ui_state.login.connecting = false;
+                }
                 if result.error.is_empty() {
+                    let completed_pending = if matches_pending {
+                        self.pending_connect.take()
+                    } else {
+                        None
+                    };
                     if !result.tab_id.is_empty() && self.closed_tab_ids.contains(&result.tab_id) {
                         // Stale connect completion for a tab already closed by the user:
                         // drop it cleanly instead of resurrecting a ghost tab.
@@ -3405,6 +3575,28 @@ impl ClientUiBridge {
                         }
                         return;
                     }
+                    if let Some(pending) = completed_pending
+                        && !pending.guest_mode
+                        && pending.remember_password
+                        && !pending.password.is_empty()
+                        && pending.addr == addr
+                        && pending.nickname == nickname
+                        && let Some(ref store) = self.login_password_store
+                        && store.is_available()
+                    {
+                        let creds = LoginPasswords {
+                            password: (*pending.password).clone(),
+                            server_password: String::new(),
+                        };
+                        let save_err = store.save(&addr, &nickname, &creds).err();
+                        if let Some(err) = save_err {
+                            self.push_toast(
+                                "Saved password",
+                                &format!("Could not save password: {err}"),
+                                ToastTone::Warn,
+                            );
+                        }
+                    }
                     self.ui_state.login.error = None;
                     self.ui_state.login.error_category = None;
                     self.ui_state.login.tofu_prompt = None;
@@ -3413,7 +3605,6 @@ impl ClientUiBridge {
                     {
                         self.ui_state.show_login = false;
                     }
-                    self.pending_connect = None;
                     if !self
                         .ui_state
                         .servers
@@ -3491,7 +3682,9 @@ impl ClientUiBridge {
                     self.ui_state.show_login = true;
                     self.play_sound_cue("connection_failed");
                 } else {
-                    self.pending_connect = None;
+                    if matches_pending {
+                        self.pending_connect = None;
+                    }
                     self.ui_state.login.error = Some(result.error.clone());
                     self.push_toast("Connection failed", &result.error, ToastTone::Error);
                     self.play_sound_cue("connection_failed");
@@ -3968,16 +4161,45 @@ impl ClientUiBridge {
                 nickname,
                 display_name,
                 password,
-                remember_password: _,
+                remember_password,
                 guest_mode,
             } => {
                 // Zeroize raw password from LoginFormState immediately after submission.
                 self.ui_state.login.password.zeroize();
+                let mut effective_password = Zeroizing::new(password);
+                if !guest_mode {
+                    let remove_err = if let Some(ref store) = self.login_password_store {
+                        if !remember_password {
+                            // Unchecking "Remember password" explicitly forgets any stored
+                            // credentials and never auto-loads a previously saved password.
+                            store.remove(&addr, &nickname).err()
+                        } else {
+                            if effective_password.is_empty()
+                                && store.is_available()
+                                && let Ok(saved) = store.load(&addr, &nickname)
+                                && !saved.password.is_empty()
+                            {
+                                effective_password = Zeroizing::new(saved.password.clone());
+                            }
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(err) = remove_err {
+                        self.push_toast(
+                            "Saved password",
+                            &format!("Could not remove saved password: {err}"),
+                            ToastTone::Warn,
+                        );
+                    }
+                }
                 self.start_connect(
                     addr,
                     nickname,
                     display_name,
-                    Zeroizing::new(password),
+                    effective_password,
+                    remember_password,
                     guest_mode,
                 );
             }
@@ -4033,6 +4255,7 @@ impl ClientUiBridge {
                                 pending.nickname,
                                 pending.display_name,
                                 pending.password,
+                                pending.remember_password,
                                 pending.guest_mode,
                             );
                         }
@@ -4418,6 +4641,7 @@ impl ClientUiBridge {
                         && let Ok(lease) = self.display_power.acquire()
                     {
                         self.active_capture_lease = Some((tab_id.clone(), lease));
+                        self.priority_boost.set("capture", true);
                     }
                 } else {
                     self.release_capture_lease_for_tab(&tab_id);
@@ -5272,16 +5496,20 @@ impl ClientUiBridge {
         nickname: String,
         display_name: String,
         password: Zeroizing<String>,
+        remember_password: bool,
         guest_mode: bool,
     ) {
         self.ui_state.login.connecting = true;
         self.ui_state.login.error = None;
         self.ui_state.login.tofu_prompt = None;
+        let attempt_id = self.next_connect_attempt_id.fetch_add(1, Ordering::Relaxed);
         self.pending_connect = Some(PendingConnectContext {
+            attempt_id,
             addr: addr.clone(),
             nickname: nickname.clone(),
             display_name: display_name.clone(),
             password: password.clone(),
+            remember_password,
             guest_mode,
         });
 
@@ -5305,6 +5533,7 @@ impl ClientUiBridge {
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(
                     BridgeAsyncOutcome::ConnectCompleted {
+                        attempt_id,
                         addr,
                         nickname,
                         result,
@@ -5769,6 +5998,7 @@ impl ClientUiBridge {
             && let Some((_, lease)) = self.active_capture_lease.take()
         {
             let _ = self.display_power.release(&lease);
+            self.priority_boost.set("capture", false);
         }
     }
 
@@ -5925,7 +6155,20 @@ impl ClientUiBridge {
         body: &str,
         replyable: bool,
     ) {
+        let settings = self.app.get_settings();
+        if settings.windows_notifications == Some(false) {
+            return;
+        }
+        let show_previews = settings.native_notification_previews != Some(false);
+        let (effective_title, effective_body) = if show_previews {
+            (title, body)
+        } else {
+            ("noXa", "New message")
+        };
         if !self.toasts.available() {
+            let _ = self
+                .balloon_notifier
+                .notify(effective_title, effective_body);
             return;
         }
         let seq = self.next_native_toast_seq.fetch_add(1, Ordering::Relaxed);
@@ -5933,8 +6176,8 @@ impl ClientUiBridge {
         let req = NativeToastRequest {
             token: token.clone(),
             conversation: conversation.to_owned(),
-            title: title.to_owned(),
-            body: body.to_owned(),
+            title: effective_title.to_owned(),
+            body: effective_body.to_owned(),
             replyable,
             placeholder: if replyable {
                 "Reply...".to_owned()
@@ -5957,6 +6200,12 @@ impl ClientUiBridge {
                     self.toast_origins.remove(&evicted);
                 }
             }
+        } else {
+            // Fall back to text-only balloon notification when native toast
+            // delivery fails or does not support actionable/replyable toasts.
+            let _ = self
+                .balloon_notifier
+                .notify(effective_title, effective_body);
         }
     }
 

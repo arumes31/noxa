@@ -1,0 +1,37 @@
+[package]
+name = "noxa-client-win32"
+description = "Isolated Windows Win32 FFI desktop backends (DPAPI, MoveFileExW, system tray, global hotkeys, registry integration, power, priority, CPU, balloon/toast, taskbar, layered opacity, and gaming overlay) per ADR-016"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-client = { path = "../noxa-client" }
+noxa-client-updater = { path = "../noxa-client-updater" }
+serde_json = "1"
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

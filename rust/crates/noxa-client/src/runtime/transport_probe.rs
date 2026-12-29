@@ -78,8 +78,9 @@ pub const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a resume liveness probe waits for any server frame (`resumeProbeTimeout`).
 pub const RESUME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// ALPN protocol name for QUIC control connections (parked per ADR-012).
-pub const QUIC_CONTROL_ALPN: &str = "noxa-control-1";
+/// ALPN protocol name for QUIC control connections (matching `noxa_quicconn::ALPN`
+/// and Go `internal/quicconn`).
+pub const QUIC_CONTROL_ALPN: &str = "noxa-control/1";
 
 /// Error returned when a connection benchmark is requested on an E2EE server
 /// (`errConnectionBenchmarkE2EE` in `client/connection_benchmark.go`).

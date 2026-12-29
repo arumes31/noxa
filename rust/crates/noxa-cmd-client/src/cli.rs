@@ -346,11 +346,11 @@ impl ClientDiagnostics {
             capabilities: DesktopCapabilities {
                 headless_egui: true,
                 native_gpu_surface: true,
-                system_tray: false,
-                global_hotkeys: false,
-                native_toasts: false,
-                gaming_overlay: false,
-                display_capture_power: false,
+                system_tray: noxa_client_win32::has_os_tray(),
+                global_hotkeys: cfg!(target_os = "windows"),
+                native_toasts: cfg!(target_os = "windows"),
+                gaming_overlay: cfg!(target_os = "windows"),
+                display_capture_power: cfg!(target_os = "windows"),
                 auto_updater: true,
             },
         }

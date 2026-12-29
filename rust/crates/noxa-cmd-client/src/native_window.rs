@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{CursorIcon, ResizeDirection, UserAttentionType, ViewportCommand, WindowLevel};
-use noxa_client::desktop::WINDOW_TITLE;
+use noxa_client::desktop::{WINDOW_TITLE, WindowControlBackend, normalize_window_opacity};
 use noxa_client::security::external_url::external_url;
 use noxa_ui::UiAction;
 use tracing::{info, warn};
@@ -70,7 +70,8 @@ pub fn build_native_options_with_tray(
 /// [`egui::ViewportCommand`]s.
 pub struct EframeWindowHost {
     title: String,
-    has_os_tray: bool,
+    has_os_tray: AtomicBool,
+    window_control: Option<Arc<dyn WindowControlBackend>>,
     egui_ctx: Mutex<Option<egui::Context>>,
     pending_commands: Mutex<VecDeque<ViewportCommand>>,
     close_requested: AtomicBool,
@@ -97,7 +98,8 @@ impl EframeWindowHost {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
-            has_os_tray: false,
+            has_os_tray: AtomicBool::new(false),
+            window_control: None,
             egui_ctx: Mutex::new(None),
             pending_commands: Mutex::new(VecDeque::new()),
             close_requested: AtomicBool::new(false),
@@ -115,17 +117,31 @@ impl EframeWindowHost {
     }
 
     /// Configures whether a real OS system tray icon is available to restore a
-    /// hidden window (defaults to `false` until Wave C2 wires a native tray).
+    /// hidden window (defaults to `false`).
     #[must_use]
-    pub fn with_os_tray(mut self, has_os_tray: bool) -> Self {
-        self.has_os_tray = has_os_tray;
+    pub fn with_os_tray(self, has_os_tray: bool) -> Self {
+        self.has_os_tray.store(has_os_tray, Ordering::Release);
+        self
+    }
+
+    /// Updates whether a real OS system tray icon actually initialized and is
+    /// available to restore a hidden window.
+    pub fn set_os_tray(&self, has_os_tray: bool) {
+        self.has_os_tray.store(has_os_tray, Ordering::Release);
+    }
+
+    /// Attaches a platform [`WindowControlBackend`] (e.g. `Win32WindowControlBackend`
+    /// on Windows) to enable real layered-window opacity and taskbar flashing.
+    #[must_use]
+    pub fn with_window_control(mut self, backend: Arc<dyn WindowControlBackend>) -> Self {
+        self.window_control = Some(backend);
         self
     }
 
     /// Reports whether a real OS system tray backend is attached.
     #[must_use]
     pub fn has_os_tray(&self) -> bool {
-        self.has_os_tray
+        self.has_os_tray.load(Ordering::Acquire)
     }
 
     /// Attaches the live `eframe` [`egui::Context`] so background calls to
@@ -222,7 +238,7 @@ impl DesktopWindowHost for EframeWindowHost {
     }
 
     fn hide_to_tray(&self) {
-        if self.has_os_tray {
+        if self.has_os_tray() {
             self.hidden.store(true, Ordering::Release);
             self.enqueue(ViewportCommand::Visible(false));
         } else {
@@ -241,8 +257,14 @@ impl DesktopWindowHost for EframeWindowHost {
         self.enqueue(ViewportCommand::Focus);
     }
 
-    fn set_opacity(&self, _pct: i32) -> Result<(), String> {
-        Err("native window opacity is not supported by eframe/winit".to_owned())
+    fn set_opacity(&self, pct: i32) -> Result<(), String> {
+        let Some(ref wc) = self.window_control else {
+            return Err("native window opacity is not supported by eframe/winit".to_owned());
+        };
+        let normalized = normalize_window_opacity(pct);
+        wc.set_window_opacity(normalized)?;
+        self.opacity.store(normalized, Ordering::Release);
+        Ok(())
     }
 
     fn set_always_on_top(&self, on: bool) {
@@ -261,6 +283,9 @@ impl DesktopWindowHost for EframeWindowHost {
 
     fn flash(&self) {
         self.flash_count.fetch_add(1, Ordering::AcqRel);
+        if let Some(ref wc) = self.window_control {
+            let _ = wc.flash_window_once();
+        }
         self.enqueue(ViewportCommand::RequestUserAttention(
             UserAttentionType::Informational,
         ));
@@ -368,6 +393,7 @@ pub struct NoxaEframeApp {
     last_frame_at: Instant,
     summary: Arc<Mutex<HeadlessRunSummary>>,
     ctx_attached: bool,
+    initial_opacity_applied: bool,
     on_first_frame: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -386,6 +412,7 @@ impl NoxaEframeApp {
             last_frame_at: Instant::now(),
             summary,
             ctx_attached: false,
+            initial_opacity_applied: false,
             on_first_frame: None,
         }
     }
@@ -420,6 +447,13 @@ impl NoxaEframeApp {
         for action in actions {
             bridge.dispatch_rendered_ui_action(action);
         }
+        let persisted_opacity = if !self.initial_opacity_applied {
+            Some(normalize_window_opacity(
+                bridge.app().get_settings().window_opacity,
+            ))
+        } else {
+            None
+        };
 
         resize_edges(ui);
 
@@ -430,6 +464,13 @@ impl NoxaEframeApp {
             s.frames_rendered += 1;
             s.total_actions_dispatched += action_count;
             s.close_requested = self.host.is_close_requested();
+        }
+
+        if let Some(opacity) = persisted_opacity {
+            self.initial_opacity_applied = true;
+            if opacity < 100 {
+                let _ = self.host.set_opacity(opacity);
+            }
         }
 
         if let Some(cb) = self.on_first_frame.take() {

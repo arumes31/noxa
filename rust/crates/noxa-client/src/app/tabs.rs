@@ -1085,6 +1085,7 @@ impl App {
             sink: Some(Arc::clone(&sink) as Arc<dyn EventSink>),
             known_servers: self.known_servers.clone(),
             allow_plaintext: settings.allow_plaintext,
+            quic_dialer: self.quic_dialer.clone(),
             identity,
             lobby_privacy_preference: Some(Arc::new(move || {
                 app_weak

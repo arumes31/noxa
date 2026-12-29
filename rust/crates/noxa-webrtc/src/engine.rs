@@ -23,8 +23,10 @@ use crate::peer::{
     ConnectionState, MediaPolicy, OnStateFn, PeerConnectionWrapper, format_host_candidate,
 };
 use crate::remote_ice_policy::RemoteIcePolicy;
+#[cfg(unix)]
+use crate::sdp_helpers::usable_ice_interface;
 use crate::sdp_helpers::{
-    PeerError, stun_is_response, stun_username, usable_ice_interface, verify_stun_message_integrity,
+    PeerError, stun_is_response, stun_username, verify_stun_message_integrity,
 };
 
 /// Maximum source UDP addresses retained per peer in the shared demux table.

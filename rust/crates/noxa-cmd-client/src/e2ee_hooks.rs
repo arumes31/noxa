@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use noxa_client::KeyProtector;
 use noxa_client::app::chat_tools::ChatOutboxEntry;
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
@@ -103,6 +104,7 @@ pub struct HostE2eeHooks {
     signed_revocations: Arc<SignedRevocationsStore>,
     revocation_notices: Arc<RevocationNoticeTracker>,
     fence: Arc<DeletionFence>,
+    key_protector: Arc<dyn KeyProtector>,
     store_locks: Arc<OwnedStoreLocks>,
     app: Mutex<Weak<App>>,
     local_sink: Mutex<Option<LocalBridgeSink>>,
@@ -113,9 +115,25 @@ pub struct HostE2eeHooks {
 
 impl HostE2eeHooks {
     /// Creates a real E2EE/Ratchet hook coordinator storing TOFU contact pins,
-    /// device revocations, and durable Olm ratchet state under `config_dir`.
+    /// device revocations, and durable Olm ratchet state under `config_dir`
+    /// using the platform default [`KeyProtector`] (Windows DPAPI on Windows).
     #[must_use]
     pub fn new(config_dir: impl Into<PathBuf>, fence: Arc<DeletionFence>) -> Arc<Self> {
+        Self::new_with_key_protector(
+            config_dir,
+            fence,
+            noxa_client_win32::default_key_protector(),
+        )
+    }
+
+    /// Creates a real E2EE/Ratchet hook coordinator with an explicit
+    /// [`KeyProtector`] for durable Olm ratchet store encryption at rest.
+    #[must_use]
+    pub fn new_with_key_protector(
+        config_dir: impl Into<PathBuf>,
+        fence: Arc<DeletionFence>,
+        key_protector: Arc<dyn KeyProtector>,
+    ) -> Arc<Self> {
         let dir = config_dir.into();
         let trust = Arc::new(DmTrustStore::new(dir.clone(), Arc::clone(&fence)));
         Arc::new(Self {
@@ -125,6 +143,7 @@ impl HostE2eeHooks {
             signed_revocations: Arc::new(SignedRevocationsStore::new()),
             revocation_notices: Arc::new(RevocationNoticeTracker::new()),
             fence,
+            key_protector,
             store_locks: Arc::new(OwnedStoreLocks::new()),
             app: Mutex::new(Weak::new()),
             local_sink: Mutex::new(None),
@@ -1287,6 +1306,10 @@ struct ConnRatchetHost {
 }
 
 impl RatchetSessionHost for ConnRatchetHost {
+    fn key_protector(&self) -> Arc<dyn KeyProtector> {
+        Arc::clone(&self.hooks.key_protector)
+    }
+
     fn admission_request(
         &self,
         _conn_id: u64,

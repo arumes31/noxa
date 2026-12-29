@@ -140,7 +140,7 @@ async fn cli_version_help_supervisor_and_diagnostics() {
     assert!(diag_text.contains("speech_cues_en:     129"));
     assert!(diag_text.contains("speech_cues_de:     129"));
     assert!(diag_text.contains("headless_egui=true"));
-    assert!(diag_text.contains("tray=false"));
+    assert!(diag_text.contains(&format!("tray={}", noxa_client_win32::has_os_tray())));
     assert!(!diag_text.contains("PRIVATE KEY"));
     assert!(!diag_text.contains("password"));
 
@@ -2505,6 +2505,7 @@ async fn origin_tab_routing_overflow_resync_toast_origin_stale_connect_and_rules
         .event_sender()
         .try_send(BridgeEvent::AsyncOutcome(
             BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id: 0,
                 addr: "old.example:9987".to_owned(),
                 nickname: "Ghost".to_owned(),
                 result: ConnectTabResult {
@@ -2601,6 +2602,7 @@ async fn recent_servers_preserved_across_save_settings_and_role_policy_update() 
         .event_sender()
         .try_send(BridgeEvent::AsyncOutcome(
             BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id: 0,
                 addr: "guild.example:9987".to_owned(),
                 nickname: "Alice".to_owned(),
                 result: ConnectTabResult {
@@ -4042,6 +4044,9 @@ async fn wave_c1_erase_cleared_archive_removes_ratchet_plaintext() {
         ) -> Result<[u8; 32], RatchetError> {
             Err(RatchetError::wrapped("device_unavailable", "unused"))
         }
+        fn key_protector(&self) -> Arc<dyn noxa_client::KeyProtector> {
+            noxa_client_win32::default_key_protector()
+        }
     }
 
     let data_dir = temp_test_dir("wave-c1-erase-archive");
@@ -4949,6 +4954,9 @@ async fn pr554_check_outbox_cancelable_blocks_pending_and_allows_resolved_or_ack
         ) -> Result<[u8; 32], RatchetError> {
             Err(RatchetError::wrapped("device_unavailable", "unused"))
         }
+        fn key_protector(&self) -> Arc<dyn noxa_client::KeyProtector> {
+            noxa_client_win32::default_key_protector()
+        }
     }
 
     let data_dir = temp_test_dir("pr554-outbox-cancelable");
@@ -5157,4 +5165,717 @@ async fn pr554_native_mode_defers_updater_readiness_until_first_frame() {
 
     drop(app);
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
+    use noxa_client::runtime::TransportKind;
+    use noxa_cmd_client::QuinnQuicDialer;
+
+    let srv_dir = temp_test_dir("live-quic-server");
+    let cli_dir = temp_test_dir("live-quic-client");
+
+    let identity_manager = IdentityManager::new(&cli_dir, "default", "off", None);
+    let (client_id, _) = identity_manager
+        .active_identity()
+        .expect("create client identity");
+    let client_uid = client_id.unique_id().expect("client uid");
+    let auth = Arc::new(InMemoryAuth {
+        user: User {
+            id: 77,
+            unique_id: client_uid,
+            nickname: "QuicDesktop".to_owned(),
+            display_name: "QuicDesktop".to_owned(),
+            is_bot: false,
+        },
+        password: "live-quic-password".to_owned(),
+        public_key: client_id.public_key.clone(),
+    });
+
+    let cert_path = srv_dir.join("server.crt");
+    let key_path = srv_dir.join("server.key");
+    let (tls_cert, server_fp) = ensure_tls_cert(
+        &srv_dir,
+        Some(&cert_path),
+        Some(&key_path),
+        &["127.0.0.1", "localhost"],
+    )
+    .expect("ensure tls cert");
+
+    let kek_path = srv_dir.join("chat-master.key");
+    let kek = Arc::new(load_kek_ring(&kek_path, "", true).expect("load kek ring"));
+    let scope_keys = Arc::new(InMemoryScopeKeyStore::default());
+    let chat_keys = Arc::new(ChatKeyManager::new(
+        Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
+        Some(Arc::clone(&kek)),
+        None,
+    ));
+    let chat_store = Arc::new(InMemoryChatStore::default());
+
+    let mut ext_val = ChatContentExtension::new();
+    ext_val.chat_keys = Some(Arc::clone(&chat_keys));
+    ext_val.chat_store = Some(Arc::clone(&chat_store) as Arc<dyn ChatStore>);
+    let ext = Arc::new(ext_val);
+
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 20,
+        name: "QUIC Lobby".to_owned(),
+        topic: "Live QUIC E2E".to_owned(),
+        ..Default::default()
+    });
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let authority = Arc::new(StaticRoleAuthority::new(RolePolicy {
+        revision: 1,
+        owner_id: 77,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".to_owned(),
+            permissions: vec![
+                Capability::CONNECT,
+                Capability::VIEW_CHANNEL,
+                Capability::SEND_MESSAGES,
+                Capability::READ_HISTORY,
+            ],
+            ..Default::default()
+        }],
+        channels: vec![ChannelPolicy {
+            channel_id: 20,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+
+    // 1. Find an ephemeral loopback port that is free for BOTH UDP and TCP so we
+    //    can run a TCP sentinel and live QUIC listener on the exact same port
+    //    (proving stale-pin QUIC TOFU mismatch never triggers TCP fallback).
+    //    Probe UDP first because Windows Hyper-V/WSL reserves contiguous UDP
+    //    excluded ranges that TCP ephemeral allocation can land inside.
+    let (tcp_sentinel, addr) = {
+        let mut chosen = None;
+        for _ in 0..64 {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp probe socket");
+            let local = udp.local_addr().expect("udp probe local addr");
+            if let Ok(tcp) = tokio::net::TcpListener::bind(local).await {
+                drop(udp);
+                chosen = Some((tcp, local.to_string()));
+                break;
+            }
+        }
+        chosen.expect("find shared free TCP+UDP loopback port")
+    };
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let tcp_accepts_worker = Arc::clone(&tcp_accepts);
+    let tcp_sentinel_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = tcp_sentinel.accept().await {
+            tcp_accepts_worker.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let mut srv_cfg = Config::default();
+    srv_cfg.tcp_addr = addr.clone();
+    srv_cfg.tls_enabled = true;
+    srv_cfg.quic_enabled = true;
+    srv_cfg.dev_mode = true;
+    srv_cfg.allow_anonymous = true;
+    srv_cfg.chat_rate_msgs = 100;
+    srv_cfg.chat_rate_window_seconds = 3;
+    srv_cfg.chat_max_length = 4096;
+
+    let server = TcpServer::new(
+        srv_cfg,
+        Deps {
+            auth: Some(Arc::clone(&auth) as Arc<dyn AuthBackend>),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(bc),
+            scope_keys: Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
+            chat_kek: Some(Arc::clone(&kek)),
+            chat_key_sealer: Some(Arc::clone(&chat_keys) as Arc<dyn ChatKeySealer>),
+            authority: Some(Arc::clone(&authority) as _),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Deps::default()
+        },
+    );
+    let quic_cert = noxa_tlscert::Certificate {
+        chain: tls_cert.chain.clone(),
+        key: tls_cert.key.clone_key(),
+    };
+    let tcp_cert = noxa_tlscert::Certificate {
+        chain: tls_cert.chain.clone(),
+        key: tls_cert.key.clone_key(),
+    };
+    server.use_tls_material(tls_cert, server_fp.clone());
+    server.mark_running_for_external();
+
+    let (quic_ready_tx, quic_ready_rx) = tokio::sync::oneshot::channel();
+    let quic_srv = Arc::clone(&server);
+    let quic_addr = addr.clone();
+    let quic_task = tokio::spawn(async move {
+        let _ = quic_srv
+            .run_quic_listener(&quic_addr, &quic_cert, Some(quic_ready_tx))
+            .await;
+    });
+    let bound_quic = tokio::time::timeout(Duration::from_secs(5), quic_ready_rx)
+        .await
+        .expect("quic listener ready timeout")
+        .expect("quic listener bound");
+    assert_eq!(bound_quic.to_string(), addr);
+
+    // 2. Seed stale TOFU pin so first QUIC dial proves fail-closed TOFU mismatch
+    //    over QUIC (must NOT silently fall back to TCP!).
+    let ks_path = cli_dir.join("known_servers.json");
+    let known_servers = Arc::new(KnownServers::load_at(&ks_path));
+    let stale_fp = "11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11";
+    known_servers
+        .trust(&addr, stale_fp)
+        .expect("seed stale tofu fingerprint");
+
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut settings = default_settings();
+    settings.disable_quic = false;
+
+    let mut bcfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    bcfg.app_config = AppConfig {
+        settings,
+        settings_path: Some(cli_dir.join("settings.json")),
+        config_dir: Some(cli_dir.clone()),
+        known_servers: Some(Arc::clone(&known_servers)),
+        identity_manager: Some(identity_manager),
+        quic_dialer: Some(Arc::new(QuinnQuicDialer::new())),
+        ..AppConfig::default()
+    };
+    let mut bridge = ClientUiBridge::new(bcfg);
+
+    bridge.dispatch_ui_action(UiAction::ConnectSubmit {
+        addr: addr.clone(),
+        nickname: "QuicDesktop".to_owned(),
+        display_name: "QuicDesktop".to_owned(),
+        password: "live-quic-password".to_owned(),
+        remember_password: false,
+        guest_mode: false,
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        bridge.drain_events();
+        if bridge.ui_state().login.tofu_prompt.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for QUIC TOFU mismatch prompt; login.error={:?}",
+            bridge.ui_state().login.error
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let tofu = bridge
+        .ui_state()
+        .login
+        .tofu_prompt
+        .clone()
+        .expect("tofu prompt");
+    assert!(tofu.is_mismatch());
+    assert_eq!(tofu.fingerprint, server_fp);
+    // Allow any errant delayed TCP fallback beyond the QUIC head-start window to show up.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        0,
+        "stale-pin QUIC TOFU mismatch must NOT trigger TCP fallback before TofuAccept"
+    );
+
+    // 3. Trust fingerprint -> connects over live QUIC (`TransportKind::Quic`)!
+    bridge.dispatch_ui_action(UiAction::TofuAccept {
+        server_addr: tofu.server_addr,
+        fingerprint: tofu.fingerprint,
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        bridge.drain_events();
+        if let Some(srv) = bridge.ui_state().active_server()
+            && srv.connected
+            && srv.channels.iter().any(|c| c.id == 20)
+            && bridge
+                .app()
+                .cm_load()
+                .is_some_and(|cm| cm.scope_keys().current(0).is_some())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for QUIC snapshot; login.error={:?}",
+            bridge.ui_state().login.error
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let cm = bridge.app().cm_load().expect("active ConnManager");
+    assert_eq!(
+        cm.transport_kind(),
+        Some(TransportKind::Quic),
+        "expected active transport to be QUIC"
+    );
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        0,
+        "accepted QUIC connection should not have dialed TCP"
+    );
+
+    // 4. Send and receive encrypted chat message over live QUIC!
+    let msg_text = "Hello live QUIC noXa desktop!";
+    bridge.dispatch_ui_action(UiAction::SendMessage {
+        channel_id: 0,
+        dm_id: None,
+        scope: ComposerScope::Server,
+        text: msg_text.to_owned(),
+        reply_to_id: None,
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        bridge.drain_events();
+        if bridge
+            .ui_state()
+            .active_server()
+            .is_some_and(|srv| srv.messages.iter().any(|m| m.text == msg_text))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for QUIC chat echo"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    bridge.shutdown().await;
+    let _ = server.shutdown(Duration::from_secs(5)).await;
+    let _ = quic_task.await;
+    tcp_sentinel_task.abort();
+
+    // 5. Boot a TCP-only server (QUIC blocked/disabled on server) and verify
+    //    QuinnQuicDialer automatically falls back to TCP/TLS 1.3 (`TransportKind::TcpTls`)!
+    let mut tcp_only_cfg = Config::default();
+    tcp_only_cfg.tcp_addr = "127.0.0.1:0".to_owned();
+    tcp_only_cfg.tls_enabled = true;
+    tcp_only_cfg.quic_enabled = false;
+    tcp_only_cfg.dev_mode = true;
+    tcp_only_cfg.allow_anonymous = true;
+
+    let tcp_server = TcpServer::new(
+        tcp_only_cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&sm)),
+                Observers::default(),
+            )),
+            scope_keys: Some(scope_keys as Arc<dyn ScopeKeyStore>),
+            chat_kek: Some(kek),
+            chat_key_sealer: Some(chat_keys as Arc<dyn ChatKeySealer>),
+            authority: Some(authority),
+            extension_dispatcher: Some(ext as Arc<dyn ExtensionDispatcher>),
+            ..Deps::default()
+        },
+    );
+    tcp_server.use_tls_material(tcp_cert, server_fp.clone());
+    let tcp_run = Arc::clone(&tcp_server);
+    let tcp_task = tokio::spawn(async move { tcp_run.start().await });
+    tcp_server.wait_started().await;
+    let tcp_addr = tcp_server.local_addr().expect("bound tcp addr").to_string();
+
+    known_servers
+        .trust(&tcp_addr, &server_fp)
+        .expect("trust tcp fallback server");
+
+    let fb_id_mgr = IdentityManager::new(&cli_dir, "default", "off", None);
+    let fb_host = Arc::new(HeadlessWindowHost::default());
+    let mut fb_settings = default_settings();
+    fb_settings.disable_quic = false; // QUIC enabled on client, blocked/absent on server
+
+    let mut fb_cfg = BridgeConfig::with_host(Arc::clone(&fb_host) as Arc<dyn DesktopWindowHost>);
+    fb_cfg.app_config = AppConfig {
+        settings: fb_settings,
+        settings_path: Some(cli_dir.join("settings.json")),
+        config_dir: Some(cli_dir.clone()),
+        known_servers: Some(known_servers),
+        identity_manager: Some(fb_id_mgr),
+        quic_dialer: Some(Arc::new(QuinnQuicDialer::with_timeout(
+            Duration::from_millis(250),
+        ))),
+        ..AppConfig::default()
+    };
+    let mut fb_bridge = ClientUiBridge::new(fb_cfg);
+
+    fb_bridge.dispatch_ui_action(UiAction::ConnectSubmit {
+        addr: tcp_addr,
+        nickname: "QuicDesktop".to_owned(),
+        display_name: "QuicDesktop".to_owned(),
+        password: "live-quic-password".to_owned(),
+        remember_password: false,
+        guest_mode: false,
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        fb_bridge.drain_events();
+        if fb_bridge
+            .ui_state()
+            .active_server()
+            .is_some_and(|srv| srv.connected)
+            && fb_bridge.app().cm_load().is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for TCP fallback connect; login.error={:?}",
+            fb_bridge.ui_state().login.error
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let fb_cm = fb_bridge.app().cm_load().expect("fallback ConnManager");
+    assert_eq!(
+        fb_cm.transport_kind(),
+        Some(TransportKind::TcpTls),
+        "expected automatic fallback to TcpTls when QUIC is unavailable"
+    );
+
+    fb_bridge.shutdown().await;
+    let _ = tcp_server.shutdown(Duration::from_secs(5)).await;
+    let _ = tcp_task.await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+    let _ = std::fs::remove_dir_all(&cli_dir);
+}
+
+#[tokio::test]
+async fn wave_c2a_eframe_window_control_and_tray_commands() {
+    use noxa_client::desktop::WindowControlBackend;
+
+    struct RecordingWindowControl {
+        last_opacity: Mutex<Option<i32>>,
+        flashes: AtomicUsize,
+    }
+    impl WindowControlBackend for RecordingWindowControl {
+        fn flash_window_once(&self) -> Result<(), String> {
+            self.flashes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn set_window_opacity(&self, pct: i32) -> Result<(), String> {
+            *self.last_opacity.lock().unwrap() = Some(pct);
+            Ok(())
+        }
+    }
+
+    let wc = Arc::new(RecordingWindowControl {
+        last_opacity: Mutex::new(None),
+        flashes: AtomicUsize::new(0),
+    });
+    let host = Arc::new(
+        EframeWindowHost::default()
+            .with_os_tray(true)
+            .with_window_control(Arc::clone(&wc) as Arc<dyn WindowControlBackend>),
+    );
+    host.set_opacity(65)
+        .expect("set_opacity should succeed when WindowControlBackend is attached");
+    assert_eq!(host.opacity(), 65);
+    assert_eq!(*wc.last_opacity.lock().unwrap(), Some(65));
+    host.flash();
+    assert_eq!(wc.flashes.load(Ordering::Relaxed), 1);
+
+    let mut bridge = ClientUiBridge::new(BridgeConfig::with_host(
+        Arc::clone(&host) as Arc<dyn DesktopWindowHost>
+    ));
+    let tx = bridge.event_sender();
+    tx.try_send(BridgeEvent::TrayCommand {
+        event: "tray_toggle_window".to_owned(),
+        payload: None,
+    })
+    .unwrap();
+    bridge.drain_events();
+    assert!(host.is_hidden());
+    assert!(!bridge.tray().visible());
+
+    // Left-click tray show_window command syncs TrayController.visible AND shows/focuses host.
+    tx.try_send(BridgeEvent::TrayCommand {
+        event: "tray_show_window".to_owned(),
+        payload: None,
+    })
+    .unwrap();
+    bridge.drain_events();
+    assert!(!host.is_hidden());
+    assert!(bridge.tray().visible());
+    assert!(host.focus_count() >= 1);
+
+    // Persisted window_opacity (< 100) is applied on the first native frame render.
+    let mut opacity_settings = default_settings();
+    opacity_settings.window_opacity = 72;
+    let opacity_wc = Arc::new(RecordingWindowControl {
+        last_opacity: Mutex::new(None),
+        flashes: AtomicUsize::new(0),
+    });
+    let opacity_host = Arc::new(
+        EframeWindowHost::default()
+            .with_window_control(Arc::clone(&opacity_wc) as Arc<dyn WindowControlBackend>),
+    );
+    let mut opacity_cfg =
+        BridgeConfig::with_host(Arc::clone(&opacity_host) as Arc<dyn DesktopWindowHost>);
+    opacity_cfg.app_config.settings = opacity_settings;
+    let opacity_bridge = ClientUiBridge::new(opacity_cfg);
+    let summary = Arc::new(Mutex::new(HeadlessRunSummary {
+        frames_rendered: 0,
+        total_events_drained: 0,
+        total_actions_dispatched: 0,
+        close_requested: false,
+    }));
+    let mut app = NoxaEframeApp::new(
+        opacity_bridge,
+        Arc::clone(&opacity_host),
+        tokio::runtime::Handle::current(),
+        summary,
+    );
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.render_ui_frame(ui);
+    });
+    out.textures_delta.clear();
+    assert_eq!(*opacity_wc.last_opacity.lock().unwrap(), Some(72));
+    assert_eq!(opacity_host.opacity(), 72);
+    drop(app);
+
+    tx.try_send(BridgeEvent::TrayCommand {
+        event: "tray_quit".to_owned(),
+        payload: None,
+    })
+    .unwrap();
+    bridge.drain_events();
+    assert!(host.is_close_requested());
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_password_store_saves_post_auth_and_respects_remember_flag() {
+    use noxa_client::login_passwords::{LoginPasswordStore, LoginPasswords};
+    use noxa_client::{KeyProtectError, KeyProtector};
+    use zeroize::Zeroizing;
+
+    struct FakeProtector;
+    impl KeyProtector for FakeProtector {
+        fn available(&self) -> bool {
+            true
+        }
+        fn protection_name(&self) -> &str {
+            "test-protector"
+        }
+        fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, KeyProtectError> {
+            Ok(plain.iter().map(|b| b ^ 0x5A).collect())
+        }
+        fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyProtectError> {
+            Ok(Zeroizing::new(blob.iter().map(|b| b ^ 0x5A).collect()))
+        }
+    }
+
+    let dir = temp_test_dir("login-pw-intent");
+    let store = LoginPasswordStore::new(dir.join("pw"), Arc::new(FakeProtector));
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.login_password_store = Some(store.clone());
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    // 1. Submitting with remember_password = true must NOT persist before auth succeeds.
+    bridge.dispatch_ui_action(UiAction::ConnectSubmit {
+        addr: "127.0.0.1:1".to_owned(),
+        nickname: "alice".to_owned(),
+        display_name: "Alice".to_owned(),
+        password: "secret-password".to_owned(),
+        remember_password: true,
+        guest_mode: false,
+    });
+    assert!(
+        store.load("127.0.0.1:1", "alice").unwrap().is_empty(),
+        "password must NOT be saved before authentication succeeds"
+    );
+
+    // 2. A stale ConnectCompleted with mismatched attempt_id must NOT consume
+    //    or persist the newer attempt's credentials.
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id: 999,
+                addr: "127.0.0.1:1".to_owned(),
+                nickname: "alice".to_owned(),
+                result: ConnectTabResult {
+                    tab_id: "tab-stale".to_owned(),
+                    error: String::new(),
+                    ..Default::default()
+                },
+            },
+        ))
+        .unwrap();
+    bridge.drain_events();
+    assert!(
+        store.load("127.0.0.1:1", "alice").unwrap().is_empty(),
+        "stale attempt_id must NOT consume or persist a newer attempt's password"
+    );
+
+    // 3. Simulating ConnectCompleted with the matching attempt_id persists the password.
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id: 1,
+                addr: "127.0.0.1:1".to_owned(),
+                nickname: "alice".to_owned(),
+                result: ConnectTabResult {
+                    tab_id: "tab-1".to_owned(),
+                    error: String::new(),
+                    ..Default::default()
+                },
+            },
+        ))
+        .unwrap();
+    bridge.drain_events();
+    assert_eq!(
+        store.load("127.0.0.1:1", "alice").unwrap().password,
+        "secret-password"
+    );
+
+    // 3. Re-submitting with remember_password = false deletes stored credentials.
+    store
+        .save(
+            "127.0.0.1:2",
+            "bob",
+            &LoginPasswords {
+                password: "old-password".to_owned(),
+                server_password: String::new(),
+            },
+        )
+        .unwrap();
+    bridge.dispatch_ui_action(UiAction::ConnectSubmit {
+        addr: "127.0.0.1:2".to_owned(),
+        nickname: "bob".to_owned(),
+        display_name: "Bob".to_owned(),
+        password: String::new(),
+        remember_password: false,
+        guest_mode: false,
+    });
+    assert!(
+        store.load("127.0.0.1:2", "bob").unwrap().is_empty(),
+        "unchecking remember_password must delete stored credentials"
+    );
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn native_notification_privacy_and_disable_settings_enforced() {
+    use noxa_client::desktop::{BalloonBackend, SilentBalloonData};
+
+    struct RecordingBalloon {
+        sent: Mutex<Vec<(String, String)>>,
+    }
+    impl BalloonBackend for RecordingBalloon {
+        fn show_silent_balloon(&self, data: &SilentBalloonData) -> Result<(), String> {
+            let title = String::from_utf16_lossy(
+                data.title_utf16
+                    .split(|&u| u == 0)
+                    .next()
+                    .unwrap_or_default(),
+            );
+            let body = String::from_utf16_lossy(
+                data.info_utf16
+                    .split(|&u| u == 0)
+                    .next()
+                    .unwrap_or_default(),
+            );
+            self.sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((title, body));
+            Ok(())
+        }
+    }
+
+    let dir = temp_test_dir("pr557-notify-privacy");
+    let balloon = Arc::new(RecordingBalloon {
+        sent: Mutex::new(Vec::new()),
+    });
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.balloon_notifier = Some(Arc::new(noxa_client::desktop::BalloonNotifier::new(
+        Arc::clone(&balloon) as Arc<dyn BalloonBackend>,
+    )));
+    cfg.app_config = AppConfig {
+        settings: default_settings(),
+        settings_path: Some(dir.join("settings.json")),
+        config_dir: Some(dir.clone()),
+        ..AppConfig::default()
+    };
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    let toast_event = || BridgeEvent::AppEvent {
+        origin_tab_id: Some("tab-1".to_owned()),
+        name: "toast".to_owned(),
+        payload: serde_json::json!({
+            "title": "Bob",
+            "body": "Top secret body",
+            "tone": "info"
+        }),
+    };
+
+    // 1. windows_notifications = Some(false) must suppress native balloon fallback completely.
+    bridge
+        .app()
+        .update_settings(|s| {
+            s.windows_notifications = Some(false);
+            s.native_notification_previews = Some(true);
+        })
+        .unwrap();
+    bridge.event_sender().try_send(toast_event()).unwrap();
+    bridge.drain_events();
+    assert!(
+        balloon.sent.lock().unwrap().is_empty(),
+        "windows_notifications=false must suppress native notification delivery"
+    );
+
+    // 2. native_notification_previews = Some(false) must redact sender and body.
+    bridge
+        .app()
+        .update_settings(|s| {
+            s.windows_notifications = Some(true);
+            s.native_notification_previews = Some(false);
+        })
+        .unwrap();
+    bridge.event_sender().try_send(toast_event()).unwrap();
+    bridge.drain_events();
+    let sent = balloon.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "noXa");
+    assert_eq!(sent[0].1, "New message");
+
+    // 3. native_notification_previews = Some(true) delivers full title and body.
+    bridge
+        .app()
+        .update_settings(|s| {
+            s.windows_notifications = Some(true);
+            s.native_notification_previews = Some(true);
+        })
+        .unwrap();
+    bridge.event_sender().try_send(toast_event()).unwrap();
+    bridge.drain_events();
+    let sent = balloon.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].0, "Bob");
+    assert_eq!(sent[1].1, "Top secret body");
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
