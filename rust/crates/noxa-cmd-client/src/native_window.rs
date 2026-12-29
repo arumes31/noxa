@@ -1,4 +1,4 @@
-//! Native GPU window host built on `eframe 0.38.1` (`glow` + `accesskit`),
+//! Native GPU window host built on `eframe 0.38.1` (`glow`),
 //! implementing [`DesktopWindowHost`] and driving [`ClientUiBridge`] inside a
 //! frameless ADR-001 viewport (`1280×800`, min `960×600`, title `"noXa"`).
 
@@ -257,8 +257,9 @@ impl DesktopWindowHost for EframeWindowHost {
             .map_err(|e| format!("resolve folder ({}): {e}", dir.display()))?;
         #[cfg(target_os = "windows")]
         let mut cmd = {
-            let mut c = Command::new("explorer");
-            c.arg(&canon);
+            let target = normalize_windows_explorer_path(&canon);
+            let mut c = Command::new(noxa_client::desktop::resolve_windows_explorer_path());
+            c.arg(&target);
             c
         };
         #[cfg(target_os = "macos")]
@@ -454,7 +455,7 @@ impl eframe::App for NoxaEframeApp {
     }
 }
 
-/// Starts the native `eframe 0.38.1` (`glow` + `accesskit`) event loop for
+/// Starts the native `eframe 0.38.1` (`glow`) event loop for
 /// `bridge` and returns the session frame/event summary once the window exits.
 pub fn run_eframe_host(
     title: &str,
@@ -496,10 +497,33 @@ pub fn run_eframe_host(
     Ok(final_summary)
 }
 
+/// Strips Windows `\\?\` verbatim path prefixes before passing a canonicalized
+/// path to `explorer.exe` (`\\?\UNC\server\share` -> `\\server\share`,
+/// `\\?\C:\...` -> `C:\...`), leaving non-verbatim paths unchanged.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn normalize_windows_explorer_path(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        if rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\'
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Frameless windows have no OS resize border in winit; trigger edge resize
 /// when the pointer hovers/presses within 5 logical points of any window edge.
 fn resize_edges(ui: &egui::Ui) {
-    if ui.ctx().egui_is_using_pointer() || ui.ctx().egui_wants_pointer_input() {
+    if ui.ctx().egui_is_using_pointer() {
         return;
     }
     let rect = ui.max_rect();
@@ -530,5 +554,39 @@ fn resize_edges(ui: &egui::Ui) {
     if ui.input(|i| i.pointer.primary_pressed()) {
         ui.ctx()
             .send_viewport_cmd(ViewportCommand::BeginResize(dir));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_windows_explorer_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn normalize_windows_explorer_path_strips_verbatim_prefixes() {
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\C:\Users\Daniel\Downloads")),
+            PathBuf::from(r"C:\Users\Daniel\Downloads")
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\C:\")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\UNC\fileserver\share\dir")),
+            PathBuf::from(r"\\fileserver\share\dir")
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\unc\fileserver\share")),
+            PathBuf::from(r"\\fileserver\share")
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"C:\Users\Daniel")),
+            PathBuf::from(r"C:\Users\Daniel")
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new("/home/user/downloads")),
+            PathBuf::from("/home/user/downloads")
+        );
     }
 }

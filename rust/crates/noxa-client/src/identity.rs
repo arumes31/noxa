@@ -611,6 +611,12 @@ pub fn save_identity_with_protection(
 ) -> Result<(), String> {
     let mut out = id.clone();
     out.protection.clear();
+    if wanted && !protector.available() && strict {
+        return Err(format!(
+            "protect identity: {} is unavailable on this platform",
+            protector.protection_name()
+        ));
+    }
     if wanted && protector.available() {
         let mut protect_failed = false;
         for field in [&mut out.private_key, &mut out.x25519_private] {
@@ -1633,6 +1639,38 @@ mod tests {
         );
         assert!(local_tombs(&mgr.local_deletion_base(), None).is_empty());
         assert!(!mgr.deletion_fence().is_deleted(&loaded.public_key));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_identity_with_protection_strict_fails_closed_when_unavailable() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let root = std::env::temp_dir().join(format!("noxa-id-strict-{}", hex::encode(rnd)));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("default.json");
+
+        let mut id = Identity::generate("Strict").unwrap();
+        id.protection = PROTECTION_DPAPI.to_string();
+
+        let err = save_identity_with_protection(
+            &path,
+            &mut id,
+            &crate::keyprotect::NoopKeyProtector,
+            true,
+            true,
+        )
+        .expect_err("strict=true must fail closed when protector is unavailable");
+        assert!(
+            err.contains("unavailable"),
+            "expected unavailable error, got: {err}"
+        );
+        assert!(
+            !path.exists(),
+            "plaintext identity file must not be written when strict protection fails"
+        );
+        assert_eq!(id.protection, PROTECTION_DPAPI);
 
         let _ = fs::remove_dir_all(&root);
     }

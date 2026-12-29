@@ -134,7 +134,7 @@ impl RatchetCore for FakeCore {
     fn apply(&self, _req: &Request) -> Result<Response, ratchet_core::Error> {
         // Return an uncoded "ratchet: ..." error matching Go's fake core.
         let bad = Request::new("invalid_op", vec![1u8; 32]);
-        shared_ratchet_engine().apply(&bad)
+        ratchet_core::Engine::new().apply(&bad)
     }
 }
 
@@ -1668,7 +1668,7 @@ fn otk_closure_retires_only_server_proved_closed_keys() {
     let a = store.account_authority(snap.fence).unwrap();
     let mut create = Request::new(OP_NEW_ACCOUNT, store.core_key().unwrap());
     create.count = 3;
-    let created = shared_ratchet_engine().apply(&create).unwrap();
+    let created = ratchet_core::Engine::new().apply(&create).unwrap();
     let bundle_keys = created.bundle.as_ref().unwrap().one_time_keys.clone();
     let issued = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1950,7 +1950,7 @@ fn recovery_ceremony_restored_cert_rotation_hostile_and_cancel() {
     // Seed server with an older epoch-3, generation-5 signed publication (lost local store).
     let mut create = Request::new(OP_NEW_ACCOUNT, vec![7u8; 32]);
     create.count = 1;
-    let created = shared_ratchet_engine().apply(&create).unwrap();
+    let created = ratchet_core::Engine::new().apply(&create).unwrap();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

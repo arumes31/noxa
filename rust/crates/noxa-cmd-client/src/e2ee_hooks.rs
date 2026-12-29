@@ -5,7 +5,7 @@
 //! and `"olm_pending"` doorbell consumption.
 
 use std::collections::{BTreeSet, HashMap};
-use std::net::IpAddr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -344,12 +344,15 @@ impl HostE2eeHooks {
         Ok(mgr)
     }
 
-    fn ensure_manager_for_ref(
+    async fn ensure_manager_for_ref_async(
         self: &Arc<Self>,
         cm: &ConnManager,
     ) -> Result<Arc<RatchetSessionManager>, String> {
         if let Some(arc_cm) = self.resolve_arc_cm(cm) {
-            return self.ensure_ratchet_manager(&arc_cm);
+            let hooks = Arc::clone(self);
+            return tokio::task::spawn_blocking(move || hooks.ensure_ratchet_manager(&arc_cm))
+                .await
+                .map_err(|e| format!("ratchet init task panicked: {e}"))?;
         }
         let key = Self::tab_key(cm);
         self.ratchets
@@ -781,10 +784,11 @@ impl HostE2eeHooks {
         }
     }
 
-    /// Closes and drops the `RatchetSessionManager` and caches for `tab_id` so
-    /// background `ratchet-drain` threads and durable store handles do not leak
-    /// when a tab closes.
-    pub fn close_tab(&self, tab_id: &str) {
+    /// Detaches the `RatchetSessionManager` and caches for `tab_id` without
+    /// blocking on `RatchetSession::stop`; callers must close the returned
+    /// manager off the UI / async worker thread.
+    #[must_use]
+    pub fn detach_tab(&self, tab_id: &str) -> Option<Arc<RatchetSessionManager>> {
         let key = if tab_id.is_empty() { "default" } else { tab_id };
         let removed_mgr = self
             .ratchets
@@ -796,14 +800,36 @@ impl HostE2eeHooks {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
-        if let Some(mgr) = removed_mgr {
+        removed_mgr
+    }
+
+    /// Closes and drops the `RatchetSessionManager` and caches for `tab_id` so
+    /// background `ratchet-drain` threads and durable store handles do not leak
+    /// when a tab closes.
+    pub fn close_tab(&self, tab_id: &str) {
+        if let Some(mgr) = self.detach_tab(tab_id) {
             mgr.close();
         }
     }
 
-    /// Shuts down all active `RatchetSessionManager` instances cleanly.
-    pub fn close_all(&self) {
-        let managers: Vec<Arc<RatchetSessionManager>> = {
+    /// Detaches `tab_id` immediately and offloads the blocking
+    /// `RatchetSessionManager::close` onto `tokio::task::spawn_blocking` when a
+    /// Tokio runtime is active.
+    pub fn close_tab_nonblocking(&self, tab_id: &str) {
+        if let Some(mgr) = self.detach_tab(tab_id) {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || mgr.close());
+            } else {
+                mgr.close();
+            }
+        }
+    }
+
+    /// Detaches all active `RatchetSessionManager` instances and clears per-tab
+    /// caches without blocking.
+    #[must_use]
+    pub fn detach_all(&self) -> Vec<Arc<RatchetSessionManager>> {
+        let managers = {
             let mut map = self.ratchets.lock().unwrap_or_else(PoisonError::into_inner);
             map.drain().map(|(_, e)| e.mgr).collect()
         };
@@ -811,9 +837,29 @@ impl HostE2eeHooks {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        for mgr in managers {
+        managers
+    }
+
+    /// Shuts down all active `RatchetSessionManager` instances cleanly.
+    pub fn close_all(&self) {
+        for mgr in self.detach_all() {
             mgr.close();
         }
+    }
+
+    /// Asynchronously shuts down all active `RatchetSessionManager` instances
+    /// by offloading their blocking `close()` calls onto Tokio's blocking pool.
+    pub async fn close_all_async(&self) {
+        let managers = self.detach_all();
+        if managers.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for mgr in managers {
+                mgr.close();
+            }
+        })
+        .await;
     }
 
     /// Erases persisted decrypted ratchet records for `peer` in `cm`'s durable
@@ -1040,7 +1086,7 @@ impl RatchetAppHook for HostRatchetHook {
 
     fn is_ready<'a>(&'a self, cm: &'a ConnManager) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let Ok(mgr) = self.hooks.ensure_manager_for_ref(cm) else {
+            let Ok(mgr) = self.hooks.ensure_manager_for_ref_async(cm).await else {
                 return false;
             };
             mgr.ratchet_consumer_on(None).is_ok()
@@ -1049,7 +1095,7 @@ impl RatchetAppHook for HostRatchetHook {
 
     fn blocked_reason<'a>(&'a self, cm: &'a ConnManager) -> BoxFuture<'a, String> {
         Box::pin(async move {
-            match self.hooks.ensure_manager_for_ref(cm) {
+            match self.hooks.ensure_manager_for_ref_async(cm).await {
                 Ok(mgr) => mgr.ratchet_blocked_reason().0,
                 Err(err) => err,
             }
@@ -1068,7 +1114,8 @@ impl RatchetAppHook for HostRatchetHook {
         Box::pin(async move {
             let mgr = self
                 .hooks
-                .ensure_manager_for_ref(cm)
+                .ensure_manager_for_ref_async(cm)
+                .await
                 .map_err(|err| (err, false))?;
             let op_id = operation_id.to_owned();
             let peer = target.to_owned();
@@ -1096,7 +1143,7 @@ impl RatchetAppHook for HostRatchetHook {
         text: &'a str,
     ) -> BoxFuture<'a, Result<ConversationSendResult, String>> {
         Box::pin(async move {
-            let mgr = self.hooks.ensure_manager_for_ref(cm)?;
+            let mgr = self.hooks.ensure_manager_for_ref_async(cm).await?;
             let gid = group_id.to_owned();
             let rref = reference.to_owned();
             let body = text.to_owned();
@@ -1111,12 +1158,28 @@ impl RatchetAppHook for HostRatchetHook {
     }
 
     fn on_authenticated(&self, cm: &Arc<ConnManager>) {
-        let _ = self.hooks.ensure_ratchet_manager(cm);
+        let hooks = Arc::clone(&self.hooks);
+        let cm = Arc::clone(cm);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                let _ = hooks.ensure_ratchet_manager(&cm);
+            });
+        } else {
+            let _ = hooks.ensure_ratchet_manager(&cm);
+        }
     }
 
     fn on_olm_pending(&self, cm: &Arc<ConnManager>) {
         self.hooks.olm_pending_count.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mgr) = self.hooks.ensure_ratchet_manager(cm) {
+        let hooks = Arc::clone(&self.hooks);
+        let cm = Arc::clone(cm);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                if let Ok(mgr) = hooks.ensure_ratchet_manager(&cm) {
+                    mgr.ring_ratchet();
+                }
+            });
+        } else if let Ok(mgr) = hooks.ensure_ratchet_manager(&cm) {
             mgr.ring_ratchet();
         }
     }
@@ -1258,6 +1321,17 @@ impl RatchetSessionHost for ConnRatchetHost {
         );
     }
 
+    fn on_project(&self, records: &[RatchetRecord], is_new: bool) {
+        if is_new {
+            // Live new records also flow through `on_emit_event` after the
+            // session-current check; only project durable history replay here.
+            return;
+        }
+        for rec in records {
+            self.hooks.emit_local_ratchet_record(&self.cm, rec.clone());
+        }
+    }
+
     fn on_emit_event(&self, event_json: &str) {
         let Ok(val) = serde_json::from_str::<Value>(event_json) else {
             return;
@@ -1280,28 +1354,72 @@ impl RatchetSessionHost for ConnRatchetHost {
 }
 
 /// Returns `true` strictly when `addr`'s host component is `localhost` or a
-/// loopback IP address (`127.0.0.0/8`, `::1`).
+/// loopback IP address (`127.0.0.0/8`, `::1`), with valid optional `:port`.
 pub(crate) fn is_loopback_addr(addr: &str) -> bool {
     let trimmed = addr.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let host = if let Some(rest) = trimmed.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((h, _)) => h,
-            None => return false,
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return false;
+            }
         }
-    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
-        if port.bytes().all(|b| b.is_ascii_digit()) && !h.contains(':') {
-            h
-        } else {
-            trimmed
+        return h.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = if let Some((h, port)) = trimmed.rsplit_once(':') {
+        if h.contains(':') {
+            return trimmed.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
         }
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
+        h
     } else {
         trimmed
     };
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_addr;
+
+    #[test]
+    fn is_loopback_addr_enforces_strict_ipv6_brackets_and_ports() {
+        assert!(is_loopback_addr("[::1]:12333"));
+        assert!(is_loopback_addr("[::1]"));
+        assert!(is_loopback_addr("::1"));
+        assert!(is_loopback_addr("127.0.0.1:12333"));
+        assert!(is_loopback_addr("127.0.0.1"));
+        assert!(is_loopback_addr("localhost:12333"));
+        assert!(is_loopback_addr("localhost"));
+
+        assert!(!is_loopback_addr("[::1]evil.example.com:9987"));
+        assert!(!is_loopback_addr("[localhost].evil.com:443"));
+        assert!(!is_loopback_addr("[localhost]:443"));
+        assert!(!is_loopback_addr("localhost:"));
+        assert!(!is_loopback_addr("[::1]:"));
+        assert!(!is_loopback_addr("[::1]:99999"));
+        assert!(!is_loopback_addr("127.0.0.1:"));
+        assert!(!is_loopback_addr("127.0.0.1:99999"));
+        assert!(!is_loopback_addr("127.0.0.1:+80"));
+        assert!(!is_loopback_addr(""));
+    }
 }

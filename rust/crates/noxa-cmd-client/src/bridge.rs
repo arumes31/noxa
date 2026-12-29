@@ -586,7 +586,20 @@ impl Drop for ClientUiBridge {
         self.ui_state.login.password.zeroize();
         self.ui_state.settings_draft.export_passphrase.zeroize();
         if let Some(ref hooks) = self.e2ee_hooks {
-            hooks.close_all();
+            let managers = hooks.detach_all();
+            if !managers.is_empty() {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn_blocking(move || {
+                        for mgr in managers {
+                            mgr.close();
+                        }
+                    });
+                } else {
+                    for mgr in managers {
+                        mgr.close();
+                    }
+                }
+            }
         }
         self.hotkeys.close();
         self.gaming_overlay.close();
@@ -969,14 +982,16 @@ impl ClientUiBridge {
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
         self.ui_state.settings_draft.export_passphrase.zeroize();
+        // Close live connections before stopping ratchet sessions so any
+        // in-flight Olm RPC aborts immediately instead of blocking shutdown.
+        self.app.shutdown().await;
         if let Some(ref hooks) = self.e2ee_hooks {
-            hooks.close_all();
+            hooks.close_all_async().await;
         }
         let _ = self.display_power.shutdown();
         self.hotkeys.close();
         self.gaming_overlay.close();
         self.audio_playback.stop_all();
-        self.app.shutdown().await;
     }
 
     // --- Event Projection (`App` -> `UiState` + desktop controllers) ---------
@@ -1107,7 +1122,7 @@ impl ClientUiBridge {
                 if let Some(tab_id) = payload.as_str() {
                     self.record_closed_tab(tab_id);
                     if let Some(ref hooks) = self.e2ee_hooks {
-                        hooks.close_tab(tab_id);
+                        hooks.close_tab_nonblocking(tab_id);
                     }
                     self.seen_ratchet_keys.remove(tab_id);
                     if let Some(idx) = self
@@ -2188,14 +2203,8 @@ impl ClientUiBridge {
             (raw_text.to_owned(), E2eeBadgeState::None)
         };
 
-        let id = {
-            let wire_id = json_u64(obj.get("id").or_else(|| obj.get("message_id")));
-            if wire_id > 0 {
-                wire_id
-            } else {
-                self.next_msg_id.fetch_add(1, Ordering::Relaxed)
-            }
-        };
+        let id =
+            self.allocate_server_msg_id(json_u64(obj.get("id").or_else(|| obj.get("message_id"))));
         let timestamp = obj
             .get("timestamp")
             .and_then(Value::as_str)
@@ -2336,6 +2345,7 @@ impl ClientUiBridge {
                 return;
             }
         }
+        let (_, local_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
         let author_name = self.ui_state.servers[target_idx]
             .members
             .iter()
@@ -2380,10 +2390,18 @@ impl ClientUiBridge {
                 dm.unread_count = dm.unread_count.saturating_add(1);
             }
         } else {
+            let conv_title = if rec.is_self
+                || rec.sender.is_empty()
+                || (!local_uid.is_empty() && rec.sender == local_uid)
+            {
+                dm_id.clone()
+            } else {
+                author_name.clone()
+            };
             srv.dm_conversations.push(DmConversationItem {
                 id: dm_id.clone(),
                 peer_uid: dm_id.clone(),
-                title: sanitize_display_text(&author_name),
+                title: sanitize_display_text(&conv_title),
                 last_preview: plain.clone(),
                 last_timestamp: String::new(),
                 unread_count: u32::from(!rec.is_self && !view_matches),
@@ -2441,14 +2459,8 @@ impl ClientUiBridge {
         let is_self = (!self_uid.is_empty() && author_uid == self_uid)
             || (!self_cid.is_empty()
                 && obj.get("from_client_id").and_then(Value::as_str) == Some(self_cid.as_str()));
-        let id = {
-            let wire_id = json_u64(obj.get("id").or_else(|| obj.get("message_id")));
-            if wire_id > 0 {
-                wire_id
-            } else {
-                self.next_msg_id.fetch_add(1, Ordering::Relaxed)
-            }
-        };
+        let id =
+            self.allocate_server_msg_id(json_u64(obj.get("id").or_else(|| obj.get("message_id"))));
         let timestamp = obj
             .get("timestamp")
             .and_then(Value::as_str)
@@ -3575,13 +3587,20 @@ impl ClientUiBridge {
                 }
             }
             UiAction::CloseServerTab(idx) => {
-                if let Some(removed) = self.remove_server_tab(idx) {
+                if let Some((removed, detached_mgr)) = self.remove_server_tab_detached(idx) {
                     let tab_id = removed.tab_id;
                     self.record_closed_tab(&tab_id);
                     let app = Arc::clone(&self.app);
-                    let _ = self.spawn_task(async move {
-                        app.disconnect_tab(&tab_id).await;
-                    });
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        self.in_flight_tasks.push(handle.spawn(async move {
+                            app.disconnect_tab(&tab_id).await;
+                            if let Some(mgr) = detached_mgr {
+                                let _ = tokio::task::spawn_blocking(move || mgr.close()).await;
+                            }
+                        }));
+                    } else if let Some(mgr) = detached_mgr {
+                        mgr.close();
+                    }
                     self.sync_unread_tray();
                     self.sync_voice_controllers();
                 }
@@ -3622,15 +3641,19 @@ impl ClientUiBridge {
                 {
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
+                    let repaint_ctx = Arc::clone(&self.repaint_ctx);
                     let tid = tab_id.clone();
                     let _ = self.spawn_task(async move {
                         let result = app.list_devices_for_tab(&tid).await;
-                        let _ = tx.try_send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::DevicesLoaded {
-                                tab_id: tid,
-                                result,
-                            },
-                        ));
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::DevicesLoaded {
+                                    tab_id: tid,
+                                    result,
+                                },
+                            ))
+                            .await;
+                        wake_repaint(&repaint_ctx);
                     });
                 }
             }
@@ -4537,19 +4560,23 @@ impl ClientUiBridge {
                 }
                 let app = Arc::clone(&self.app);
                 let tx = self.event_tx.clone();
+                let repaint_ctx = Arc::clone(&self.repaint_ctx);
                 let dev_for_task = device_id.clone();
                 let tab_for_task = tab_id.clone();
                 let _ = self.spawn_task(async move {
                     let result = app
                         .revoke_device_for_tab(&tab_for_task, &dev_for_task)
                         .await;
-                    let _ = tx.try_send(BridgeEvent::AsyncOutcome(
-                        BridgeAsyncOutcome::DeviceRevokeCompleted {
-                            tab_id: tab_for_task,
-                            device_id: dev_for_task,
-                            result,
-                        },
-                    ));
+                    let _ = tx
+                        .send(BridgeEvent::AsyncOutcome(
+                            BridgeAsyncOutcome::DeviceRevokeCompleted {
+                                tab_id: tab_for_task,
+                                device_id: dev_for_task,
+                                result,
+                            },
+                        ))
+                        .await;
+                    wake_repaint(&repaint_ctx);
                 });
             }
 
@@ -5031,14 +5058,46 @@ impl ClientUiBridge {
         }
     }
 
+    fn allocate_server_msg_id(&self, wire_id: u64) -> u64 {
+        if wire_id > 0 && wire_id < LOCAL_RATCHET_MSG_ID_BASE {
+            return wire_id;
+        }
+        loop {
+            let raw = self.next_msg_id.fetch_add(1, Ordering::Relaxed);
+            let masked = raw & (LOCAL_RATCHET_MSG_ID_BASE - 1);
+            if masked > 0 {
+                return masked;
+            }
+        }
+    }
+
     fn remove_server_tab(&mut self, idx: usize) -> Option<ServerTabState> {
+        let (removed, detached_mgr) = self.remove_server_tab_detached(idx)?;
+        if let Some(mgr) = detached_mgr {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || mgr.close());
+            } else {
+                mgr.close();
+            }
+        }
+        Some(removed)
+    }
+
+    fn remove_server_tab_detached(
+        &mut self,
+        idx: usize,
+    ) -> Option<(
+        ServerTabState,
+        Option<Arc<noxa_client::ratchet::RatchetSessionManager>>,
+    )> {
         if idx >= self.ui_state.servers.len() {
             return None;
         }
         let removed = self.ui_state.servers.remove(idx);
-        if let Some(ref hooks) = self.e2ee_hooks {
-            hooks.close_tab(&removed.tab_id);
-        }
+        let detached_mgr = self
+            .e2ee_hooks
+            .as_ref()
+            .and_then(|hooks| hooks.detach_tab(&removed.tab_id));
         self.scoped_messages
             .retain(|(tid, _), _| tid != &removed.tab_id);
         self.seen_ratchet_keys.remove(&removed.tab_id);
@@ -5067,7 +5126,7 @@ impl ClientUiBridge {
         if let Some(active) = self.ui_state.active_server() {
             self.app.set_active_tab(&active.tab_id);
         }
-        Some(removed)
+        Some((removed, detached_mgr))
     }
 
     fn record_closed_tab(&mut self, tab_id: &str) {

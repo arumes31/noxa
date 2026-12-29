@@ -576,6 +576,7 @@ pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Res
         &current_exe,
         &env,
         &OsProcessLauncher,
+        // shortcut: DefaultExclusiveRename returns Unsupported on Windows/macOS; wire Win32 ReplaceFileW/MoveFileExW adapter in Wave C2
         Arc::new(DefaultExclusiveRename),
         out,
     )

@@ -4188,3 +4188,94 @@ async fn wave_c1_native_host_opacity_and_async_dispatch_guards() {
 
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn wave_c1_server_msg_id_namespace_guard_and_self_dm_title() {
+    use noxa_client::ratchet::{RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body};
+    use noxa_cmd_client::LOCAL_RATCHET_MSG_ID_BASE;
+
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut bridge = ClientUiBridge::new(BridgeConfig::with_host(
+        Arc::clone(&host) as Arc<dyn DesktopWindowHost>
+    ));
+
+    bridge.ui_state_mut().show_login = false;
+    bridge.ui_state_mut().servers = vec![ServerTabState {
+        tab_id: "tab-ns".to_owned(),
+        label: "Server".to_owned(),
+        connected: true,
+        active_channel_id: 1,
+        ..Default::default()
+    }];
+    bridge.ui_state_mut().active_server_idx = 0;
+
+    // 1. Server-supplied message IDs in the reserved local ratchet namespace
+    // (>= LOCAL_RATCHET_MSG_ID_BASE) must be remapped below LOCAL_RATCHET_MSG_ID_BASE.
+    bridge.apply_app_event_for_tab(
+        Some("tab-ns"),
+        "chat_message",
+        &serde_json::json!({
+            "id": LOCAL_RATCHET_MSG_ID_BASE + 7,
+            "channel_id": 1,
+            "from": "Mallory",
+            "from_unique_id": "mallory-uid",
+            "text": "forged high-bit id"
+        }),
+    );
+    bridge.apply_app_event_for_tab(
+        Some("tab-ns"),
+        "chat_message",
+        &serde_json::json!({
+            "id": LOCAL_RATCHET_MSG_ID_BASE,
+            "channel_id": 1,
+            "from": "Mallory",
+            "from_unique_id": "mallory-uid",
+            "text": "exact boundary id"
+        }),
+    );
+    let msgs = &bridge.ui_state().servers[0].messages;
+    assert_eq!(msgs.len(), 2);
+    for msg in msgs {
+        assert!(
+            msg.id > 0 && msg.id < LOCAL_RATCHET_MSG_ID_BASE,
+            "server message id {} must be remapped strictly below LOCAL_RATCHET_MSG_ID_BASE",
+            msg.id
+        );
+    }
+    assert_ne!(msgs[0].id, msgs[1].id);
+
+    // 2. Self-sent local ratchet DM record uses peer (`dm_id`) as conversation title,
+    // not the current user's own sender name/UID.
+    let self_rec = RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        key: "self-sent-1".to_owned(),
+        logical_id: "self-msg-1".to_owned(),
+        scope: "direct".to_owned(),
+        peer: "bob-peer-uid".to_owned(),
+        sender: "alice-self-uid".to_owned(),
+        purpose: "chat".to_owned(),
+        body: ratchet_chat_body("hello bob from self"),
+        is_self: true,
+        ..Default::default()
+    };
+    bridge
+        .event_sender()
+        .send(BridgeEvent::LocalRatchetMessage {
+            tab_id: "tab-ns".to_owned(),
+            record: Box::new(self_rec),
+        })
+        .await
+        .expect("send local ratchet record");
+    bridge.drain_events();
+    let dm = bridge.ui_state().servers[0]
+        .dm_conversations
+        .iter()
+        .find(|d| d.id == "bob-peer-uid")
+        .expect("DM conversation created for self-sent ratchet record");
+    assert_eq!(
+        dm.title, "bob-peer-uid",
+        "self-sent DM conversation title must use peer dm_id, not sender author_name"
+    );
+
+    bridge.shutdown().await;
+}

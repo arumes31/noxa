@@ -31,9 +31,6 @@ tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 url = "2"
 zeroize = "1"
 
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit"] }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 # Load libwayland dynamically so headless Linux CI builds without libwayland-dev.
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen"] }
