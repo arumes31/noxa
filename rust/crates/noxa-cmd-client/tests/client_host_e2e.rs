@@ -4042,6 +4042,9 @@ async fn wave_c1_erase_cleared_archive_removes_ratchet_plaintext() {
         ) -> Result<[u8; 32], RatchetError> {
             Err(RatchetError::wrapped("device_unavailable", "unused"))
         }
+        fn key_protector(&self) -> Arc<dyn noxa_client::KeyProtector> {
+            noxa_client_win32::default_key_protector()
+        }
     }
 
     let data_dir = temp_test_dir("wave-c1-erase-archive");
@@ -4948,6 +4951,9 @@ async fn pr554_check_outbox_cancelable_blocks_pending_and_allows_resolved_or_ack
             _fresh: bool,
         ) -> Result<[u8; 32], RatchetError> {
             Err(RatchetError::wrapped("device_unavailable", "unused"))
+        }
+        fn key_protector(&self) -> Arc<dyn noxa_client::KeyProtector> {
+            noxa_client_win32::default_key_protector()
         }
     }
 

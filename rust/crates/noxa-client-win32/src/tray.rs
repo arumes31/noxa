@@ -312,7 +312,7 @@ mod win32_impl {
     }
 
     #[allow(unsafe_code)]
-    fn init_tray_icon(state: &TrayStateHandle) {
+    fn init_tray_icon(state: &TrayStateHandle) -> bool {
         let new_icon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
         let nid = {
             let mut st = state.borrow_mut();
@@ -323,11 +323,13 @@ mod win32_impl {
         // `Shell_NotifyIconW`, preventing re-entrant aliasing if Win32 dispatches
         // synchronous cross-thread messages (e.g. `TaskbarCreated`).
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+        let added = ok != 0;
         if let Ok(mut st) = state.try_borrow_mut()
             && st.alive.load(Ordering::Acquire)
         {
-            st.icon_added = ok != 0;
+            st.icon_added = added;
         }
+        added
     }
 
     #[allow(unsafe_code)]
@@ -824,7 +826,32 @@ mod win32_impl {
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
                 }
-                init_tray_icon(&state);
+                let added = init_tray_icon(&state);
+                if !added {
+                    // Initial `Shell_NotifyIconW(NIM_ADD)` failed (e.g. headless
+                    // session without an Explorer notification area); clean up
+                    // window and state and report failure so the host falls back
+                    // to ordinary taskbar minimize rather than hiding invisibly.
+                    mark_dead_and_cleanup(&state);
+                    drop(state);
+                    // SAFETY: Destroy this thread's HWND and reclaim `GWLP_USERDATA`.
+                    unsafe {
+                        if IsWindow(hwnd) != 0 {
+                            DestroyWindow(hwnd);
+                        }
+                        if IsWindow(hwnd) != 0 {
+                            let remaining =
+                                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayStateHandle;
+                            if !remaining.is_null() {
+                                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                                let st = Box::from_raw(remaining);
+                                mark_dead_and_cleanup(&st);
+                            }
+                        }
+                    }
+                    let _ = ready_tx.send(Err("Shell_NotifyIconW(NIM_ADD) failed".to_owned()));
+                    return;
+                }
                 drop(state);
 
                 let _ = ready_tx.send(Ok(hwnd as usize));
@@ -898,7 +925,15 @@ mod windows_tests {
             hide_window: Arc::new(|| {}),
             emit_event: Arc::new(|_, _| {}),
         };
-        let tray = Win32TrayBackend::new(callbacks).expect("start Win32 tray backend");
+        let tray = match Win32TrayBackend::new(callbacks) {
+            Ok(tray) => tray,
+            Err(err) if err.contains("Shell_NotifyIconW(NIM_ADD) failed") => {
+                // Headless Windows CI runners without an Explorer shell fail
+                // `NIM_ADD` cleanly so the host keeps taskbar-minimize fallback.
+                return;
+            }
+            Err(err) => panic!("start Win32 tray backend: {err}"),
+        };
         tray.set_icon(
             TrayIconKey {
                 state: TrayIconState::Idle,

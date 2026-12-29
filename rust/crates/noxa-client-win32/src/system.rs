@@ -602,7 +602,8 @@ impl TaskbarBackend for Win32TaskbarBackend {
 pub struct Win32ToastBackend {
     callback: Mutex<Option<ToastActivationCallback>>,
     registered: Mutex<bool>,
-    balloon: Win32BalloonBackend,
+    #[cfg(target_os = "windows")]
+    active_balloons: Mutex<std::collections::HashMap<(String, String), (usize, u32)>>,
 }
 
 impl Default for Win32ToastBackend {
@@ -617,7 +618,8 @@ impl Win32ToastBackend {
         Self {
             callback: Mutex::new(None),
             registered: Mutex::new(false),
-            balloon: Win32BalloonBackend::new(),
+            #[cfg(target_os = "windows")]
+            active_balloons: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -651,18 +653,71 @@ impl ToastBackend for Win32ToastBackend {
         if !*self.registered.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(WinToastError::NotRegistered);
         }
-        let (title, body) = extract_toast_xml_texts(&toast.xml);
-        let balloon_data = build_silent_balloon_data(&title, &body);
-        self.balloon
-            .show_silent_balloon(&balloon_data)
-            .map_err(WinToastError::Platform)
+        // Reject actionable/inline-reply toasts honestly so `NativeToastManager`
+        // does not retain dead reply tokens; the bridge falls back to text-only
+        // `BalloonNotifier` delivery when native toast delivery fails.
+        if toast.xml.contains("<actions") || toast.xml.contains("<input") {
+            return Err(WinToastError::Unsupported);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (title, body) = extract_toast_xml_texts(&toast.xml);
+            let balloon_data = build_silent_balloon_data(&title, &body);
+            let (hwnd, uid) = win32_impl::show_silent_balloon_tracked(&balloon_data)
+                .map_err(WinToastError::Platform)?;
+            if !toast.tag.is_empty() {
+                let mut map = self
+                    .active_balloons
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((old_hwnd, old_uid)) =
+                    map.insert((toast.group.clone(), toast.tag.clone()), (hwnd, uid))
+                {
+                    win32_impl::delete_balloon_uid(old_hwnd, old_uid);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = toast;
+            Err(WinToastError::Unsupported)
+        }
     }
 
-    fn remove(&self, _app_id: &str, _group: &str, _tag: &str) -> Result<(), WinToastError> {
+    fn remove(&self, _app_id: &str, group: &str, tag: &str) -> Result<(), WinToastError> {
+        #[cfg(target_os = "windows")]
+        {
+            let removed = self
+                .active_balloons
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(group.to_owned(), tag.to_owned()));
+            if let Some((hwnd, uid)) = removed {
+                win32_impl::delete_balloon_uid(hwnd, uid);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (group, tag);
+        }
         Ok(())
     }
 
     fn clear(&self, _app_id: &str) -> Result<(), WinToastError> {
+        #[cfg(target_os = "windows")]
+        {
+            let entries: Vec<(usize, u32)> = self
+                .active_balloons
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            for (hwnd, uid) in entries {
+                win32_impl::delete_balloon_uid(hwnd, uid);
+            }
+        }
         Ok(())
     }
 }
@@ -1005,6 +1060,9 @@ mod win32_impl {
             if self.closed {
                 return Err("display capture power backend is closed".to_owned());
             }
+            // shortcut: WM_POWERBROADCAST suspend/resume listener is not yet
+            // wired into `self.tracker`; wire it when real WGC/DXGI display
+            // capture sessions subscribe to power-transition leases.
             Ok(self.tracker.snapshot())
         }
 
@@ -1234,7 +1292,30 @@ mod win32_impl {
     static NEXT_BALLOON_UID: AtomicU32 = AtomicU32::new(1);
 
     #[allow(unsafe_code)]
-    pub(super) fn show_silent_balloon(data: &SilentBalloonData) -> Result<(), String> {
+    pub(super) fn delete_balloon_uid(target_hwnd: usize, uid: u32) {
+        let target = target_hwnd as HWND;
+        // SAFETY: Verify `target` is still a live window owned by this process
+        // before passing it to `Shell_NotifyIconW(NIM_DELETE, ...)`.
+        let mut owner_pid: u32 = 0;
+        let still_ours = !target.is_null() && unsafe { IsWindow(target) } != 0 && {
+            unsafe { GetWindowThreadProcessId(target, &mut owner_pid) };
+            owner_pid == std::process::id()
+        };
+        if still_ours {
+            let mut del: NOTIFYICONDATAW = unsafe { mem::zeroed() };
+            del.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+            del.hWnd = target;
+            del.uID = uid;
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &del);
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn show_silent_balloon_tracked(
+        data: &SilentBalloonData,
+    ) -> Result<(usize, u32), String> {
         let hwnd = find_main_window(true);
         if hwnd.is_null() {
             return Err("no window available for native notification".to_owned());
@@ -1266,25 +1347,13 @@ mod win32_impl {
             .name("noxa-win32-balloon-cleanup".to_owned())
             .spawn(move || {
                 std::thread::sleep(Duration::from_secs(3));
-                let target = cleanup_hwnd as HWND;
-                // SAFETY: Verify `target` is still a live window owned by this
-                // process before passing it to `Shell_NotifyIconW(NIM_DELETE, ...)`.
-                let mut owner_pid: u32 = 0;
-                let still_ours = !target.is_null() && unsafe { IsWindow(target) } != 0 && {
-                    unsafe { GetWindowThreadProcessId(target, &mut owner_pid) };
-                    owner_pid == std::process::id()
-                };
-                if still_ours {
-                    let mut del: NOTIFYICONDATAW = unsafe { mem::zeroed() };
-                    del.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
-                    del.hWnd = target;
-                    del.uID = cleanup_id;
-                    unsafe {
-                        Shell_NotifyIconW(NIM_DELETE, &del);
-                    }
-                }
+                delete_balloon_uid(cleanup_hwnd, cleanup_id);
             });
-        Ok(())
+        Ok((cleanup_hwnd, uid))
+    }
+
+    pub(super) fn show_silent_balloon(data: &SilentBalloonData) -> Result<(), String> {
+        show_silent_balloon_tracked(data).map(|_| ())
     }
 
     // --- Taskbar WM_SETICON cache ---

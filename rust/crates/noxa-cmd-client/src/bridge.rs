@@ -4143,17 +4143,31 @@ impl ClientUiBridge {
                 // Zeroize raw password from LoginFormState immediately after submission.
                 self.ui_state.login.password.zeroize();
                 let mut effective_password = Zeroizing::new(password);
-                if !guest_mode && let Some(ref store) = self.login_password_store {
-                    if !remember_password {
-                        // Unchecking "Remember password" explicitly forgets any stored
-                        // credentials and never auto-loads a previously saved password.
-                        let _ = store.remove(&addr, &nickname);
-                    } else if effective_password.is_empty()
-                        && store.is_available()
-                        && let Ok(saved) = store.load(&addr, &nickname)
-                        && !saved.password.is_empty()
-                    {
-                        effective_password = Zeroizing::new(saved.password.clone());
+                if !guest_mode {
+                    let remove_err = if let Some(ref store) = self.login_password_store {
+                        if !remember_password {
+                            // Unchecking "Remember password" explicitly forgets any stored
+                            // credentials and never auto-loads a previously saved password.
+                            store.remove(&addr, &nickname).err()
+                        } else {
+                            if effective_password.is_empty()
+                                && store.is_available()
+                                && let Ok(saved) = store.load(&addr, &nickname)
+                                && !saved.password.is_empty()
+                            {
+                                effective_password = Zeroizing::new(saved.password.clone());
+                            }
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(err) = remove_err {
+                        self.push_toast(
+                            "Saved password",
+                            &format!("Could not remove saved password: {err}"),
+                            ToastTone::Warn,
+                        );
                     }
                 }
                 self.start_connect(
@@ -6115,6 +6129,7 @@ impl ClientUiBridge {
         replyable: bool,
     ) {
         if !self.toasts.available() {
+            let _ = self.balloon_notifier.notify(title, body);
             return;
         }
         let seq = self.next_native_toast_seq.fetch_add(1, Ordering::Relaxed);
@@ -6146,6 +6161,10 @@ impl ClientUiBridge {
                     self.toast_origins.remove(&evicted);
                 }
             }
+        } else {
+            // Fall back to text-only balloon notification when native toast
+            // delivery fails or does not support actionable/replyable toasts.
+            let _ = self.balloon_notifier.notify(title, body);
         }
     }
 

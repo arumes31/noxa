@@ -601,15 +601,17 @@ mod win32_impl {
             }
 
             let now = Instant::now();
-            let (mut snapshot, updated) = {
+            let mut snapshot = {
                 let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.preview_until.is_some_and(|until| now < until) {
-                    (guard.preview.clone(), now)
+                    guard.preview.clone()
                 } else {
-                    (guard.latest.clone(), guard.updated)
+                    guard.latest.clone()
                 }
             };
-            if !snapshot.active || now.saturating_duration_since(updated) > Duration::from_secs(5) {
+            // Keep unchanged active call snapshots alive until an explicit
+            // inactive update arrives (the Rust bridge pushes on state change).
+            if !snapshot.active {
                 snapshot = GamingOverlaySnapshot::default();
             }
 
