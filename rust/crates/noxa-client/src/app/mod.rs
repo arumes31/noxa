@@ -27,11 +27,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use noxa_netproto::{
-    AvatarData, ChatSend, ClientInfoQuery, ClientInfoResponse, IceCandidate, IceServer,
-    JoinChannel, MSG_AVATAR_SET, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE,
-    MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER, MSG_SCREEN_SHARE, MSG_SERVER_RULES_ACCEPT,
-    MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER, MSG_WHISPER_SET, MediaControlSaved,
-    MediaLimits, MoveClient, ServerRulesAccept, WebRTCAnswer, WebRTCOffer, decode,
+    AvatarData, ChatSend, ClientInfoQuery, ClientInfoResponse, DEVICE_ACTION_LIST,
+    DEVICE_ACTION_REVOKE, DeviceInfo, DeviceResult, IceCandidate, IceServer, JoinChannel,
+    MSG_AVATAR_SET, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE, MSG_DEVICE_REQUEST,
+    MSG_DEVICE_RESULT, MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER, MSG_SCREEN_SHARE,
+    MSG_SERVER_RULES_ACCEPT, MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER,
+    MSG_WHISPER_SET, MediaControlSaved, MediaLimits, MoveClient, ServerRulesAccept, WebRTCAnswer,
+    WebRTCOffer, decode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,10 +42,14 @@ use time::macros::format_description;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use crate::e2ee::{DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice};
+use crate::e2ee::{
+    DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, ERR_DEVICES_UNSUPPORTED,
+    build_list_devices_request, build_signed_revoke_request, resolve_revoke_signing_key,
+};
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
-    Identity, IdentityManager, decode_identity, load_identity_at_strict, stamp_identity_exported,
+    Identity, IdentityManager, decode_identity, ensure_distinct_export_path,
+    load_identity_at_strict, open_identity_backup, seal_identity_backup, stamp_identity_exported,
 };
 use crate::identity_local_data::DeletionFence;
 use crate::ratchet::ConversationSendResult;
@@ -159,6 +165,23 @@ pub trait RatchetAppHook: Send + Sync {
     /// Erases archived ratchet message text for `peer` on `cm` after a local DM
     /// history clear (`eraseClearedArchive` in `client/ratchet_session.go`).
     fn erase_cleared_archive(&self, _cm: &ConnManager, _peer: &str) {}
+    /// Handles an `"olm_pending"` server doorbell by waking or running a drain
+    /// pass to fetch and decrypt pending Olm envelopes for `cm`.
+    fn on_olm_pending(&self, _cm: &Arc<ConnManager>) {}
+    /// Initializes or rebinds the ratchet session when an Olm-capable tab
+    /// authenticates or reconnects.
+    fn on_authenticated(&self, _cm: &Arc<ConnManager>) {}
+    /// Records a locally revoked device in persistent own-revocations storage
+    /// and any active ratchet consumer for `cm`.
+    fn on_device_revoked(
+        &self,
+        _cm: &ConnManager,
+        _principal: &str,
+        _device_id: &str,
+        _signing_key: Option<&[u8; 32]>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Optional hook delegating legacy DM E2EE peer key/device lookups (Wave 7C-2)
@@ -711,6 +734,171 @@ impl App {
         self.e2ee_hook
             .as_ref()
             .map_or_else(|| cm.capabilities().dm_devices, |h| h.dm_devices_active(cm))
+    }
+
+    /// Notifies the configured [`RatchetAppHook`] that an `"olm_pending"`
+    /// doorbell arrived for `cm`.
+    pub fn notify_olm_pending(&self, cm: &Arc<ConnManager>) {
+        if let Some(ref h) = self.ratchet_hook {
+            h.on_olm_pending(cm);
+        }
+    }
+
+    /// Notifies the configured [`RatchetAppHook`] that `cm` authenticated so
+    /// an Olm-capable session initializes immediately (before any inbox
+    /// doorbell arrives).
+    pub fn notify_authenticated(&self, cm: &Arc<ConnManager>) {
+        if let Some(ref h) = self.ratchet_hook {
+            h.on_authenticated(cm);
+        }
+    }
+
+    /// Looks up a peer's verified 32-byte X25519 public key on `tab_id` via
+    /// the configured [`E2eeAppHook`].
+    pub async fn lookup_peer_pub_key_for_tab(&self, tab_id: &str, uid: &str) -> Option<[u8; 32]> {
+        let cm = self.require_tab_cm(tab_id).ok()?;
+        self.lookup_peer_pub_key(&cm, uid).await
+    }
+
+    /// Lists linked devices for the authenticated account on `tab_id` via
+    /// `MSG_DEVICE_REQUEST` (`DEVICE_ACTION_LIST`).
+    pub async fn list_devices_for_tab(&self, tab_id: &str) -> Result<Vec<DeviceInfo>, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        if !cm.capabilities().devices {
+            return Err(ERR_DEVICES_UNSUPPORTED.to_owned());
+        }
+        let req = build_list_devices_request();
+        let frame = cm
+            .request(
+                MSG_DEVICE_REQUEST,
+                MSG_DEVICE_RESULT,
+                &req,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let res = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
+        if res.action != DEVICE_ACTION_LIST {
+            return Err("invalid device list response".to_owned());
+        }
+        Ok(res.devices)
+    }
+
+    /// Revokes a linked device for the authenticated account on the active tab.
+    pub async fn revoke_device(&self, device_id: &str) -> Result<(), String> {
+        let cm = self.require_cm()?;
+        self.revoke_device_on(&cm, device_id).await
+    }
+
+    /// Revokes a linked device for the authenticated account on `tab_id`,
+    /// sending a signed `DEVICE_ACTION_REVOKE` request when possible and
+    /// returning `Ok(())` only after server confirmation.
+    pub async fn revoke_device_for_tab(&self, tab_id: &str, device_id: &str) -> Result<(), String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        self.revoke_device_on(&cm, device_id).await
+    }
+
+    async fn revoke_device_on(&self, cm: &Arc<ConnManager>, device_id: &str) -> Result<(), String> {
+        let device_id = device_id.trim();
+        if device_id.is_empty() {
+            return Err("device ID is required".to_owned());
+        }
+        if !cm.capabilities().devices {
+            return Err(ERR_DEVICES_UNSUPPORTED.to_owned());
+        }
+        let identity = cm.identity()?;
+        let snap = cm.session_snapshot();
+        let principal = if !snap.unique_id.is_empty() {
+            snap.unique_id
+        } else {
+            identity.unique_id().unwrap_or_default()
+        };
+
+        let list_req = build_list_devices_request();
+        let list_frame = cm
+            .request(
+                MSG_DEVICE_REQUEST,
+                MSG_DEVICE_RESULT,
+                &list_req,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let list_res = decode::<DeviceResult>(Some(&list_frame)).map_err(|e| e.to_string())?;
+        if list_res.action != DEVICE_ACTION_LIST {
+            return Err("invalid device list response".to_owned());
+        }
+
+        let self_device = if !snap.device_id.is_empty() {
+            snap.device_id
+        } else {
+            list_res
+                .devices
+                .iter()
+                .find(|d| d.current)
+                .map(|d| d.device_id.clone())
+                .unwrap_or_default()
+        };
+
+        if !self_device.is_empty() && device_id == self_device {
+            return Err("cannot revoke the current active device".to_owned());
+        }
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let verified_signing = if !principal.is_empty() {
+            let root = noxa_auth::load_public_key(&identity.public_key).ok();
+            self.lookup_dm_device_list(cm, &principal, false)
+                .await
+                .ok()
+                .and_then(|devices| {
+                    devices
+                        .into_iter()
+                        .find(|d| {
+                            d.device_id == device_id
+                                && !d.first
+                                && root.is_none_or(|r| d.signing != r)
+                        })
+                        .map(|d| d.signing)
+                })
+        } else {
+            None
+        };
+        let (req, listed_ed25519) = build_signed_revoke_request(
+            &principal,
+            &self_device,
+            device_id,
+            Some(&list_res.devices),
+            &identity,
+            now_unix,
+        )?;
+        let resolved_signing = resolve_revoke_signing_key(verified_signing, &listed_ed25519)?;
+        if !req.valid() {
+            return Err("invalid device revocation request".to_owned());
+        }
+
+        let frame = cm
+            .request(
+                MSG_DEVICE_REQUEST,
+                MSG_DEVICE_RESULT,
+                &req,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let res = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
+        if res.action != DEVICE_ACTION_REVOKE {
+            return Err("invalid device revocation response".to_owned());
+        }
+
+        if !principal.is_empty() {
+            self.forget_dm_devices(cm, &principal, &principal);
+            if let Some(ref h) = self.ratchet_hook {
+                h.on_device_revoked(cm, &principal, device_id, resolved_signing.as_ref())?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn is_quitting(&self) -> bool {
@@ -1333,6 +1521,124 @@ impl App {
             created_at,
             path: path.to_string_lossy().into_owned(),
         }
+    }
+
+    /// Seals and atomically writes an Argon2id + XSalsa20-Poly1305 encrypted
+    /// backup of `id` (or the active identity when empty) to `dest` (`0600`
+    /// permissions), stamping `exported_at` on the source file. Never writes
+    /// plaintext private key bytes to disk, never overwrites the active
+    /// identity file, and runs Argon2id key derivation outside `identity_mu`.
+    pub fn export_identity_encrypted(
+        &self,
+        id: &str,
+        dest: &Path,
+        passphrase: &str,
+    ) -> Result<PathBuf, String> {
+        if passphrase.trim().is_empty() {
+            return Err("backup passphrase is required".to_owned());
+        }
+        let (src, loaded) = {
+            let _guard = self
+                .identity_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mgr = self
+                .identity_manager
+                .as_ref()
+                .ok_or_else(|| "identity manager not configured".to_owned())?;
+            let id_name = if id.is_empty() {
+                mgr.resolve_active().0
+            } else {
+                id.to_owned()
+            };
+            let src = mgr.identity_path_for(&id_name)?;
+            ensure_distinct_export_path(dest, &src)?;
+            for managed in mgr.managed_identity_paths() {
+                ensure_distinct_export_path(dest, &managed)?;
+            }
+            let loaded = load_identity_at_strict(&src, mgr.protector())?;
+            (src, loaded)
+        };
+        let exported_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let mut portable = loaded.clone();
+        portable.protection.clear();
+        portable.exported_at = exported_at;
+        let blob = seal_identity_backup(&portable, passphrase)?;
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mgr = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| "identity manager not configured".to_owned())?;
+        // Re-check all managed identity paths under `identity_mu` right before
+        // writing so a concurrent import/restore cannot be overwritten.
+        ensure_distinct_export_path(dest, &src)?;
+        for managed in mgr.managed_identity_paths() {
+            ensure_distinct_export_path(dest, &managed)?;
+        }
+        write_private_file_atomic(dest, &blob).map_err(|e| e.to_string())?;
+        stamp_identity_exported(
+            &src,
+            &loaded,
+            exported_at,
+            mgr.protector(),
+            mgr.protection_wanted(),
+        )?;
+        Ok(dest.to_path_buf())
+    }
+
+    /// Decrypts an Argon2id + XSalsa20-Poly1305 encrypted identity backup at
+    /// `path` using `passphrase` (outside `identity_mu`) and adopts it as a
+    /// new active identity without overwriting existing keys.
+    pub fn restore_identity_encrypted_from(
+        &self,
+        path: &Path,
+        passphrase: &str,
+    ) -> Result<String, String> {
+        if passphrase.trim().is_empty() {
+            return Err("backup passphrase is required".to_owned());
+        }
+        let data = fs::read(path).map_err(|e| e.to_string())?;
+        let loaded = open_identity_backup(&data, passphrase)?;
+        let mgr = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| "identity manager not configured".to_owned())?;
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev_active = {
+            let cur = mgr.active_identity_id();
+            if !cur.is_empty() {
+                cur
+            } else {
+                let (resolved, active_path) = mgr.resolve_active();
+                if active_path.exists() {
+                    resolved
+                } else {
+                    String::new()
+                }
+            }
+        };
+        let raw_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("imported");
+        let base_name = raw_name.strip_suffix(".noxaid").unwrap_or(raw_name);
+        let adopted_id = mgr.adopt_imported_identity(loaded, base_name)?;
+        if let Err(err) = self.update_settings(|s| {
+            s.active_identity = adopted_id.clone();
+        }) {
+            mgr.set_active_identity_id(prev_active);
+            return Err(err);
+        }
+        self.bump_identity_generation();
+        Ok(adopted_id)
     }
 
     /// Exports a portable (unprotected) backup of `id` (or the active identity

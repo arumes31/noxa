@@ -345,7 +345,7 @@ impl ClientDiagnostics {
             speech_cues_de_total: SPEECH_CATALOG_DE.len(),
             capabilities: DesktopCapabilities {
                 headless_egui: true,
-                native_gpu_surface: false,
+                native_gpu_surface: true,
                 system_tray: false,
                 global_hotkeys: false,
                 native_toasts: false,

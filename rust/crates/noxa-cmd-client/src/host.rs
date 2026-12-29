@@ -3,14 +3,13 @@
 //! supervisor entrypoint, and complete `run_client_app` lifecycle.
 
 use std::fmt::Write as _;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use egui::{RawInput, Rect, pos2};
-use noxa_client::app::AppConfig;
 use noxa_client::desktop::{
     FileSingleInstanceLock, StartupMode, StartupRequest, UPDATE_SUPERVISOR_ARGUMENT, WINDOW_TITLE,
     build_window_launch_options, capture_launch, detect_startup_mode, prepare_startup,
@@ -20,13 +19,21 @@ use noxa_client::security::external_url::external_url;
 use noxa_client::security::logrotate::DailyLogWriter;
 use noxa_client::settings::load_settings_at;
 use noxa_client::tofu::KnownServers;
-use noxa_client_updater::{StartupConfirmation, UpdaterConfig, UpdaterEngine};
+use noxa_client_updater::{
+    AppliedClientUpdate, CancelToken, DefaultExclusiveRename, Error as UpdaterError,
+    ExclusiveRename, OsProcessLauncher, ProcessLauncher, RecoveryManager, StartupConfirmation,
+    StartupVerificationConfig, UpdateReadiness, UpdaterConfig, UpdaterEngine,
+    confirm_update_readiness, hash_update_executable, restored_child_environment,
+};
 use noxa_ui::UiAction;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::{info, warn};
 
 use crate::audio_cues::{AudioCueResolver, AudioPlaybackBackend, NullAudioPlayback};
 use crate::bridge::{BridgeConfig, ClientUiBridge};
 use crate::cli::{CliCommand, ClientDiagnostics, ClientLaunchConfig, USAGE, parse_cli_args};
+use crate::e2ee_hooks::HostE2eeHooks;
+use crate::native_window::{EframeWindowHost, run_eframe_host_with_ready_hook};
 
 /// Platform desktop window surface contract.
 ///
@@ -348,69 +355,404 @@ impl DesktopWindowHost for HeadlessWindowHost {
     }
 }
 
-/// Runs updater supervisor handoff mode (`--noxa-update-supervisor`).
+/// Maximum bounded byte length accepted for the supervisor JSON plan on stdin.
+pub const MAX_SUPERVISOR_PLAN_BYTES: usize = 64 * 1024;
+/// Maximum allowed timeout duration (10 minutes) in an [`UpdateSupervisorPlan`]
+/// to prevent `Instant::now() + timeout` overflow panics.
+pub const MAX_SUPERVISOR_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+
+mod sha256_serde {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        let mut hex = String::with_capacity(64);
+        for b in bytes {
+            let _ = write!(hex, "{b:02x}");
+        }
+        s.serialize_str(&hex)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum HashRepr {
+            Hex(String),
+            Bytes(Vec<u8>),
+        }
+        match HashRepr::deserialize(d)? {
+            HashRepr::Hex(s) => {
+                let s = s.trim();
+                if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(serde::de::Error::custom("expected 64-char hex SHA-256"));
+                }
+                let mut out = [0u8; 32];
+                for i in 0..32 {
+                    out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
+                        .map_err(serde::de::Error::custom)?;
+                }
+                Ok(out)
+            }
+            HashRepr::Bytes(v) => v
+                .try_into()
+                .map_err(|_| serde::de::Error::custom("expected 32-byte SHA-256 array")),
+        }
+    }
+}
+
+/// Bounded JSON handoff plan read by `--noxa-update-supervisor` from stdin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSupervisorPlan {
+    pub version: u32,
+    pub target: PathBuf,
+    pub previous: PathBuf,
+    #[serde(with = "sha256_serde")]
+    pub old_hash: [u8; 32],
+    #[serde(with = "sha256_serde")]
+    pub new_hash: [u8; 32],
+    #[serde(default)]
+    pub armed_address: String,
+    #[serde(default)]
+    pub armed_nonce: String,
+    #[serde(default)]
+    pub startup_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub startup_stability_ms: Option<u64>,
+    #[serde(default)]
+    pub stop_timeout_ms: Option<u64>,
+}
+
+fn reject_symlink_and_require_regular_file(path: &Path, label: &str) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{label} invalid: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} must not be a symlink"));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} must be a regular file"));
+    }
+    Ok(())
+}
+
+struct BoundedPlanReader<R> {
+    inner: R,
+    read: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl<R: Read> Read for BoundedPlanReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.read > self.limit {
+            self.exceeded = true;
+            return Ok(0);
+        }
+        let remaining = (self.limit + 1) - self.read;
+        let max_len = buf.len().min(remaining);
+        let n = self.inner.read(&mut buf[..max_len])?;
+        self.read += n;
+        if self.read > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "update supervisor plan exceeds maximum size",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+impl UpdateSupervisorPlan {
+    /// Validates plan version, timeout bounds, non-symlink regular file
+    /// requirements, exact self-executable confinement (`target == expected_target_exe`),
+    /// updater-owned `.noxa-previous-<hex>.exe` backup confinement, and on-disk
+    /// SHA-256 digests for both `target` and `previous`.
+    ///
+    /// Returns the validated canonical `(target_canon, previous_canon)` paths.
+    pub fn validate(&self, expected_target_exe: &Path) -> Result<(PathBuf, PathBuf), String> {
+        if self.version != 1 {
+            return Err(format!(
+                "unsupported update supervisor plan version: {}",
+                self.version
+            ));
+        }
+        for (field, val) in [
+            ("startup_timeout_ms", self.startup_timeout_ms),
+            ("startup_stability_ms", self.startup_stability_ms),
+            ("stop_timeout_ms", self.stop_timeout_ms),
+        ] {
+            if let Some(ms) = val
+                && ms > MAX_SUPERVISOR_TIMEOUT_MS
+            {
+                return Err(format!(
+                    "update supervisor {field} ({ms}ms) exceeds maximum allowed ({MAX_SUPERVISOR_TIMEOUT_MS}ms)"
+                ));
+            }
+        }
+        reject_symlink_and_require_regular_file(&self.target, "target executable")?;
+        reject_symlink_and_require_regular_file(&self.previous, "previous backup executable")?;
+
+        let target_canon = std::fs::canonicalize(&self.target)
+            .map_err(|e| format!("target executable invalid: {e}"))?;
+        let previous_canon = std::fs::canonicalize(&self.previous)
+            .map_err(|e| format!("previous backup executable invalid: {e}"))?;
+        let expected_canon = std::fs::canonicalize(expected_target_exe)
+            .map_err(|e| format!("current executable invalid: {e}"))?;
+        if target_canon != expected_canon {
+            return Err(
+                "invalid updater-owned executable path: target does not match running executable"
+                    .to_owned(),
+            );
+        }
+        if target_canon == previous_canon {
+            return Err(
+                "invalid updater-owned executable paths: target equals previous".to_owned(),
+            );
+        }
+        let target_parent = target_canon
+            .parent()
+            .ok_or_else(|| "target executable has no parent directory".to_owned())?;
+        let previous_parent = previous_canon
+            .parent()
+            .ok_or_else(|| "previous backup has no parent directory".to_owned())?;
+        let prev_name = previous_canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "invalid previous backup filename".to_owned())?;
+        let Some(hex_suffix) = prev_name
+            .strip_prefix(".noxa-previous-")
+            .and_then(|s| s.strip_suffix(".exe"))
+        else {
+            return Err("invalid updater-owned backup path".to_owned());
+        };
+        if target_parent != previous_parent
+            || hex_suffix.is_empty()
+            || !hex_suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("invalid updater-owned backup path".to_owned());
+        }
+        let actual_new = hash_update_executable(&target_canon)
+            .map_err(|e| format!("hash replacement executable: {e}"))?;
+        if actual_new != self.new_hash {
+            return Err("verified replacement executable changed".to_owned());
+        }
+        let actual_old = hash_update_executable(&previous_canon)
+            .map_err(|e| format!("hash previous executable: {e}"))?;
+        if actual_old != self.old_hash {
+            return Err("verified previous executable changed".to_owned());
+        }
+        Ok((target_canon, previous_canon))
+    }
+
+    fn timing(&self) -> StartupVerificationConfig {
+        let mut timing = StartupVerificationConfig::default();
+        if let Some(ms) = self.startup_timeout_ms {
+            timing.startup_timeout = Duration::from_millis(ms.min(MAX_SUPERVISOR_TIMEOUT_MS));
+        }
+        if let Some(ms) = self.startup_stability_ms {
+            timing.startup_stability = Duration::from_millis(ms.min(MAX_SUPERVISOR_TIMEOUT_MS));
+        }
+        if let Some(ms) = self.stop_timeout_ms {
+            timing.stop_timeout = Duration::from_millis(ms.min(MAX_SUPERVISOR_TIMEOUT_MS));
+        }
+        timing
+    }
+}
+
+pub(crate) fn ensure_production_exclusive_rename_supported(is_linux: bool) -> Result<(), String> {
+    if !is_linux {
+        return Err("update supervisor rollback is not supported on this platform yet".to_owned());
+    }
+    Ok(())
+}
+
+/// Runs updater supervisor handoff mode (`--noxa-update-supervisor`), reading
+/// the bounded [`UpdateSupervisorPlan`] JSON from stdin and supervising the
+/// replacement child via [`RecoveryManager::launch_updated_client`].
 ///
-/// The supervisor never confirms replacement-client readiness (only the newly
-/// launched client calls [`StartupConfirmation::confirm`]). Until a native
-/// Windows process-handoff supervisor runner is wired into `noxa-client-updater`,
-/// this entrypoint fails explicitly rather than falsely succeeding.
-pub async fn run_update_supervisor(args: &[String], _out: &mut impl Write) -> Result<(), String> {
+/// The supervisor NEVER confirms the replacement client's readiness itself —
+/// only the launched replacement child calls [`StartupConfirmation::confirm`].
+pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Result<(), String> {
+    // Fail closed before launching an unrecoverable replacement on platforms
+    // where DefaultExclusiveRename is not yet implemented (Wave C2 Win32/macOS).
+    ensure_production_exclusive_rename_supported(cfg!(target_os = "linux"))?;
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
+    let stdin = std::io::stdin();
+    let mut handle = stdin.lock();
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    run_update_supervisor_with(
+        args,
+        &mut handle,
+        &current_exe,
+        &env,
+        &OsProcessLauncher,
+        Arc::new(DefaultExclusiveRename),
+        out,
+    )
+    .await
+}
+
+/// Injectable variant of [`run_update_supervisor`] for deterministic lifecycle
+/// and rollback testing.
+pub async fn run_update_supervisor_with(
+    args: &[String],
+    input: &mut impl Read,
+    expected_target_exe: &Path,
+    base_env: &[(String, String)],
+    launcher: &dyn ProcessLauncher,
+    renamer: Arc<dyn ExclusiveRename>,
+    out: &mut impl Write,
+) -> Result<(), String> {
     if args.len() != 1 || args[0] != UPDATE_SUPERVISOR_ARGUMENT {
         return Err(format!(
             "invalid update supervisor arguments: expected solely {UPDATE_SUPERVISOR_ARGUMENT}"
         ));
     }
-    Err(
-        "updater supervisor handoff mode is not supported by this headless Rust host build"
-            .to_owned(),
-    )
+
+    // Stream-deserialize exactly one JSON object within MAX_SUPERVISOR_PLAN_BYTES
+    // so an open parent stdin pipe cannot deadlock waiting for EOF.
+    let mut bounded = BoundedPlanReader {
+        inner: input,
+        read: 0,
+        limit: MAX_SUPERVISOR_PLAN_BYTES,
+        exceeded: false,
+    };
+    let mut de = serde_json::Deserializer::from_reader(&mut bounded);
+    let plan = match UpdateSupervisorPlan::deserialize(&mut de) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if bounded.exceeded {
+                return Err("update supervisor plan exceeds maximum size".to_owned());
+            }
+            if bounded.read == 0 {
+                return Err("read update supervisor plan: empty input".to_owned());
+            }
+            return Err(format!("parse update supervisor plan: {err}"));
+        }
+    };
+
+    let (target_canon, previous_canon) = plan.validate(expected_target_exe)?;
+
+    if !plan.armed_address.is_empty() || !plan.armed_nonce.is_empty() {
+        confirm_update_readiness(
+            &plan.armed_address,
+            &plan.armed_nonce,
+            u64::from(std::process::id()),
+        )
+        .await
+        .map_err(|e| format!("confirm update supervisor armed state: {e}"))?;
+    }
+
+    let recovery = RecoveryManager::new().with_exclusive_rename(renamer);
+    recovery.set_pending_for_test(Some(AppliedClientUpdate {
+        target: target_canon.clone(),
+        previous: previous_canon,
+        old_hash: plan.old_hash,
+        new_hash: plan.new_hash,
+        handoff: false,
+        retain_failed_image: false,
+    }));
+
+    let timing = plan.timing();
+    match recovery
+        .launch_updated_client(&target_canon, base_env, launcher, timing)
+        .await
+    {
+        Ok(()) => {
+            info!(target = %target_canon.display(), "update supervisor: replacement client ready and stable");
+            writeln!(
+                out,
+                "noxa-client update supervisor: replacement ready and stable"
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(err @ UpdaterError::Restored { .. }) => {
+            warn!(error = %err, "update supervisor: replacement rolled back, relaunching restored binary");
+            match launch_restored_client(&target_canon, plan.old_hash, base_env, launcher, timing)
+                .await
+            {
+                Ok(()) => Err(format!(
+                    "update supervisor failed: {err}; original app relaunched and confirmed ready"
+                )),
+                Err(restore_err) => Err(format!(
+                    "update supervisor failed: {err}; restored app could not start: {restore_err}"
+                )),
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "update supervisor: replacement startup failed");
+            Err(format!("update supervisor failed: {err}"))
+        }
+    }
 }
 
-/// Runs the complete desktop client lifecycle using `host`:
-/// 0. Rejects non-headless launch when no native GPU window backend is wired.
-/// 1. Single-instance lock acquisition (`FileSingleInstanceLock`).
-/// 2. Startup preparation (explicit `--data-dir` isolation or default OS config
-///    root via `prepare_startup`) and rotating `client.log` wired into `tracing`.
-/// 3. Settings, TOFU `KnownServers`, and `IdentityManager` load.
-/// 4. `ClientUiBridge` + `UpdaterEngine` + `AudioCueResolver` initialization.
-/// 5. Post-update [`StartupConfirmation::confirm`] handshake when launched by updater.
-/// 6. Headless `egui` event/frame loop execution.
-/// 7. Clean ordered shutdown of `App`, `DisplayCapturePower`, `HotkeyManager`,
-///    and `GamingOverlayController`.
-pub async fn run_client_app(
-    cfg: &ClientLaunchConfig,
-    host: Arc<HeadlessWindowHost>,
-) -> Result<ClientRunOutcome, String> {
-    run_client_app_with_playback(cfg, host, Arc::new(NullAudioPlayback)).await
+async fn launch_restored_client(
+    target_canon: &Path,
+    expected_old_hash: [u8; 32],
+    base_env: &[(String, String)],
+    launcher: &dyn ProcessLauncher,
+    timing: StartupVerificationConfig,
+) -> Result<(), String> {
+    let actual = hash_update_executable(target_canon)
+        .map_err(|e| format!("verify restored executable hash: {e}"))?;
+    if actual != expected_old_hash {
+        return Err("restored executable hash mismatch".to_owned());
+    }
+    let readiness = UpdateReadiness::bind()
+        .await
+        .map_err(|e| format!("bind restored readiness listener: {e}"))?;
+    let restored_env =
+        restored_child_environment(base_env, &readiness.address(), readiness.nonce());
+    let mut child = launcher
+        .spawn(target_canon, &restored_env)
+        .map_err(|e| format!("spawn restored executable: {e}"))?;
+    let child_pid = child.pid();
+    let cancel = CancelToken::with_timeout(timing.startup_timeout);
+    let wait_res = tokio::select! {
+        res = readiness.wait(&cancel, child_pid) => {
+            res.map_err(|e| format!("restored app did not confirm startup: {e}"))
+        }
+        status = child.wait() => {
+            match status {
+                Ok(code) => Err(format!("restored app exited before startup completed (status {code})")),
+                Err(e) => Err(format!("restored app wait failed: {e}")),
+            }
+        }
+    };
+    if let Err(err) = wait_res {
+        cancel.cancel();
+        let _ = child.kill().await;
+        return Err(err);
+    }
+    Ok(())
 }
 
-/// Same as [`run_client_app`] with an injectable [`AudioPlaybackBackend`].
-pub async fn run_client_app_with_playback(
-    cfg: &ClientLaunchConfig,
-    host: Arc<HeadlessWindowHost>,
-    audio_playback: Arc<dyn AudioPlaybackBackend>,
-) -> Result<ClientRunOutcome, String> {
-    run_client_app_with_env(cfg, host, audio_playback, |k| std::env::var(k).ok()).await
+/// Prepared host startup resources shared between native `eframe` and headless runs.
+pub struct PreparedClientSession {
+    pub data_dir: PathBuf,
+    pub single_instance_acquired: bool,
+    pub start_hidden: bool,
+    pub bridge: Option<ClientUiBridge>,
+    /// Deferred post-update readiness handshake for native `eframe` mode;
+    /// confirmed only after the first successful GPU frame render.
+    pub pending_startup_confirmation: Option<StartupConfirmation>,
+    _single_instance_guard: Option<FileSingleInstanceLock>,
+    _log_guard: Option<DailyLogGuard>,
 }
 
-/// Same as [`run_client_app_with_playback`] with an injectable environment
-/// lookup closure (useful for deterministic single-instance / updater-env tests).
-pub async fn run_client_app_with_env<F>(
+/// Prepares data directory, rotating `client.log`, single-instance lock,
+/// settings, TOFU pins, `IdentityManager`, real E2EE/Ratchet hooks, updater,
+/// audio cues, `ClientUiBridge`, and post-update readiness confirmation.
+pub async fn prepare_client_session<F>(
     cfg: &ClientLaunchConfig,
-    host: Arc<HeadlessWindowHost>,
+    host: Arc<dyn DesktopWindowHost>,
     audio_playback: Arc<dyn AudioPlaybackBackend>,
     getenv: F,
-) -> Result<ClientRunOutcome, String>
+) -> Result<PreparedClientSession, String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    if !cfg.headless {
-        return Err(
-            "no native GUI window backend is wired yet in this build; pass --headless to run the software egui host"
-                .to_owned(),
-        );
-    }
-
     let confirmation = StartupConfirmation::from_env(&getenv);
     let started_after_update = confirmation.started_after_update(false);
 
@@ -461,23 +803,22 @@ where
             )
         };
 
-    let _log_guard = log_writer.map(attach_daily_log_writer);
+    let log_guard = log_writer.map(attach_daily_log_writer);
 
     let lock_path = data_dir.join("noxa-client.lock");
-    let _single_instance_guard = if single_instance_enabled {
+    let single_instance_guard = if single_instance_enabled {
         match FileSingleInstanceLock::try_acquire(&lock_path) {
             Ok(Some(lock)) => Some(lock),
             Ok(None) => {
                 warn!(path = %lock_path.display(), "another noxa-client instance holds the lock");
-                return Ok(ClientRunOutcome {
+                return Ok(PreparedClientSession {
                     data_dir,
                     single_instance_acquired: false,
-                    summary: HeadlessRunSummary {
-                        frames_rendered: 0,
-                        total_events_drained: 0,
-                        total_actions_dispatched: 0,
-                        close_requested: false,
-                    },
+                    start_hidden,
+                    bridge: None,
+                    pending_startup_confirmation: None,
+                    _single_instance_guard: None,
+                    _log_guard: log_guard,
                 });
             }
             Err(err) => return Err(format!("acquire single-instance lock: {err}")),
@@ -485,14 +826,22 @@ where
     } else {
         None
     };
-    let single_instance_acquired = _single_instance_guard.is_some();
+    let single_instance_acquired = single_instance_guard.is_some();
 
-    info!(
-        data_dir = %data_dir.display(),
-        single_instance_acquired,
-        max_frames = cfg.max_frames,
-        "starting noxa-client headless host"
-    );
+    if cfg.headless {
+        info!(
+            data_dir = %data_dir.display(),
+            single_instance_acquired,
+            max_frames = cfg.max_frames,
+            "starting noxa-client headless host"
+        );
+    } else {
+        info!(
+            data_dir = %data_dir.display(),
+            single_instance_acquired,
+            "starting noxa-client native eframe host"
+        );
+    }
 
     if start_hidden {
         host.hide_to_tray();
@@ -507,20 +856,18 @@ where
         settings.identity_key_protection.clone(),
         None,
     );
+    let e2ee_hooks = HostE2eeHooks::new(&data_dir, identity_manager.deletion_fence());
 
     let updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig::default())));
 
     let audio_cues = AudioCueResolver::discover(cfg.assets_dir.as_deref());
 
-    let mut bridge_cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
-    bridge_cfg.app_config = AppConfig {
-        settings: settings.clone(),
-        settings_path: Some(settings_path),
-        config_dir: Some(data_dir.clone()),
-        known_servers: Some(known_servers),
-        identity_manager: Some(identity_manager),
-        ..AppConfig::default()
-    };
+    let mut bridge_cfg = BridgeConfig::with_host(Arc::clone(&host)).with_e2ee_hooks(e2ee_hooks);
+    bridge_cfg.app_config.settings = settings.clone();
+    bridge_cfg.app_config.settings_path = Some(settings_path);
+    bridge_cfg.app_config.config_dir = Some(data_dir.clone());
+    bridge_cfg.app_config.known_servers = Some(known_servers);
+    bridge_cfg.app_config.identity_manager = Some(identity_manager);
     bridge_cfg.audio_cues = audio_cues;
     bridge_cfg.audio_playback = audio_playback;
     bridge_cfg.updater = updater;
@@ -528,17 +875,231 @@ where
     bridge_cfg.initial_server_addr = cfg.initial_server_addr().map(str::to_owned);
     bridge_cfg.deep_link_url = cfg.protocol_url.as_ref().map(|u| u.server_addr.clone());
 
-    let mut bridge = ClientUiBridge::new(bridge_cfg);
+    let bridge = ClientUiBridge::new(bridge_cfg);
     let _ = host.set_opacity(settings.window_opacity);
     host.set_always_on_top(settings.always_on_top);
 
-    if started_after_update {
-        confirmation
-            .confirm(u64::from(std::process::id()))
-            .await
-            .map_err(|e| format!("confirm post-update startup readiness: {e}"))?;
-        info!("confirmed post-update startup readiness with parent updater");
+    let pending_startup_confirmation = if started_after_update {
+        if cfg.headless {
+            confirmation
+                .confirm(u64::from(std::process::id()))
+                .await
+                .map_err(|e| format!("confirm post-update startup readiness: {e}"))?;
+            info!("confirmed post-update startup readiness with parent updater");
+            None
+        } else {
+            // Defer confirmation in native eframe mode until the first GPU
+            // frame renders successfully so GPU/window init failures still
+            // trigger updater rollback.
+            Some(confirmation)
+        }
+    } else {
+        None
+    };
+
+    Ok(PreparedClientSession {
+        data_dir,
+        single_instance_acquired,
+        start_hidden,
+        bridge: Some(bridge),
+        pending_startup_confirmation,
+        _single_instance_guard: single_instance_guard,
+        _log_guard: log_guard,
+    })
+}
+
+/// Runs the native `eframe 0.38.1` (`glow`) GPU desktop window host
+/// synchronously on the OS main thread (outside any Tokio runtime).
+pub fn run_native_client_app(cfg: &ClientLaunchConfig) -> Result<ClientRunOutcome, String> {
+    run_native_client_app_with(cfg, Arc::new(NullAudioPlayback), |k| std::env::var(k).ok())
+}
+
+/// Injectable variant of [`run_native_client_app`] forwarding custom
+/// [`AudioPlaybackBackend`] and environment lookup dependencies into the
+/// native host session.
+pub fn run_native_client_app_with<F>(
+    cfg: &ClientLaunchConfig,
+    audio_playback: Arc<dyn AudioPlaybackBackend>,
+    getenv: F,
+) -> Result<ClientRunOutcome, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(
+            "run_native_client_app must be called synchronously on the OS main thread outside a Tokio runtime"
+                .to_owned(),
+        );
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("initialize async runtime for native window host: {e}"))?;
+    run_native_client_app_on_runtime(cfg, &runtime, audio_playback, getenv)
+}
+
+/// Runs the native `eframe 0.38.1` GPU desktop window host synchronously on
+/// the OS main thread using a caller-owned multi-threaded `tokio::runtime::Runtime`
+/// for session preparation and background tasks.
+pub fn run_native_client_app_on_runtime<F>(
+    cfg: &ClientLaunchConfig,
+    runtime: &tokio::runtime::Runtime,
+    audio_playback: Arc<dyn AudioPlaybackBackend>,
+    getenv: F,
+) -> Result<ClientRunOutcome, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(
+            "run_native_client_app_on_runtime must not be called from inside an active Tokio runtime context"
+                .to_owned(),
+        );
+    }
+    let host = Arc::new(EframeWindowHost::new(WINDOW_TITLE));
+    let session = runtime.block_on(prepare_client_session(
+        cfg,
+        Arc::clone(&host) as Arc<dyn DesktopWindowHost>,
+        audio_playback,
+        getenv,
+    ))?;
+
+    let PreparedClientSession {
+        data_dir,
+        single_instance_acquired,
+        start_hidden,
+        bridge,
+        pending_startup_confirmation,
+        _single_instance_guard,
+        _log_guard,
+    } = session;
+
+    let Some(bridge) = bridge else {
+        return Ok(ClientRunOutcome {
+            data_dir,
+            single_instance_acquired,
+            summary: HeadlessRunSummary {
+                frames_rendered: 0,
+                total_events_drained: 0,
+                total_actions_dispatched: 0,
+                close_requested: false,
+            },
+        });
+    };
+
+    let rt_handle = runtime.handle().clone();
+    let on_first_frame: Option<Box<dyn FnOnce() + Send>> =
+        pending_startup_confirmation.map(|confirmation| {
+            let rt = rt_handle.clone();
+            Box::new(move || {
+                rt.spawn(async move {
+                    match confirmation.confirm(u64::from(std::process::id())).await {
+                        Ok(()) => {
+                            info!(
+                                "confirmed post-update startup readiness with parent updater after first frame"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "failed to confirm post-update startup readiness after first frame"
+                            );
+                        }
+                    }
+                });
+            }) as Box<dyn FnOnce() + Send>
+        });
+
+    let title = host.title().to_owned();
+    let summary = run_eframe_host_with_ready_hook(
+        &title,
+        start_hidden,
+        host,
+        bridge,
+        rt_handle,
+        on_first_frame,
+    )?;
+    info!(
+        frames = summary.frames_rendered,
+        events = summary.total_events_drained,
+        "noxa-client native host shutdown complete"
+    );
+    drop(_log_guard);
+    drop(_single_instance_guard);
+
+    Ok(ClientRunOutcome {
+        data_dir,
+        single_instance_acquired,
+        summary,
+    })
+}
+
+/// Runs the complete desktop client lifecycle:
+/// - Default (`!cfg.headless`): launches the native `eframe 0.38.1` GPU window host.
+/// - `--headless`: runs the deterministic software `egui::Context` [`HeadlessWindowHost`].
+pub async fn run_client_app(
+    cfg: &ClientLaunchConfig,
+    host: Arc<HeadlessWindowHost>,
+) -> Result<ClientRunOutcome, String> {
+    run_client_app_with_playback(cfg, host, Arc::new(NullAudioPlayback)).await
+}
+
+/// Same as [`run_client_app`] with an injectable [`AudioPlaybackBackend`].
+pub async fn run_client_app_with_playback(
+    cfg: &ClientLaunchConfig,
+    host: Arc<HeadlessWindowHost>,
+    audio_playback: Arc<dyn AudioPlaybackBackend>,
+) -> Result<ClientRunOutcome, String> {
+    run_client_app_with_env(cfg, host, audio_playback, |k| std::env::var(k).ok()).await
+}
+
+/// Same as [`run_client_app_with_playback`] with an injectable environment
+/// lookup closure (useful for deterministic single-instance / updater-env tests).
+pub async fn run_client_app_with_env<F>(
+    cfg: &ClientLaunchConfig,
+    host: Arc<HeadlessWindowHost>,
+    audio_playback: Arc<dyn AudioPlaybackBackend>,
+    getenv: F,
+) -> Result<ClientRunOutcome, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !cfg.headless {
+        return Err(
+            "native GPU window mode cannot run inside async run_client_app_with_env; invoke run_native_client_app / run_native_client_app_with on the OS main thread or pass --headless"
+                .to_owned(),
+        );
+    }
+
+    let session = prepare_client_session(
+        cfg,
+        Arc::clone(&host) as Arc<dyn DesktopWindowHost>,
+        audio_playback,
+        getenv,
+    )
+    .await?;
+
+    let PreparedClientSession {
+        data_dir,
+        single_instance_acquired,
+        bridge,
+        _single_instance_guard,
+        _log_guard,
+        ..
+    } = session;
+
+    let Some(mut bridge) = bridge else {
+        return Ok(ClientRunOutcome {
+            data_dir,
+            single_instance_acquired,
+            summary: HeadlessRunSummary {
+                frames_rendered: 0,
+                total_events_drained: 0,
+                total_actions_dispatched: 0,
+                close_requested: false,
+            },
+        });
+    };
 
     let max_frames = cfg.max_frames;
     let ctrl_c_task = if max_frames == 0 {
@@ -567,6 +1128,7 @@ where
         "noxa-client headless host shutdown complete"
     );
     drop(_log_guard);
+    drop(_single_instance_guard);
 
     Ok(ClientRunOutcome {
         data_dir,
@@ -747,9 +1309,9 @@ pub async fn dispatch_cli<S: AsRef<str>>(argv: &[S], out: &mut impl Write) -> Re
             write!(out, "{diag}").map_err(|e| e.to_string())
         }
         CliCommand::Run(cfg) => {
-            let host = Arc::new(HeadlessWindowHost::new(WINDOW_TITLE));
-            let outcome = run_client_app(&cfg, host).await?;
             if cfg.headless {
+                let host = Arc::new(HeadlessWindowHost::new(WINDOW_TITLE));
+                let outcome = run_client_app(&cfg, host).await?;
                 writeln!(
                     out,
                     "noxa-client headless run complete: frames={} events={} actions={} data_dir={}",
@@ -759,8 +1321,29 @@ pub async fn dispatch_cli<S: AsRef<str>>(argv: &[S], out: &mut impl Write) -> Re
                     outcome.data_dir.display(),
                 )
                 .map_err(|e| e.to_string())?;
+            } else {
+                return Err(
+                    "native GPU window mode must be started on the OS main thread via run_native_client_app / run_native_client_app_on_runtime (not async dispatch_cli)"
+                        .to_owned(),
+                );
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_production_exclusive_rename_supported;
+
+    #[test]
+    fn production_exclusive_rename_fails_closed_on_non_linux() {
+        assert!(ensure_production_exclusive_rename_supported(true).is_ok());
+        let err = ensure_production_exclusive_rename_supported(false)
+            .expect_err("non-Linux production supervisor must fail closed");
+        assert!(
+            err.contains("not supported on this platform"),
+            "unexpected error: {err}"
+        );
     }
 }

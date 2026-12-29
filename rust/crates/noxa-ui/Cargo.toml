@@ -11,6 +11,7 @@ publish.workspace = true
 egui = { version = "0.38.1", default-features = false }
 noxa-client = { path = "../noxa-client" }
 serde = { version = "1", features = ["derive"] }
+zeroize = "1"
 
 [lints]
 workspace = true

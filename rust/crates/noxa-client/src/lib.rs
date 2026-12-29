@@ -22,12 +22,13 @@ pub use bookmark_export::{
 pub use config_migration::migrate_legacy_config;
 pub use fs_util::{open_parent_root, user_config_dir, write_private_file_atomic};
 pub use identity::{
-    DEFAULT_IDENTITY_ID, DPAPI_PREFIX, Identity, IdentityEntry, IdentityLevelResult,
-    IdentityManager, PROTECTION_DPAPI, decode_identity, entry_for, export_identity_to,
-    identity_file_location, identity_id_from_name, identity_ids, improve_security_level,
-    load_identity_at_strict, load_or_create_identity_at, migrate_legacy_identity,
-    migrate_legacy_identity_checked, read_identity_at, resolve_active_in,
-    save_identity_with_protection, security_level, security_level_of, stamp_identity_exported,
+    DEFAULT_IDENTITY_ID, DPAPI_PREFIX, IDENTITY_EXPORT_MAGIC, IDENTITY_EXPORT_SALT_LEN, Identity,
+    IdentityEntry, IdentityLevelResult, IdentityManager, PROTECTION_DPAPI, decode_identity,
+    entry_for, export_identity_encrypted_to, export_identity_to, identity_file_location,
+    identity_id_from_name, identity_ids, improve_security_level, load_identity_at_strict,
+    load_or_create_identity_at, migrate_legacy_identity, migrate_legacy_identity_checked,
+    open_identity_backup, read_identity_at, resolve_active_in, save_identity_with_protection,
+    seal_identity_backup, security_level, security_level_of, stamp_identity_exported,
     validate_identity_id, write_identity_at,
 };
 pub use identity_local_data::{

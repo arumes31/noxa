@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,9 @@ use time::macros::format_description;
 use tracing::warn;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::e2ee::nacl::{
+    NACL_NONCE_LEN, SECRETBOX_OVERHEAD, random_bytes, secretbox_open, secretbox_seal,
+};
 use crate::fs_util::{
     clean_path, create_dir_all_mode, open_parent_root, write_private_file_atomic,
 };
@@ -39,6 +43,13 @@ pub const DPAPI_PREFIX: &str = "dpapi:v1:";
 pub const PROTECTION_DPAPI: &str = "dpapi";
 /// Default identity stem migrated from legacy `identity.json`.
 pub const DEFAULT_IDENTITY_ID: &str = "default";
+/// Magic header identifying an Argon2id + XSalsa20-Poly1305 encrypted identity backup.
+pub const IDENTITY_EXPORT_MAGIC: &[u8] = b"NOXAID1\0";
+/// Salt length (bytes) for encrypted identity backups.
+pub const IDENTITY_EXPORT_SALT_LEN: usize = 16;
+const IDENTITY_EXPORT_ARGON_TIME: u32 = 1;
+const IDENTITY_EXPORT_ARGON_MEMORY_KIB: u32 = 64 * 1024;
+const IDENTITY_EXPORT_ARGON_THREADS: u32 = 4;
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
@@ -600,6 +611,12 @@ pub fn save_identity_with_protection(
 ) -> Result<(), String> {
     let mut out = id.clone();
     out.protection.clear();
+    if wanted && !protector.available() && strict {
+        return Err(format!(
+            "protect identity: {} is unavailable on this platform",
+            protector.protection_name()
+        ));
+    }
     if wanted && protector.available() {
         let mut protect_failed = false;
         for field in [&mut out.private_key, &mut out.x25519_private] {
@@ -650,6 +667,175 @@ pub fn export_identity_to(
     stamp_identity_exported(src, id, out.exported_at, protector, protection_wanted)
 }
 
+/// Encrypts `id` into a portable Argon2id + XSalsa20-Poly1305 backup blob
+/// (`NOXAID1\0 || salt[16] || nonce[24] || ciphertext`). Never returns
+/// plaintext key material; rejects empty or whitespace-only passphrases.
+pub fn seal_identity_backup(id: &Identity, passphrase: &str) -> Result<Vec<u8>, String> {
+    if passphrase.trim().is_empty() {
+        return Err("backup passphrase is required".to_owned());
+    }
+    let mut portable = id.clone();
+    portable.protection.clear();
+    if portable.exported_at == 0 {
+        portable.exported_at = unix_now();
+    }
+    let plain = Zeroizing::new(serde_json::to_vec_pretty(&portable).map_err(|e| e.to_string())?);
+    let salt = random_bytes::<IDENTITY_EXPORT_SALT_LEN>()?;
+    let nonce = random_bytes::<NACL_NONCE_LEN>()?;
+    let key = derive_identity_backup_key(passphrase, &salt)?;
+    let sealed = secretbox_seal(&plain, &nonce, &key);
+    let mut out =
+        Vec::with_capacity(IDENTITY_EXPORT_MAGIC.len() + salt.len() + nonce.len() + sealed.len());
+    out.extend_from_slice(IDENTITY_EXPORT_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// Decrypts a portable encrypted identity backup produced by
+/// [`seal_identity_backup`].
+pub fn open_identity_backup(blob: &[u8], passphrase: &str) -> Result<Identity, String> {
+    if passphrase.trim().is_empty() {
+        return Err("backup passphrase is required".to_owned());
+    }
+    let header_len = IDENTITY_EXPORT_MAGIC.len() + IDENTITY_EXPORT_SALT_LEN + NACL_NONCE_LEN;
+    if blob.len() < header_len + SECRETBOX_OVERHEAD || !blob.starts_with(IDENTITY_EXPORT_MAGIC) {
+        return Err("not a valid encrypted identity backup".to_owned());
+    }
+    let salt_start = IDENTITY_EXPORT_MAGIC.len();
+    let nonce_start = salt_start + IDENTITY_EXPORT_SALT_LEN;
+    let salt = &blob[salt_start..nonce_start];
+    let mut nonce = [0u8; NACL_NONCE_LEN];
+    nonce.copy_from_slice(&blob[nonce_start..header_len]);
+    let key = derive_identity_backup_key(passphrase, salt)?;
+    let plain = secretbox_open(&blob[header_len..], &nonce, &key)
+        .ok_or_else(|| "incorrect passphrase or corrupted identity backup".to_owned())?;
+    let protector = default_key_protector();
+    decode_identity(&plain, protector.as_ref())
+}
+
+fn resolve_export_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("export path must not be empty".to_owned());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current directory: {e}"))?
+            .join(path)
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    let cleaned = clean_path(&abs);
+    if cleaned.file_name().is_none() {
+        return Err("export path must name a file".to_owned());
+    }
+    let mut prefix = cleaned.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut resolved_base = None;
+    loop {
+        if let Ok(canon) = fs::canonicalize(prefix) {
+            resolved_base = Some(canon);
+            break;
+        }
+        let Some(name) = prefix.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match prefix.parent() {
+            Some(parent) if parent != prefix && !parent.as_os_str().is_empty() => {
+                prefix = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut resolved =
+        resolved_base.ok_or_else(|| format!("cannot resolve export path: {}", path.display()))?;
+    for comp in tail.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Ok(resolved)
+}
+
+fn same_resolved_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Rejects export destinations that resolve to a protected identity file,
+/// contain parent-directory (`..`) traversal, or cannot be resolved cleanly.
+pub fn ensure_distinct_export_path(dest: &Path, src: &Path) -> Result<(), String> {
+    let cleaned_src = clean_path(src);
+    if dest == src || dest == cleaned_src {
+        return Err("refusing to overwrite managed identity file with export backup".to_owned());
+    }
+    let resolved_dest = resolve_export_path(dest)?;
+    // Apply `clean_path` to `src` before resolving so symlink + `..` roots
+    // match `read_identity_at`'s normalization identically.
+    let resolved_src = resolve_export_path(&cleaned_src)?;
+    if same_resolved_path(&resolved_dest, &resolved_src) {
+        return Err("refusing to overwrite managed identity file with export backup".to_owned());
+    }
+    if dest
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(
+            "refusing export destination containing parent directory traversal (..)".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn derive_identity_backup_key(
+    passphrase: &str,
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let params = Params::new(
+        IDENTITY_EXPORT_ARGON_MEMORY_KIB,
+        IDENTITY_EXPORT_ARGON_TIME,
+        IDENTITY_EXPORT_ARGON_THREADS,
+        Some(32),
+    )
+    .map_err(|e| format!("argon2 params: {e}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key[..])
+        .map_err(|e| format!("derive backup key: {e}"))?;
+    Ok(key)
+}
+
+/// Seals `id` with `passphrase`, writes it atomically to `dest` with `0600`
+/// permissions, and stamps `exported_at` on `src` if `src` still holds the same
+/// identity UID.
+pub fn export_identity_encrypted_to(
+    dest: &Path,
+    src: &Path,
+    id: &Identity,
+    passphrase: &str,
+    protector: &dyn KeyProtector,
+    protection_wanted: bool,
+) -> Result<(), String> {
+    ensure_distinct_export_path(dest, src)?;
+    let mut out = id.clone();
+    out.protection.clear();
+    out.exported_at = unix_now();
+    let blob = seal_identity_backup(&out, passphrase)?;
+    write_private_file_atomic(dest, &blob).map_err(|e| e.to_string())?;
+    stamp_identity_exported(src, id, out.exported_at, protector, protection_wanted)
+}
+
 /// Updates `exported_at` on `src` only when the live file still matches
 /// `exported.unique_id()`. Never recreates a deleted file or overwrites a
 /// regenerated key.
@@ -666,8 +852,9 @@ pub fn stamp_identity_exported(
     if got != want {
         return Ok(());
     }
+    let strict = protection_wanted && !current.protection.is_empty();
     current.exported_at = at;
-    save_identity_with_protection(src, &mut current, protector, protection_wanted, false)
+    save_identity_with_protection(src, &mut current, protector, protection_wanted, strict)
 }
 
 /// Returns the TS3-style proof-of-work level of a PEM public key and counter:
@@ -856,6 +1043,23 @@ impl IdentityManager {
     /// Returns the file path for identity `id` after validating its identifier.
     pub fn identity_path_for(&self, id: &str) -> Result<PathBuf, String> {
         self.path_for(id)
+    }
+
+    /// Returns all managed identity file paths (the active identity, every
+    /// stored identity under `identities/`, and any legacy `identity.json`).
+    #[must_use]
+    pub fn managed_identity_paths(&self) -> Vec<PathBuf> {
+        let dir = self.identities_dir();
+        let mut paths = Vec::new();
+        paths.push(self.resolve_active().1);
+        for id in identity_ids(&dir) {
+            paths.push(dir.join(format!("{id}.json")));
+        }
+        let legacy = self.root_dir.join("identity.json");
+        if legacy.exists() {
+            paths.push(legacy);
+        }
+        paths
     }
 
     /// Loads or creates the currently active identity and returns `(identity, path)`.
@@ -1497,6 +1701,77 @@ mod tests {
         );
         assert!(local_tombs(&mgr.local_deletion_base(), None).is_empty());
         assert!(!mgr.deletion_fence().is_deleted(&loaded.public_key));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_identity_with_protection_strict_fails_closed_when_unavailable() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let root = std::env::temp_dir().join(format!("noxa-id-strict-{}", hex::encode(rnd)));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("default.json");
+
+        let mut id = Identity::generate("Strict").unwrap();
+        id.protection = PROTECTION_DPAPI.to_string();
+
+        let err = save_identity_with_protection(
+            &path,
+            &mut id,
+            &crate::keyprotect::NoopKeyProtector,
+            true,
+            true,
+        )
+        .expect_err("strict=true must fail closed when protector is unavailable");
+        assert!(
+            err.contains("unavailable"),
+            "expected unavailable error, got: {err}"
+        );
+        assert!(
+            !path.exists(),
+            "plaintext identity file must not be written when strict protection fails"
+        );
+        assert_eq!(id.protection, PROTECTION_DPAPI);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_distinct_export_path_rejects_nonexistent_parent_traversal_without_creating_dirs() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let root = std::env::temp_dir().join(format!("noxa-id-export-guard-{}", hex::encode(rnd)));
+        let identities_dir = root.join("identities");
+        fs::create_dir_all(&identities_dir).unwrap();
+        let default_json = identities_dir.join("default.json");
+        let original_bytes = b"{\"name\":\"orig\"}";
+        fs::write(&default_json, original_bytes).unwrap();
+
+        let new_dir = identities_dir.join("new");
+        let traversal_dest = new_dir.join("..").join("default.json");
+        let err = ensure_distinct_export_path(&traversal_dest, &default_json)
+            .expect_err("must reject /identities/new/../default.json traversal");
+        assert!(
+            err.contains("refusing"),
+            "expected refusal error, got: {err}"
+        );
+        assert!(
+            !new_dir.exists(),
+            "non-existent intermediate directory must NOT be created"
+        );
+        assert_eq!(
+            fs::read(&default_json).unwrap(),
+            original_bytes,
+            "default.json must remain untouched"
+        );
+
+        // Distinct non-existent subdirectory path without `..` is allowed.
+        let safe_dest = root.join("backups").join("my-backup.noxaid");
+        assert!(ensure_distinct_export_path(&safe_dest, &default_json).is_ok());
+
+        // Empty destination path fails closed.
+        assert!(ensure_distinct_export_path(Path::new(""), &default_json).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

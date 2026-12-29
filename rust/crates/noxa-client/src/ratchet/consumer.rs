@@ -1203,6 +1203,226 @@ impl RatchetConsumer {
         st.identity = identity.to_owned();
     }
 
+    /// Test helper: commits an inbox archive record into the durable store so
+    /// archive-redaction tests can verify `redact` removes stored plaintext.
+    #[doc(hidden)]
+    pub fn seed_inbox_record_for_test(
+        &self,
+        delivery_id: &str,
+        rec: &RatchetRecord,
+    ) -> Result<(), RatchetError> {
+        let _st = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let trust_id = "test-trust";
+        let session_id = "test-sess";
+        let trust_ref = Ref::new(noxa_e2ee_durable::TRUST, trust_id);
+        let snap0 = self.read(std::slice::from_ref(&trust_ref))?;
+        self.d.store.set_trust(&snap0, trust_id, b"{}", false)?;
+        let refs = [
+            trust_ref,
+            Ref::new(noxa_e2ee_durable::SESSION, session_id),
+            Ref::new(INBOX, delivery_id),
+        ];
+        let snap1 = self.read(&refs)?;
+        let candidate = noxa_e2ee_durable::ReceiveCandidate {
+            account_id: String::new(),
+            session_id: session_id.to_owned(),
+            trust_id: trust_id.to_owned(),
+            session: b"{}".to_vec(),
+            account: Vec::new(),
+            archive: ratchet_json(rec),
+            envelope: b"{}".to_vec(),
+            consumed_otk: String::new(),
+            context: noxa_e2ee_durable::SessionContext {
+                scope: noxa_e2ee_durable::DEVICE_PAIR_SCOPE.to_owned(),
+                local_account_id: "local".to_owned(),
+                local_epoch: 1,
+                peer_principal: rec.peer.clone(),
+                peer_device: "test-dev".to_owned(),
+                peer_identity: "test-peer-id".to_owned(),
+                peer_epoch: 1,
+                protocol: RATCHET_PROTOCOL.to_owned(),
+            },
+        };
+        let _ = self
+            .d
+            .store
+            .commit_receive(&snap1, delivery_id, &candidate)?;
+        Ok(())
+    }
+
+    /// Test helper: commits a durable pending outbound attempt for `logical_id`
+    /// so `logical_state(logical_id)` returns `"pending"`, returning the
+    /// committed `attempt_id`.
+    #[doc(hidden)]
+    pub fn seed_pending_attempt_for_test(
+        &self,
+        logical_id: &str,
+        peer: &str,
+    ) -> Result<String, RatchetError> {
+        use noxa_admission::{
+            Copy as AdmissionCopy, Manifest, Roster, Target, VERSION as ADMISSION_VERSION,
+            expected_binding, freeze,
+        };
+        use noxa_e2ee_durable::{
+            LOGICAL, SendCandidate, SessionClaim, SessionContext, attempt_id, session_ref,
+        };
+        use noxa_e2ee_ratchet::{
+            Binding as RatchetBinding, Envelope as RatchetEnvelope, VERSION as RATCHET_VERSION,
+        };
+
+        let _st = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let ns = &self.d.namespace;
+        let trust_id = format!("test-trust-{peer}");
+        let raw_sess_id = format!("test-sess-{logical_id}");
+        let sess_ref = session_ref(&raw_sess_id);
+        let trust_ref = Ref::new(noxa_e2ee_durable::TRUST, &trust_id);
+        let snap0 = self.read(std::slice::from_ref(&trust_ref))?;
+        self.d.store.set_trust(&snap0, &trust_id, b"{}", false)?;
+
+        let mut m = Manifest {
+            version: ADMISSION_VERSION.to_owned(),
+            server: ns.server.clone(),
+            sender: ns.principal.clone(),
+            device: ns.device.clone(),
+            account_epoch: 1,
+            attempt_id: "1".to_owned(),
+            logical_id: logical_id.to_owned(),
+            purpose: "chat".to_owned(),
+            scope: "direct".to_owned(),
+            peer: peer.to_owned(),
+            deadline: 1_900_000_000,
+            rosters: vec![
+                Roster {
+                    principal: ns.principal.clone(),
+                    version: 1,
+                },
+                Roster {
+                    principal: peer.to_owned(),
+                    version: 1,
+                },
+            ],
+            targets: vec![
+                Target {
+                    principal: ns.principal.clone(),
+                    device: ns.device.clone(),
+                    account_epoch: 1,
+                    identity: "local-id".to_owned(),
+                    local: true,
+                },
+                Target {
+                    principal: peer.to_owned(),
+                    device: "peer-dev".to_owned(),
+                    account_epoch: 1,
+                    identity: "peer-id".to_owned(),
+                    local: false,
+                },
+            ],
+            ..Manifest::default()
+        };
+        let b = expected_binding(&m, &m.targets[1]);
+        let env = RatchetEnvelope {
+            version: RATCHET_VERSION.to_owned(),
+            session_id: raw_sess_id.clone(),
+            binding: RatchetBinding {
+                server: b.server,
+                conversation: b.conversation,
+                sender: b.sender,
+                sender_device: b.sender_device,
+                recipient: b.recipient,
+                recipient_device: b.recipient_device,
+                message_id: b.message_id,
+                purpose: b.purpose,
+            },
+            message: Some(br#"{"type":0,"body":"cipher"}"#.to_vec()),
+        };
+        let env_bytes = serde_json::to_vec(&env).map_err(|_| rfail("invalid"))?;
+        let parts = freeze(
+            &mut m,
+            &[AdmissionCopy {
+                principal: peer.to_owned(),
+                device: "peer-dev".to_owned(),
+                account_epoch: 1,
+                session_id: raw_sess_id,
+                claim_id: "claim-1".to_owned(),
+                envelope: Some(env_bytes.clone()),
+            }],
+        )
+        .map_err(|_| rfail("invalid"))?;
+
+        let snap1 = self.read(&[
+            trust_ref,
+            Ref::new(noxa_e2ee_durable::SESSION, &sess_ref),
+            Ref::new(LOGICAL, logical_id),
+        ])?;
+        let att_id = attempt_id(&m);
+        let _ = self.d.store.commit_attempt(
+            &snap1,
+            m,
+            parts,
+            &[SendCandidate {
+                session_id: sess_ref,
+                trust_id,
+                state: b"{}".to_vec(),
+                envelope: env_bytes,
+                context: SessionContext {
+                    scope: noxa_e2ee_durable::DEVICE_PAIR_SCOPE.to_owned(),
+                    local_account_id: "local".to_owned(),
+                    local_epoch: 1,
+                    peer_principal: peer.to_owned(),
+                    peer_device: "peer-dev".to_owned(),
+                    peer_identity: "peer-id".to_owned(),
+                    peer_epoch: 1,
+                    protocol: RATCHET_PROTOCOL.to_owned(),
+                },
+                claim: Some(SessionClaim {
+                    claim_id: "claim-1".to_owned(),
+                    claim_until: 1_900_000_000,
+                }),
+                ..SendCandidate::default()
+            }],
+            b"{}",
+        )?;
+        Ok(att_id)
+    }
+
+    /// Test helper: resolves a durable outbound attempt to a terminal receipt
+    /// state (`"accepted"`, `"rejected"`, or `"aborted"`).
+    #[doc(hidden)]
+    pub fn resolve_attempt_for_test(
+        &self,
+        attempt_id: &str,
+        logical_id: &str,
+        state: &str,
+    ) -> Result<(), RatchetError> {
+        use noxa_admission::Receipt;
+        use noxa_e2ee_durable::LOGICAL;
+
+        let _st = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let snap = self.read(&[Ref::new(OUTBOX, attempt_id), Ref::new(LOGICAL, logical_id)])?;
+        let meta = self
+            .d
+            .store
+            .attempt_status_request(snap.fence, attempt_id)?;
+        let receipt = Receipt {
+            server: meta.manifest.server,
+            account_epoch: meta.manifest.account_epoch,
+            attempt_id: meta.manifest.attempt_id,
+            logical_id: meta.manifest.logical_id,
+            digest: meta.digest,
+            state: state.to_owned(),
+            message_id: if state == "accepted" {
+                "msg-accepted-1".to_owned()
+            } else {
+                String::new()
+            },
+            ..Receipt::default()
+        };
+        self.d
+            .store
+            .apply_attempt_result(&snap, attempt_id, &receipt)?;
+        Ok(())
+    }
+
     /// Test helper: sets the sticky error directly.
     #[doc(hidden)]
     pub fn set_sticky_for_test(&self, err: Option<RatchetError>) {
