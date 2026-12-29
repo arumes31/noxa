@@ -189,6 +189,32 @@ the source but no builds are published; use the web app there. More in the
 | [ServerQuery administration](docs/guide/serverquery.md) | Text protocol, integration scopes, bots |
 | [Architecture](docs/guide/architecture.md) | Components, ports and protocols |
 | [Development](docs/guide/development.md) | Building, tests, project structure, branding assets |
+| [Rust workspace map](rust/MAP.md) | Rust rewrite status, crates and golden parity |
+
+## Rust workspace
+
+`rust/` contains the Rust rewrite workspace (**75 crates**, Rust 2024 edition,
+`#![forbid(unsafe_code)]`, `aws-lc-rs`, zero `ring`) targeting wire and
+behavioral parity with the Go server, operator tools and desktop client:
+
+- **Server & operator CLIs:** `noxa-server` (`noxa-cmd-server`), `noxa-migrate`
+  (`noxa-cmd-migrate`), `noxa-adduser` (`noxa-cmd-adduser`), `noxa-role-setup`
+  (`noxa-cmd-role-setup`), `noxa-loadtest` (`noxa-cmd-loadtest`), `noxa-e2e`
+  (`noxa-cmd-e2e`), `noxa-cmd-signrelease`, `noxa-cmd-mkpatch`, `noxa-cmd-version`
+- **Desktop client host & UI:** `noxa-client` (`noxa-cmd-client`, currently a
+  headless software host via `--headless`; native GPU window and Windows OS
+  adapters remain in progress) built on the `noxa-client`, `noxa-client-updater`
+  and `noxa-ui` (`egui`) crates
+
+```bash
+cd rust
+cargo test --workspace --locked
+cargo run --locked -p noxa-cmd-server --bin noxa-server -- --version
+cargo run --locked -p noxa-cmd-client --bin noxa-client -- --headless --max-frames 4
+```
+
+See [rust/MAP.md](rust/MAP.md) and [rust/DECISIONS.md](rust/DECISIONS.md) for
+crate parity status, open owner decisions and remaining OS-integration work.
 
 ## License
 
