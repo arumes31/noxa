@@ -322,7 +322,7 @@ pub struct Client {
     request_budget: SessionRequestBudget,
     pub(crate) wmu: ContextMutex,
     writer: tokio::sync::Mutex<Option<BoxedAsyncWrite>>,
-    role_action_mu: tokio::sync::RwLock<()>,
+    role_action_mu: Arc<tokio::sync::RwLock<()>>,
     state: RwLock<ClientMutable>,
 }
 
@@ -358,7 +358,7 @@ impl Client {
             request_budget: SessionRequestBudget::new(),
             wmu: ContextMutex::new(),
             writer: tokio::sync::Mutex::new(writer),
-            role_action_mu: tokio::sync::RwLock::new(()),
+            role_action_mu: Arc::new(tokio::sync::RwLock::new(())),
             state: RwLock::new(ClientMutable {
                 id,
                 username: String::new(),
@@ -1259,6 +1259,12 @@ impl Client {
         self.role_action_mu.read().await
     }
 
+    /// Acquires an owned shared read fence on `role_action_mu` suitable for
+    /// holding across synchronous callbacks (such as SFU renegotiation offers).
+    pub async fn read_role_action_owned(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        Arc::clone(&self.role_action_mu).read_owned().await
+    }
+
     /// Non-blocking shared read fence on `role_action_mu` for real-time media
     /// packet delivery (`guard_role_media`), returning `None` while any move,
     /// disconnect, mute, deafen, kick, or ban holds `lock_role_action()`.
@@ -1425,7 +1431,7 @@ pub struct TcpServer {
     pub(crate) cfg: RwLock<Config>,
     pub(crate) deps: Deps,
     pub(crate) config_save_mu: ContextMutex,
-    pub(crate) role_metadata_mu: tokio::sync::Mutex<()>,
+    pub(crate) role_metadata_mu: Arc<tokio::sync::Mutex<()>>,
     pub(crate) shield: IngressShield,
     pub(crate) presence: PresenceTracker,
     pub(crate) resume: ResumeStore,
@@ -1492,7 +1498,7 @@ impl TcpServer {
             cfg: RwLock::new(cfg),
             deps,
             config_save_mu: ContextMutex::new(),
-            role_metadata_mu: tokio::sync::Mutex::new(()),
+            role_metadata_mu: Arc::new(tokio::sync::Mutex::new(())),
             shield: IngressShield::new(),
             presence: PresenceTracker::new(),
             resume: ResumeStore::new(),

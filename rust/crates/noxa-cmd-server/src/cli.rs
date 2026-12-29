@@ -78,7 +78,7 @@ async fn rewrap_chat_keys_with_config(cfg: &noxa_config::Config) -> Result<(), S
             .await
             .map_err(|e| e.to_string())?;
 
-        let env_key = std::env::var("NOXA_CHAT_MASTER_KEY").unwrap_or_default();
+        let env_key = Zeroizing::new(std::env::var("NOXA_CHAT_MASTER_KEY").unwrap_or_default());
         let ring = noxa_chatcrypto::load_kek_ring(
             std::path::Path::new(&cfg.chat_master_key_file),
             &env_key,
@@ -156,18 +156,7 @@ async fn rewrap_chat_keys_with_config(cfg: &noxa_config::Config) -> Result<(), S
     run_res
 }
 
-/// Destructively tombstones all chat history and drops every scope key
-/// generation after an explicit interactive `yes` confirmation on stdin.
-pub async fn reset_chat_keys(db_store: &Store) -> Result<(), String> {
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
-    let mut stderr = std::io::stderr();
-    reset_chat_keys_with_io(db_store, &mut reader, &mut stderr).await
-}
-
-/// Testable implementation of [`reset_chat_keys`] accepting explicit I/O streams.
-pub async fn reset_chat_keys_with_io<R: BufRead, W: Write>(
-    db_store: &Store,
+fn confirm_reset_chat_keys<R: BufRead, W: Write>(
     stdin: &mut R,
     stderr: &mut W,
 ) -> Result<(), String> {
@@ -189,7 +178,34 @@ pub async fn reset_chat_keys_with_io<R: BufRead, W: Write>(
     if !line.trim().eq_ignore_ascii_case("yes") {
         return Err("--reset-chat-keys not confirmed".to_owned());
     }
+    Ok(())
+}
 
+/// Destructively tombstones all chat history and drops every scope key
+/// generation after an explicit interactive `yes` confirmation on stdin.
+pub async fn reset_chat_keys(db_store: &Store) -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut stderr = std::io::stderr();
+        confirm_reset_chat_keys(&mut reader, &mut stderr)
+    })
+    .await
+    .map_err(|e| format!("reading the --reset-chat-keys confirmation: {e}"))??;
+    execute_reset_chat_keys(db_store).await
+}
+
+/// Testable implementation of [`reset_chat_keys`] accepting explicit I/O streams.
+pub async fn reset_chat_keys_with_io<R: BufRead, W: Write>(
+    db_store: &Store,
+    stdin: &mut R,
+    stderr: &mut W,
+) -> Result<(), String> {
+    confirm_reset_chat_keys(stdin, stderr)?;
+    execute_reset_chat_keys(db_store).await
+}
+
+async fn execute_reset_chat_keys(db_store: &Store) -> Result<(), String> {
     let mut client = db_store
         .pool()
         .get()

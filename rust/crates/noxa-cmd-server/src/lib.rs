@@ -33,4 +33,4 @@ pub use readiness::{
     CachedProbe, READINESS_RETRY_DELAY, ReadinessCheckFn, ReadinessComponent, ReadinessError,
     ReadinessObserver, STORAGE_PROBE_TTL, new_readiness_checker, retry_once,
 };
-pub use run::{monitor_role_process_lease, run};
+pub use run::{monitor_role_process_lease, normalize_listen_addr, run};

@@ -18,18 +18,18 @@ use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use ipnet::IpNet;
 use noxa_authorization::{
-    Context as AuthContext, Error as AuthzError, PolicyBackend, RoleChange, RoleEvaluator,
-    RolePolicy,
+    CommitError, Context as AuthContext, Error as AuthzError, PolicyBackend, RoleChange,
+    RoleEvaluator, RolePolicy,
 };
 use noxa_channels::ChannelManager;
 use noxa_eventbus::{AuthFailureRecorder, Bus, EventStreamHandler};
 use noxa_filetransfer::{
-    Error as FtError, LinkRegistry, MutationRights, Principal as FtPrincipal,
+    Error as FtError, FileStore, LinkRegistry, MutationRights, Principal as FtPrincipal,
     RequestContext as FtRequestContext, Server as FileTransferServer,
 };
 use noxa_health::{
     BoxError, BoxedBody, Handler, PeerInfo, RawHandler, boxed_bytes_response,
-    check_secure_credentials, handler_fn, peer_info,
+    check_secure_credentials, direct_loopback, handler_fn, peer_info,
 };
 use noxa_metrics::{METRICS_HANDLER_TIMEOUT, Metrics, Sink as MetricsSink};
 use noxa_netproto::{
@@ -47,10 +47,11 @@ use noxa_server::{
     FileTransferService, FileTransferTicket, FilesAssetsExtension, IncomingWebhookProcessor,
     IncomingWebhookRequest, MediaExtension, MediaLimitsBackend, MediaLimitsCommitter,
     MediaRecorderBackend, PgContentStore, PrivateCallStore, PushNotice, PushNotifyHook,
-    ReconcileMediaHooks, RecordingBackend, RoleFileTransferOps, RulesBackend, RulesInspectBackend,
-    StartedRecording, TcpServer, VoiceDiagnosticsHook, WebRtcMediaLimitsCommitter,
-    handle_stream_operator_diagnostics_http, handle_stream_route_diagnostics_http,
-    handle_stream_timing_diagnostics_http, handle_voice_diagnostics_http, refresh_role_publishers,
+    ReconcileMediaHooks, RecordingBackend, RoleFileTransferOps, RolePolicyAuthority, RulesBackend,
+    RulesInspectBackend, StartedRecording, TcpServer, VoiceDiagnosticsHook,
+    WebRtcMediaLimitsCommitter, handle_stream_operator_diagnostics_http,
+    handle_stream_route_diagnostics_http, handle_stream_timing_diagnostics_http,
+    handle_voice_diagnostics_http, refresh_role_publishers,
 };
 use noxa_store::Store;
 use noxa_web::{ControlServer, WsConn};
@@ -58,6 +59,25 @@ use noxa_webrtc::Voice as WebRtcVoice;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
+
+/// Executes `fut` synchronously on `handle` from any thread (plain OS thread,
+/// Tokio async worker thread, Tokio `spawn_blocking` thread, or a
+/// `current_thread` runtime) without panicking in `Handle::block_on` or
+/// `tokio::task::block_in_place`.
+pub(crate) fn block_on_runtime<F, T>(handle: &Handle, fut: F) -> T
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    if Handle::try_current().is_err() {
+        return handle.block_on(fut);
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| handle.block_on(fut))
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    })
+}
 
 // --- Active Role Policy Backend (prevents prepared/inactive setup from serving) ---
 
@@ -80,9 +100,11 @@ impl PolicyBackend for ActiveRolePolicyBackend {
     fn role_policy(&self, ctx: &dyn AuthContext) -> Result<RolePolicy, AuthzError> {
         ctx.check()?;
         let store = Arc::clone(&self.store);
-        self.handle
-            .block_on(async move { store.active_role_policy().await })
-            .map_err(map_store_to_authz)
+        block_on_runtime(
+            &self.handle,
+            async move { store.active_role_policy().await },
+        )
+        .map_err(map_store_to_authz)
     }
 
     fn change_role_policy(
@@ -94,9 +116,63 @@ impl PolicyBackend for ActiveRolePolicyBackend {
         ctx.check()?;
         let store = Arc::clone(&self.store);
         let change = change.clone();
-        self.handle
-            .block_on(async move { store.change_role_policy(actor_id, change).await })
-            .map_err(map_store_to_authz)
+        block_on_runtime(&self.handle, async move {
+            store.change_role_policy(actor_id, change).await
+        })
+        .map_err(map_store_to_authz)
+    }
+}
+
+/// Bridges a [`RolePolicyAuthority`] (in production, `FullAuthorityHandle`)
+/// into [`noxa_channels::RoleAuthority`] so `ChannelManager` temporary-channel
+/// pruning and public-pool maintenance serialize through `FullAuthorityHandle`'s
+/// unified `policy_gate` and `closed` state instead of bypassing them.
+pub struct FullAuthorityChannelsAdapter {
+    authority: Arc<dyn RolePolicyAuthority>,
+    handle: Handle,
+}
+
+impl FullAuthorityChannelsAdapter {
+    #[must_use]
+    pub fn new(authority: Arc<dyn RolePolicyAuthority>, handle: Handle) -> Arc<Self> {
+        Arc::new(Self { authority, handle })
+    }
+}
+
+impl noxa_channels::RoleAuthority for FullAuthorityChannelsAdapter {
+    fn role_policy(&self) -> Result<RolePolicy, AuthzError> {
+        let auth = Arc::clone(&self.authority);
+        block_on_runtime(&self.handle, async move {
+            let guard = auth.acquire_shared_policy().await?;
+            Ok(guard.policy().clone())
+        })
+    }
+
+    fn reload(&self) -> Result<(), AuthzError> {
+        let auth = Arc::clone(&self.authority);
+        block_on_runtime(&self.handle, async move { auth.reload().await })
+    }
+
+    fn change_lifecycle_policy(
+        &self,
+        expected_revision: i64,
+        commit: Box<dyn FnOnce() -> Result<RolePolicy, CommitError> + Send>,
+    ) -> Result<RolePolicy, AuthzError> {
+        let auth = Arc::clone(&self.authority);
+        block_on_runtime(&self.handle, async move {
+            auth.change_lifecycle_policy_validated(
+                expected_revision,
+                None,
+                Box::new(move || {
+                    Box::pin(async move {
+                        tokio::task::spawn_blocking(commit).await.map_err(|e| {
+                            CommitError::from(AuthzError::Unavailable(Some(e.to_string())))
+                        })?
+                    })
+                }),
+            )
+            .await
+        })
     }
 }
 
@@ -514,6 +590,7 @@ pub struct ServerContentHooks {
     call_store: Option<Arc<dyn PrivateCallStore>>,
     push_hook: Option<Arc<dyn PushNotifyHook>>,
     ft: Arc<FileTransferServer<Store>>,
+    handle: Handle,
     server: OnceLock<Weak<TcpServer>>,
 }
 
@@ -524,12 +601,14 @@ impl ServerContentHooks {
         call_store: Option<Arc<dyn PrivateCallStore>>,
         push_hook: Option<Arc<dyn PushNotifyHook>>,
         ft: Arc<FileTransferServer<Store>>,
+        handle: Handle,
     ) -> Arc<Self> {
         Arc::new(Self {
             media,
             call_store,
             push_hook,
             ft,
+            handle,
             server: OnceLock::new(),
         })
     }
@@ -574,14 +653,10 @@ impl ContentServerHooks for ServerContentHooks {
 
     fn tombstone_channel_data(&self, channel_id: i64) -> Result<(), ContentStoreError> {
         let ft = Arc::clone(&self.ft);
-        if let Ok(handle) = Handle::try_current() {
-            handle.spawn(async move {
-                if let Err(err) = ft.tombstone_channel_data(channel_id).await {
-                    tracing::warn!(channel_id, error = %err, "tombstone channel data failed");
-                }
-            });
-        }
-        Ok(())
+        block_on_runtime(&self.handle, async move {
+            ft.tombstone_channel_data(channel_id).await
+        })
+        .map_err(|e| ContentStoreError::Unavailable(e.to_string()))
     }
 
     async fn delete_channel_data(&self, channel_id: i64) -> Result<(), ContentStoreError> {
@@ -824,20 +899,23 @@ impl MediaLimitsBackend for ServerMediaLimitsBackend {
 
 /// Connects [`RolesAdminExtension`] role-scoped file transfer commands to
 /// [`FileTransferServerAdapter`] and [`FilesAssetsExtension`].
-pub struct ServerRoleFileTransferOps {
-    ft_adapter: Arc<FileTransferServerAdapter<Store>>,
+pub struct ServerRoleFileTransferOps<S: FileStore = Store> {
+    ft_adapter: Arc<FileTransferServerAdapter<S>>,
     files_ext: Arc<FilesAssetsExtension>,
+    handle: Handle,
 }
 
-impl ServerRoleFileTransferOps {
+impl<S: FileStore> ServerRoleFileTransferOps<S> {
     #[must_use]
     pub fn new(
-        ft_adapter: Arc<FileTransferServerAdapter<Store>>,
+        ft_adapter: Arc<FileTransferServerAdapter<S>>,
         files_ext: Arc<FilesAssetsExtension>,
+        handle: Handle,
     ) -> Arc<Self> {
         Arc::new(Self {
             ft_adapter,
             files_ext,
+            handle,
         })
     }
 }
@@ -849,7 +927,7 @@ fn ft_request_context(principal: FtPrincipal, rights: MutationRights) -> FtReque
 }
 
 #[async_trait]
-impl RoleFileTransferOps for ServerRoleFileTransferOps {
+impl<S: FileStore> RoleFileTransferOps for ServerRoleFileTransferOps<S> {
     async fn init_upload(
         &self,
         principal: FtPrincipal,
@@ -935,28 +1013,20 @@ impl RoleFileTransferOps for ServerRoleFileTransferOps {
 
     fn revoke_transfers(&self, keep: &(dyn Fn(FtPrincipal, i64, &str) -> bool + Send + Sync)) {
         let ft = Arc::clone(self.ft_adapter.inner());
-        if let Ok(handle) = Handle::try_current() {
-            tokio::task::block_in_place(|| {
-                handle.block_on(
-                    ft.revoke_transfers(|p: &FtPrincipal, scope: i64, dir: &str| {
-                        keep(p.clone(), scope, dir)
-                    }),
-                );
-            });
-        }
+        block_on_runtime(&self.handle, async {
+            ft.revoke_transfers(|p: &FtPrincipal, scope: i64, dir: &str| {
+                keep(p.clone(), scope, dir)
+            })
+            .await;
+        });
     }
 
     fn tombstone_channel_data(&self, channel_id: i64) -> Result<(), String> {
         let ft = Arc::clone(self.ft_adapter.inner());
-        if let Ok(handle) = Handle::try_current() {
-            tokio::task::block_in_place(|| {
-                handle
-                    .block_on(ft.tombstone_channel_data(channel_id))
-                    .map_err(|e| e.to_string())
-            })
-        } else {
-            Ok(())
-        }
+        block_on_runtime(&self.handle, async move {
+            ft.tombstone_channel_data(channel_id).await
+        })
+        .map_err(|e| e.to_string())
     }
 
     async fn file_manage_allowed(
@@ -1002,13 +1072,26 @@ impl RoleFileTransferOps for ServerRoleFileTransferOps {
 
     async fn guard_conversation_transfer(
         &self,
+        ctx: &FtRequestContext,
         client: &Client,
         scope: i64,
     ) -> Result<(), FtError> {
-        let ctx = FtRequestContext::new();
         self.files_ext
-            .guard_conversation_transfer(&ctx, client, scope)
+            .guard_conversation_transfer(ctx, client, scope)
             .await
+    }
+
+    async fn authorize_conversation_file(
+        &self,
+        unique_id: &str,
+        folder: &str,
+        direction: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        self.files_ext
+            .authorize_conversation_file(unique_id, folder, direction, name)
+            .await
+            .map_err(str::to_owned)
     }
 }
 
@@ -1079,12 +1162,21 @@ impl VoiceDiagnosticsHook for ServerVoiceDiagnosticsHook {
 pub struct ChannelManagerLifecycleBackend {
     channels: Arc<ChannelManager>,
     state: Arc<noxa_state::Manager>,
+    recorder: Arc<ChannelRecorder>,
 }
 
 impl ChannelManagerLifecycleBackend {
     #[must_use]
-    pub fn new(channels: Arc<ChannelManager>, state: Arc<noxa_state::Manager>) -> Arc<Self> {
-        Arc::new(Self { channels, state })
+    pub fn new(
+        channels: Arc<ChannelManager>,
+        state: Arc<noxa_state::Manager>,
+        recorder: Arc<ChannelRecorder>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            channels,
+            state,
+            recorder,
+        })
     }
 }
 
@@ -1099,15 +1191,24 @@ impl ChannelLifecycleBackend for ChannelManagerLifecycleBackend {
         channel_id: i64,
         op: ChannelLifecycleStartFn,
     ) -> Result<StartedRecording, BackendError> {
-        if !self.channel_exists(channel_id).await {
-            return Err(BackendError::NotFound);
+        let state = Arc::clone(&self.state);
+        let recorder = Arc::clone(&self.recorder);
+        match self
+            .channels
+            .with_channel_lifecycle_async(channel_id, || async move {
+                let started = op().await?;
+                if state.get_channel(channel_id).is_none() {
+                    let _ = recorder.stop(channel_id);
+                    return Err(BackendError::NotFound);
+                }
+                Ok(started)
+            })
+            .await
+        {
+            Ok(res) => res,
+            Err(noxa_channels::Error::ChannelNotFound) => Err(BackendError::NotFound),
+            Err(err) => Err(BackendError::Internal(err.to_string())),
         }
-        let started = op().await?;
-        if self.state.get_channel(channel_id).is_none() {
-            return Err(BackendError::NotFound);
-        }
-        let _ = &self.channels;
-        Ok(started)
     }
 }
 
@@ -1143,10 +1244,10 @@ impl RecordingBackend for ChannelRecorderBackend {
 impl MediaRecorderBackend for ChannelRecorderBackend {
     async fn start(&self, channel_id: i64) -> Result<StartedRecording, BackendError> {
         let recorder = Arc::clone(&self.recorder);
-        let router = Arc::clone(self.voice.router());
+        let voice = Arc::clone(&self.voice);
         let session = tokio::task::spawn_blocking(move || {
             let cancel = CancelToken::new();
-            let tap_router: Arc<dyn TapRouter> = Arc::new(VoiceTapRouter(router));
+            let tap_router: Arc<dyn TapRouter> = Arc::new(VoiceTapRouter(voice));
             recorder.start(&cancel, channel_id, tap_router)
         })
         .await
@@ -1173,7 +1274,7 @@ impl MediaRecorderBackend for ChannelRecorderBackend {
     }
 }
 
-struct VoiceTapRouter(Arc<noxa_webrtc::Router>);
+struct VoiceTapRouter(Arc<WebRtcVoice>);
 
 impl TapRouter for VoiceTapRouter {
     fn add_tap(
@@ -1183,17 +1284,11 @@ impl TapRouter for VoiceTapRouter {
         audio: Option<Arc<dyn noxa_webrtc::TrackWriter>>,
         video: Option<Arc<dyn noxa_webrtc::TrackWriter>>,
     ) {
-        self.0.join_channel(channel_id, tap_id);
-        if let Some(writer) = audio {
-            self.0.add_output(tap_id, writer);
-        }
-        if let Some(writer) = video {
-            self.0.add_video_output(tap_id, writer);
-        }
+        self.0.add_tap(channel_id, tap_id, audio, video);
     }
 
     fn remove_tap(&self, tap_id: &str) {
-        self.0.detach_peer(tap_id);
+        self.0.remove_tap(tap_id);
     }
 
     fn request_source_keyframe(&self, publisher: &str, slot: &str, ssrc: u32) {
@@ -1263,47 +1358,88 @@ impl PushNotifyHook for ServerPushNotifyHook {
 
 /// Bridges a [`WsConn`] binary WebSocket stream onto an in-memory
 /// `tokio::io::DuplexStream` (`AsyncRead + AsyncWrite + Unpin + Send + 'static`)
-/// so both `TcpServer::serve_external_conn` and
-/// `FileTransferServer::serve_external_conn` can consume it directly.
-fn bridge_ws_conn(mut ws: WsConn, mut shutdown: watch::Receiver<bool>) -> tokio::io::DuplexStream {
-    let (client_end, mut bridge_end) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
+/// using two independent directional tasks so inbound RFC 6455 frame decoding
+/// is never cancelled by outbound writes and full-duplex traffic larger than
+/// the pipe buffer cannot deadlock.
+pub fn bridge_ws_conn(ws: WsConn, shutdown: watch::Receiver<bool>) -> tokio::io::DuplexStream {
+    let (client_end, bridge_end) = tokio::io::duplex(64 * 1024);
+    let (mut pipe_read, mut pipe_write) = tokio::io::split(bridge_end);
+    let (mut ws_read, ws_write) = ws.split();
+    let ws_write_close = ws_write.clone();
+    let (out_done_tx, mut out_done_rx) = watch::channel(false);
+
+    let mut shutdown_in = shutdown.clone();
+    let mut inbound = tokio::spawn(async move {
         let mut ws_buf = vec![0u8; 16 * 1024];
-        let mut pipe_buf = vec![0u8; 16 * 1024];
         loop {
+            let n = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut shutdown_in) => break,
+                res = ws_read.read_bytes(&mut ws_buf) => match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                }
+            };
             tokio::select! {
                 biased;
-                _ = wait_watch_true(&mut shutdown) => {
-                    let _ = ws.close().await;
-                    break;
-                }
-                read_ws = ws.read_bytes(&mut ws_buf) => {
-                    match read_ws {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if bridge_end.write_all(&ws_buf[..n]).await.is_err() {
-                                let _ = ws.close().await;
-                                break;
-                            }
-                        }
-                    }
-                }
-                read_pipe = bridge_end.read(&mut pipe_buf) => {
-                    match read_pipe {
-                        Ok(0) | Err(_) => {
-                            let _ = ws.close().await;
-                            break;
-                        }
-                        Ok(n) => {
-                            if ws.write_bytes(&pipe_buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
+                _ = wait_watch_true(&mut shutdown_in) => break,
+                res = pipe_write.write_all(&ws_buf[..n]) => {
+                    if res.is_err() {
+                        break;
                     }
                 }
             }
         }
-        let _ = bridge_end.shutdown().await;
+        let _ = pipe_write.shutdown().await;
+    });
+
+    let mut shutdown_out = shutdown.clone();
+    let outbound = tokio::spawn(async move {
+        let mut pipe_buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut shutdown_out) => break,
+                res = pipe_read.read(&mut pipe_buf) => match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut shutdown_out) => break,
+                res = ws_write.write_bytes(&pipe_buf[..n]) => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ws_write.close().await;
+        let _ = out_done_tx.send(true);
+    });
+
+    let mut shutdown_coord = shutdown;
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut shutdown_coord) => {
+                inbound.abort();
+                outbound.abort();
+                let _ = ws_write_close.close().await;
+            }
+            _ = wait_watch_true(&mut out_done_rx) => {
+                // Outbound ended (server closed pipe or WS write failed); give
+                // inbound a brief window to observe EOF/Close before aborting.
+                if tokio::time::timeout(Duration::from_secs(2), &mut inbound)
+                    .await
+                    .is_err()
+                {
+                    inbound.abort();
+                }
+                let _ = outbound.await;
+            }
+        }
     });
     client_end
 }
@@ -1312,7 +1448,9 @@ async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
-    let _ = rx.wait_for(|&v| v).await;
+    if rx.wait_for(|&v| v).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Bridges `Arc<TcpServer>` to `noxa_web::ControlServer` for `/ws`.
@@ -1408,11 +1546,34 @@ pub fn diagnostic_to_http_response(diag: DiagnosticHttpResponse) -> Response<Byt
     res
 }
 
-fn header_map_to_string_map(headers: &HeaderMap) -> HashMap<String, String> {
-    let mut out = HashMap::with_capacity(headers.len());
+fn diagnostic_error_response(status: StatusCode, msg: &str) -> Response<Bytes> {
+    let mut res = Response::new(Bytes::from(format!("{msg}\n")));
+    *res.status_mut() = status;
+    res.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    res.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    res
+}
+
+/// Flattens an HTTP [`HeaderMap`] into a string map while preserving non-UTF-8
+/// header values via lossy decoding and refusing to let an empty duplicate
+/// overwrite a non-empty entry.
+#[must_use]
+pub fn header_map_to_string_map(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::with_capacity(headers.len());
     for (name, value) in headers {
-        if let Ok(s) = value.to_str() {
-            out.insert(name.as_str().to_owned(), s.to_owned());
+        let key = name.as_str().to_owned();
+        let val = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        match out.get(&key) {
+            Some(existing) if !existing.is_empty() && val.is_empty() => {}
+            _ => {
+                out.insert(key, val);
+            }
         }
     }
     out
@@ -1495,12 +1656,34 @@ pub fn incoming_webhook_http_handler(
                     .unwrap_or("")
                     .to_owned()
             };
+            let origin = {
+                let mut iter = req.headers().get_all(&ORIGIN).iter();
+                if let Some(first) = iter.next() {
+                    let mut chosen = String::from_utf8_lossy(first.as_bytes()).into_owned();
+                    if chosen.is_empty() {
+                        for next in iter {
+                            let v = String::from_utf8_lossy(next.as_bytes());
+                            if !v.is_empty() {
+                                chosen = v.into_owned();
+                                break;
+                            }
+                        }
+                    }
+                    if chosen.is_empty() {
+                        " ".to_owned()
+                    } else {
+                        chosen
+                    }
+                } else {
+                    String::new()
+                }
+            };
             let webhook_req = IncomingWebhookRequest {
                 method: req.method().as_str().to_owned(),
                 path: req.uri().path().to_owned(),
                 authorization: header_str(&AUTHORIZATION),
                 content_type: header_str(&CONTENT_TYPE),
-                origin: header_str(&ORIGIN),
+                origin,
                 remote_addr: peer.remote_addr,
                 body: req.into_body().to_vec(),
             };
@@ -1616,6 +1799,18 @@ pub fn register_diagnostic_endpoints(
                 let server = Arc::clone(&server);
                 let media = Arc::clone(&media);
                 async move {
+                    if !direct_loopback(&req) {
+                        return diagnostic_error_response(
+                            StatusCode::FORBIDDEN,
+                            "local operator only",
+                        );
+                    }
+                    if req.headers().get_all(&ORIGIN).iter().next().is_some() {
+                        return diagnostic_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "explicit local operation required",
+                        );
+                    }
                     let remote_ip = peer_ip_from_request(&req);
                     let headers = header_map_to_string_map(req.headers());
                     let query = req.uri().query().unwrap_or("");
@@ -1636,19 +1831,65 @@ pub fn register_diagnostic_endpoints(
     }
 }
 
-fn parse_voice_diag_query(raw: &str) -> (String, String) {
-    let mut client_id = String::new();
-    let mut unique_id = String::new();
-    for pair in raw.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "client_id" => client_id = v.to_owned(),
-                "unique_id" => unique_id = v.to_owned(),
-                _ => {}
+fn decode_query_component(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = hex_nibble(bytes[i + 1])?;
+                let lo = hex_nibble(bytes[i + 2])?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
             }
         }
     }
-    (client_id, unique_id)
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses `client_id` and `unique_id` from a URL query string using
+/// `application/x-www-form-urlencoded` decoding (matching Go `r.URL.Query().Get`).
+#[must_use]
+pub fn parse_voice_diag_query(raw: &str) -> (String, String) {
+    let mut client_id: Option<String> = None;
+    let mut unique_id: Option<String> = None;
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        let (Some(k), Some(v)) = (decode_query_component(raw_k), decode_query_component(raw_v))
+        else {
+            continue;
+        };
+        match k.as_str() {
+            "client_id" if client_id.is_none() => client_id = Some(v),
+            "unique_id" if unique_id.is_none() => unique_id = Some(v),
+            _ => {}
+        }
+    }
+    (client_id.unwrap_or_default(), unique_id.unwrap_or_default())
 }
 
 /// Builds the streaming `/dl/` raw HTTP handler enforcing secure credentials
@@ -1696,7 +1937,7 @@ pub fn eventbus_raw_handler(
                         Err(res) => return boxed_bytes_response(res),
                     }
                 } else {
-                    peer
+                    check_secure_credentials(req.headers(), &peer, &trusted).unwrap_or(peer)
                 };
                 let remote_sock = effective_peer
                     .remote_addr

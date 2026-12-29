@@ -148,7 +148,9 @@ async fn wait_canceled(cancel: &mut watch::Receiver<bool>) {
     if *cancel.borrow() {
         return;
     }
-    let _ = cancel.wait_for(|&c| c).await;
+    if cancel.wait_for(|&c| c).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 type SyncProbeFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;

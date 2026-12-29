@@ -39,8 +39,27 @@ pub struct ServiceExit {
     pub err: Option<String>,
 }
 
+/// Disarms on normal completion of a service task; if the future unwinds due
+/// to a panic, reports a fatal [`ServiceExit`] so the supervisor immediately
+/// initiates shutdown instead of leaving the process running half-alive.
+struct PanicExitGuard {
+    exits: Option<mpsc::Sender<ServiceExit>>,
+    name: String,
+}
+
+impl Drop for PanicExitGuard {
+    fn drop(&mut self) {
+        if let Some(exits) = self.exits.take() {
+            let _ = exits.try_send(ServiceExit {
+                name: std::mem::take(&mut self.name),
+                err: Some("service task panicked".to_owned()),
+            });
+        }
+    }
+}
+
 /// Spawns `start` and guarantees an exit report (including an unexpected
-/// `Ok(())`) is sent on `exits`.
+/// `Ok(())` or a task panic) is sent on `exits`.
 pub fn start_service<F>(
     exits: mpsc::Sender<ServiceExit>,
     name: impl Into<String>,
@@ -51,7 +70,12 @@ where
 {
     let name = name.into();
     tokio::spawn(async move {
+        let mut panic_guard = PanicExitGuard {
+            exits: Some(exits.clone()),
+            name: name.clone(),
+        };
         let err = start.await.err();
+        panic_guard.exits = None;
         let _ = exits.send(ServiceExit { name, err }).await;
     })
 }
@@ -77,7 +101,9 @@ pub fn join_shutdown_error(
     if is_closed {
         return current;
     }
-    let msg = err?;
+    let Some(msg) = err else {
+        return current;
+    };
     let entry = format!("shutting down {service}: {msg}");
     match current {
         None => Some(entry),
@@ -242,12 +268,25 @@ pub fn register_event_bus_metrics(metrics: &Metrics, bus: Bus) {
     });
 }
 
+async fn wait_skip_signal(skip: &mut mpsc::Receiver<()>, open: &mut bool) {
+    if !*open {
+        std::future::pending::<()>().await;
+    }
+    match skip.recv().await {
+        Some(()) => {}
+        None => {
+            *open = false;
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Announces shutdown, repeats at each reminder that falls inside `grace`,
 /// and returns `false` when `grace` elapses or `true` when `skip` receives a
 /// second signal.
 ///
-/// Announcements run asynchronously on spawned tasks so a stalled fan-out
-/// never delays the deadline or a second signal.
+/// Announcements run on the blocking thread pool so a stalled fan-out never
+/// delays the deadline, a second signal, or async worker threads.
 pub async fn run_shutdown_grace<F>(
     grace: Duration,
     announce: F,
@@ -258,9 +297,10 @@ where
 {
     let announce = Arc::new(announce);
     let deadline = Instant::now() + grace;
+    let mut skip_open = true;
     {
         let announce = Arc::clone(&announce);
-        tokio::spawn(async move {
+        tokio::task::spawn_blocking(move || {
             announce(grace);
         });
     }
@@ -271,15 +311,11 @@ where
         let target = deadline.checked_sub(remaining).unwrap_or_else(Instant::now);
         tokio::select! {
             biased;
-            res = skip.recv() => {
-                if res.is_some() {
-                    return true;
-                }
-            }
+            () = wait_skip_signal(&mut skip, &mut skip_open) => return true,
             () = tokio::time::sleep_until(target) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 let announce = Arc::clone(&announce);
-                tokio::spawn(async move {
+                tokio::task::spawn_blocking(move || {
                     announce(left);
                 });
             }
@@ -287,7 +323,7 @@ where
     }
     tokio::select! {
         biased;
-        res = skip.recv() => res.is_some(),
+        () = wait_skip_signal(&mut skip, &mut skip_open) => true,
         () = tokio::time::sleep_until(deadline) => false,
     }
 }

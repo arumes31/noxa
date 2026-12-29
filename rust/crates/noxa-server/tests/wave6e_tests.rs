@@ -784,6 +784,7 @@ impl RoleFileTransferOps for FakeFileOps {
 
     async fn guard_conversation_transfer(
         &self,
+        _ctx: &noxa_filetransfer::RequestContext,
         _client: &Client,
         _scope: i64,
     ) -> Result<(), FtError> {

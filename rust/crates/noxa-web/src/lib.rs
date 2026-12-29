@@ -49,7 +49,7 @@ use tokio_rustls::TlsAcceptor;
 pub use admission::{
     Admission, AdmissionGuard, LIMITER_IDLE_TTL, MAX_ADMISSION_ENTRIES, admission_key,
 };
-pub use ws::{WsConn, accept_key};
+pub use ws::{WsConn, WsReader, WsWriter, accept_key};
 
 /// Web app protocol version this server speaks.
 pub const PROTOCOL_VERSION: i64 = 1;

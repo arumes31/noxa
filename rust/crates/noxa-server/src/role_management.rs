@@ -40,7 +40,7 @@ use crate::role_admin_ext::RolesAdminExtension;
 pub type RoleFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Synchronous non-blocking policy check closure (`TryWithPolicy`).
-pub type PolicyEffectFn<'a> = Box<dyn FnOnce(&RoleEvaluator) -> Result<(), AuthzError> + Send + 'a>;
+pub type PolicyEffectFn<'a> = Box<dyn FnOnce(&RoleEvaluator) -> Result<(), AuthzError> + 'a>;
 
 /// Validation callback invoked under the exclusive policy barrier (and in
 /// preflight before expensive password hashing) before any storage mutation.

@@ -343,6 +343,29 @@ impl ChannelManager {
         operation()
     }
 
+    /// Runs an asynchronous channel-specific operation while channel deletion
+    /// and same-channel lifecycle mutation are excluded.
+    pub async fn with_channel_lifecycle_async<F, Fut, T, E>(
+        self: &Arc<Self>,
+        channel_id: i64,
+        operation: F,
+    ) -> Result<Result<T, E>, Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let _role_auth = self.tree_mu.read().await;
+        let this = Arc::clone(self);
+        let _channel_guards =
+            tokio::task::spawn_blocking(move || this.lock_channels(&[channel_id]))
+                .await
+                .map_err(|e| Error::store(format!("channel lifecycle lock task failed: {e}")))?;
+        if self.state.get_channel(channel_id).is_none() {
+            return Err(Error::ChannelNotFound);
+        }
+        Ok(operation().await)
+    }
+
     /// Runs a bounded channel-specific optional operation, returning
     /// [`Error::InvalidSpec`] when `None` (mirroring Go's nil callback guard).
     pub async fn with_channel_lifecycle_opt(

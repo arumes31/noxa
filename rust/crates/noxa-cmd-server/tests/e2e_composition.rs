@@ -23,7 +23,7 @@ use http_body_util::{BodyExt as _, Empty};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use noxa_auth::{Ban, User};
-use noxa_authorization::Capability;
+use noxa_authorization::{Capability, Error as AuthzError};
 use noxa_broadcast::{Broadcaster, Observers as BroadcastObservers};
 use noxa_config::Config;
 use noxa_eventbus::Bus;
@@ -37,13 +37,14 @@ use noxa_netproto::{
 use noxa_server::{
     AuthBackend, BackendError, ChatContentExtension, CompositeExtensionDispatcher, Deps,
     FilesAssetsExtension, IncomingWebhookProcessor, MediaE2eeConfig, MediaExtension,
-    RolesAdminExtension, StaticRoleAuthority, TcpServer, WebRtcMediaVoiceBackend,
-    WebRtcVoiceBackend, read_frame_limit_async, write_frame_async,
+    RoleAuthorityBackend, RolesAdminExtension, StaticRoleAuthority, TcpServer,
+    WebRtcMediaVoiceBackend, WebRtcVoiceBackend, read_frame_limit_async, refresh_role_publishers,
+    write_frame_async,
 };
 use noxa_state::{Channel as StateChannel, Manager as StateManager};
 use noxa_webrtc::{
-    Engine as WebRtcEngine, MediaPolicy, NetworkConfig, Router as WebRtcRouter, VideoBounds,
-    Voice as WebRtcVoice,
+    Engine as WebRtcEngine, MediaDelivery, MediaPolicy, MediaWriteError, NetworkConfig, PeerError,
+    Router as WebRtcRouter, VideoBounds, Voice as WebRtcVoice,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -193,6 +194,15 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
 }
 
 async fn http_get(addr: SocketAddr, path: &str) -> (StatusCode, String) {
+    http_request_with_headers(addr, Method::GET, path, &[]).await
+}
+
+async fn http_request_with_headers(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, String) {
     let stream = TcpStream::connect(addr).await.expect("connect health HTTP");
     let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
         .await
@@ -200,12 +210,14 @@ async fn http_get(addr: SocketAddr, path: &str) -> (StatusCode, String) {
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let req = Request::builder()
-        .method(Method::GET)
+    let mut builder = Request::builder()
+        .method(method)
         .uri(path)
-        .header("host", addr.to_string())
-        .body(Empty::<Bytes>::new())
-        .unwrap();
+        .header("host", addr.to_string());
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder.body(Empty::<Bytes>::new()).unwrap();
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
@@ -311,7 +323,7 @@ async fn test_end_to_end_composed_server_tls13_extensions_and_health() {
             broadcast: Some(broadcaster.clone()),
             auth: Some(Arc::new(GuestAuthBackend)),
             voice: Some(Arc::new(WebRtcVoiceBackend::new(Arc::clone(&voice)))),
-            authority: Some(authority),
+            authority: Some(Arc::clone(&authority) as Arc<dyn RoleAuthorityBackend>),
             metrics: Some(Arc::clone(&metrics) as Arc<dyn MetricsSink>),
             event_bus: Some(Arc::new(BusEventHook::new(bus.clone()))),
             extension_dispatcher: Some(composite),
@@ -323,6 +335,64 @@ async fn test_end_to_end_composed_server_tls13_extensions_and_health() {
     );
     tcp_server.use_tls_material(tls_cert, tls_fp.clone());
     media_ext.install_voice_handlers(&tcp_server);
+
+    // Install SFU media_guard, fail-closed publisher_guard, and offer_guard
+    // matching run.rs boot sequence, then refresh live publishers.
+    {
+        let srv_weak = Arc::downgrade(&tcp_server);
+        let roles_weak = Arc::downgrade(&roles_ext);
+        router.set_media_guard(Some(Arc::new(
+            move |delivery: &MediaDelivery,
+                  write: &mut dyn FnMut() -> Result<(), MediaWriteError>|
+                  -> Result<(), MediaWriteError> {
+                let (Some(srv), Some(roles)) = (srv_weak.upgrade(), roles_weak.upgrade()) else {
+                    return Err(Box::new(AuthzError::Unavailable(None)));
+                };
+                let mut write_err: Option<MediaWriteError> = None;
+                let guard_res = roles.guard_role_media(&srv, delivery, || {
+                    if let Err(err) = write() {
+                        write_err = Some(err);
+                    }
+                    Ok(())
+                });
+                if let Some(err) = write_err {
+                    return Err(err);
+                }
+                guard_res.map_err(|e| Box::new(e) as MediaWriteError)
+            },
+        )));
+    }
+    router.set_publisher_guard(Some(Arc::new(|_| false)));
+    {
+        let srv_weak = Arc::downgrade(&tcp_server);
+        let roles_weak = Arc::downgrade(&roles_ext);
+        let rt = tokio::runtime::Handle::current();
+        voice.set_offer_guard(Some(Arc::new(
+            move |client_id: &str,
+                  send: &mut dyn FnMut() -> Result<(), PeerError>|
+                  -> Result<(), PeerError> {
+                let (Some(srv), Some(roles)) = (srv_weak.upgrade(), roles_weak.upgrade()) else {
+                    return Err(PeerError::Other(AuthzError::Unavailable(None).to_string()));
+                };
+                let cid = client_id.to_owned();
+                let _lease = std::thread::scope(|s| {
+                    s.spawn(|| rt.block_on(roles.acquire_role_offer_lease(&srv, &cid)))
+                        .join()
+                        .unwrap()
+                })
+                .map_err(|e| PeerError::Other(e.to_string()))?;
+                send()
+            },
+        )));
+    }
+    if let (Ok(eval), Some(v)) = (authority.evaluator(), media_ext.voice()) {
+        refresh_role_publishers(
+            &tcp_server,
+            v.as_ref(),
+            &media_ext.voice_state().publisher_guard_mu,
+            &eval,
+        );
+    }
 
     // 4. Boot `noxa-health` with `/readyz` gated on `serving_ready`, `/metrics`,
     //    `/debug/voice`, `/debug/streams`, `/hooks/`, and opt-in `/debug/pprof/`.
@@ -482,6 +552,43 @@ async fn test_end_to_end_composed_server_tls13_extensions_and_health() {
     // GET on /hooks/ returns 405 Method Not Allowed from IncomingWebhookProcessor.
     let (st_hooks, _) = http_get(health_addr, "/hooks/invalid").await;
     assert_eq!(st_hooks, StatusCode::METHOD_NOT_ALLOWED);
+
+    // POST on /hooks/1 with valid-format Bearer token + even an empty Origin header
+    // is rejected as 400 Bad Request (proving get_all(&ORIGIN) catches empty Origin).
+    let (st_hooks_origin, _) = http_request_with_headers(
+        health_addr,
+        Method::POST,
+        "/hooks/1",
+        &[
+            (
+                "authorization",
+                "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            ),
+            ("origin", ""),
+            ("content-type", "application/json"),
+        ],
+    )
+    .await;
+    assert_eq!(st_hooks_origin, StatusCode::BAD_REQUEST);
+
+    // /debug/stream-timing rejects any Origin header (even empty) and proxied requests.
+    let (st_timing_origin, _) = http_request_with_headers(
+        health_addr,
+        Method::GET,
+        "/debug/stream-timing?publisher_id=p1&slot=cam",
+        &[("origin", "")],
+    )
+    .await;
+    assert_eq!(st_timing_origin, StatusCode::BAD_REQUEST);
+
+    let (st_timing_proxied, _) = http_request_with_headers(
+        health_addr,
+        Method::GET,
+        "/debug/stream-timing?publisher_id=p1&slot=cam",
+        &[("x-forwarded-for", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st_timing_proxied, StatusCode::FORBIDDEN);
 
     // 7. Clean graceful shutdown of all services.
     drop(tls_stream);

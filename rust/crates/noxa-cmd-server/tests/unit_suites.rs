@@ -44,9 +44,9 @@ use tokio::sync::{mpsc, watch};
 use noxa_cmd_server::{
     CachedProbe, EchoChannelStore, QueryBackend, ReadinessComponent, ReadinessError, ServiceExit,
     dispatch_cli, ensure_echo_channel, has_flag, ice_servers_provider, join_shutdown_error,
-    managed_turn_config_with_addrs, mark_channel_icons, new_readiness_checker, recorder_config,
-    register_event_bus_metrics, register_pprof_endpoints, retry_once, run_shutdown_grace,
-    start_service, unexpected_service_exit,
+    managed_turn_config_with_addrs, mark_channel_icons, new_readiness_checker,
+    normalize_listen_addr, recorder_config, register_event_bus_metrics, register_pprof_endpoints,
+    retry_once, run_shutdown_grace, start_service, unexpected_service_exit,
 };
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -842,6 +842,7 @@ async fn test_cached_probe_does_not_start_or_return_after_cancellation() {
 async fn test_run_shutdown_grace_announces_remaining_time() {
     let announced = Arc::new(Mutex::new(Vec::<u64>::new()));
     let announced_c = Arc::clone(&announced);
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
     let (_skip_tx, skip_rx) = mpsc::channel(1);
     let start = tokio::time::Instant::now();
 
@@ -852,14 +853,14 @@ async fn test_run_shutdown_grace_announces_remaining_time() {
                 .lock()
                 .unwrap()
                 .push(left.as_secs_f64().round() as u64);
+            let _ = done_tx.send(());
         },
         skip_rx,
     )
     .await;
 
-    // Yield so spawned announcement tasks complete.
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
+    for _ in 0..4 {
+        let _ = done_rx.recv().await;
     }
 
     assert!(!skipped);
@@ -879,19 +880,19 @@ async fn test_run_shutdown_grace_second_signal_skips() {
     });
     let calls = Arc::new(AtomicI32::new(0));
     let calls_c = Arc::clone(&calls);
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
 
     let skipped = run_shutdown_grace(
         Duration::from_secs(120),
         move |_| {
             calls_c.fetch_add(1, Ordering::SeqCst);
+            let _ = done_tx.send(());
         },
         skip_rx,
     )
     .await;
 
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let _ = done_rx.recv().await;
     assert!(skipped);
     assert_eq!(start.elapsed(), Duration::from_secs(5));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -899,6 +900,8 @@ async fn test_run_shutdown_grace_second_signal_skips() {
 
 #[tokio::test(start_paused = true)]
 async fn test_run_shutdown_grace_ignores_blocked_announcements() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = Arc::new(Mutex::new(release_rx));
     let (_skip_tx, skip_rx) = mpsc::channel(1);
@@ -907,9 +910,15 @@ async fn test_run_shutdown_grace_ignores_blocked_announcements() {
     let skipped = run_shutdown_grace(
         Duration::from_secs(20),
         move |_| {
-            // Spawned blocking wait must not stall grace timer; yield on a channel
-            // that is released after `run_shutdown_grace` returns.
-            let _ = &release_rx;
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            // Genuinely block this blocking-pool callback until released after
+            // run_shutdown_grace returns at virtual t=20s.
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
         },
         skip_rx,
     )
@@ -917,5 +926,567 @@ async fn test_run_shutdown_grace_ignores_blocked_announcements() {
 
     assert!(!skipped);
     assert_eq!(start.elapsed(), Duration::from_secs(20));
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("announcement callback genuinely ran");
     let _ = release_tx.send(());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_run_shutdown_grace_closed_skip_channel_waits_for_deadline() {
+    let announced = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let announced_c = Arc::clone(&announced);
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+    let (skip_tx, skip_rx) = mpsc::channel(1);
+    // Drop the sender immediately so skip.recv() yields None.
+    drop(skip_tx);
+    let start = tokio::time::Instant::now();
+
+    let skipped = run_shutdown_grace(
+        Duration::from_secs(90),
+        move |left| {
+            announced_c
+                .lock()
+                .unwrap()
+                .push(left.as_secs_f64().round() as u64);
+            let _ = done_tx.send(());
+        },
+        skip_rx,
+    )
+    .await;
+
+    for _ in 0..4 {
+        let _ = done_rx.recv().await;
+    }
+
+    assert!(!skipped);
+    assert_eq!(start.elapsed(), Duration::from_secs(90));
+    let mut got = announced.lock().unwrap().clone();
+    got.sort_by(|a, b| b.cmp(a));
+    assert_eq!(got, vec![90, 60, 30, 10]);
+}
+
+// --- Pre-merge review regression tests ---
+
+#[test]
+fn test_join_shutdown_error_preserves_prior_error_when_next_is_none() {
+    let prior = Some("shutting down health HTTP server: boom".to_owned());
+    let after_ok = join_shutdown_error(prior.clone(), "TCP control server", None, false);
+    assert_eq!(after_ok, prior);
+
+    let after_closed = join_shutdown_error(prior.clone(), "gRPC server", Some("closed"), true);
+    assert_eq!(after_closed, prior);
+
+    let combined = join_shutdown_error(prior, "web listener", Some("timeout"), false);
+    assert_eq!(
+        combined.as_deref(),
+        Some("shutting down health HTTP server: boom\nshutting down web listener: timeout")
+    );
+}
+
+#[tokio::test]
+async fn test_start_service_reports_panic_exit() {
+    let (tx, mut rx) = mpsc::channel::<ServiceExit>(4);
+    let handle = start_service(tx, "panicky listener", async move {
+        panic!("simulated service panic");
+    });
+    let exit = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("panic exit timeout")
+        .expect("panic exit received");
+    assert_eq!(exit.name, "panicky listener");
+    assert_eq!(exit.err.as_deref(), Some("service task panicked"));
+    assert!(handle.await.is_err());
+}
+
+#[test]
+fn test_normalize_listen_addr() {
+    assert_eq!(normalize_listen_addr(":12333"), "0.0.0.0:12333");
+    assert_eq!(normalize_listen_addr(" :12342 "), "0.0.0.0:12342");
+    assert_eq!(normalize_listen_addr("127.0.0.1:12337"), "127.0.0.1:12337");
+    assert_eq!(normalize_listen_addr("[::]:12333"), "[::]:12333");
+    assert_eq!(normalize_listen_addr("::1"), "::1");
+    assert_eq!(normalize_listen_addr(""), "");
+}
+
+#[tokio::test]
+async fn test_readiness_dropped_cancel_sender_does_not_cancel() {
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    drop(cancel_tx);
+
+    let attempts = Arc::new(AtomicI32::new(0));
+    let attempts_c = Arc::clone(&attempts);
+    let res = retry_once(cancel_rx.clone(), Duration::from_millis(5), move |_| {
+        let attempts_c = Arc::clone(&attempts_c);
+        async move {
+            if attempts_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(ReadinessError::failed("transient"))
+            } else {
+                Ok(())
+            }
+        }
+    })
+    .await;
+    assert_eq!(res, Ok(()));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    let probe = CachedProbe::new(Duration::from_secs(5), None, Some(Arc::new(|| Ok(()))));
+    assert_eq!(probe.check(cancel_rx).await, Ok(()));
+}
+
+#[test]
+fn test_parse_voice_diag_query_percent_decoding() {
+    use noxa_cmd_server::adapters::parse_voice_diag_query;
+
+    assert_eq!(
+        parse_voice_diag_query("client_id=c%2F1+test&unique_id=u%C3%A9%20id"),
+        ("c/1 test".to_owned(), "ué id".to_owned())
+    );
+    // Duplicate key preserves first value (matches Go r.URL.Query().Get).
+    assert_eq!(
+        parse_voice_diag_query("client_id=first&client_id=second&unique_id=u1"),
+        ("first".to_owned(), "u1".to_owned())
+    );
+    // Malformed percent encoding is skipped without breaking valid pairs.
+    assert_eq!(
+        parse_voice_diag_query("bad=%ZZ&client_id=ok%21"),
+        ("ok!".to_owned(), String::new())
+    );
+}
+
+#[test]
+fn test_header_map_to_string_map_duplicates_and_non_utf8() {
+    use noxa_cmd_server::adapters::header_map_to_string_map;
+
+    let mut headers = http::HeaderMap::new();
+    headers.append(
+        http::header::ORIGIN,
+        HeaderValue::from_static("https://evil.example"),
+    );
+    headers.append(http::header::ORIGIN, HeaderValue::from_static(""));
+    headers.append(
+        http::header::HeaderName::from_static("x-forwarded-for"),
+        HeaderValue::from_bytes(&[0xff, b'1', b'.', b'2']).unwrap(),
+    );
+    headers.append(
+        http::header::HeaderName::from_static("x-upgrade"),
+        HeaderValue::from_static(""),
+    );
+    headers.append(
+        http::header::HeaderName::from_static("x-upgrade"),
+        HeaderValue::from_static("value"),
+    );
+
+    let flat = header_map_to_string_map(&headers);
+    assert_eq!(
+        flat.get("origin").map(String::as_str),
+        Some("https://evil.example")
+    );
+    assert!(
+        flat.get("x-forwarded-for")
+            .is_some_and(|v| v.contains("1.2") && !v.is_empty()),
+        "non-UTF-8 header must be preserved: {flat:?}"
+    );
+    assert_eq!(flat.get("x-upgrade").map(String::as_str), Some("value"));
+}
+
+#[test]
+fn test_check_secure_credentials_propagates_trusted_proxy_https_is_tls() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+    headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.42"));
+    let peer = PeerInfo {
+        remote_addr: "127.0.0.1:44444".to_owned(),
+        is_tls: false,
+    };
+    let trusted: Vec<ipnet::IpNet> = vec!["127.0.0.0/8".parse().unwrap()];
+    let effective = noxa_health::check_secure_credentials(&headers, &peer, &trusted)
+        .expect("trusted proxy https accepted");
+    assert!(
+        effective.is_tls,
+        "trusted proxy X-Forwarded-Proto: https must propagate is_tls = true"
+    );
+    assert_eq!(effective.remote_addr, "203.0.113.42:0");
+}
+
+fn encode_masked_ws_binary(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14 + payload.len());
+    out.push(0x82);
+    let len = payload.len();
+    if len <= 125 {
+        out.push(0x80 | (len as u8));
+    } else if len <= u16::MAX as usize {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        out.push(b ^ mask[i & 3]);
+    }
+    out
+}
+
+async fn read_unmasked_ws_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> (u8, Vec<u8>) {
+    use tokio::io::AsyncReadExt as _;
+    let mut head = [0u8; 2];
+    r.read_exact(&mut head).await.unwrap();
+    let opcode = head[0] & 0x0f;
+    let len_code = head[1] & 0x7f;
+    let len = match len_code {
+        0..=125 => usize::from(len_code),
+        126 => {
+            let mut ext = [0u8; 2];
+            r.read_exact(&mut ext).await.unwrap();
+            usize::from(u16::from_be_bytes(ext))
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            r.read_exact(&mut ext).await.unwrap();
+            usize::try_from(u64::from_be_bytes(ext)).unwrap()
+        }
+        _ => unreachable!(),
+    };
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload).await.unwrap();
+    (opcode, payload)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_bridge_ws_conn_preserves_partial_frame_and_large_bidirectional_traffic() {
+    use noxa_cmd_server::adapters::bridge_ws_conn;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // 1. Send half a masked WebSocket frame, trigger outbound pipe writes, then
+    //    finish the inbound frame — verify exact uncorrupted receipt.
+    let (mut client_ws, server_ws) = tokio::io::duplex(256 * 1024);
+    let addr: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+    let ws = noxa_web::WsConn::new(server_ws, addr, String::new(), 1 << 20);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let mut pipe = bridge_ws_conn(ws, sd_rx);
+
+    let payload = b"partial-frame-integrity-check-payload-0123456789";
+    let frame = encode_masked_ws_binary(payload, [0x11, 0x22, 0x33, 0x44]);
+    let split_at = 10;
+    client_ws.write_all(&frame[..split_at]).await.unwrap();
+    client_ws.flush().await.unwrap();
+
+    // Outbound write while inbound frame is mid-flight.
+    pipe.write_all(b"server-outbound-during-partial")
+        .await
+        .unwrap();
+    pipe.flush().await.unwrap();
+    let (op, out_got) = read_unmasked_ws_frame(&mut client_ws).await;
+    assert_eq!(op, 0x2);
+    assert_eq!(out_got, b"server-outbound-during-partial");
+
+    // Finish the inbound frame and assert zero corruption.
+    client_ws.write_all(&frame[split_at..]).await.unwrap();
+    client_ws.flush().await.unwrap();
+    let mut got_in = vec![0u8; payload.len()];
+    pipe.read_exact(&mut got_in).await.unwrap();
+    assert_eq!(got_in, payload);
+
+    // 2. Simultaneous >64 KiB (128 KiB each way) bidirectional traffic must not deadlock.
+    let big_in: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+    let big_out: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+    let big_in_expected = big_in.clone();
+    let big_out_expected = big_out.clone();
+
+    let (mut pipe_r, mut pipe_w) = tokio::io::split(pipe);
+    let (mut ws_r, mut ws_w) = tokio::io::split(client_ws);
+
+    let c2s_write = tokio::spawn(async move {
+        for chunk in big_in.chunks(16 * 1024) {
+            let f = encode_masked_ws_binary(chunk, [0xAA, 0x55, 0x12, 0x34]);
+            ws_w.write_all(&f).await.unwrap();
+        }
+        ws_w.flush().await.unwrap();
+        ws_w
+    });
+    let s2c_write = tokio::spawn(async move {
+        pipe_w.write_all(&big_out).await.unwrap();
+        pipe_w.flush().await.unwrap();
+        pipe_w
+    });
+    let s_read = tokio::spawn(async move {
+        let mut buf = vec![0u8; big_in_expected.len()];
+        pipe_r.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, big_in_expected);
+        pipe_r
+    });
+    let c_read = tokio::spawn(async move {
+        let mut received = Vec::with_capacity(big_out_expected.len());
+        while received.len() < big_out_expected.len() {
+            let (op, data) = read_unmasked_ws_frame(&mut ws_r).await;
+            assert_eq!(op, 0x2);
+            received.extend_from_slice(&data);
+        }
+        assert_eq!(received, big_out_expected);
+        ws_r
+    });
+
+    let (_ws_w, _pipe_w, _pipe_r, _ws_r) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(c2s_write, s2c_write, s_read, c_read)
+    })
+    .await
+    .expect("128 KiB full-duplex bridge must not deadlock");
+    let _ = sd_tx.send(true);
+}
+
+struct NoopFileStore;
+
+impl noxa_filetransfer::FileStore for NoopFileStore {
+    fn add_file<'a>(
+        &'a self,
+        _rec: noxa_store::FileRecord,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<(), noxa_filetransfer::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn get_file<'a>(
+        &'a self,
+        _channel_id: i64,
+        _folder: &'a str,
+        _name: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<noxa_store::FileRecord, noxa_filetransfer::Error>>
+    {
+        Box::pin(async { Err(noxa_filetransfer::Error::other("not found")) })
+    }
+    fn list_files<'a>(
+        &'a self,
+        _channel_id: i64,
+        _folder: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<
+        'a,
+        Result<Vec<noxa_store::FileRecord>, noxa_filetransfer::Error>,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn list_file_folders<'a>(
+        &'a self,
+        _channel_id: i64,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<Vec<String>, noxa_filetransfer::Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn list_file_versions<'a>(
+        &'a self,
+        _channel_id: i64,
+        _folder: &'a str,
+        _base_name: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<
+        'a,
+        Result<Vec<noxa_store::FileRecord>, noxa_filetransfer::Error>,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn rename_file<'a>(
+        &'a self,
+        _channel_id: i64,
+        _folder: &'a str,
+        _name: &'a str,
+        _new_folder: &'a str,
+        _new_name: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<(), noxa_filetransfer::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn move_file<'a>(
+        &'a self,
+        _channel_id: i64,
+        _folder: &'a str,
+        _name: &'a str,
+        _new_channel_id: i64,
+        _new_folder: &'a str,
+        _new_name: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<(), noxa_filetransfer::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn delete_file<'a>(
+        &'a self,
+        _channel_id: i64,
+        _folder: &'a str,
+        _name: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<(), noxa_filetransfer::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn find_file_by_sha<'a>(
+        &'a self,
+        _channel_id: i64,
+        _sha256: &'a str,
+        _excl_folder: &'a str,
+        _excl_name: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<
+        'a,
+        Result<Option<noxa_store::FileRecord>, noxa_filetransfer::Error>,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+    fn channel_file_usage<'a>(
+        &'a self,
+        _channel_id: i64,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<i64, noxa_filetransfer::Error>> {
+        Box::pin(async { Ok(0) })
+    }
+    fn uploader_file_usage<'a>(
+        &'a self,
+        _uploader: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<i64, noxa_filetransfer::Error>> {
+        Box::pin(async { Ok(0) })
+    }
+    fn file_content_usage<'a>(
+        &'a self,
+        _channel_id: i64,
+        _sha256: &'a str,
+        _uploader: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<(i64, i64), noxa_filetransfer::Error>> {
+        Box::pin(async { Ok((0, 0)) })
+    }
+    fn uploader_content_usage_except<'a>(
+        &'a self,
+        _channel_id: i64,
+        _sha256: &'a str,
+        _uploader: &'a str,
+        _folder: &'a str,
+        _name: &'a str,
+    ) -> noxa_filetransfer::BoxFuture<'a, Result<i64, noxa_filetransfer::Error>> {
+        Box::pin(async { Ok(0) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_server_role_file_transfer_ops_in_spawn_blocking_and_async_context() {
+    use noxa_cmd_server::adapters::ServerRoleFileTransferOps;
+    use noxa_filetransfer::{
+        Config as FtConfig, Error as FtError, RequestContext as FtRequestContext,
+        Server as FileTransferServer,
+    };
+    use noxa_server::{
+        Client, FileTransferServerAdapter, FilesAssetsExtension, RoleFileTransferOps,
+    };
+
+    let tmp = unique_temp_dir("role-ft-ops");
+    let ft_srv = FileTransferServer::new(
+        FtConfig {
+            root_dir: tmp.clone(),
+            ..FtConfig::default()
+        },
+        Arc::new(NoopFileStore),
+    );
+    let ft_adapter = Arc::new(FileTransferServerAdapter::new(Arc::clone(&ft_srv)));
+    let files_ext = Arc::new(FilesAssetsExtension::new());
+    let ops = ServerRoleFileTransferOps::new(
+        ft_adapter,
+        Arc::clone(&files_ext),
+        tokio::runtime::Handle::current(),
+    );
+
+    // 1. Calling revoke_transfers & tombstone_channel_data directly from an async
+    //    worker thread AND from inside spawn_blocking must never panic and must
+    //    propagate invalid-channel errors.
+    ops.revoke_transfers(&|_, _, _| true);
+    assert!(ops.tombstone_channel_data(0).is_err());
+    assert!(ops.tombstone_channel_data(42).is_ok());
+
+    let ops_bg = Arc::clone(&ops);
+    tokio::task::spawn_blocking(move || {
+        ops_bg.revoke_transfers(&|_, _, _| false);
+        assert!(ops_bg.tombstone_channel_data(-1).is_err());
+        assert!(ops_bg.tombstone_channel_data(43).is_ok());
+    })
+    .await
+    .expect("spawn_blocking must not panic");
+
+    // 2. guard_conversation_transfer passes real transfer_folder in FtRequestContext:
+    //    - scope == 0 without folder fails closed (AccessRevoked)
+    //    - scope == 0 with non-reserved folder ("") succeeds
+    //    - scope == 0 with reserved conversation folder fails closed for non-member
+    //      and succeeds once granted in shared ConversationFileAccess
+    let client = Client::new(
+        "c1".into(),
+        "127.0.0.1:9999".into(),
+        false,
+        String::new(),
+        "tcp",
+        None,
+    );
+    client.set_identity("alice-uid", "Alice", 1, false);
+
+    assert!(matches!(
+        ops.guard_conversation_transfer(&FtRequestContext::new(), &client, 0)
+            .await,
+        Err(FtError::AccessRevoked)
+    ));
+    assert!(
+        ops.guard_conversation_transfer(
+            &FtRequestContext::new().with_transfer_folder(""),
+            &client,
+            0,
+        )
+        .await
+        .is_ok()
+    );
+
+    let conv_id = "11111111-1111-4111-8111-111111111111";
+    let conv_folder = format!("private-groups/{conv_id}");
+    assert!(matches!(
+        ops.guard_conversation_transfer(
+            &FtRequestContext::new().with_transfer_folder(&conv_folder),
+            &client,
+            0,
+        )
+        .await,
+        Err(FtError::AccessRevoked)
+    ));
+    let conv_files = files_ext.conversation_file_access();
+    conv_files.grant("alice-uid", conv_id, Instant::now(), conv_files.epoch());
+    assert!(
+        ops.guard_conversation_transfer(
+            &FtRequestContext::new().with_transfer_folder(&conv_folder),
+            &client,
+            0,
+        )
+        .await
+        .is_ok()
+    );
+    // Non-member authorize_conversation_file fails closed.
+    assert!(
+        ops.authorize_conversation_file("mallory-uid", &conv_folder, "download", "x.vcx")
+            .await
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_full_authority_channels_adapter_uses_policy_authority() {
+    use noxa_authorization::{Role, RolePolicy};
+    use noxa_channels::RoleAuthority as ChannelsRoleAuthority;
+    use noxa_cmd_server::adapters::FullAuthorityChannelsAdapter;
+    use noxa_server::{InMemoryRoleAuthority, RolePolicyAuthority};
+
+    let policy = RolePolicy {
+        revision: 7,
+        owner_id: 1,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".to_owned(),
+            ..Role::default()
+        }],
+        ..RolePolicy::default()
+    };
+    let auth: Arc<dyn RolePolicyAuthority> = Arc::new(InMemoryRoleAuthority::new(policy));
+    let adapter = FullAuthorityChannelsAdapter::new(auth, tokio::runtime::Handle::current());
+
+    let got = adapter.role_policy().expect("role_policy through adapter");
+    assert_eq!(got.revision, 7);
+    adapter.reload().expect("reload through adapter");
+
+    let adapter_bg = Arc::clone(&adapter);
+    let rev = tokio::task::spawn_blocking(move || adapter_bg.role_policy().unwrap().revision)
+        .await
+        .unwrap();
+    assert_eq!(rev, 7);
 }

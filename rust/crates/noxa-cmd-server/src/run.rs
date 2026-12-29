@@ -2,9 +2,10 @@
 //! ordered graceful shutdown (port of `run` and `monitorRoleProcessLease` in
 //! `cmd/server/main.go`).
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use noxa_auth::{AuthService, LoginFailureLimiter, LoginFailureLimiterConfig, hash_password};
@@ -12,9 +13,7 @@ use noxa_authorization::{
     Authority, Background, Context as AuthContext, Error as AuthzError, RoleEvaluator,
 };
 use noxa_broadcast::{Broadcaster, Observers as BroadcastObservers};
-use noxa_channels::{
-    AuthorityAdapter as ChannelsAuthorityAdapter, ChannelManager, DEFAULT_CLEANUP_DELAY,
-};
+use noxa_channels::{ChannelManager, DEFAULT_CLEANUP_DELAY};
 use noxa_config::{Config, parse_query_allowed_cidrs};
 use noxa_eventbus::{Bus, handler_with_role_backend};
 use noxa_filetransfer::{
@@ -27,7 +26,9 @@ use noxa_query::{
     Server as QueryServer, ServerConfigOptions as QueryServerOptions, load_or_create_host_key,
 };
 use noxa_recorder::{CancelToken, ChannelRecorder, Observers as RecorderObservers};
-use noxa_retention::{Stop as RetentionStop, SystemClock, Task as RetentionTask};
+use noxa_retention::{
+    Stop as RetentionStop, SystemClock, Task as RetentionTask, Worker as RetentionWorker,
+};
 use noxa_server::{
     AuthServiceBackend, ChannelManagerBackend, ChatContentExtension, ChatKeyManager,
     CompositeExtensionDispatcher, Deps, FileTransferServerAdapter, FilesAssetsExtension,
@@ -44,25 +45,26 @@ use noxa_state::Manager as StateManager;
 use noxa_store::{PIICipher, RoleProcessLease, Store, acquire_role_process_lease};
 use noxa_tlscert::Certificate as TlsCertificate;
 use noxa_traffic::{Counter as TrafficCounter, Recorder as TrafficRecorder};
-use noxa_turn::Manager as TurnManager;
+use noxa_turn::{Manager as TurnManager, TurnServerHandle};
 use noxa_web::Server as WebServer;
 use noxa_webrtc::{
-    ChannelAudio, Engine as WebRtcEngine, MediaPolicy, NetworkConfig, Router as WebRtcRouter,
-    VideoBounds, Voice as WebRtcVoice,
+    ChannelAudio, Engine as WebRtcEngine, MediaDelivery, MediaPolicy, MediaWriteError,
+    NetworkConfig, PeerError, Router as WebRtcRouter, VideoBounds, Voice as WebRtcVoice,
 };
 use time::OffsetDateTime;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+use zeroize::Zeroizing;
 
 use crate::adapters::{
     ActiveRolePolicyBackend, BusEventHook, ChannelManagerLifecycleBackend, ChannelRecorderBackend,
-    ChatKeySealerAdapter, MetricsAuthFailureRecorder, PgConversationMembersAdapter,
-    RulesServiceAdapter, ServerAvatarReadHook, ServerContentHooks, ServerDeviceProofHook,
-    ServerMediaLimitsBackend, ServerPushNotifyHook, ServerReconcileMediaHooks,
-    ServerRoleFileTransferOps, ServerVoiceDiagnosticsHook, WebControlAdapter,
-    WebFileTransferAdapter, download_links_raw_handler, eventbus_raw_handler,
-    incoming_webhook_http_handler, metrics_http_handler, register_diagnostic_endpoints,
-    system_time_to_offset,
+    ChatKeySealerAdapter, FullAuthorityChannelsAdapter, MetricsAuthFailureRecorder,
+    PgConversationMembersAdapter, RulesServiceAdapter, ServerAvatarReadHook, ServerContentHooks,
+    ServerDeviceProofHook, ServerMediaLimitsBackend, ServerPushNotifyHook,
+    ServerReconcileMediaHooks, ServerRoleFileTransferOps, ServerVoiceDiagnosticsHook,
+    WebControlAdapter, WebFileTransferAdapter, block_on_runtime, download_links_raw_handler,
+    eventbus_raw_handler, incoming_webhook_http_handler, metrics_http_handler,
+    register_diagnostic_endpoints, system_time_to_offset,
 };
 use crate::cli::{init_logging, reset_chat_keys};
 use crate::echo::ensure_echo_channel;
@@ -112,9 +114,43 @@ pub async fn run() -> Result<(), String> {
     run_with_options(crate::cli::has_flag(&args, "--reset-chat-keys")).await
 }
 
+/// Normalizes Go-style wildcard listen addresses (`":12333"`) into explicit
+/// IPv4 wildcard socket addresses (`"0.0.0.0:12333"`) so Tokio's bind APIs
+/// bind cleanly on Linux and Windows.
+#[must_use]
+pub fn normalize_listen_addr(addr: &str) -> String {
+    let trimmed = addr.trim();
+    if let Some(port) = trimmed.strip_prefix(':')
+        && !port.is_empty()
+        && !port.contains(':')
+    {
+        return format!("0.0.0.0:{port}");
+    }
+    trimmed.to_owned()
+}
+
+fn normalize_config_listen_addrs(cfg: &mut Config) {
+    cfg.tcp_addr = normalize_listen_addr(&cfg.tcp_addr);
+    cfg.udp_addr = normalize_listen_addr(&cfg.udp_addr);
+    cfg.file_addr = normalize_listen_addr(&cfg.file_addr);
+    cfg.health_addr = normalize_listen_addr(&cfg.health_addr);
+    cfg.query_addr = normalize_listen_addr(&cfg.query_addr);
+    cfg.query_ssh_addr = normalize_listen_addr(&cfg.query_ssh_addr);
+    cfg.grpc_addr = normalize_listen_addr(&cfg.grpc_addr);
+    if !cfg.quic_addr.is_empty() {
+        cfg.quic_addr = normalize_listen_addr(&cfg.quic_addr);
+    }
+    cfg.web.addr = normalize_listen_addr(&cfg.web.addr);
+    cfg.turn.listen_addr = normalize_listen_addr(&cfg.turn.listen_addr);
+    if !cfg.webrtc.udp_addr.is_empty() {
+        cfg.webrtc.udp_addr = normalize_listen_addr(&cfg.webrtc.udp_addr);
+    }
+}
+
 /// Runs the full noXa server lifecycle.
 pub async fn run_with_options(reset_keys: bool) -> Result<(), String> {
     let mut cfg = noxa_config::load().map_err(|e| format!("loading config: {e}"))?;
+    normalize_config_listen_addrs(&mut cfg);
     init_logging(cfg.dev_mode, &cfg.log_level)?;
 
     tracing::info!(
@@ -170,6 +206,93 @@ pub async fn run_with_options(reset_keys: bool) -> Result<(), String> {
     }
 }
 
+/// Tracks every background worker and subsystem started during boot so both
+/// early startup failures and graceful shutdown tear down all resources cleanly
+/// before `db_store.close()` and `lease.close()`.
+struct RuntimeResources {
+    cancel_tx: watch::Sender<bool>,
+    retention_stop: Arc<RetentionStop>,
+    traffic_history: Option<Arc<TrafficRecorder<Store>>>,
+    channel_mgr: Option<Arc<ChannelManager>>,
+    broadcaster: Option<Broadcaster>,
+    events: Option<Bus>,
+    engine: Option<Arc<WebRtcEngine>>,
+    rec: Option<Arc<ChannelRecorder>>,
+    retention_worker: Option<RetentionWorker>,
+    file_sweep_worker: Option<RetentionWorker>,
+    turn_handle: Option<TurnServerHandle>,
+    bg_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl RuntimeResources {
+    fn new(cancel_tx: watch::Sender<bool>, retention_stop: Arc<RetentionStop>) -> Self {
+        Self {
+            cancel_tx,
+            retention_stop,
+            traffic_history: None,
+            channel_mgr: None,
+            broadcaster: None,
+            events: None,
+            engine: None,
+            rec: None,
+            retention_worker: None,
+            file_sweep_worker: None,
+            turn_handle: None,
+            bg_tasks: Vec::new(),
+        }
+    }
+
+    async fn teardown(mut self, bg_wait: Duration) {
+        let _ = self.cancel_tx.send(true);
+        self.retention_stop.set();
+
+        if let Some(turn) = self.turn_handle.take() {
+            turn.close();
+        }
+
+        let mut tasks = std::mem::take(&mut self.bg_tasks);
+        if !tasks.is_empty() {
+            let deadline = tokio::time::Instant::now() + bg_wait;
+            for task in &mut tasks {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() || tokio::time::timeout(left, &mut *task).await.is_err() {
+                    task.abort();
+                }
+            }
+        }
+
+        if let Some(worker) = self.retention_worker.take() {
+            worker.stop().await;
+        }
+        if let Some(worker) = self.file_sweep_worker.take() {
+            worker.stop().await;
+        }
+        if let Some(rec) = self.rec.take()
+            && let Err(err) = rec.close()
+        {
+            tracing::warn!(error = %err, "recorder shutdown error");
+        }
+        if let Some(engine) = self.engine.take() {
+            engine.close();
+        }
+        if let Some(events) = self.events.take() {
+            events.close();
+        }
+        if let Some(broadcaster) = self.broadcaster.take() {
+            broadcaster.close();
+        }
+        if let Some(channel_mgr) = self.channel_mgr.take() {
+            channel_mgr.close();
+        }
+        if let Some(traffic_history) = self.traffic_history.take()
+            && let Err(err) =
+                tokio::time::timeout(Duration::from_secs(5), traffic_history.close()).await
+        {
+            tracing::warn!(error = %err, "traffic checkpoint timed out during shutdown");
+        }
+    }
+}
+
 async fn run_with_store(
     cfg: &mut Config,
     db_store: Arc<Store>,
@@ -177,7 +300,31 @@ async fn run_with_store(
     reset_keys: bool,
 ) -> Result<(), String> {
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let retention_stop = Arc::new(RetentionStop::default());
+    let mut resources = RuntimeResources::new(cancel_tx, Arc::clone(&retention_stop));
+    let res = run_with_store_inner(
+        cfg,
+        db_store,
+        lease,
+        reset_keys,
+        cancel_rx,
+        retention_stop,
+        &mut resources,
+    )
+    .await;
+    resources.teardown(Duration::from_secs(5)).await;
+    res
+}
 
+async fn run_with_store_inner(
+    cfg: &mut Config,
+    db_store: Arc<Store>,
+    lease: Arc<RoleProcessLease>,
+    reset_keys: bool,
+    cancel_rx: watch::Receiver<bool>,
+    retention_stop: Arc<RetentionStop>,
+    resources: &mut RuntimeResources,
+) -> Result<(), String> {
     // 1. Database schema & runtime privilege gate (5-minute timeout).
     tokio::time::timeout(Duration::from_secs(5 * 60), async {
         db_store.check_schema().await?;
@@ -207,6 +354,7 @@ async fn run_with_store(
         .map_err(|e| format!("initializing traffic history: {e}"))?,
     );
     traffic_history.start();
+    resources.traffic_history = Some(Arc::clone(&traffic_history));
 
     // 3. Chat master key material (--reset-chat-keys runs first if requested).
     if reset_keys {
@@ -216,7 +364,7 @@ async fn run_with_store(
         .count_scope_keys()
         .await
         .map_err(|e| format!("counting chat scope keys: {e}"))?;
-    let env_key = std::env::var("NOXA_CHAT_MASTER_KEY").unwrap_or_default();
+    let env_key = Zeroizing::new(std::env::var("NOXA_CHAT_MASTER_KEY").unwrap_or_default());
     let chat_kek = Arc::new(
         noxa_chatcrypto::load_kek_ring(
             Path::new(&cfg.chat_master_key_file),
@@ -241,9 +389,9 @@ async fn run_with_store(
         .await
         .map_err(|e| format!("ensuring echo channel: {e}"))?;
 
-    // 5. Roles-v1 Authority with live reconciliation hook bound after TcpServer/RolesAdminExtension construction.
+    // 5. Roles-v1 Authority with live reconciliation hook bound via Weak refs after construction.
     let runtime_handle = Handle::current();
-    let reconcile_target: Arc<OnceLock<(Arc<TcpServer>, Arc<RolesAdminExtension>)>> =
+    let reconcile_target: Arc<OnceLock<(Weak<TcpServer>, Weak<RolesAdminExtension>)>> =
         Arc::new(OnceLock::new());
     let reconcile_target_cb = Arc::clone(&reconcile_target);
     let reconcile_handle = runtime_handle.clone();
@@ -253,15 +401,17 @@ async fn run_with_store(
             &Background,
             role_backend,
             move |_ctx: &dyn AuthContext, before: &RoleEvaluator, after: &RoleEvaluator| {
-                let Some((srv, roles_ext)) = reconcile_target_cb.get() else {
+                let Some((srv_weak, roles_weak)) = reconcile_target_cb.get() else {
                     return Err(AuthzError::Unavailable(None));
                 };
-                let srv = Arc::clone(srv);
-                let roles_ext = Arc::clone(roles_ext);
+                let (Some(srv), Some(roles_ext)) = (srv_weak.upgrade(), roles_weak.upgrade())
+                else {
+                    return Err(AuthzError::Unavailable(None));
+                };
                 let before =
                     RoleEvaluator::new(before.policy().clone()).map_err(AuthzError::from)?;
                 let after = RoleEvaluator::new(after.policy().clone()).map_err(AuthzError::from)?;
-                reconcile_handle.block_on(async move {
+                block_on_runtime(&reconcile_handle, async move {
                     roles_ext.reconcile_role_policy(&srv, &before, &after).await
                 })
             },
@@ -292,6 +442,7 @@ async fn run_with_store(
         Some(Arc::clone(&db_store)),
         Arc::clone(&state_manager),
     ));
+    resources.channel_mgr = Some(Arc::clone(&channel_mgr));
     let cleanup_delay = if cfg.channel_temp_lifetime_seconds > 0 {
         Duration::from_secs(u64::try_from(cfg.channel_temp_lifetime_seconds).unwrap_or(60))
     } else {
@@ -351,9 +502,11 @@ async fn run_with_store(
             })),
         },
     );
+    resources.broadcaster = Some(broadcaster.clone());
     tracing::info!("broadcaster ready");
 
     let events = Bus::new();
+    resources.events = Some(events.clone());
     {
         let events_tap = events.clone();
         broadcaster.set_event_tap(Some(Arc::new(move |event_type: &str, data: &[u8]| {
@@ -387,6 +540,7 @@ async fn run_with_store(
         MediaPolicy { e2ee: true },
     )
     .map_err(|e| format!("initializing webrtc engine: {e}"))?;
+    resources.engine = Some(Arc::clone(&engine));
     let voice_router = WebRtcRouter::new();
     voice_router
         .set_video_limits(cfg.video_max_bitrate, video_bounds)
@@ -427,6 +581,7 @@ async fn run_with_store(
             on_error: Some(Arc::new(move |op: &str| m_rec.inc_recording_error(op))),
         }),
     ));
+    resources.rec = Some(Arc::clone(&rec));
     {
         let r = Arc::clone(&rec);
         metrics
@@ -440,7 +595,6 @@ async fn run_with_store(
     } else {
         None
     };
-    let retention_stop = Arc::new(RetentionStop::default());
     let mut retention_tasks = Vec::new();
     if let Some(sn) = speech_names.as_ref().cloned() {
         retention_tasks.push(RetentionTask::new("spoken names", move |_batch, now| {
@@ -495,6 +649,7 @@ async fn run_with_store(
         },
         retention_tasks,
     );
+    resources.retention_worker = Some(retention_worker);
 
     // 13. UDP keepalive listener + metrics registration.
     let udp_server = UdpServer::new(cfg.clone());
@@ -635,6 +790,7 @@ async fn run_with_store(
             )],
         )
     };
+    resources.file_sweep_worker = Some(file_sweep_worker);
     let ft_root_check = Arc::clone(&ft_server);
     let storage_probe = CachedProbe::new(
         STORAGE_PROBE_TTL,
@@ -810,6 +966,7 @@ async fn run_with_store(
     media_builder.channel_lifecycle = Some(ChannelManagerLifecycleBackend::new(
         Arc::clone(&channel_mgr),
         Arc::clone(&state_manager),
+        Arc::clone(&rec),
     ));
     media_builder.limits_committer =
         Some(Arc::clone(&media_limits_committer) as Arc<dyn noxa_server::MediaLimitsCommitter>);
@@ -827,6 +984,7 @@ async fn run_with_store(
         Some(Arc::clone(&private_call_store)),
         Some(Arc::clone(&call_push_hook) as Arc<dyn PushNotifyHook>),
         Arc::clone(&ft_server),
+        runtime_handle.clone(),
     );
     let content_ext = Arc::new(
         ChatContentExtension::new()
@@ -882,6 +1040,7 @@ async fn run_with_store(
             .with_file_ops(ServerRoleFileTransferOps::new(
                 Arc::clone(&ft_adapter),
                 Arc::clone(&files_ext),
+                runtime_handle.clone(),
             ))
             .with_avatar_hook(ServerAvatarReadHook::new(Arc::clone(&files_ext)))
             .with_voice_diagnostics(
@@ -972,7 +1131,7 @@ async fn run_with_store(
     );
 
     // Bind post-construction weak/OnceLock references so every subsystem holds the live TcpServer.
-    let _ = reconcile_target.set((Arc::clone(&tcp_server), Arc::clone(&roles_ext)));
+    let _ = reconcile_target.set((Arc::downgrade(&tcp_server), Arc::downgrade(&roles_ext)));
     device_proof_hook.bind_server(&tcp_server);
     content_hooks.bind_server(&tcp_server);
     reconcile_media_hooks.bind_server(&tcp_server);
@@ -981,14 +1140,66 @@ async fn run_with_store(
     call_push_hook.bind_server(&tcp_server);
     media_ext.install_voice_handlers(&tcp_server);
 
+    // Install SFU media_guard, fail-closed publisher_guard (populated by
+    // role_authority.reload() below), and shared CONNECT offer_guard matching
+    // Go internal/server/tcp.go:588-600.
+    {
+        let srv_weak = Arc::downgrade(&tcp_server);
+        let roles_weak = Arc::downgrade(&roles_ext);
+        voice_router.set_media_guard(Some(Arc::new(
+            move |delivery: &MediaDelivery,
+                  write: &mut dyn FnMut() -> Result<(), MediaWriteError>|
+                  -> Result<(), MediaWriteError> {
+                let (Some(srv), Some(roles)) = (srv_weak.upgrade(), roles_weak.upgrade()) else {
+                    return Err(Box::new(AuthzError::Unavailable(None)));
+                };
+                let mut write_err: Option<MediaWriteError> = None;
+                let guard_res = roles.guard_role_media(&srv, delivery, || {
+                    if let Err(err) = write() {
+                        write_err = Some(err);
+                    }
+                    Ok(())
+                });
+                if let Some(err) = write_err {
+                    return Err(err);
+                }
+                guard_res.map_err(|e| Box::new(e) as MediaWriteError)
+            },
+        )));
+    }
+    voice_router.set_publisher_guard(Some(Arc::new(|_| false)));
+    {
+        let srv_weak = Arc::downgrade(&tcp_server);
+        let roles_weak = Arc::downgrade(&roles_ext);
+        let offer_handle = runtime_handle.clone();
+        voice.set_offer_guard(Some(Arc::new(
+            move |client_id: &str,
+                  send: &mut dyn FnMut() -> Result<(), PeerError>|
+                  -> Result<(), PeerError> {
+                let (Some(srv), Some(roles)) = (srv_weak.upgrade(), roles_weak.upgrade()) else {
+                    return Err(PeerError::Other(AuthzError::Unavailable(None).to_string()));
+                };
+                let cid = client_id.to_owned();
+                let _lease = block_on_runtime(&offer_handle, async move {
+                    roles.acquire_role_offer_lease(&srv, &cid).await
+                })
+                .map_err(|e| PeerError::Other(e.to_string()))?;
+                send()
+            },
+        )));
+    }
+
     // Install live RoleFileAccessGuard on FileTransferServerAdapter (switching out of fail-closed boot mode).
     ft_adapter.set_access_guard(Arc::new(RoleFileAccessGuard::new(
         Arc::clone(&tcp_server),
         Arc::clone(&files_ext),
     )));
 
-    // Enable role mode on channel manager & register diagnostic HTTP endpoints.
-    let channels_auth_adapter = ChannelsAuthorityAdapter::new(Arc::clone(&raw_authority));
+    // Enable role mode on channel manager through FullAuthorityHandle & register diagnostic HTTP endpoints.
+    let channels_auth_adapter = FullAuthorityChannelsAdapter::new(
+        Arc::clone(&role_authority) as Arc<dyn RolePolicyAuthority>,
+        runtime_handle.clone(),
+    );
     channel_mgr
         .enable_role_mode(Some(Arc::clone(&channels_auth_adapter) as _))
         .await;
@@ -1040,11 +1251,10 @@ async fn run_with_store(
         .map_err(|e| format!("reconciling roles-v1 authorization before serving: {e}"))?;
 
     // 20. Background maintenance tasks.
-    let mut bg_tasks = Vec::new();
     if let Some(v) = media_ext.voice().cloned() {
         let srv = Arc::clone(&tcp_server);
         let rx = cancel_rx.clone();
-        bg_tasks.push(tokio::spawn(async move {
+        resources.bg_tasks.push(tokio::spawn(async move {
             log_stream_status(srv, v, Duration::from_secs(10), rx).await;
         }));
     }
@@ -1052,11 +1262,11 @@ async fn run_with_store(
         let cm = Arc::clone(&channel_mgr);
         let auth = Arc::clone(&channels_auth_adapter);
         let rx = cancel_rx.clone();
-        bg_tasks.push(tokio::spawn(async move {
+        resources.bg_tasks.push(tokio::spawn(async move {
             cm.maintain_public_channels(auth, rx).await;
         }));
     }
-    let turn_handle = if let Some(ref relay) = relay_manager {
+    if let Some(ref relay) = relay_manager {
         let turn_cfg = managed_turn_config(cfg);
         let handle = noxa_turn::listen(
             turn_cfg.clone(),
@@ -1073,18 +1283,16 @@ async fn run_with_store(
             uris = ?turn_cfg.uris,
             "managed TURN relay listening"
         );
+        resources.turn_handle = Some(handle);
         let srv = Arc::clone(&tcp_server);
         let rx = cancel_rx.clone();
-        bg_tasks.push(tokio::spawn(async move {
+        resources.bg_tasks.push(tokio::spawn(async move {
             maintain_relay_authorization(srv, rx).await;
         }));
-        Some(handle)
-    } else {
-        None
-    };
+    }
     {
         let srv = Arc::clone(&tcp_server);
-        bg_tasks.push(tokio::spawn(async move {
+        resources.bg_tasks.push(tokio::spawn(async move {
             srv.maintain_device_expiry().await;
         }));
     }
@@ -1177,13 +1385,15 @@ async fn run_with_store(
         None
     };
 
-    // 22. Verify lease right before opening sockets, then launch all services.
+    // 22. Verify lease right before opening sockets, then launch all services
+    //     and wait for every required listener to bind before flipping readiness.
     lease
         .check()
         .await
         .map_err(|e| format!("checking role process lease before listening: {e}"))?;
 
-    let (exits_tx, mut exits_rx) = mpsc::channel::<ServiceExit>(10);
+    let mut signals = ShutdownSignals::new();
+    let (exits_tx, mut exits_rx) = mpsc::channel::<ServiceExit>(16);
     {
         let lease_mon = Arc::clone(&lease);
         let rx = cancel_rx.clone();
@@ -1199,10 +1409,14 @@ async fn run_with_store(
             }
         });
     }
+
+    let (health_ready_tx, health_ready_rx) = oneshot::channel::<SocketAddr>();
     {
         let hs = Arc::clone(&health_server);
         start_service(exits_tx.clone(), "health HTTP server", async move {
-            hs.start().await.map_err(|e| e.to_string())
+            hs.start_notifying(Some(health_ready_tx))
+                .await
+                .map_err(|e| e.to_string())
         });
     }
     {
@@ -1211,22 +1425,54 @@ async fn run_with_store(
             ts.start().await
         });
     }
+    let (query_ready_tx, query_ready_rx) = oneshot::channel::<SocketAddr>();
     {
         let qs = Arc::clone(&query_server);
+        let addr = cfg.query_addr.clone();
         start_service(exits_tx.clone(), "ServerQuery server", async move {
-            qs.start().await.map_err(|e| e.to_string())
+            let listener = tokio::net::TcpListener::bind(&addr)
+                .await
+                .map_err(|e| format!("query listen on {addr}: {e}"))?;
+            let bound = listener
+                .local_addr()
+                .map_err(|e| format!("query local addr: {e}"))?;
+            tracing::info!(addr = %bound, "ServerQuery listener started");
+            let _ = query_ready_tx.send(bound);
+            qs.serve_listener(listener).await.map_err(|e| e.to_string())
         });
     }
+    let (grpc_ready_tx, grpc_ready_rx) = oneshot::channel::<SocketAddr>();
     {
         let gs = Arc::clone(&grpc_server);
+        let addr = cfg.grpc_addr.clone();
         start_service(exits_tx.clone(), "gRPC server", async move {
-            gs.start().await.map_err(|e| e.to_string())
+            let listener = tokio::net::TcpListener::bind(&addr)
+                .await
+                .map_err(|e| format!("grpc listen on {addr}: {e}"))?;
+            let bound = listener
+                .local_addr()
+                .map_err(|e| format!("grpc local addr: {e}"))?;
+            let is_loopback = match bound.ip() {
+                std::net::IpAddr::V4(v4) => v4.is_loopback(),
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+            };
+            if !is_loopback {
+                return Err(format!(
+                    "grpc plaintext listener must bind loopback, got {bound}"
+                ));
+            }
+            tracing::info!(addr = %bound, "gRPC listener started");
+            let _ = grpc_ready_tx.send(bound);
+            gs.serve_listener(listener).await.map_err(|e| e.to_string())
         });
     }
+    let (ft_ready_tx, ft_ready_rx) = oneshot::channel::<SocketAddr>();
     {
         let ft = Arc::clone(&ft_server);
         start_service(exits_tx.clone(), "file-transfer server", async move {
-            ft.start(None).await.map_err(|e| e.to_string())
+            ft.start(Some(ft_ready_tx)).await.map_err(|e| e.to_string())
         });
     }
     {
@@ -1235,69 +1481,137 @@ async fn run_with_store(
             udp.start().await.map_err(|e| e.to_string())
         });
     }
-    if let Some(ref ws) = web_server {
+    let web_ready_rx = if let Some(ref ws) = web_server {
+        let (tx, rx) = oneshot::channel::<SocketAddr>();
         let ws = Arc::clone(ws);
         start_service(exits_tx.clone(), "web listener", async move {
-            ws.start().await.map_err(|e| e.to_string())
+            ws.start_notifying(Some(tx))
+                .await
+                .map_err(|e| e.to_string())
         });
-    }
-
-    serving_ready.store(true, Ordering::Release);
-    tracing::info!("noxa server running, waiting for shutdown signal");
+        Some(rx)
+    } else {
+        None
+    };
 
     let mut run_err: Option<String> = None;
-    let grace = cfg
-        .shutdown_grace_period
-        .to_std_duration()
-        .unwrap_or(Duration::ZERO);
-    tokio::select! {
-        _ = shutdown_signal() => {
-            if !grace.is_zero() {
-                serving_ready.store(false, Ordering::Release);
-                tracing::info!(grace = ?grace, "shutdown grace period started; signal again to stop now");
-                let (skip_tx, skip_rx) = mpsc::channel::<()>(1);
-                let skip_task = tokio::spawn(async move {
-                    shutdown_signal().await;
-                    let _ = skip_tx.send(()).await;
-                });
-                let ts = Arc::clone(&tcp_server);
-                let skipped = run_shutdown_grace(
-                    grace,
-                    move |remaining| ts.announce_shutdown(remaining),
-                    skip_rx,
-                )
-                .await;
-                skip_task.abort();
-                if skipped {
-                    tracing::info!("second shutdown signal: skipping the remaining grace period");
+    let wait_all_listeners = async {
+        let tcp_wait = async {
+            tcp_server.wait_started().await;
+            if tcp_server.local_addr().is_none() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let udp_wait = async {
+            udp_server.wait_started().await;
+            if udp_server.local_addr().is_none() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let web_wait = async {
+            if let Some(rx) = web_ready_rx {
+                wait_oneshot_or_pend(rx).await;
+            }
+        };
+        tokio::join!(
+            wait_oneshot_or_pend(health_ready_rx),
+            tcp_wait,
+            wait_oneshot_or_pend(query_ready_rx),
+            wait_oneshot_or_pend(grpc_ready_rx),
+            wait_oneshot_or_pend(ft_ready_rx),
+            udp_wait,
+            web_wait,
+        );
+    };
+
+    enum StartupOutcome {
+        Ready,
+        Signal,
+        Exit(ServiceExit),
+    }
+    let startup_outcome = tokio::select! {
+        biased;
+        Some(exit) = exits_rx.recv() => StartupOutcome::Exit(exit),
+        () = signals.recv() => StartupOutcome::Signal,
+        () = wait_all_listeners => StartupOutcome::Ready,
+    };
+
+    match startup_outcome {
+        StartupOutcome::Exit(exit) => {
+            run_err = Some(unexpected_service_exit(exit));
+        }
+        StartupOutcome::Signal => {
+            tracing::info!("shutdown signal received before all listeners started");
+        }
+        StartupOutcome::Ready => {
+            serving_ready.store(true, Ordering::Release);
+            tracing::info!("noxa server running, waiting for shutdown signal");
+
+            let grace = cfg
+                .shutdown_grace_period
+                .to_std_duration()
+                .unwrap_or(Duration::ZERO);
+            tokio::select! {
+                () = signals.recv() => {
+                    if !grace.is_zero() {
+                        serving_ready.store(false, Ordering::Release);
+                        tracing::info!(grace = ?grace, "shutdown grace period started; signal again to stop now");
+                        let (skip_tx, skip_rx) = mpsc::channel::<()>(1);
+                        let skip_task = tokio::spawn(async move {
+                            signals.recv().await;
+                            let _ = skip_tx.send(()).await;
+                        });
+                        let ts = Arc::clone(&tcp_server);
+                        tokio::select! {
+                            biased;
+                            Some(exit) = exits_rx.recv() => {
+                                run_err = Some(unexpected_service_exit(exit));
+                                tracing::warn!("fatal service exit during shutdown grace; stopping immediately");
+                            }
+                            skipped = run_shutdown_grace(
+                                grace,
+                                move |remaining| ts.announce_shutdown(remaining),
+                                skip_rx,
+                            ) => {
+                                if skipped {
+                                    tracing::info!("second shutdown signal: skipping the remaining grace period");
+                                }
+                            }
+                        }
+                        skip_task.abort();
+                    }
+                    tracing::info!("noxa server shutting down");
+                }
+                Some(exit) = exits_rx.recv() => {
+                    run_err = Some(unexpected_service_exit(exit));
                 }
             }
-            tracing::info!("noxa server shutting down");
-        }
-        Some(exit) = exits_rx.recv() => {
-            run_err = Some(unexpected_service_exit(exit));
         }
     }
 
-    // 23. Ordered graceful shutdown.
+    // 23. Ordered graceful shutdown sharing ONE deadline budget across listeners.
     serving_ready.store(false, Ordering::Release);
-    let _ = cancel_tx.send(true);
-    retention_stop.set();
+    let _ = resources.cancel_tx.send(true);
+    resources.retention_stop.set();
+
+    let shutdown_deadline = tokio::time::Instant::now() + shutdown_timeout;
+    let remaining = || shutdown_deadline.saturating_duration_since(tokio::time::Instant::now());
 
     let grpc_shutdown = {
         let gs = Arc::clone(&grpc_server);
-        tokio::spawn(async move { gs.shutdown(shutdown_timeout).await })
+        let timeout = remaining();
+        tokio::spawn(async move { gs.shutdown(timeout).await })
     };
 
-    if let Err(err) = health_server.shutdown(shutdown_timeout).await {
+    if let Err(err) = health_server.shutdown(remaining()).await {
         run_err = join_shutdown_error(run_err, "health HTTP server", Some(&err.to_string()), false);
     }
     if let Some(ref ws) = web_server
-        && let Err(err) = ws.shutdown(shutdown_timeout).await
+        && let Err(err) = ws.shutdown(remaining()).await
     {
         run_err = join_shutdown_error(run_err, "web listener", Some(&err.to_string()), false);
     }
-    if let Err(err) = tcp_server.shutdown(shutdown_timeout).await {
+    if let Err(err) = tcp_server.shutdown(remaining()).await {
         run_err = join_shutdown_error(run_err, "TCP control server", Some(&err), false);
     }
     query_server.close().await;
@@ -1312,25 +1626,6 @@ async fn run_with_store(
     }
     ft_server.close().await;
     udp_server.shutdown();
-
-    if let Some(turn) = turn_handle {
-        turn.close();
-    }
-    for task in bg_tasks {
-        task.abort();
-    }
-    retention_worker.stop().await;
-    file_sweep_worker.stop().await;
-    if let Err(err) = rec.close() {
-        tracing::warn!(error = %err, "recorder shutdown error");
-    }
-    engine.close();
-    events.close();
-    broadcaster.close();
-    channel_mgr.close();
-    if let Err(err) = tokio::time::timeout(Duration::from_secs(5), traffic_history.close()).await {
-        tracing::warn!(error = %err, "traffic checkpoint timed out during shutdown");
-    }
 
     let stats = udp_server.stats();
     tracing::info!(
@@ -1347,31 +1642,69 @@ async fn run_with_store(
     }
 }
 
+async fn wait_oneshot_or_pend<T>(rx: oneshot::Receiver<T>) {
+    if rx.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn wait_flag(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
-    let _ = rx.wait_for(|&v| v).await;
+    if rx.wait_for(|&v| v).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
-async fn shutdown_signal() {
+/// Persistent OS signal receiver registered once at startup and reused for
+/// both the initial shutdown signal and the second-signal grace skip.
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                sigint: signal(SignalKind::interrupt()).ok(),
+                sigterm: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = async {
+                    if let Some(ref mut s) = self.sigint {
+                        s.recv().await;
+                    } else {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                } => {}
+                _ = async {
+                    if let Some(ref mut s) = self.sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }

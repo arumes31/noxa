@@ -304,7 +304,10 @@ pub fn check_secure_credentials(
         return Err(res);
     }
 
-    let mut effective = peer.clone();
+    let mut effective = PeerInfo {
+        remote_addr: peer.remote_addr.clone(),
+        is_tls: peer.is_tls || proxy_https,
+    };
     if peer_trusted && let Some(peer_ip) = parsed_peer {
         let xff: Vec<&[u8]> = headers
             .get_all("x-forwarded-for")
@@ -313,10 +316,7 @@ pub fn check_secure_credentials(
             .collect();
         let client = forwarded_client(&peer_ip, &xff, trusted);
         if client != peer_ip {
-            effective = PeerInfo {
-                remote_addr: client.format_with_port(0),
-                is_tls: peer.is_tls,
-            };
+            effective.remote_addr = client.format_with_port(0);
         }
     }
     Ok(effective)
