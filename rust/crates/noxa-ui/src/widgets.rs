@@ -1,0 +1,1330 @@
+//! Reusable noXa design-system widgets built on `egui`.
+//!
+//! ## Accessibility & Tooltip Contract (MANDATORY)
+//! - Every custom widget attaches an explicit AccessKit `Role` and accessible label.
+//! - **Icon-only buttons without visible text MUST attach a hover tooltip** (`on_hover_text`).
+//! - **Buttons with visible text MUST NOT attach a hover tooltip.**
+//! - All UI icons are painted as crisp vector paths (`Icon` + `paint_icon`) so
+//!   zero glyphs depend on missing Unicode symbols in the bundled Latin fonts.
+
+use egui::{
+    Align2, Color32, CornerRadius, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextEdit,
+    Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role, epaint::Shadow, pos2, vec2,
+};
+
+use crate::animations::{AnimationClock, ToastSlideAnim};
+use crate::model::{PresenceStatus, ToastItem, ToastTone, safe_clamp_f32};
+use crate::theme::Theme;
+
+/// Vector UI icon catalog painted directly via `egui::Painter` geometric paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Icon {
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
+    Close,
+    Plus,
+    ChevronRight,
+    ChevronDown,
+    Bell,
+    Lock,
+    Speaker,
+    SpeakerOff,
+    Chart,
+    Mic,
+    MicOff,
+    Headphones,
+    HeadphonesOff,
+    Camera,
+    Screen,
+    Disconnect,
+    Users,
+    Bookmark,
+    Pin,
+    Search,
+    Shield,
+    Warning,
+    Check,
+    DoubleCheck,
+    Copy,
+    Reply,
+    Thread,
+    Attach,
+    Poll,
+    Emoji,
+    ArrowRight,
+}
+
+impl Icon {
+    /// All supported vector icons (used for exhaustive rendering tests).
+    pub const ALL: &'static [Icon] = &[
+        Self::WindowMinimize,
+        Self::WindowMaximize,
+        Self::WindowRestore,
+        Self::WindowClose,
+        Self::Close,
+        Self::Plus,
+        Self::ChevronRight,
+        Self::ChevronDown,
+        Self::Bell,
+        Self::Lock,
+        Self::Speaker,
+        Self::SpeakerOff,
+        Self::Chart,
+        Self::Mic,
+        Self::MicOff,
+        Self::Headphones,
+        Self::HeadphonesOff,
+        Self::Camera,
+        Self::Screen,
+        Self::Disconnect,
+        Self::Users,
+        Self::Bookmark,
+        Self::Pin,
+        Self::Search,
+        Self::Shield,
+        Self::Warning,
+        Self::Check,
+        Self::DoubleCheck,
+        Self::Copy,
+        Self::Reply,
+        Self::Thread,
+        Self::Attach,
+        Self::Poll,
+        Self::Emoji,
+        Self::ArrowRight,
+    ];
+}
+
+/// Paint a crisp vector `Icon` inside `rect` using `egui::Painter` primitives.
+pub fn paint_icon(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
+    let p = ui.painter();
+    let s = rect.width().min(rect.height()).max(6.0);
+    let c = rect.center();
+    let x0 = c.x - s * 0.5;
+    let y0 = c.y - s * 0.5;
+    let pt = |nx: f32, ny: f32| pos2(x0 + nx * s, y0 + ny * s);
+    let sw = (s * 0.11).clamp(1.2, 2.2);
+    let stroke = Stroke::new(sw, color);
+
+    match icon {
+        Icon::WindowMinimize => {
+            p.line_segment([pt(0.18, 0.55), pt(0.82, 0.55)], stroke);
+        }
+        Icon::WindowMaximize => {
+            let r = Rect::from_min_max(pt(0.18, 0.18), pt(0.82, 0.82));
+            p.rect_stroke(r, CornerRadius::same(1), stroke, StrokeKind::Inside);
+        }
+        Icon::WindowRestore => {
+            let front = Rect::from_min_max(pt(0.16, 0.30), pt(0.70, 0.84));
+            p.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            p.line_segment([pt(0.30, 0.30), pt(0.30, 0.16)], stroke);
+            p.line_segment([pt(0.30, 0.16), pt(0.84, 0.16)], stroke);
+            p.line_segment([pt(0.84, 0.16), pt(0.84, 0.70)], stroke);
+            p.line_segment([pt(0.84, 0.70), pt(0.70, 0.70)], stroke);
+        }
+        Icon::WindowClose | Icon::Close | Icon::Disconnect => {
+            p.line_segment([pt(0.22, 0.22), pt(0.78, 0.78)], stroke);
+            p.line_segment([pt(0.78, 0.22), pt(0.22, 0.78)], stroke);
+        }
+        Icon::Plus => {
+            p.line_segment([pt(0.50, 0.18), pt(0.50, 0.82)], stroke);
+            p.line_segment([pt(0.18, 0.50), pt(0.82, 0.50)], stroke);
+        }
+        Icon::ChevronRight => {
+            p.add(egui::Shape::line(
+                vec![pt(0.34, 0.22), pt(0.66, 0.50), pt(0.34, 0.78)],
+                stroke,
+            ));
+        }
+        Icon::ChevronDown => {
+            p.add(egui::Shape::line(
+                vec![pt(0.22, 0.34), pt(0.50, 0.66), pt(0.78, 0.34)],
+                stroke,
+            ));
+        }
+        Icon::Bell => {
+            p.add(egui::Shape::line(
+                vec![
+                    pt(0.20, 0.72),
+                    pt(0.28, 0.56),
+                    pt(0.28, 0.38),
+                    pt(0.38, 0.22),
+                    pt(0.62, 0.22),
+                    pt(0.72, 0.38),
+                    pt(0.72, 0.56),
+                    pt(0.80, 0.72),
+                    pt(0.20, 0.72),
+                ],
+                stroke,
+            ));
+            p.line_segment([pt(0.50, 0.12), pt(0.50, 0.22)], stroke);
+            p.circle_filled(pt(0.50, 0.82), (s * 0.08).max(1.2), color);
+        }
+        Icon::Lock => {
+            let body = Rect::from_min_max(pt(0.22, 0.46), pt(0.78, 0.88));
+            p.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            p.add(egui::Shape::line(
+                vec![
+                    pt(0.32, 0.46),
+                    pt(0.32, 0.28),
+                    pt(0.42, 0.16),
+                    pt(0.58, 0.16),
+                    pt(0.68, 0.28),
+                    pt(0.68, 0.46),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Speaker | Icon::SpeakerOff => {
+            p.add(egui::Shape::closed_line(
+                vec![
+                    pt(0.14, 0.38),
+                    pt(0.34, 0.38),
+                    pt(0.56, 0.20),
+                    pt(0.56, 0.80),
+                    pt(0.34, 0.62),
+                    pt(0.14, 0.62),
+                ],
+                stroke,
+            ));
+            if icon == Icon::Speaker {
+                p.add(egui::Shape::line(
+                    vec![pt(0.68, 0.34), pt(0.76, 0.50), pt(0.68, 0.66)],
+                    stroke,
+                ));
+                p.add(egui::Shape::line(
+                    vec![pt(0.80, 0.24), pt(0.90, 0.50), pt(0.80, 0.76)],
+                    stroke,
+                ));
+            } else {
+                p.line_segment([pt(0.66, 0.34), pt(0.88, 0.66)], stroke);
+                p.line_segment([pt(0.88, 0.34), pt(0.66, 0.66)], stroke);
+            }
+        }
+        Icon::Chart => {
+            let bw = (s * 0.14).max(2.0);
+            p.rect_filled(
+                Rect::from_min_max(pt(0.18, 0.56), pos2(x0 + 0.18 * s + bw, y0 + 0.84 * s)),
+                CornerRadius::same(1),
+                color,
+            );
+            p.rect_filled(
+                Rect::from_min_max(pt(0.43, 0.34), pos2(x0 + 0.43 * s + bw, y0 + 0.84 * s)),
+                CornerRadius::same(1),
+                color,
+            );
+            p.rect_filled(
+                Rect::from_min_max(pt(0.68, 0.18), pos2(x0 + 0.68 * s + bw, y0 + 0.84 * s)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        Icon::Mic | Icon::MicOff => {
+            let capsule = Rect::from_min_max(pt(0.36, 0.14), pt(0.64, 0.56));
+            p.rect_stroke(
+                capsule,
+                CornerRadius::same((s * 0.14) as u8),
+                stroke,
+                StrokeKind::Inside,
+            );
+            p.add(egui::Shape::line(
+                vec![
+                    pt(0.24, 0.48),
+                    pt(0.28, 0.64),
+                    pt(0.42, 0.72),
+                    pt(0.58, 0.72),
+                    pt(0.72, 0.64),
+                    pt(0.76, 0.48),
+                ],
+                stroke,
+            ));
+            p.line_segment([pt(0.50, 0.72), pt(0.50, 0.88)], stroke);
+            p.line_segment([pt(0.34, 0.88), pt(0.66, 0.88)], stroke);
+            if icon == Icon::MicOff {
+                p.line_segment([pt(0.16, 0.16), pt(0.84, 0.84)], stroke);
+            }
+        }
+        Icon::Headphones | Icon::HeadphonesOff => {
+            p.add(egui::Shape::line(
+                vec![
+                    pt(0.20, 0.58),
+                    pt(0.20, 0.38),
+                    pt(0.34, 0.20),
+                    pt(0.66, 0.20),
+                    pt(0.80, 0.38),
+                    pt(0.80, 0.58),
+                ],
+                stroke,
+            ));
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.14, 0.54), pt(0.32, 0.82)),
+                CornerRadius::same(2),
+                stroke,
+                StrokeKind::Inside,
+            );
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.68, 0.54), pt(0.86, 0.82)),
+                CornerRadius::same(2),
+                stroke,
+                StrokeKind::Inside,
+            );
+            if icon == Icon::HeadphonesOff {
+                p.line_segment([pt(0.14, 0.16), pt(0.86, 0.86)], stroke);
+            }
+        }
+        Icon::Camera => {
+            let body = Rect::from_min_max(pt(0.12, 0.26), pt(0.66, 0.74));
+            p.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            p.add(egui::Shape::closed_line(
+                vec![
+                    pt(0.66, 0.42),
+                    pt(0.88, 0.28),
+                    pt(0.88, 0.72),
+                    pt(0.66, 0.58),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Screen => {
+            let frame = Rect::from_min_max(pt(0.12, 0.18), pt(0.88, 0.68));
+            p.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            p.line_segment([pt(0.50, 0.68), pt(0.50, 0.84)], stroke);
+            p.line_segment([pt(0.30, 0.84), pt(0.70, 0.84)], stroke);
+        }
+        Icon::Users => {
+            p.circle_stroke(pt(0.38, 0.34), s * 0.14, stroke);
+            p.add(egui::Shape::line(
+                vec![
+                    pt(0.14, 0.80),
+                    pt(0.22, 0.60),
+                    pt(0.54, 0.60),
+                    pt(0.62, 0.80),
+                ],
+                stroke,
+            ));
+            p.circle_stroke(pt(0.68, 0.38), s * 0.11, stroke);
+            p.add(egui::Shape::line(
+                vec![pt(0.64, 0.62), pt(0.80, 0.62), pt(0.88, 0.80)],
+                stroke,
+            ));
+        }
+        Icon::Bookmark => {
+            p.add(egui::Shape::closed_line(
+                vec![
+                    pt(0.24, 0.16),
+                    pt(0.76, 0.16),
+                    pt(0.76, 0.86),
+                    pt(0.50, 0.66),
+                    pt(0.24, 0.86),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Pin => {
+            p.add(egui::Shape::closed_line(
+                vec![
+                    pt(0.32, 0.16),
+                    pt(0.68, 0.16),
+                    pt(0.62, 0.44),
+                    pt(0.76, 0.56),
+                    pt(0.24, 0.56),
+                    pt(0.38, 0.44),
+                ],
+                stroke,
+            ));
+            p.line_segment([pt(0.50, 0.56), pt(0.50, 0.88)], stroke);
+        }
+        Icon::Search => {
+            p.circle_stroke(pt(0.43, 0.43), s * 0.25, stroke);
+            p.line_segment([pt(0.62, 0.62), pt(0.86, 0.86)], stroke);
+        }
+        Icon::Shield => {
+            p.add(egui::Shape::closed_line(
+                vec![
+                    pt(0.50, 0.14),
+                    pt(0.82, 0.26),
+                    pt(0.76, 0.62),
+                    pt(0.50, 0.88),
+                    pt(0.24, 0.62),
+                    pt(0.18, 0.26),
+                ],
+                stroke,
+            ));
+            p.add(egui::Shape::line(
+                vec![pt(0.36, 0.50), pt(0.46, 0.62), pt(0.66, 0.38)],
+                stroke,
+            ));
+        }
+        Icon::Warning => {
+            p.add(egui::Shape::closed_line(
+                vec![pt(0.50, 0.14), pt(0.88, 0.84), pt(0.12, 0.84)],
+                stroke,
+            ));
+            p.line_segment([pt(0.50, 0.38), pt(0.50, 0.62)], stroke);
+            p.circle_filled(pt(0.50, 0.74), (s * 0.06).max(1.1), color);
+        }
+        Icon::Check => {
+            p.add(egui::Shape::line(
+                vec![pt(0.18, 0.54), pt(0.42, 0.76), pt(0.84, 0.26)],
+                stroke,
+            ));
+        }
+        Icon::DoubleCheck => {
+            p.add(egui::Shape::line(
+                vec![pt(0.10, 0.54), pt(0.30, 0.74), pt(0.64, 0.28)],
+                stroke,
+            ));
+            p.add(egui::Shape::line(
+                vec![pt(0.38, 0.54), pt(0.56, 0.74), pt(0.90, 0.28)],
+                stroke,
+            ));
+        }
+        Icon::Copy => {
+            let back = Rect::from_min_max(pt(0.32, 0.14), pt(0.84, 0.68));
+            let front = Rect::from_min_max(pt(0.16, 0.32), pt(0.68, 0.86));
+            p.rect_stroke(back, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            p.rect_stroke(front, CornerRadius::same(2), stroke, StrokeKind::Inside);
+        }
+        Icon::Reply => {
+            p.add(egui::Shape::line(
+                vec![pt(0.40, 0.24), pt(0.16, 0.46), pt(0.40, 0.68)],
+                stroke,
+            ));
+            p.add(egui::Shape::line(
+                vec![
+                    pt(0.18, 0.46),
+                    pt(0.66, 0.46),
+                    pt(0.82, 0.60),
+                    pt(0.82, 0.78),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Thread => {
+            let bubble = Rect::from_min_max(pt(0.14, 0.18), pt(0.86, 0.68));
+            p.rect_stroke(bubble, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            p.add(egui::Shape::line(
+                vec![pt(0.30, 0.68), pt(0.24, 0.86), pt(0.48, 0.68)],
+                stroke,
+            ));
+        }
+        Icon::Attach => {
+            p.add(egui::Shape::line(
+                vec![
+                    pt(0.64, 0.26),
+                    pt(0.34, 0.56),
+                    pt(0.34, 0.72),
+                    pt(0.48, 0.78),
+                    pt(0.82, 0.44),
+                    pt(0.82, 0.24),
+                    pt(0.64, 0.16),
+                    pt(0.22, 0.58),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Poll => {
+            let r = Rect::from_min_max(pt(0.16, 0.18), pt(0.84, 0.82));
+            p.rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            p.line_segment([pt(0.28, 0.36), pt(0.72, 0.36)], stroke);
+            p.line_segment([pt(0.28, 0.52), pt(0.58, 0.52)], stroke);
+            p.line_segment([pt(0.28, 0.68), pt(0.66, 0.68)], stroke);
+        }
+        Icon::Emoji => {
+            p.circle_stroke(c, s * 0.36, stroke);
+            let eye_r = (s * 0.05).max(1.0);
+            p.circle_filled(pt(0.38, 0.42), eye_r, color);
+            p.circle_filled(pt(0.62, 0.42), eye_r, color);
+            p.add(egui::Shape::line(
+                vec![
+                    pt(0.34, 0.60),
+                    pt(0.44, 0.68),
+                    pt(0.56, 0.68),
+                    pt(0.66, 0.60),
+                ],
+                stroke,
+            ));
+        }
+        Icon::ArrowRight => {
+            p.line_segment([pt(0.16, 0.50), pt(0.82, 0.50)], stroke);
+            p.add(egui::Shape::line(
+                vec![pt(0.58, 0.26), pt(0.82, 0.50), pt(0.58, 0.74)],
+                stroke,
+            ));
+        }
+    }
+}
+
+/// Allocate and paint an inline non-interactive vector icon.
+pub fn inline_icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response {
+    let size = safe_clamp_f32(size, 8.0, 64.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_icon(ui, icon, rect, color);
+    }
+    resp
+}
+
+/// Paint a standard 2px keyboard focus ring around a focused custom widget.
+fn paint_focus_ring(ui: &Ui, theme: &Theme, rect: Rect, radius: u8) {
+    ui.painter().rect_stroke(
+        rect.expand(1.0),
+        CornerRadius::same(radius.saturating_add(1)),
+        Stroke::new(2.0, theme.colors.border_accent),
+        StrokeKind::Outside,
+    );
+}
+
+/// Visual emphasis variant for text buttons.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonVariant {
+    Primary,
+    #[default]
+    Secondary,
+    Ghost,
+    Danger,
+}
+
+/// Visual tone for status badges and pills.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeTone {
+    #[default]
+    Neutral,
+    Accent,
+    Success,
+    Warn,
+    Danger,
+    Live,
+}
+
+/// One entry in a contextual menu popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub danger: bool,
+}
+
+/// Wrap a UI section in an explicit AccessKit landmark region (`Role` + label).
+pub fn named_region<R>(
+    ui: &mut Ui,
+    salt: impl egui::AsIdSalt,
+    role: Role,
+    label: &str,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let builder = UiBuilder::new()
+        .id_salt(salt)
+        .accessibility_role(role)
+        .accessibility_label(label);
+    ui.scope_builder(builder, add_contents).inner
+}
+
+/// Paint a themed card surface with 1px inside border.
+pub fn paint_card(ui: &Ui, rect: Rect, radius: u8, fill: Color32, border: Color32) {
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(radius),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+}
+
+/// Paint a soft circular glow shadow (used for online/latency dots and speaking halos).
+pub fn paint_glow(ui: &Ui, center: Pos2, radius: f32, blur: u8, color: Color32) {
+    let radius = safe_clamp_f32(radius, 0.0, 255.0);
+    if radius <= 0.0 {
+        return;
+    }
+    let shadow = Shadow {
+        offset: [0, 0],
+        blur,
+        spread: 0,
+        color,
+    };
+    ui.painter().add(shadow.as_shape(
+        Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
+        radius as u8,
+    ));
+}
+
+/// Text button with visible text.
+///
+/// Per noXa's UI rules, buttons with visible text MUST NOT attach hover tooltips.
+pub fn button(ui: &mut Ui, theme: &Theme, label: &str, variant: ButtonVariant) -> Response {
+    button_enabled(ui, theme, label, variant, true)
+}
+
+/// Text button with explicit enabled state and NO hover tooltip.
+pub fn button_enabled(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    variant: ButtonVariant,
+    enabled: bool,
+) -> Response {
+    button_internal(
+        ui,
+        theme,
+        label,
+        variant,
+        enabled,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    )
+}
+
+/// Push-and-hold text button using `Sense::click_and_drag()` (for Push-to-Talk).
+///
+/// Per noXa's UI rules, buttons with visible text MUST NOT attach hover tooltips.
+pub fn hold_button_enabled(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    variant: ButtonVariant,
+    enabled: bool,
+) -> Response {
+    button_internal(
+        ui,
+        theme,
+        label,
+        variant,
+        enabled,
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    )
+}
+
+fn button_internal(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    variant: ButtonVariant,
+    enabled: bool,
+    sense: Sense,
+) -> Response {
+    let c = &theme.colors;
+    let (fill, text_color, border) = match variant {
+        ButtonVariant::Primary => (c.accent, c.on_accent, c.accent),
+        ButtonVariant::Secondary => (c.bg_panel, c.text, c.border),
+        ButtonVariant::Ghost => (Color32::TRANSPARENT, c.text_dim, Color32::TRANSPARENT),
+        ButtonVariant::Danger => (c.danger.gamma_multiply(0.16), c.danger, c.danger),
+    };
+
+    let font = theme.typography.body_font(theme.typography.body);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        font,
+        if enabled { text_color } else { c.text_faint },
+    );
+    let desired = vec2(
+        (galley.size().x + theme.spacing.lg * 2.0).max(52.0),
+        (galley.size().y + theme.spacing.sm * 2.0).max(32.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && resp.hovered();
+        let bg = if !enabled {
+            fill.gamma_multiply(0.55)
+        } else if hovered {
+            match variant {
+                ButtonVariant::Primary => c.accent.lerp_to_gamma(Color32::WHITE, 0.12),
+                ButtonVariant::Secondary => c.bg_hover,
+                ButtonVariant::Ghost => c.bg_hover,
+                ButtonVariant::Danger => c.danger.gamma_multiply(0.28),
+            }
+        } else {
+            fill
+        };
+        let stroke = if hovered && variant != ButtonVariant::Ghost {
+            Stroke::new(1.0, c.border_accent)
+        } else {
+            Stroke::new(1.0, border)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme.radius.sm),
+            bg,
+            stroke,
+            StrokeKind::Inside,
+        );
+        if enabled && resp.has_focus() {
+            paint_focus_ring(ui, theme, rect, theme.radius.sm);
+        }
+        let text_pos = Align2::CENTER_CENTER
+            .align_size_within_rect(galley.size(), rect)
+            .min;
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+
+    // Intentionally NO `.on_hover_text(...)` on buttons with visible text.
+    resp
+}
+
+/// Icon-only button without visible text.
+///
+/// ALWAYS attaches an explicit AccessKit `Role::Button` label AND a hover tooltip.
+pub fn icon_button(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Icon,
+    tooltip: &str,
+    active: bool,
+    danger: bool,
+) -> Response {
+    icon_button_sized(ui, theme, icon, tooltip, vec2(32.0, 32.0), active, danger)
+}
+
+/// Sized icon-only button without visible text (ALWAYS attaches a hover tooltip).
+pub fn icon_button_sized(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Icon,
+    tooltip: &str,
+    size: Vec2,
+    active: bool,
+    danger: bool,
+) -> Response {
+    icon_button_sized_visible(ui, theme, icon, tooltip, size, active, danger, true)
+}
+
+/// Internal variant allowing subtle/hidden idle painting while remaining keyboard-focusable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn icon_button_sized_visible(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Icon,
+    tooltip: &str,
+    size: Vec2,
+    active: bool,
+    danger: bool,
+    visible: bool,
+) -> Response {
+    let c = &theme.colors;
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tooltip));
+
+    if ui.is_rect_visible(rect) && (visible || resp.hovered() || resp.has_focus()) {
+        let hovered = resp.hovered();
+        let fill = if danger && hovered {
+            c.danger.gamma_multiply(0.24)
+        } else if active {
+            c.accent_dim
+        } else if hovered {
+            c.bg_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let border = if active {
+            c.border_accent
+        } else if hovered {
+            c.border
+        } else {
+            Color32::TRANSPARENT
+        };
+        let fg = if danger {
+            c.danger
+        } else if active {
+            c.accent
+        } else if hovered {
+            c.text
+        } else {
+            c.text_dim
+        };
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme.radius.sm),
+            fill,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        if resp.has_focus() {
+            paint_focus_ring(ui, theme, rect, theme.radius.sm);
+        }
+        let icon_side = (size.x.min(size.y) * 0.56).clamp(11.0, 20.0);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_side));
+        paint_icon(ui, icon, icon_rect, fg);
+    }
+
+    resp.on_hover_text(tooltip)
+}
+
+/// Frameless top-bar window control button (Minimize / Maximize / Restore / Close).
+///
+/// Icon-only -> ALWAYS attaches a hover tooltip and AccessKit `Role::Button` label.
+pub fn window_control_button(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Icon,
+    tooltip: &str,
+    is_close: bool,
+) -> Response {
+    let c = &theme.colors;
+    let (rect, resp) = ui.allocate_exact_size(vec2(42.0, 34.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tooltip));
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let fill = if hovered {
+            if is_close {
+                c.close_hover
+            } else if pressed {
+                c.border
+            } else {
+                c.bg_hover
+            }
+        } else {
+            Color32::TRANSPARENT
+        };
+        let fg = if !hovered {
+            c.text_dim
+        } else if is_close {
+            Color32::WHITE
+        } else {
+            c.text
+        };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+        if resp.has_focus() {
+            paint_focus_ring(ui, theme, rect.shrink(1.0), 1);
+        }
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
+        paint_icon(ui, icon, icon_rect, fg);
+    }
+
+    resp.on_hover_text(tooltip)
+}
+
+/// Single-line themed text input with explicit AccessKit label.
+pub fn text_input(
+    ui: &mut Ui,
+    theme: &Theme,
+    id_salt: impl egui::AsIdSalt,
+    value: &mut String,
+    placeholder: &str,
+    password: bool,
+    accessible_label: &str,
+) -> Response {
+    text_input_with_width(
+        ui,
+        theme,
+        id_salt,
+        value,
+        placeholder,
+        password,
+        accessible_label,
+        f32::INFINITY,
+    )
+}
+
+/// Single-line themed text input with an explicit `desired_width`.
+#[allow(clippy::too_many_arguments)]
+pub fn text_input_with_width(
+    ui: &mut Ui,
+    theme: &Theme,
+    id_salt: impl egui::AsIdSalt,
+    value: &mut String,
+    placeholder: &str,
+    password: bool,
+    accessible_label: &str,
+    desired_width: f32,
+) -> Response {
+    let edit = TextEdit::singleline(value)
+        .id_salt(id_salt)
+        .password(password)
+        .hint_text(placeholder)
+        .desired_width(desired_width)
+        .font(theme.typography.body_font(theme.typography.body))
+        .text_color(theme.colors.text);
+    let resp = ui.add(edit);
+    resp.widget_info(|| {
+        let display = if password { "" } else { value.as_str() };
+        let mut info = WidgetInfo::text_edit(true, display, display, placeholder);
+        info.label = Some(accessible_label.to_owned());
+        info
+    });
+    resp
+}
+
+/// Search input with inline clear icon button (icon button carries tooltip).
+///
+/// Reserves trailing width for the clear button so it is never pushed off-screen,
+/// and marks the returned response as changed when clearing the query.
+pub fn search_input(
+    ui: &mut Ui,
+    theme: &Theme,
+    id_salt: impl egui::AsIdSalt,
+    value: &mut String,
+    placeholder: &str,
+    accessible_label: &str,
+) -> Response {
+    ui.horizontal(|ui| {
+        let clear_reserve = if value.is_empty() { 0.0 } else { 30.0 };
+        let input_w = (ui.available_width() - clear_reserve).max(80.0);
+        let mut resp = text_input_with_width(
+            ui,
+            theme,
+            id_salt,
+            value,
+            placeholder,
+            false,
+            accessible_label,
+            input_w,
+        );
+        if !value.is_empty()
+            && icon_button_sized(
+                ui,
+                theme,
+                Icon::Close,
+                "Clear search",
+                vec2(24.0, 24.0),
+                false,
+                false,
+            )
+            .clicked()
+        {
+            value.clear();
+            resp.mark_changed();
+        }
+        resp
+    })
+    .inner
+}
+
+/// Arctic-style 42x24 pill toggle switch (`arctic-settings.css`).
+pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str) -> Response {
+    let c = &theme.colors;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(42.0, 24.0), Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| WidgetInfo::selected(Role::Switch, true, *checked, label));
+
+    if ui.is_rect_visible(rect) {
+        let bg = if *checked { c.accent } else { c.bg_hover };
+        let stroke = if *checked {
+            Stroke::NONE
+        } else {
+            c.border_stroke()
+        };
+        ui.painter()
+            .rect(rect, CornerRadius::same(12), bg, stroke, StrokeKind::Inside);
+        if resp.has_focus() {
+            paint_focus_ring(ui, theme, rect, 12);
+        }
+        let knob_x = if *checked {
+            rect.right() - 12.0
+        } else {
+            rect.left() + 12.0
+        };
+        let knob_color = if *checked { c.on_accent } else { c.text_dim };
+        ui.painter()
+            .circle_filled(pos2(knob_x, rect.center().y), 8.5, knob_color);
+    }
+
+    resp
+}
+
+/// Themed select dropdown backed by `egui::ComboBox`.
+pub fn dropdown<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    theme: &Theme,
+    id_salt: impl egui::AsIdSalt,
+    selected: &mut T,
+    options: &[T],
+    label_of: impl Fn(T) -> &'static str,
+) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(label_of(*selected))
+        .width(190.0)
+        .show_ui(ui, |ui| {
+            let _ = theme;
+            for &opt in options {
+                if ui
+                    .selectable_label(*selected == opt, label_of(opt))
+                    .clicked()
+                {
+                    *selected = opt;
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+/// Compact pill badge (E2EE status, LIVE badge, unread count, ALPHA tag).
+pub fn badge_pill(ui: &mut Ui, theme: &Theme, text: &str, tone: BadgeTone) -> Response {
+    let c = &theme.colors;
+    let (fill, fg, border) = match tone {
+        BadgeTone::Neutral => (c.bg_panel, c.text_dim, c.border),
+        BadgeTone::Accent => (c.accent_dim, c.accent, c.border_accent),
+        BadgeTone::Success => (c.online.gamma_multiply(0.16), c.online, c.online),
+        BadgeTone::Warn => (c.warn.gamma_multiply(0.16), c.warn, c.warn),
+        BadgeTone::Danger => (c.danger.gamma_multiply(0.16), c.danger, c.danger),
+        BadgeTone::Live => (c.live_badge, Color32::WHITE, c.live_badge),
+    };
+
+    let font = theme.typography.body_font(theme.typography.xs);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let desired = vec2(galley.size().x + 14.0, (galley.size().y + 6.0).max(20.0));
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme.radius.pill),
+            fill,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        let pos = Align2::CENTER_CENTER
+            .align_size_within_rect(galley.size(), rect)
+            .min;
+        ui.painter().galley(pos, galley, fg);
+    }
+
+    resp
+}
+
+/// Paint a presence status indicator dot (online green, away crescent, busy red, offline faint).
+pub fn paint_status_dot(
+    ui: &Ui,
+    theme: &Theme,
+    center: Pos2,
+    radius: f32,
+    status: PresenceStatus,
+    cutout_bg: Color32,
+) {
+    let radius = safe_clamp_f32(radius, 1.0, 64.0);
+    let c = &theme.colors;
+    let fill = match status {
+        PresenceStatus::Online => c.online,
+        PresenceStatus::Away => c.warn,
+        PresenceStatus::Busy => c.danger,
+        PresenceStatus::Offline => c.text_faint,
+    };
+    ui.painter().circle_filled(center, radius + 1.8, cutout_bg);
+    ui.painter().circle_filled(center, radius, fill);
+    if status == PresenceStatus::Away {
+        ui.painter().circle_filled(
+            center + vec2(radius * 0.45, -radius * 0.45),
+            radius * 0.65,
+            cutout_bg,
+        );
+    }
+}
+
+/// Paint a circular initials avatar with optional animated speaking ring (`speaking-avatar.css/.js`).
+///
+/// Renders the dual-pass primary plasma wave plus 4 swaying side echo arcs when
+/// speaking, and picks luminance-adaptive dark or light initials for contrast.
+pub fn paint_avatar(
+    ui: &Ui,
+    theme: &Theme,
+    center: Pos2,
+    radius: f32,
+    base_fill: Color32,
+    initials: &str,
+    speaking_anim: Option<&AnimationClock>,
+) {
+    let radius = safe_clamp_f32(radius, 6.0, 128.0);
+    let p = ui.painter();
+    let fill = if let Some(anim) = speaking_anim {
+        let ring = anim.speaking_ring();
+        paint_glow(
+            ui,
+            center,
+            radius + 1.0,
+            7,
+            theme.colors.accent.gamma_multiply(ring.glow_alpha),
+        );
+        // Dual-pass primary plasma wave (`speaking-avatar.js`: 2.3px @ 0.28 + 0.95px @ 0.95)
+        let pts = ring.sample_ring_points(center, radius, 64);
+        p.add(egui::Shape::line(
+            pts.clone(),
+            Stroke::new(2.3, theme.colors.accent.gamma_multiply(0.28)),
+        ));
+        p.add(egui::Shape::line(
+            pts,
+            Stroke::new(0.95, theme.colors.accent.gamma_multiply(0.95)),
+        ));
+        // 4 swaying side echo arcs (2 sides x 2 echoes)
+        for side in 0..2 {
+            for echo in 0..2 {
+                let arc = ring.sample_echo_arc_points(center, radius, side, echo, 28);
+                let (width, alpha) = if echo == 0 { (1.3, 0.92) } else { (0.8, 0.32) };
+                p.add(egui::Shape::line(
+                    arc,
+                    Stroke::new(width, theme.colors.accent.gamma_multiply(alpha)),
+                ));
+            }
+        }
+        ring.modulate_avatar(base_fill)
+    } else {
+        base_fill
+    };
+
+    p.circle_filled(center, radius, fill);
+    if speaking_anim.is_some() {
+        p.circle_stroke(
+            center,
+            radius,
+            Stroke::new(1.2, theme.colors.accent.lerp_to_gamma(Color32::WHITE, 0.15)),
+        );
+    }
+
+    // Luminance-adaptive initials color so dark avatar fills stay legible.
+    let [r, g, b, _] = fill.to_srgba_unmultiplied();
+    let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+    let initials_color = if luma > 135.0 {
+        Color32::from_rgb(0x09, 0x10, 0x16)
+    } else {
+        Color32::from_rgb(0xf2, 0xf7, 0xfa)
+    };
+
+    let font = theme.typography.body_font((radius * 0.78).clamp(9.0, 18.0));
+    let galley = p.layout_no_wrap(initials.to_owned(), font, initials_color);
+    let pos = Align2::CENTER_CENTER
+        .align_size_within_rect(galley.size(), Rect::from_center_size(center, Vec2::ZERO))
+        .min;
+    p.galley(pos, galley, initials_color);
+}
+
+/// Render a vertical list of context menu items and return the clicked item's ID.
+pub fn context_menu_items(ui: &mut Ui, theme: &Theme, items: &[ContextMenuItem]) -> Option<String> {
+    let mut clicked = None;
+    for item in items {
+        let variant = if item.danger {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Ghost
+        };
+        if button_enabled(ui, theme, &item.label, variant, item.enabled).clicked() {
+            clicked = Some(item.id.clone());
+        }
+    }
+    clicked
+}
+
+/// Render a centered dimmed modal frame backed by `egui::Modal` (`arctic-settings.css`).
+///
+/// Using `egui::Modal` guarantees:
+/// - Clicking the backdrop NEVER raises the scrim above the modal dialog.
+/// - Background pointer and keyboard input are blocked by egui's modal layer.
+/// - Keyboard focus stays trapped inside the modal until dismissed.
+///
+/// Returns `true` if the header close icon button was clicked.
+pub fn modal_frame(
+    ctx: &egui::Context,
+    theme: &Theme,
+    id: &str,
+    title: &str,
+    max_size: Vec2,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut close_clicked = false;
+    let screen = ctx.content_rect();
+    let dialog_w = max_size.x.min((screen.width() - 32.0).max(300.0));
+    let dialog_h = max_size.y.min((screen.height() - 32.0).max(240.0));
+
+    let frame = egui::Frame::window(&ctx.global_style())
+        .fill(theme.colors.bg_raised)
+        .stroke(theme.colors.border_stroke())
+        .corner_radius(CornerRadius::same(theme.radius.xl))
+        .inner_margin(egui::Margin::same(0));
+
+    egui::Modal::new(Id::unique(id))
+        .backdrop_color(theme.colors.overlay_scrim)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_min_width(dialog_w);
+            ui.set_max_width(dialog_w);
+            ui.set_max_height(dialog_h);
+            named_region(ui, (id, "dialog"), Role::Dialog, title, |ui| {
+                // Header strip
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .size(theme.typography.lg)
+                                    .strong()
+                                    .color(theme.colors.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if icon_button(
+                                        ui,
+                                        theme,
+                                        Icon::Close,
+                                        "Close dialog",
+                                        false,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        close_clicked = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.separator();
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(18, 14))
+                    .show(ui, add_contents);
+            });
+        });
+
+    close_clicked
+}
+
+/// Render a standard confirmation modal returning `Some(true)` on confirm, `Some(false)` on cancel.
+pub fn confirm_dialog(
+    ctx: &egui::Context,
+    theme: &Theme,
+    id: &str,
+    title: &str,
+    body: &str,
+    confirm_label: &str,
+    danger: bool,
+) -> Option<bool> {
+    let mut result = None;
+    let closed = modal_frame(ctx, theme, id, title, vec2(440.0, 220.0), |ui| {
+        ui.label(
+            egui::RichText::new(body)
+                .size(theme.typography.body)
+                .color(theme.colors.text_dim),
+        );
+        ui.add_space(16.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let variant = if danger {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Primary
+            };
+            if button(ui, theme, confirm_label, variant).clicked() {
+                result = Some(true);
+            }
+            if button(ui, theme, "Cancel", ButtonVariant::Secondary).clicked() {
+                result = Some(false);
+            }
+        });
+    });
+    if closed && result.is_none() {
+        result = Some(false);
+    }
+    result
+}
+
+/// Render floating toast notifications in the top-right corner (`style.css` `#toasts`).
+///
+/// Returns IDs of toasts dismissed by clicking their close icon button.
+pub fn toast_overlay(
+    ctx: &egui::Context,
+    theme: &Theme,
+    toasts: &[ToastItem],
+    anim: &AnimationClock,
+) -> Vec<u64> {
+    let mut dismissed = Vec::new();
+    if toasts.is_empty() {
+        return dismissed;
+    }
+
+    let screen = ctx.content_rect();
+    egui::Area::new(Id::unique("noxa-toasts"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos2((screen.right() - 356.0).max(12.0), 54.0))
+        .show(ctx, |ui| {
+            ui.set_width(340.0);
+            for toast in toasts {
+                let state = ToastSlideAnim::evaluate(
+                    toast.age_secs,
+                    toast.duration_secs,
+                    toast.dismissing,
+                    anim.reduce_motion(),
+                );
+                if state.finished {
+                    continue;
+                }
+                let border = match toast.tone {
+                    ToastTone::Info => theme.colors.border,
+                    ToastTone::Success => theme.colors.online,
+                    ToastTone::Warn => theme.colors.warn,
+                    ToastTone::Error => theme.colors.danger,
+                };
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(state.offset_x);
+                    egui::Frame::NONE
+                        .fill(theme.colors.bg_panel.gamma_multiply(state.opacity))
+                        .stroke(Stroke::new(1.0, border.gamma_multiply(state.opacity)))
+                        .corner_radius(CornerRadius::same(theme.radius.lg))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(316.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(276.0);
+                                    if !toast.title.is_empty() {
+                                        ui.label(egui::RichText::new(&toast.title).strong().color(
+                                            theme.colors.text.gamma_multiply(state.opacity),
+                                        ));
+                                    }
+                                    if !toast.body.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(&toast.body)
+                                                .size(theme.typography.sm)
+                                                .color(
+                                                    theme
+                                                        .colors
+                                                        .text_dim
+                                                        .gamma_multiply(state.opacity),
+                                                ),
+                                        );
+                                    }
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Min),
+                                    |ui| {
+                                        if icon_button_sized(
+                                            ui,
+                                            theme,
+                                            Icon::Close,
+                                            "Dismiss notification",
+                                            vec2(24.0, 24.0),
+                                            false,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            dismissed.push(toast.id);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                });
+            }
+        });
+
+    dismissed
+}
