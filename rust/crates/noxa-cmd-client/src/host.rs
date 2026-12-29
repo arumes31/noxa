@@ -2,10 +2,11 @@
 //! software `egui::Context` headless runner (`HeadlessWindowHost`), updater
 //! supervisor entrypoint, and complete `run_client_app` lifecycle.
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use egui::{RawInput, Rect, pos2};
@@ -366,9 +367,10 @@ pub async fn run_update_supervisor(args: &[String], _out: &mut impl Write) -> Re
 }
 
 /// Runs the complete desktop client lifecycle using `host`:
+/// 0. Rejects non-headless launch when no native GPU window backend is wired.
 /// 1. Single-instance lock acquisition (`FileSingleInstanceLock`).
 /// 2. Startup preparation (explicit `--data-dir` isolation or default OS config
-///    root via `prepare_startup`) and rotating `client.log`.
+///    root via `prepare_startup`) and rotating `client.log` wired into `tracing`.
 /// 3. Settings, TOFU `KnownServers`, and `IdentityManager` load.
 /// 4. `ClientUiBridge` + `UpdaterEngine` + `AudioCueResolver` initialization.
 /// 5. Post-update [`StartupConfirmation::confirm`] handshake when launched by updater.
@@ -388,7 +390,28 @@ pub async fn run_client_app_with_playback(
     host: Arc<HeadlessWindowHost>,
     audio_playback: Arc<dyn AudioPlaybackBackend>,
 ) -> Result<ClientRunOutcome, String> {
-    let confirmation = StartupConfirmation::from_env(|k| std::env::var(k).ok());
+    run_client_app_with_env(cfg, host, audio_playback, |k| std::env::var(k).ok()).await
+}
+
+/// Same as [`run_client_app_with_playback`] with an injectable environment
+/// lookup closure (useful for deterministic single-instance / updater-env tests).
+pub async fn run_client_app_with_env<F>(
+    cfg: &ClientLaunchConfig,
+    host: Arc<HeadlessWindowHost>,
+    audio_playback: Arc<dyn AudioPlaybackBackend>,
+    getenv: F,
+) -> Result<ClientRunOutcome, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !cfg.headless {
+        return Err(
+            "no native GUI window backend is wired yet in this build; pass --headless to run the software egui host"
+                .to_owned(),
+        );
+    }
+
+    let confirmation = StartupConfirmation::from_env(&getenv);
     let started_after_update = confirmation.started_after_update(false);
 
     let (data_dir, single_instance_enabled, start_hidden, log_writer) =
@@ -403,9 +426,7 @@ pub async fn run_client_app_with_playback(
             }
             std::fs::create_dir_all(explicit_dir)
                 .map_err(|e| format!("create data dir {}: {e}", explicit_dir.display()))?;
-            let launch = capture_launch(&cfg.raw_args, started_after_update, false, |k| {
-                std::env::var(k).ok()
-            });
+            let launch = capture_launch(&cfg.raw_args, started_after_update, false, &getenv);
             let window = build_window_launch_options(&launch, false, cfg!(target_os = "windows"));
             let writer = DailyLogWriter::new(explicit_dir, "client.log").ok();
             (
@@ -420,7 +441,7 @@ pub async fn run_client_app_with_playback(
             startup_req.config_root = None;
             startup_req.started_after_update = started_after_update;
 
-            let plan = prepare_startup(startup_req, |k| std::env::var(k).ok())?;
+            let plan = prepare_startup(startup_req, &getenv)?;
             if matches!(plan.mode, StartupMode::UpdateSupervisor { .. }) {
                 return Err(
                     "update supervisor mode must be dispatched before run_client_app".to_owned(),
@@ -439,6 +460,8 @@ pub async fn run_client_app_with_playback(
                 plan.log_writer,
             )
         };
+
+    let _log_guard = log_writer.map(attach_daily_log_writer);
 
     let lock_path = data_dir.join("noxa-client.lock");
     let _single_instance_guard = if single_instance_enabled {
@@ -462,6 +485,14 @@ pub async fn run_client_app_with_playback(
     } else {
         None
     };
+    let single_instance_acquired = _single_instance_guard.is_some();
+
+    info!(
+        data_dir = %data_dir.display(),
+        single_instance_acquired,
+        max_frames = cfg.max_frames,
+        "starting noxa-client headless host"
+    );
 
     if start_hidden {
         host.hide_to_tray();
@@ -509,13 +540,7 @@ pub async fn run_client_app_with_playback(
         info!("confirmed post-update startup readiness with parent updater");
     }
 
-    let max_frames = if cfg.headless {
-        cfg.max_frames
-    } else {
-        // Without a native GPU window backend attached yet, run the deterministic
-        // software frame pass cleanly instead of blocking forever in non-interactive shells.
-        cfg.max_frames.max(1)
-    };
+    let max_frames = cfg.max_frames;
     let ctrl_c_task = if max_frames == 0 {
         let host_for_sig = Arc::clone(&host);
         Some(tokio::spawn(async move {
@@ -536,13 +561,154 @@ pub async fn run_client_app_with_playback(
     }
 
     bridge.shutdown().await;
-    drop(log_writer);
+    info!(
+        frames = summary.frames_rendered,
+        events = summary.total_events_drained,
+        "noxa-client headless host shutdown complete"
+    );
+    drop(_log_guard);
 
     Ok(ClientRunOutcome {
         data_dir,
-        single_instance_acquired: true,
+        single_instance_acquired,
         summary,
     })
+}
+
+struct DailyLogTracingHub {
+    next_span_id: AtomicU64,
+    next_writer_id: AtomicU64,
+    writers: Mutex<Vec<(u64, Arc<DailyLogWriter>)>>,
+}
+
+impl DailyLogTracingHub {
+    fn new() -> Self {
+        Self {
+            next_span_id: AtomicU64::new(1),
+            next_writer_id: AtomicU64::new(1),
+            writers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register(&self, writer: Arc<DailyLogWriter>) -> u64 {
+        let id = self.next_writer_id.fetch_add(1, Ordering::Relaxed);
+        self.writers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, writer));
+        id
+    }
+
+    fn unregister(&self, id: u64) -> Option<Arc<DailyLogWriter>> {
+        let mut guard = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .position(|(wid, _)| *wid == id)
+            .map(|idx| guard.remove(idx).1)
+    }
+
+    fn snapshot_writers(&self) -> Vec<Arc<DailyLogWriter>> {
+        self.writers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, w)| Arc::clone(w))
+            .collect()
+    }
+}
+
+struct DailyLogSubscriber(&'static DailyLogTracingHub);
+
+struct DailyLogVisitor {
+    message: String,
+    fields: String,
+}
+
+impl tracing::field::Visit for DailyLogVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            let _ = write!(self.message, "{value:?}");
+        } else {
+            let _ = write!(self.fields, " {}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message.push_str(value);
+        } else {
+            let _ = write!(self.fields, " {}={value}", field.name());
+        }
+    }
+}
+
+impl tracing::Subscriber for DailyLogSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.level() <= &tracing::Level::INFO
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let raw = self.0.next_span_id.fetch_add(1, Ordering::Relaxed).max(1);
+        tracing::span::Id::from_u64(raw)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let writers = self.0.snapshot_writers();
+        if writers.is_empty() {
+            return;
+        }
+        let meta = event.metadata();
+        let mut visitor = DailyLogVisitor {
+            message: String::new(),
+            fields: String::new(),
+        };
+        event.record(&mut visitor);
+        let mut line = String::with_capacity(64 + visitor.message.len() + visitor.fields.len());
+        let _ = writeln!(
+            line,
+            "[{}] {}: {}{}",
+            meta.level(),
+            meta.target(),
+            visitor.message,
+            visitor.fields
+        );
+        for writer in writers {
+            let mut w = &*writer;
+            let _ = w.write_all(line.as_bytes());
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+struct DailyLogGuard {
+    hub: &'static DailyLogTracingHub,
+    id: u64,
+}
+
+impl Drop for DailyLogGuard {
+    fn drop(&mut self) {
+        if let Some(writer) = self.hub.unregister(self.id) {
+            let _ = writer.close();
+        }
+    }
+}
+
+fn attach_daily_log_writer(writer: DailyLogWriter) -> DailyLogGuard {
+    static HUB: OnceLock<DailyLogTracingHub> = OnceLock::new();
+    let hub = HUB.get_or_init(DailyLogTracingHub::new);
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(DailyLogSubscriber(hub));
+    });
+    let id = hub.register(Arc::new(writer));
+    DailyLogGuard { hub, id }
 }
 
 fn redact_action_for_report(action: &UiAction) -> UiAction {

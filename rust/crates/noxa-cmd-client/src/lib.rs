@@ -25,5 +25,6 @@ pub use cli::{
 };
 pub use host::{
     ClientRunOutcome, DesktopWindowHost, FrameStepReport, HeadlessRunSummary, HeadlessWindowHost,
-    dispatch_cli, run_client_app, run_update_supervisor,
+    dispatch_cli, run_client_app, run_client_app_with_env, run_client_app_with_playback,
+    run_update_supervisor,
 };

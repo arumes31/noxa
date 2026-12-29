@@ -11,24 +11,29 @@ use noxa_auth::{Ban, User, verify_login_challenge};
 use noxa_authorization::{Capability, ChannelPolicy, Role, RolePolicy};
 use noxa_broadcast::{Broadcaster, Observers};
 use noxa_chatcrypto::load_kek_ring;
-use noxa_client::app::AppConfig;
+use noxa_client::app::{AppConfig, ConnectTabResult};
 use noxa_client::desktop::{
     DisplayCapturePower, DisplayCapturePowerBackend, GamingOverlayBackend, GamingOverlayController,
     GamingOverlayMonitor, GamingOverlaySnapshot, GamingOverlayWindow, NATIVE_TOAST_PREFIX,
-    ToastBackend, UPDATE_SUPERVISOR_ARGUMENT, WinToast, WinToastAppData, WinToastError,
-    WinToastUserData,
+    ToastBackend, UPDATE_HANDOVER_ENV, UPDATE_SUPERVISOR_ARGUMENT, WinToast, WinToastAppData,
+    WinToastError, WinToastUserData,
 };
 use noxa_client::e2ee::{DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT};
 use noxa_client::identity::IdentityManager;
 use noxa_client::settings::default_settings;
 use noxa_client::tofu::KnownServers;
 use noxa_cmd_client::audio_cues::{
-    AudioCueResolver, MAX_AUDIO_CUE_BYTES, RecordingAudioPlayback, is_safe_wav_relpath,
-    is_valid_wav_header,
+    AudioCueResolver, MAX_AUDIO_CUE_BYTES, NullAudioPlayback, RecordingAudioPlayback,
+    is_safe_wav_relpath, is_valid_wav_header,
 };
-use noxa_cmd_client::bridge::{BridgeAsyncOutcome, BridgeConfig, BridgeEvent, ClientUiBridge};
+use noxa_cmd_client::bridge::{
+    BRIDGE_EVENT_CHANNEL_CAPACITY, BridgeAsyncOutcome, BridgeConfig, BridgeEvent, BridgeEventSink,
+    ClientUiBridge,
+};
 use noxa_cmd_client::cli::{CliCommand, ClientLaunchConfig, parse_cli_args, parse_protocol_url};
-use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost, dispatch_cli, run_client_app};
+use noxa_cmd_client::host::{
+    DesktopWindowHost, HeadlessWindowHost, dispatch_cli, run_client_app, run_client_app_with_env,
+};
 use noxa_config::Config;
 use noxa_server::{
     AuthBackend, BackendError, ChatContentExtension, ChatKeyManager, ChatKeySealer, ChatStore,
@@ -1889,4 +1894,739 @@ async fn data_dir_isolation_concurrent_single_instance_lock_and_max_frames_zero(
     bridge.shutdown().await;
 
     let _ = std::fs::remove_dir_all(&parent_dir);
+}
+
+// =========================================================================
+// 6. CodeRabbit PR #549 Remediation Regression Tests
+// =========================================================================
+
+#[tokio::test]
+async fn non_headless_launch_rejected_single_instance_flag_and_tracing_log() {
+    let data_dir = temp_test_dir("non-headless-and-log");
+
+    // 1. Non-headless launch must return an explicit unsupported-mode error directing to --headless.
+    let non_headless_cfg = ClientLaunchConfig {
+        data_dir: Some(data_dir.join("should-not-exist")),
+        headless: false,
+        max_frames: 2,
+        ..Default::default()
+    };
+    let host = Arc::new(HeadlessWindowHost::default());
+    let err = run_client_app(&non_headless_cfg, host)
+        .await
+        .expect_err("non-headless startup must fail explicitly");
+    assert!(
+        err.contains("--headless"),
+        "expected error directing to --headless, got: {err}"
+    );
+    assert!(!data_dir.join("should-not-exist").exists());
+
+    // CLI dispatcher without --headless must also fail explicitly.
+    let mut cli_out = Vec::new();
+    let cli_err = dispatch_cli(
+        &["noxa-client", "--data-dir", data_dir.to_str().unwrap()],
+        &mut cli_out,
+    )
+    .await
+    .expect_err("CLI default non-headless run must fail");
+    assert!(cli_err.contains("--headless"));
+
+    // 2. When single_instance_allowed() bypasses lock acquisition (e.g. updater handover env),
+    //    single_instance_acquired must reflect actual lock guard state (false), NOT hardcoded true.
+    let headless_cfg = ClientLaunchConfig {
+        data_dir: Some(data_dir.clone()),
+        assets_dir: Some(repo_root_dir().join("client/frontend/src/assets")),
+        headless: true,
+        max_frames: 1,
+        ..Default::default()
+    };
+    let handover_host = Arc::new(HeadlessWindowHost::default());
+    let outcome = run_client_app_with_env(
+        &headless_cfg,
+        handover_host,
+        Arc::new(NullAudioPlayback),
+        |k| (k == UPDATE_HANDOVER_ENV).then(|| "1".to_owned()),
+    )
+    .await
+    .expect("headless run with handover env");
+    assert!(
+        !outcome.single_instance_acquired,
+        "single_instance_acquired must be false when lock acquisition was bypassed"
+    );
+
+    // 3. DailyLogWriter is wired to the tracing subscriber and records startup/shutdown events.
+    let log_text =
+        std::fs::read_to_string(data_dir.join("client.log")).expect("read client.log output");
+    assert!(
+        log_text.contains("starting noxa-client headless host")
+            && log_text.contains("noxa-client headless host shutdown complete"),
+        "expected tracing events in client.log, got: {log_text:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn chat_edited_body_chat_unpinned_and_chat_reaction_map_projection() {
+    let data_dir = temp_test_dir("chat-events-proj");
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.app_config = AppConfig {
+        config_dir: Some(data_dir.clone()),
+        identity_manager: Some(IdentityManager::new(&data_dir, "default", "off", None)),
+        ..AppConfig::default()
+    };
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    bridge.apply_app_event(
+        "snapshot",
+        &json!({
+            "server_name": "ChatEvents",
+            "root_channels": [{ "id": 1, "name": "General", "clients": [], "children": [] }]
+        }),
+    );
+
+    bridge.apply_app_event(
+        "chat_message",
+        &json!({ "id": 77, "channel_id": 1, "from": "Alice", "text": "original text" }),
+    );
+
+    // 1. chat_edited reads decrypted `body` (never replaces text with "")
+    bridge.apply_app_event(
+        "event",
+        &json!({
+            "type": "chat_edited",
+            "data": {
+                "message_id": 77,
+                "channel_id": 1,
+                "body": "decrypted edited body"
+            }
+        }),
+    );
+    let msg = &bridge.ui_state().active_server().unwrap().messages[0];
+    assert_eq!(msg.text, "decrypted edited body");
+    assert!(msg.edited);
+
+    // 2. chat_pinned pins and chat_unpinned unpins
+    bridge.apply_app_event(
+        "event",
+        &json!({
+            "type": "chat_pinned",
+            "data": { "message_id": 77, "channel_id": 1, "by": "uid-mod" }
+        }),
+    );
+    assert!(bridge.ui_state().active_server().unwrap().messages[0].pinned);
+
+    bridge.apply_app_event(
+        "event",
+        &json!({
+            "type": "chat_unpinned",
+            "data": { "message_id": 77, "channel_id": 1, "by": "uid-mod" }
+        }),
+    );
+    assert!(!bridge.ui_state().active_server().unwrap().messages[0].pinned);
+
+    // 3. chat_reaction uses server's `reactions` map and `added`/`by` without double-counting
+    let self_uid = bridge.app().identity_uid();
+    assert!(!self_uid.is_empty());
+    bridge.apply_app_event(
+        "event",
+        &json!({
+            "type": "chat_reaction",
+            "data": {
+                "message_id": 77,
+                "channel_id": 1,
+                "reactions": { "👍": 2, "🔥": 1 },
+                "by": self_uid,
+                "added": true,
+                "emoji": "👍"
+            }
+        }),
+    );
+    let reactions = &bridge.ui_state().active_server().unwrap().messages[0].reactions;
+    assert_eq!(reactions.len(), 2);
+    let thumbs = reactions.iter().find(|r| r.emoji == "👍").unwrap();
+    assert_eq!(thumbs.count, 2);
+    assert!(thumbs.reacted_by_self);
+
+    // Removing self's 👍 drops count to 1 and clears reacted_by_self; 🔥 absent from map is removed
+    bridge.apply_app_event(
+        "event",
+        &json!({
+            "type": "chat_reaction",
+            "data": {
+                "message_id": 77,
+                "channel_id": 1,
+                "reactions": { "👍": 1 },
+                "by": self_uid,
+                "added": false,
+                "emoji": "👍"
+            }
+        }),
+    );
+    let reactions = &bridge.ui_state().active_server().unwrap().messages[0].reactions;
+    assert_eq!(reactions.len(), 1);
+    assert_eq!(reactions[0].emoji, "👍");
+    assert_eq!(reactions[0].count, 1);
+    assert!(!reactions[0].reacted_by_self);
+
+    // Removing the last reaction removes the chip cleanly
+    bridge.apply_app_event(
+        "event",
+        &json!({
+            "type": "chat_reaction",
+            "data": {
+                "message_id": 77,
+                "channel_id": 1,
+                "reactions": {},
+                "by": "uid-other",
+                "added": false,
+                "emoji": "👍"
+            }
+        }),
+    );
+    assert!(
+        bridge.ui_state().active_server().unwrap().messages[0]
+            .reactions
+            .is_empty()
+    );
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn speaking_and_audio_state_resolve_client_id_to_member_unique_id() {
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut bridge = ClientUiBridge::new(BridgeConfig::with_host(
+        Arc::clone(&host) as Arc<dyn DesktopWindowHost>
+    ));
+
+    bridge.apply_app_event(
+        "snapshot",
+        &json!({
+            "server_name": "VoiceIdMap",
+            "root_channels": [
+                {
+                    "id": 10,
+                    "name": "Voice",
+                    "clients": [
+                        {
+                            "client_id": "client-42",
+                            "unique_id": "uid-peer-42",
+                            "nickname": "Bob",
+                            "channel_id": 10,
+                            "speaking": false,
+                            "muted": false,
+                            "deafened": false
+                        }
+                    ],
+                    "children": []
+                }
+            ]
+        }),
+    );
+
+    // Server sends speaking_changed & audio_state_changed with ONLY `client_id`
+    bridge.apply_app_event(
+        "event",
+        &json!({
+            "type": "speaking_changed",
+            "data": { "client_id": "client-42", "channel_id": 10, "speaking": true }
+        }),
+    );
+    assert!(bridge.ui_state().active_server().unwrap().members[0].speaking);
+
+    bridge.apply_app_event(
+        "event",
+        &json!({
+            "type": "audio_state_changed",
+            "data": { "client_id": "client-42", "muted": true, "deafened": true }
+        }),
+    );
+    let m = &bridge.ui_state().active_server().unwrap().members[0];
+    assert!(m.muted);
+    assert!(m.deafened);
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn replayed_duplicate_message_suppresses_notifications_and_dm_send_disabled_without_hooks() {
+    let host = Arc::new(HeadlessWindowHost::default());
+    let audio = Arc::new(RecordingAudioPlayback::new());
+    let toast_backend = RecordingToastBackend::new();
+
+    let mut settings = default_settings();
+    settings.play_sounds = true;
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.app_config.settings = settings;
+    cfg.audio_cues = AudioCueResolver::from_repo_root(&repo_root_dir());
+    cfg.audio_playback = Arc::clone(&audio) as Arc<dyn noxa_cmd_client::AudioPlaybackBackend>;
+    cfg.toast_backend = Some(Arc::clone(&toast_backend) as Arc<dyn ToastBackend>);
+
+    let mut bridge = ClientUiBridge::new(cfg);
+    assert!(bridge.toasts().init("noxa-client", ""));
+    assert!(
+        !bridge.dm_e2ee_supported(),
+        "default headless bridge has no E2EE DM hooks"
+    );
+
+    bridge.apply_app_event(
+        "snapshot",
+        &json!({
+            "server_name": "ReplayTest",
+            "root_channels": [{ "id": 1, "name": "General", "clients": [], "children": [] }]
+        }),
+    );
+
+    let dm_payload = json!({
+        "id": 901,
+        "from_unique_id": "uid-alice",
+        "from": "Alice",
+        "text": "hello once",
+        "direct": true
+    });
+    bridge.apply_app_event("dm_message", &dm_payload);
+    assert_eq!(bridge.ui_state().unread_notifications, 1);
+    assert_eq!(
+        bridge.ui_state().active_server().unwrap().dm_conversations[0].unread_count,
+        1
+    );
+    assert_eq!(toast_backend.shown_count(), 1);
+    assert_eq!(
+        audio.played().iter().filter(|(c, _)| c.id == "dm").count(),
+        1
+    );
+
+    // Replaying the exact same message (e.g. tab-switch journal replay) must NOT re-trigger
+    // unread increments, toasts, or sound cues.
+    bridge.apply_app_event("dm_message", &dm_payload);
+    assert_eq!(bridge.ui_state().unread_notifications, 1);
+    assert_eq!(
+        bridge.ui_state().active_server().unwrap().dm_conversations[0].unread_count,
+        1
+    );
+    assert_eq!(toast_backend.shown_count(), 1);
+    assert_eq!(
+        audio.played().iter().filter(|(c, _)| c.id == "dm").count(),
+        1
+    );
+
+    // Without E2EE DM hooks, OpenDirectMessages and DM SendMessage report explicit error
+    // without mutating composer scope/state or attempting doomed send.
+    bridge.dispatch_ui_action(UiAction::OpenDirectMessages);
+    assert_eq!(
+        bridge.ui_state().active_server().unwrap().center_mode,
+        CenterViewMode::ChannelChat
+    );
+    assert!(
+        bridge
+            .ui_state()
+            .toasts
+            .iter()
+            .any(|t| t.title == "Direct messages unavailable")
+    );
+
+    bridge
+        .ui_state_mut()
+        .active_server_mut()
+        .unwrap()
+        .composer_text = "keep my draft".to_owned();
+    bridge.dispatch_ui_action(UiAction::SendMessage {
+        channel_id: 0,
+        dm_id: Some("uid-alice".to_owned()),
+        scope: ComposerScope::Direct,
+        text: "keep my draft".to_owned(),
+        reply_to_id: None,
+    });
+    assert_eq!(
+        bridge.ui_state().active_server().unwrap().composer_text,
+        "keep my draft"
+    );
+    assert!(
+        bridge
+            .ui_state()
+            .active_server()
+            .unwrap()
+            .send_error
+            .as_deref()
+            .is_some_and(|e| e.contains("E2EE direct-message"))
+    );
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn origin_tab_routing_overflow_resync_toast_origin_stale_connect_and_rules_matching() {
+    let host = Arc::new(HeadlessWindowHost::default());
+    let toast_backend = RecordingToastBackend::new();
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.toast_backend = Some(Arc::clone(&toast_backend) as Arc<dyn ToastBackend>);
+    let mut bridge = ClientUiBridge::new(cfg);
+    assert!(bridge.toasts().init("noxa-client", ""));
+
+    bridge.ui_state_mut().show_login = false;
+    bridge.ui_state_mut().servers = vec![
+        ServerTabState {
+            tab_id: "tab-a".to_owned(),
+            label: "ServerA".to_owned(),
+            connected: true,
+            active_channel_id: 1,
+            channels: vec![ChannelTreeItem {
+                id: 1,
+                name: "General".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ServerTabState {
+            tab_id: "tab-b".to_owned(),
+            label: "ServerB".to_owned(),
+            connected: true,
+            active_channel_id: 1,
+            channels: vec![ChannelTreeItem {
+                id: 1,
+                name: "General".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    ];
+    bridge.ui_state_mut().active_server_idx = 1; // Active = tab-b
+
+    // 1. Queued AppEvent originating from tab-a must NOT project into active tab-b!
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AppEvent {
+            origin_tab_id: Some("tab-a".to_owned()),
+            name: "event".to_owned(),
+            payload: json!({
+                "type": "chat",
+                "data": { "id": 301, "channel_id": 1, "from": "Alice", "text": "only in tab-a" }
+            }),
+        })
+        .expect("enqueue");
+    bridge.drain_events();
+    assert_eq!(bridge.ui_state().servers[0].messages.len(), 1);
+    assert_eq!(
+        bridge.ui_state().servers[0].messages[0].text,
+        "only in tab-a"
+    );
+    assert!(
+        bridge.ui_state().servers[1].messages.is_empty(),
+        "tab-a event must never bleed into active tab-b"
+    );
+
+    // 2. Event queue overflow flag triggers resync + warning toast on drain_events()
+    let (full_tx, mut _full_rx) = tokio::sync::mpsc::channel(1);
+    let sink = BridgeEventSink::new(full_tx);
+    noxa_client::runtime::EventSink::emit(&sink, "ping", json!({}));
+    noxa_client::runtime::EventSink::emit(&sink, "ping", json!({}));
+    assert!(
+        sink.overflow_flag().load(Ordering::Acquire),
+        "overflow flag must be set when try_send hits Full"
+    );
+
+    bridge.event_overflow_flag().store(true, Ordering::Release);
+    bridge.drain_events();
+    assert!(!bridge.event_overflow_flag().load(Ordering::Acquire));
+    assert!(
+        bridge
+            .ui_state()
+            .toasts
+            .iter()
+            .any(|t| t.title == "Event queue overflow")
+    );
+
+    // 3. Native toast activation routes to originating tab-a (not active tab-b),
+    //    and drops with error toast once tab-a is closed.
+    bridge.apply_app_event_for_tab(
+        Some("tab-a"),
+        "dm_message",
+        &json!({
+            "id": 401,
+            "from_unique_id": "uid-alice",
+            "from": "Alice",
+            "text": "ping from tab-a",
+            "direct": true
+        }),
+    );
+    let toast_xml = toast_backend
+        .shown
+        .lock()
+        .unwrap()
+        .last()
+        .expect("shown toast")
+        .xml
+        .clone();
+    let open_marker = format!("{NATIVE_TOAST_PREFIX}open:");
+    let start = toast_xml.find(&open_marker).expect("open marker") + open_marker.len();
+    let token = toast_xml[start..start + 32].to_owned();
+
+    // Activate open -> switches from tab-b back to originating tab-a
+    bridge.toasts().handle_activation(
+        &format!("{NATIVE_TOAST_PREFIX}open:{token}"),
+        &[] as &[WinToastUserData],
+        std::time::Instant::now(),
+    );
+    bridge.drain_events();
+    assert_eq!(bridge.ui_state().active_server().unwrap().tab_id, "tab-a");
+    assert_eq!(
+        bridge
+            .ui_state()
+            .active_server()
+            .unwrap()
+            .active_dm_id
+            .as_deref(),
+        Some("uid-alice")
+    );
+
+    // Issue a second DM toast on tab-a, close tab-a, and activate -> must NOT touch tab-b
+    bridge.apply_app_event_for_tab(
+        Some("tab-a"),
+        "dm_message",
+        &json!({
+            "id": 402,
+            "from_unique_id": "uid-alice",
+            "from": "Alice",
+            "text": "second ping",
+            "direct": true
+        }),
+    );
+    let toast_xml2 = toast_backend
+        .shown
+        .lock()
+        .unwrap()
+        .last()
+        .expect("second toast")
+        .xml
+        .clone();
+    let start2 = toast_xml2.find(&open_marker).expect("open marker 2") + open_marker.len();
+    let token2 = toast_xml2[start2..start2 + 32].to_owned();
+
+    bridge.dispatch_ui_action(UiAction::CloseServerTab(0));
+    assert_eq!(bridge.ui_state().servers.len(), 1);
+    assert_eq!(bridge.ui_state().active_server().unwrap().tab_id, "tab-b");
+
+    bridge.toasts().handle_activation(
+        &format!("{NATIVE_TOAST_PREFIX}open:{token2}"),
+        &[] as &[WinToastUserData],
+        std::time::Instant::now(),
+    );
+    bridge.drain_events();
+    assert_eq!(
+        bridge.ui_state().active_server().unwrap().center_mode,
+        CenterViewMode::ChannelChat
+    );
+    assert!(
+        bridge
+            .ui_state()
+            .toasts
+            .iter()
+            .any(|t| t.title == "Notification expired")
+    );
+
+    // 4. Stale ConnectCompleted for closed tab-a must NOT recreate a ghost tab!
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::ConnectCompleted {
+                addr: "old.example:9987".to_owned(),
+                nickname: "Ghost".to_owned(),
+                result: ConnectTabResult {
+                    tab_id: "tab-a".to_owned(),
+                    error: String::new(),
+                    ..Default::default()
+                },
+            },
+        ))
+        .expect("enqueue stale connect");
+    bridge.drain_events();
+    assert_eq!(bridge.ui_state().servers.len(), 1);
+    assert!(
+        !bridge
+            .ui_state()
+            .servers
+            .iter()
+            .any(|s| s.tab_id == "tab-a")
+    );
+
+    // 5. RulesAcceptResult must match both originating tab_id and version
+    bridge.apply_app_event_for_tab(
+        Some("tab-b"),
+        "server_rules",
+        &json!({ "hash": "rules-v5", "text": "Follow the rules.", "accepted": false }),
+    );
+    assert!(bridge.ui_state().login.rules_prompt.is_some());
+
+    // Wrong version -> ignored
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::RulesAcceptResult {
+                tab_id: "tab-b".to_owned(),
+                version: "rules-v4".to_owned(),
+                result: Ok(()),
+            },
+        ))
+        .expect("enqueue wrong version");
+    // Wrong tab -> ignored
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::RulesAcceptResult {
+                tab_id: "tab-a".to_owned(),
+                version: "rules-v5".to_owned(),
+                result: Ok(()),
+            },
+        ))
+        .expect("enqueue wrong tab");
+    bridge.drain_events();
+    assert!(
+        bridge.ui_state().login.rules_prompt.is_some(),
+        "mismatched tab_id or version must not clear active rules prompt"
+    );
+
+    // Exact (tab-b, rules-v5) -> clears rules prompt
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::RulesAcceptResult {
+                tab_id: "tab-b".to_owned(),
+                version: "rules-v5".to_owned(),
+                result: Ok(()),
+            },
+        ))
+        .expect("enqueue matching rules accept");
+    bridge.drain_events();
+    assert!(bridge.ui_state().login.rules_prompt.is_none());
+    assert!(!bridge.ui_state().show_login);
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn recent_servers_preserved_across_save_settings_and_role_policy_update() {
+    let data_dir = temp_test_dir("recents-and-roles");
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.app_config = AppConfig {
+        settings: default_settings(),
+        settings_path: Some(data_dir.join("settings.json")),
+        config_dir: Some(data_dir.clone()),
+        ..AppConfig::default()
+    };
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    // Snapshot settings before a recent server is added by ConnectCompleted
+    let stale_settings = bridge.ui_state().settings_draft.settings.clone();
+    assert!(stale_settings.recents.is_empty());
+
+    // Simulate ConnectCompleted adding a recent server
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::ConnectCompleted {
+                addr: "guild.example:9987".to_owned(),
+                nickname: "Alice".to_owned(),
+                result: ConnectTabResult {
+                    tab_id: "tab-1".to_owned(),
+                    error: String::new(),
+                    ..Default::default()
+                },
+            },
+        ))
+        .expect("enqueue connect");
+    bridge.drain_events();
+    assert_eq!(bridge.app().get_settings().recents.len(), 1);
+    assert_eq!(bridge.ui_state().login.recents.len(), 1);
+    assert_eq!(bridge.ui_state().settings_draft.settings.recents.len(), 1);
+
+    // Saving an unrelated setting (even from stale_settings without recents) preserves recents!
+    let mut edited = stale_settings;
+    edited.theme = ThemeId::ConsoleDark.as_str().to_owned();
+    bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(edited)));
+    let committed = bridge.app().get_settings();
+    assert_eq!(committed.theme, ThemeId::ConsoleDark.as_str());
+    assert_eq!(
+        committed.recents.len(),
+        1,
+        "SaveSettings must preserve recent servers added outside settings_draft"
+    );
+    assert_eq!(committed.recents[0].addr, "guild.example:9987");
+
+    // Role update without loaded role policy must fail with explicit error instead of
+    // submitting expected_revision = 0 and empty Role fields.
+    bridge.dispatch_ui_action(UiAction::SaveRolePermissions {
+        role_id: "2".to_owned(),
+        capabilities: vec![("send_messages".to_owned(), true)],
+    });
+    assert!(
+        bridge
+            .ui_state()
+            .admin_panel
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("not been loaded"))
+    );
+
+    // Load authoritative RoleState for tab-1, then verify update preserves fields & rollback works
+    let role_state = noxa_netproto::RoleState {
+        policy: RolePolicy {
+            revision: 7,
+            owner_id: 1,
+            everyone_id: 1,
+            roles: vec![Role {
+                id: 2,
+                name: "Moderator".to_owned(),
+                position: 1,
+                color: "#33aa66".to_owned(),
+                deletion_protected: true,
+                permissions: vec![Capability::CONNECT],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    bridge.apply_role_state("tab-1", &role_state);
+    assert_eq!(bridge.ui_state().admin_panel.roles.len(), 1);
+    assert_eq!(bridge.ui_state().admin_panel.roles[0].name, "Moderator");
+
+    // Simulate failed RoleUpdateCompleted rolling back optimistic UI capabilities
+    bridge.ui_state_mut().admin_panel.roles[0].capabilities =
+        vec![("send_messages".to_owned(), true)];
+    bridge
+        .event_sender()
+        .try_send(BridgeEvent::AsyncOutcome(
+            BridgeAsyncOutcome::RoleUpdateCompleted {
+                tab_id: "tab-1".to_owned(),
+                role_id: "2".to_owned(),
+                updated_role: Role {
+                    id: 2,
+                    name: "Moderator".to_owned(),
+                    position: 1,
+                    color: "#33aa66".to_owned(),
+                    deletion_protected: true,
+                    permissions: vec![Capability::SEND_MESSAGES],
+                    ..Default::default()
+                },
+                previous_capabilities: vec![("connect".to_owned(), true)],
+                result: Err("role revision conflict".to_owned()),
+            },
+        ))
+        .expect("enqueue role conflict");
+    bridge.drain_events();
+    assert_eq!(
+        bridge.ui_state().admin_panel.roles[0].capabilities,
+        vec![("connect".to_owned(), true)],
+        "failed role update must roll back optimistic UI capabilities"
+    );
+
+    // Verify BridgeEventSink channel capacity constant is respected
+    assert_eq!(BRIDGE_EVENT_CHANNEL_CAPACITY, 4096);
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
