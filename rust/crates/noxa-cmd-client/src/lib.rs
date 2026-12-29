@@ -16,8 +16,8 @@ pub use audio_cues::{
     RecordingAudioPlayback, ResolvedAudioCue, is_safe_wav_relpath, is_valid_wav_header,
 };
 pub use bridge::{
-    BridgeAsyncOutcome, BridgeConfig, BridgeDesktopHooks, BridgeEvent, BridgeEventSink,
-    BridgeTrayBackend, ClientUiBridge, TraySnapshot,
+    BRIDGE_EVENT_CHANNEL_CAPACITY, BridgeAsyncOutcome, BridgeConfig, BridgeDesktopHooks,
+    BridgeEvent, BridgeEventSink, BridgeTrayBackend, ClientUiBridge, TraySnapshot,
 };
 pub use cli::{
     CliCommand, ClientDiagnostics, ClientLaunchConfig, DesktopCapabilities, ProtocolUrl, USAGE,

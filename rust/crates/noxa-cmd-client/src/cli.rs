@@ -9,6 +9,7 @@ use noxa_client::desktop::{
 };
 use noxa_client::fs_util::user_config_dir;
 use noxa_client::security::srv::server_address;
+use noxa_client::tofu::normalize_server_addr;
 use noxa_ui::{SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -51,7 +52,16 @@ pub struct ProtocolUrl {
 pub fn parse_protocol_url(raw: &str) -> Result<ProtocolUrl, String> {
     let accepted = deep_link_arg(raw);
     if accepted.is_empty() {
-        return Err(format!("invalid noxa:// protocol URL: {raw:?}"));
+        return Err("invalid noxa:// protocol URL".to_owned());
+    }
+    let after_scheme = accepted
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("noxa://"))
+        .map(|_| &accepted[7..])
+        .ok_or_else(|| "unsupported protocol scheme".to_owned())?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("noxa:// URL must not contain userinfo credentials".to_owned());
     }
     let parsed = Url::parse(&accepted).map_err(|e| format!("invalid noxa:// URL: {e}"))?;
     if !parsed.scheme().eq_ignore_ascii_case("noxa") {
@@ -64,9 +74,20 @@ pub fn parse_protocol_url(raw: &str) -> Result<ProtocolUrl, String> {
         .host_str()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "noxa:// URL requires a host".to_owned())?;
-    let server_addr = match parsed.port() {
+    if parsed.port() == Some(0) {
+        return Err("noxa:// URL port must be 1..65535".to_owned());
+    }
+    let raw_addr = match parsed.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_owned(),
+    };
+    let (normalized, _) =
+        server_address(&raw_addr).map_err(|e| format!("invalid noxa:// server address: {e}"))?;
+    let server_addr = if parsed.port().is_some() {
+        normalize_server_addr(&normalized)
+            .map_err(|e| format!("invalid noxa:// server address: {e}"))?
+    } else {
+        normalized
     };
     Ok(ProtocolUrl {
         raw: accepted,
@@ -158,11 +179,10 @@ pub fn parse_cli_tail<S: AsRef<str>>(args: &[S]) -> Result<CliCommand, String> {
     if let StartupMode::UpdateSupervisor { args: sup_args } = detect_startup_mode(&raw_args) {
         return Ok(CliCommand::UpdateSupervisor { args: sup_args });
     }
-    if raw_args
-        .first()
-        .is_some_and(|a| a == UPDATE_SUPERVISOR_ARGUMENT)
-    {
-        return Ok(CliCommand::UpdateSupervisor { args: raw_args });
+    if raw_args.iter().any(|a| a == UPDATE_SUPERVISOR_ARGUMENT) {
+        return Err(format!(
+            "{UPDATE_SUPERVISOR_ARGUMENT} does not accept additional arguments"
+        ));
     }
 
     let mut cfg = ClientLaunchConfig {
@@ -254,7 +274,10 @@ pub fn parse_cli_tail<S: AsRef<str>>(args: &[S]) -> Result<CliCommand, String> {
                 return Err(format!("unknown flag: {arg}"));
             }
             _ => {
-                if arg.len() >= 7 && arg[..7].eq_ignore_ascii_case("noxa://") {
+                if arg
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("noxa://"))
+                {
                     if cfg.protocol_url.is_some() {
                         return Err("only one noxa:// protocol URL may be provided".to_owned());
                     }
@@ -323,7 +346,7 @@ impl ClientDiagnostics {
             capabilities: DesktopCapabilities {
                 headless_egui: true,
                 native_gpu_surface: false,
-                system_tray: true,
+                system_tray: false,
                 global_hotkeys: false,
                 native_toasts: false,
                 gaming_overlay: false,

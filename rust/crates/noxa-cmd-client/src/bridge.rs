@@ -1,8 +1,9 @@
 //! Bidirectional bridge between `noxa-client::App` (plus desktop controllers
 //! and `noxa-client-updater`) and `noxa-ui::NoxaUiShell` / `UiState` / `UiAction`.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -16,12 +17,16 @@ use noxa_client::desktop::{
     UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend,
     UnsupportedToastBackend,
 };
-use noxa_client::e2ee::{open_scope, signed_e2e_key_record, unseal_channel_key};
-use noxa_client::runtime::EventSink;
+use noxa_client::e2ee::{
+    DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, signed_e2e_key_record, unseal_channel_key,
+};
+use noxa_client::runtime::{EventSink, set_audio_state, set_screen_share, set_video_quality};
 use noxa_client::security::external_url::external_url;
 use noxa_client::settings::{RecentServer, Settings, default_settings};
-use noxa_client::tofu::{KnownServers, TrustStatus};
-use noxa_client_updater::{CancelToken, UpdateInfo, UpdaterEngine};
+use noxa_client::tofu::{KnownServers, TrustStatus, normalize_fingerprint, normalize_server_addr};
+use noxa_client_updater::{
+    CancelToken, ReconnectCoordinator, RestartHooks, UpdateInfo, UpdatePhase, UpdaterEngine,
+};
 use noxa_netproto::{
     ChannelInviteRequest, ChannelKey, ChatKeyBundle, KeyPublish, MSG_KEY_PUBLISH, PollRequest,
     WebhookRequest,
@@ -29,17 +34,22 @@ use noxa_netproto::{
 use noxa_ui::{
     ActiveCallState, CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem, ComposerScope,
     DialogState, DmConversationItem, E2eeBadgeState, MemberEntry, NoxaUiShell, PresenceStatus,
-    ReactionChip, RulesPrompt, ServerTabState, SettingsDraft, SettingsTab, SpeechLocale,
-    StreamQuality, Theme, ToastTone, TofuPrompt, UiAction, UiState, UpdaterPhase,
+    ReactionChip, ReplyPreview, RulesPrompt, ServerTabState, SettingsDraft, SettingsTab,
+    SpeechLocale, StreamQuality, Theme, ToastTone, TofuPrompt, UiAction, UiState, UpdaterPhase,
     sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::audio_cues::{AudioCueResolver, AudioPlaybackBackend, NullAudioPlayback};
+use crate::cli::parse_protocol_url;
 use crate::host::DesktopWindowHost;
+
+/// Bounded capacity of the bridge event queue (`App`, desktop controllers, and
+/// async worker completions) and maximum events drained per frame.
+pub const BRIDGE_EVENT_CHANNEL_CAPACITY: usize = 4096;
 
 /// Events queued from `noxa-client`, desktop controllers, and async worker tasks
 /// into [`ClientUiBridge`].
@@ -88,14 +98,26 @@ pub enum BridgeAsyncOutcome {
     },
     SendMessageFailed {
         tab_id: String,
+        send_seq: u64,
         text: String,
+        reply_to: Option<ReplyPreview>,
         error: String,
     },
     SendMessageSucceeded {
         tab_id: String,
+        send_seq: u64,
+    },
+    JoinVoiceSucceeded {
+        tab_id: String,
+        channel_id: i64,
+        voice_seq: u64,
     },
     JoinVoiceFailed {
+        tab_id: String,
         channel_id: i64,
+        prev_voice_channel_id: i64,
+        prev_active_call: Option<ActiveCallState>,
+        voice_seq: u64,
         error: String,
     },
     RulesAcceptResult {
@@ -108,27 +130,39 @@ pub enum BridgeAsyncOutcome {
     UpdateCheckCompleted {
         result: Result<UpdateInfo, String>,
     },
+    UpdateDownloadProgress {
+        downloaded: u64,
+        total: u64,
+        speed_bps: u64,
+        phase: UpdaterPhase,
+    },
+    UpdateDownloadCompleted {
+        result: Result<(), String>,
+    },
+    UpdateApplyFailed {
+        error: String,
+    },
     BenchmarkCompleted {
         summary: String,
     },
 }
 
 /// `noxa_client::runtime::EventSink` forwarding every `App` / `ConnManager` event
-/// into the bridge's lock-free `mpsc` queue.
+/// into the bridge's bounded `mpsc` queue.
 pub struct BridgeEventSink {
-    tx: mpsc::UnboundedSender<BridgeEvent>,
+    tx: mpsc::Sender<BridgeEvent>,
 }
 
 impl BridgeEventSink {
     #[must_use]
-    pub fn new(tx: mpsc::UnboundedSender<BridgeEvent>) -> Self {
+    pub fn new(tx: mpsc::Sender<BridgeEvent>) -> Self {
         Self { tx }
     }
 }
 
 impl EventSink for BridgeEventSink {
     fn emit(&self, name: &str, payload: Value) {
-        let _ = self.tx.send(BridgeEvent::AppEvent {
+        let _ = self.tx.try_send(BridgeEvent::AppEvent {
             name: name.to_owned(),
             payload,
         });
@@ -148,16 +182,13 @@ pub struct TraySnapshot {
 /// [`DesktopWindowHost`] and [`ClientUiBridge`].
 pub struct BridgeTrayBackend {
     host: Arc<dyn DesktopWindowHost>,
-    tx: mpsc::UnboundedSender<BridgeEvent>,
+    tx: mpsc::Sender<BridgeEvent>,
     state: Mutex<TraySnapshot>,
 }
 
 impl BridgeTrayBackend {
     #[must_use]
-    pub fn new(
-        host: Arc<dyn DesktopWindowHost>,
-        tx: mpsc::UnboundedSender<BridgeEvent>,
-    ) -> Arc<Self> {
+    pub fn new(host: Arc<dyn DesktopWindowHost>, tx: mpsc::Sender<BridgeEvent>) -> Arc<Self> {
         Arc::new(Self {
             host,
             tx,
@@ -200,7 +231,7 @@ impl TrayBackend for BridgeTrayBackend {
     }
 
     fn emit_event(&self, event: &str, payload: Option<&str>) {
-        let _ = self.tx.send(BridgeEvent::TrayCommand {
+        let _ = self.tx.try_send(BridgeEvent::TrayCommand {
             event: event.to_owned(),
             payload: payload.map(str::to_owned),
         });
@@ -327,10 +358,28 @@ struct PendingConnectContext {
     guest_mode: bool,
 }
 
+/// Message history isolation key scoped to a single server tab and channel/DM.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ChatScope {
+    Channel(i64),
+    Dm(String),
+}
+
+struct BridgeRestartHooks {
+    app: Arc<App>,
+}
+
+impl RestartHooks for BridgeRestartHooks {
+    fn quit(&self) {
+        self.app.quit();
+    }
+}
+
 /// Bidirectional bridge connecting `noxa-client::App`, desktop controllers,
 /// `noxa-client-updater`, and `noxa-ui::NoxaUiShell`.
 pub struct ClientUiBridge {
     app: Arc<App>,
+    known_servers: Option<Arc<KnownServers>>,
     shell: NoxaUiShell,
     ui_state: UiState,
     host: Arc<dyn DesktopWindowHost>,
@@ -343,16 +392,37 @@ pub struct ClientUiBridge {
     audio_cues: AudioCueResolver,
     audio_playback: Arc<dyn AudioPlaybackBackend>,
     updater: Option<Arc<UpdaterEngine>>,
+    reconnect_coordinator: Arc<ReconnectCoordinator>,
+    last_update_info: Option<UpdateInfo>,
     settings_snapshot: Arc<Mutex<Settings>>,
-    event_tx: mpsc::UnboundedSender<BridgeEvent>,
-    event_rx: mpsc::UnboundedReceiver<BridgeEvent>,
+    event_tx: mpsc::Sender<BridgeEvent>,
+    event_rx: mpsc::Receiver<BridgeEvent>,
     next_toast_id: AtomicU64,
     next_msg_id: AtomicU64,
     next_native_toast_seq: AtomicU64,
+    next_send_seq: AtomicU64,
+    next_voice_seq: AtomicU64,
+    latest_send_seq_by_tab: HashMap<String, u64>,
+    voice_seq_by_tab: HashMap<String, u64>,
+    committed_voice: HashMap<String, (i64, Option<ActiveCallState>)>,
+    scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
     pending_connect: Option<PendingConnectContext>,
-    active_capture_lease: Option<String>,
+    active_capture_lease: Option<(String, String)>,
     clipboard_last_copied: Option<String>,
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ClientUiBridge {
+    fn drop(&mut self) {
+        for handle in self.in_flight_tasks.drain(..) {
+            handle.abort();
+        }
+        if let Some((_, lease)) = self.active_capture_lease.take() {
+            let _ = self.display_power.release(&lease);
+        }
+        self.pending_connect = None;
+        self.ui_state.login.password.zeroize();
+    }
 }
 
 impl ClientUiBridge {
@@ -361,7 +431,7 @@ impl ClientUiBridge {
     /// `GamingOverlayController`, `DisplayCapturePower`, and `AudioCueResolver`.
     #[must_use]
     pub fn new(mut cfg: BridgeConfig) -> Self {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(BRIDGE_EVENT_CHANNEL_CAPACITY);
 
         let tray_backend = BridgeTrayBackend::new(Arc::clone(&cfg.host), event_tx.clone());
         let tray = Arc::new(TrayController::new(
@@ -380,7 +450,7 @@ impl ClientUiBridge {
         let hotkeys = HotkeyManager::new(
             hk_backend,
             Arc::new(move |ev| {
-                let _ = hk_tx.send(BridgeEvent::Hotkey(ev));
+                let _ = hk_tx.try_send(BridgeEvent::Hotkey(ev));
             }),
         );
 
@@ -393,7 +463,7 @@ impl ClientUiBridge {
         let toasts = NativeToastManager::new(
             toast_backend,
             Arc::new(move |act| {
-                let _ = toast_tx.send(BridgeEvent::ToastActivation(act));
+                let _ = toast_tx.try_send(BridgeEvent::ToastActivation(act));
             }),
             Arc::new(move || {
                 toast_host.show_from_tray();
@@ -415,6 +485,7 @@ impl ClientUiBridge {
 
         let initial_settings = cfg.app_config.settings.clone();
         let settings_snapshot = Arc::new(Mutex::new(initial_settings.clone()));
+        let known_servers = cfg.app_config.known_servers.clone();
 
         let event_sink = Arc::new(BridgeEventSink::new(event_tx.clone()));
         let desktop_hooks = BridgeDesktopHooks::new(
@@ -456,10 +527,11 @@ impl ClientUiBridge {
             }
         }
         if let Some(link) = cfg.deep_link_url {
+            let safe_target = redact_deep_link_target(&link);
             ui_state.push_toast(
                 1,
                 "Protocol link received",
-                sanitize_display_text(&link),
+                sanitize_display_text(&safe_target),
                 ToastTone::Info,
             );
         }
@@ -469,6 +541,7 @@ impl ClientUiBridge {
 
         Self {
             app,
+            known_servers,
             shell,
             ui_state,
             host: cfg.host,
@@ -481,12 +554,20 @@ impl ClientUiBridge {
             audio_cues: cfg.audio_cues,
             audio_playback: cfg.audio_playback,
             updater: cfg.updater,
+            reconnect_coordinator: Arc::new(ReconnectCoordinator::new(None, false)),
+            last_update_info: None,
             settings_snapshot,
             event_tx,
             event_rx,
             next_toast_id: AtomicU64::new(2),
             next_msg_id: AtomicU64::new(1),
             next_native_toast_seq: AtomicU64::new(1),
+            next_send_seq: AtomicU64::new(1),
+            next_voice_seq: AtomicU64::new(1),
+            latest_send_seq_by_tab: HashMap::new(),
+            voice_seq_by_tab: HashMap::new(),
+            committed_voice: HashMap::new(),
+            scoped_messages: HashMap::new(),
             pending_connect: None,
             active_capture_lease: None,
             clipboard_last_copied: None,
@@ -557,7 +638,7 @@ impl ClientUiBridge {
     }
 
     #[must_use]
-    pub fn event_sender(&self) -> mpsc::UnboundedSender<BridgeEvent> {
+    pub fn event_sender(&self) -> mpsc::Sender<BridgeEvent> {
         self.event_tx.clone()
     }
 
@@ -572,12 +653,16 @@ impl ClientUiBridge {
         self.shell.render_ui(ui, &mut self.ui_state, dt_secs)
     }
 
-    /// Drains all pending [`BridgeEvent`]s without blocking and applies them to
-    /// `UiState` and desktop controllers. Returns the number of processed events.
+    /// Drains up to [`BRIDGE_EVENT_CHANNEL_CAPACITY`] pending [`BridgeEvent`]s
+    /// without blocking and applies them to `UiState` and desktop controllers.
+    /// Returns the number of processed events.
     pub fn drain_events(&mut self) -> usize {
         self.in_flight_tasks.retain(|h| !h.is_finished());
         let mut count = 0usize;
-        while let Ok(ev) = self.event_rx.try_recv() {
+        while count < BRIDGE_EVENT_CHANNEL_CAPACITY {
+            let Ok(ev) = self.event_rx.try_recv() else {
+                break;
+            };
             count += 1;
             match ev {
                 BridgeEvent::AppEvent { name, payload } => self.apply_app_event(&name, &payload),
@@ -598,9 +683,11 @@ impl ClientUiBridge {
         for handle in self.in_flight_tasks.drain(..) {
             handle.abort();
         }
-        if let Some(lease) = self.active_capture_lease.take() {
+        if let Some((_, lease)) = self.active_capture_lease.take() {
             let _ = self.display_power.release(&lease);
         }
+        self.pending_connect = None;
+        self.ui_state.login.password.zeroize();
         let _ = self.display_power.shutdown();
         self.hotkeys.close();
         self.gaming_overlay.close();
@@ -624,7 +711,11 @@ impl ClientUiBridge {
                 self.ui_state.login.error = None;
                 self.ui_state.login.error_category = None;
                 self.ui_state.login.tofu_prompt = None;
-                self.ui_state.show_login = false;
+                if self.ui_state.login.rules_prompt.is_none()
+                    && self.ui_state.login.tofu_prompt.is_none()
+                {
+                    self.ui_state.show_login = false;
+                }
                 self.pending_connect = None;
                 self.tray.set_connected(true);
                 self.play_sound_cue("connection_connected");
@@ -632,6 +723,7 @@ impl ClientUiBridge {
             "auth_error" | "servererror" => {
                 let msg = extract_message_text(payload);
                 self.ui_state.login.connecting = false;
+                self.pending_connect = None;
                 self.ui_state.login.error = Some(msg.clone());
                 self.ui_state.login.error_category = Some(name.to_owned());
                 self.push_toast("Server error", &msg, ToastTone::Error);
@@ -683,29 +775,34 @@ impl ClientUiBridge {
                         .position(|s| s.tab_id == tab_id)
                 {
                     self.ui_state.active_server_idx = idx;
-                    self.ui_state.show_login = false;
+                    if self.ui_state.login.rules_prompt.is_none()
+                        && self.ui_state.login.tofu_prompt.is_none()
+                    {
+                        self.ui_state.show_login = false;
+                    }
                     if let Some(srv) = self.ui_state.servers.get_mut(idx) {
                         srv.unread_count = 0;
                         srv.has_mention = false;
                     }
                     self.sync_unread_tray();
+                    self.sync_voice_controllers();
                 }
             }
             "tab_closed" => {
-                if let Some(tab_id) = payload.as_str() {
-                    self.ui_state.servers.retain(|s| s.tab_id != tab_id);
-                    if self.ui_state.servers.is_empty() {
-                        self.ui_state.active_server_idx = 0;
-                        self.ui_state.show_login = true;
-                        self.tray.set_connected(false);
-                    } else if self.ui_state.active_server_idx >= self.ui_state.servers.len() {
-                        self.ui_state.active_server_idx = self.ui_state.servers.len() - 1;
-                    }
+                if let Some(tab_id) = payload.as_str()
+                    && let Some(idx) = self
+                        .ui_state
+                        .servers
+                        .iter()
+                        .position(|s| s.tab_id == tab_id)
+                {
+                    let _ = self.remove_server_tab(idx);
                     self.sync_unread_tray();
                     self.sync_voice_controllers();
                 }
             }
             "tab_reset" => {
+                self.ui_state.login.rules_prompt = None;
                 if let Some(tab_id) = payload.as_str()
                     && !tab_id.is_empty()
                 {
@@ -742,18 +839,26 @@ impl ClientUiBridge {
             }
             "disconnected" | "tab_disconnected" => {
                 let target_tab = payload.as_str().filter(|s| !s.is_empty());
-                if let Some(tid) = target_tab {
+                let disconnected_tab_id = if let Some(tid) = target_tab {
                     if let Some(srv) = self.ui_state.servers.iter_mut().find(|s| s.tab_id == tid) {
                         srv.connected = false;
                         srv.active_call = None;
                         srv.voice_channel_id = 0;
                     }
+                    Some(tid.to_owned())
                 } else if let Some(srv) = self.ui_state.active_server_mut() {
+                    let tid = srv.tab_id.clone();
                     srv.connected = false;
                     srv.active_call = None;
                     srv.voice_channel_id = 0;
+                    Some(tid)
+                } else {
+                    None
+                };
+                if let Some(tid) = disconnected_tab_id {
+                    self.release_capture_lease_for_tab(&tid);
+                    self.record_committed_voice(&tid, 0, None);
                 }
-                self.tray.set_connected(false);
                 self.sync_voice_controllers();
                 self.play_sound_cue(if name == "tab_disconnected" {
                     "connection_lost"
@@ -817,53 +922,60 @@ impl ClientUiBridge {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if msg_id > 0
-                    && let Some(srv) = self.ui_state.active_server_mut()
-                    && let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id)
+                    && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
                 {
-                    m.text = new_text.to_owned();
-                    m.edited = true;
+                    self.mutate_tab_message(&tab_id, msg_id, |m| {
+                        m.text = new_text.to_owned();
+                        m.edited = true;
+                    });
                 }
             }
             "chat_deleted" => {
                 let msg_id = json_u64(data.get("message_id").or_else(|| data.get("id")));
                 if msg_id > 0
-                    && let Some(srv) = self.ui_state.active_server_mut()
+                    && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
                 {
-                    srv.messages.retain(|m| m.id != msg_id);
+                    self.delete_tab_message(&tab_id, msg_id);
                 }
             }
             "chat_pinned" => {
                 let msg_id = json_u64(data.get("message_id").or_else(|| data.get("id")));
                 let pinned = data.get("pinned").and_then(Value::as_bool).unwrap_or(true);
                 if msg_id > 0
-                    && let Some(srv) = self.ui_state.active_server_mut()
-                    && let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id)
+                    && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
                 {
-                    m.pinned = pinned;
+                    self.mutate_tab_message(&tab_id, msg_id, |m| {
+                        m.pinned = pinned;
+                    });
                 }
             }
             "chat_reaction" => {
                 let msg_id = json_u64(data.get("message_id"));
                 let emoji = data.get("emoji").and_then(Value::as_str).unwrap_or("");
+                let explicit_count = data
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .map(|c| u32::try_from(c).unwrap_or(u32::MAX));
                 if msg_id > 0
                     && !emoji.is_empty()
-                    && let Some(srv) = self.ui_state.active_server_mut()
-                    && let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id)
+                    && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
                 {
-                    if let Some(chip) = m.reactions.iter_mut().find(|r| r.emoji == emoji) {
-                        if let Some(c) = data.get("count").and_then(Value::as_u64) {
-                            chip.count = c as u32;
+                    self.mutate_tab_message(&tab_id, msg_id, |m| {
+                        if let Some(chip) = m.reactions.iter_mut().find(|r| r.emoji == emoji) {
+                            if let Some(c) = explicit_count {
+                                chip.count = c;
+                            } else {
+                                chip.count = chip.count.saturating_add(1);
+                            }
                         } else {
-                            chip.count = chip.count.saturating_add(1);
+                            m.reactions.push(ReactionChip {
+                                emoji: emoji.to_owned(),
+                                count: explicit_count.unwrap_or(1),
+                                reacted_by_self: false,
+                            });
                         }
-                    } else {
-                        m.reactions.push(ReactionChip {
-                            emoji: emoji.to_owned(),
-                            count: data.get("count").and_then(Value::as_u64).unwrap_or(1) as u32,
-                            reacted_by_self: false,
-                        });
-                    }
-                    m.reactions.retain(|r| r.count > 0);
+                        m.reactions.retain(|r| r.count > 0);
+                    });
                 }
             }
             "user_joined" => self.project_user_joined(data),
@@ -926,9 +1038,16 @@ impl ClientUiBridge {
                 let self_cid = self.app.client_id();
                 let target_cid = data.get("client_id").and_then(Value::as_str).unwrap_or("");
                 if !self_cid.is_empty() && target_cid == self_cid {
-                    if let Some(srv) = self.ui_state.active_server_mut() {
+                    let tab_id = if let Some(srv) = self.ui_state.active_server_mut() {
                         srv.voice_channel_id = 0;
                         srv.active_call = None;
+                        Some(srv.tab_id.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(tid) = tab_id {
+                        self.release_capture_lease_for_tab(&tid);
+                        self.record_committed_voice(&tid, 0, None);
                     }
                     self.sync_voice_controllers();
                     self.push_toast("Kicked", reason, ToastTone::Warn);
@@ -958,9 +1077,17 @@ impl ClientUiBridge {
         let Ok((own_pub, own_priv)) = id.x25519() else {
             return;
         };
+        let own_priv = Zeroizing::new(own_priv);
+        let Some(key_id) = obj
+            .get("key_id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return;
+        };
         let ck = ChannelKey {
             channel_id: obj.get("channel_id").and_then(Value::as_i64).unwrap_or(0),
-            key_id: obj.get("key_id").and_then(Value::as_u64).unwrap_or(0) as u32,
+            key_id,
             sealed_key: obj
                 .get("sealed_key")
                 .and_then(Value::as_str)
@@ -977,12 +1104,6 @@ impl ClientUiBridge {
     fn install_chat_key_bundle_event(&self, payload: &Value) {
         let obj = parse_json_payload(payload);
         let Some(cm) = self.app.cm_load() else {
-            return;
-        };
-        let Ok(id) = cm.identity() else {
-            return;
-        };
-        let Ok((own_pub, own_priv)) = id.x25519() else {
             return;
         };
         #[derive(Deserialize)]
@@ -1024,11 +1145,7 @@ impl ClientUiBridge {
             refused: raw.refused,
             truncated: false,
         };
-        for ck in &bundle.keys {
-            if let Some(key) = unseal_channel_key(ck, &own_pub, &own_priv) {
-                cm.scope_keys().put(bundle.channel_id, ck.key_id, *key);
-            }
-        }
+        cm.install_archival_keys(bundle.channel_id, &bundle.keys);
         cm.scope_keys()
             .mark_refused(bundle.channel_id, &bundle.refused);
     }
@@ -1247,6 +1364,7 @@ impl ClientUiBridge {
             });
         }
 
+        let prev_active_channel = srv.active_channel_id;
         if srv.active_channel_id == 0 {
             srv.active_channel_id = if self_voice_channel > 0 {
                 self_voice_channel
@@ -1254,9 +1372,11 @@ impl ClientUiBridge {
                 flat_channels.first().map_or(0, |c| c.id)
             };
         }
+        let active_channel_changed = srv.active_channel_id != prev_active_channel;
         srv.channels = flat_channels;
         srv.members = flat_members;
         srv.voice_channel_id = self_voice_channel;
+        let mut cleared_channel_call = false;
         if self_voice_channel > 0 {
             let ch_label = srv
                 .channels
@@ -1268,8 +1388,22 @@ impl ClientUiBridge {
             call.label = ch_label;
             call.mic_muted = self_muted;
             call.deafened = self_deafened;
+        } else if srv.active_call.as_ref().is_some_and(|c| !c.is_private_call) {
+            srv.active_call = None;
+            cleared_channel_call = true;
         }
-        self.ui_state.show_login = false;
+        let tab_id = srv.tab_id.clone();
+        let committed_call = srv.active_call.clone();
+        if cleared_channel_call {
+            self.release_capture_lease_for_tab(&tab_id);
+        }
+        self.record_committed_voice(&tab_id, self_voice_channel, committed_call);
+        if active_channel_changed {
+            self.refresh_active_server_messages();
+        }
+        if self.ui_state.login.rules_prompt.is_none() && self.ui_state.login.tofu_prompt.is_none() {
+            self.ui_state.show_login = false;
+        }
         self.sync_voice_controllers();
     }
 
@@ -1290,7 +1424,8 @@ impl ClientUiBridge {
             .get("previous_fingerprint")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .or_else(|| self.lookup_previous_fingerprint(&server_addr));
         self.ui_state.login.connecting = false;
         self.ui_state.login.tofu_prompt = Some(TofuPrompt {
             server_addr,
@@ -1319,7 +1454,13 @@ impl ClientUiBridge {
             .unwrap_or("")
             .to_owned();
         if accepted || text.is_empty() {
-            self.ui_state.login.rules_prompt = None;
+            let had_rules = self.ui_state.login.rules_prompt.take().is_some();
+            if had_rules
+                && !self.ui_state.servers.is_empty()
+                && self.ui_state.login.tofu_prompt.is_none()
+            {
+                self.ui_state.show_login = false;
+            }
             return;
         }
         let server_name = self
@@ -1334,6 +1475,7 @@ impl ClientUiBridge {
             rules_text: text.to_owned(),
             accepted_checked: false,
         });
+        self.ui_state.show_login = true;
     }
 
     fn project_chat_message(&mut self, payload: &Value, force_dm: bool) {
@@ -1358,20 +1500,30 @@ impl ClientUiBridge {
             })
             .unwrap_or(0);
         let enc = obj.get("enc").and_then(Value::as_bool).unwrap_or(false);
-        let key_id = obj.get("key_id").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let key_id_opt = obj
+            .get("key_id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let claims_e2e = obj.get("e2e").and_then(Value::as_bool).unwrap_or(false);
 
-        // Decrypt scope-encrypted channel/global messages using ConnManager::scope_keys().
-        let (text, e2ee_state) = if enc && !is_dm && key_id > 0 {
-            if let Some(cm) = self.app.cm_load()
+        // Only mark E2eeBadgeState::Encrypted when local cryptographic decryption
+        // actually succeeds. Never trust a server-supplied `e2e: true` flag and
+        // never render undecrypted ciphertext as message text.
+        let (text, e2ee_state) = if enc {
+            if !is_dm
+                && let Some(key_id) = key_id_opt.filter(|&k| k > 0)
+                && let Some(cm) = self.app.cm_load()
                 && let Some(key) = cm.scope_keys().get(channel_id, key_id)
-                && let Ok(plain) = open_scope(raw_text, &key)
             {
-                (plain, E2eeBadgeState::Encrypted)
+                match open_scope(raw_text, &key) {
+                    Ok(plain) => (plain, E2eeBadgeState::Encrypted),
+                    Err(_) => (DECRYPT_FAILED_TEXT.to_owned(), E2eeBadgeState::Warning),
+                }
             } else {
-                (raw_text.to_owned(), E2eeBadgeState::Warning)
+                (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
             }
-        } else if obj.get("e2e").and_then(Value::as_bool).unwrap_or(false) || is_dm {
-            (raw_text.to_owned(), E2eeBadgeState::Encrypted)
+        } else if claims_e2e {
+            (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
         } else {
             (raw_text.to_owned(), E2eeBadgeState::None)
         };
@@ -1419,21 +1571,15 @@ impl ClientUiBridge {
             ..Default::default()
         };
 
-        let srv = self.ensure_active_server_mut();
-        if !srv.messages.iter().any(|m| m.id == item.id) {
-            srv.messages.push(item);
-        }
-
-        if is_dm {
-            let peer_uid = if is_self {
-                obj.get("to_unique_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(author_uid)
-            } else {
-                author_uid
-            };
-            let dm_id = obj
-                .get("dm_id")
+        let peer_uid = if is_self {
+            obj.get("to_unique_id")
+                .and_then(Value::as_str)
+                .unwrap_or(author_uid)
+        } else {
+            author_uid
+        };
+        let dm_id_opt = is_dm.then(|| {
+            obj.get("dm_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(if !peer_uid.is_empty() {
@@ -1441,11 +1587,32 @@ impl ClientUiBridge {
                 } else {
                     author_name
                 })
-                .to_owned();
+                .to_owned()
+        });
+        let msg_scope = match &dm_id_opt {
+            Some(dm_id) => ChatScope::Dm(dm_id.clone()),
+            None => ChatScope::Channel(channel_id),
+        };
+
+        let (tab_id, view_matches) = {
+            let srv = self.ensure_active_server_mut();
+            let matches = current_view_scope(srv).as_ref() == Some(&msg_scope);
+            if matches && !srv.messages.iter().any(|m| m.id == item.id) {
+                srv.messages.push(item.clone());
+            }
+            (srv.tab_id.clone(), matches)
+        };
+        let cache = self.scoped_messages.entry((tab_id, msg_scope)).or_default();
+        if !cache.iter().any(|m| m.id == item.id) {
+            cache.push(item);
+        }
+
+        if let Some(dm_id) = dm_id_opt {
+            let srv = self.ensure_active_server_mut();
             if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
                 dm.last_preview = text.clone();
                 dm.last_timestamp = timestamp;
-                if !is_self {
+                if !is_self && !view_matches {
                     dm.unread_count = dm.unread_count.saturating_add(1);
                 }
             } else {
@@ -1455,13 +1622,15 @@ impl ClientUiBridge {
                     title: sanitize_display_text(author_name),
                     last_preview: text.clone(),
                     last_timestamp: timestamp,
-                    unread_count: u32::from(!is_self),
-                    e2ee_state: E2eeBadgeState::Encrypted,
+                    unread_count: u32::from(!is_self && !view_matches),
+                    e2ee_state,
                     ..Default::default()
                 });
             }
             if !is_self {
-                srv.unread_count = srv.unread_count.saturating_add(1);
+                if !view_matches {
+                    srv.unread_count = srv.unread_count.saturating_add(1);
+                }
                 self.ui_state.unread_notifications =
                     self.ui_state.unread_notifications.saturating_add(1);
                 let title = sanitize_display_text(author_name);
@@ -1470,7 +1639,8 @@ impl ClientUiBridge {
                 self.play_sound_cue("dm");
             }
         } else if !is_self {
-            if channel_id != 0 && channel_id != srv.active_channel_id {
+            let srv = self.ensure_active_server_mut();
+            if channel_id != 0 && !view_matches {
                 if let Some(ch) = srv.channels.iter_mut().find(|c| c.id == channel_id) {
                     ch.unread_count = ch.unread_count.saturating_add(1);
                 }
@@ -1484,28 +1654,46 @@ impl ClientUiBridge {
     fn project_channel_joined(&mut self, payload: &Value) {
         let obj = parse_json_payload(payload);
         let channel_id = obj.get("channel_id").and_then(Value::as_i64).unwrap_or(0);
-        let srv = self.ensure_active_server_mut();
-        if channel_id > 0 {
-            srv.active_channel_id = channel_id;
-            srv.voice_channel_id = channel_id;
-            let mut label = format!("Channel #{channel_id}");
-            for ch in &mut srv.channels {
-                ch.is_current_voice = ch.id == channel_id;
-                if ch.id == channel_id {
-                    label = ch.name.clone();
+        let (tab_id, committed_call, active_changed) = {
+            let srv = self.ensure_active_server_mut();
+            let prev_active = srv.active_channel_id;
+            if channel_id > 0 {
+                srv.active_channel_id = channel_id;
+                srv.voice_channel_id = channel_id;
+                let mut label = format!("Channel #{channel_id}");
+                for ch in &mut srv.channels {
+                    ch.is_current_voice = ch.id == channel_id;
+                    if ch.id == channel_id {
+                        label = ch.name.clone();
+                    }
+                }
+                let call = srv.active_call.get_or_insert_with(ActiveCallState::default);
+                call.label = label;
+            } else {
+                srv.voice_channel_id = 0;
+                srv.active_call = None;
+                for ch in &mut srv.channels {
+                    ch.is_current_voice = false;
                 }
             }
-            let call = srv.active_call.get_or_insert_with(ActiveCallState::default);
-            call.label = label;
-            self.play_sound_cue("own_channel_join");
-        } else {
-            srv.voice_channel_id = 0;
-            srv.active_call = None;
-            for ch in &mut srv.channels {
-                ch.is_current_voice = false;
-            }
-            self.play_sound_cue("own_channel_leave");
+            (
+                srv.tab_id.clone(),
+                srv.active_call.clone(),
+                srv.active_channel_id != prev_active,
+            )
+        };
+        if channel_id == 0 {
+            self.release_capture_lease_for_tab(&tab_id);
         }
+        self.record_committed_voice(&tab_id, channel_id, committed_call);
+        if active_changed {
+            self.refresh_active_server_messages();
+        }
+        self.play_sound_cue(if channel_id > 0 {
+            "own_channel_join"
+        } else {
+            "own_channel_leave"
+        });
         self.sync_voice_controllers();
     }
 
@@ -1581,7 +1769,7 @@ impl ClientUiBridge {
         let is_self =
             (!self_uid.is_empty() && uid == self_uid) || (!self_cid.is_empty() && uid == self_cid);
 
-        if let Some(srv) = self.ui_state.active_server_mut() {
+        let self_moved = if let Some(srv) = self.ui_state.active_server_mut() {
             if let Some(m) = srv.members.iter_mut().find(|m| m.unique_id == uid) {
                 m.voice_channel_id = channel_id;
             }
@@ -1603,7 +1791,18 @@ impl ClientUiBridge {
                 } else {
                     srv.active_call = None;
                 }
+                Some((srv.tab_id.clone(), srv.active_call.clone()))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some((tab_id, committed_call)) = self_moved {
+            if channel_id == 0 {
+                self.release_capture_lease_for_tab(&tab_id);
+            }
+            self.record_committed_voice(&tab_id, channel_id, committed_call);
         }
         self.play_sound_cue(if is_self {
             "own_channel_switch"
@@ -1750,8 +1949,8 @@ impl ClientUiBridge {
             .get("direction")
             .and_then(Value::as_str)
             .unwrap_or("upload");
-        if let Some(srv) = self.ui_state.active_server_mut() {
-            for msg in &mut srv.messages {
+        if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) {
+            let update_att = |msg: &mut ChatMessageItem| {
                 for att in &mut msg.attachments {
                     if att.id == id {
                         if direction == "download" {
@@ -1759,6 +1958,18 @@ impl ClientUiBridge {
                         } else {
                             att.upload_progress = pct;
                         }
+                    }
+                }
+            };
+            if let Some(srv) = self.ui_state.active_server_mut() {
+                for msg in &mut srv.messages {
+                    update_att(msg);
+                }
+            }
+            for ((tid, _), msgs) in &mut self.scoped_messages {
+                if tid == &tab_id {
+                    for msg in msgs {
+                        update_att(msg);
                     }
                 }
             }
@@ -1784,7 +1995,9 @@ impl ClientUiBridge {
             && let Some(srv) = self.ui_state.active_server_mut()
         {
             srv.center_mode = CenterViewMode::DirectMessages;
+            srv.composer_scope = ComposerScope::Direct;
             srv.active_dm_id = Some(activation.conversation.clone());
+            self.refresh_active_server_messages();
         }
         if activation.action == "reply" && !activation.reply.trim().is_empty() {
             self.dispatch_ui_action(UiAction::SendMessage {
@@ -1810,19 +2023,27 @@ impl ClientUiBridge {
                     let tab_id = srv.tab_id.clone();
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
-                    self.spawn_task(async move {
+                    if !self.spawn_task(async move {
                         let res = app
                             .reconnect_tab(&tab_id, String::new(), String::new())
                             .await;
                         if !res.error.is_empty() {
-                            let _ = tx.send(BridgeEvent::AsyncOutcome(
-                                BridgeAsyncOutcome::MutationNotice {
-                                    title: "Reconnect failed".to_owned(),
-                                    result: Err(res.error),
-                                },
-                            ));
+                            let _ = tx
+                                .send(BridgeEvent::AsyncOutcome(
+                                    BridgeAsyncOutcome::MutationNotice {
+                                        title: "Reconnect failed".to_owned(),
+                                        result: Err(res.error),
+                                    },
+                                ))
+                                .await;
                         }
-                    });
+                    }) {
+                        self.push_toast(
+                            "Reconnect failed",
+                            "Async runtime is unavailable.",
+                            ToastTone::Error,
+                        );
+                    }
                 }
             }
             "tray_mute" => self.dispatch_ui_action(UiAction::ToggleMicMute),
@@ -1843,7 +2064,11 @@ impl ClientUiBridge {
                     self.ui_state.login.error = None;
                     self.ui_state.login.error_category = None;
                     self.ui_state.login.tofu_prompt = None;
-                    self.ui_state.show_login = false;
+                    if self.ui_state.login.rules_prompt.is_none()
+                        && self.ui_state.login.tofu_prompt.is_none()
+                    {
+                        self.ui_state.show_login = false;
+                    }
                     self.pending_connect = None;
                     if !self
                         .ui_state
@@ -1866,10 +2091,13 @@ impl ClientUiBridge {
                     // Ensure the global chat scope key (0) is delivered after the
                     // tab is activated, closing the race where an unsolicited
                     // MSG_CHANNEL_KEY arrives before `App::activate` completes.
-                    if let Some(cm) = self.app.cm_load()
+                    if let Some(cm) = self
+                        .app
+                        .tab_cm_by_id(&result.tab_id)
+                        .or_else(|| self.app.cm_load())
                         && cm.scope_keys().current(0).is_none()
                     {
-                        self.spawn_task(async move {
+                        let _ = self.spawn_task(async move {
                             let snap = cm.session_snapshot();
                             if !snap.unique_id.is_empty()
                                 && let Ok(id) = cm.identity()
@@ -1894,16 +2122,18 @@ impl ClientUiBridge {
                         s.recents.truncate(10);
                     });
                 } else if let Some(fp) = extract_presented_fingerprint(&result.error) {
+                    let previous_fingerprint = self.lookup_previous_fingerprint(&addr);
                     self.ui_state.login.error = Some(result.error);
                     self.ui_state.login.tofu_prompt = Some(TofuPrompt {
                         server_addr: addr,
                         fingerprint: fp,
-                        previous_fingerprint: None,
+                        previous_fingerprint,
                         trust_status: TrustStatus::Mismatch,
                     });
                     self.ui_state.show_login = true;
                     self.play_sound_cue("connection_failed");
                 } else {
+                    self.pending_connect = None;
                     self.ui_state.login.error = Some(result.error.clone());
                     self.push_toast("Connection failed", &result.error, ToastTone::Error);
                     self.play_sound_cue("connection_failed");
@@ -1911,36 +2141,78 @@ impl ClientUiBridge {
             }
             BridgeAsyncOutcome::SendMessageFailed {
                 tab_id,
+                send_seq,
                 text,
+                reply_to,
                 error,
             } => {
-                let idx = self
+                let Some(srv) = self
                     .ui_state
                     .servers
-                    .iter()
-                    .position(|s| s.tab_id == tab_id)
-                    .unwrap_or(self.ui_state.active_server_idx);
-                if let Some(srv) = self.ui_state.servers.get_mut(idx) {
-                    srv.send_error = Some(error.clone());
-                    let reply_to = srv.last_submitted_draft.take().and_then(|(_, r)| r);
-                    srv.restore_failed_send(text, reply_to);
+                    .iter_mut()
+                    .find(|s| s.tab_id == tab_id)
+                else {
+                    return;
+                };
+                srv.send_error = Some(error.clone());
+                if self.latest_send_seq_by_tab.get(&tab_id) == Some(&send_seq) {
+                    srv.last_submitted_draft = None;
                 }
+                srv.restore_failed_send(text, reply_to);
                 self.push_toast("Message not sent", &error, ToastTone::Error);
                 self.play_sound_cue("server_error");
             }
-            BridgeAsyncOutcome::SendMessageSucceeded { tab_id } => {
-                let idx = self
+            BridgeAsyncOutcome::SendMessageSucceeded { tab_id, send_seq } => {
+                let Some(srv) = self
                     .ui_state
                     .servers
-                    .iter()
-                    .position(|s| s.tab_id == tab_id)
-                    .unwrap_or(self.ui_state.active_server_idx);
-                if let Some(srv) = self.ui_state.servers.get_mut(idx) {
+                    .iter_mut()
+                    .find(|s| s.tab_id == tab_id)
+                else {
+                    return;
+                };
+                if self.latest_send_seq_by_tab.get(&tab_id) == Some(&send_seq) {
                     srv.send_error = None;
                     srv.last_submitted_draft = None;
                 }
             }
-            BridgeAsyncOutcome::JoinVoiceFailed { channel_id, error } => {
+            BridgeAsyncOutcome::JoinVoiceSucceeded {
+                tab_id,
+                channel_id,
+                voice_seq,
+            } => {
+                if self.voice_seq_by_tab.get(&tab_id) == Some(&voice_seq)
+                    && let Some(srv) = self.ui_state.servers.iter().find(|s| s.tab_id == tab_id)
+                {
+                    self.committed_voice
+                        .insert(tab_id, (channel_id, srv.active_call.clone()));
+                }
+            }
+            BridgeAsyncOutcome::JoinVoiceFailed {
+                tab_id,
+                channel_id,
+                prev_voice_channel_id,
+                prev_active_call,
+                voice_seq,
+                error,
+            } => {
+                if self.voice_seq_by_tab.get(&tab_id) == Some(&voice_seq)
+                    && let Some(srv) = self
+                        .ui_state
+                        .servers
+                        .iter_mut()
+                        .find(|s| s.tab_id == tab_id)
+                {
+                    srv.voice_channel_id = prev_voice_channel_id;
+                    srv.active_call = prev_active_call.clone();
+                    for ch in &mut srv.channels {
+                        ch.is_current_voice =
+                            prev_voice_channel_id > 0 && ch.id == prev_voice_channel_id;
+                    }
+                    self.committed_voice
+                        .insert(tab_id, (prev_voice_channel_id, prev_active_call));
+                    self.sync_voice_controllers();
+                }
                 self.push_toast(
                     &format!("Cannot join channel #{channel_id}"),
                     &error,
@@ -1951,6 +2223,11 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::RulesAcceptResult { result } => match result {
                 Ok(()) => {
                     self.ui_state.login.rules_prompt = None;
+                    if !self.ui_state.servers.is_empty()
+                        && self.ui_state.login.tofu_prompt.is_none()
+                    {
+                        self.ui_state.show_login = false;
+                    }
                     self.push_toast("Server rules", "Accepted server rules.", ToastTone::Success);
                 }
                 Err(err) => {
@@ -1971,22 +2248,62 @@ impl ClientUiBridge {
                 Ok(info) if info.available => {
                     self.ui_state.updater.visible = true;
                     self.ui_state.updater.phase = UpdaterPhase::Available;
-                    self.ui_state.updater.target_version = info.version;
+                    self.ui_state.updater.target_version = info.version.clone();
                     self.ui_state.updater.total_bytes =
                         u64::try_from(info.size.max(0)).unwrap_or(0);
                     self.ui_state.updater.error_message = None;
+                    self.last_update_info = Some(info);
                 }
                 Ok(_) => {
+                    self.last_update_info = None;
                     self.ui_state.updater.phase = UpdaterPhase::Idle;
                     self.ui_state.updater.error_message = None;
                     self.push_toast("Updates", "noXa is up to date.", ToastTone::Info);
                 }
                 Err(err) => {
+                    self.last_update_info = None;
                     self.ui_state.updater.phase = UpdaterPhase::Error;
                     self.ui_state.updater.error_message = Some(err.clone());
                     self.push_toast("Update check failed", &err, ToastTone::Error);
                 }
             },
+            BridgeAsyncOutcome::UpdateDownloadProgress {
+                downloaded,
+                total,
+                speed_bps,
+                phase,
+            } => {
+                self.ui_state.updater.phase = phase;
+                self.ui_state.updater.downloaded_bytes = downloaded;
+                if total > 0 {
+                    self.ui_state.updater.total_bytes = total;
+                    self.ui_state.updater.progress_pct =
+                        ((downloaded as f64) / (total as f64)).clamp(0.0, 1.0) as f32;
+                }
+                self.ui_state.updater.speed_bps = speed_bps;
+            }
+            BridgeAsyncOutcome::UpdateDownloadCompleted { result } => match result {
+                Ok(()) => {
+                    self.ui_state.updater.phase = UpdaterPhase::ReadyToRestart;
+                    self.ui_state.updater.progress_pct = 1.0;
+                    self.ui_state.updater.error_message = None;
+                    self.push_toast(
+                        "Update ready",
+                        "Verified update staged; restart to apply.",
+                        ToastTone::Success,
+                    );
+                }
+                Err(err) => {
+                    self.ui_state.updater.phase = UpdaterPhase::Error;
+                    self.ui_state.updater.error_message = Some(err.clone());
+                    self.push_toast("Update download failed", &err, ToastTone::Error);
+                }
+            },
+            BridgeAsyncOutcome::UpdateApplyFailed { error } => {
+                self.ui_state.updater.phase = UpdaterPhase::Error;
+                self.ui_state.updater.error_message = Some(error.clone());
+                self.push_toast("Update restart failed", &error, ToastTone::Error);
+            }
             BridgeAsyncOutcome::BenchmarkCompleted { summary } => {
                 self.push_toast("Connection benchmark", &summary, ToastTone::Info);
             }
@@ -1995,9 +2312,21 @@ impl ClientUiBridge {
 
     // --- Action Dispatch (`UiAction` -> `App` / controllers / host) ----------
 
-    /// Exhaustively dispatches every `noxa_ui::UiAction` variant to `App`,
-    /// desktop controllers, `UpdaterEngine`, and `DesktopWindowHost`.
+    /// Exhaustively dispatches every `noxa_ui::UiAction` variant from external
+    /// callers (hotkeys, tray menu, tests) where local UI toggle booleans have
+    /// not yet been flipped by `NoxaUiShell::render_ui`.
     pub fn dispatch_ui_action(&mut self, action: UiAction) {
+        self.dispatch_action_inner(action, false);
+    }
+
+    /// Exhaustively dispatches a `noxa_ui::UiAction` emitted by
+    /// `NoxaUiShell::render_ui`, where optimistic toggle booleans on `UiState`
+    /// were already flipped during rendering.
+    pub fn dispatch_rendered_ui_action(&mut self, action: UiAction) {
+        self.dispatch_action_inner(action, true);
+    }
+
+    fn dispatch_action_inner(&mut self, action: UiAction, already_toggled: bool) {
         match action {
             // Window chrome (ADR-001)
             UiAction::WindowMinimize => {
@@ -2024,6 +2353,10 @@ impl ClientUiBridge {
                     srv.unread_count = 0;
                     srv.has_mention = false;
                     self.ui_state.active_server_idx = idx;
+                    self.pending_connect = None;
+                    self.ui_state.login.password.zeroize();
+                    self.ui_state.login.tofu_prompt = None;
+                    self.ui_state.login.rules_prompt = None;
                     self.ui_state.show_login = false;
                     self.app.set_active_tab(&tab_id);
                     self.sync_unread_tray();
@@ -2031,18 +2364,10 @@ impl ClientUiBridge {
                 }
             }
             UiAction::CloseServerTab(idx) => {
-                if idx < self.ui_state.servers.len() {
-                    let removed = self.ui_state.servers.remove(idx);
-                    if self.ui_state.servers.is_empty() {
-                        self.ui_state.active_server_idx = 0;
-                        self.ui_state.show_login = true;
-                        self.tray.set_connected(false);
-                    } else if self.ui_state.active_server_idx >= self.ui_state.servers.len() {
-                        self.ui_state.active_server_idx = self.ui_state.servers.len() - 1;
-                    }
+                if let Some(removed) = self.remove_server_tab(idx) {
                     let app = Arc::clone(&self.app);
                     let tab_id = removed.tab_id;
-                    self.spawn_task(async move {
+                    let _ = self.spawn_task(async move {
                         app.disconnect_tab(&tab_id).await;
                     });
                     self.sync_unread_tray();
@@ -2050,6 +2375,8 @@ impl ClientUiBridge {
                 }
             }
             UiAction::OpenAddServer => {
+                self.pending_connect = None;
+                self.ui_state.login.password.zeroize();
                 self.ui_state.show_login = true;
                 self.ui_state.login.error = None;
                 self.ui_state.login.tofu_prompt = None;
@@ -2098,8 +2425,8 @@ impl ClientUiBridge {
                 remember_password: _,
                 guest_mode,
             } => {
-                // Wipe raw password from LoginFormState immediately after submission.
-                self.ui_state.login.password.clear();
+                // Zeroize raw password from LoginFormState immediately after submission.
+                self.ui_state.login.password.zeroize();
                 self.start_connect(
                     addr,
                     nickname,
@@ -2110,6 +2437,8 @@ impl ClientUiBridge {
             }
             UiAction::SelectBookmark(idx) => {
                 if let Some(bm) = self.ui_state.login.bookmarks.get(idx).cloned() {
+                    self.pending_connect = None;
+                    self.ui_state.login.password.zeroize();
                     self.ui_state.login.addr = bm.addr;
                     if !bm.nickname.is_empty() {
                         self.ui_state.login.nickname = bm.nickname;
@@ -2119,6 +2448,8 @@ impl ClientUiBridge {
             }
             UiAction::SelectRecentServer(idx) => {
                 if let Some(rec) = self.ui_state.login.recents.get(idx).cloned() {
+                    self.pending_connect = None;
+                    self.ui_state.login.password.zeroize();
                     self.ui_state.login.addr = rec.addr;
                     if !rec.nickname.is_empty() {
                         self.ui_state.login.nickname = rec.nickname;
@@ -2127,6 +2458,8 @@ impl ClientUiBridge {
                 }
             }
             UiAction::TriggerPasskeyAuth => {
+                self.pending_connect = None;
+                self.ui_state.login.password.zeroize();
                 self.ui_state.login.passkey_prompt =
                     Some("Waiting for passkey / security key verification...".to_owned());
             }
@@ -2146,7 +2479,9 @@ impl ClientUiBridge {
                             &format!("Pinned TLS fingerprint for {server_addr}"),
                             ToastTone::Success,
                         );
-                        if let Some(pending) = self.pending_connect.take() {
+                        if let Some(pending) = self.pending_connect.take()
+                            && pending.addr == server_addr
+                        {
                             self.start_connect(
                                 pending.addr,
                                 pending.nickname,
@@ -2157,6 +2492,7 @@ impl ClientUiBridge {
                         }
                     }
                     Err(err) => {
+                        self.pending_connect = None;
                         self.ui_state.login.error = Some(err.clone());
                         self.push_toast("Trust failed", &err, ToastTone::Error);
                     }
@@ -2164,6 +2500,7 @@ impl ClientUiBridge {
             }
             UiAction::TofuReject { server_addr } => {
                 self.pending_connect = None;
+                self.ui_state.login.password.zeroize();
                 self.ui_state.login.tofu_prompt = None;
                 self.ui_state.login.connecting = false;
                 self.ui_state.login.error = Some(format!(
@@ -2173,24 +2510,57 @@ impl ClientUiBridge {
             UiAction::AcceptServerRules { version } => {
                 let app = Arc::clone(&self.app);
                 let tx = self.event_tx.clone();
+                let tab_id = self
+                    .ui_state
+                    .active_server()
+                    .map(|s| s.tab_id.clone())
+                    .unwrap_or_default();
                 if self.app.connected() {
-                    self.spawn_task(async move {
-                        let result = app.accept_server_rules(&version).await;
-                        let _ = tx.send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::RulesAcceptResult { result },
-                        ));
-                    });
+                    if !self.spawn_task(async move {
+                        let result = if !tab_id.is_empty() {
+                            app.accept_server_rules_for_tab(&tab_id, &version).await
+                        } else {
+                            app.accept_server_rules(&version).await
+                        };
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::RulesAcceptResult { result },
+                            ))
+                            .await;
+                    }) {
+                        self.push_toast(
+                            "Server rules",
+                            "Cannot accept rules: async runtime is unavailable.",
+                            ToastTone::Error,
+                        );
+                    }
                 } else {
                     // Offline/unit-test state transition clears prompt locally.
                     self.ui_state.login.rules_prompt = None;
+                    if !self.ui_state.servers.is_empty()
+                        && self.ui_state.login.tofu_prompt.is_none()
+                    {
+                        self.ui_state.show_login = false;
+                    }
                 }
             }
             UiAction::DeclineServerRules => {
+                self.pending_connect = None;
+                self.ui_state.login.password.zeroize();
                 self.ui_state.login.rules_prompt = None;
                 self.ui_state.show_login = true;
+                let tab_id = self
+                    .ui_state
+                    .active_server()
+                    .map(|s| s.tab_id.clone())
+                    .unwrap_or_default();
                 let app = Arc::clone(&self.app);
-                self.spawn_task(async move {
-                    app.disconnect().await;
+                let _ = self.spawn_task(async move {
+                    if !tab_id.is_empty() {
+                        app.disconnect_tab(&tab_id).await;
+                    } else {
+                        app.disconnect().await;
+                    }
                 });
             }
 
@@ -2206,10 +2576,36 @@ impl ClientUiBridge {
                         ch.mention_count = 0;
                     }
                 }
+                self.refresh_active_server_messages();
                 self.sync_unread_tray();
             }
             UiAction::JoinVoiceChannel(channel_id) => {
-                if let Some(srv) = self.ui_state.active_server_mut() {
+                let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
+                    return;
+                };
+                let (prev_voice_channel_id, prev_active_call) = self
+                    .committed_voice
+                    .get(&tab_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if already_toggled {
+                            (
+                                0,
+                                self.ui_state
+                                    .active_server()
+                                    .and_then(|s| s.active_call.clone()),
+                            )
+                        } else {
+                            self.ui_state
+                                .active_server()
+                                .map(|s| (s.voice_channel_id, s.active_call.clone()))
+                                .unwrap_or((0, None))
+                        }
+                    });
+                let voice_seq = self.next_voice_seq.fetch_add(1, Ordering::Relaxed);
+                self.voice_seq_by_tab.insert(tab_id.clone(), voice_seq);
+
+                let new_call = if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.voice_channel_id = channel_id;
                     let mut label = format!("Channel #{channel_id}");
                     for ch in &mut srv.channels {
@@ -2221,24 +2617,77 @@ impl ClientUiBridge {
                     if channel_id > 0 {
                         let call = srv.active_call.get_or_insert_with(ActiveCallState::default);
                         call.label = label;
+                    } else {
+                        srv.active_call = None;
                     }
-                }
+                    srv.active_call.clone()
+                } else {
+                    None
+                };
                 self.sync_voice_controllers();
                 self.play_sound_cue("own_channel_join");
                 if self.app.connected() {
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
-                    self.spawn_task(async move {
-                        if let Err(error) = app.join_channel(channel_id).await {
-                            let _ = tx.send(BridgeEvent::AsyncOutcome(
-                                BridgeAsyncOutcome::JoinVoiceFailed { channel_id, error },
-                            ));
+                    let tid = tab_id.clone();
+                    let prev_call_for_task = prev_active_call.clone();
+                    if !self.spawn_task(async move {
+                        let res = if !tid.is_empty() {
+                            app.join_channel_for_tab(&tid, channel_id).await
+                        } else {
+                            app.join_channel(channel_id).await
+                        };
+                        match res {
+                            Ok(()) => {
+                                let _ = tx
+                                    .send(BridgeEvent::AsyncOutcome(
+                                        BridgeAsyncOutcome::JoinVoiceSucceeded {
+                                            tab_id: tid,
+                                            channel_id,
+                                            voice_seq,
+                                        },
+                                    ))
+                                    .await;
+                            }
+                            Err(error) => {
+                                let _ = tx
+                                    .send(BridgeEvent::AsyncOutcome(
+                                        BridgeAsyncOutcome::JoinVoiceFailed {
+                                            tab_id: tid,
+                                            channel_id,
+                                            prev_voice_channel_id,
+                                            prev_active_call: prev_call_for_task,
+                                            voice_seq,
+                                            error,
+                                        },
+                                    ))
+                                    .await;
+                            }
                         }
-                    });
+                    }) {
+                        // Roll back immediately when no Tokio runtime is available.
+                        if let Some(srv) = self.ui_state.active_server_mut() {
+                            srv.voice_channel_id = prev_voice_channel_id;
+                            srv.active_call = prev_active_call;
+                            for ch in &mut srv.channels {
+                                ch.is_current_voice =
+                                    prev_voice_channel_id > 0 && ch.id == prev_voice_channel_id;
+                            }
+                        }
+                        self.sync_voice_controllers();
+                        self.push_toast(
+                            &format!("Cannot join channel #{channel_id}"),
+                            "Async runtime is unavailable.",
+                            ToastTone::Error,
+                        );
+                    }
+                } else {
+                    self.committed_voice.insert(tab_id, (channel_id, new_call));
                 }
             }
             UiAction::ToggleChannelCollapse(channel_id) => {
-                if let Some(srv) = self.ui_state.active_server_mut()
+                if !already_toggled
+                    && let Some(srv) = self.ui_state.active_server_mut()
                     && let Some(ch) = srv.channels.iter_mut().find(|c| c.id == channel_id)
                 {
                     ch.collapsed = !ch.collapsed;
@@ -2258,6 +2707,7 @@ impl ClientUiBridge {
                         srv.active_dm_id = Some(first.id.clone());
                     }
                 }
+                self.refresh_active_server_messages();
             }
             UiAction::SelectDmConversation(dm_id) => {
                 if let Some(srv) = self.ui_state.active_server_mut() {
@@ -2269,6 +2719,7 @@ impl ClientUiBridge {
                         dm.unread_count = 0;
                     }
                 }
+                self.refresh_active_server_messages();
                 self.toasts.clear(&dm_id);
                 self.sync_unread_tray();
             }
@@ -2278,7 +2729,7 @@ impl ClientUiBridge {
                 };
             }
             UiAction::ToggleDetailsPanel => {
-                if let Some(srv) = self.ui_state.active_server_mut() {
+                if !already_toggled && let Some(srv) = self.ui_state.active_server_mut() {
                     srv.details_open = !srv.details_open;
                 }
             }
@@ -2286,27 +2737,46 @@ impl ClientUiBridge {
             // Voice & Stage controls
             UiAction::ToggleMicMute => {
                 let mut now_muted = false;
+                let mut now_deafened = false;
+                let mut tab_id = String::new();
                 if let Some(srv) = self.ui_state.active_server_mut() {
+                    tab_id = srv.tab_id.clone();
+                    let existed = srv.active_call.is_some();
                     let call = srv.active_call.get_or_insert_with(ActiveCallState::default);
-                    call.mic_muted = !call.mic_muted;
+                    if !already_toggled || !existed {
+                        call.mic_muted = !call.mic_muted;
+                    }
                     now_muted = call.mic_muted;
+                    now_deafened = call.deafened;
                     if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
                         me.muted = now_muted;
                     }
                 }
                 self.app.set_muted(now_muted);
+                if let Some(cm) = self.tab_or_active_cm(&tab_id) {
+                    let _ = self.spawn_task(async move {
+                        let _ = set_audio_state(&cm, now_muted, now_deafened).await;
+                    });
+                }
                 self.sync_voice_controllers();
                 self.play_sound_cue(if now_muted { "mute_on" } else { "mute_off" });
             }
             UiAction::ToggleDeafen => {
                 let mut now_deafened = false;
+                let mut now_muted = false;
+                let mut tab_id = String::new();
                 if let Some(srv) = self.ui_state.active_server_mut() {
+                    tab_id = srv.tab_id.clone();
+                    let existed = srv.active_call.is_some();
                     let call = srv.active_call.get_or_insert_with(ActiveCallState::default);
-                    call.deafened = !call.deafened;
+                    if !already_toggled || !existed {
+                        call.deafened = !call.deafened;
+                    }
                     now_deafened = call.deafened;
                     if now_deafened {
                         call.mic_muted = true;
                     }
+                    now_muted = call.mic_muted;
                     if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
                         me.deafened = now_deafened;
                         if now_deafened {
@@ -2316,9 +2786,17 @@ impl ClientUiBridge {
                 }
                 if now_deafened {
                     self.app.set_muted(true);
+                    // Stop any in-progress local audio cues immediately when deafened.
+                    // shortcut: headless host has no native WebRTC audio output device, wire receive-track playback mute when native audio output backend is attached
+                    self.audio_playback.stop_all();
+                }
+                if let Some(cm) = self.tab_or_active_cm(&tab_id) {
+                    let _ = self.spawn_task(async move {
+                        let _ = set_audio_state(&cm, now_muted, now_deafened).await;
+                    });
                 }
                 self.sync_voice_controllers();
-                self.play_sound_cue(if now_deafened {
+                self.play_sound_cue_force(if now_deafened {
                     "deafen_on"
                 } else {
                     "deafen_off"
@@ -2338,7 +2816,8 @@ impl ClientUiBridge {
                 self.play_sound_cue(if active { "ptt_start" } else { "ptt_stop" });
             }
             UiAction::ToggleCamera => {
-                if let Some(srv) = self.ui_state.active_server_mut()
+                if !already_toggled
+                    && let Some(srv) = self.ui_state.active_server_mut()
                     && let Some(call) = srv.active_call.as_mut()
                 {
                     call.camera_on = !call.camera_on;
@@ -2346,49 +2825,53 @@ impl ClientUiBridge {
             }
             UiAction::ToggleScreenShare => {
                 let mut now_sharing = false;
+                let mut tab_id = String::new();
                 if let Some(srv) = self.ui_state.active_server_mut()
                     && let Some(call) = srv.active_call.as_mut()
                 {
-                    call.screen_sharing = !call.screen_sharing;
+                    tab_id = srv.tab_id.clone();
+                    if !already_toggled {
+                        call.screen_sharing = !call.screen_sharing;
+                    }
                     now_sharing = call.screen_sharing;
                 }
                 if now_sharing {
                     if self.active_capture_lease.is_none()
                         && let Ok(lease) = self.display_power.acquire()
                     {
-                        self.active_capture_lease = Some(lease);
+                        self.active_capture_lease = Some((tab_id.clone(), lease));
                     }
-                } else if let Some(lease) = self.active_capture_lease.take() {
-                    let _ = self.display_power.release(&lease);
+                } else {
+                    self.release_capture_lease_for_tab(&tab_id);
                 }
-                if self.app.connected() {
-                    let app = Arc::clone(&self.app);
-                    self.spawn_task(async move {
-                        let _ = app.set_screen_share(now_sharing).await;
+                if let Some(cm) = self.tab_or_active_cm(&tab_id) {
+                    let _ = self.spawn_task(async move {
+                        let _ = set_screen_share(&cm, now_sharing).await;
                     });
                 }
             }
             UiAction::ToggleLowBandwidth => {
                 let mut low = false;
+                let mut tab_id = String::new();
                 if let Some(srv) = self.ui_state.active_server_mut()
                     && let Some(call) = srv.active_call.as_mut()
                 {
-                    call.low_bandwidth = !call.low_bandwidth;
+                    tab_id = srv.tab_id.clone();
+                    if !already_toggled {
+                        call.low_bandwidth = !call.low_bandwidth;
+                    }
                     low = call.low_bandwidth;
                 }
-                if self.app.connected() {
-                    let app = Arc::clone(&self.app);
+                if let Some(cm) = self.tab_or_active_cm(&tab_id) {
                     let q = if low { "low" } else { "auto" };
-                    self.spawn_task(async move {
-                        let _ = app.set_video_quality(q).await;
+                    let _ = self.spawn_task(async move {
+                        let _ = set_video_quality(&cm, q).await;
                     });
                 }
             }
             UiAction::DisconnectVoice => {
-                if let Some(lease) = self.active_capture_lease.take() {
-                    let _ = self.display_power.release(&lease);
-                }
-                if let Some(srv) = self.ui_state.active_server_mut() {
+                let tab_id = if let Some(srv) = self.ui_state.active_server_mut() {
+                    let tid = srv.tab_id.clone();
                     srv.voice_channel_id = 0;
                     srv.active_call = None;
                     for ch in &mut srv.channels {
@@ -2398,13 +2881,25 @@ impl ClientUiBridge {
                         me.voice_channel_id = 0;
                         me.speaking = false;
                     }
+                    Some(tid)
+                } else {
+                    None
+                };
+                if let Some(ref tid) = tab_id {
+                    self.release_capture_lease_for_tab(tid);
+                    self.record_committed_voice(tid, 0, None);
                 }
                 self.sync_voice_controllers();
                 self.play_sound_cue("own_channel_leave");
                 if self.app.connected() {
                     let app = Arc::clone(&self.app);
-                    self.spawn_task(async move {
-                        let _ = app.join_channel(0).await;
+                    let tid = tab_id.unwrap_or_default();
+                    let _ = self.spawn_task(async move {
+                        if !tid.is_empty() {
+                            let _ = app.join_channel_for_tab(&tid, 0).await;
+                        } else {
+                            let _ = app.join_channel(0).await;
+                        }
                     });
                 }
             }
@@ -2439,7 +2934,7 @@ impl ClientUiBridge {
                 }
             }
             UiAction::ToggleStageFullscreen => {
-                if let Some(srv) = self.ui_state.active_server_mut() {
+                if !already_toggled && let Some(srv) = self.ui_state.active_server_mut() {
                     srv.stage_fullscreen = !srv.stage_fullscreen;
                 }
             }
@@ -2451,21 +2946,22 @@ impl ClientUiBridge {
                 }
             }
             UiAction::SetVideoTileQuality { tile_id, quality } => {
-                if let Some(srv) = self.ui_state.active_server_mut()
-                    && let Some(tile) = srv.video_tiles.iter_mut().find(|t| t.id == tile_id)
-                {
-                    tile.quality = quality;
+                let mut tab_id = String::new();
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    tab_id = srv.tab_id.clone();
+                    if let Some(tile) = srv.video_tiles.iter_mut().find(|t| t.id == tile_id) {
+                        tile.quality = quality;
+                    }
                 }
-                if self.app.connected() {
+                if let Some(cm) = self.tab_or_active_cm(&tab_id) {
                     let q = match quality {
                         StreamQuality::Auto => "auto",
                         StreamQuality::High1080p60 => "high",
                         StreamQuality::Medium720p60 => "medium",
                         StreamQuality::Low480p30 | StreamQuality::LowBandwidth => "low",
                     };
-                    let app = Arc::clone(&self.app);
-                    self.spawn_task(async move {
-                        let _ = app.set_video_quality(q).await;
+                    let _ = self.spawn_task(async move {
+                        let _ = set_video_quality(&cm, q).await;
                     });
                 }
             }
@@ -2501,11 +2997,41 @@ impl ClientUiBridge {
                 if trimmed.is_empty() {
                     return;
                 }
-                let tab_id = self
-                    .ui_state
-                    .active_server()
-                    .map(|s| s.tab_id.clone())
-                    .unwrap_or_default();
+                let mut scope_changed = false;
+                let (tab_id, reply_preview) = if let Some(srv) = self.ui_state.active_server_mut() {
+                    if scope == ComposerScope::Server && srv.composer_scope != ComposerScope::Server
+                    {
+                        srv.composer_scope = ComposerScope::Server;
+                        scope_changed = true;
+                    }
+                    let taken_reply =
+                        srv.last_submitted_draft
+                            .take()
+                            .and_then(|(_, r)| r)
+                            .or_else(|| {
+                                reply_to_id.and_then(|rid| {
+                                    srv.messages.iter().find(|m| m.id == rid).map(|m| {
+                                        ReplyPreview {
+                                            message_id: m.id,
+                                            author_name: m.author_name.clone(),
+                                            excerpt: m.text.chars().take(120).collect(),
+                                        }
+                                    })
+                                })
+                            });
+                    (srv.tab_id.clone(), taken_reply)
+                } else {
+                    (String::new(), None)
+                };
+                if scope_changed {
+                    self.refresh_active_server_messages();
+                }
+
+                let send_seq = self.next_send_seq.fetch_add(1, Ordering::Relaxed);
+                if !tab_id.is_empty() {
+                    self.latest_send_seq_by_tab.insert(tab_id.clone(), send_seq);
+                }
+
                 let (wire_scope, target) = match scope {
                     ComposerScope::Server => ("global", String::new()),
                     ComposerScope::Direct => {
@@ -2546,27 +3072,60 @@ impl ClientUiBridge {
                 let body = text.clone();
                 let reply_i64 = reply_to_id.and_then(|v| i64::try_from(v).ok()).unwrap_or(0);
                 let scope_str = wire_scope.to_owned();
-                self.spawn_task(async move {
-                    let res = app
-                        .send_chat_reply(&scope_str, &target, &body, reply_i64)
-                        .await;
+                let tab_for_task = tab_id.clone();
+                let reply_for_task = reply_preview.clone();
+                if !self.spawn_task(async move {
+                    let res = if !tab_for_task.is_empty() {
+                        app.send_chat_reply_for_tab(
+                            &tab_for_task,
+                            &scope_str,
+                            &target,
+                            &body,
+                            reply_i64,
+                        )
+                        .await
+                    } else {
+                        app.send_chat_reply(&scope_str, &target, &body, reply_i64)
+                            .await
+                    };
                     match res {
                         Ok(()) => {
-                            let _ = tx.send(BridgeEvent::AsyncOutcome(
-                                BridgeAsyncOutcome::SendMessageSucceeded { tab_id },
-                            ));
+                            let _ = tx
+                                .send(BridgeEvent::AsyncOutcome(
+                                    BridgeAsyncOutcome::SendMessageSucceeded {
+                                        tab_id: tab_for_task,
+                                        send_seq,
+                                    },
+                                ))
+                                .await;
                         }
                         Err(error) => {
-                            let _ = tx.send(BridgeEvent::AsyncOutcome(
-                                BridgeAsyncOutcome::SendMessageFailed {
-                                    tab_id,
-                                    text: body,
-                                    error,
-                                },
-                            ));
+                            let _ = tx
+                                .send(BridgeEvent::AsyncOutcome(
+                                    BridgeAsyncOutcome::SendMessageFailed {
+                                        tab_id: tab_for_task,
+                                        send_seq,
+                                        text: body,
+                                        reply_to: reply_for_task,
+                                        error,
+                                    },
+                                ))
+                                .await;
                         }
                     }
-                });
+                }) {
+                    let err = "Cannot send message: async runtime is unavailable.".to_owned();
+                    if let Some(srv) = self
+                        .ui_state
+                        .servers
+                        .iter_mut()
+                        .find(|s| s.tab_id == tab_id)
+                    {
+                        srv.send_error = Some(err.clone());
+                        srv.restore_failed_send(text, reply_preview);
+                    }
+                    self.push_toast("Message not sent", &err, ToastTone::Error);
+                }
             }
             UiAction::CopyMessageText(msg_id) => {
                 if let Some(srv) = self.ui_state.active_server()
@@ -2579,7 +3138,7 @@ impl ClientUiBridge {
                 if let Some(srv) = self.ui_state.active_server_mut()
                     && let Some(msg) = srv.messages.iter().find(|m| m.id == msg_id).cloned()
                 {
-                    srv.reply_to = Some(noxa_ui::ReplyPreview {
+                    srv.reply_to = Some(ReplyPreview {
                         message_id: msg.id,
                         author_name: msg.author_name,
                         excerpt: msg.text.chars().take(120).collect(),
@@ -2587,32 +3146,41 @@ impl ClientUiBridge {
                 }
             }
             UiAction::ToggleReaction { message_id, emoji } => {
-                if let Some(srv) = self.ui_state.active_server_mut()
-                    && let Some(msg) = srv.messages.iter_mut().find(|m| m.id == message_id)
-                {
-                    if let Some(chip) = msg.reactions.iter_mut().find(|r| r.emoji == emoji) {
-                        if chip.reacted_by_self {
-                            chip.reacted_by_self = false;
-                            chip.count = chip.count.saturating_sub(1);
+                let tab_id = self
+                    .ui_state
+                    .active_server()
+                    .map(|s| s.tab_id.clone())
+                    .unwrap_or_default();
+                if !tab_id.is_empty() {
+                    self.mutate_tab_message(&tab_id, message_id, |msg| {
+                        if let Some(chip) = msg.reactions.iter_mut().find(|r| r.emoji == emoji) {
+                            if chip.reacted_by_self {
+                                chip.reacted_by_self = false;
+                                chip.count = chip.count.saturating_sub(1);
+                            } else {
+                                chip.reacted_by_self = true;
+                                chip.count = chip.count.saturating_add(1);
+                            }
                         } else {
-                            chip.reacted_by_self = true;
-                            chip.count = chip.count.saturating_add(1);
+                            msg.reactions.push(ReactionChip {
+                                emoji: emoji.clone(),
+                                count: 1,
+                                reacted_by_self: true,
+                            });
                         }
-                    } else {
-                        msg.reactions.push(ReactionChip {
-                            emoji: emoji.clone(),
-                            count: 1,
-                            reacted_by_self: true,
-                        });
-                    }
-                    msg.reactions.retain(|r| r.count > 0);
+                        msg.reactions.retain(|r| r.count > 0);
+                    });
                 }
                 if self.app.connected()
                     && let Ok(id_i64) = i64::try_from(message_id)
                 {
                     let app = Arc::clone(&self.app);
-                    self.spawn_task(async move {
-                        let _ = app.chat_react(id_i64, &emoji).await;
+                    let _ = self.spawn_task(async move {
+                        if !tab_id.is_empty() {
+                            let _ = app.chat_react_for_tab(&tab_id, id_i64, &emoji).await;
+                        } else {
+                            let _ = app.chat_react(id_i64, &emoji).await;
+                        }
                     });
                 }
             }
@@ -2625,28 +3193,37 @@ impl ClientUiBridge {
             }
             UiAction::TogglePinMessage(msg_id) => {
                 let mut now_pinned = true;
-                let mut channel_id = 0i64;
-                if let Some(srv) = self.ui_state.active_server_mut() {
-                    channel_id = srv.active_channel_id;
-                    if let Some(msg) = srv.messages.iter_mut().find(|m| m.id == msg_id) {
+                let (tab_id, channel_id) = self
+                    .ui_state
+                    .active_server()
+                    .map(|s| (s.tab_id.clone(), s.active_channel_id))
+                    .unwrap_or_default();
+                if !tab_id.is_empty() {
+                    self.mutate_tab_message(&tab_id, msg_id, |msg| {
                         msg.pinned = !msg.pinned;
                         now_pinned = msg.pinned;
-                    }
+                    });
                 }
                 if self.app.connected()
                     && let Ok(id_i64) = i64::try_from(msg_id)
                 {
                     let app = Arc::clone(&self.app);
-                    self.spawn_task(async move {
-                        let _ = app.chat_pin_message(channel_id, id_i64, now_pinned).await;
+                    let _ = self.spawn_task(async move {
+                        if !tab_id.is_empty() {
+                            let _ = app
+                                .chat_pin_message_for_tab(&tab_id, channel_id, id_i64, now_pinned)
+                                .await;
+                        } else {
+                            let _ = app.chat_pin_message(channel_id, id_i64, now_pinned).await;
+                        }
                     });
                 }
             }
             UiAction::ToggleSaveMessage(msg_id) => {
-                if let Some(srv) = self.ui_state.active_server_mut()
-                    && let Some(msg) = srv.messages.iter_mut().find(|m| m.id == msg_id)
-                {
-                    msg.saved = !msg.saved;
+                if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) {
+                    self.mutate_tab_message(&tab_id, msg_id, |msg| {
+                        msg.saved = !msg.saved;
+                    });
                 }
             }
             UiAction::VotePoll { poll_id, option_id } => {
@@ -2655,7 +3232,7 @@ impl ClientUiBridge {
                     && self.app.connected()
                 {
                     let app = Arc::clone(&self.app);
-                    self.spawn_task(async move {
+                    let _ = self.spawn_task(async move {
                         let _ = app
                             .poll_for_tab(
                                 &tab_id,
@@ -2718,7 +3295,9 @@ impl ClientUiBridge {
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.active_channel_id = channel_id;
                     srv.center_mode = CenterViewMode::ChannelChat;
+                    srv.composer_scope = ComposerScope::Channel;
                 }
+                self.refresh_active_server_messages();
             }
 
             // Settings
@@ -2748,6 +3327,11 @@ impl ClientUiBridge {
                         self.push_toast("Settings", "Settings saved.", ToastTone::Success);
                     }
                     Err(err) => {
+                        let committed = self.app.get_settings();
+                        self.ui_state.settings_draft.settings = committed.clone();
+                        self.ui_state.settings_draft.speech_locale =
+                            SpeechLocale::from_code(&committed.speech_language);
+                        self.ui_state.settings_draft.dirty = false;
                         self.ui_state.settings_draft.save_status = Some(err.clone());
                         self.push_toast("Settings error", &err, ToastTone::Error);
                     }
@@ -2759,37 +3343,28 @@ impl ClientUiBridge {
             }
             UiAction::RunConnectionBenchmark => {
                 let sec = self.app.connection_security();
-                let tx = self.event_tx.clone();
-                let _ = tx.send(BridgeEvent::AsyncOutcome(
+                let _ = self.event_tx.try_send(BridgeEvent::AsyncOutcome(
                     BridgeAsyncOutcome::BenchmarkCompleted {
                         summary: format!("Transport security: {sec}"),
                     },
                 ));
             }
             UiAction::ExportIdentity => {
-                let res = self.app.config_dir().and_then(|dir| {
-                    let dest: PathBuf = dir.join("identity-backup.json");
-                    self.app.backup_identity_to("", &dest)?;
-                    Ok(dest.display().to_string())
-                });
-                match res {
-                    Ok(path) => self.push_toast(
-                        "Identity exported",
-                        &format!("Saved backup to {path}"),
-                        ToastTone::Success,
-                    ),
-                    Err(err) => self.push_toast("Export failed", &err, ToastTone::Error),
-                }
-            }
-            UiAction::RevokeDevice(device_id) => {
-                self.ui_state
-                    .settings_draft
-                    .linked_devices
-                    .retain(|d| d.device_id != device_id);
+                // Never silently write an unprotected plaintext identity key file
+                // when the UI promises an encrypted backup.
                 self.push_toast(
-                    "Device revoked",
-                    &format!("Removed linked device {device_id}"),
-                    ToastTone::Info,
+                    "Identity export unavailable",
+                    "Encrypted identity export requires choosing a destination path and passphrase via a native file dialog.",
+                    ToastTone::Error,
+                );
+            }
+            UiAction::RevokeDevice(_device_id) => {
+                // Do not fake local revocation or mutate linked_devices until
+                // App exposes signed device-revocation requests.
+                self.push_toast(
+                    "Device revocation unavailable",
+                    "Linked-device revocation is not yet wired to the client E2EE backend.",
+                    ToastTone::Error,
                 );
             }
 
@@ -2824,19 +3399,28 @@ impl ClientUiBridge {
                         },
                         ..Default::default()
                     };
+                    let tab_id = self
+                        .ui_state
+                        .active_server()
+                        .map(|s| s.tab_id.clone())
+                        .unwrap_or_default();
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
-                    self.spawn_task(async move {
-                        let result = app
-                            .role_change(&change)
-                            .await
-                            .map(|_| "Role permissions updated".to_owned());
-                        let _ = tx.send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::MutationNotice {
-                                title: "Roles".to_owned(),
-                                result,
-                            },
-                        ));
+                    let _ = self.spawn_task(async move {
+                        let result = if !tab_id.is_empty() {
+                            app.role_change_for_tab(&tab_id, &change).await
+                        } else {
+                            app.role_change(&change).await
+                        }
+                        .map(|_| "Role permissions updated".to_owned());
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::MutationNotice {
+                                    title: "Roles".to_owned(),
+                                    result,
+                                },
+                            ))
+                            .await;
                     });
                 }
             }
@@ -2848,17 +3432,19 @@ impl ClientUiBridge {
                 {
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
-                    self.spawn_task(async move {
+                    let _ = self.spawn_task(async move {
                         let result = app
                             .remove_role_ban_for_tab(&tab_id, parsed_id)
                             .await
                             .map(|_| format!("Revoked ban #{parsed_id}"));
-                        let _ = tx.send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::MutationNotice {
-                                title: "Moderation".to_owned(),
-                                result,
-                            },
-                        ));
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::MutationNotice {
+                                    title: "Moderation".to_owned(),
+                                    result,
+                                },
+                            ))
+                            .await;
                     });
                 }
             }
@@ -2872,7 +3458,7 @@ impl ClientUiBridge {
                 {
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
-                    self.spawn_task(async move {
+                    let _ = self.spawn_task(async move {
                         let result = app
                             .webhook_for_tab(
                                 &tab_id,
@@ -2885,12 +3471,14 @@ impl ClientUiBridge {
                             )
                             .await
                             .map(|_| format!("Created webhook {name}"));
-                        let _ = tx.send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::MutationNotice {
-                                title: "Webhooks".to_owned(),
-                                result,
-                            },
-                        ));
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::MutationNotice {
+                                    title: "Webhooks".to_owned(),
+                                    result,
+                                },
+                            ))
+                            .await;
                     });
                 }
             }
@@ -2903,7 +3491,7 @@ impl ClientUiBridge {
                 {
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
-                    self.spawn_task(async move {
+                    let _ = self.spawn_task(async move {
                         let result = app
                             .channel_invite_for_tab(
                                 &tab_id,
@@ -2916,12 +3504,14 @@ impl ClientUiBridge {
                             )
                             .await
                             .map(|res| format!("Invite token ready: {}", res.token));
-                        let _ = tx.send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::MutationNotice {
-                                title: "Channel invite".to_owned(),
-                                result,
-                            },
-                        ));
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::MutationNotice {
+                                    title: "Channel invite".to_owned(),
+                                    result,
+                                },
+                            ))
+                            .await;
                     });
                 }
             }
@@ -2932,7 +3522,7 @@ impl ClientUiBridge {
                 {
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
-                    self.spawn_task(async move {
+                    let _ = self.spawn_task(async move {
                         let result = app
                             .channel_invite_for_tab(
                                 &tab_id,
@@ -2945,12 +3535,14 @@ impl ClientUiBridge {
                             )
                             .await
                             .map(|_| "Channel invite revoked".to_owned());
-                        let _ = tx.send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::MutationNotice {
-                                title: "Channel invite".to_owned(),
-                                result,
-                            },
-                        ));
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::MutationNotice {
+                                    title: "Channel invite".to_owned(),
+                                    result,
+                                },
+                            ))
+                            .await;
                     });
                 }
             }
@@ -2961,16 +3553,23 @@ impl ClientUiBridge {
                     self.ui_state.updater.phase = UpdaterPhase::Checking;
                     self.ui_state.updater.error_message = None;
                     let tx = self.event_tx.clone();
-                    self.spawn_task(async move {
+                    if !self.spawn_task(async move {
                         let cancel = CancelToken::new();
                         let result = updater
                             .check_for_update(&cancel)
                             .await
                             .map_err(|e| e.to_string());
-                        let _ = tx.send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::UpdateCheckCompleted { result },
-                        ));
-                    });
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::UpdateCheckCompleted { result },
+                            ))
+                            .await;
+                    }) {
+                        self.ui_state.updater.phase = UpdaterPhase::Error;
+                        let err = "Cannot check for updates: async runtime is unavailable.";
+                        self.ui_state.updater.error_message = Some(err.to_owned());
+                        self.push_toast("Update check failed", err, ToastTone::Error);
+                    }
                 } else {
                     self.ui_state.updater.phase = UpdaterPhase::Idle;
                     self.push_toast(
@@ -2981,11 +3580,108 @@ impl ClientUiBridge {
                 }
             }
             UiAction::StartUpdateDownload => {
+                let Some(updater) = self.updater.clone() else {
+                    let err = "Auto-updater is not configured for this build.";
+                    self.ui_state.updater.phase = UpdaterPhase::Error;
+                    self.ui_state.updater.error_message = Some(err.to_owned());
+                    self.push_toast("Update download failed", err, ToastTone::Error);
+                    return;
+                };
+                let Some(info) = self
+                    .last_update_info
+                    .clone()
+                    .filter(|i| i.available && !i.url.is_empty())
+                else {
+                    let err = "No verified update metadata is loaded; run Check for Updates first.";
+                    self.ui_state.updater.phase = UpdaterPhase::Error;
+                    self.ui_state.updater.error_message = Some(err.to_owned());
+                    self.push_toast("Update download failed", err, ToastTone::Error);
+                    return;
+                };
                 self.ui_state.updater.phase = UpdaterPhase::Downloading;
+                self.ui_state.updater.error_message = None;
+                self.ui_state.updater.downloaded_bytes = 0;
+                self.ui_state.updater.progress_pct = 0.0;
+                let tx = self.event_tx.clone();
+                if !self.spawn_task(async move {
+                    let progress_tx = tx.clone();
+                    let updater_for_phase = Arc::clone(&updater);
+                    let res = updater
+                        .download_and_apply(&info, move |progress| {
+                            let phase = match updater_for_phase.phase() {
+                                UpdatePhase::Verifying | UpdatePhase::Installing => {
+                                    UpdaterPhase::Verifying
+                                }
+                                UpdatePhase::Ready => UpdaterPhase::ReadyToRestart,
+                                _ => UpdaterPhase::Downloading,
+                            };
+                            let speed_bps = if progress.bytes_per_second.is_finite()
+                                && progress.bytes_per_second > 0.0
+                            {
+                                progress.bytes_per_second.round() as u64
+                            } else {
+                                0
+                            };
+                            let _ = progress_tx.try_send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::UpdateDownloadProgress {
+                                    downloaded: u64::try_from(progress.downloaded_bytes.max(0))
+                                        .unwrap_or(0),
+                                    total: u64::try_from(progress.total_bytes.max(0)).unwrap_or(0),
+                                    speed_bps,
+                                    phase,
+                                },
+                            ));
+                        })
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx
+                        .send(BridgeEvent::AsyncOutcome(
+                            BridgeAsyncOutcome::UpdateDownloadCompleted { result: res },
+                        ))
+                        .await;
+                }) {
+                    let err = "Cannot download update: async runtime is unavailable.";
+                    self.ui_state.updater.phase = UpdaterPhase::Error;
+                    self.ui_state.updater.error_message = Some(err.to_owned());
+                    self.push_toast("Update download failed", err, ToastTone::Error);
+                }
             }
             UiAction::RestartToApplyUpdate => {
-                self.ui_state.updater.phase = UpdaterPhase::ReadyToRestart;
-                self.app.quit();
+                let Some(updater) = self.updater.clone() else {
+                    let err = "Auto-updater is not configured for this build.";
+                    self.ui_state.updater.phase = UpdaterPhase::Error;
+                    self.ui_state.updater.error_message = Some(err.to_owned());
+                    self.push_toast("Update restart failed", err, ToastTone::Error);
+                    return;
+                };
+                if updater.recovery().pending().is_none() || updater.phase() != UpdatePhase::Ready {
+                    let err = "No staged update is ready to apply; download an update first.";
+                    self.ui_state.updater.phase = UpdaterPhase::Error;
+                    self.ui_state.updater.error_message = Some(err.to_owned());
+                    self.push_toast("Update restart failed", err, ToastTone::Error);
+                    return;
+                }
+                let reconnect = Arc::clone(&self.reconnect_coordinator);
+                let hooks = BridgeRestartHooks {
+                    app: Arc::clone(&self.app),
+                };
+                let tx = self.event_tx.clone();
+                if !self.spawn_task(async move {
+                    if let Err(err) = updater.apply_and_restart(&reconnect, &hooks).await {
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::UpdateApplyFailed {
+                                    error: err.to_string(),
+                                },
+                            ))
+                            .await;
+                    }
+                }) {
+                    let err = "Cannot apply update: async runtime is unavailable.";
+                    self.ui_state.updater.phase = UpdaterPhase::Error;
+                    self.ui_state.updater.error_message = Some(err.to_owned());
+                    self.push_toast("Update restart failed", err, ToastTone::Error);
+                }
             }
             UiAction::DismissUpdater => {
                 self.ui_state.updater.visible = false;
@@ -3030,7 +3726,7 @@ impl ClientUiBridge {
 
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
-        self.spawn_task(async move {
+        if !self.spawn_task(async move {
             let result = if guest_mode {
                 app.connect_guest_bookmark_tab_with_id("", &addr, &nickname)
                     .await
@@ -3045,23 +3741,157 @@ impl ClientUiBridge {
                 )
                 .await
             };
-            let _ = tx.send(BridgeEvent::AsyncOutcome(
-                BridgeAsyncOutcome::ConnectCompleted {
-                    addr,
-                    nickname,
-                    result,
-                },
-            ));
-        });
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::ConnectCompleted {
+                        addr,
+                        nickname,
+                        result,
+                    },
+                ))
+                .await;
+        }) {
+            self.ui_state.login.connecting = false;
+            self.pending_connect = None;
+            let err = "Cannot connect: async runtime is unavailable.".to_owned();
+            self.ui_state.login.error = Some(err.clone());
+            self.push_toast("Connection failed", &err, ToastTone::Error);
+        }
     }
 
-    fn spawn_task<F>(&mut self, fut: F)
+    fn spawn_task<F>(&mut self, fut: F) -> bool
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             self.in_flight_tasks.push(handle.spawn(fut));
+            true
+        } else {
+            false
         }
+    }
+
+    fn tab_or_active_cm(&self, tab_id: &str) -> Option<Arc<noxa_client::ConnManager>> {
+        if !tab_id.is_empty() {
+            self.app.tab_cm_by_id(tab_id).or_else(|| self.app.cm_load())
+        } else {
+            self.app.cm_load()
+        }
+    }
+
+    fn remove_server_tab(&mut self, idx: usize) -> Option<ServerTabState> {
+        if idx >= self.ui_state.servers.len() {
+            return None;
+        }
+        let removed = self.ui_state.servers.remove(idx);
+        self.scoped_messages
+            .retain(|(tid, _), _| tid != &removed.tab_id);
+        self.committed_voice.remove(&removed.tab_id);
+        self.voice_seq_by_tab.remove(&removed.tab_id);
+        self.latest_send_seq_by_tab.remove(&removed.tab_id);
+        self.release_capture_lease_for_tab(&removed.tab_id);
+
+        if self.ui_state.servers.is_empty() {
+            self.ui_state.active_server_idx = 0;
+            self.ui_state.show_login = true;
+            self.tray.set_connected(false);
+        } else if idx < self.ui_state.active_server_idx {
+            self.ui_state.active_server_idx -= 1;
+        } else if self.ui_state.active_server_idx >= self.ui_state.servers.len() {
+            self.ui_state.active_server_idx = self.ui_state.servers.len() - 1;
+        }
+        if let Some(active) = self.ui_state.active_server() {
+            self.app.set_active_tab(&active.tab_id);
+        }
+        Some(removed)
+    }
+
+    fn release_capture_lease_for_tab(&mut self, tab_id: &str) {
+        if self
+            .active_capture_lease
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == tab_id)
+            && let Some((_, lease)) = self.active_capture_lease.take()
+        {
+            let _ = self.display_power.release(&lease);
+        }
+    }
+
+    fn record_committed_voice(
+        &mut self,
+        tab_id: &str,
+        voice_channel_id: i64,
+        active_call: Option<ActiveCallState>,
+    ) {
+        let seq = self.next_voice_seq.fetch_add(1, Ordering::Relaxed);
+        self.voice_seq_by_tab.insert(tab_id.to_owned(), seq);
+        self.committed_voice
+            .insert(tab_id.to_owned(), (voice_channel_id, active_call));
+    }
+
+    fn refresh_active_server_messages(&mut self) {
+        let Some((tab_id, scope)) = self
+            .ui_state
+            .active_server()
+            .and_then(|srv| current_view_scope(srv).map(|sc| (srv.tab_id.clone(), sc)))
+        else {
+            if let Some(srv) = self.ui_state.active_server_mut() {
+                srv.messages.clear();
+            }
+            return;
+        };
+        let cached = self
+            .scoped_messages
+            .get(&(tab_id, scope))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            srv.messages = cached;
+        }
+    }
+
+    fn mutate_tab_message<F>(&mut self, tab_id: &str, msg_id: u64, mut f: F)
+    where
+        F: FnMut(&mut ChatMessageItem),
+    {
+        if let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == tab_id)
+            && let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id)
+        {
+            f(m);
+        }
+        for ((tid, _), msgs) in &mut self.scoped_messages {
+            if tid == tab_id
+                && let Some(m) = msgs.iter_mut().find(|m| m.id == msg_id)
+            {
+                f(m);
+            }
+        }
+    }
+
+    fn delete_tab_message(&mut self, tab_id: &str, msg_id: u64) {
+        if let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == tab_id)
+        {
+            srv.messages.retain(|m| m.id != msg_id);
+        }
+        for ((tid, _), msgs) in &mut self.scoped_messages {
+            if tid == tab_id {
+                msgs.retain(|m| m.id != msg_id);
+            }
+        }
+    }
+
+    fn lookup_previous_fingerprint(&self, addr: &str) -> Option<String> {
+        let ks = self.known_servers.as_ref()?;
+        let canonical = normalize_server_addr(addr).ok()?;
+        ks.servers().get(&canonical).cloned()
     }
 
     fn ensure_active_server_mut(&mut self) -> &mut ServerTabState {
@@ -3134,6 +3964,18 @@ impl ClientUiBridge {
     }
 
     fn play_sound_cue(&self, key: &str) {
+        if self
+            .ui_state
+            .active_server()
+            .and_then(|s| s.active_call.as_ref())
+            .is_some_and(|c| c.deafened)
+        {
+            return;
+        }
+        self.play_sound_cue_force(key);
+    }
+
+    fn play_sound_cue_force(&self, key: &str) {
         let settings = self.app.get_settings();
         if !settings.play_sounds {
             return;
@@ -3245,13 +4087,42 @@ fn extract_message_text(payload: &Value) -> String {
     }
 }
 
+fn current_view_scope(srv: &ServerTabState) -> Option<ChatScope> {
+    match srv.center_mode {
+        CenterViewMode::DirectMessages => srv
+            .active_dm_id
+            .as_ref()
+            .map(|id| ChatScope::Dm(id.clone())),
+        CenterViewMode::ChannelChat | CenterViewMode::ChannelFiles | CenterViewMode::Stage => {
+            if srv.composer_scope == ComposerScope::Server {
+                Some(ChatScope::Channel(0))
+            } else {
+                Some(ChatScope::Channel(srv.active_channel_id))
+            }
+        }
+    }
+}
+
+fn redact_deep_link_target(raw: &str) -> String {
+    if let Ok(parsed) = parse_protocol_url(raw) {
+        return parsed.server_addr;
+    }
+    raw.split(['#', '?']).next().unwrap_or("").to_owned()
+}
+
 fn extract_presented_fingerprint(error: &str) -> Option<String> {
+    if !error
+        .to_ascii_lowercase()
+        .contains("tls fingerprint mismatch")
+    {
+        return None;
+    }
     let marker = "(presented: ";
     let start = error.find(marker)? + marker.len();
     let rest = &error[start..];
     let end = rest.find(')')?;
     let fp = rest[..end].trim();
-    (!fp.is_empty()).then(|| fp.to_owned())
+    normalize_fingerprint(fp).ok()
 }
 
 fn json_u64(v: Option<&Value>) -> u64 {
@@ -3292,9 +4163,11 @@ fn generate_toast_token(seq: u64) -> String {
 }
 
 fn shorten_uid(uid: &str) -> String {
-    if uid.len() <= 12 {
-        uid.to_owned()
+    let mut chars = uid.chars();
+    let prefix: String = chars.by_ref().take(12).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
     } else {
-        format!("{}…", &uid[..12])
+        prefix
     }
 }

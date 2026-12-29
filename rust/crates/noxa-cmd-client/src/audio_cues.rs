@@ -2,11 +2,12 @@
 //! `noxa_ui::audio_catalog` sound and localized EN/DE speech cue keys to
 //! confined `client/frontend/src/assets/{sounds,speech}` paths.
 
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use cap_std::ambient_authority;
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, OpenOptions};
 use noxa_ui::{
     FRONTEND_ASSETS_REL_DIR, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SoundCue,
     SpeechCue, SpeechLocale, find_sound_cue, find_speech_cue,
@@ -213,8 +214,7 @@ impl AudioCueResolver {
     }
 
     /// Safely loads and validates a WAV file confined inside `assets_root`.
-    /// Rejects path traversal, symlinks escaping `assets_root`, oversized files,
-    /// and non-RIFF/WAVE payloads.
+    /// Rejects path traversal, symlinks, oversized files, and non-RIFF/WAVE payloads.
     pub fn load_wav_bytes(&self, relative_asset_path: &str) -> Result<Vec<u8>, String> {
         if !is_safe_wav_relpath(relative_asset_path) {
             return Err(format!(
@@ -227,22 +227,63 @@ impl AudioCueResolver {
             .ok_or_else(|| "local audio assets directory is not configured".to_owned())?;
         let dir = Dir::open_ambient_dir(root_path, ambient_authority())
             .map_err(|e| format!("open audio assets dir: {e}"))?;
-        let meta = dir
+        let pre_meta = dir
             .symlink_metadata(relative_asset_path)
             .map_err(|e| format!("stat audio asset {relative_asset_path:?}: {e}"))?;
-        if meta.is_symlink() || !meta.is_file() {
+        if pre_meta.is_symlink() || !pre_meta.is_file() {
             return Err(format!(
                 "audio asset {relative_asset_path:?} is not a regular file"
             ));
         }
-        if meta.len() as usize > MAX_AUDIO_CUE_BYTES {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.custom_flags(0o4000); // O_NONBLOCK on Linux
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.custom_flags(0x0004); // O_NONBLOCK on macOS/FreeBSD
+        }
+        let file = dir
+            .open_with(relative_asset_path, &opts)
+            .map_err(|e| format!("open audio asset {relative_asset_path:?}: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat audio asset {relative_asset_path:?}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "audio asset {relative_asset_path:?} is not a regular file"
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt;
+            if pre_meta.dev() != meta.dev() || pre_meta.ino() != meta.ino() {
+                return Err(format!(
+                    "audio asset {relative_asset_path:?} changed concurrently during open"
+                ));
+            }
+        }
+        let limit = MAX_AUDIO_CUE_BYTES as u64;
+        if meta.len() > limit {
             return Err(format!(
                 "audio asset {relative_asset_path:?} exceeds {MAX_AUDIO_CUE_BYTES} bytes"
             ));
         }
-        let bytes = dir
-            .read(relative_asset_path)
+        let mut bytes = Vec::with_capacity(
+            usize::try_from(meta.len().min(limit)).unwrap_or(MAX_AUDIO_CUE_BYTES),
+        );
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
             .map_err(|e| format!("read audio asset {relative_asset_path:?}: {e}"))?;
+        if bytes.len() > MAX_AUDIO_CUE_BYTES {
+            return Err(format!(
+                "audio asset {relative_asset_path:?} exceeds {MAX_AUDIO_CUE_BYTES} bytes"
+            ));
+        }
         if !is_valid_wav_header(&bytes) {
             return Err(format!(
                 "audio asset {relative_asset_path:?} is not a valid RIFF/WAVE file"
@@ -268,11 +309,13 @@ fn strip_assets_prefix(catalog_path: &str) -> Option<&str> {
 }
 
 /// Validates that a relative audio asset path contains only normal ASCII
-/// path segments, no `..`/root/prefix/backslashes/NULs, and ends with `.wav`.
+/// path segments, no `..`/root/prefix/backslashes/colons/NULs, and ends with `.wav`.
 #[must_use]
 pub fn is_safe_wav_relpath(rel: &str) -> bool {
     if rel.is_empty()
+        || !rel.is_ascii()
         || rel.contains('\\')
+        || rel.contains(':')
         || rel.contains('\0')
         || !rel.to_ascii_lowercase().ends_with(".wav")
     {
@@ -289,7 +332,7 @@ pub fn is_safe_wav_relpath(rel: &str) -> bool {
                 let Some(s) = seg.to_str() else {
                     return false;
                 };
-                if s.is_empty() || s.starts_with('.') {
+                if s.is_empty() || !s.is_ascii() || s.contains(':') || s.starts_with('.') {
                     return false;
                 }
                 has_component = true;

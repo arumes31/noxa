@@ -11,10 +11,12 @@ use std::time::Duration;
 use egui::{RawInput, Rect, pos2};
 use noxa_client::app::AppConfig;
 use noxa_client::desktop::{
-    FileSingleInstanceLock, StartupMode, StartupRequest, WINDOW_TITLE, prepare_startup,
+    FileSingleInstanceLock, StartupMode, StartupRequest, UPDATE_SUPERVISOR_ARGUMENT, WINDOW_TITLE,
+    build_window_launch_options, capture_launch, detect_startup_mode, prepare_startup,
 };
 use noxa_client::identity::IdentityManager;
 use noxa_client::security::external_url::external_url;
+use noxa_client::security::logrotate::DailyLogWriter;
 use noxa_client::settings::load_settings_at;
 use noxa_client::tofu::KnownServers;
 use noxa_client_updater::{StartupConfirmation, UpdaterConfig, UpdaterEngine};
@@ -178,8 +180,10 @@ impl HeadlessWindowHost {
         // texture deltas before dropping `FullOutput` so `epaint` does not panic.
         full_output.textures_delta.clear();
 
-        for action in actions_emitted.iter().cloned() {
-            bridge.dispatch_ui_action(action);
+        let mut actions_recorded = Vec::with_capacity(actions_emitted.len());
+        for action in actions_emitted {
+            actions_recorded.push(redact_action_for_report(&action));
+            bridge.dispatch_rendered_ui_action(action);
         }
 
         let repaint_requested = full_output
@@ -190,36 +194,38 @@ impl HeadlessWindowHost {
         FrameStepReport {
             frame_index,
             events_drained,
-            actions_emitted,
+            actions_emitted: actions_recorded,
             shapes_count: full_output.shapes.len(),
             repaint_requested,
         }
     }
 
     /// Runs the deterministic headless event & frame loop until `max_frames`
-    /// have been rendered or `close()` is requested.
+    /// have been rendered (`0` = run until `close()` is requested).
     pub async fn run_headless_loop(
         &self,
         bridge: &mut ClientUiBridge,
         max_frames: usize,
         frame_dt: Duration,
     ) -> HeadlessRunSummary {
-        let limit = if max_frames == 0 { 1 } else { max_frames };
         let dt_secs = frame_dt.as_secs_f32().max(1.0 / 120.0);
         let mut frames_rendered = 0usize;
         let mut total_events_drained = 0usize;
         let mut total_actions_dispatched = 0usize;
 
-        for idx in 0..limit {
+        loop {
             if self.is_close_requested() {
                 break;
             }
-            let report = self.step_frame(bridge, idx, dt_secs, [1280.0, 800.0]);
+            if max_frames > 0 && frames_rendered >= max_frames {
+                break;
+            }
+            let report = self.step_frame(bridge, frames_rendered, dt_secs, [1280.0, 800.0]);
             frames_rendered += 1;
             total_events_drained += report.events_drained;
             total_actions_dispatched += report.actions_emitted.len();
             tokio::task::yield_now().await;
-            if idx + 1 < limit && !frame_dt.is_zero() {
+            if (max_frames == 0 || frames_rendered < max_frames) && !frame_dt.is_zero() {
                 tokio::time::sleep(frame_dt.min(Duration::from_millis(5))).await;
             }
         }
@@ -343,33 +349,31 @@ impl DesktopWindowHost for HeadlessWindowHost {
 
 /// Runs updater supervisor handoff mode (`--noxa-update-supervisor`).
 ///
-/// Confirms readiness with the parent updater process via
-/// [`StartupConfirmation`] when updater environment variables are present, and
-/// exits cleanly otherwise.
-pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Result<(), String> {
-    let confirmation = StartupConfirmation::from_env(|k| std::env::var(k).ok());
-    if confirmation.started_after_update(false) {
-        confirmation
-            .confirm(u64::from(std::process::id()))
-            .await
-            .map_err(|e| format!("updater supervisor readiness handshake failed: {e}"))?;
-        info!("updater supervisor readiness handshake completed");
+/// The supervisor never confirms replacement-client readiness (only the newly
+/// launched client calls [`StartupConfirmation::confirm`]). Until a native
+/// Windows process-handoff supervisor runner is wired into `noxa-client-updater`,
+/// this entrypoint fails explicitly rather than falsely succeeding.
+pub async fn run_update_supervisor(args: &[String], _out: &mut impl Write) -> Result<(), String> {
+    if args.len() != 1 || args[0] != UPDATE_SUPERVISOR_ARGUMENT {
+        return Err(format!(
+            "invalid update supervisor arguments: expected solely {UPDATE_SUPERVISOR_ARGUMENT}"
+        ));
     }
-    writeln!(
-        out,
-        "noxa-client update supervisor completed ({} arg(s))",
-        args.len()
+    Err(
+        "updater supervisor handoff mode is not supported by this headless Rust host build"
+            .to_owned(),
     )
-    .map_err(|e| e.to_string())
 }
 
 /// Runs the complete desktop client lifecycle using `host`:
 /// 1. Single-instance lock acquisition (`FileSingleInstanceLock`).
-/// 2. Startup preparation (`prepare_startup`, config dir, rotating log).
+/// 2. Startup preparation (explicit `--data-dir` isolation or default OS config
+///    root via `prepare_startup`) and rotating `client.log`.
 /// 3. Settings, TOFU `KnownServers`, and `IdentityManager` load.
 /// 4. `ClientUiBridge` + `UpdaterEngine` + `AudioCueResolver` initialization.
-/// 5. Headless `egui` event/frame loop execution.
-/// 6. Clean ordered shutdown of `App`, `DisplayCapturePower`, `HotkeyManager`,
+/// 5. Post-update [`StartupConfirmation::confirm`] handshake when launched by updater.
+/// 6. Headless `egui` event/frame loop execution.
+/// 7. Clean ordered shutdown of `App`, `DisplayCapturePower`, `HotkeyManager`,
 ///    and `GamingOverlayController`.
 pub async fn run_client_app(
     cfg: &ClientLaunchConfig,
@@ -384,25 +388,60 @@ pub async fn run_client_app_with_playback(
     host: Arc<HeadlessWindowHost>,
     audio_playback: Arc<dyn AudioPlaybackBackend>,
 ) -> Result<ClientRunOutcome, String> {
-    let data_dir = cfg.resolved_data_dir()?;
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|e| format!("create data dir {}: {e}", data_dir.display()))?;
-
     let confirmation = StartupConfirmation::from_env(|k| std::env::var(k).ok());
     let started_after_update = confirmation.started_after_update(false);
 
-    let mut startup_req = StartupRequest::for_host();
-    startup_req.args = cfg.raw_args.clone();
-    startup_req.config_root = data_dir.parent().map(Path::to_path_buf);
-    startup_req.started_after_update = started_after_update;
+    let (data_dir, single_instance_enabled, start_hidden, log_writer) =
+        if let Some(ref explicit_dir) = cfg.data_dir {
+            if matches!(
+                detect_startup_mode(&cfg.raw_args),
+                StartupMode::UpdateSupervisor { .. }
+            ) {
+                return Err(
+                    "update supervisor mode must be dispatched before run_client_app".to_owned(),
+                );
+            }
+            std::fs::create_dir_all(explicit_dir)
+                .map_err(|e| format!("create data dir {}: {e}", explicit_dir.display()))?;
+            let launch = capture_launch(&cfg.raw_args, started_after_update, false, |k| {
+                std::env::var(k).ok()
+            });
+            let window = build_window_launch_options(&launch, false, cfg!(target_os = "windows"));
+            let writer = DailyLogWriter::new(explicit_dir, "client.log").ok();
+            (
+                explicit_dir.clone(),
+                launch.single_instance_enabled,
+                window.start_hidden,
+                writer,
+            )
+        } else {
+            let mut startup_req = StartupRequest::for_host();
+            startup_req.args = cfg.raw_args.clone();
+            startup_req.config_root = None;
+            startup_req.started_after_update = started_after_update;
 
-    let plan = prepare_startup(startup_req, |k| std::env::var(k).ok())?;
-    if matches!(plan.mode, StartupMode::UpdateSupervisor { .. }) {
-        return Err("update supervisor mode must be dispatched before run_client_app".to_owned());
-    }
+            let plan = prepare_startup(startup_req, |k| std::env::var(k).ok())?;
+            if matches!(plan.mode, StartupMode::UpdateSupervisor { .. }) {
+                return Err(
+                    "update supervisor mode must be dispatched before run_client_app".to_owned(),
+                );
+            }
+            let data_dir = match plan.config_dir {
+                Some(dir) => dir,
+                None => cfg.resolved_data_dir()?,
+            };
+            std::fs::create_dir_all(&data_dir)
+                .map_err(|e| format!("create data dir {}: {e}", data_dir.display()))?;
+            (
+                data_dir,
+                plan.launch.single_instance_enabled,
+                plan.window.start_hidden,
+                plan.log_writer,
+            )
+        };
 
     let lock_path = data_dir.join("noxa-client.lock");
-    let _single_instance_guard = if plan.launch.single_instance_enabled {
+    let _single_instance_guard = if single_instance_enabled {
         match FileSingleInstanceLock::try_acquire(&lock_path) {
             Ok(Some(lock)) => Some(lock),
             Ok(None) => {
@@ -424,7 +463,7 @@ pub async fn run_client_app_with_playback(
         None
     };
 
-    if plan.window.start_hidden {
+    if start_hidden {
         host.hide_to_tray();
     }
 
@@ -454,13 +493,21 @@ pub async fn run_client_app_with_playback(
     bridge_cfg.audio_cues = audio_cues;
     bridge_cfg.audio_playback = audio_playback;
     bridge_cfg.updater = updater;
-    bridge_cfg.launch_hidden = plan.window.start_hidden;
+    bridge_cfg.launch_hidden = start_hidden;
     bridge_cfg.initial_server_addr = cfg.initial_server_addr().map(str::to_owned);
-    bridge_cfg.deep_link_url = cfg.protocol_url.as_ref().map(|u| u.raw.clone());
+    bridge_cfg.deep_link_url = cfg.protocol_url.as_ref().map(|u| u.server_addr.clone());
 
     let mut bridge = ClientUiBridge::new(bridge_cfg);
     let _ = host.set_opacity(settings.window_opacity);
     host.set_always_on_top(settings.always_on_top);
+
+    if started_after_update {
+        confirmation
+            .confirm(u64::from(std::process::id()))
+            .await
+            .map_err(|e| format!("confirm post-update startup readiness: {e}"))?;
+        info!("confirmed post-update startup readiness with parent updater");
+    }
 
     let max_frames = if cfg.headless {
         cfg.max_frames
@@ -469,18 +516,54 @@ pub async fn run_client_app_with_playback(
         // software frame pass cleanly instead of blocking forever in non-interactive shells.
         cfg.max_frames.max(1)
     };
+    let ctrl_c_task = if max_frames == 0 {
+        let host_for_sig = Arc::clone(&host);
+        Some(tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                host_for_sig.close();
+            }
+        }))
+    } else {
+        None
+    };
+
     let summary = host
         .run_headless_loop(&mut bridge, max_frames, Duration::from_millis(16))
         .await;
 
+    if let Some(task) = ctrl_c_task {
+        task.abort();
+    }
+
     bridge.shutdown().await;
-    drop(plan.log_writer);
+    drop(log_writer);
 
     Ok(ClientRunOutcome {
         data_dir,
         single_instance_acquired: true,
         summary,
     })
+}
+
+fn redact_action_for_report(action: &UiAction) -> UiAction {
+    match action {
+        UiAction::ConnectSubmit {
+            addr,
+            nickname,
+            display_name,
+            password: _,
+            remember_password,
+            guest_mode,
+        } => UiAction::ConnectSubmit {
+            addr: addr.clone(),
+            nickname: nickname.clone(),
+            display_name: display_name.clone(),
+            password: String::new(),
+            remember_password: *remember_password,
+            guest_mode: *guest_mode,
+        },
+        other => other.clone(),
+    }
 }
 
 /// Top-level CLI dispatcher invoked by `src/main.rs` and CLI integration tests.
